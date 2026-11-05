@@ -35,6 +35,7 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
       zh: `✨ 对话与阅读
 - **新增「始终显示回复明细」**（#1622）。在「设置 → 通用」开启后，每条已完成回复下方都会显示时间、耗时、用量和模型。默认仍在悬停时显示。下一轮开始后，之前的回复明细也能继续查看。
 - **Markdown 预览记住每个文件的阅读位置**（#1638）。切回已打开的页签，或进入编辑模式后未改动就返回预览，都可以接着读。手动滚动或查找定位后，图片加载不会再把你拉回旧位置。
+- **外网中转支持 Wrangler 浏览器登录部署**：部署菜单保留一键部署与下载源码，并新增官方授权登录。应用自动准备私有运行时，支持多账户和 workers.dev 子域选择；替换现有 Worker 前要求确认。上传前可取消，上传后由后端完成保存与凭据清理；部署成功但保存或启用失败时仍回填新 URL/KEY 并显示错误。登录凭据不进入前端，也不读取现有 Wrangler 或系统凭据。
 
 🗂️ 上下文压缩与会话历史
 - **本地 Codex 使用原生压缩命令**（#1628）。点击「压缩」或触发自动压缩时，应用直接调用 Codex App Server。停止时会请求中断当前压缩，给 Codex 时间保存记录。重开会话后，已识别的压缩摘要显示为「已压缩上下文」，最后一条真实回复仍保留明细和分支入口。
@@ -52,6 +53,7 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
       en: `✨ Chat and reading
 - **Always show reply details** (#1622). Enable this in Settings → General to keep the time, duration, token usage and model visible under each completed reply. Hover remains the default. Details for earlier replies stay available while the next reply streams.
 - **Markdown previews remember your place in each open file** (#1638). Pick up where you left off when switching tabs or returning from edit mode without making changes. Once you scroll or jump to a search result, loading images won't pull you back to the old position.
+- **Deploy a relay through Wrangler browser login**: The deployment menu keeps one-click deployment and source download, and adds official browser authorization. CC GUI prepares a private runtime, supports account and workers.dev subdomain selection, and requires confirmation before replacing an existing Worker. You can cancel before upload; after upload, the backend completes persistence and credential cleanup. If deployment succeeds but saving or enabling the address fails, the new URL/key are still filled in and the error is shown. Login credentials never enter the frontend, and existing Wrangler or OS credentials are not read.
 
 🗂️ Context compaction and history
 - **Local Codex sessions use native compaction** (#1628). Manual and automatic compaction now go through Codex App Server. Stop requests an interrupt and gives Codex time to save the turn. When you reopen a session, recognized summaries appear as compaction markers. Reply details and the fork action stay with the last actual reply.
