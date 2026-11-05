@@ -1726,6 +1726,124 @@ mod tests {
         }
     }
 
+    fn with_relay_fixture(test: impl FnOnce(&crate::db::Db, &Path, &Path, &Path)) {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+        let home = scratch.0.join("portable-data");
+        let secret = home.join("relay-tools/.auth-fixture/home/.wrangler/config/default.toml");
+        let ordinary = home.join("workspace/readme.txt");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(ordinary.parent().unwrap()).unwrap();
+        std::fs::write(&secret, b"oauth_token = 'relay-secret-fixture'").unwrap();
+        // Visible legacy data also exercises walks that normally skip dotdirs.
+        std::fs::write(home.join("relay-tools/legacy.toml"), b"relay-secret-fixture").unwrap();
+        std::fs::write(&ordinary, b"ordinary-fixture").unwrap();
+        db.0.lock().execute(
+            "INSERT INTO workspaces(id, path, name) VALUES('ancestor', ?1, 'ancestor')",
+            [scratch.0.to_string_lossy().as_ref()],
+        ).unwrap();
+        crate::paths::with_test_app_home(&home, || test(&db, &home, &secret, &ordinary));
+    }
+
+    #[test]
+    fn relay_tools_remain_private_under_registered_and_granted_roots() {
+        with_relay_fixture(|db, home, secret, ordinary| {
+            let tools = home.join("relay-tools");
+            db.0.lock().execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('tools', ?1, 'tools')",
+                [tools.to_string_lossy().as_ref()],
+            ).unwrap();
+            db.add_granted_root(&tools.to_string_lossy()).unwrap();
+            assert!(list_dir_blocking(db, &tools.to_string_lossy(), None).is_err());
+            assert!(read_file_blocking(db, &secret.to_string_lossy()).is_err());
+            assert!(ensure_allowed(&tools.join("new/deep/file").to_string_lossy(), db).is_err());
+            assert!(grant_root_in(db, &tools.join("new/deep/file").to_string_lossy()).is_err());
+            assert!(!tools.join("new").exists());
+            assert_eq!(
+                read_file_blocking(db, &ordinary.to_string_lossy()).unwrap().text.as_deref(),
+                Some("ordinary-fixture")
+            );
+            assert!(ensure_allowed(&home.join("workspace/new/deep/file").to_string_lossy(), db).is_ok());
+        });
+    }
+
+    #[test]
+    fn relay_tools_are_pruned_from_ancestor_enumeration_search_and_index() {
+        with_relay_fixture(|db, home, _, _| {
+            let root = home.to_string_lossy();
+            let entries = list_dir_blocking(db, &root, None).unwrap();
+            assert!(entries.iter().any(|entry| entry.name == "workspace"));
+            assert!(!entries.iter().any(|entry| entry.name == "relay-tools"));
+            assert!(search_text_blocking(db, &root, "relay-secret-fixture").unwrap().is_empty());
+            assert_eq!(search_text_blocking(db, &root, "ordinary-fixture").unwrap().len(), 1);
+            for include_ignored in [false, true] {
+                let index = list_file_index_blocking(db, &root, include_ignored).unwrap();
+                assert!(index.iter().any(|entry| entry.rel == "workspace/readme.txt"));
+                assert!(!index.iter().any(|entry| entry.rel.starts_with("relay-tools")));
+            }
+        });
+    }
+
+    #[test]
+    fn relay_tools_cannot_leave_via_ancestor_copy_duplicate_clipboard_or_move() {
+        with_relay_fixture(|db, home, secret, ordinary| {
+            let destination = Scratch::new();
+            let root = home.to_string_lossy();
+            assert!(ensure_tree_allowed(&root, db).is_err());
+            assert!(ensure_tree_allowed(&ordinary.to_string_lossy(), db).is_ok());
+            assert!(copy_item_into_dir(home, true, &destination.0, true).is_err());
+            assert!(duplicate_item_blocking(db, &root).is_err());
+            assert!(rename_item_blocking(db, &root, &home.with_file_name("moved").to_string_lossy()).is_err());
+            assert!(trash_item_blocking(db, &root).is_err());
+            let pasted = copy_clipboard_items_into(&[root.into_owned()], &destination.0);
+            assert!(pasted.created.is_empty());
+            assert_eq!(pasted.failed.len(), 1);
+            assert_eq!(std::fs::read_dir(&destination.0).unwrap().count(), 0);
+            assert_eq!(std::fs::read(secret).unwrap(), b"oauth_token = 'relay-secret-fixture'");
+            let copied = copy_item_into_dir(ordinary.parent().unwrap(), true, &destination.0, true).unwrap();
+            assert_eq!(std::fs::read(copied.join("readme.txt")).unwrap(), b"ordinary-fixture");
+        });
+    }
+
+    #[test]
+    fn relay_tools_aliases_cannot_bypass_direct_or_recursive_access() {
+        with_relay_fixture(|db, home, _, _| {
+            let alias = home.join("workspace").join("tools-alias");
+            assert!(crate::plugins::test_support::create_dir_link(&alias, &home.join("relay-tools")));
+            assert!(read_file_blocking(db, &alias.join("legacy.toml").to_string_lossy()).is_err());
+            assert!(ensure_allowed(&alias.join("uncreated/deep/file").to_string_lossy(), db).is_err());
+            let root = home.join("workspace");
+            assert!(!list_dir_blocking(db, &root.to_string_lossy(), None).unwrap().iter().any(|entry| entry.name == "tools-alias"));
+            assert!(search_text_blocking(db, &root.to_string_lossy(), "relay-secret-fixture").unwrap().is_empty());
+            assert!(!list_file_index_blocking(db, &root.to_string_lossy(), true).unwrap().iter().any(|entry| entry.rel.contains("tools-alias")));
+            let destination = Scratch::new();
+            assert!(copy_item_into_dir(&root, true, &destination.0, true).is_err());
+            assert_eq!(std::fs::read_dir(&destination.0).unwrap().count(), 0);
+        });
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn relay_tools_missing_root_case_alias_cannot_be_created() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+        let home = scratch.0.join("portable-data");
+        std::fs::create_dir(&home).unwrap();
+        db.add_granted_root(&home.to_string_lossy()).unwrap();
+        crate::paths::with_test_app_home(&home, || {
+            let target = home.join("RELAY-TOOLS/new/default.toml");
+            assert!(ensure_allowed(&target.to_string_lossy(), &db).is_err());
+            assert!(grant_root_in(&db, &target.to_string_lossy()).is_err());
+            let source = home.join("staged/RELAY-TOOLS");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("payload"), "must not enter tools cache").unwrap();
+            assert!(rename_item_blocking(&db, &source.to_string_lossy(), &home.join("RELAY-TOOLS").to_string_lossy()).is_err());
+            assert!(copy_item_into_dir(&source, true, &home, true).is_err());
+            assert!(source.join("payload").is_file());
+            assert!(!home.join("relay-tools").exists());
+        });
+    }
+
     #[test]
     fn list_dir_flags_git_ignored_entries_and_omits_false() {
         let scratch = Scratch::new();
