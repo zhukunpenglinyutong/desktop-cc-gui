@@ -1,5 +1,6 @@
 import { ipc, type Message, type QuestionSpec, type SessionMeta } from "@/lib/ipc";
 import type { PlanReview, PlanReviewStatus } from "@/lib/ipc";
+import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
 import type { EngineEventPayload } from "@/lib/events";
 import {
   applyPlanDraft,
@@ -928,6 +929,11 @@ function onSession(
   deps: EngineEventDeps,
 ) {
   const nativeId = event.data as string;
+  // `system/init` advertises the engine's built-in and plugin commands to the
+  // `/` picker and lands immediately before this event. Drop the picker's
+  // cached catalog so the next open sees them instead of waiting out the TTL;
+  // the backend has already recorded the snapshot.
+  invalidateSlashCommandCatalog();
   const lifecycle = runLifecycles.get(event.runId);
   if (lifecycle) {
     lifecycle.sessionId = nativeId;

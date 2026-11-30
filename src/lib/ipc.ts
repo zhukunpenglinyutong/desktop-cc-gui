@@ -794,8 +794,11 @@ export interface FileIndexEntry {
  *  distinct: the menu keys icons/badges/section grouping off this field,
  *  and per-kind merging lets a command and a skill share a name. "app" is
  *  frontend-only: injected by the picker for ccgui's own intercepted
- *  commands (/new, /compact), never emitted by the backend catalog. */
-export type SlashEntryKind = "command" | "skill" | "app";
+ *  commands (/new, /compact), never emitted by the backend catalog.
+ *  "cli" is a name the engine advertised in `system/init` but that has no
+ *  file under the scanned roots (built-in commands, plugin commands/skills,
+ *  MCP prompts); the payload carries the name only. */
+export type SlashEntryKind = "command" | "skill" | "app" | "cli";
 
 /** A `/` picker entry (`list_slash_commands`): workspace entries shadow
  *  global ones of the same name and kind. */

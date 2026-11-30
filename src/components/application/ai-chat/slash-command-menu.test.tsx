@@ -66,6 +66,41 @@ describe("SlashCommandMenu", () => {
     expect(rows[6]).toContain("chat.slashKindSkill");
   });
 
+  it("groups engine-advertised CLI commands and hides app-owned names", async () => {
+    useSlashCommandStore.setState({
+      byRoot: {
+        "/ws": {
+          entries: [
+            { name: "loop", source: "cli", kind: "cli" },
+            // /compact is app-intercepted: only the app row may appear.
+            { name: "compact", source: "cli", kind: "cli" },
+            ...ENTRIES,
+          ],
+          status: "ready",
+          fetchedAt: Date.now(),
+        },
+      },
+    });
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu root="/ws" query="" left={0} onSelect={vi.fn()} onClose={vi.fn()} />,
+      ),
+    );
+    const headers = [...node.querySelectorAll('[role="listbox"] > div > div > div:first-child')]
+      .map((el) => el.textContent)
+      .filter((text) => text?.startsWith("chat.slashGroup"));
+    expect(headers).toEqual([
+      "chat.slashGroupApp",
+      "chat.slashGroupCli",
+      "chat.slashGroupCommands",
+      "chat.slashGroupSkills",
+    ]);
+    const rows = optionTexts(node);
+    expect(rows.find((text) => text?.includes("/loop"))).toContain("chat.slashKindCli");
+    expect(rows.filter((text) => text?.includes("/compact"))).toHaveLength(1);
+    expect(rows.find((text) => text?.includes("/compact"))).toContain("chat.slashKindApp");
+  });
+
   it("a catalog command named like an app command shadows the app row", async () => {
     useSlashCommandStore.setState({
       byRoot: {

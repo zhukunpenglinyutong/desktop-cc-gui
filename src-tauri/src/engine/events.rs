@@ -200,6 +200,12 @@ pub enum EngineEvent {
         servers: Vec<(String, Option<String>)>,
         tools: Vec<String>,
     },
+    /// Slash-command names the Claude CLI advertised in `system/init`
+    /// (`slash_commands`): built-in commands, plugin commands/skills and MCP
+    /// prompts that have no file under the roots the `/` picker scans. Not
+    /// streamed to the chat UI; the catalog merges the snapshot on its next
+    /// `list_slash_commands` call.
+    SlashCommands(Vec<String>),
     /// Number of background tasks (`run_in_background` Bash/agents) the CLI
     /// still has running. While non-zero, a `Done` is deferred: the CLI starts
     /// a follow-up turn on its own when the task finishes. Not streamed.

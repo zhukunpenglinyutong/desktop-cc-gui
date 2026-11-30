@@ -152,6 +152,8 @@ export const en: Messages = {
     slashGroupSkills: "Skills",
     slashKindCommand: "Command",
     slashKindSkill: "Skill",
+    slashGroupCli: "CLI commands",
+    slashKindCli: "CLI",
     agents: "Agents",
     agentsLoading: "Loading agents…",
     agentsEmpty: "No agents yet — create one in Settings",

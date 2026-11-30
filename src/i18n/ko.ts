@@ -144,6 +144,8 @@ export const ko: Messages = {
     slashGroupSkills: "스킬",
     slashKindCommand: "명령",
     slashKindSkill: "스킬",
+    slashGroupCli: "CLI 명령",
+    slashKindCli: "CLI",
     agents: "에이전트",
     agentsLoading: "에이전트 불러오는 중…",
     agentsEmpty: "아직 에이전트가 없습니다 — 설정에서 만들어 보세요",

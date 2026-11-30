@@ -4,9 +4,10 @@ import { useSlashCommandStore } from "./slash-commands";
 
 /**
  * App-level commands: bare slash inputs ccgui handles itself instead of
- * sending to the engine. The CLIs only interpret their native commands in
- * interactive TUI mode — headless/protocol launches (how ccgui runs them)
- * never see them, so the GUI provides the equivalent.
+ * sending to the engine. A few commands need ccgui's own session/panel state
+ * (new session, MCP panel) or should stay local instead of spending a turn
+ * (/clear, /compact); everything else — including engine built-ins and
+ * plugin commands — is sent to the engine as typed.
  *
  * A workspace/global catalog entry of the same name always wins: the user
  * defined that command for the CLI, and the CLI expands it — the app
@@ -95,6 +96,16 @@ export function parseAppCommand(
   const arg = trimmed.slice(space).trim();
   if (!arg) return null;
   return { command, arg };
+}
+
+/** Whether a catalog name collides with an app-intercepted command. The
+ *  picker drops engine-advertised (`kind: "cli"`) rows for these names: the
+ *  app handler owns the behavior, so showing both would offer two different
+ *  `/clear`s. User-defined disk commands still shadow the app row through
+ *  `matchAppCommands`, as before. */
+export function isAppCommandName(name: string): boolean {
+  const normalized = name.trim().replace(/^\//, "").toLowerCase();
+  return Boolean(APP_COMMAND_NAMES[`/${normalized}`]);
 }
 
 /** The `/` picker's built-in group: one row per app-level command. Rows are

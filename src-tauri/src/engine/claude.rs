@@ -280,6 +280,27 @@ impl Engine for ClaudeEngine {
                         message: format_api_retry(&value),
                     });
                 } else if subtype == Some("init") {
+                    // The CLI only expands built-in, plugin and MCP-prompt
+                    // commands in this session's parser; they have no file
+                    // under `commands/` or `skills/`, so the `/` picker would
+                    // never discover them on its own. Capture the advertised
+                    // names here and let the catalog merge them.
+                    let commands = value
+                        .get("slash_commands")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if !commands.is_empty() {
+                        out.push(EngineEvent::SlashCommands(commands));
+                    }
                     // `system/init` is the only place the CLI reports which MCP
                     // servers it actually loaded. Capture it as an engine event
                     // (session-scoped snapshot for the MCP settings page); its
@@ -1027,6 +1048,47 @@ mod tests {
         assert!(!out
             .iter()
             .any(|event| matches!(event, EngineEvent::McpServers { .. })));
+    }
+
+    #[test]
+    fn init_event_reports_advertised_slash_commands() {
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "s-3",
+                "slash_commands": ["loop", "  ", 7, "superpowers:brainstorming"]
+            })
+            .to_string(),
+            &mut out,
+        );
+        let commands = out
+            .iter()
+            .find_map(|event| match event {
+                EngineEvent::SlashCommands(commands) => Some(commands),
+                _ => None,
+            })
+            .expect("init must emit the advertised command list");
+        assert_eq!(
+            commands,
+            &vec!["loop".to_string(), "superpowers:brainstorming".to_string()]
+        );
+
+        // An init payload without the field advertises nothing.
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "s-4"
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(!out
+            .iter()
+            .any(|event| matches!(event, EngineEvent::SlashCommands(_))));
     }
 
     #[test]

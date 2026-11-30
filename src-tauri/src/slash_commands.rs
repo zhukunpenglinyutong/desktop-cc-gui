@@ -1,30 +1,39 @@
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Catalog discovery for the composer's `/` picker (ported from
 /// desktop-cc-gui's claude_commands.rs, extended past the two Claude
 /// scopes to the global skill roots of the other CLIs the app drives:
-/// Codex, the cross-agent `~/.agents`, and Codex plugins). Two entry
+/// Codex, the cross-agent `~/.agents`, and Codex plugins). Three entry
 /// kinds share the one trigger and stay distinct via `kind`:
 ///
 /// - commands: `.claude/commands/**/*.md` — the CLI expands `/name args`
 ///   itself when the prompt is sent;
 /// - skills: `skills/<name>/SKILL.md` under each scanned root — likewise
-///   invoked as `/name` by the CLI.
+///   invoked as `/name` by the CLI;
+/// - cli: names the engine advertises in `system/init` but that have no file
+///   under these roots (built-in commands, plugin commands/skills, MCP
+///   prompts). They are a workspace-scoped runtime snapshot, not disk data;
+///   the picker still sends `/name` to the same CLI.
 ///
 /// Markdown stays on disk; only the metadata the menu renders crosses IPC.
 
 /// What a `/` picker entry is: a custom slash command (markdown under
-/// `commands/`) or a skill (a `SKILL.md` directory under `skills/`). The
-/// two are never interchangeable in the menu — icons, badges and section
-/// grouping key off this field.
-#[derive(Serialize, Clone, Copy, PartialEq, Eq)]
+/// `commands/`), a skill (a `SKILL.md` directory under `skills/`), or a name
+/// the engine advertised at session init. The kinds are never
+/// interchangeable in the menu — icons, badges and section grouping key off
+/// this field.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum SlashEntryKind {
     Command,
     Skill,
+    /// Advertised by the engine in `system/init` and not present on disk:
+    /// built-in commands, plugin commands/skills and MCP prompts. Only the
+    /// name is known — the init payload carries no description or hint.
+    Cli,
 }
 
 #[derive(Serialize, Clone)]
@@ -233,6 +242,107 @@ fn discover_commands_in(dir: &Path, root: &Path, source: &str) -> Vec<SlashComma
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// One workspace's `system/init` snapshot of the engine's command list.
+struct AdvertisedSnapshot {
+    commands: Vec<String>,
+    collected_at: u128,
+}
+
+fn advertised() -> &'static parking_lot::Mutex<HashMap<String, AdvertisedSnapshot>> {
+    static CELL: OnceLock<parking_lot::Mutex<HashMap<String, AdvertisedSnapshot>>> =
+        OnceLock::new();
+    CELL.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
+/// Canonical key for the run → workspace string captured at spawn: the
+/// picker later looks the snapshot up with the canonical root that
+/// `files::ensure_allowed` returned, so both sides must normalize alike.
+fn workspace_key(workspace: &str) -> String {
+    crate::files::canonicalize_lenient(Path::new(workspace))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| workspace.to_string())
+}
+
+/// Record the command names a run's `system/init` advertised. Newest
+/// snapshot per workspace wins; a stale process that reports late must not
+/// roll the catalog back.
+pub(crate) fn record_advertised(run_id: &str, commands: Vec<String>) {
+    let Some(workspace) = crate::mcp::workspace_for_run(run_id) else {
+        return;
+    };
+    let key = workspace_key(&workspace);
+    let collected_at = now_ms();
+    let mut snapshots = advertised().lock();
+    let replace = snapshots
+        .get(&key)
+        .map(|snapshot| collected_at >= snapshot.collected_at)
+        .unwrap_or(true);
+    if replace {
+        snapshots.insert(
+            key,
+            AdvertisedSnapshot {
+                commands,
+                collected_at,
+            },
+        );
+    }
+}
+
+fn advertised_for(root: &Path) -> Vec<String> {
+    advertised()
+        .lock()
+        .get(&root.to_string_lossy().into_owned())
+        .map(|snapshot| snapshot.commands.clone())
+        .unwrap_or_default()
+}
+
+/// Final catalog: engine-advertised names first (the init payload carries no
+/// description or hint, so they cannot borrow disk metadata), then the disk
+/// commands and skills. Disk entries win name collisions, so a user-defined
+/// command or skill overrides a built-in of the same name.
+fn merge_catalog(
+    command_sources: Vec<Vec<SlashCommandEntry>>,
+    skill_sources: Vec<Vec<SlashCommandEntry>>,
+    advertised: Vec<String>,
+) -> Vec<SlashCommandEntry> {
+    let mut disk = merge_entries_by_priority(command_sources);
+    disk.extend(merge_entries_by_priority(skill_sources));
+    let mut seen: HashSet<String> = disk
+        .iter()
+        .map(|entry| entry.name.to_ascii_lowercase())
+        .collect();
+
+    let mut cli = Vec::new();
+    for raw in advertised {
+        let name = raw.trim().trim_start_matches('/').to_string();
+        // Slash-command tokens cannot contain whitespace; a name that does
+        // would paste a broken `/foo bar` into the composer.
+        if name.is_empty()
+            || name.chars().any(char::is_whitespace)
+            || !seen.insert(name.to_ascii_lowercase())
+        {
+            continue;
+        }
+        cli.push(SlashCommandEntry {
+            name,
+            description: None,
+            argument_hint: None,
+            source: "cli".to_string(),
+            kind: SlashEntryKind::Cli,
+        });
+    }
+    cli.sort_by(|a, b| a.name.cmp(&b.name));
+    cli.extend(disk);
+    cli
 }
 
 /// Merge source lists in priority order: the first source defining a
@@ -511,12 +621,11 @@ fn list_slash_commands_blocking(
         .iter()
         .map(|(dir, source)| discover_skills_in(dir, source))
         .collect();
-    // Commands first, skills after: the menu groups by kind in catalog
-    // order, and per-kind merging keeps a same-named command and skill
-    // from shadowing each other.
-    let mut merged = merge_entries_by_priority(command_sources);
-    merged.extend(merge_entries_by_priority(skill_sources));
-    Ok(merged)
+    // Engine-advertised commands first, then commands, skills after: the
+    // menu groups by kind in catalog order, and per-kind merging keeps a
+    // same-named command and skill from shadowing each other.
+    let advertised = advertised_for(&root);
+    Ok(merge_catalog(command_sources, skill_sources, advertised))
 }
 
 #[tauri::command]
@@ -533,6 +642,16 @@ pub async fn list_slash_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk_entry(name: &str, kind: SlashEntryKind) -> SlashCommandEntry {
+        SlashCommandEntry {
+            name: name.to_string(),
+            description: None,
+            argument_hint: None,
+            source: "workspace".to_string(),
+            kind,
+        }
+    }
     use std::fs;
 
     fn scratch_dir(name: &str) -> PathBuf {
@@ -592,6 +711,57 @@ mod tests {
         ]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].description.as_deref(), Some("workspace"));
+    }
+
+    #[test]
+    fn advertised_cli_commands_lead_the_catalog_without_shadowing_disk_entries() {
+        let merged = merge_catalog(
+            vec![vec![
+                mk_entry("commit", SlashEntryKind::Command),
+                // A user-defined command wins over the engine's same-named one.
+                mk_entry("loop", SlashEntryKind::Command),
+            ]],
+            vec![vec![mk_entry("code-review", SlashEntryKind::Skill)]],
+            vec![
+                "loop".into(),
+                "commit".into(),
+                "superpowers:brainstorming".into(),
+                "/usage".into(),
+                // Case-insensitive duplicate, a blank entry and a name with a
+                // space are dropped.
+                "LOOP".into(),
+                "  ".into(),
+                "bad name".into(),
+            ],
+        );
+        let names: Vec<(&str, SlashEntryKind)> = merged
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.kind))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("superpowers:brainstorming", SlashEntryKind::Cli),
+                ("usage", SlashEntryKind::Cli),
+                ("commit", SlashEntryKind::Command),
+                ("loop", SlashEntryKind::Command),
+                ("code-review", SlashEntryKind::Skill),
+            ]
+        );
+        assert!(merged
+            .iter()
+            .filter(|entry| entry.kind == SlashEntryKind::Cli)
+            .all(|entry| entry.source == "cli" && entry.description.is_none()));
+    }
+
+    #[test]
+    fn advertised_snapshot_matches_the_canonical_workspace_root() {
+        let dir = scratch_dir("advertised");
+        let run_id = format!("run-slash-{}", std::process::id());
+        crate::mcp::register_run(&run_id, dir.to_str().unwrap());
+        record_advertised(&run_id, vec!["loop".into()]);
+        let root = crate::files::canonicalize_lenient(&dir).unwrap();
+        assert_eq!(advertised_for(&root), vec!["loop".to_string()]);
     }
 
     #[test]
