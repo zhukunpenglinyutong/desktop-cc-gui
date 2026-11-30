@@ -614,7 +614,7 @@ export function ConversationFooter({
         {pendingPlan ? (
           <PlanReviewDock />
         ) : pendingQuestion ? (
-          <QuestionDock />
+          <QuestionDock onStop={onStop} />
         ) : (
           <FooterComposer
             active={active}
