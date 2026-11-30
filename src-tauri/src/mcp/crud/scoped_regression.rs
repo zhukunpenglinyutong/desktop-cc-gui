@@ -90,6 +90,228 @@ fn http(name: &str, entry: &str, enabled: bool) -> McpServerInput {
     serde_json::from_value(json!({"name": name, "transport":"http", "url":format!("http://127.0.0.1:1/{entry}"), "enabled":enabled})).unwrap()
 }
 
+fn check_codex_project_cli(home: &Path, work: &Path, expected: Option<&str>) {
+    let Some(mut command) = cli("CCGUI_TEST_CODEX_BIN", home, work) else {
+        return;
+    };
+    let output = command
+        .env("CODEX_HOME", home)
+        .env("CODEX_DISABLE_TELEMETRY", "1")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
+        .args(["mcp", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let servers: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(servers.iter().any(|server| server["name"] == "user_only"));
+    let server = servers.iter().find(|server| server["name"] == "project_only");
+    match expected {
+        Some(expected) => assert!(server.is_some_and(|server| server["transport"].to_string().contains(expected))),
+        None => assert!(server.is_none()),
+    }
+}
+
+fn check_omp_native_loader(home: &Path, agent: &Path, work: &Path) {
+    let (Some(bun), Some(source)) = (
+        std::env::var_os("CCGUI_TEST_OMP_BUN"),
+        std::env::var_os("CCGUI_TEST_OMP_SRC"),
+    ) else {
+        return;
+    };
+    let mut command = Command::new(bun);
+    command.env_clear().current_dir(work);
+    for key in ["SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let output = command
+        .envs(["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
+            .into_iter().map(|key| (key, home)))
+        .env("PI_CODING_AGENT_DIR", agent)
+        .env("CCGUI_TEST_OMP_SRC", source)
+        .args(["--eval", r#"
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import assert from "node:assert/strict";
+const file = relative => pathToFileURL(join(process.env.CCGUI_TEST_OMP_SRC, relative)).href;
+const { readMCPConfigFile } = await import(file("mcp/config-writer.ts"));
+const { validateServerConfig, loadAllMCPConfigs } = await import(file("mcp/config.ts"));
+const user = await readMCPConfigFile(join(process.env.PI_CODING_AGENT_DIR, "mcp.json"));
+const project = await readMCPConfigFile(join(process.cwd(), ".omp", "mcp.json"));
+assert.deepEqual(validateServerConfig("user_only", user.mcpServers.user_only), []);
+assert.deepEqual(validateServerConfig("project_only", project.mcpServers.project_only), []);
+assert.equal(user.mcpServers.user_only.type, "sse");
+assert.equal(project.mcpServers.project_only.cwd, process.cwd());
+const { configs } = await loadAllMCPConfigs(process.cwd());
+assert.deepEqual(Object.keys(configs), ["sibling"]);
+"#])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn codex_project_crud_through_desktop_commands_keeps_user_config() {
+    let _guard = crate::paths::HOME_ENV_LOCK.lock();
+    let home = TestHome::new();
+    let work = home.path.join("workspace");
+    let work_arg = workspace(&work);
+    let config = work.join(".codex").join("config.toml");
+    let user = home.path.join("config.toml");
+    let work_key = serde_json::to_string(&work_arg).unwrap();
+    let original = format!("# user config\n[projects.{work_key}]\ntrust_level = 'trusted'\n[mcp_servers.user_only]\ncommand = 'unchanged'\n");
+    std::fs::write(&user, &original).unwrap();
+
+    let sources = config::engine_source_infos("codex", Some(&work_arg));
+    assert_eq!(sources.len(), 2);
+    assert!(sources.iter().all(|source| source.creatable && source.crud_reason_code.is_none()));
+
+    let app = desktop(&home.path, &[&work]);
+    let view = tauri::WebviewWindowBuilder::new(&app, "mcp", Default::default()).build().unwrap();
+    let created = invoke(&view, "mcp_create_entry", json!({
+        "source": "codex_project", "workspace": &work_arg,
+        "entry": http("project_only", "project", false),
+    })).unwrap();
+    assert_eq!(created["id"], "codex_project:project_only");
+    assert_eq!(created["workspaceFile"], true);
+    assert_eq!(created["updatable"], true);
+    assert_eq!(created["deletable"], true);
+    assert!(config.is_file());
+    check_codex_project_cli(&home.path, &work, Some("http://127.0.0.1:1/project"));
+
+    let mut read = json!({"workspace": &work_arg, "entryId": created["id"], "version": created["version"]});
+    let consent = invoke(&view, "mcp_get_raw_entry", read.clone()).unwrap_err();
+    assert_eq!(consent["code"], "consent_required");
+    read["confirmedPath"] = consent["message"].clone();
+    let body = invoke(&view, "mcp_get_raw_entry", read).unwrap();
+    assert_eq!(body["url"], "http://127.0.0.1:1/project");
+
+    let updated = invoke(&view, "mcp_update_entry", json!({
+        "workspace": &work_arg, "entryId": created["id"], "version": created["version"],
+        "entry": local("project_only", true),
+    })).unwrap();
+    assert_eq!(updated["transport"], "stdio");
+    assert_eq!(updated["enabled"], false);
+    let doc = std::fs::read_to_string(&config).unwrap().parse::<DocumentMut>().unwrap();
+    assert_eq!(doc["mcp_servers"]["project_only"]["command"].as_str(), Some("node"));
+    check_codex_project_cli(&home.path, &work, Some("node"));
+    invoke(&view, "mcp_delete_entry", json!({
+        "workspace": &work_arg, "entryId": updated["id"], "version": updated["version"],
+    })).unwrap();
+    assert!(config::read_codex_toml(&config, "codex_project").unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), original);
+    check_codex_project_cli(&home.path, &work, None);
+}
+
+#[test]
+fn codex_same_name_transport_conflicts_leave_both_files_untouched() {
+    let _guard = crate::paths::HOME_ENV_LOCK.lock();
+    let home = TestHome::new();
+    let work = home.path.join("workspace");
+    let work_arg = workspace(&work);
+    let project = work.join(".codex").join("config.toml");
+    let user = home.path.join("config.toml");
+    let original_user = "[mcp_servers.shared]\ncommand = 'user-command'\n";
+    std::fs::write(&user, original_user).unwrap();
+    let incompatible = http("shared", "remote", false);
+    let failed_create = create(SOURCE_CODEX_PROJECT, &incompatible, Some(&work_arg)).unwrap_err();
+    assert_eq!(failed_create.message, "codex_scope_transport");
+    assert!(!project.exists());
+
+    let entry = create(SOURCE_CODEX_PROJECT, &local("shared", false), Some(&work_arg)).unwrap();
+    let original_project = std::fs::read(&project).unwrap();
+    for error in [
+        update(&entry.id, &incompatible, &entry.version, Some(&work_arg)).unwrap_err(),
+        update("codex_user:shared", &incompatible, &hash(&user), Some(&work_arg)).unwrap_err(),
+    ] {
+        assert_eq!(error.code, "readonly");
+        assert_eq!(error.message, "codex_scope_transport");
+    }
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), original_user);
+    assert_eq!(std::fs::read(&project).unwrap(), original_project);
+}
+
+#[test]
+fn omp_native_crud_keeps_entries_and_overrides_in_their_files() {
+    let _guard = crate::paths::HOME_ENV_LOCK.lock();
+    let mut home = TestHome::new();
+    let agent = home.path.join("agent");
+    home.set("PI_CODING_AGENT_DIR", Some(agent.as_os_str()));
+    home.set("OMP_CODING_AGENT_DIR", None);
+    home.set("OMP_PROFILE", None);
+    home.set("PI_PROFILE", None);
+    std::fs::create_dir(&agent).unwrap();
+    let user = agent.join("mcp.json");
+    let user_original = json!({
+        "mcpServers": { "sibling": { "type": "stdio", "command": "other" } },
+        "disabledServers": ["project_only"], "enabledServers": ["other_entry"],
+        "extra": {"keep": true},
+    });
+    std::fs::write(&user, user_original.to_string()).unwrap();
+    let work = home.path.join("workspace");
+    let work_arg = workspace(&work);
+    let project = work.join(".omp").join("mcp.json");
+    let app = desktop(&home.path, &[&work]);
+    let view = tauri::WebviewWindowBuilder::new(&app, "mcp", Default::default()).build().unwrap();
+
+    let infos = sources::engine_source_infos("omp", Some(&work_arg));
+    assert_eq!(infos.len(), 2);
+    assert!(infos.iter().all(|info| info.creatable && info.updatable && info.deletable));
+    let mut remote = http("user_only", "omp-user", false);
+    remote.transport = "sse".to_owned();
+    let created = invoke(&view, "mcp_create_entry", json!({"source": "omp_user", "entry": remote})).unwrap();
+    assert_eq!(raw_json(&user)["mcpServers"]["user_only"]["type"], "sse");
+    let user_before_project = std::fs::read(&user).unwrap();
+    let mut project_input = local("project_only", true);
+    project_input.cwd = work_arg.clone();
+    let project_entry = invoke(&view, "mcp_create_entry", json!({
+        "source": "omp_project", "workspace": &work_arg, "entry": project_input,
+    })).unwrap();
+    assert_eq!(project_entry["enabled"], false);
+    assert_eq!(project_entry["writable"], false);
+    assert_eq!(project_entry["updatable"], true);
+    assert_eq!(raw_json(&project)["mcpServers"]["project_only"]["cwd"], work_arg);
+    assert_eq!(std::fs::read(&user).unwrap(), user_before_project);
+    check_omp_native_loader(&home.path, &agent, &work);
+
+    let mut read = json!({"entryId": created["id"], "version": created["version"]});
+    let consent = invoke(&view, "mcp_get_raw_entry", read.clone()).unwrap_err();
+    assert_eq!(consent["code"], "consent_required");
+    read["confirmedPath"] = consent["message"].clone();
+    assert_eq!(invoke(&view, "mcp_get_raw_entry", read).unwrap()["transport"], "sse");
+    let updated = invoke(&view, "mcp_update_entry", json!({
+        "entryId": created["id"], "version": created["version"], "entry": local("user_only", true),
+    })).unwrap();
+    let written = raw_json(&user);
+    assert_eq!(written["mcpServers"]["user_only"]["type"], "stdio");
+    assert_eq!(written["mcpServers"]["user_only"]["enabled"], false);
+    assert!(written["mcpServers"]["user_only"].get("url").is_none());
+    invoke(&view, "mcp_delete_entry", json!({"entryId": updated["id"], "version": updated["version"]})).unwrap();
+    assert_eq!(raw_json(&user), user_original);
+    assert_eq!(raw_json(&project)["mcpServers"]["project_only"]["cwd"], work_arg);
+}
+
+#[test]
+fn omp_uses_the_active_profile_instead_of_the_default_agent_directory() {
+    let _guard = crate::paths::HOME_ENV_LOCK.lock();
+    let mut home = TestHome::new();
+    let root = home.path.clone();
+    let default_agent = root.join("default-agent");
+    home.set("HOME", Some(root.as_os_str()));
+    home.set("PI_CONFIG_DIR", Some(OsStr::new("omp-config")));
+    home.set("PI_CODING_AGENT_DIR", Some(default_agent.as_os_str()));
+    home.set("PI_PROFILE", Some(OsStr::new("legacy-profile")));
+    home.set("OMP_PROFILE", Some(OsStr::new("team-1")));
+    let expected = root.join("omp-config").join("profiles").join("team-1").join("agent").join("mcp.json");
+    let entry = create(SOURCE_OMP_USER, &local("example", false), None).unwrap();
+    assert_eq!(Path::new(&entry.path), expected);
+    assert!(!default_agent.exists());
+    home.set("OMP_PROFILE", Some(OsStr::new("default")));
+    assert_eq!(sources::candidate_paths(SOURCE_OMP_USER, None), [default_agent.join("mcp.json")]);
+}
+
 #[test]
 fn claude_desktop_commands_do_not_cross_scopes_or_require_workspace_for_user() {
     let _guard = crate::paths::HOME_ENV_LOCK.lock();
@@ -429,6 +651,19 @@ fn project_toggles_reject_config_directories_linked_outside_workspace() {
         let error = result.unwrap_err();
         assert_eq!(error.code, "readonly", "{entry_id}");
         assert_eq!(error.message, "unsafe_workspace_file", "{entry_id}");
+        if directory != ".claude" {
+            let (source, name) = entry_id.split_once(':').unwrap();
+            let input = local(name, true);
+            for error in [
+                create(source, &input, Some(&work_arg)).unwrap_err(),
+                update(entry_id, &input, &version, Some(&work_arg)).unwrap_err(),
+                delete(entry_id, &version, Some(&work_arg)).unwrap_err(),
+            ] {
+                assert_eq!(error.code, "readonly");
+                assert_eq!(error.message, "unsafe_workspace_file");
+            }
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+        }
     }
     assert_eq!(std::fs::read_to_string(claude_manifest).unwrap(), manifest);
 }

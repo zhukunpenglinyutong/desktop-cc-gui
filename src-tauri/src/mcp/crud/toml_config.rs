@@ -161,6 +161,19 @@ pub(super) fn read(raw: &str, name: &str) -> Result<McpServerInput, McpError> {
     read_form(name, server_table(&parse_config(raw)?, name)?)
 }
 
+pub(super) fn has_opposite_transport_fields(
+    raw: &str,
+    name: &str,
+    transport: &str,
+) -> Result<bool, McpError> {
+    let doc = parse_config(raw)?;
+    let Ok(table) = server_table(&doc, name) else {
+        return Ok(false);
+    };
+    let fields = if transport == "stdio" { HTTP_FIELDS } else { STDIO_FIELDS };
+    Ok(fields.iter().any(|field| table.contains_key(field)))
+}
+
 pub(super) fn create(
     raw: &str,
     name: &str,

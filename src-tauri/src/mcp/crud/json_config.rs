@@ -109,6 +109,11 @@ fn read_form(adapter: Adapter, name: &str, entry: &Object) -> Result<McpServerIn
         (true, "remote") | (false, "http") => "http",
         (false, "sse") => "sse",
         (false, "") if entry.contains_key("command") && !entry.contains_key("url") => "stdio",
+        (false, "")
+            if adapter == Adapter::Omp && entry.contains_key("url") && !entry.contains_key("command") =>
+        {
+            "http"
+        }
         _ => return Err(form_field_error("type")),
     };
     let (command, args) = if opencode && transport == "stdio" {
@@ -123,11 +128,15 @@ fn read_form(adapter: Adapter, name: &str, entry: &Object) -> Result<McpServerIn
         transport: transport.to_owned(),
         command,
         args,
-        cwd: String::new(),
+        cwd: if adapter == Adapter::Omp {
+            string(entry, "cwd")?
+        } else {
+            String::new()
+        },
         env: pairs(entry, if opencode { "environment" } else { "env" })?,
         url: string(entry, "url")?,
         headers: pairs(entry, "headers")?,
-        enabled: !opencode
+        enabled: adapter == Adapter::Claude
             || entry
                 .get("enabled")
                 .and_then(Value::as_bool)
@@ -171,6 +180,16 @@ fn apply_form(
         };
         for key in fields {
             entry.remove(*key);
+        }
+        if adapter == Adapter::Omp {
+            let fields = if local {
+                ["auth", "headerPolicy"]
+            } else {
+                ["envPolicy", "envLiteralKeys"]
+            };
+            for key in fields {
+                entry.remove(key);
+            }
         }
     }
     let previous = previous.filter(|_| !transport_changed);
@@ -217,6 +236,13 @@ fn apply_form(
                 json_pairs(&input.env),
             );
         }
+        if adapter == Adapter::Omp && previous.is_none_or(|old| old.cwd != input.cwd) {
+            set(
+                entry,
+                "cwd",
+                (!input.cwd.is_empty()).then(|| Value::String(input.cwd.clone())),
+            );
+        }
     } else {
         if previous.is_none_or(|old| old.url != input.url) {
             entry.insert("url".to_owned(), Value::String(input.url.clone()));
@@ -253,7 +279,7 @@ pub(super) fn create(
     }
     let mut entry = Object::new();
     apply_form(target.adapter, &mut entry, input, None);
-    if target.adapter == Adapter::OpenCode {
+    if matches!(target.adapter, Adapter::OpenCode | Adapter::Omp) {
         entry.insert("enabled".to_owned(), Value::Bool(input.enabled));
     }
     entries.insert(name.to_owned(), Value::Object(entry));

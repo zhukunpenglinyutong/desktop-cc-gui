@@ -29,11 +29,14 @@ pub(super) const SOURCE_CLAUDE_LOCAL: &str = "claude_local";
 pub(super) const SOURCE_CLAUDE_PROJECT: &str = "claude_project";
 pub(super) const SOURCE_CODEX_USER: &str = "codex_user";
 pub(super) const SOURCE_CODEX_PROJECT: &str = "codex_project";
+pub(super) const SOURCE_OMP_USER: &str = "omp_user";
+pub(super) const SOURCE_OMP_PROJECT: &str = "omp_project";
 
 pub(super) fn entry_name_for_source<'a>(source: &str, name: &'a str) -> &'a str {
     match source {
         SOURCE_CODEX_USER | SOURCE_CODEX_PROJECT | SOURCE_CLAUDE_USER | SOURCE_CLAUDE_LOCAL
-        | SOURCE_CLAUDE_PROJECT | "opencode_user" | "opencode_project" | "grok_user" => name,
+        | SOURCE_CLAUDE_PROJECT | SOURCE_OMP_USER | SOURCE_OMP_PROJECT | "opencode_user"
+        | "opencode_project" | "grok_user" => name,
         _ => name.trim(),
     }
 }
@@ -509,14 +512,51 @@ fn kimi_home() -> PathBuf {
 fn grok_home() -> PathBuf {
     crate::engine::engine_home(Some("GROK_HOME"), ".grok")
 }
+fn omp_profile_name() -> Option<String> {
+    let selected = std::env::var("OMP_PROFILE")
+        .or_else(|_| std::env::var("PI_PROFILE"))
+        .ok()?;
+    let name = selected.trim();
+    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let valid_name = name != "default"
+        && !name.ends_with('.')
+        && name.len() <= 64
+        && name.bytes().next().is_some_and(alphanumeric)
+        && name.bytes().all(|byte| alphanumeric(byte) || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid_name {
+        return None;
+    }
+    let stem = name.split('.').next()?;
+    let reserved = matches!(stem, "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    (!reserved).then(|| name.to_owned())
+}
+
 /// OMP 的 agent 目录（用户级 mcp.json 就在其下）。
-fn omp_agent_dir() -> PathBuf {
-    for key in ["OMP_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"] {
-        if let Some(dir) = std::env::var_os(key).filter(|value| !value.is_empty()) {
-            return PathBuf::from(dir);
+fn omp_agent_dir() -> Option<PathBuf> {
+    let profile = omp_profile_name();
+    if profile.is_none() {
+        for key in ["PI_CODING_AGENT_DIR", "OMP_CODING_AGENT_DIR"] {
+            if let Some(dir) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+                return Some(PathBuf::from(dir));
+            }
         }
     }
-    crate::engine::engine_home(None, ".omp").join("agent")
+    let config = std::env::var_os("PI_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(".omp"), PathBuf::from);
+    if config.has_root()
+        || matches!(config.components().next(), Some(std::path::Component::Prefix(_)))
+    {
+        return None;
+    }
+    let root = crate::paths::home_dir().join(config);
+    Some(match profile {
+        Some(profile) => root.join("profiles").join(profile).join("agent"),
+        None => root.join("agent"),
+    })
 }
 fn opencode_home() -> PathBuf {
     crate::engine::engine_home(Some("XDG_CONFIG_HOME"), ".config").join("opencode")
@@ -560,8 +600,11 @@ pub(super) fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf>
         "grok_project" => workspace_path
             .map(|path| vec![path.join(".grok").join("config.toml")])
             .unwrap_or_default(),
-        "omp_user" => vec![omp_agent_dir().join("mcp.json")],
-        "omp_project" => workspace_path
+        SOURCE_OMP_USER => omp_agent_dir()
+            .into_iter()
+            .map(|dir| dir.join("mcp.json"))
+            .collect(),
+        SOURCE_OMP_PROJECT => workspace_path
             .map(|path| vec![path.join(".omp").join("mcp.json")])
             .unwrap_or_default(),
         "opencode_user" => join_all(opencode_home(), &["opencode.json", "opencode.jsonc"]),

@@ -1,7 +1,7 @@
 use super::config::{self, read_text};
 use super::sources::{
     self, write::verify_version, SOURCE_CLAUDE_LOCAL, SOURCE_CLAUDE_PROJECT, SOURCE_CLAUDE_USER,
-    SOURCE_CODEX_USER,
+    SOURCE_CODEX_PROJECT, SOURCE_CODEX_USER, SOURCE_OMP_PROJECT, SOURCE_OMP_USER,
 };
 use super::write_target::{opencode_file, workspace_config_file};
 use super::{McpConfigEntry, McpCrudForm, McpError, McpServerInput, McpSourceInfo, WRITE_LOCK};
@@ -15,6 +15,7 @@ mod toml_config;
 enum Adapter {
     Claude,
     Codex,
+    Omp,
     OpenCode,
 }
 
@@ -28,20 +29,27 @@ struct Target<'a> {
 
 fn adapter_form(adapter: Adapter) -> McpCrudForm {
     McpCrudForm {
-        transports: if adapter == Adapter::Claude {
+        transports: if matches!(adapter, Adapter::Claude | Adapter::Omp) {
             &["stdio", "http", "sse"]
         } else {
             &["stdio", "http"]
         },
         enabled_on_create: adapter != Adapter::Claude,
-        working_directory: adapter == Adapter::Codex,
+        working_directory: matches!(adapter, Adapter::Codex | Adapter::Omp),
     }
 }
 
 fn resolve<'a>(source: &'a str, workspace: Option<&'a str>) -> Result<Target<'a>, &'static str> {
-    let workspace_file = matches!(source, SOURCE_CLAUDE_PROJECT | "opencode_project");
+    let workspace_file = matches!(
+        source,
+        SOURCE_CLAUDE_PROJECT | SOURCE_CODEX_PROJECT | SOURCE_OMP_PROJECT | "opencode_project"
+    );
     let (adapter, path) = match source {
         SOURCE_CODEX_USER => (Adapter::Codex, config::codex_user_config_path()),
+        SOURCE_CODEX_PROJECT => (
+            Adapter::Codex,
+            config::codex_project_config_path(Path::new(workspace.ok_or("workspace_required")?)),
+        ),
         SOURCE_CLAUDE_USER => (Adapter::Claude, config::claude_user_config_path()),
         SOURCE_CLAUDE_LOCAL => {
             workspace.ok_or("workspace_required")?;
@@ -51,10 +59,21 @@ fn resolve<'a>(source: &'a str, workspace: Option<&'a str>) -> Result<Target<'a>
             Adapter::Claude,
             config::claude_project_config_path(Path::new(workspace.ok_or("workspace_required")?)),
         ),
+        SOURCE_OMP_USER | SOURCE_OMP_PROJECT => {
+            if workspace_file && workspace.is_none() {
+                return Err("workspace_required");
+            }
+            let path = sources::candidate_paths(source, workspace)
+                .into_iter()
+                .next()
+                .filter(|path| path.is_absolute())
+                .ok_or("omp_config_path")?;
+            (Adapter::Omp, path)
+        }
         "opencode_user" | "opencode_project" => (Adapter::OpenCode, opencode_file(source, workspace)?),
         _ => return Err("unverified"),
     };
-    let path = if source == SOURCE_CLAUDE_PROJECT {
+    let path = if workspace_file && adapter != Adapter::OpenCode {
         workspace_config_file(&path, Path::new(workspace.ok_or("workspace_required")?))?
     } else {
         path
@@ -173,6 +192,25 @@ fn load_optional(path: &Path) -> Result<Option<String>, McpError> {
 }
 
 impl Target<'_> {
+    fn check_codex_scope_transport(&self, name: &str, transport: &str) -> Result<(), McpError> {
+        let counterpart = match self.source {
+            SOURCE_CODEX_PROJECT => Some(config::codex_user_config_path()),
+            SOURCE_CODEX_USER => self.workspace.and_then(|workspace| {
+                let root = Path::new(workspace);
+                workspace_config_file(&config::codex_project_config_path(root), root).ok()
+            }),
+            _ => None,
+        };
+        if let Some(counterpart) = counterpart {
+            if let Some(raw) = load_optional(&counterpart)? {
+                if toml_config::has_opposite_transport_fields(&raw, name, transport)? {
+                    return Err(McpError::new("readonly", "codex_scope_transport"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn save(&self, before: Option<&str>, updated: &str) -> Result<(), McpError> {
         let resolved = resolve_target(self.source, self.workspace)?;
         if resolved.path != self.path || load_optional(&self.path)?.as_deref() != before {
@@ -205,7 +243,7 @@ impl Target<'_> {
 
     fn entries(&self) -> Result<Vec<McpConfigEntry>, McpError> {
         match self.source {
-            SOURCE_CODEX_USER => config::read_codex_toml(&self.path, self.source),
+            SOURCE_CODEX_USER | SOURCE_CODEX_PROJECT => config::read_codex_toml(&self.path, self.source),
             SOURCE_CLAUDE_USER | SOURCE_CLAUDE_LOCAL => {
                 config::read_claude_json(&self.path, self.workspace)
             }
@@ -218,7 +256,13 @@ impl Target<'_> {
                     .iter()
                     .find(|source| source.id == self.source)
                     .ok_or_else(|| McpError::invalid("unknown MCP source"))?;
-                sources::read::read_json_source(source, &self.path)
+                let mut entries = sources::read::read_json_source(source, &self.path)?;
+                if self.adapter == Adapter::Omp {
+                    if let Some(user_path) = sources::candidate_paths(SOURCE_OMP_USER, None).first() {
+                        sources::apply_omp_server_lists(&mut entries, user_path);
+                    }
+                }
+                Ok(entries)
             }
         }
     }
@@ -294,6 +338,7 @@ pub(super) fn create(
         Adapter::Codex => toml_config::create(raw.as_deref().unwrap_or_default(), name, input)?,
         _ => json_config::create(&target, raw.as_deref().unwrap_or("{}"), name, input)?,
     };
+    target.check_codex_scope_transport(name, &input.transport)?;
     target.save(raw.as_deref(), &updated)?;
     target.reread(name)
 }
@@ -316,6 +361,7 @@ pub(super) fn update(
         Adapter::Codex => toml_config::update(&raw, name, input)?,
         _ => json_config::update(&target, &raw, name, input)?,
     };
+    target.check_codex_scope_transport(name, &input.transport)?;
     target.save(Some(&raw), &updated)?;
     target.reread(name)
 }

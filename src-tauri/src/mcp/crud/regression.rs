@@ -276,10 +276,8 @@ fn other_sources_reject_every_crud_operation() {
         "codebuddy_user",
         "agy_user",
         "dsh_profile",
-        "omp_user",
         "grok_user",
         "grok_project",
-        "codex_project",
         "other",
     ] {
         let entry_id = format!("{source}:example");

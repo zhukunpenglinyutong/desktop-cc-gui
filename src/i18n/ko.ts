@@ -2415,7 +2415,7 @@ export const ko: Messages = {
       claude_local: "작업공간 로컬",
       claude_project: "프로젝트 .mcp.json",
       codex_user: "사용자 설정",
-      codex_project: "프로젝트 설정",
+      codex_project: "프로젝트 설정 (신뢰하는 작업 공간에서만 적용)",
       kimi_user: "사용자 mcp.json",
       kimi_local: "작업공간 .kimi-code/mcp.json",
       kimi_project: "프로젝트 .mcp.json (공유)",
@@ -2458,6 +2458,8 @@ export const ko: Messages = {
       toggle_only: "기존 서버를 활성화하거나 비활성화할 수 있습니다. 추가, 편집 및 삭제는 지원하지 않습니다.",
       workspace_required: "이 소스를 관리하려면 작업 공간을 선택하세요.",
       unsafe_workspace_file: "프로젝트 설정 링크나 작업 공간 외부 경로를 통해서는 서버를 변경할 수 없습니다.",
+      codex_scope_transport: "Codex는 이름이 같은 사용자 설정과 프로젝트 설정을 병합합니다. 이름을 다르게 지정하거나 같은 전송 방식을 사용하세요.",
+      omp_config_path: "OMP 설정의 절대 경로를 확인할 수 없어 이 소스를 변경할 수 없습니다.",
       opencode_override: "OpenCode가 설정 덮어쓰기를 사용합니다. 여기에서 이 소스를 변경할 수 없습니다.",
       opencode_alternate_file: "OpenCode에 JSONC 또는 다른 설정 파일이 있습니다. 이곳에서는 해당 설정을 변경할 수 없습니다."
     },

@@ -268,7 +268,7 @@ describe("McpSection", () => {
         sources: [
           { source: "codex_user", path: "config.toml", exists: true, creatable: true,
             crudForm: { transports: ["stdio", "http"], enabledOnCreate: true, workingDirectory: true } },
-          { source: "codex_project", path: ".codex/config.toml", exists: true, creatable: false, crudReasonCode: "unverified" },
+          { source: "codex_project", path: ".codex/config.toml", exists: true, creatable: false, crudReasonCode: "unsafe_workspace_file" },
         ],
         config: { entries: [codexUser, codexProject], errors: [] },
       }),
@@ -282,7 +282,38 @@ describe("McpSection", () => {
     expect(document.querySelector('li > button[aria-label="删除 user"]')).not.toBeNull();
     expect(document.querySelector('[aria-label="编辑 project"]')).toBeNull();
     expect(document.querySelector('[aria-label="删除 project"]')).toBeNull();
-    expect(document.body.textContent).toContain("支持启用和停用现有服务，暂不支持新增、编辑或删除。");
+    expect(document.body.textContent).toContain("不能通过项目配置的链接或工作区外的路径修改服务。");
+  });
+
+  it.each([
+    ["codex", "codex_user", "codex_project", ".codex/config.toml"],
+    ["omp", "omp_user", "omp_project", ".omp/mcp.json"],
+  ] as const)("offers management for both %s scopes when the backend allows it", async (id, userSource, projectSource, projectPath) => {
+    const userPath = `/home/u/${projectPath}`;
+    const project: McpConfigEntry = {
+      ...claudeProject(), id: `${projectSource}:project`, engine: id, name: "project", source: projectSource,
+      path: projectPath, updatable: true, deletable: true,
+    };
+    const user: McpConfigEntry = {
+      ...project, id: `${userSource}:user`, name: "user", source: userSource, scope: "user",
+      workspaceFile: false, path: userPath,
+    };
+    api.inventory.mockResolvedValue(payload({ engines: [engine(id, {
+      sources: [user, project].map(({ source, path }) => ({
+        source, path, exists: true, creatable: true,
+        crudForm: { transports: ["stdio", "http"], enabledOnCreate: true, workingDirectory: true },
+      })),
+      config: { entries: [user, project], errors: [] },
+    })] }));
+    await renderSection();
+    const createSource = document.querySelector<HTMLSelectElement>('select[aria-label="新增服务"]');
+    expect(Array.from(createSource?.options ?? []).map((option) => option.value)).toEqual(["", userSource, projectSource]);
+    for (const name of ["user", "project"]) {
+      expect(document.querySelector(`[aria-label="编辑 ${name}"]`)).not.toBeNull();
+      expect(document.querySelector(`[aria-label="删除 ${name}"]`)).not.toBeNull();
+    }
+    expect(document.body.textContent).not.toContain("暂不支持新增、编辑或删除");
+    if (id === "codex") expect(document.body.textContent).toContain("仅在受信任的工作区生效");
   });
 
   it("shows an unadapted source without managing or automatically checking its services", async () => {
