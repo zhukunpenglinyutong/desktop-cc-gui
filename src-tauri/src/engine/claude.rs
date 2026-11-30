@@ -126,12 +126,7 @@ impl Engine for ClaudeEngine {
         // every ask as terminal and never mounts AskUserQuestion at all.
         cmd.arg("--permission-prompt-tool");
         cmd.arg("stdio");
-        // Headless -p cannot prompt mid-turn: "manual" maps onto claude's
-        // default mode, where approval-needing tools are denied and the
-        // agent is told to work around them (honest degrade, no fake ask).
-        // Tools pre-approved for this run, emitted as a single --allowedTools
-        // (headless -p cannot prompt mid-turn, so anything not listed here
-        // gets denied outright).
+        // Explicit tool allowlists are applied before any host approval prompt.
         let mut preapproved: Vec<&str> = Vec::new();
         if req.no_tools {
             // 纯文本轮次（插件介绍翻译）：输入是不可信的第三方文本，模型手里

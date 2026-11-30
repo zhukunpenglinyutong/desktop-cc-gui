@@ -410,29 +410,47 @@ impl TurnCore {
         request_id: &str,
         decision: Option<bool>,
     ) -> Result<(), String> {
-        let entry = self.registry.get(&self.run_id)
+        let entry = self
+            .registry
+            .get(&self.run_id)
             .ok_or_else(|| "tool permission request has ended".to_string())?;
-        let pending = entry.questions.lock()
+        let pending = entry
+            .questions
+            .lock()
             .map_err(|_| "question state is poisoned".to_string())?
-            .get(request_id).cloned()
+            .get(request_id)
+            .cloned()
             .ok_or_else(|| "tool permission request is no longer pending".to_string())?;
-        let input = pending.get("claudePermission")
+        let input = pending
+            .get("claudePermission")
             .ok_or_else(|| "request is not a tool permission".to_string())?;
         let line = super::claude::tool_permission_response(
             request_id,
             (decision == Some(true)).then_some(input),
         );
-        self.registry.write_line(&self.run_id, line.to_string()).await?;
+        self.registry
+            .write_line(&self.run_id, line.to_string())
+            .await?;
         if let Ok(mut questions) = entry.questions.lock() {
             questions.remove(request_id);
         }
         state.permission_deadlines.remove(request_id);
         if decision == Some(false) {
-            if let Some(id) = pending["toolUseId"].as_str().filter(|id| !id.trim().is_empty()) {
+            if let Some(id) = pending["toolUseId"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+            {
                 state.resolved_denials.insert(id.to_string());
             }
         }
         if let Some(allow) = decision {
+            super::activity::observe(
+                &self.run_id,
+                &self.engine_id,
+                &EngineEvent::QuestionSettled {
+                    request_id: request_id.to_string(),
+                },
+            );
             state.push(
                 &self.sink,
                 &self.run_id,
@@ -444,9 +462,12 @@ impl TurnCore {
                 }),
             );
         } else {
-            self.dispatch_event(state, EngineEvent::QuestionSettled {
-                request_id: request_id.to_string(),
-            });
+            self.dispatch_event(
+                state,
+                EngineEvent::QuestionSettled {
+                    request_id: request_id.to_string(),
+                },
+            );
         }
         Ok(())
     }
@@ -470,14 +491,19 @@ impl TurnCore {
         if matches!(event, EngineEvent::Done { .. } | EngineEvent::Error(_))
             && !state.permission_deadlines.is_empty()
         {
-            let expired = self.registry.get(&self.run_id).map_or_else(Vec::new, |entry| {
-                let Ok(mut questions) = entry.questions.lock() else {
-                    return Vec::new();
-                };
-                state.permission_deadlines.drain()
-                    .filter_map(|(id, _)| questions.remove(&id).map(|_| id))
-                    .collect()
-            });
+            let expired = self
+                .registry
+                .get(&self.run_id)
+                .map_or_else(Vec::new, |entry| {
+                    let Ok(mut questions) = entry.questions.lock() else {
+                        return Vec::new();
+                    };
+                    state
+                        .permission_deadlines
+                        .drain()
+                        .filter_map(|(id, _)| questions.remove(&id).map(|_| id))
+                        .collect()
+                });
             for request_id in expired {
                 self.dispatch_event(state, EngineEvent::QuestionSettled { request_id });
             }
@@ -676,7 +702,10 @@ impl TurnCore {
                 message,
                 tool_use_id,
             } => {
-                if tool_use_id.as_ref().is_some_and(|id| state.resolved_denials.contains(id)) {
+                if tool_use_id
+                    .as_ref()
+                    .is_some_and(|id| state.resolved_denials.contains(id))
+                {
                     return;
                 }
                 // Not terminal either: the CLI works around the denial and
@@ -857,6 +886,8 @@ impl TurnCore {
             } => {
                 if self.engine_id == "claude"
                     && self.sink.is_chat()
+                    && !state.awaiting_followup
+                    && tool_name != "ExitPlanMode"
                     && !tool_name.trim().is_empty()
                     && input.is_object()
                 {
@@ -878,6 +909,11 @@ impl TurnCore {
                                 tokio::time::Instant::now() + TOOL_PERMISSION_TIMEOUT,
                             );
                             state.gen_end();
+                            super::activity::tool_permission_requested(
+                                &self.run_id,
+                                &self.engine_id,
+                                &request_id,
+                            );
                             state.push(
                                 &self.sink,
                                 &self.run_id,
@@ -1387,7 +1423,9 @@ pub(crate) async fn run_process_reader(
         None
     };
     'read: loop {
-        let deadline = state.permission_deadlines.iter()
+        let deadline = state
+            .permission_deadlines
+            .iter()
             .min_by_key(|(_, deadline)| **deadline)
             .map(|(id, deadline)| (id.clone(), *deadline));
         let read = tokio::select! {
@@ -1487,6 +1525,24 @@ pub(crate) async fn run_process_reader(
                     } = &mut event
                     {
                         *usage = tail.with_window(usage);
+                    }
+                }
+            }
+            // A parked Claude turn keeps stdin alive for its background tasks.
+            // Finish their pending callbacks before publishing the visible Done.
+            if matches!(event, EngineEvent::Done { .. })
+                && !child_exited
+                && state.pending_background_tasks > 0
+                && ctx.core.followup.is_some()
+            {
+                while let Some(request_id) = state.permission_deadlines.keys().next().cloned() {
+                    if let Err(error) = ctx
+                        .core
+                        .resolve_tool_permission(&mut state, &request_id, None)
+                        .await
+                    {
+                        ctx.dispatch_event(&mut state, EngineEvent::Error(error));
+                        break 'read;
                     }
                 }
             }

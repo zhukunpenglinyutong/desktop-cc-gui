@@ -17,9 +17,8 @@ function usePendingQuestionQueue() {
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i];
       if (m.role !== "question" || m.question?.status !== "pending") continue;
-      if (!m.question.permission) return { message: m, count: 0 };
       let message = m;
-      let count = 1;
+      let count = m.question.permission ? 1 : 0;
       for (let j = i - 1; j >= 0; j--) {
         const candidate = messages[j];
         if (candidate.question?.permission && candidate.question.status === "pending" &&
@@ -44,7 +43,7 @@ export function usePendingQuestion() {
  * control protocol: it covers the input box instead of pushing chat content
  * around, and the only exits are answering, the free-form input, or ignore.
  */
-export function QuestionDock() {
+export function QuestionDock({ onStop }: { onStop?: () => void } = {}) {
   const pending = usePendingQuestionQueue();
   const { t } = useTranslation();
   const wide = useChatStore((s) => s.wideLayout);
@@ -58,6 +57,12 @@ export function QuestionDock() {
           </div>
         )}
         <QuestionCard message={pending.message} />
+        {pending.count > 0 && onStop && (
+          <button type="button" onClick={onStop}
+            className="mt-2 rounded-md px-2.5 py-1 text-caption-1-medium text-text-secondary hover:bg-background-tertiary-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-border-focus-ring active:opacity-80">
+            {t("chat.stop")}
+          </button>
+        )}
       </div>
     </div>
   );

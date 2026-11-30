@@ -340,15 +340,16 @@ function ToolPermissionCard({ message }: { message: Message }) {
         {t("chat.grantTitleAction")} · <bdi>{permission.toolName}</bdi>
       </div>
       <pre dir="ltr" className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-background-tertiary-default p-2 text-caption-1-regular text-text-primary">
-        {JSON.stringify(permission.input, null, 2)}
+        {JSON.stringify(permission.input, null, 2)?.replace(/\p{Bidi_Control}/gu, (char) =>
+          `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)}
       </pre>
       <div className="flex justify-end gap-2">
         <button type="button" disabled={submitting} onClick={() => void decide(false)}
-          className="rounded-md bg-background-tertiary-default px-2.5 py-1 text-caption-1-medium text-text-secondary disabled:opacity-50">
+          className="rounded-md bg-background-tertiary-default px-2.5 py-1 text-caption-1-medium text-text-secondary hover:bg-background-tertiary-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-border-focus-ring active:opacity-80 disabled:opacity-50">
           {t("chat.toolPermissionDeny")}
         </button>
         <button type="button" disabled={submitting} onClick={() => void decide(true)}
-          className="rounded-md bg-background-tertiary-default px-2.5 py-1 text-caption-1-medium text-text-primary disabled:opacity-50">
+          className="rounded-md bg-button-primary px-2.5 py-1 text-caption-1-medium text-text-white hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-border-focus-ring active:opacity-80 disabled:opacity-50">
           {t("chat.toolPermissionAllowOnce")}
         </button>
       </div>

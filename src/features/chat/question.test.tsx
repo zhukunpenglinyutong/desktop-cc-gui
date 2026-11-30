@@ -21,6 +21,7 @@ vi.mock("@/lib/ipc", () => ({
     getAppSettings: vi.fn(async () => ({})),
     updateAppSettings: vi.fn(async () => {}),
     answerQuestion: vi.fn(async () => {}),
+    interruptSession: vi.fn(async () => true),
   },
 }));
 vi.mock("@/lib/events", () => ({
@@ -403,6 +404,43 @@ describe("QuestionCard free-form Other", () => {
     expect(container.textContent).not.toContain("pwd");
   });
 
+  it("clears approval details when Stop finishes before the settle event", async () => {
+    handleEngineEvents([{
+      ...questionEvent(),
+      data: { requestId: "stop-1", permission: { toolName: "Bash", input: { command: "pwd" } } },
+    }], deps());
+    act(() => root.render(<QuestionDock onStop={() => void useChatStore.getState().interrupt()} />));
+    await act(async () => buttonByText("停止")!.click());
+    handleEngineEvents([settledEvent("stop-1")], deps());
+    expect(cardRows().at(-1)?.question?.status).toBe("cancelled");
+    expect(cardRows().at(-1)?.question?.permission).toEqual({ toolName: "Bash" });
+    expect(container.textContent).not.toContain("pwd");
+  });
+
+  it("renders directional controls literally in approval parameters", () => {
+    handleEngineEvents([{
+      ...questionEvent(),
+      data: {
+        requestId: "bidi-1",
+        permission: { toolName: "Bash", input: { command: "pwd\u202e.txt" } },
+      },
+    }], deps());
+    act(() => root.render(<QuestionCard message={cardRows().at(-1)!} />));
+    expect(container.querySelector("pre")?.textContent).toContain("pwd\\u202e.txt");
+    expect(container.querySelector("pre")?.textContent).not.toContain("\u202e");
+  });
+
+  it("preserves an ordinary answer when the CLI settles before IPC returns", async () => {
+    handleEngineEvents([questionEvent()], deps());
+    vi.mocked(ipc.answerQuestion).mockImplementationOnce(async () => {
+      handleEngineEvents([settledEvent()], deps());
+    });
+    await useChatStore.getState().respondToQuestion(KEY, cardRows().at(-1)!.seq, {
+      [QUESTION_TEXT]: "A",
+    });
+    expect(cardRows().at(-1)?.question?.status).toBe("answered");
+  });
+
   it("queues same-turn approvals in arrival order and scrubs expired details", () => {
     const permissionEvent = (requestId: string, command: string) => ({
       ...questionEvent(),
@@ -410,7 +448,7 @@ describe("QuestionCard free-form Other", () => {
     });
     act(() => {
       handleEngineEvents([permissionEvent("first", "first command"),
-        permissionEvent("second", "second command")], deps());
+        permissionEvent("second", "second command"), questionEvent("ordinary")], deps());
       root.render(<QuestionDock />);
     });
     expect(container.textContent).toContain("待审批 2 项");
@@ -421,6 +459,8 @@ describe("QuestionCard free-form Other", () => {
     expect(container.textContent).toContain("second command");
     expect(cardRows().find((m) => m.question?.requestId === "first")?.question?.permission)
       .toEqual({ toolName: "Bash" });
+    act(() => handleEngineEvents([settledEvent("second")], deps()));
+    expect(container.textContent).toContain(QUESTION_TEXT);
   });
 
   it("a single-select question offers the free-form input; a multi-select one does not", () => {

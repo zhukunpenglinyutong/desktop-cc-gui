@@ -1,4 +1,4 @@
-import { ipc } from "@/lib/ipc";
+import { ipc, type Message } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
@@ -698,6 +698,21 @@ export function createMessagingActions(
     });
   }
 
+  function cancelPendingQuestions(messages: Message[], runId?: string): Message[] {
+    return messages.map((message) => {
+      const question = message.question;
+      if (question?.status !== "pending" || (runId && question.runId !== runId)) return message;
+      return {
+        ...message,
+        question: {
+          ...question,
+          status: "cancelled",
+          ...(question.permission ? { permission: { toolName: question.permission.toolName } } : {}),
+        },
+      };
+    });
+  }
+
   function settleInterruptedSession(key: string) {
     // Settle locally FIRST: the killed run's done event can arrive while
     // the kill IPCs below are still in flight, and onDone drains the queue
@@ -716,7 +731,7 @@ export function createMessagingActions(
           ...s.bySession,
           [key]: {
             ...cur,
-            messages,
+            messages: cancelPendingQuestions(messages),
             streaming: false,
             interrupted: true,
             turnStartedAt: null,
@@ -759,6 +774,10 @@ export function createMessagingActions(
       const shared = (pending && pending.runId !== runId)
         || [...runRouting].some(([other, route]) => other !== runId && route === key);
       if (!shared) settleInterruptedSession(key);
+      else {
+        const messages = get().bySession[key]?.messages;
+        if (messages) patchSession(set, key, { messages: cancelPendingQuestions(messages, runId) });
+      }
       settleInterruptedRun(key, runId);
       if (!shared) void get().refreshSessionUsage(key);
     } finally {
@@ -937,13 +956,11 @@ export function createMessagingActions(
           question.requestId,
           loop ? { [loop.base]: ASK_OTHER_OPTION } : answers,
         );
-        patchQuestionByRequestId(set, key, question.requestId, (cur) =>
-          cur.status !== "pending" ? cur : {
-            ...cur,
-            status: answers ? ("answered" as const) : ("dismissed" as const),
-            ...(answers ? { answers } : {}),
-          },
-        );
+        patchQuestionByRequestId(set, key, question.requestId, (cur) => ({
+          ...cur,
+          status: answers ? ("answered" as const) : ("dismissed" as const),
+          ...(answers ? { answers } : {}),
+        }));
         // Skipping abandons the round: the CLI settles it as cancelled.
         if (!answers) askLoops.delete(key);
       } catch (error) {
