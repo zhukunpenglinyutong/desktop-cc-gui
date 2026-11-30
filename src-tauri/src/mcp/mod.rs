@@ -43,7 +43,7 @@ pub(crate) fn source_in_workspace(source: &str) -> bool {
     sources::source_spec(source).map_or(true, |spec| spec.scope == "project")
 }
 
-/// 条目 id → 配置里的真实命令/地址（未脱敏）。表单回显与按需启动用这份静态定义。
+/// 条目 id → 配置里的真实命令或地址（未脱敏），供按需启动使用。
 pub(crate) fn probe_target(
     entry_id: &str,
     workspace: Option<&str>,
@@ -68,8 +68,8 @@ fn resolve_target(
     let (source, name) = entry_id
         .split_once(':')
         .ok_or_else(|| McpError::invalid("invalid MCP entry id"))?;
-    let name = name.trim();
-    if name.is_empty() {
+    let name = sources::entry_name_for_source(source, name);
+    if name.trim().is_empty() {
         return Err(McpError::invalid("MCP server name must not be empty"));
     }
     let mut target = config::probe_target(source, name, workspace, env_headers)?;
@@ -124,7 +124,7 @@ impl McpError {
 }
 
 /// 一个配置来源里的服务条目（URL / env / header 已脱敏）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpConfigEntry {
     /// 后端生成的条目标识：`"{source}:{name}"`，前端只回传，不解析。
@@ -177,9 +177,20 @@ pub(crate) struct McpSourceInfo {
     pub(crate) exists: bool,
     /// 该来源能否通过本应用新增服务（create）。
     pub(crate) creatable: bool,
+    pub(crate) updatable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) crud_form: Option<McpCrudForm>,
     /// 不能新增的原因码（UI 按 `mcp.crudReason.<code>` 本地化）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) crud_reason_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpCrudForm {
+    pub(crate) transports: &'static [&'static str],
+    pub(crate) enabled_on_create: bool,
+    pub(crate) working_directory: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -265,12 +276,11 @@ pub(crate) struct McpSetLaunchModeRequest {
 /// 环境变量与请求头用键值对数组表示（保留插入顺序，允许同名键覆盖）。
 /// env / headers 的值是真实的原文；后端按 `is_sensitive_key` 脱敏后
 /// 只在探针/编辑回显里使用，列表/详情仍只带键名。
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpServerInput {
     pub(crate) name: String,
-    /// stdio | http | sse；空字符串视为未声明（兼容历史文件里缺省 stdio 的写法）。
-    #[serde(default)]
+    /// stdio | http | sse
     pub(crate) transport: String,
     #[serde(default)]
     pub(crate) command: String,
@@ -293,7 +303,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpServerKeyValue {
     pub(crate) key: String,
@@ -303,10 +313,8 @@ pub(crate) struct McpServerKeyValue {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpCreateEntryRequest {
-    /// 目标来源（如 `claude_user`、`codex_project`）。不接受任意路径。
     pub(crate) source: String,
     pub(crate) entry: McpServerInput,
-    #[serde(default)]
     pub(crate) workspace: Option<String>,
 }
 
@@ -316,7 +324,6 @@ pub(crate) struct McpUpdateEntryRequest {
     pub(crate) entry_id: String,
     pub(crate) version: String,
     pub(crate) entry: McpServerInput,
-    #[serde(default)]
     pub(crate) workspace: Option<String>,
 }
 
@@ -325,7 +332,6 @@ pub(crate) struct McpUpdateEntryRequest {
 pub(crate) struct McpDeleteEntryRequest {
     pub(crate) entry_id: String,
     pub(crate) version: String,
-    #[serde(default)]
     pub(crate) workspace: Option<String>,
 }
 
@@ -333,7 +339,7 @@ pub(crate) struct McpDeleteEntryRequest {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpGetRawEntryRequest {
     pub(crate) entry_id: String,
-    #[serde(default)]
+    pub(crate) version: String,
     pub(crate) workspace: Option<String>,
 }
 
@@ -385,6 +391,11 @@ pub(crate) async fn mcp_inventory(
         });
         let mut sources = crate::mcp::config::engine_source_infos(engine, workspace.as_deref());
         sources.extend(sources::engine_source_infos(engine, workspace.as_deref()));
+        for entry in &mut section.entries {
+            if let Some(source) = sources.iter().find(|source| source.source == entry.source) {
+                crud::annotate_entry(entry, source);
+            }
+        }
         McpEngineInventory {
             id: engine.to_string(),
             available: available(engine),
@@ -473,7 +484,7 @@ pub(crate) async fn mcp_get_raw_entry(
     request: McpGetRawEntryRequest,
 ) -> Result<McpServerInput, McpError> {
     let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
-    crud::read_raw(&request.entry_id, workspace.as_deref())
+    crud::read_raw(&request.entry_id, &request.version, workspace.as_deref())
 }
 
 /// 新增一个 MCP 服务配置。
@@ -483,7 +494,8 @@ pub(crate) async fn mcp_create_entry(
     request: McpCreateEntryRequest,
 ) -> Result<McpConfigEntry, McpError> {
     let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
-    crud::create(&request.source, &request.entry, workspace.as_deref())
+    let workspaces = grok_config_workspaces(&db, &request.source)?;
+    crud::create(&request.source, &request.entry, workspace.as_deref(), &workspaces)
 }
 
 /// 编辑一个 MCP 服务配置：版本比对 → 原子替换 → 回读实际状态。
@@ -493,12 +505,7 @@ pub(crate) async fn mcp_update_entry(
     request: McpUpdateEntryRequest,
 ) -> Result<McpConfigEntry, McpError> {
     let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
-    crud::update(
-        &request.entry_id,
-        &request.entry,
-        &request.version,
-        workspace.as_deref(),
-    )
+    crud::update(&request.entry_id, &request.entry, &request.version, workspace.as_deref())
 }
 
 /// 删除一个 MCP 服务配置：版本比对 → 原子替换。
@@ -508,11 +515,17 @@ pub(crate) async fn mcp_delete_entry(
     request: McpDeleteEntryRequest,
 ) -> Result<(), McpError> {
     let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
-    crud::delete(
-        &request.entry_id,
-        &request.version,
-        workspace.as_deref(),
-    )
+    let source = request.entry_id.split_once(':').map_or("", |(source, _)| source);
+    let workspaces = grok_config_workspaces(&db, source)?;
+    crud::delete(&request.entry_id, &request.version, workspace.as_deref(), &workspaces)
+}
+
+fn grok_config_workspaces(db: &crate::db::Db, source: &str) -> Result<Vec<String>, McpError> {
+    if source == "grok_user" {
+        db.workspace_paths().map_err(McpError::internal)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 pub(crate) fn now_ms() -> i64 {

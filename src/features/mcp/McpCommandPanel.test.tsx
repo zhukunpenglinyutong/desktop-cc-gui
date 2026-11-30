@@ -173,6 +173,20 @@ describe("McpCommandPanel", () => {
     expect(document.body.textContent).not.toContain("配置清单");
   });
 
+  it("does not show settings-only edit and delete actions", async () => {
+    api.inventory.mockResolvedValue({
+      engines: [engine("codex", {
+        config: { entries: [entry({ writable: true, updatable: true, deletable: true })], errors: [] },
+      })],
+      collectedAt: 1,
+    });
+    openPanel("codex");
+    await renderPanel();
+    expect(document.body.textContent).toContain("alpha");
+    expect(document.body.querySelector('[aria-label="编辑 alpha"]')).toBeNull();
+    expect(document.body.querySelector('[aria-label="删除 alpha"]')).toBeNull();
+  });
+
   it("checks the active engine's servers as soon as the panel opens", async () => {
     api.probe.mockResolvedValue({
       status: "connected",

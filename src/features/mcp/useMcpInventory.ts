@@ -18,6 +18,7 @@ import type {
 
 export interface McpInventoryStore {
   inventory: McpInventory | null;
+  inventoryWorkspace: string | null;
   loading: boolean;
   error: McpHubError | string | null;
   reload: () => Promise<void>;
@@ -27,17 +28,18 @@ export interface McpInventoryStore {
   /** 切换启动方式；同样写完回读，与启用开关共用 pendingId。 */
   setLaunchMode: (entry: McpConfigEntry, mode: McpLaunchMode) => Promise<void>;
   /** 新增服务：成功后回读清单。 */
-  createEntry: (source: McpConfigSource, input: McpServerInput) => Promise<void>;
+  createEntry: (source: McpConfigSource, input: McpServerInput, workspace: string | null) => Promise<void>;
   /** 编辑服务：版本比对写，成功后回读清单。 */
-  updateEntry: (entry: McpConfigEntry, input: McpServerInput) => Promise<void>;
+  updateEntry: (entry: McpConfigEntry, input: McpServerInput, workspace: string | null) => Promise<void>;
   /** 删除服务：版本比对写，成功后回读清单。 */
-  deleteEntry: (entry: McpConfigEntry) => Promise<void>;
+  deleteEntry: (entry: McpConfigEntry, workspace: string | null) => Promise<void>;
   /** Entry id currently being written (only that row is disabled). */
   pendingId: string | null;
 }
 
 export function useMcpInventory(workspacePath: string | null): McpInventoryStore {
   const [inventory, setInventory] = useState<McpInventory | null>(null);
+  const [inventoryWorkspace, setInventoryWorkspace] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<McpHubError | string | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
@@ -61,6 +63,7 @@ export function useMcpInventory(workspacePath: string | null): McpInventoryStore
       const payload = await mcpApi.inventory(workspacePath);
       if (!canCommit()) return;
       setInventory(payload);
+      setInventoryWorkspace(workspacePath);
     } catch (loadError) {
       if (!canCommit()) return;
       setError(loadError instanceof McpHubError ? loadError : String(loadError));
@@ -75,8 +78,8 @@ export function useMcpInventory(workspacePath: string | null): McpInventoryStore
   }, [reload]);
 
   const write = useCallback(
-    async (entry: McpConfigEntry, apply: () => Promise<unknown>) => {
-      setPendingId(entry.id);
+    async (entryId: string, apply: () => Promise<unknown>) => {
+      setPendingId(entryId);
       setError(null);
       try {
         await apply();
@@ -96,36 +99,33 @@ export function useMcpInventory(workspacePath: string | null): McpInventoryStore
   );
   const setEnabled = useCallback(
     (entry: McpConfigEntry, enabled: boolean) =>
-      write(entry, () => mcpApi.setEnabled(entry, enabled, workspacePath)),
+      write(entry.id, () => mcpApi.setEnabled(entry, enabled, workspacePath)),
     [write, workspacePath],
   );
   const setLaunchMode = useCallback(
     (entry: McpConfigEntry, mode: McpLaunchMode) =>
-      write(entry, () => mcpApi.setLaunchMode(entry, mode, workspacePath)),
+      write(entry.id, () => mcpApi.setLaunchMode(entry, mode, workspacePath)),
     [write, workspacePath],
   );
   const createEntry = useCallback(
-    (source: McpConfigSource, input: McpServerInput) =>
-      write(
-        // pendingId 用新建目标 source 占位：create 没有既有条目 id。
-        { id: `__create__:${source}` } as McpConfigEntry,
-        () => mcpApi.createEntry(source, input, workspacePath),
-      ),
-    [write, workspacePath],
+    (source: McpConfigSource, input: McpServerInput, workspace: string | null) =>
+      write(`__create__:${source}`, () => mcpApi.createEntry(source, input, workspace)),
+    [write],
   );
   const updateEntry = useCallback(
-    (entry: McpConfigEntry, input: McpServerInput) =>
-      write(entry, () => mcpApi.updateEntry(entry, input, workspacePath)),
-    [write, workspacePath],
+    (entry: McpConfigEntry, input: McpServerInput, workspace: string | null) =>
+      write(entry.id, () => mcpApi.updateEntry(entry, input, workspace)),
+    [write],
   );
   const deleteEntry = useCallback(
-    (entry: McpConfigEntry) =>
-      write(entry, () => mcpApi.deleteEntry(entry, workspacePath)),
-    [write, workspacePath],
+    (entry: McpConfigEntry, workspace: string | null) =>
+      write(entry.id, () => mcpApi.deleteEntry(entry, workspace)),
+    [write],
   );
 
   return {
     inventory,
+    inventoryWorkspace,
     loading,
     error,
     reload,

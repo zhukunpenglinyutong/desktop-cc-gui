@@ -151,19 +151,31 @@ fn set_grok_user_enabled(
             .ok_or_else(|| McpError::not_found(format!("配置文件中不存在 MCP 服务「{name}」")))?;
         server.insert("enabled", toml_value(enabled));
     }
-    let mut disabled = string_array(&document, "disabled_mcp_servers")?;
-    disabled.retain(|item| item != name);
-    if !enabled {
-        disabled.push(name.to_string());
-    }
-    if disabled.is_empty() {
-        document.remove("disabled_mcp_servers");
-    } else {
-        let mut array = Array::new();
-        for item in disabled {
-            array.push(item);
-        }
-        document.insert("disabled_mcp_servers", toml_value(array));
-    }
+    set_grok_disabled(&mut document, name, !enabled)?;
     crate::settings::atomic_write(path, &document.to_string()).map_err(McpError::internal)
+}
+
+pub(in crate::mcp) fn set_grok_disabled(document: &mut DocumentMut, name: &str, disable: bool) -> Result<(), McpError> {
+    let disabled = string_array(document, "disabled_mcp_servers")?;
+    let key = "disabled_mcp_servers";
+    if disabled.iter().any(|item| item == name) == disable {
+        return Ok(());
+    }
+    if disable {
+        let array = document.as_table_mut().entry(key).or_insert_with(|| toml_value(Array::new()));
+        array.as_array_mut().ok_or_else(|| McpError::format("Invalid disabled_mcp_servers array"))?.push(name);
+    } else {
+        let array = document.get_mut(key).and_then(|item| item.as_array_mut())
+            .ok_or_else(|| McpError::format("Invalid disabled_mcp_servers array"))?;
+        let matching: Vec<_> = array.iter().enumerate().filter_map(|(index, item)| {
+            (item.as_str() == Some(name)).then_some(index)
+        }).collect();
+        for index in matching.into_iter().rev() {
+            array.remove(index);
+        }
+        if array.is_empty() {
+            document.remove(key);
+        }
+    }
+    Ok(())
 }

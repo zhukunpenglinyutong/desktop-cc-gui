@@ -57,8 +57,15 @@ export interface McpSourceInfo {
   exists: boolean;
   /** Can this source accept new servers through the app (create)? */
   creatable?: boolean;
-  /** Localizable reason code (`mcp.crudReason.<code>`) when creatable is false. */
+  crudForm?: McpCrudForm;
+  /** Localizable reason for unavailable configuration operations. */
   crudReasonCode?: string | null;
+}
+
+export interface McpCrudForm {
+  transports: McpServerInput["transport"][];
+  enabledOnCreate: boolean;
+  workingDirectory: boolean;
 }
 
 export interface McpConfigEntry {
@@ -111,8 +118,7 @@ export interface McpServerKeyValue {
 
 export interface McpServerInput {
   name: string;
-  /** stdio | http | sse；空串 = 未声明。 */
-  transport: string;
+  transport: "stdio" | "http" | "sse";
   command: string;
   args: string[];
   cwd: string;

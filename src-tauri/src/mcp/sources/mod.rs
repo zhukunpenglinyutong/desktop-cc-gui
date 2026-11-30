@@ -30,6 +30,14 @@ pub(super) const SOURCE_CLAUDE_PROJECT: &str = "claude_project";
 pub(super) const SOURCE_CODEX_USER: &str = "codex_user";
 pub(super) const SOURCE_CODEX_PROJECT: &str = "codex_project";
 
+pub(super) fn entry_name_for_source<'a>(source: &str, name: &'a str) -> &'a str {
+    match source {
+        SOURCE_CODEX_USER | SOURCE_CODEX_PROJECT | SOURCE_CLAUDE_USER | SOURCE_CLAUDE_LOCAL
+        | SOURCE_CLAUDE_PROJECT | "opencode_user" | "opencode_project" | "grok_user" => name,
+        _ => name.trim(),
+    }
+}
+
 /// 只读原因码：UI 按 `mcp.readonlyReason.<code>` 本地化。
 pub(super) const REASON_UNVERIFIED_WRITE: &str = "unverified_write";
 pub(super) const REASON_SHARED_PROJECT_FILE: &str = "shared_project_file";
@@ -475,14 +483,7 @@ pub(super) fn engine_source_infos(engine: &str, workspace: Option<&str>) -> Vec<
             // 展示实际生效的候选（第一个存在的），否则第一个预期位置。
             let path = first_existing(candidates.clone())
                 .or_else(|| candidates.into_iter().next())?;
-            let (creatable, reason) = super::crud::source_creatable(source.id);
-            Some(McpSourceInfo {
-                source: source.id.to_string(),
-                exists: path.is_file(),
-                path: path.to_string_lossy().into_owned(),
-                creatable,
-                crud_reason_code: reason.map(str::to_string),
-            })
+            Some(super::crud::source_info(source.id, &path, workspace))
         })
         .collect()
 }
@@ -539,7 +540,7 @@ fn join_all(home: PathBuf, names: &[&str]) -> Vec<PathBuf> {
 }
 
 /// 一个来源的候选文件（按优先级；读取时取第一个存在的）。
-fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf> {
+pub(super) fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf> {
     let workspace_path = workspace.map(PathBuf::from);
     match id {
         "kimi_user" => vec![kimi_home().join("mcp.json")],
@@ -599,13 +600,6 @@ fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf> {
 
 fn first_existing(paths: Vec<PathBuf>) -> Option<PathBuf> {
     paths.into_iter().find(|path| path.is_file())
-}
-
-/// 该来源的「生效文件」：第一个已存在的候选，否则第一个预期位置（create
-/// 用来定位尚未创建的首选文件）。未知来源返回 None。
-pub(crate) fn path_for(source_id: &str, workspace: Option<&str>) -> Option<PathBuf> {
-    let candidates = candidate_paths(source_id, workspace);
-    first_existing(candidates.clone()).or_else(|| candidates.into_iter().next())
 }
 
 // ===== 读取 =====

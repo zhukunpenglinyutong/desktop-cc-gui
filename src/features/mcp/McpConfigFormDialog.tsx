@@ -6,7 +6,7 @@
  * 启停不在这张表单里：它是独立的 `mcp_set_enabled` 通道，表单不碰
  * （编辑态后端也会忽略 `enabled`，避免「改个参数」把停用状态重置）。
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Loader2 from "lucide-react/dist/esm/icons/loader-2";
 import Pencil from "lucide-react/dist/esm/icons/pencil";
@@ -15,14 +15,18 @@ import { Button } from "@/components/base/buttons/button";
 import { Input } from "@/components/base/input/input";
 import { ModalShell } from "@/components/dialogs";
 import { mcpApi } from "./api";
+import { ROW_ICON_BUTTON } from "./probe-ui";
 import type {
   McpConfigEntry,
   McpConfigSource,
+  McpCrudForm,
   McpServerInput,
   McpServerKeyValue,
 } from "./types";
 
-type Mode = { kind: "create"; source: McpConfigSource } | { kind: "edit"; entry: McpConfigEntry };
+export type McpConfigFormMode = (
+  { kind: "create"; source: McpConfigSource; path: string } | { kind: "edit"; entry: McpConfigEntry }
+) & { options: McpCrudForm; workspace: string | null };
 
 const EMPTY_INPUT: McpServerInput = {
   name: "",
@@ -45,7 +49,6 @@ function kvToText(kvs: McpServerKeyValue[]): string {
 function textToKv(text: string): McpServerKeyValue[] {
   return text
     .split("\n")
-    .map((line) => line.trimEnd())
     .filter((line) => line.trim().length > 0)
     .map((line) => {
       const eq = line.indexOf("=");
@@ -60,26 +63,45 @@ function argsToText(args: string[]): string {
 }
 
 function textToArgs(text: string): string[] {
-  return text
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+  return text ? text.split("\n") : [];
+}
+
+function kvNeedsRawEditor(items: McpServerKeyValue[]): boolean {
+  return items.some(({ key, value }) => /[=\r\n]/.test(key) || key !== key.trim() || /[\r\n]/.test(value));
+}
+
+function isConfigConflict(error: unknown): boolean {
+  return (error as { code?: unknown } | null | undefined)?.code === "conflict";
+}
+
+function configErrorMessage(error: unknown, t: ReturnType<typeof useTranslation>["t"]): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if ((error as { code?: unknown } | null | undefined)?.code === "readonly") {
+    return t(`mcp.crudReason.${message}`, { defaultValue: message });
+  }
+  return message;
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    return ["http:", "https:"].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
 }
 
 export function McpConfigFormDialog({
   mode,
-  workspacePath,
   onSubmit,
   onClose,
 }: {
-  mode: Mode;
-  workspacePath: string | null;
-  /** 返回 Promise；resolve 后父组件关弹窗并刷新清单。 */
+  mode: McpConfigFormMode;
   onSubmit: (input: McpServerInput) => Promise<void>;
-  onClose: () => void;
+  onClose: (refresh?: boolean) => void;
 }) {
   const { t } = useTranslation();
   const isEdit = mode.kind === "edit";
+  const fieldId = useId();
   const [form, setForm] = useState<McpServerInput>(EMPTY_INPUT);
   const [argsText, setArgsText] = useState("");
   const [envText, setEnvText] = useState("");
@@ -88,6 +110,7 @@ export function McpConfigFormDialog({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [conflict, setConflict] = useState(false);
 
   // 编辑态回显：从文件里读原始值（未脱敏）。失败时表单保持空，错误显示出来。
   useEffect(() => {
@@ -95,7 +118,7 @@ export function McpConfigFormDialog({
     let cancelled = false;
     setLoading(true);
     mcpApi
-      .getRawEntry(mode.entry, workspacePath)
+      .getRawEntry(mode.entry, mode.workspace)
       .then((raw) => {
         if (cancelled) return;
         setForm(raw);
@@ -106,70 +129,86 @@ export function McpConfigFormDialog({
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        setLoadError(error instanceof Error ? error.message : String(error));
+        setConflict(isConfigConflict(error));
+        setLoadError(configErrorMessage(error, t));
         setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [mode, workspacePath]);
+  }, [mode, t]);
 
   const patch = (part: Partial<McpServerInput>) =>
     setForm((value) => ({ ...value, ...part }));
 
-  const isRemote = form.transport === "http" || form.transport === "sse";
+  const isRemote = form.transport !== "stdio";
+  const argsReadOnly = form.args.some((arg) => /[\r\n]/.test(arg));
+  const envReadOnly = kvNeedsRawEditor(form.env);
+  const headersReadOnly = kvNeedsRawEditor(form.headers);
   const validationError = useMemo(() => {
     if (!form.name.trim()) return t("mcp.form.errorName");
-    if (isRemote ? !form.url.trim() : !form.command.trim()) {
-      return isRemote ? t("mcp.form.errorUrl") : t("mcp.form.errorCommand");
-    }
+    if (!isEdit && !/^[a-zA-Z0-9_-]+$/.test(form.name.trim())) return t("mcp.form.nameHint");
+    if (isRemote && !isHttpUrl(form.url)) return t("mcp.form.errorUrl");
+    if (!isRemote && !form.command.trim()) return t("mcp.form.errorCommand");
     return null;
-  }, [form.name, form.command, form.url, isRemote, t]);
+  }, [form.name, form.command, form.url, isEdit, isRemote, t]);
+
+  const close = () => onClose(conflict);
 
   const submit = async () => {
-    if (validationError || submitting) return;
+    if (validationError || loading || loadError || conflict || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
+    const args = argsReadOnly || argsText === argsToText(form.args) ? form.args : textToArgs(argsText);
+    const env = envReadOnly || envText === kvToText(form.env) ? form.env : textToKv(envText);
+    const headers = headersReadOnly || headersText === kvToText(form.headers) ? form.headers : textToKv(headersText);
     const input: McpServerInput = {
       ...form,
-      name: form.name.trim(),
-      args: isRemote ? [] : textToArgs(argsText),
-      // 远程与命令互斥：清掉另一边的残留（编辑远程服务时旧 command 会带回来）。
-      command: isRemote ? "" : form.command.trim(),
+      name: isEdit ? form.name : form.name.trim(),
+      args: isRemote ? [] : args,
+      command: isRemote ? "" : form.command,
       cwd: isRemote ? "" : form.cwd,
-      env: isRemote ? [] : textToKv(envText),
-      url: isRemote ? form.url.trim() : "",
-      headers: isRemote ? textToKv(headersText) : [],
+      env: isRemote ? [] : env,
+      url: isRemote ? form.url : "",
+      headers: isRemote ? headers : [],
     };
     try {
       await onSubmit(input);
       onClose();
     } catch (error: unknown) {
-      setSubmitError(error instanceof Error ? error.message : String(error));
+      setConflict(isEdit && isConfigConflict(error));
+      setSubmitError(configErrorMessage(error, t));
     } finally {
       setSubmitting(false);
     }
   };
 
-  const title = isEdit
-    ? t("mcp.form.titleEdit", { name: mode.kind === "edit" ? mode.entry.name : "" })
+  const title = mode.kind === "edit"
+    ? t("mcp.form.titleEdit", { name: mode.entry.name })
     : t("mcp.form.titleCreate");
+  const source = mode.kind === "edit" ? mode.entry.source : mode.source;
+  const path = mode.kind === "edit" ? mode.entry.path : mode.path;
 
   return (
     <ModalShell
-      onClose={onClose}
+      onClose={close}
       label={title}
       className="w-[480px]"
       dialogClassName="flex max-h-[80vh] flex-col"
     >
       <h2 className="mb-3 text-heading-3 text-text-primary">{title}</h2>
+      <p className="mb-3 break-all text-caption-1-regular text-text-secondary">
+        {t(`mcp.source.${source}`)}: <span className="font-mono">{path}</span>
+      </p>
       {loading ? (
         <div className="flex items-center gap-2 py-6 text-text-secondary">
           <Loader2 className="size-4 animate-spin" />
           <span className="text-body-2-regular">{t("mcp.form.loading")}</span>
         </div>
       ) : loadError ? (
-        <p className="text-body-2-regular text-text-error-primary">{loadError}</p>
+        <p role="alert" className="text-body-2-regular text-text-error-primary">
+          {conflict ? t("mcp.form.configChanged") : loadError}
+        </p>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-1">
           <Input
@@ -184,7 +223,7 @@ export function McpConfigFormDialog({
               {t("mcp.form.transportLabel")}
             </span>
             <div className="flex gap-2" role="radiogroup" aria-label={t("mcp.form.transportLabel")}>
-              {(["stdio", "http", "sse"] as const).map((kind) => (
+              {mode.options.transports.map((kind) => (
                 <label
                   key={kind}
                   className="flex cursor-pointer items-center gap-1.5 text-body-2-regular text-text-primary"
@@ -210,34 +249,42 @@ export function McpConfigFormDialog({
                 onChange={(value) => patch({ command: value })}
               />
               <div className="flex flex-col gap-1">
-                <span className="text-body-2-medium text-text-secondary">
+                <label htmlFor={`${fieldId}-args`} className="text-body-2-medium text-text-secondary">
                   {t("mcp.form.args")}
-                </span>
+                </label>
                 <textarea
+                  id={`${fieldId}-args`}
+                  readOnly={argsReadOnly}
                   value={argsText}
                   onChange={(event) => setArgsText(event.target.value)}
                   placeholder={t("mcp.form.argsPlaceholder")}
                   rows={2}
                   className="w-full rounded-lg border border-border-primary bg-background-primary-default px-3 py-2 font-mono text-body-2-regular text-text-primary outline-none focus:border-border-brand"
                 />
+                {argsReadOnly ? <RawEditorHint /> : null}
               </div>
-              <Input
-                label={t("mcp.form.cwd")}
-                hint={t("mcp.form.cwdHint")}
-                value={form.cwd}
-                onChange={(value) => patch({ cwd: value })}
-              />
+              {mode.options.workingDirectory ? (
+                <Input
+                  label={t("mcp.form.cwd")}
+                  hint={t("mcp.form.cwdHint")}
+                  value={form.cwd}
+                  onChange={(value) => patch({ cwd: value })}
+                />
+              ) : null}
               <div className="flex flex-col gap-1">
-                <span className="text-body-2-medium text-text-secondary">
+                <label htmlFor={`${fieldId}-env`} className="text-body-2-medium text-text-secondary">
                   {t("mcp.form.env")}
-                </span>
+                </label>
                 <textarea
+                  id={`${fieldId}-env`}
+                  readOnly={envReadOnly}
                   value={envText}
                   onChange={(event) => setEnvText(event.target.value)}
                   placeholder={t("mcp.form.envPlaceholder")}
                   rows={3}
                   className="w-full rounded-lg border border-border-primary bg-background-primary-default px-3 py-2 font-mono text-body-2-regular text-text-primary outline-none focus:border-border-brand"
                 />
+                {envReadOnly ? <RawEditorHint /> : null}
               </div>
             </>
           ) : (
@@ -249,20 +296,23 @@ export function McpConfigFormDialog({
                 onChange={(value) => patch({ url: value })}
               />
               <div className="flex flex-col gap-1">
-                <span className="text-body-2-medium text-text-secondary">
+                <label htmlFor={`${fieldId}-headers`} className="text-body-2-medium text-text-secondary">
                   {t("mcp.form.headers")}
-                </span>
+                </label>
                 <textarea
+                  id={`${fieldId}-headers`}
+                  readOnly={headersReadOnly}
                   value={headersText}
                   onChange={(event) => setHeadersText(event.target.value)}
                   placeholder={t("mcp.form.headersPlaceholder")}
                   rows={3}
                   className="w-full rounded-lg border border-border-primary bg-background-primary-default px-3 py-2 font-mono text-body-2-regular text-text-primary outline-none focus:border-border-brand"
                 />
+                {headersReadOnly ? <RawEditorHint /> : null}
               </div>
             </>
           )}
-          {!isEdit ? (
+          {!isEdit && mode.options.enabledOnCreate ? (
             <label className="flex cursor-pointer items-center gap-2 text-body-2-regular text-text-primary">
               <input
                 type="checkbox"
@@ -273,9 +323,14 @@ export function McpConfigFormDialog({
               {t("mcp.form.enabledOnCreate")}
             </label>
           ) : null}
-          {submitError ? (
-            <p className="text-body-2-regular text-text-error-primary">{submitError}</p>
-          ) : validationError ? null : null}
+          {!isEdit && !mode.options.enabledOnCreate ? (
+            <p className="text-caption-1-regular text-text-secondary">{t("mcp.form.nativeEnablement")}</p>
+          ) : null}
+          {submitError || validationError ? (
+            <p role="status" className="text-body-2-regular text-text-error-primary">
+              {conflict ? t("mcp.form.configChanged") : submitError ?? validationError}
+            </p>
+          ) : null}
         </div>
       )}
       <div className="mt-4 flex items-center justify-between gap-2">
@@ -283,13 +338,13 @@ export function McpConfigFormDialog({
           {isEdit ? t("mcp.form.editNote") : ""}
         </span>
         <div className="flex gap-2">
-          <Button variant="secondary" size="small" onClick={onClose}>
+          <Button variant="secondary" size="small" onClick={close}>
             {t("common.cancel")}
           </Button>
           <Button
             variant="primary"
             size="small"
-            disabled={Boolean(validationError) || submitting || loading}
+            disabled={Boolean(validationError || loadError) || submitting || loading || conflict}
             onClick={() => void submit()}
           >
             {submitting
@@ -304,21 +359,42 @@ export function McpConfigFormDialog({
   );
 }
 
+function RawEditorHint() {
+  const { t } = useTranslation();
+  return <p className="text-caption-1-regular text-text-secondary">{t("mcp.form.rawEditorHint")}</p>;
+}
+
 /** 删除确认：列出将要移除的来源与路径，强调会立即改配置文件。 */
 export function McpDeleteConfirmDialog({
   entry,
-  deleting,
   onConfirm,
   onClose,
 }: {
   entry: McpConfigEntry;
-  deleting: boolean;
-  onConfirm: () => void;
-  onClose: () => void;
+  onConfirm: () => Promise<void>;
+  onClose: (refresh?: boolean) => void;
 }) {
   const { t } = useTranslation();
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const close = () => onClose(conflict);
+  const confirm = async () => {
+    if (deleting || conflict) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await onConfirm();
+      onClose();
+    } catch (error: unknown) {
+      setConflict(isConfigConflict(error));
+      setDeleteError(configErrorMessage(error, t));
+    } finally {
+      setDeleting(false);
+    }
+  };
   return (
-    <ModalShell onClose={onClose} label={t("mcp.delete.title", { name: entry.name })}>
+    <ModalShell onClose={close} label={t("mcp.delete.title", { name: entry.name })}>
       <h2 className="text-heading-3 text-text-primary">
         {t("mcp.delete.title", { name: entry.name })}
       </h2>
@@ -331,16 +407,20 @@ export function McpDeleteConfirmDialog({
         </span>
         <span className="break-all font-mono">{entry.path}</span>
       </div>
+      {deleteError ? (
+        <p role="alert" className="mt-3 text-body-2-regular text-text-error-primary">
+          {conflict ? t("mcp.form.configChanged") : deleteError}
+        </p>
+      ) : null}
       <div className="mt-4 flex justify-end gap-2">
-        <Button variant="secondary" size="small" onClick={onClose}>
+        <Button variant="secondary" size="small" onClick={close}>
           {t("common.cancel")}
         </Button>
         <Button
           variant="danger"
           size="small"
-          autoFocus
-          disabled={deleting}
-          onClick={onConfirm}
+          disabled={deleting || conflict}
+          onClick={() => void confirm()}
         >
           {deleting ? t("mcp.form.saving") : t("mcp.delete.confirm")}
         </Button>
@@ -349,22 +429,19 @@ export function McpDeleteConfirmDialog({
   );
 }
 
-/** 行内操作按钮：编辑（铅笔）与删除（垃圾桶）。能力位为 false 时不渲染，
- *  与「只读来源连启用开关都置灰」同一口径。 */
 export function EntryActionButtons({
   entry,
   onEdit,
   onDelete,
 }: {
   entry: McpConfigEntry;
-  onEdit: () => void;
-  onDelete: () => void;
+  onEdit?: () => void;
+  onDelete?: () => void;
 }) {
   const { t } = useTranslation();
-  if (!entry.updatable && !entry.deletable) return null;
   return (
-    <span className="flex shrink-0 items-center gap-1">
-      {entry.updatable ? (
+    <>
+      {entry.updatable === true && onEdit ? (
         <button
           type="button"
           aria-label={t("mcp.row.edit", { name: entry.name })}
@@ -373,12 +450,12 @@ export function EntryActionButtons({
             event.stopPropagation();
             onEdit();
           }}
-          className="rounded-md p-1 text-text-tertiary outline-none hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          className={ROW_ICON_BUTTON}
         >
           <Pencil className="size-3.5" />
         </button>
       ) : null}
-      {entry.deletable ? (
+      {entry.deletable === true && onDelete ? (
         <button
           type="button"
           aria-label={t("mcp.row.delete", { name: entry.name })}
@@ -387,11 +464,11 @@ export function EntryActionButtons({
             event.stopPropagation();
             onDelete();
           }}
-          className="rounded-md p-1 text-text-tertiary outline-none hover:bg-background-error-secondary hover:text-text-error-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          className={ROW_ICON_BUTTON}
         >
           <Trash2 className="size-3.5" />
         </button>
       ) : null}
-    </span>
+    </>
   );
 }

@@ -243,6 +243,45 @@ function engineTab(label: string): HTMLButtonElement {
 }
 
 describe("McpSection", () => {
+  it("offers configuration management only for sources and entries with permissions", async () => {
+    const codexProject: McpConfigEntry = {
+      ...claudeProject(), id: "codex_project:project", name: "project", engine: "codex", source: "codex_project",
+    };
+    const codexUser: McpConfigEntry = {
+      ...codexProject,
+      id: "codex_user:user",
+      name: "user",
+      source: "codex_user",
+      scope: "user",
+      workspaceFile: false,
+      updatable: true,
+      deletable: true,
+    };
+    api.inventory.mockResolvedValue(payload({ engines: [
+      engine("claude", {
+        sources: [{ source: "claude_user", path: "claude.json", exists: true }],
+        config: { entries: [claudeProject()], errors: [] },
+      }),
+      engine("codex", {
+        sources: [
+          { source: "codex_user", path: "config.toml", exists: true, creatable: true,
+            crudForm: { transports: ["stdio", "http"], enabledOnCreate: true, workingDirectory: true } },
+          { source: "codex_project", path: ".codex/config.toml", exists: true, creatable: false },
+        ],
+        config: { entries: [codexUser, codexProject], errors: [] },
+      }),
+    ] }));
+    await renderSection();
+    expect(document.body.textContent).not.toContain("新增服务");
+    expect(document.querySelector('[aria-label="编辑 beta"]')).toBeNull();
+    await act(async () => engineTab("Codex").click());
+    expect(buttonExact("新增服务")).toBeTruthy();
+    expect(document.querySelector('li > button[aria-label="编辑 user"]')).not.toBeNull();
+    expect(document.querySelector('li > button[aria-label="删除 user"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="编辑 project"]')).toBeNull();
+    expect(document.querySelector('[aria-label="删除 project"]')).toBeNull();
+  });
+
   it("keeps config and runtime separate; a read-only entry keeps an inert switch with its reason", async () => {
     await renderSection();
     expect(document.body.textContent).toContain("alpha");

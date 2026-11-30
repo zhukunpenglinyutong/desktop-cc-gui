@@ -110,7 +110,7 @@ export const mcpApi = {
   ): Promise<McpServerInput> => {
     try {
       return await invoke<McpServerInput>("mcp_get_raw_entry", {
-        request: { entryId: entry.id, workspace },
+        request: { entryId: entry.id, version: entry.version, workspace },
       });
     } catch (error) {
       throw normalize(error);

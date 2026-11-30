@@ -107,8 +107,8 @@ pub(crate) fn read_json_source(source: &Source, path: &Path) -> Result<Vec<McpCo
         return Ok(entries);
     };
     for (name, raw_spec) in servers {
-        let name = name.trim();
-        if name.is_empty() {
+        let name = super::entry_name_for_source(source.id, name);
+        if name.trim().is_empty() {
             continue;
         }
         let Some(spec_object) = raw_spec.as_object() else {
@@ -171,7 +171,7 @@ pub(super) fn build_entry(
         version: version.to_string(),
         launch_mode: crate::mcp::launch::EAGER.to_string(),
         launch_mode_unsupported: None,
-        ..crate::mcp::crud::entry_crud(source.id, is_jsonc)
+        ..McpConfigEntry::default()
     }
 }
 
@@ -262,8 +262,8 @@ pub(crate) fn read_toml_source(source: &Source, path: &Path) -> Result<Vec<McpCo
         return Ok(entries);
     };
     for (name, item) in servers.iter() {
-        let name = name.trim();
-        if name.is_empty() {
+        let name = super::entry_name_for_source(source.id, name);
+        if name.trim().is_empty() {
             continue;
         }
         let Some(table) = item.as_table_like() else {
@@ -332,7 +332,7 @@ pub(crate) fn read_toml_source(source: &Source, path: &Path) -> Result<Vec<McpCo
             version: version.clone(),
             launch_mode: crate::mcp::launch::EAGER.to_string(),
             launch_mode_unsupported: None,
-            ..crate::mcp::crud::entry_crud(source.id, false)
+            ..McpConfigEntry::default()
         });
     }
     Ok(entries)
@@ -496,7 +496,7 @@ pub(super) fn read_dsh_profile(path: &Path) -> Result<Vec<McpConfigEntry>, McpEr
             version: version.clone(),
             launch_mode: crate::mcp::launch::EAGER.to_string(),
             launch_mode_unsupported: None,
-            ..crate::mcp::crud::entry_crud("dsh_profile", false)
+            ..McpConfigEntry::default()
         });
     }
     Ok(entries)

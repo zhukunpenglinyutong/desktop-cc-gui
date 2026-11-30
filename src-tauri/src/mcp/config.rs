@@ -41,15 +41,10 @@ pub(crate) fn read_text(path: &Path) -> Result<String, McpError> {
         .map_err(|error| McpError::format(format!("{}: invalid UTF-8: {error}", path.display())))
 }
 
-/// 用户级 Claude 配置：默认 `~/.claude.json`；设置了 `CLAUDE_CONFIG_DIR`
-/// 且该目录下存在 `.claude.json` 时优先使用自定义目录（两者都是 CLI
-/// 实际会读取的位置，按存在性回退）。
+/// 用户级 Claude 配置：`CLAUDE_CONFIG_DIR` 覆盖默认目录，包括首次创建。
 pub(crate) fn claude_user_config_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty()) {
-        let candidate = PathBuf::from(dir).join(".claude.json");
-        if candidate.is_file() {
-            return candidate;
-        }
+        return PathBuf::from(dir).join(".claude.json");
     }
     crate::paths::home_dir().join(".claude.json")
 }
@@ -76,14 +71,7 @@ pub(super) fn engine_source_infos(
     workspace: Option<&str>,
 ) -> Vec<super::McpSourceInfo> {
     let info = |source: &str, path: PathBuf| {
-        let (creatable, reason) = super::crud::source_creatable(source);
-        super::McpSourceInfo {
-            source: source.to_string(),
-            exists: path.is_file(),
-            path: path.to_string_lossy().into_owned(),
-            creatable,
-            crud_reason_code: reason.map(str::to_string),
-        }
+        super::crud::source_info(source, &path, workspace)
     };
     match engine {
         "claude" => {
@@ -119,8 +107,7 @@ pub(super) fn probe_target(
     source: &str,
     name: &str,
     workspace: Option<&str>,
-    // 探针用：Codex 的 `env_http_headers` / `bearer_token_env_var` 也要带上。表单回显
-    // 与按需启动只要静态定义，不能把环境变量引用当字面值读出来再写回。
+    // 连接检测需包含 Codex 的环境变量请求头，按需启动使用静态定义。
     env_headers: bool,
 ) -> Result<ProbeTarget, McpError> {
     let missing = || McpError::not_found(format!("配置文件中不存在 MCP 服务「{name}」"));
@@ -193,7 +180,7 @@ pub(crate) fn read_config_entries(workspace: Option<&str>) -> McpConfigSection {
 
     let claude_user_path = claude_user_config_path();
     if claude_user_path.is_file() {
-        match read_claude_json(&claude_user_path, SOURCE_CLAUDE_USER, workspace) {
+        match read_claude_json(&claude_user_path, workspace) {
             Ok(mut entries) => section.entries.append(&mut entries),
             Err(error) => section.errors.push(McpSourceError {
                 source: SOURCE_CLAUDE_USER.to_string(),
@@ -252,7 +239,6 @@ pub(crate) fn read_config_entries(workspace: Option<&str>) -> McpConfigSection {
 /// 就是写这个键，已用 `claude mcp list` 对拍：列表里显示 ⊘ Disabled）。
 pub(crate) fn read_claude_json(
     path: &Path,
-    source: &str,
     workspace: Option<&str>,
 ) -> Result<Vec<McpConfigEntry>, McpError> {
     let raw = read_text(path)?;
@@ -267,7 +253,7 @@ pub(crate) fn read_claude_json(
     let mut entries = parse_claude_servers(
         root.get("mcpServers"),
         path,
-        source,
+        SOURCE_CLAUDE_USER,
         &version,
         &[],
         &project_disabled,
@@ -370,8 +356,7 @@ fn parse_claude_servers(
             .unwrap_or(false)
     };
     for (name, raw_spec) in servers {
-        let name = name.trim();
-        if name.is_empty() {
+        if name.trim().is_empty() {
             continue;
         }
         let Some(spec_object) = raw_spec.as_object() else {
@@ -453,7 +438,7 @@ fn build_entry(
         version: version.to_string(),
         launch_mode: super::launch::EAGER.to_string(),
         launch_mode_unsupported: None,
-        ..super::crud::entry_crud(spec.id, false)
+        ..McpConfigEntry::default()
     }
 }
 
@@ -516,8 +501,7 @@ pub(crate) fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfig
         return Ok(entries);
     };
     for (name, item) in servers.iter() {
-        let name = name.trim();
-        if name.is_empty() {
+        if name.trim().is_empty() {
             continue;
         }
         let Some(table) = item.as_table_like() else {
@@ -527,12 +511,6 @@ pub(crate) fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfig
             .get("enabled")
             .and_then(|item| item.as_bool())
             .unwrap_or(true);
-        let transport = table
-            .get("type")
-            .and_then(|item| item.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
         let command = table
             .get("command")
             .and_then(|item| item.as_str())
@@ -545,6 +523,11 @@ pub(crate) fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfig
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(redact_url);
+        let transport = match (command.is_some(), url.is_some()) {
+            (true, false) => Some("stdio".to_owned()),
+            (false, true) => Some("http".to_owned()),
+            _ => None,
+        };
         let args_count = table
             .get("args")
             .and_then(|item| item.as_array())
@@ -580,7 +563,7 @@ pub(crate) fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfig
             version: version.clone(),
             launch_mode: super::launch::EAGER.to_string(),
             launch_mode_unsupported: None,
-            ..super::crud::entry_crud(spec.id, false)
+            ..McpConfigEntry::default()
         };
         entry.env_keys.sort();
         entries.push(entry);
@@ -686,8 +669,8 @@ pub(super) fn write_enabled(
                 .unwrap_or("this MCP source is read-only"),
         ));
     }
-    let name = name.trim();
-    if name.is_empty() {
+    let name = super::sources::entry_name_for_source(source, name);
+    if name.trim().is_empty() {
         return Err(McpError::invalid("MCP server name must not be empty"));
     }
 
@@ -762,7 +745,6 @@ fn reread_entry(
         // `.claude.json`：写入的是项目停用列表，回读 user + local 两个作用域。
         read_claude_json(
             config_path,
-            source,
             workspace.and_then(|path| path.to_str()),
         )?
     } else {
@@ -798,7 +780,7 @@ fn reread_entry(
     };
     entries
         .into_iter()
-        .find(|entry| entry.name == name)
+        .find(|entry| entry.name == name && entry.source == source)
         .ok_or_else(|| McpError::not_found(format!("MCP server \"{name}\" not found after write")))
 }
 
@@ -820,6 +802,10 @@ fn read_approval_lists(path: &Path) -> Result<Vec<Value>, McpError> {
             .cloned()
             .unwrap_or(Value::Bool(false)),
     ])
+}
+
+pub(super) fn validate_claude_project_approvals(workspace: &Path) -> Result<(), McpError> {
+    read_approval_lists(&claude_project_settings_path(workspace)).map(|_| ())
 }
 
 /// Codex：`[mcp_servers.<name>] enabled = <bool>`。表不存在 / 服务不存在
@@ -937,7 +923,7 @@ fn set_claude_disabled_in(
 /// `ensure_allowed` 规范化后是 `\\?\S:\a\b`。比较前统一去掉 `\\?\` 前缀、分隔符
 /// 换成 `/`、去尾部分隔符，Windows 上再忽略大小写；仍对不上时用 canonicalize
 /// 兜底（符号链接）。
-fn workspace_key(projects: &Map<String, Value>, workspace: &str) -> Option<String> {
+pub(super) fn workspace_key(projects: &Map<String, Value>, workspace: &str) -> Option<String> {
     if projects.contains_key(workspace) {
         return Some(workspace.to_string());
     }
@@ -953,18 +939,18 @@ fn workspace_key(projects: &Map<String, Value>, workspace: &str) -> Option<Strin
 
 /// 只用于比较的路径形式：不落盘、不回写。
 fn comparable_path(path: &str) -> String {
+    let normalized = claude_workspace_path(path);
+    let trimmed = normalized.trim_end_matches('/');
+    let trimmed = if trimmed.is_empty() { normalized.as_str() } else { trimmed };
+    if cfg!(windows) { trimmed.to_lowercase() } else { trimmed.to_string() }
+}
+
+pub(super) fn claude_workspace_path(path: &str) -> String {
     let path = path
         .strip_prefix(r"\\?\UNC\")
         .map(|rest| format!(r"\\{rest}"))
         .unwrap_or_else(|| path.strip_prefix(r"\\?\").unwrap_or(path).to_string());
-    let unified = path.replace('\\', "/");
-    let trimmed = unified.trim_end_matches('/');
-    let trimmed = if trimmed.is_empty() { unified.as_str() } else { trimmed };
-    if cfg!(windows) {
-        trimmed.to_lowercase()
-    } else {
-        trimmed.to_string()
-    }
+    path.replace('\\', "/")
 }
 
 /// Claude 项目级：服务定义留在 `.mcp.json`，启停写入
@@ -1259,7 +1245,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let entries = read_claude_json(&path, SOURCE_CLAUDE_USER, Some(&workspace_key)).unwrap();
+        let entries = read_claude_json(&path, Some(&workspace_key)).unwrap();
         let user = entries
             .iter()
             .find(|entry| entry.source == SOURCE_CLAUDE_USER)
@@ -1276,7 +1262,7 @@ mod tests {
         assert!(local.enabled);
 
         // 无工作区：读得到但写不了（停用列表按项目存）。
-        let without = read_claude_json(&path, SOURCE_CLAUDE_USER, None).unwrap();
+        let without = read_claude_json(&path, None).unwrap();
         assert!(!without[0].writable);
         assert_eq!(
             without[0].readonly_reason_code.as_deref(),

@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import type { McpConfigEntry, McpServerInput } from "./types";
+import type { McpConfigEntry, McpConfigSource, McpCrudForm, McpServerInput } from "./types";
 
 const api = vi.hoisted(() => ({ getRawEntry: vi.fn() }));
 
@@ -14,7 +14,7 @@ vi.mock("@/lib/transport", () => ({
 }));
 
 import "@/lib/i18n";
-import { McpConfigFormDialog } from "./McpConfigFormDialog";
+import { McpConfigFormDialog, McpDeleteConfirmDialog } from "./McpConfigFormDialog";
 
 declare global {
   // eslint-disable-next-line no-var
@@ -71,12 +71,16 @@ describe("McpConfigFormDialog", () => {
     document.body.innerHTML = "";
   });
 
-  const render = async (mode: Parameters<typeof McpConfigFormDialog>[0]["mode"]) => {
+  const render = async (
+    mode: { kind: "create"; source: McpConfigSource } | { kind: "edit"; entry: McpConfigEntry },
+    options: McpCrudForm = { transports: ["stdio", "http"], enabledOnCreate: true, workingDirectory: true },
+  ) => {
     await act(async () => {
       root.render(
         <McpConfigFormDialog
-          mode={mode}
-          workspacePath={null}
+          mode={mode.kind === "create"
+            ? { ...mode, options, workspace: null, path: "/isolated/config" }
+            : { ...mode, options, workspace: null }}
           onSubmit={onSubmit}
           onClose={onClose}
         />,
@@ -111,7 +115,7 @@ describe("McpConfigFormDialog", () => {
   };
 
   it("新建 stdio：空表单不可提交；参数按行拆分，环境变量按第一个 = 拆分", async () => {
-    await render({ kind: "create", source: "claude_user" });
+    await render({ kind: "create", source: "codex_user" });
     expect((button("创建") as HTMLButtonElement).disabled).toBe(true);
 
     const [name, command] = textInputs();
@@ -119,7 +123,7 @@ describe("McpConfigFormDialog", () => {
     await type(name, "  fs  ");
     await type(command, "npx");
     await type(args, "-y\n\n  @mcp/server-fs  \n");
-    await type(env, "TOKEN=a=b\nEMPTY\n=ignored");
+    await type(env, "TOKEN=a=b \nEMPTY\n=ignored");
     expect((button("创建") as HTMLButtonElement).disabled).toBe(false);
 
     await act(async () => button("创建").click());
@@ -129,10 +133,10 @@ describe("McpConfigFormDialog", () => {
       name: "fs",
       transport: "stdio",
       command: "npx",
-      args: ["-y", "@mcp/server-fs"],
+      args: ["-y", "", "  @mcp/server-fs  ", ""],
       cwd: "",
       env: [
-        { key: "TOKEN", value: "a=b" },
+        { key: "TOKEN", value: "a=b " },
         { key: "EMPTY", value: "" },
       ],
       url: "",
@@ -201,5 +205,60 @@ describe("McpConfigFormDialog", () => {
     expect(document.body.textContent).toContain("配置文件中不存在 MCP 服务「api」");
     expect(textInputs()).toHaveLength(0);
     expect((button("保存修改") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("原样保存保留空参数、首尾空格及多行环境变量", async () => {
+    const raw = {
+      name: "api", transport: "stdio", command: "npx", cwd: "", url: "",
+      args: ["", " value ", ""],
+      env: [{ key: "PRIVATE_KEY", value: "first\r\nsecond " }],
+      headers: [], enabled: true,
+    } satisfies McpServerInput;
+    api.getRawEntry.mockResolvedValue(raw);
+    await render({ kind: "edit", entry: remoteEntry() });
+    expect(textareas()[1].readOnly).toBe(true);
+    expect(textareas().every((element) => element.labels?.length === 1)).toBe(true);
+    await act(async () => button("保存修改").click());
+    expect(onSubmit).toHaveBeenCalledWith(raw);
+  });
+
+  it("未填写必填内容时显示原因", async () => {
+    await render({ kind: "create", source: "codex_user" });
+    await type(textInputs()[0], "api");
+    expect(document.body.textContent).toContain("命令不能为空");
+    expect(button("创建").disabled).toBe(true);
+  });
+
+  it("Claude 新建按原生启用规则展示，并提供 SSE 传输", async () => {
+    await render({ kind: "create", source: "claude_user" }, {
+      transports: ["stdio", "http", "sse"], enabledOnCreate: false, workingDirectory: false,
+    });
+    expect(document.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(document.querySelectorAll('input[type="radio"]')).toHaveLength(3);
+    expect(document.body.textContent).toContain("按 CLI 的默认规则");
+  });
+
+  it("OpenCode 的远程条目回显地址并可以保存", async () => {
+    const raw = { name: "api", transport: "http", command: "", args: [], cwd: "", env: [],
+      url: "https://example.test/mcp", headers: [], enabled: false } satisfies McpServerInput;
+    api.getRawEntry.mockResolvedValue(raw);
+    await render({ kind: "edit", entry: { ...remoteEntry(), source: "opencode_user", engine: "opencode", transport: "remote" } }, {
+      transports: ["stdio", "http"], enabledOnCreate: true, workingDirectory: false,
+    });
+    expect(textInputs().some((input) => input.value === raw.url)).toBe(true);
+    await act(async () => button("保存修改").click());
+    expect(onSubmit).toHaveBeenCalledWith(raw);
+  });
+
+  it("删除版本冲突在确认窗口内显示，关闭时请求刷新", async () => {
+    const onConfirm = vi.fn().mockRejectedValue(Object.assign(new Error("stale"), { code: "conflict" }));
+    await act(async () => {
+      root.render(<McpDeleteConfirmDialog entry={remoteEntry()} onConfirm={onConfirm} onClose={onClose} />);
+    });
+    await act(async () => button("删除").click());
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("配置已被修改");
+    expect(button("删除").disabled).toBe(true);
+    await act(async () => button("取消").click());
+    expect(onClose).toHaveBeenCalledWith(true);
   });
 });

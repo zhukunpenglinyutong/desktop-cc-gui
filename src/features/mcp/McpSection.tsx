@@ -30,6 +30,7 @@ import {
   EntryActionButtons,
   McpConfigFormDialog,
   McpDeleteConfirmDialog,
+  type McpConfigFormMode,
 } from "./McpConfigFormDialog";
 import { EnableToggle, LaunchModeToggle } from "./launch-ui";
 import { ProbeActionButton, ProbeStatusChip } from "./probe-ui";
@@ -77,8 +78,8 @@ function ConfigRow({
   onOpen: () => void;
   onToggle: (enabled: boolean) => void;
   onLaunchMode: (mode: McpLaunchMode) => void;
-  onEdit: () => void;
-  onDelete: () => void;
+  onEdit?: () => void;
+  onDelete?: () => void;
 }) {
   const { t } = useTranslation();
   const meta = entry.command
@@ -170,8 +171,8 @@ export function McpConfigList({
           onOpen={() => onOpen(entry)}
           onToggle={(enabled) => onToggle(entry, enabled)}
           onLaunchMode={(mode) => onLaunchMode(entry, mode)}
-          onEdit={() => onEdit?.(entry)}
-          onDelete={() => onDelete?.(entry)}
+          onEdit={onEdit ? () => onEdit(entry) : undefined}
+          onDelete={onDelete ? () => onDelete(entry) : undefined}
         />
       ))}
     </ul>
@@ -579,24 +580,26 @@ function ConfigSection({
   onOpen: (entry: McpConfigEntry) => void;
   onToggle: (entry: McpConfigEntry, enabled: boolean) => void;
   onLaunchMode: (entry: McpConfigEntry, mode: McpLaunchMode) => void;
-  onCreate: (source: McpConfigSource) => void;
-  onEdit: (entry: McpConfigEntry) => void;
-  onDelete: (entry: McpConfigEntry) => void;
+  onCreate?: (source: McpConfigSource) => void;
+  onEdit?: (entry: McpConfigEntry) => void;
+  onDelete?: (entry: McpConfigEntry) => void;
 }) {
   const { t } = useTranslation();
-  // 可新增的来源：该引擎下所有标记 creatable 的来源（用户级与项目级分开列，
-  // 用户一眼看出会写进哪个文件）。
   const creatableSources = engine.sources.filter(
-    (source) => source.creatable !== false,
+    (source) => source.creatable === true && source.crudForm,
   );
+  const reasonCodes = [...new Set(engine.sources.flatMap((source) => source.crudReasonCode ?? []))];
   return (
     <section className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
         <SectionTitle>{t("mcp.config.title")}</SectionTitle>
-        {creatableSources.length > 0 ? (
+        {onCreate && creatableSources.length > 0 ? (
           <CreateMenu sources={creatableSources} onSelect={onCreate} />
         ) : null}
       </div>
+      {reasonCodes.map((reason) => (
+        <p key={reason} className="text-caption-1-regular text-text-secondary">{t(`mcp.crudReason.${reason}`)}</p>
+      ))}
       {entries.length === 0 ? (
         <>
           <EmptyState className="py-6">
@@ -662,19 +665,15 @@ export function McpSection() {
   const { t } = useTranslation();
   const activeWorkspace = useChatStore((state) => state.active?.workspacePath ?? null);
   const store = useMcpInventory(activeWorkspace);
+  const canManage = store.inventoryWorkspace === activeWorkspace;
   const [engineId, setEngineId] = useState<McpEngineId>(
     () => (engineIdFromHash(window.location.hash) as McpEngineId | null) ?? "claude",
   );
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<KindFilter>("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [formDialog, setFormDialog] = useState<
-    | { kind: "create"; source: McpConfigSource }
-    | { kind: "edit"; entry: McpConfigEntry }
-    | null
-  >(null);
-  const [deleteTarget, setDeleteTarget] = useState<McpConfigEntry | null>(null);
-  const [deleting, setDeleting] = useState(false);
+  const [formDialog, setFormDialog] = useState<McpConfigFormMode | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ entry: McpConfigEntry; workspace: string | null } | null>(null);
   const refreshAction = useActionFeedback({ spin: true });
   const [toggleError, setToggleError] = useState<string | null>(null);
   const probeAll = useMcpProbeStore((state) => state.probeAll);
@@ -731,33 +730,14 @@ export function McpSection() {
     });
   };
   const handleFormSubmit = (input: McpServerInput): Promise<void> => {
-    setToggleError(null);
-    const promise =
-      formDialog?.kind === "create"
-        ? store.createEntry(formDialog.source, input)
-        : formDialog?.kind === "edit"
-          ? store.updateEntry(formDialog.entry, input)
-          : Promise.resolve();
-    return promise.catch((error: unknown) => {
-      // 表单弹窗内部也展示错误；这里兜底同步到页级提示。
-      setToggleError(error instanceof Error ? error.message : String(error));
-      throw error;
-    });
+    if (formDialog?.kind === "create") return store.createEntry(formDialog.source, input, formDialog.workspace);
+    if (formDialog?.kind === "edit") return store.updateEntry(formDialog.entry, input, formDialog.workspace);
+    return Promise.resolve();
   };
-  const handleDelete = () => {
+  const handleDelete = async () => {
     if (!deleteTarget) return;
-    setDeleting(true);
-    setToggleError(null);
-    void store
-      .deleteEntry(deleteTarget)
-      .then(() => {
-        setDeleteTarget(null);
-        if (selectedId === deleteTarget.id) setSelectedId(null);
-      })
-      .catch((error: unknown) => {
-        setToggleError(error instanceof Error ? error.message : String(error));
-      })
-      .finally(() => setDeleting(false));
+    await store.deleteEntry(deleteTarget.entry, deleteTarget.workspace);
+    if (selectedId === deleteTarget.entry.id) setSelectedId(null);
   };
 
   const handleRefresh = () => {
@@ -819,9 +799,15 @@ export function McpSection() {
           onOpen={(entry) => setSelectedId(entry.id)}
           onToggle={handleToggle}
           onLaunchMode={handleLaunchMode}
-          onCreate={(source) => setFormDialog({ kind: "create", source })}
-          onEdit={(entry) => setFormDialog({ kind: "edit", entry })}
-          onDelete={(entry) => setDeleteTarget(entry)}
+          onCreate={canManage ? (source) => {
+            const info = engine.sources.find((candidate) => candidate.source === source);
+            if (info?.crudForm) setFormDialog({ kind: "create", source, path: info.path, options: info.crudForm, workspace: activeWorkspace });
+          } : undefined}
+          onEdit={canManage ? (entry) => {
+            const options = engine.sources.find((candidate) => candidate.source === entry.source)?.crudForm;
+            if (options) setFormDialog({ kind: "edit", entry, options, workspace: activeWorkspace });
+          } : undefined}
+          onDelete={canManage ? (entry) => setDeleteTarget({ entry, workspace: activeWorkspace }) : undefined}
         />
       ) : null}
       {engine && engine.support !== "none" ? (
@@ -840,17 +826,21 @@ export function McpSection() {
       {formDialog ? (
         <McpConfigFormDialog
           mode={formDialog}
-          workspacePath={activeWorkspace}
           onSubmit={handleFormSubmit}
-          onClose={() => setFormDialog(null)}
+          onClose={(refresh) => {
+            setFormDialog(null);
+            if (refresh) void store.reload();
+          }}
         />
       ) : null}
       {deleteTarget ? (
         <McpDeleteConfirmDialog
-          entry={deleteTarget}
-          deleting={deleting}
+          entry={deleteTarget.entry}
           onConfirm={handleDelete}
-          onClose={() => setDeleteTarget(null)}
+          onClose={(refresh) => {
+            setDeleteTarget(null);
+            if (refresh) void store.reload();
+          }}
         />
       ) : null}
     </div>
