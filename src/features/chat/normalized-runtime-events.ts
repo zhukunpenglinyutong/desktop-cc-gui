@@ -59,12 +59,24 @@ const PATH_ARGS = ["path", "file_path", "filePath"] as const;
 /** Arg keys an engine uses to carry the shell command text. */
 const COMMAND_ARGS = ["command"] as const;
 
+/** 展示用改动预览的上限：file-changed 会广播给所有插件，不能把整份
+ *  大文件塞进事件（工具结果本身另有 64KB 上限）。 */
+const MAX_FILE_CHANGE_PREVIEW_CHARS = 8 * 1024;
+/** 参数与结果分两条消息到达时，按 toolCallId 暂存的预览条数上限。 */
+const MAX_PENDING_FILE_CHANGES = 256;
+
 interface PendingCommand {
   runId: string;
   command: string;
   cwd: string;
   startedAt: string;
   ambiguous: boolean;
+}
+
+interface PendingFileChange {
+  runId: string;
+  paths: string[];
+  preview: string | null;
 }
 
 interface NormalizedBase {
@@ -80,6 +92,7 @@ interface NormalizedBase {
 
 const MAX_PENDING_COMMANDS = 1_024;
 const pendingCommands = new Map<string, PendingCommand>();
+const pendingFileChanges = new Map<string, PendingFileChange>();
 
 /**
  * Conservatively projects an engine event into the public plugin event model.
@@ -88,9 +101,10 @@ const pendingCommands = new Map<string, PendingCommand>();
 export function normalizeEngineEvent(
   event: EngineEventPayload,
   context: RuntimeEventNormalizationContext,
-): NormalizedRuntimeEvent | null {
+): NormalizedRuntimeEvent | NormalizedRuntimeEvent[] | null {
   if (event.kind === "done" || event.kind === "error") {
     clearPendingCommands(event.runId);
+    clearPendingFileChanges(event.runId);
   }
   const base = normalizedBase(event, context);
   if (!base) return null;
@@ -122,20 +136,83 @@ export function normalizeEngineEvent(
     const args = data.args;
     const toolName = toolNameFromLabel(label).toLowerCase();
 
+    // 参数与结果常分两条 message 到达（先 call，后 result）。结果行往往
+    // 只有 toolCallId，路径与预览都要在 call 行按 id 暂存（OMP 的 hashline
+    // edit 把路径写在 `input` 的 `[path#tag]` 头里）。
+    if (Object.hasOwn(MUTATING_TOOLS, toolName) && !data.hasResult && data.toolCallId !== null) {
+      const paths = collectFileChangePaths(args, null);
+      const preview = fileChangePreview(args);
+      if (paths.length > 0 || preview !== null) {
+        rememberPendingFileChange(event.runId, data.toolCallId, paths, preview);
+      }
+    }
+
     // A mutating tool call may report its path in the call args, while OMP's
-    // edit tool reports the authoritative path only in result.details.path.
-    // Either shape is structured host data; neither asserts write success.
+    // edit tool reports the authoritative path(s) in result.details.path or
+    // result.details.perFileResults[]. Failed tool results (isError/is_error)
+    // never emit `file-changed` — they fall through to `tool-finished`.
     if (Object.hasOwn(MUTATING_TOOLS, toolName) && data.hasResult) {
-      const path =
-        (args ? firstString(args, PATH_ARGS) : null) ??
-        resultDetailsPath(data.result);
-      if (path !== null) {
-        return {
-          ...base,
-          kind: "file-changed",
-          path: workspaceRelative(path, context.workspacePath),
-          change: "touched",
-        };
+      const pending =
+        data.toolCallId !== null ? takePendingFileChange(event.runId, data.toolCallId) : null;
+      const resultRecord = asRecord(data.result);
+      const failed = resultRecord?.isError === true || resultRecord?.is_error === true;
+      if (!failed) {
+        const perFile = resultPerFileChanges(data.result, context.workspacePath);
+        if (perFile !== null) {
+          // 多文件调用以引擎逐文件结果为准；某项没有 diff 时不回退到合并的
+          // input 原文，避免把其他文件的改动串进当前文件。
+          if (perFile.length === 1) {
+            return {
+              ...base,
+              kind: "file-changed",
+              change: "touched",
+              path: perFile[0].path,
+              ...(perFile[0].preview === null ? {} : { preview: perFile[0].preview }),
+            };
+          }
+          if (perFile.length > 1) {
+            return perFile.map((entry, index) => ({
+              ...base,
+              eventId: `${base.eventId}:file:${index}`,
+              kind: "file-changed",
+              change: "touched",
+              path: entry.path,
+              ...(entry.preview === null ? {} : { preview: entry.preview }),
+            }));
+          }
+        } else {
+          const paths = collectFileChangePaths(args, data.result);
+          if (paths.length === 0 && pending !== null) paths.push(...pending.paths);
+          const relativePaths = dedupeFilePaths(paths, context.workspacePath);
+          if (relativePaths.length > 0) {
+            // 只有单文件调用才共用整段 preview；没有 perFileResults 的多文件
+            // 调用无法可靠拆分逐文件预览，宁缺毋滥。
+            const preview =
+              relativePaths.length === 1
+                ? (resultDetailsDiff(data.result) ??
+                  (args ? fileChangePreview(args) : null) ??
+                  pending?.preview ??
+                  null)
+                : null;
+            const change = {
+              ...base,
+              kind: "file-changed" as const,
+              change: "touched" as const,
+              ...(preview === null ? {} : { preview }),
+            };
+            if (relativePaths.length === 1) {
+              return { ...change, path: relativePaths[0] };
+            }
+            // 一次调用可改多个文件（hashline 的多 `[path#tag]` 段、apply_patch
+            // 的多文件 patch）：每个路径一条事件，eventId 加稳定后缀避免被
+            // 消费方当重复事件丢掉。
+            return relativePaths.map((path, index) => ({
+              ...change,
+              eventId: `${base.eventId}:file:${index}`,
+              path,
+            }));
+          }
+        }
       }
     }
 
@@ -286,10 +363,71 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-/** OMP edit results report the authoritative target at result.details.path. */
+/** 非文件路径的 URI 协议前缀（如 OMP 的 `proc://`、`xd://`、`agent://`）。
+ *  Windows 盘符 `C:\` / `C:/` 不含 `://`，不会匹配。 */
+const NON_FILE_SCHEME_RE = /^[a-z][a-z0-9+.-]+:\/\//i;
+
+interface PerFileChange {
+  path: string;
+  preview: string | null;
+}
+
+/** OMP 多文件编辑在 `result.details.perFileResults[]` 里给出逐文件 path 与 diff。
+ *  仅在字段存在且为数组时返回去重并过滤非文件 URI 后的数组（失败项跳过）；
+ *  否则返回 null 走常规路径收集。 */
+function resultPerFileChanges(
+  result: unknown,
+  workspacePath: string,
+): PerFileChange[] | null {
+  const details = asRecord(asRecord(result)?.details);
+  const raw = details?.perFileResults;
+  if (!Array.isArray(raw)) return null;
+  const byPath = new Map<string, PerFileChange>();
+  for (const item of raw) {
+    const record = asRecord(item);
+    if (!record || record.isError === true || record.is_error === true) continue;
+    const rawPath = firstString(record, [...PATH_ARGS, "resolvedPath"]);
+    if (!rawPath) continue;
+    const cleaned = unquotePath(rawPath);
+    if (!cleaned || NON_FILE_SCHEME_RE.test(cleaned)) continue;
+    const relative = workspaceRelative(cleaned, workspacePath);
+    const diff = stringArg(record, ["diff", "patch"]);
+    const preview = diff !== null && diff.trim() ? boundedPreview(diff) : null;
+    const existing = byPath.get(relative);
+    if (!existing) {
+      byPath.set(relative, { path: relative, preview });
+    } else if (existing.preview === null && preview !== null) {
+      existing.preview = preview;
+    }
+  }
+  return [...byPath.values()];
+}
+
+/** 过滤非文件 URI 并按工作区相对路径去重。 */
+function dedupeFilePaths(paths: readonly string[], workspacePath: string): string[] {
+  const relativePaths: string[] = [];
+  for (const raw of paths) {
+    const cleaned = unquotePath(raw);
+    if (!cleaned || NON_FILE_SCHEME_RE.test(cleaned)) continue;
+    const relative = workspaceRelative(cleaned, workspacePath);
+    if (!relativePaths.includes(relative)) relativePaths.push(relative);
+  }
+  return relativePaths;
+}
+
+/** OMP edit results report the authoritative target at result.details.path
+ *  (`resolvedPath` for write); Claude-style results may carry neither. */
 function resultDetailsPath(result: unknown): string | null {
   const details = asRecord(asRecord(result)?.details);
-  return details ? firstString(details, PATH_ARGS) : null;
+  return details ? firstString(details, [...PATH_ARGS, "resolvedPath"]) : null;
+}
+
+/** Engine-reported post-edit diff (OMP edit `details.diff`), when it is a
+ *  displayable string; structured patch objects stay out of the event. */
+function resultDetailsDiff(result: unknown): string | null {
+  const details = asRecord(asRecord(result)?.details);
+  const diff = details ? stringArg(details, ["diff", "patch"]) : null;
+  return diff !== null && diff.trim() ? boundedPreview(diff) : null;
 }
 
 /** First arg whose value is a non-blank string, in declared priority order. */
@@ -371,6 +509,208 @@ function clearPendingCommands(runId: string): void {
   for (const [key, pending] of pendingCommands) {
     if (pending.runId === runId) pendingCommands.delete(key);
   }
+}
+
+/** 参数行携带的路径与预览按 toolCallId 暂存到结果行；结果到达后统一消费
+ *  并删除（单文件发一条，多文件按文件拆成多条 `file-changed`）。 */
+function fileChangeIdentity(runId: string, toolCallId: string): string {
+  return `${runId}\u0000${toolCallId}`;
+}
+
+function rememberPendingFileChange(
+  runId: string,
+  toolCallId: string,
+  paths: string[],
+  preview: string | null,
+): void {
+  pendingFileChanges.set(fileChangeIdentity(runId, toolCallId), { runId, paths, preview });
+  while (pendingFileChanges.size > MAX_PENDING_FILE_CHANGES) {
+    const oldest = pendingFileChanges.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    pendingFileChanges.delete(oldest);
+  }
+}
+
+function takePendingFileChange(runId: string, toolCallId: string): PendingFileChange | null {
+  const key = fileChangeIdentity(runId, toolCallId);
+  const pending = pendingFileChanges.get(key) ?? null;
+  pendingFileChanges.delete(key);
+  return pending;
+}
+
+function clearPendingFileChanges(runId: string): void {
+  for (const [key, pending] of pendingFileChanges) {
+    if (pending.runId === runId) pendingFileChanges.delete(key);
+  }
+}
+
+/** First arg whose value is a string (empty string counts: deleting a file's
+ *  content is a real edit and still has a displayable payload). */
+function stringArg(args: Record<string, unknown>, keys: readonly string[]): string | null {
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === "string") return value;
+  }
+  return null;
+}
+
+/** 按行拆分并去掉单个尾随换行（含 CRLF）造成的空串；空串不产出行。 */
+function splitDisplayLines(text: string): string[] {
+  if (text.length === 0) return [];
+  const trimmed = text.endsWith("\r\n")
+    ? text.slice(0, -2)
+    : text.endsWith("\n")
+      ? text.slice(0, -1)
+      : text;
+  return trimmed.length === 0 ? [] : trimmed.split(/\r?\n/);
+}
+
+function prefixLines(text: string, prefix: string): string {
+  return splitDisplayLines(text)
+    .map((line) => `${prefix}${line}`)
+    .join("\n");
+}
+
+function pairPreview(oldString: string | null, newString: string | null): string {
+  const lines: string[] = [];
+  if (oldString !== null) {
+    for (const line of splitDisplayLines(oldString)) lines.push(`-${line}`);
+  }
+  if (newString !== null) {
+    for (const line of splitDisplayLines(newString)) lines.push(`+${line}`);
+  }
+  return lines.join("\n");
+}
+
+/** Clamp by code point so a surrogate pair is never split at the cut. */
+function boundedPreview(text: string): string {
+  if (text.length <= MAX_FILE_CHANGE_PREVIEW_CHARS) return text;
+  let end = MAX_FILE_CHANGE_PREVIEW_CHARS;
+  if (/[\uD800-\uDBFF]/.test(text[end - 1])) end -= 1;
+  return `${text.slice(0, end)}\n…（预览已截断）`;
+}
+
+/** Strip one pair of wrapping quotes from patch headers (`"my file.txt"`). */
+function unquotePath(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Paths carried by OMP-style `input` patch strings: hashline sections
+ * (`[path#TAG]`) and apply_patch / sloppy file headers. Structured `path`
+ * args still win; this is the fallback for tools whose only path lives in
+ * the patch text.
+ */
+function inputFilePaths(args: Record<string, unknown> | null): string[] {
+  if (!args) return [];
+  const input = stringArg(args, ["input"]);
+  if (input === null) return [];
+  const paths: string[] = [];
+  let inApplyPatch = false;
+  for (const rawLine of input.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (/^[ \t]*\*\*\* Begin Patch[ \t]*$/.test(line)) {
+      inApplyPatch = true;
+      continue;
+    }
+    if (/^[ \t]*\*\*\* End Patch[ \t]*$/.test(line)) {
+      inApplyPatch = false;
+      continue;
+    }
+    const applyHeader = /^[ \t]*\*\*\* (?:Add|Update|Delete|Edit) File:[ \t]*(.+)$/.exec(line);
+    if (applyHeader) {
+      paths.push(applyHeader[1]);
+      continue;
+    }
+    const moveHeader = /^[ \t]*\*\*\* Move to:[ \t]*(.+)$/.exec(line);
+    if (moveHeader) {
+      paths.push(moveHeader[1]);
+      continue;
+    }
+    // apply_patch 内部上下文/改动行（如 ` [PR#12]: ...`）不是 hashline 段头；
+    // hashline 段头固定为行首 `[<path>#<4-hex>]`，贪婪匹配最后一个 `#` 以支持
+    // 含 `]` 或 `#` 的路径（如 `app/[id]/page.tsx`、`src/C#/Program.cs`）。
+    if (!inApplyPatch) {
+      const hashlineHeader = /^[ \t]*\[(.+)#[0-9A-Fa-f]{4}\][ \t]*$/.exec(line);
+      if (hashlineHeader) {
+        paths.push(hashlineHeader[1]);
+      }
+    }
+  }
+  return paths;
+}
+
+/** Structured path arg → result.details.path → paths inside an `input` patch. */
+function collectFileChangePaths(
+  args: Record<string, unknown> | null,
+  result: unknown,
+): string[] {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string | null | undefined) => {
+    if (typeof value !== "string") return;
+    const trimmed = unquotePath(value);
+    if (!trimmed) return;
+    const key = trimmed.replace(/\\/g, "/");
+    if (seen.has(key)) return;
+    seen.add(key);
+    paths.push(trimmed);
+  };
+  add(args ? firstString(args, PATH_ARGS) : null);
+  add(resultDetailsPath(result));
+  for (const path of inputFilePaths(args)) add(path);
+  return paths;
+}
+
+/**
+ * 展示用改动预览（不保证是合法 patch）：优先引擎给的 patch/diff，其次
+ * patch 原文（apply_patch / OMP hashline 的 `input`），再次整份新内容，
+ * 最后 old→new 片段；MultiEdit 的 edits 依次拼接。
+ */
+function fileChangePreview(args: Record<string, unknown> | null): string | null {
+  if (!args) return null;
+  const patch = stringArg(args, ["patch", "diff"]);
+  if (patch !== null && patch.trim()) return boundedPreview(patch);
+
+  const rawInput = stringArg(args, ["input"]);
+  if (rawInput !== null && rawInput.trim()) return boundedPreview(rawInput);
+
+  const content = stringArg(args, ["content"]);
+  if (content !== null) {
+    const formatted = prefixLines(content, "+");
+    return formatted ? boundedPreview(formatted) : null;
+  }
+
+  const oldString = stringArg(args, ["old_string", "oldString"]);
+  const newString = stringArg(args, ["new_string", "newString"]);
+  if (oldString !== null || newString !== null) {
+    const formatted = pairPreview(oldString, newString);
+    return formatted ? boundedPreview(formatted) : null;
+  }
+
+  const edits = Array.isArray(args.edits) ? args.edits : null;
+  if (edits !== null) {
+    const chunks: string[] = [];
+    for (const edit of edits) {
+      const record = asRecord(edit);
+      if (!record) continue;
+      const oldEdit = stringArg(record, ["old_string", "oldString"]);
+      const newEdit = stringArg(record, ["new_string", "newString"]);
+      if (oldEdit === null && newEdit === null) continue;
+      const formatted = pairPreview(oldEdit, newEdit);
+      if (formatted) chunks.push(formatted);
+    }
+    if (chunks.length > 0) return boundedPreview(chunks.join("\n@@\n"));
+  }
+  return null;
 }
 
 /** Path relative to the workspace root when it sits strictly under it (drive

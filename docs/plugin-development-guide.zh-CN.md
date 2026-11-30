@@ -336,6 +336,8 @@ SDK 0.4.2 起，`RuntimeSwitchEvent` 包含必填 `switchId`，同一次启动�
 
 `TurnHooks.onRuntimeEvent` 接收宿主可确定的 `NormalizedRuntimeEvent`：`file-changed`、`command-started`、`command-finished`、`tool-finished`、`permission-requested`、`assistant-completed`、`turn-cancelled`、`turn-failed`、`runtime-exited`。公共字段包括 `eventId/runId/turnId/engine/sessionId/workspaceId/workspacePath/occurredAt/kind`；只有 adapter 确定知道的命令、退出码、文件变化和状态才会出现，宿主不会从模型正文推断事实。
 
+`file-changed` 自 SDK 0.3.27 起可选携带 `preview`（权限仍为 `runtime.events.read`）：多文件编辑优先取引擎结果里的 `details.perFileResults[]`（逐文件绑定各自的 `path` 与 `diff`，某项缺 `diff` 时不回退到合并原文）；单文件优先取 `details.diff`，否则把编辑类工具参数里的 `patch` / `diff`、`input`（apply_patch / OMP hashline 的 patch 原文）、`content`、`old_string` + `new_string` 或 `edits[]` 整理成展示文本（新内容按 `+` 行、old→new 按 `-`/`+` 行），上限 8 KB，不是可直接应用的 patch；失败结果（`isError` / `is_error`）与非文件 URI 目标（`proc://`、`xd://`、`agent://` 等）不发 `file-changed`，降级为 `tool-finished`；没有逐文件 diff 的多文件调用省略 `preview`。OMP hashline / apply_patch 的路径从 `input` 的 `[path#TAG]`、`*** Add/Update/Delete/Edit File:`、`*** Move to:` 头解析，并兼容结果里的 `details.path` / `details.resolvedPath`；一次调用改多个文件时按工作区相对路径去重后各发一条 `file-changed`（`eventId` 带 `:file:<index>` 后缀）。终端命令间接改的文件依然不会产生 `file-changed`。
+
 `beforeSwitch` / `beforeTurn` 准备期间被用户 Stop 的发送，不再触发 `onTurnStarted` 或启动后端回合。发送已经启动但响应迟到时，取消只清理该次发送的 `runId`；同一会话中后续启动的替代回合不受影响。
 
 `permission-requested` 来自引擎结构化 `permission_denied`，只携带 `tool: string | null` 与 `path: string | null`，不携带给用户展示的 message。缺失、空白或非字符串字段为 `null`，非对象载荷不发布事件。它表示宿主可以展示授权卡片，**不保证引擎仍在运行或正在暂停等待**；插件仍须用回合终态收敛状态。
@@ -399,7 +401,7 @@ interface PluginAssets {
 | `i18n` | 注册语言资源 | 低 |
 | `events` | 插件事件总线；订阅涉及用户行为数据的宿主事件时须在 description 说明用途 | 按订阅数据评审 |
 | `session.lifecycle.read` | 观察 session 新建、恢复、关闭 | 中 |
-| `runtime.events.read` | 只读回合开始、结算及标准化运行时事实 | 中 |
+| `runtime.events.read` | 只读回合开始、结算及标准化运行时事实（自 SDK 0.3.27 起 `file-changed` 可选含截断至 8 KB 的文件改动预览文本） | 中 |
 | `runtime.switch.observe` | 观察切换前后生命周期；失败不阻断切换 | 中 |
 | `usage.read` | 读取宿主从本机 CLI 会话日志算出的用量统计（只读、不上传，含按价格表估算的费用） | 中 |
 | `limits.read` | 读取本机 CLI 登录状态对应的 Claude / Codex 订阅限额（只返回窗口与用量，不返回凭据） | 中 |
