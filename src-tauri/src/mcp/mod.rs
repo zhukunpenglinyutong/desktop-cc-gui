@@ -24,6 +24,7 @@ pub(crate) mod lazy;
 pub(crate) mod probe;
 mod runtime;
 mod sources;
+mod write_target;
 
 use config::*;
 use sources::{engine_of_source, engine_support};
@@ -178,6 +179,7 @@ pub(crate) struct McpSourceInfo {
     /// 该来源能否通过本应用新增服务（create）。
     pub(crate) creatable: bool,
     pub(crate) updatable: bool,
+    pub(crate) deletable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) crud_form: Option<McpCrudForm>,
     /// 不能新增的原因码（UI 按 `mcp.crudReason.<code>` 本地化）。
@@ -341,6 +343,7 @@ pub(crate) struct McpGetRawEntryRequest {
     pub(crate) entry_id: String,
     pub(crate) version: String,
     pub(crate) workspace: Option<String>,
+    pub(crate) confirmed_path: Option<String>,
 }
 
 /// 配置清单：每个引擎都有独立分区；运行时可查询的引擎给快照，其余显式
@@ -394,6 +397,17 @@ pub(crate) async fn mcp_inventory(
         for entry in &mut section.entries {
             if let Some(source) = sources.iter().find(|source| source.source == entry.source) {
                 crud::annotate_entry(entry, source);
+            }
+            if entry.writable
+                && matches!(entry.source.as_str(), "codex_project" | "claude_project" | "omp_project")
+            {
+                let target = workspace.as_deref().map(|workspace| {
+                    write_target::project_toggle_file(&entry.source, std::path::Path::new(workspace))
+                });
+                if let Some(Err(error)) = target {
+                    entry.writable = false;
+                    entry.readonly_reason_code = Some(error.message);
+                }
             }
         }
         McpEngineInventory {
@@ -484,7 +498,12 @@ pub(crate) async fn mcp_get_raw_entry(
     request: McpGetRawEntryRequest,
 ) -> Result<McpServerInput, McpError> {
     let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
-    crud::read_raw(&request.entry_id, &request.version, workspace.as_deref())
+    crud::read_raw(
+        &request.entry_id,
+        &request.version,
+        workspace.as_deref(),
+        request.confirmed_path.as_deref(),
+    )
 }
 
 /// 新增一个 MCP 服务配置。
@@ -494,8 +513,7 @@ pub(crate) async fn mcp_create_entry(
     request: McpCreateEntryRequest,
 ) -> Result<McpConfigEntry, McpError> {
     let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
-    let workspaces = grok_config_workspaces(&db, &request.source)?;
-    crud::create(&request.source, &request.entry, workspace.as_deref(), &workspaces)
+    crud::create(&request.source, &request.entry, workspace.as_deref())
 }
 
 /// 编辑一个 MCP 服务配置：版本比对 → 原子替换 → 回读实际状态。
@@ -515,17 +533,7 @@ pub(crate) async fn mcp_delete_entry(
     request: McpDeleteEntryRequest,
 ) -> Result<(), McpError> {
     let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
-    let source = request.entry_id.split_once(':').map_or("", |(source, _)| source);
-    let workspaces = grok_config_workspaces(&db, source)?;
-    crud::delete(&request.entry_id, &request.version, workspace.as_deref(), &workspaces)
-}
-
-fn grok_config_workspaces(db: &crate::db::Db, source: &str) -> Result<Vec<String>, McpError> {
-    if source == "grok_user" {
-        db.workspace_paths().map_err(McpError::internal)
-    } else {
-        Ok(Vec::new())
-    }
+    crud::delete(&request.entry_id, &request.version, workspace.as_deref())
 }
 
 pub(crate) fn now_ms() -> i64 {

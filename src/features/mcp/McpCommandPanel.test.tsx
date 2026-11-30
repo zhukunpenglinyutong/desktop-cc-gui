@@ -176,7 +176,17 @@ describe("McpCommandPanel", () => {
   it("does not show settings-only edit and delete actions", async () => {
     api.inventory.mockResolvedValue({
       engines: [engine("codex", {
-        config: { entries: [entry({ writable: true, updatable: true, deletable: true })], errors: [] },
+        config: { entries: [entry({
+          id: "codex_user:alpha",
+          engine: "codex",
+          source: "codex_user",
+          path: "/home/u/.codex/config.toml",
+          format: "toml",
+          writable: true,
+          readonlyReasonCode: null,
+          updatable: true,
+          deletable: true,
+        })], errors: [] },
       })],
       collectedAt: 1,
     });

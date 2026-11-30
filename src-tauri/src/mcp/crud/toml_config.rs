@@ -1,4 +1,4 @@
-use super::{form_field_error, missing_entry, Adapter};
+use super::{form_field_error, missing_entry};
 use crate::mcp::{McpError, McpServerInput, McpServerKeyValue};
 use toml_edit::{value, Array, DocumentMut, InlineTable, Item, Table, TableLike};
 
@@ -163,7 +163,6 @@ pub(super) fn read(raw: &str, name: &str) -> Result<McpServerInput, McpError> {
 
 pub(super) fn create(
     raw: &str,
-    adapter: Adapter,
     name: &str,
     input: &McpServerInput,
 ) -> Result<String, McpError> {
@@ -180,16 +179,7 @@ pub(super) fn create(
     let mut table = Table::new();
     apply_form(&mut table, input, None);
     table.insert("enabled", value(input.enabled));
-    if adapter == Adapter::Grok {
-        table.insert("type", value(input.transport.as_str()));
-        if let Some(headers) = table.remove("http_headers") {
-            table.insert("headers", headers);
-        }
-    }
     servers.insert(name, Item::Table(table));
-    if adapter == Adapter::Grok {
-        crate::mcp::sources::write::set_grok_disabled(&mut doc, name, !input.enabled)?;
-    }
     Ok(doc.to_string())
 }
 
@@ -210,7 +200,7 @@ pub(super) fn update(raw: &str, name: &str, input: &McpServerInput) -> Result<St
     Ok(doc.to_string())
 }
 
-pub(super) fn delete(raw: &str, adapter: Adapter, name: &str) -> Result<String, McpError> {
+pub(super) fn delete(raw: &str, name: &str) -> Result<String, McpError> {
     let mut doc = parse_config(raw)?;
     server_table(&doc, name)?;
     let servers = doc
@@ -218,42 +208,5 @@ pub(super) fn delete(raw: &str, adapter: Adapter, name: &str) -> Result<String, 
         .and_then(Item::as_table_like_mut)
         .ok_or_else(missing_entry)?;
     servers.remove(name).ok_or_else(missing_entry)?;
-    if adapter == Adapter::Grok {
-        crate::mcp::sources::write::set_grok_disabled(&mut doc, name, false)?;
-    }
     Ok(doc.to_string())
-}
-
-pub(super) fn check_grok_shared_name(
-    before: &str,
-    updated: &str,
-    name: &str,
-    workspace: Option<&str>,
-    workspaces: &[String],
-) -> Result<(), McpError> {
-    let listed = |text: &str| -> Result<bool, McpError> {
-        let document = parse_config(text)?;
-        Ok(document
-            .get("disabled_mcp_servers")
-            .and_then(Item::as_array)
-            .is_some_and(|names| names.iter().any(|entry| entry.as_str() == Some(name))))
-    };
-    if listed(before)? == listed(updated)? {
-        return Ok(());
-    }
-    for workspace in workspaces.iter().map(String::as_str).chain(workspace) {
-        for path in crate::mcp::sources::candidate_paths("grok_project", Some(workspace)) {
-            if let Some(raw) = super::load_optional(&path)? {
-                let doc = parse_config(&raw)?;
-                if doc
-                    .get(SERVERS)
-                    .and_then(Item::as_table_like)
-                    .is_some_and(|servers| servers.contains_key(name))
-                {
-                    return Err(McpError::new("readonly", "grok_shared_name"));
-                }
-            }
-        }
-    }
-    Ok(())
 }

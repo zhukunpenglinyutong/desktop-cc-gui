@@ -3,8 +3,9 @@ use super::sources::{
     self, write::verify_version, SOURCE_CLAUDE_LOCAL, SOURCE_CLAUDE_PROJECT, SOURCE_CLAUDE_USER,
     SOURCE_CODEX_USER,
 };
+use super::write_target::{opencode_file, workspace_config_file};
 use super::{McpConfigEntry, McpCrudForm, McpError, McpServerInput, McpSourceInfo, WRITE_LOCK};
-use std::io::ErrorKind;
+use crate::usage_limits::consent::{self, CredentialAccess};
 use std::path::{Path, PathBuf};
 
 mod json_config;
@@ -15,7 +16,6 @@ enum Adapter {
     Claude,
     Codex,
     OpenCode,
-    Grok,
 }
 
 struct Target<'a> {
@@ -51,19 +51,10 @@ fn resolve<'a>(source: &'a str, workspace: Option<&'a str>) -> Result<Target<'a>
             Adapter::Claude,
             config::claude_project_config_path(Path::new(workspace.ok_or("workspace_required")?)),
         ),
-        "opencode_user" | "opencode_project" => {
-            (Adapter::OpenCode, opencode_path(source, workspace)?)
-        }
-        "grok_user" => (
-            Adapter::Grok,
-            sources::candidate_paths(source, None)
-                .into_iter()
-                .next()
-                .ok_or("unverified")?,
-        ),
+        "opencode_user" | "opencode_project" => (Adapter::OpenCode, opencode_file(source, workspace)?),
         _ => return Err("unverified"),
     };
-    let path = if workspace_file {
+    let path = if source == SOURCE_CLAUDE_PROJECT {
         workspace_config_file(&path, Path::new(workspace.ok_or("workspace_required")?))?
     } else {
         path
@@ -77,131 +68,18 @@ fn resolve<'a>(source: &'a str, workspace: Option<&'a str>) -> Result<Target<'a>
     })
 }
 
-fn workspace_config_file(path: &Path, workspace: &Path) -> Result<PathBuf, &'static str> {
-    let root = workspace
-        .canonicalize()
-        .map_err(|_| "unsafe_workspace_file")?;
-    let parent = path
-        .parent()
-        .ok_or("unsafe_workspace_file")?
-        .canonicalize()
-        .map_err(|_| "unsafe_workspace_file")?;
-    if !root.is_dir() || !parent.starts_with(&root) {
-        return Err("unsafe_workspace_file");
-    }
-    let file = parent.join(path.file_name().ok_or("unsafe_workspace_file")?);
-    match file.symlink_metadata() {
-        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
-            if file.canonicalize().ok().as_ref() != Some(&file) {
-                return Err("unsafe_workspace_file");
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        _ => return Err("unsafe_workspace_file"),
-    }
-    Ok(file)
-}
-
-fn env_is_set(key: &str) -> bool {
-    std::env::var_os(key).is_some_and(|value| !value.is_empty())
-}
-
-fn has_config_file(path: &Path) -> bool {
-    path.symlink_metadata()
-        .err()
-        .is_none_or(|error| error.kind() != ErrorKind::NotFound)
-}
-
-fn has_opencode_files(dir: &Path) -> bool {
-    ["opencode.json", "opencode.jsonc"]
-        .iter()
-        .any(|name| has_config_file(&dir.join(name)))
-}
-
-fn opencode_managed_dir() -> PathBuf {
-    if cfg!(windows) {
-        let program_data = std::env::var_os("ProgramData").filter(|value| !value.is_empty());
-        return program_data
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-            .join("opencode");
-    }
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/Library/Application Support/opencode")
-    } else {
-        PathBuf::from("/etc/opencode")
-    }
-}
-
-fn opencode_path(source: &str, workspace: Option<&str>) -> Result<PathBuf, &'static str> {
-    if [
-        "OPENCODE_CONFIG",
-        "OPENCODE_CONFIG_DIR",
-        "OPENCODE_CONFIG_CONTENT",
-        "OPENCODE_MANAGED_CONFIG_DIR",
-        "OPENCODE_TEST_MANAGED_CONFIG_DIR",
-    ]
-    .into_iter()
-    .any(env_is_set)
-    {
-        return Err("opencode_override");
-    }
-    if has_opencode_files(&opencode_managed_dir()) {
-        return Err("opencode_override");
-    }
-    if source == "opencode_project"
-        && std::env::var("OPENCODE_DISABLE_PROJECT_CONFIG")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
-    {
-        return Err("opencode_override");
-    }
-
-    let candidates = sources::candidate_paths(source, workspace);
-    let mut candidates = candidates.into_iter();
-    let plain = candidates.next().ok_or("workspace_required")?;
-    if candidates.any(|candidate| has_config_file(&candidate)) {
-        return Err("opencode_alternate_file");
-    }
-    if has_opencode_files(&crate::paths::home_dir().join(".opencode")) {
-        return Err("opencode_alternate_file");
-    }
-    if source == "opencode_project"
-        && Path::new(workspace.ok_or("workspace_required")?)
-            .ancestors()
-            .skip(1)
-            .any(|parent| has_opencode_files(&parent.join(".opencode")))
-    {
-        return Err("opencode_alternate_file");
-    }
-    if source == "opencode_user"
-        && [
-            plain.with_file_name("config.json"),
-            plain.with_file_name("config"),
-        ]
-        .iter()
-        .any(|candidate| has_config_file(candidate))
-    {
-        return Err("opencode_alternate_file");
-    }
-    Ok(plain)
-}
-
 pub(super) fn source_info(source: &str, path: &Path, workspace: Option<&str>) -> McpSourceInfo {
-    let (form, reason, updatable) = match resolve(source, workspace) {
-        Ok(target) if target.adapter == Adapter::Grok => (
-            Some(adapter_form(target.adapter)),
-            Some("grok_edit_unverified"),
-            false,
-        ),
-        Ok(target) => (Some(adapter_form(target.adapter)), None, true),
-        Err(reason) => (None, Some(reason), false),
+    let (form, reason) = match resolve(source, workspace) {
+        Ok(target) => (Some(adapter_form(target.adapter)), None),
+        Err(reason) => (None, Some(reason)),
     };
     McpSourceInfo {
         source: source.to_owned(),
         path: path.to_string_lossy().into_owned(),
         exists: path.is_file(),
         creatable: form.is_some(),
-        updatable,
+        updatable: form.is_some(),
+        deletable: form.is_some(),
         crud_form: form,
         crud_reason_code: reason.map(str::to_owned),
     }
@@ -209,8 +87,14 @@ pub(super) fn source_info(source: &str, path: &Path, workspace: Option<&str>) ->
 
 pub(super) fn annotate_entry(entry: &mut McpConfigEntry, source: &McpSourceInfo) {
     entry.updatable = source.updatable;
-    entry.deletable = source.creatable;
+    entry.deletable = source.deletable;
     entry.crud_reason_code = source.crud_reason_code.clone();
+    if entry.engine == "opencode" && entry.writable {
+        if let Some(reason) = &source.crud_reason_code {
+            entry.writable = false;
+            entry.readonly_reason_code = Some(reason.clone());
+        }
+    }
 }
 
 fn resolve_target<'a>(source: &'a str, workspace: Option<&'a str>) -> Result<Target<'a>, McpError> {
@@ -334,11 +218,7 @@ impl Target<'_> {
                     .iter()
                     .find(|source| source.id == self.source)
                     .ok_or_else(|| McpError::invalid("unknown MCP source"))?;
-                if self.adapter == Adapter::Grok {
-                    sources::read::read_toml_source(source, &self.path)
-                } else {
-                    sources::read::read_json_source(source, &self.path)
-                }
+                sources::read::read_json_source(source, &self.path)
             }
         }
     }
@@ -366,11 +246,18 @@ pub(super) fn read_raw(
     entry_id: &str,
     version: &str,
     workspace: Option<&str>,
+    confirmed_path: Option<&str>,
 ) -> Result<McpServerInput, McpError> {
-    let (target, name) = entry_target(entry_id, workspace)?;
-    if target.adapter == Adapter::Grok {
-        return Err(McpError::new("readonly", "grok_edit_unverified"));
-    }
+    let (mut target, name) = entry_target(entry_id, workspace)?;
+    target.path = target
+        .path
+        .canonicalize()
+        .map_err(|error| McpError::from_io(error, &target.path))?;
+    consent::require(CredentialAccess::McpConfig {
+        path: &target.path,
+        confirmed_path,
+    })
+    .map_err(|path| McpError::new("consent_required", path))?;
     let raw = read_text(&target.path)?;
     check_version(&raw, version)?;
     match target.adapter {
@@ -383,7 +270,6 @@ pub(super) fn create(
     source: &str,
     input: &McpServerInput,
     workspace: Option<&str>,
-    grok_workspaces: &[String],
 ) -> Result<McpConfigEntry, McpError> {
     let _guard = WRITE_LOCK.lock();
     let target = resolve_target(source, workspace)?;
@@ -405,23 +291,9 @@ pub(super) fn create(
     }
     let raw = load_optional(&target.path)?;
     let updated = match target.adapter {
-        Adapter::Codex | Adapter::Grok => toml_config::create(
-            raw.as_deref().unwrap_or_default(),
-            target.adapter,
-            name,
-            input,
-        )?,
+        Adapter::Codex => toml_config::create(raw.as_deref().unwrap_or_default(), name, input)?,
         _ => json_config::create(&target, raw.as_deref().unwrap_or("{}"), name, input)?,
     };
-    if target.adapter == Adapter::Grok {
-        toml_config::check_grok_shared_name(
-            raw.as_deref().unwrap_or_default(),
-            &updated,
-            name,
-            workspace,
-            grok_workspaces,
-        )?;
-    }
     target.save(raw.as_deref(), &updated)?;
     target.reread(name)
 }
@@ -434,9 +306,6 @@ pub(super) fn update(
 ) -> Result<McpConfigEntry, McpError> {
     let _guard = WRITE_LOCK.lock();
     let (target, name) = entry_target(entry_id, workspace)?;
-    if target.adapter == Adapter::Grok {
-        return Err(McpError::new("readonly", "grok_edit_unverified"));
-    }
     if name != input.name {
         return Err(McpError::invalid("The MCP server name cannot be changed"));
     }
@@ -455,19 +324,15 @@ pub(super) fn delete(
     entry_id: &str,
     version: &str,
     workspace: Option<&str>,
-    grok_workspaces: &[String],
 ) -> Result<(), McpError> {
     let _guard = WRITE_LOCK.lock();
     let (target, name) = entry_target(entry_id, workspace)?;
     let raw = read_text(&target.path)?;
     check_version(&raw, version)?;
     let updated = match target.adapter {
-        Adapter::Codex | Adapter::Grok => toml_config::delete(&raw, target.adapter, name)?,
+        Adapter::Codex => toml_config::delete(&raw, name)?,
         _ => json_config::delete(&target, &raw, name)?,
     };
-    if target.adapter == Adapter::Grok {
-        toml_config::check_grok_shared_name(&raw, &updated, name, workspace, grok_workspaces)?;
-    }
     target.save(Some(&raw), &updated)?;
     if target
         .entries()?

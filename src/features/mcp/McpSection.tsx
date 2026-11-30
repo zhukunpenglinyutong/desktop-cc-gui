@@ -40,7 +40,7 @@ import {
   useAutoProbe,
   useMcpProbeStore,
 } from "./probe-store";
-import { engineIdFromHash, engineLabel } from "./labels";
+import { configErrorText, engineIdFromHash, engineLabel } from "./labels";
 import type {
   McpConfigEntry,
   McpConfigSource,
@@ -588,7 +588,12 @@ function ConfigSection({
   const creatableSources = engine.sources.filter(
     (source) => source.creatable === true && source.crudForm,
   );
-  const reasonCodes = [...new Set(engine.sources.flatMap((source) => source.crudReasonCode ?? []))];
+  const toggleSources = new Set(engine.config.entries.filter((entry) => entry.writable).map((entry) => entry.source));
+  const sourceLimits = engine.sources.flatMap(({ source, crudReasonCode }) => {
+    if (!crudReasonCode) return [];
+    const reason = crudReasonCode === "unverified" && toggleSources.has(source) ? "toggle_only" : crudReasonCode;
+    return [{ source, reason }];
+  });
   return (
     <section className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
@@ -597,8 +602,10 @@ function ConfigSection({
           <CreateMenu sources={creatableSources} onSelect={onCreate} />
         ) : null}
       </div>
-      {reasonCodes.map((reason) => (
-        <p key={reason} className="text-caption-1-regular text-text-secondary">{t(`mcp.crudReason.${reason}`)}</p>
+      {sourceLimits.map(({ source, reason }) => (
+        <p key={source} className="text-caption-1-regular text-text-secondary">
+          {t(`mcp.source.${source}`)}: {t(`mcp.crudReason.${reason}`)}
+        </p>
       ))}
       {entries.length === 0 ? (
         <>
@@ -720,7 +727,7 @@ export function McpSection() {
   const handleToggle = (entry: McpConfigEntry, enabled: boolean) => {
     setToggleError(null);
     void store.setEnabled(entry, enabled).catch((error: unknown) => {
-      setToggleError(error instanceof Error ? error.message : String(error));
+      setToggleError(configErrorText(t, error));
     });
   };
   const handleLaunchMode = (entry: McpConfigEntry, mode: McpLaunchMode) => {

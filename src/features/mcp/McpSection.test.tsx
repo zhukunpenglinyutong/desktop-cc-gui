@@ -68,6 +68,8 @@ function claudeUser(): McpConfigEntry {
     envKeys: ["API_KEY"],
     headerKeys: [],
     writable: false,
+    updatable: true,
+    deletable: true,
     readonlyReason: "Claude Code 未在该来源提供可验证的原生停用开关，这里只读展示",
     version: "v1",
   };
@@ -266,7 +268,7 @@ describe("McpSection", () => {
         sources: [
           { source: "codex_user", path: "config.toml", exists: true, creatable: true,
             crudForm: { transports: ["stdio", "http"], enabledOnCreate: true, workingDirectory: true } },
-          { source: "codex_project", path: ".codex/config.toml", exists: true, creatable: false },
+          { source: "codex_project", path: ".codex/config.toml", exists: true, creatable: false, crudReasonCode: "unverified" },
         ],
         config: { entries: [codexUser, codexProject], errors: [] },
       }),
@@ -280,6 +282,39 @@ describe("McpSection", () => {
     expect(document.querySelector('li > button[aria-label="删除 user"]')).not.toBeNull();
     expect(document.querySelector('[aria-label="编辑 project"]')).toBeNull();
     expect(document.querySelector('[aria-label="删除 project"]')).toBeNull();
+    expect(document.body.textContent).toContain("支持启用和停用现有服务，暂不支持新增、编辑或删除。");
+  });
+
+  it("shows an unadapted source without managing or automatically checking its services", async () => {
+    const kimi: McpConfigEntry = {
+      ...claudeProject(),
+      id: "kimi_user:example",
+      engine: "kimi",
+      name: "example",
+      source: "kimi_user",
+      scope: "user",
+      workspaceFile: false,
+      path: "/home/u/.kimi-code/mcp.json",
+      enabled: true,
+      writable: false,
+      readonlyReasonCode: "unverified_write",
+    };
+    api.inventory.mockResolvedValue(payload({ engines: [
+      engine("kimi", {
+        sources: [
+          { source: "kimi_user", path: kimi.path, exists: true, creatable: false, crudReasonCode: "unverified" },
+        ],
+        config: { entries: [kimi], errors: [] },
+      }),
+    ] }));
+    await renderSection();
+    expect(document.body.textContent).toContain("当前版本未适配此来源的 MCP 配置管理，可查看现有配置。");
+    expect(document.body.textContent).toContain(kimi.name);
+    expect(document.body.textContent).not.toContain("新增服务");
+    expect(document.querySelector('[aria-label="编辑 example"], [aria-label="删除 example"]')).toBeNull();
+    expect(api.probe).not.toHaveBeenCalled();
+    await act(async () => buttonExact("检测全部").click());
+    expect(api.probe).toHaveBeenCalledWith(kimi, null);
   });
 
   it("keeps config and runtime separate; a read-only entry keeps an inert switch with its reason", async () => {

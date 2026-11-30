@@ -114,6 +114,25 @@ describe("McpConfigFormDialog", () => {
     });
   };
 
+  it("确认后才读取并显示指定配置文件的原始值", async () => {
+    const entry = remoteEntry();
+    const path = "/isolated/actual/config.toml";
+    api.getRawEntry.mockRejectedValueOnce({ code: "consent_required", message: path });
+    api.getRawEntry.mockResolvedValueOnce({
+      name: entry.name, transport: "http", command: "", args: [], cwd: "", env: [],
+      url: entry.url, headers: [{ key: "Authorization", value: "example" }], enabled: true,
+    });
+
+    await render({ kind: "edit", entry });
+    expect(api.getRawEntry).toHaveBeenCalledExactlyOnceWith(entry, null, null);
+    expect(document.body.textContent).toContain(path);
+    expect(textareas()).toHaveLength(0);
+    await act(async () => button("读取配置").click());
+    expect(api.getRawEntry).toHaveBeenLastCalledWith(entry, null, path);
+    expect(textareas()[0].value).toBe("Authorization=example");
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
   it("新建 stdio：空表单不可提交；参数按行拆分，环境变量按第一个 = 拆分", async () => {
     await render({ kind: "create", source: "codex_user" });
     expect((button("创建") as HTMLButtonElement).disabled).toBe(true);
@@ -161,7 +180,7 @@ describe("McpConfigFormDialog", () => {
     } satisfies McpServerInput);
     await render({ kind: "edit", entry: remoteEntry() });
 
-    expect(api.getRawEntry).toHaveBeenCalledWith(remoteEntry(), null);
+    expect(api.getRawEntry).toHaveBeenCalledWith(remoteEntry(), null, null);
     const [name, url] = textInputs();
     expect(name.value).toBe("api");
     expect(name.disabled).toBe(true);

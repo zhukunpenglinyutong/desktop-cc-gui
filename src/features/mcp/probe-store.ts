@@ -159,14 +159,12 @@ export const useMcpProbeStore = create<McpProbeStore>((set, get) => {
 });
 
 /**
- * 打开页面时可以自动检测的条目：启用、可检测、随会话启动，且配置是用户自己
- * 的文件。工作区里的配置（`workspaceFile`）可能随仓库下载，检测会真的执行
- * 其中的命令，所以绝不自动跑；按需启动的条目也不自动跑（打开页面就启动一遍
- * 正是按需启动要避免的）。两者手动「检测」仍可用。
+ * 自动检测限于有可用写入操作、已启用、可检测且随会话启动的用户级配置。
  */
 export function autoProbeEligible(entries: McpConfigEntry[]): McpConfigEntry[] {
   return entries.filter(
     (entry) =>
+      (entry.writable || entry.updatable === true || entry.deletable === true) &&
       entry.enabled &&
       probeable(entry) &&
       entry.launchMode !== "onDemand" &&

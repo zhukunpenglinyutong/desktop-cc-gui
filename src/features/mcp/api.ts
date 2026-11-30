@@ -107,10 +107,11 @@ export const mcpApi = {
   getRawEntry: async (
     entry: McpConfigEntry,
     workspace: string | null,
+    confirmedPath: string | null,
   ): Promise<McpServerInput> => {
     try {
       return await invoke<McpServerInput>("mcp_get_raw_entry", {
-        request: { entryId: entry.id, version: entry.version, workspace },
+        request: { entryId: entry.id, version: entry.version, workspace, confirmedPath },
       });
     } catch (error) {
       throw normalize(error);

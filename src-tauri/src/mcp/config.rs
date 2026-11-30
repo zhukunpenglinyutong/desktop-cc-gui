@@ -19,6 +19,7 @@ use super::sources::{
     SOURCE_CLAUDE_LOCAL, SOURCE_CLAUDE_PROJECT, SOURCE_CLAUDE_USER, SOURCE_CODEX_PROJECT,
     SOURCE_CODEX_USER, REASON_NEEDS_WORKSPACE,
 };
+use super::write_target::project_toggle_file;
 use super::{parse_json, McpConfigEntry, McpConfigSection, McpError, McpSourceError, WRITE_LOCK};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -56,7 +57,7 @@ pub(crate) fn codex_user_config_path() -> PathBuf {
 pub(crate) fn claude_project_config_path(workspace: &Path) -> PathBuf {
     workspace.join(".mcp.json")
 }
-fn claude_project_settings_path(workspace: &Path) -> PathBuf {
+pub(super) fn claude_project_settings_path(workspace: &Path) -> PathBuf {
     workspace.join(".claude").join("settings.local.json")
 }
 pub(crate) fn codex_project_config_path(workspace: &Path) -> PathBuf {
@@ -689,20 +690,21 @@ pub(super) fn write_enabled(
     let _guard = WRITE_LOCK.lock();
     match source {
         SOURCE_CODEX_USER => {
-            set_codex_enabled_in(&codex_user_config_path(), name, enabled, expected_version)?;
-            reread_entry(&codex_user_config_path(), source, name, None)
+            let path = codex_user_config_path();
+            set_codex_enabled_in(&path, name, enabled, expected_version, false)?;
+            reread_entry(&path, source, name, None)
         }
         SOURCE_CODEX_PROJECT => {
-            let workspace = require_workspace(workspace)?;
-            let path = codex_project_config_path(Path::new(workspace));
-            set_codex_enabled_in(&path, name, enabled, expected_version)?;
-            reread_entry(&path, source, name, Some(Path::new(workspace)))
+            let workspace = Path::new(require_workspace(workspace)?);
+            let path = project_toggle_file(source, workspace)?;
+            set_codex_enabled_in(&path, name, enabled, expected_version, true)?;
+            reread_entry(&path, source, name, Some(workspace))
         }
         SOURCE_CLAUDE_PROJECT => {
             let workspace = require_workspace(workspace)?;
             let workspace_path = Path::new(workspace);
             let config_path = claude_project_config_path(workspace_path);
-            let settings_path = claude_project_settings_path(workspace_path);
+            let settings_path = project_toggle_file(source, workspace_path)?;
             set_claude_project_enabled(
                 &config_path,
                 &settings_path,
@@ -815,6 +817,7 @@ fn set_codex_enabled_in(
     name: &str,
     enabled: bool,
     expected_version: &str,
+    project_file: bool,
 ) -> Result<(), McpError> {
     let raw = read_text(path)?;
     let current = file_hash(raw.as_bytes());
@@ -839,7 +842,12 @@ fn set_codex_enabled_in(
         )));
     };
     server.insert("enabled", toml_value(enabled));
-    crate::settings::atomic_write(path, &document.to_string()).map_err(McpError::internal)
+    let write = if project_file {
+        crate::settings::atomic_replace
+    } else {
+        crate::settings::atomic_write
+    };
+    write(path, &document.to_string()).map_err(McpError::internal)
 }
 
 /// Claude 用户 / local 作用域的启停：写 `~/.claude.json` 里该项目的
@@ -1029,7 +1037,7 @@ fn set_claude_project_enabled(
     let mut text = serde_json::to_string_pretty(&settings)
         .map_err(|error| McpError::internal(error.to_string()))?;
     text.push('\n');
-    crate::settings::atomic_write(settings_path, &text).map_err(McpError::internal)
+    crate::settings::atomic_replace(settings_path, &text).map_err(McpError::internal)
 }
 
 #[cfg(test)]
@@ -1109,7 +1117,7 @@ mod tests {
         assert_eq!(before[0].env_keys, vec!["API_KEY", "PLAIN"]);
         assert_eq!(before[0].args_count, 2);
 
-        set_codex_enabled_in(&path, "alpha", false, &version).unwrap();
+        set_codex_enabled_in(&path, "alpha", false, &version, false).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("# keep me"), "comment preserved: {raw}");
         assert!(raw.contains("top_level = 1"));
@@ -1118,7 +1126,7 @@ mod tests {
         assert!(!disabled[0].enabled);
 
         let version = file_hash(raw.as_bytes());
-        set_codex_enabled_in(&path, "alpha", true, &version).unwrap();
+        set_codex_enabled_in(&path, "alpha", true, &version, false).unwrap();
         let enabled = read_codex_toml(&path, SOURCE_CODEX_USER).unwrap();
         assert!(enabled[0].enabled);
     }
@@ -1128,7 +1136,7 @@ mod tests {
         let dir = TempDir::new("codex-conflict");
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "[mcp_servers.alpha]\ncommand = \"npx\"\n").unwrap();
-        let error = set_codex_enabled_in(&path, "alpha", false, "stale-hash").unwrap_err();
+        let error = set_codex_enabled_in(&path, "alpha", false, "stale-hash", false).unwrap_err();
         assert_eq!(error.code, "conflict");
         // 文件未被改写。
         assert!(std::fs::read_to_string(&path).unwrap().contains("command"));
@@ -1141,13 +1149,13 @@ mod tests {
         let original = "[mcp_servers.alpha]\ncommand = \"npx\"\n";
         std::fs::write(&path, original).unwrap();
         let version = file_hash(original.as_bytes());
-        let error = set_codex_enabled_in(&path, "ghost", false, &version).unwrap_err();
+        let error = set_codex_enabled_in(&path, "ghost", false, &version, false).unwrap_err();
         assert_eq!(error.code, "not_found");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 
         std::fs::write(&path, "top = 1\n").unwrap();
         let version = file_hash(b"top = 1\n");
-        let error = set_codex_enabled_in(&path, "alpha", false, &version).unwrap_err();
+        let error = set_codex_enabled_in(&path, "alpha", false, &version, false).unwrap_err();
         assert_eq!(error.code, "not_found");
     }
 
@@ -1159,7 +1167,7 @@ mod tests {
         let error = read_codex_toml(&path, SOURCE_CODEX_USER).unwrap_err();
         assert_eq!(error.code, "format");
         let version = file_hash(b"not = [valid");
-        let error = set_codex_enabled_in(&path, "alpha", false, &version).unwrap_err();
+        let error = set_codex_enabled_in(&path, "alpha", false, &version, false).unwrap_err();
         assert_eq!(error.code, "format");
     }
 

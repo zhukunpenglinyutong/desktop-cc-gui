@@ -19,10 +19,18 @@ export function readonlyReasonText(t: Translate, entry: McpConfigEntry): string 
   const code = entry.readonlyReasonCode;
   if (code) {
     return t(`mcp.readonlyReason.${code}`, {
-      defaultValue: entry.readonlyReason ?? t("mcp.readonly"),
+      defaultValue: entry.readonlyReason ?? t(`mcp.crudReason.${code}`, { defaultValue: t("mcp.readonly") }),
     });
   }
   return entry.readonlyReason ?? t("mcp.readonly");
+}
+
+export function configErrorText(t: Translate, error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if ((error as { code?: unknown } | null | undefined)?.code === "readonly") {
+    return t(`mcp.crudReason.${message}`, { defaultValue: message });
+  }
+  return message;
 }
 
 /** 引擎深链（`#/settings?page=mcp&engine=codex`）——从 hash 读取，让设置

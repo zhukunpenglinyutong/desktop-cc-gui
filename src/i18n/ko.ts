@@ -2454,18 +2454,19 @@ export const ko: Messages = {
       addServerTo: "다음에 서버 추가…",
     },
     crudReason: {
-      unverified: "이 소스에서는 서버를 추가, 편집 또는 삭제할 수 없습니다.",
+      unverified: "이 소스는 MCP 설정 관리를 지원하지 않습니다. 기존 설정은 볼 수 있습니다.",
+      toggle_only: "기존 서버를 활성화하거나 비활성화할 수 있습니다. 추가, 편집 및 삭제는 지원하지 않습니다.",
       workspace_required: "이 소스를 관리하려면 작업 공간을 선택하세요.",
       unsafe_workspace_file: "프로젝트 설정 링크나 작업 공간 외부 경로를 통해서는 서버를 변경할 수 없습니다.",
       opencode_override: "OpenCode가 설정 덮어쓰기를 사용합니다. 여기에서 이 소스를 변경할 수 없습니다.",
-      opencode_alternate_file: "OpenCode에 JSONC 또는 다른 설정 파일이 있습니다. 이곳에서는 해당 설정을 변경할 수 없습니다.",
-      grok_edit_unverified: "Grok 사용자 설정에서는 서버 추가와 삭제만 지원합니다.",
-      grok_shared_name: "작업 공간에 이름이 같은 Grok 서버가 있습니다. 기존 비활성화 상태를 유지하기 위해 작업을 중단했습니다."
+      opencode_alternate_file: "OpenCode에 JSONC 또는 다른 설정 파일이 있습니다. 이곳에서는 해당 설정을 변경할 수 없습니다."
     },
     form: {
       titleCreate: "MCP 서버 추가",
       titleEdit: "{{name}} 편집",
       loading: "현재 설정을 읽는 중…",
+      confirmRead: "편집하려면 아래 파일의 원본 값을 읽어야 합니다. 이 파일에는 인증 정보가 포함될 수 있습니다.",
+      readConfig: "설정 읽기",
       name: "이름",
       nameHint: "이름에는 영문자, 숫자, 하이픈, 밑줄만 사용할 수 있습니다.",
       nameLocked: "편집할 때 이름을 변경할 수 없습니다.",

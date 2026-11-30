@@ -1,7 +1,7 @@
 /**
  * MCP 服务的新增 / 编辑表单：一次只填一种传输（stdio 用命令，远程用地址），
- * env / headers 用键值对列表。编辑态先通过 `getRawEntry` 拉文件里的原始
- * 值（不脱敏），提交时走版本比对的 update；新增走 create。
+ * env / headers 用键值对列表。编辑态确认文件路径后读取原始值，提交时走
+ * 版本比对的 update；新增走 create。
  *
  * 启停不在这张表单里：它是独立的 `mcp_set_enabled` 通道，表单不碰
  * （编辑态后端也会忽略 `enabled`，避免「改个参数」把停用状态重置）。
@@ -15,6 +15,7 @@ import { Button } from "@/components/base/buttons/button";
 import { Input } from "@/components/base/input/input";
 import { ModalShell } from "@/components/dialogs";
 import { mcpApi } from "./api";
+import { configErrorText } from "./labels";
 import { ROW_ICON_BUTTON } from "./probe-ui";
 import type {
   McpConfigEntry,
@@ -74,14 +75,6 @@ function isConfigConflict(error: unknown): boolean {
   return (error as { code?: unknown } | null | undefined)?.code === "conflict";
 }
 
-function configErrorMessage(error: unknown, t: ReturnType<typeof useTranslation>["t"]): string {
-  const message = error instanceof Error ? error.message : String(error);
-  if ((error as { code?: unknown } | null | undefined)?.code === "readonly") {
-    return t(`mcp.crudReason.${message}`, { defaultValue: message });
-  }
-  return message;
-}
-
 function isHttpUrl(value: string): boolean {
   try {
     return ["http:", "https:"].includes(new URL(value).protocol);
@@ -107,18 +100,21 @@ export function McpConfigFormDialog({
   const [envText, setEnvText] = useState("");
   const [headersText, setHeadersText] = useState("");
   const [loading, setLoading] = useState(isEdit);
+  const [consentPath, setConsentPath] = useState<string | null>(null);
+  const [confirmedPath, setConfirmedPath] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [conflict, setConflict] = useState(false);
 
-  // 编辑态回显：从文件里读原始值（未脱敏）。失败时表单保持空，错误显示出来。
+  // 确认路径后回显原始值；读取失败时不渲染表单。
   useEffect(() => {
     if (mode.kind !== "edit") return;
     let cancelled = false;
     setLoading(true);
+    setConsentPath(null);
     mcpApi
-      .getRawEntry(mode.entry, mode.workspace)
+      .getRawEntry(mode.entry, mode.workspace, confirmedPath)
       .then((raw) => {
         if (cancelled) return;
         setForm(raw);
@@ -129,14 +125,20 @@ export function McpConfigFormDialog({
       })
       .catch((error: unknown) => {
         if (cancelled) return;
+        const failure = error as { code?: unknown; message?: unknown } | null;
+        if (failure?.code === "consent_required" && typeof failure.message === "string") {
+          setConsentPath(failure.message);
+          setLoading(false);
+          return;
+        }
         setConflict(isConfigConflict(error));
-        setLoadError(configErrorMessage(error, t));
+        setLoadError(configErrorText(t, error));
         setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [mode, t]);
+  }, [mode, t, confirmedPath]);
 
   const patch = (part: Partial<McpServerInput>) =>
     setForm((value) => ({ ...value, ...part }));
@@ -156,7 +158,7 @@ export function McpConfigFormDialog({
   const close = () => onClose(conflict);
 
   const submit = async () => {
-    if (validationError || loading || loadError || conflict || submitting) return;
+    if (validationError || loading || consentPath || loadError || conflict || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
     const args = argsReadOnly || argsText === argsToText(form.args) ? form.args : textToArgs(argsText);
@@ -177,7 +179,7 @@ export function McpConfigFormDialog({
       onClose();
     } catch (error: unknown) {
       setConflict(isEdit && isConfigConflict(error));
-      setSubmitError(configErrorMessage(error, t));
+      setSubmitError(configErrorText(t, error));
     } finally {
       setSubmitting(false);
     }
@@ -204,6 +206,11 @@ export function McpConfigFormDialog({
         <div className="flex items-center gap-2 py-6 text-text-secondary">
           <Loader2 className="size-4 animate-spin" />
           <span className="text-body-2-regular">{t("mcp.form.loading")}</span>
+        </div>
+      ) : consentPath ? (
+        <div className="flex flex-col gap-2 text-body-2-regular text-text-secondary">
+          <p>{t("mcp.form.confirmRead")}</p>
+          <p className="break-all font-mono">{consentPath}</p>
         </div>
       ) : loadError ? (
         <p role="alert" className="text-body-2-regular text-text-error-primary">
@@ -341,18 +348,24 @@ export function McpConfigFormDialog({
           <Button variant="secondary" size="small" onClick={close}>
             {t("common.cancel")}
           </Button>
-          <Button
-            variant="primary"
-            size="small"
-            disabled={Boolean(validationError || loadError) || submitting || loading || conflict}
-            onClick={() => void submit()}
-          >
-            {submitting
-              ? t("mcp.form.saving")
-              : isEdit
-                ? t("mcp.form.save")
-                : t("mcp.form.create")}
-          </Button>
+          {consentPath ? (
+            <Button variant="primary" size="small" onClick={() => setConfirmedPath(consentPath)}>
+              {t("mcp.form.readConfig")}
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              size="small"
+              disabled={Boolean(validationError || loadError) || submitting || loading || conflict}
+              onClick={() => void submit()}
+            >
+              {submitting
+                ? t("mcp.form.saving")
+                : isEdit
+                  ? t("mcp.form.save")
+                  : t("mcp.form.create")}
+            </Button>
+          )}
         </div>
       </div>
     </ModalShell>
@@ -388,7 +401,7 @@ export function McpDeleteConfirmDialog({
       onClose();
     } catch (error: unknown) {
       setConflict(isConfigConflict(error));
-      setDeleteError(configErrorMessage(error, t));
+      setDeleteError(configErrorText(t, error));
     } finally {
       setDeleting(false);
     }

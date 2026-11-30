@@ -150,10 +150,21 @@ fn codex_crud_through_desktop_commands() {
         + "bearer_token_env_var = 'EXAMPLE_TOKEN'\nenv_http_headers = { X-Team = 'EXAMPLE_TEAM' }\nstartup_timeout_sec = 9\n";
     std::fs::write(&config, &text).unwrap();
     let version = crate::mcp::config::file_hash(text.as_bytes());
+    let resolved = config.canonicalize().unwrap();
+    for confirmed_path in [None, Some("different/config.toml")] {
+        let denied = invoke(
+            &webview,
+            "mcp_get_raw_entry",
+            json!({ "entryId": "codex_user:example", "version": &version, "confirmedPath": confirmed_path }),
+        )
+        .unwrap_err();
+        assert_eq!(denied["code"], "consent_required");
+        assert_eq!(denied["message"], resolved.to_string_lossy().as_ref());
+    }
     let raw = invoke(
         &webview,
         "mcp_get_raw_entry",
-        json!({ "entryId": "codex_user:example", "version": &version }),
+        json!({ "entryId": "codex_user:example", "version": &version, "confirmedPath": &resolved }),
     )
     .unwrap();
     assert_eq!(raw["transport"], "http");
@@ -197,7 +208,7 @@ fn codex_crud_through_desktop_commands() {
     let raw = invoke(
         &webview,
         "mcp_get_raw_entry",
-        json!({ "entryId": "codex_user:example", "version": &version }),
+        json!({ "entryId": "codex_user:example", "version": &version, "confirmedPath": &resolved }),
     )
     .unwrap();
     assert_eq!(raw["args"], json!(["", " value "]));
@@ -213,7 +224,7 @@ fn codex_crud_through_desktop_commands() {
         let conflict = invoke(
             &webview,
             "mcp_get_raw_entry",
-            json!({ "entryId": "codex_user:example", "version": version }),
+            json!({ "entryId": "codex_user:example", "version": version, "confirmedPath": &resolved }),
         )
         .unwrap_err();
         assert_eq!(conflict["code"], "conflict");
@@ -266,19 +277,20 @@ fn other_sources_reject_every_crud_operation() {
         "agy_user",
         "dsh_profile",
         "omp_user",
+        "grok_user",
         "grok_project",
         "codex_project",
         "other",
     ] {
         let entry_id = format!("{source}:example");
         let info = source_info(source, Path::new("unused"), None);
-        assert!(!info.creatable && !info.updatable && info.crud_form.is_none());
+        assert!(!info.creatable && !info.updatable && !info.deletable && info.crud_form.is_none());
         assert_eq!(
-            create(source, &input, None, &[]).unwrap_err().code,
+            create(source, &input, None).unwrap_err().code,
             "readonly"
         );
         assert_eq!(
-            read_raw(&entry_id, "unused", None).unwrap_err().code,
+            read_raw(&entry_id, "unused", None, None).unwrap_err().code,
             "readonly"
         );
         assert_eq!(
@@ -286,7 +298,7 @@ fn other_sources_reject_every_crud_operation() {
             "readonly"
         );
         assert_eq!(
-            delete(&entry_id, "unused", None, &[]).unwrap_err().code,
+            delete(&entry_id, "unused", None).unwrap_err().code,
             "readonly"
         );
     }
@@ -301,12 +313,12 @@ fn create_initializes_codex_home_and_rejects_duplicate_without_writing() {
         "name": "example", "transport": "stdio", "command": "npx", "enabled": false,
     }))
     .unwrap();
-    let entry = create(SOURCE_CODEX_USER, &input, None, &[]).unwrap();
+    let entry = create(SOURCE_CODEX_USER, &input, None).unwrap();
     assert!(!entry.enabled);
     let path = home.path.join("config.toml");
     let before = std::fs::read(&path).unwrap();
     assert_eq!(
-        create(SOURCE_CODEX_USER, &input, None, &[])
+        create(SOURCE_CODEX_USER, &input, None)
             .unwrap_err()
             .code,
         "conflict"

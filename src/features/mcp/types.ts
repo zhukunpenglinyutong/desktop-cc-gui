@@ -183,6 +183,7 @@ export interface McpInventory {
 }
 
 export type McpErrorCode =
+  | "consent_required"
   | "readonly"
   | "conflict"
   | "not_found"
