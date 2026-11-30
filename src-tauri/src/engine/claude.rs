@@ -35,11 +35,38 @@ struct PendingTool {
     tool_call_id: Option<String>,
 }
 
-/// Reply using the exact input parked by the host. A dismissal denies the call.
-pub(crate) fn tool_permission_response(request_id: &str, input: Option<&Value>) -> Value {
-    let response = match input {
-        Some(input) => serde_json::json!({ "behavior": "allow", "updatedInput": input }),
-        None => serde_json::json!({ "behavior": "deny", "message": "Tool permission was not granted." }),
+/// Why the host denied a tool call. The model reads the deny text and its next
+/// step differs: the user said no, nobody answered, or nobody was asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolDenial {
+    /// The user pressed Deny on the approval card.
+    User,
+    /// The card got no answer before the host's deadline.
+    Timeout,
+    /// No card was shown: no chat UI, plan exit, or the visible turn had ended.
+    Unshown,
+}
+
+/// Reply using the exact input parked by the host.
+pub(crate) fn tool_permission_response(
+    request_id: &str,
+    tool_name: &str,
+    reply: Result<&Value, ToolDenial>,
+) -> Value {
+    let response = match reply {
+        Ok(input) => serde_json::json!({ "behavior": "allow", "updatedInput": input }),
+        Err(denial) => {
+            let message = match denial {
+                ToolDenial::User => format!("The user denied permission for this {tool_name} call."),
+                ToolDenial::Timeout => format!(
+                    "Nobody answered the permission prompt for this {tool_name} call in time, so it was denied. Work around it, or tell the user what you would have run so they can approve it."
+                ),
+                ToolDenial::Unshown => format!(
+                    "The {tool_name} call was denied automatically because its permission request could not be shown to the user. Work around it, or tell the user what you would have run so they can approve it another way."
+                ),
+            };
+            serde_json::json!({ "behavior": "deny", "message": message })
+        }
     };
     serde_json::json!({
         "type": "control_response",
@@ -1204,15 +1231,36 @@ mod tests {
     #[test]
     fn tool_permission_response_is_scoped_to_one_request() {
         let input = serde_json::json!({ "command": "pwd", "description": "Show working directory" });
-        let allow = super::tool_permission_response("approval-1", Some(&input));
+        let allow = super::tool_permission_response("approval-1", "Bash", Ok(&input));
         assert_eq!(allow["response"]["request_id"], "approval-1");
         assert_eq!(
             allow["response"]["response"],
             serde_json::json!({ "behavior": "allow", "updatedInput": input })
         );
-        let deny = super::tool_permission_response("approval-1", None);
+        let deny = super::tool_permission_response("approval-1", "Bash", Err(super::ToolDenial::User));
         assert_eq!(deny["response"]["response"]["behavior"], "deny");
         assert!(deny["response"]["response"].get("updatedInput").is_none());
+    }
+
+    #[test]
+    fn tool_denial_text_tells_the_model_who_refused() {
+        let message = |denial| {
+            super::tool_permission_response("r", "Bash", Err(denial))["response"]["response"]["message"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let user = message(super::ToolDenial::User);
+        let timeout = message(super::ToolDenial::Timeout);
+        let unshown = message(super::ToolDenial::Unshown);
+        assert_eq!(user, "The user denied permission for this Bash call.");
+        assert!(timeout.starts_with("Nobody answered the permission prompt for this Bash call"));
+        assert!(unshown.contains("could not be shown to the user"));
+        // Only the user's own refusal may claim the user refused.
+        for automatic in [&timeout, &unshown] {
+            assert!(!automatic.contains("user denied"), "{automatic}");
+            assert!(automatic.contains("Work around it"), "{automatic}");
+        }
     }
 
     #[test]

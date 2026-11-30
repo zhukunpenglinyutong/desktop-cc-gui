@@ -1,6 +1,7 @@
 //! Stdout reader and per-turn streaming state: the capped line reader,
 //! event dispatch core, and settle/cleanup path for engine process runs.
 
+use super::claude::ToolDenial;
 use super::codex_usage;
 use super::events::EngineEvent;
 #[cfg(test)]
@@ -408,7 +409,7 @@ impl TurnCore {
         &self,
         state: &mut TurnState,
         request_id: &str,
-        decision: Option<bool>,
+        verdict: Result<(), ToolDenial>,
     ) -> Result<(), String> {
         let entry = self
             .registry
@@ -424,9 +425,11 @@ impl TurnCore {
         let input = pending
             .get("claudePermission")
             .ok_or_else(|| "request is not a tool permission".to_string())?;
+        let tool_name = pending["toolName"].as_str().unwrap_or("tool");
         let line = super::claude::tool_permission_response(
             request_id,
-            (decision == Some(true)).then_some(input),
+            tool_name,
+            verdict.map(|()| input),
         );
         self.registry
             .write_line(&self.run_id, line.to_string())
@@ -435,7 +438,7 @@ impl TurnCore {
             questions.remove(request_id);
         }
         state.permission_deadlines.remove(request_id);
-        if decision == Some(false) {
+        if verdict == Err(ToolDenial::User) {
             if let Some(id) = pending["toolUseId"]
                 .as_str()
                 .filter(|id| !id.trim().is_empty())
@@ -443,7 +446,13 @@ impl TurnCore {
                 state.resolved_denials.insert(id.to_string());
             }
         }
-        if let Some(allow) = decision {
+        // Only the user's own choice is a decision; automatic denials expire the card.
+        let decision = match verdict {
+            Ok(()) => Some("allow"),
+            Err(ToolDenial::User) => Some("deny"),
+            Err(_) => None,
+        };
+        if let Some(decision) = decision {
             super::activity::observe(
                 &self.run_id,
                 &self.engine_id,
@@ -458,7 +467,7 @@ impl TurnCore {
                 "question_settled",
                 serde_json::json!({
                     "requestId": request_id,
-                    "decision": if allow { "allow" } else { "deny" },
+                    "decision": decision,
                 }),
             );
         } else {
@@ -900,6 +909,7 @@ impl TurnCore {
                                 request_id.clone(),
                                 serde_json::json!({
                                     "claudePermission": input,
+                                    "toolName": tool_name,
                                     "toolUseId": tool_use_id,
                                 }),
                             );
@@ -931,7 +941,12 @@ impl TurnCore {
                 }
                 let registry = Arc::clone(&self.registry);
                 let run_id = self.run_id.clone();
-                let line = super::claude::tool_permission_response(&request_id, None).to_string();
+                let line = super::claude::tool_permission_response(
+                    &request_id,
+                    &tool_name,
+                    Err(ToolDenial::Unshown),
+                )
+                .to_string();
                 tokio::spawn(async move {
                     let _ = registry.write_line(&run_id, line).await;
                 });
@@ -1431,8 +1446,9 @@ pub(crate) async fn run_process_reader(
         let read = tokio::select! {
             line = read_line_capped(&mut reader, &mut line_buf) => line,
             Some(decision) = async { decisions.as_mut()?.recv().await }, if !child_exited => {
+                let verdict = if decision.allow { Ok(()) } else { Err(ToolDenial::User) };
                 let result = ctx.core.resolve_tool_permission(
-                    &mut state, &decision.request_id, Some(decision.allow),
+                    &mut state, &decision.request_id, verdict,
                 ).await;
                 let _ = decision.reply.send(result);
                 continue;
@@ -1442,7 +1458,7 @@ pub(crate) async fn run_process_reader(
                 tokio::time::sleep_until(deadline).await;
                 Some(id)
             }, if !child_exited => {
-                if let Err(error) = ctx.core.resolve_tool_permission(&mut state, &request_id, None).await {
+                if let Err(error) = ctx.core.resolve_tool_permission(&mut state, &request_id, Err(ToolDenial::Timeout)).await {
                     ctx.dispatch_event(&mut state, EngineEvent::Error(error));
                     break;
                 }
@@ -1538,7 +1554,7 @@ pub(crate) async fn run_process_reader(
                 while let Some(request_id) = state.permission_deadlines.keys().next().cloned() {
                     if let Err(error) = ctx
                         .core
-                        .resolve_tool_permission(&mut state, &request_id, None)
+                        .resolve_tool_permission(&mut state, &request_id, Err(ToolDenial::Unshown))
                         .await
                     {
                         ctx.dispatch_event(&mut state, EngineEvent::Error(error));

@@ -865,13 +865,21 @@ echo '{"type":"result","subtype":"success","session_id":"fake-approval","permiss
             "behavior": "allow", "updatedInput": { "command": "pwd" },
         })
     );
+    // The model acts on the deny text: a user refusal must not read like a
+    // timeout, and neither may pretend the other happened.
+    let user_denied = frame("deny.json")["response"]["response"].clone();
+    assert_eq!(user_denied["behavior"], "deny");
     assert_eq!(
-        frame("deny.json")["response"]["response"]["behavior"],
-        "deny"
+        user_denied["message"],
+        "The user denied permission for this Glob call."
     );
-    assert_eq!(
-        frame("expire.json")["response"]["response"]["behavior"],
-        "deny"
+    let timed_out = frame("expire.json")["response"]["response"].clone();
+    assert_eq!(timed_out["behavior"], "deny");
+    assert!(
+        timed_out["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("Nobody answered the permission prompt for this Bash call")),
+        "{timed_out}"
     );
     let events = events.lock().unwrap();
     let denials: Vec<_> = events
@@ -1046,6 +1054,20 @@ fn recorded_reply(workspace: &std::path::Path) -> Option<Value> {
     serde_json::from_str(&reply).ok()
 }
 
+/// A deny the host sent without asking anyone must say so, not read as the
+/// user's own refusal.
+#[cfg(unix)]
+fn assert_unshown_deny(reply: &Value) {
+    let response = &reply["response"]["response"];
+    assert_eq!(response["behavior"], "deny");
+    assert!(
+        response["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("could not be shown to the user")),
+        "{response}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
@@ -1068,7 +1090,7 @@ async fn approval_pending_at_parked_done_still_gets_a_reply() {
     let _ = engine::interrupt_session(app.state(), run).await;
     let reply = reply.expect("the parked CLI must receive a reply");
     assert_eq!(reply["response"]["request_id"], "bg");
-    assert_eq!(reply["response"]["response"]["behavior"], "deny");
+    assert_unshown_deny(&reply);
 }
 
 #[cfg(unix)]
@@ -1092,7 +1114,7 @@ async fn approval_after_parked_done_is_denied_without_a_card() {
         .expect("done");
     let reply = eventually(|| recorded_reply(&workspace)).await;
     let _ = engine::interrupt_session(app.state(), run).await;
-    assert_eq!(reply.expect("the parked CLI must receive a reply")["response"]["response"]["behavior"], "deny");
+    assert_unshown_deny(&reply.expect("the parked CLI must receive a reply"));
     assert!(position(&events, "question").is_none());
 }
 
@@ -1105,7 +1127,7 @@ async fn plan_exit_is_not_offered_as_a_one_off_tool_approval() {
     let (app, events, run, workspace) = start_approval_run("approval-plan", &body, "plan").await;
     let reply = eventually(|| recorded_reply(&workspace)).await;
     let _ = engine::interrupt_session(app.state(), run).await;
-    assert_eq!(reply.expect("the CLI must receive a reply")["response"]["response"]["behavior"], "deny");
+    assert_unshown_deny(&reply.expect("the CLI must receive a reply"));
     assert!(position(&events, "question").is_none());
 }
 
