@@ -148,43 +148,71 @@ export function normalizeEngineEvent(
     }
 
     // A mutating tool call may report its path in the call args, while OMP's
-    // edit tool reports the authoritative path only in result.details.path.
-    // Either shape is structured host data; neither asserts write success.
+    // edit tool reports the authoritative path(s) in result.details.path or
+    // result.details.perFileResults[]. Failed tool results (isError/is_error)
+    // never emit `file-changed` — they fall through to `tool-finished`.
     if (Object.hasOwn(MUTATING_TOOLS, toolName) && data.hasResult) {
       const pending =
         data.toolCallId !== null ? takePendingFileChange(event.runId, data.toolCallId) : null;
-      const paths = collectFileChangePaths(args, data.result);
-      if (paths.length === 0 && pending !== null) paths.push(...pending.paths);
-      const preview =
-        resultDetailsDiff(data.result) ??
-        (args ? fileChangePreview(args) : null) ??
-        pending?.preview ??
-        null;
-      if (paths.length > 0) {
-        const change = {
-          ...base,
-          kind: "file-changed" as const,
-          change: "touched" as const,
-          ...(preview === null ? {} : { preview }),
-        };
-        // 参数里的相对路径与结果里的绝对路径可能指向同一文件，按归一化
-        // 后的工作区相对路径去重。
-        const relativePaths: string[] = [];
-        for (const path of paths) {
-          const relative = workspaceRelative(path, context.workspacePath);
-          if (!relativePaths.includes(relative)) relativePaths.push(relative);
+      const resultRecord = asRecord(data.result);
+      const failed = resultRecord?.isError === true || resultRecord?.is_error === true;
+      if (!failed) {
+        const perFile = resultPerFileChanges(data.result, context.workspacePath);
+        if (perFile !== null) {
+          // 多文件调用以引擎逐文件结果为准；某项没有 diff 时不回退到合并的
+          // input 原文，避免把其他文件的改动串进当前文件。
+          if (perFile.length === 1) {
+            return {
+              ...base,
+              kind: "file-changed",
+              change: "touched",
+              path: perFile[0].path,
+              ...(perFile[0].preview === null ? {} : { preview: perFile[0].preview }),
+            };
+          }
+          if (perFile.length > 1) {
+            return perFile.map((entry, index) => ({
+              ...base,
+              eventId: `${base.eventId}:file:${index}`,
+              kind: "file-changed",
+              change: "touched",
+              path: entry.path,
+              ...(entry.preview === null ? {} : { preview: entry.preview }),
+            }));
+          }
+        } else {
+          const paths = collectFileChangePaths(args, data.result);
+          if (paths.length === 0 && pending !== null) paths.push(...pending.paths);
+          const relativePaths = dedupeFilePaths(paths, context.workspacePath);
+          if (relativePaths.length > 0) {
+            // 只有单文件调用才共用整段 preview；没有 perFileResults 的多文件
+            // 调用无法可靠拆分逐文件预览，宁缺毋滥。
+            const preview =
+              relativePaths.length === 1
+                ? (resultDetailsDiff(data.result) ??
+                  (args ? fileChangePreview(args) : null) ??
+                  pending?.preview ??
+                  null)
+                : null;
+            const change = {
+              ...base,
+              kind: "file-changed" as const,
+              change: "touched" as const,
+              ...(preview === null ? {} : { preview }),
+            };
+            if (relativePaths.length === 1) {
+              return { ...change, path: relativePaths[0] };
+            }
+            // 一次调用可改多个文件（hashline 的多 `[path#tag]` 段、apply_patch
+            // 的多文件 patch）：每个路径一条事件，eventId 加稳定后缀避免被
+            // 消费方当重复事件丢掉。
+            return relativePaths.map((path, index) => ({
+              ...change,
+              eventId: `${base.eventId}:file:${index}`,
+              path,
+            }));
+          }
         }
-        if (relativePaths.length === 1) {
-          return { ...change, path: relativePaths[0] };
-        }
-        // 一次调用可改多个文件（hashline 的多 `[path#tag]` 段、apply_patch
-        // 的多文件 patch）：每个路径一条事件，eventId 加稳定后缀避免被
-        // 消费方当重复事件丢掉。
-        return relativePaths.map((path, index) => ({
-          ...change,
-          eventId: `${base.eventId}:file:${index}`,
-          path,
-        }));
       }
     }
 
@@ -335,6 +363,58 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/** 非文件路径的 URI 协议前缀（如 OMP 的 `proc://`、`xd://`、`agent://`）。
+ *  Windows 盘符 `C:\` / `C:/` 不含 `://`，不会匹配。 */
+const NON_FILE_SCHEME_RE = /^[a-z][a-z0-9+.-]+:\/\//i;
+
+interface PerFileChange {
+  path: string;
+  preview: string | null;
+}
+
+/** OMP 多文件编辑在 `result.details.perFileResults[]` 里给出逐文件 path 与 diff。
+ *  仅在字段存在且为数组时返回去重并过滤非文件 URI 后的数组（失败项跳过）；
+ *  否则返回 null 走常规路径收集。 */
+function resultPerFileChanges(
+  result: unknown,
+  workspacePath: string,
+): PerFileChange[] | null {
+  const details = asRecord(asRecord(result)?.details);
+  const raw = details?.perFileResults;
+  if (!Array.isArray(raw)) return null;
+  const byPath = new Map<string, PerFileChange>();
+  for (const item of raw) {
+    const record = asRecord(item);
+    if (!record || record.isError === true || record.is_error === true) continue;
+    const rawPath = firstString(record, [...PATH_ARGS, "resolvedPath"]);
+    if (!rawPath) continue;
+    const cleaned = unquotePath(rawPath);
+    if (!cleaned || NON_FILE_SCHEME_RE.test(cleaned)) continue;
+    const relative = workspaceRelative(cleaned, workspacePath);
+    const diff = stringArg(record, ["diff", "patch"]);
+    const preview = diff !== null && diff.trim() ? boundedPreview(diff) : null;
+    const existing = byPath.get(relative);
+    if (!existing) {
+      byPath.set(relative, { path: relative, preview });
+    } else if (existing.preview === null && preview !== null) {
+      existing.preview = preview;
+    }
+  }
+  return [...byPath.values()];
+}
+
+/** 过滤非文件 URI 并按工作区相对路径去重。 */
+function dedupeFilePaths(paths: readonly string[], workspacePath: string): string[] {
+  const relativePaths: string[] = [];
+  for (const raw of paths) {
+    const cleaned = unquotePath(raw);
+    if (!cleaned || NON_FILE_SCHEME_RE.test(cleaned)) continue;
+    const relative = workspaceRelative(cleaned, workspacePath);
+    if (!relativePaths.includes(relative)) relativePaths.push(relative);
+  }
+  return relativePaths;
+}
+
 /** OMP edit results report the authoritative target at result.details.path
  *  (`resolvedPath` for write); Claude-style results may carry neither. */
 function resultDetailsPath(result: unknown): string | null {
@@ -431,8 +511,8 @@ function clearPendingCommands(runId: string): void {
   }
 }
 
-/** 参数行携带的展示预览按 toolCallId 暂存到结果行；界面上一次工具调用
- *  只产生一条 file-changed，暂存项在匹配或用完时删除。 */
+/** 参数行携带的路径与预览按 toolCallId 暂存到结果行；结果到达后统一消费
+ *  并删除（单文件发一条，多文件按文件拆成多条 `file-changed`）。 */
 function fileChangeIdentity(runId: string, toolCallId: string): string {
   return `${runId}\u0000${toolCallId}`;
 }
@@ -474,9 +554,19 @@ function stringArg(args: Record<string, unknown>, keys: readonly string[]): stri
   return null;
 }
 
+/** 按行拆分并去掉单个尾随换行（含 CRLF）造成的空串；空串不产出行。 */
+function splitDisplayLines(text: string): string[] {
+  if (text.length === 0) return [];
+  const trimmed = text.endsWith("\r\n")
+    ? text.slice(0, -2)
+    : text.endsWith("\n")
+      ? text.slice(0, -1)
+      : text;
+  return trimmed.length === 0 ? [] : trimmed.split(/\r?\n/);
+}
+
 function prefixLines(text: string, prefix: string): string {
-  return text
-    .split("\n")
+  return splitDisplayLines(text)
     .map((line) => `${prefix}${line}`)
     .join("\n");
 }
@@ -484,10 +574,10 @@ function prefixLines(text: string, prefix: string): string {
 function pairPreview(oldString: string | null, newString: string | null): string {
   const lines: string[] = [];
   if (oldString !== null) {
-    for (const line of oldString.split("\n")) lines.push(`-${line}`);
+    for (const line of splitDisplayLines(oldString)) lines.push(`-${line}`);
   }
   if (newString !== null) {
-    for (const line of newString.split("\n")) lines.push(`+${line}`);
+    for (const line of splitDisplayLines(newString)) lines.push(`+${line}`);
   }
   return lines.join("\n");
 }
@@ -524,14 +614,36 @@ function inputFilePaths(args: Record<string, unknown> | null): string[] {
   const input = stringArg(args, ["input"]);
   if (input === null) return [];
   const paths: string[] = [];
-  for (const match of input.matchAll(/(?:^|\n)[ \t]*\[([^\]\n#]+)#[^\]\n]*\]/g)) {
-    paths.push(match[1]);
-  }
-  for (const match of input.matchAll(/^[ \t]*\*\*\* (?:Add|Update|Delete|Edit) File:[ \t]*(.+)$/gm)) {
-    paths.push(match[1]);
-  }
-  for (const match of input.matchAll(/^[ \t]*\*\*\* Move to:[ \t]*(.+)$/gm)) {
-    paths.push(match[1]);
+  let inApplyPatch = false;
+  for (const rawLine of input.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (/^[ \t]*\*\*\* Begin Patch[ \t]*$/.test(line)) {
+      inApplyPatch = true;
+      continue;
+    }
+    if (/^[ \t]*\*\*\* End Patch[ \t]*$/.test(line)) {
+      inApplyPatch = false;
+      continue;
+    }
+    const applyHeader = /^[ \t]*\*\*\* (?:Add|Update|Delete|Edit) File:[ \t]*(.+)$/.exec(line);
+    if (applyHeader) {
+      paths.push(applyHeader[1]);
+      continue;
+    }
+    const moveHeader = /^[ \t]*\*\*\* Move to:[ \t]*(.+)$/.exec(line);
+    if (moveHeader) {
+      paths.push(moveHeader[1]);
+      continue;
+    }
+    // apply_patch 内部上下文/改动行（如 ` [PR#12]: ...`）不是 hashline 段头；
+    // hashline 段头固定为行首 `[<path>#<4-hex>]`，贪婪匹配最后一个 `#` 以支持
+    // 含 `]` 或 `#` 的路径（如 `app/[id]/page.tsx`、`src/C#/Program.cs`）。
+    if (!inApplyPatch) {
+      const hashlineHeader = /^[ \t]*\[(.+)#[0-9A-Fa-f]{4}\][ \t]*$/.exec(line);
+      if (hashlineHeader) {
+        paths.push(hashlineHeader[1]);
+      }
+    }
   }
   return paths;
 }
@@ -572,12 +684,16 @@ function fileChangePreview(args: Record<string, unknown> | null): string | null 
   if (rawInput !== null && rawInput.trim()) return boundedPreview(rawInput);
 
   const content = stringArg(args, ["content"]);
-  if (content !== null) return boundedPreview(prefixLines(content, "+"));
+  if (content !== null) {
+    const formatted = prefixLines(content, "+");
+    return formatted ? boundedPreview(formatted) : null;
+  }
 
   const oldString = stringArg(args, ["old_string", "oldString"]);
   const newString = stringArg(args, ["new_string", "newString"]);
   if (oldString !== null || newString !== null) {
-    return boundedPreview(pairPreview(oldString, newString));
+    const formatted = pairPreview(oldString, newString);
+    return formatted ? boundedPreview(formatted) : null;
   }
 
   const edits = Array.isArray(args.edits) ? args.edits : null;
@@ -589,7 +705,8 @@ function fileChangePreview(args: Record<string, unknown> | null): string | null 
       const oldEdit = stringArg(record, ["old_string", "oldString"]);
       const newEdit = stringArg(record, ["new_string", "newString"]);
       if (oldEdit === null && newEdit === null) continue;
-      chunks.push(pairPreview(oldEdit, newEdit));
+      const formatted = pairPreview(oldEdit, newEdit);
+      if (formatted) chunks.push(formatted);
     }
     if (chunks.length > 0) return boundedPreview(chunks.join("\n@@\n"));
   }
