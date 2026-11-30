@@ -35,6 +35,45 @@ struct PendingTool {
     tool_call_id: Option<String>,
 }
 
+/// Why the host denied a tool call. The model reads the deny text and its next
+/// step differs: the user said no, nobody answered, or nobody was asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolDenial {
+    /// The user pressed Deny on the approval card.
+    User,
+    /// The card got no answer before the host's deadline.
+    Timeout,
+    /// No card was shown: no chat UI, plan exit, or the visible turn had ended.
+    Unshown,
+}
+
+/// Reply using the exact input parked by the host.
+pub(crate) fn tool_permission_response(
+    request_id: &str,
+    tool_name: &str,
+    reply: Result<&Value, ToolDenial>,
+) -> Value {
+    let response = match reply {
+        Ok(input) => serde_json::json!({ "behavior": "allow", "updatedInput": input }),
+        Err(denial) => {
+            let message = match denial {
+                ToolDenial::User => format!("The user denied permission for this {tool_name} call."),
+                ToolDenial::Timeout => format!(
+                    "Nobody answered the permission prompt for this {tool_name} call in time, so it was denied. Work around it, or tell the user what you would have run so they can approve it."
+                ),
+                ToolDenial::Unshown => format!(
+                    "The {tool_name} call was denied automatically because its permission request could not be shown to the user. Work around it, or tell the user what you would have run so they can approve it another way."
+                ),
+            };
+            serde_json::json!({ "behavior": "deny", "message": message })
+        }
+    };
+    serde_json::json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": response },
+    })
+}
+
 impl ClaudeEngine {
     pub fn new() -> Self {
         Self {
@@ -114,12 +153,7 @@ impl Engine for ClaudeEngine {
         // every ask as terminal and never mounts AskUserQuestion at all.
         cmd.arg("--permission-prompt-tool");
         cmd.arg("stdio");
-        // Headless -p cannot prompt mid-turn: "manual" maps onto claude's
-        // default mode, where approval-needing tools are denied and the
-        // agent is told to work around them (honest degrade, no fake ask).
-        // Tools pre-approved for this run, emitted as a single --allowedTools
-        // (headless -p cannot prompt mid-turn, so anything not listed here
-        // gets denied outright).
+        // Explicit tool allowlists are applied before any host approval prompt.
         let mut preapproved: Vec<&str> = Vec::new();
         if req.no_tools {
             // 纯文本轮次（插件介绍翻译）：输入是不可信的第三方文本，模型手里
@@ -552,10 +586,8 @@ impl Engine for ClaudeEngine {
             }
             "control_request" => {
                 // SDK control protocol asks. AskUserQuestion surfaces to the
-                // UI; every other ask is answered in place (deny for tool
-                // permissions, decline for MCP elicitation, error for
-                // anything unrecognized) — every request must get exactly
-                // one response or the CLI parks on it forever.
+                // UI; tool approvals are dispatched separately. MCP elicitation
+                // and unknown subtypes receive an immediate response.
                 let request = value.get("request");
                 let subtype = request
                     .and_then(|r| r.get("subtype"))
@@ -587,9 +619,17 @@ impl Engine for ClaudeEngine {
                                 .unwrap_or(Value::Null),
                         });
                     } else {
-                        out.push(EngineEvent::ControlPermissionDeny {
+                        out.push(EngineEvent::ControlPermission {
                             request_id: request_id.to_string(),
                             tool_name,
+                            tool_use_id: request
+                                .and_then(|r| r.get("tool_use_id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            input: request
+                                .and_then(|r| r.get("input"))
+                                .cloned()
+                                .unwrap_or(Value::Null),
                         });
                     }
                 } else if subtype == "elicitation" {
@@ -1189,24 +1229,62 @@ mod tests {
     }
 
     #[test]
-    fn other_control_asks_are_denied_in_place() {
+    fn tool_permission_response_is_scoped_to_one_request() {
+        let input = serde_json::json!({ "command": "pwd", "description": "Show working directory" });
+        let allow = super::tool_permission_response("approval-1", "Bash", Ok(&input));
+        assert_eq!(allow["response"]["request_id"], "approval-1");
+        assert_eq!(
+            allow["response"]["response"],
+            serde_json::json!({ "behavior": "allow", "updatedInput": input })
+        );
+        let deny = super::tool_permission_response("approval-1", "Bash", Err(super::ToolDenial::User));
+        assert_eq!(deny["response"]["response"]["behavior"], "deny");
+        assert!(deny["response"]["response"].get("updatedInput").is_none());
+    }
+
+    #[test]
+    fn tool_denial_text_tells_the_model_who_refused() {
+        let message = |denial| {
+            super::tool_permission_response("r", "Bash", Err(denial))["response"]["response"]["message"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let user = message(super::ToolDenial::User);
+        let timeout = message(super::ToolDenial::Timeout);
+        let unshown = message(super::ToolDenial::Unshown);
+        assert_eq!(user, "The user denied permission for this Bash call.");
+        assert!(timeout.starts_with("Nobody answered the permission prompt for this Bash call"));
+        assert!(unshown.contains("could not be shown to the user"));
+        // Only the user's own refusal may claim the user refused.
+        for automatic in [&timeout, &unshown] {
+            assert!(!automatic.contains("user denied"), "{automatic}");
+            assert!(automatic.contains("Work around it"), "{automatic}");
+        }
+    }
+
+    #[test]
+    fn tool_permission_request_preserves_input_for_approval() {
         let line = serde_json::json!({
             "type": "control_request",
             "request_id": "req-2",
-            "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": {} }
+            "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "pwd" } }
         })
         .to_string();
         let mut out = Vec::new();
         ClaudeEngine::new().parse_line(&line, &mut out);
         match &out[..] {
-            [EngineEvent::ControlPermissionDeny {
+            [EngineEvent::ControlPermission {
                 request_id,
                 tool_name,
+                input,
+                ..
             }] => {
                 assert_eq!(request_id, "req-2");
                 assert_eq!(tool_name, "Bash");
+                assert_eq!(input, &serde_json::json!({ "command": "pwd" }));
             }
-            other => panic!("expected control deny event, got {other:?}"),
+            other => panic!("expected tool permission request, got {other:?}"),
         }
     }
 
