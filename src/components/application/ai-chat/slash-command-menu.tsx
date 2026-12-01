@@ -94,6 +94,7 @@ const Row = memo(function Row({
 
 export function SlashCommandMenu({
   root,
+  engine,
   query,
   /** Horizontal offset (px) of the `/` caret inside the composer wrapper. */
   left,
@@ -102,6 +103,8 @@ export function SlashCommandMenu({
   menuRef,
 }: {
   root: string;
+  /** Active session's engine; only Claude advertises `kind: "cli"` rows. */
+  engine?: string;
   query: string;
   left: number;
   onSelect: (entry: SlashCommandEntry) => void;
@@ -115,15 +118,18 @@ export function SlashCommandMenu({
   }, [root]);
 
   const entries = catalog?.entries;
+  // The advertised list belongs to the engine that reported it. Keep it out of
+  // other engines' sessions in the same workspace, and drop names the app
+  // intercepts (/clear, /compact, ...): the app handler owns that behavior,
+  // and the app row already sits above them.
+  const showCliRows = engine === "claude";
   const catalogItems = useMemo(
-    // Engine-advertised rows for a name the app intercepts (/clear, /compact,
-    // ...) are dropped: the app handler owns that behavior, and the app row
-    // already sits above them.
     () =>
-      matchSlashCommands(entries ?? [], query).filter(
-        (entry) => !(entry.kind === "cli" && isAppCommandName(entry.name)),
-      ),
-    [entries, query],
+      matchSlashCommands(entries ?? [], query).filter((entry) => {
+        if (entry.kind !== "cli") return true;
+        return showCliRows && !isAppCommandName(entry.name);
+      }),
+    [entries, query, showCliRows],
   );
   const items = useMemo(
     // Built-in app commands lead the list; a catalog command of the same

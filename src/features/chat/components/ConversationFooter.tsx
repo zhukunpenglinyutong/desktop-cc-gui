@@ -211,6 +211,7 @@ function FooterComposer({
       onPasteImages={supportsImages ? onPasteImages : undefined}
       onPastePaths={onPastePaths}
       workspacePath={active?.workspacePath}
+      engine={active?.engine}
     />
   );
 }

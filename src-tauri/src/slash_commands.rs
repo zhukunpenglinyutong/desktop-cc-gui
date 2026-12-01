@@ -244,23 +244,24 @@ fn discover_commands_in(dir: &Path, root: &Path, source: &str) -> Vec<SlashComma
     out
 }
 
-/// One workspace's `system/init` snapshot of the engine's command list.
-struct AdvertisedSnapshot {
-    commands: Vec<String>,
-    collected_at: u128,
+/// Names the CLI advertises that must not enter the picker: `__`-prefixed
+/// internals (remote-only workflow plumbing) and diagnostics with side
+/// effects (`heapdump` writes a ~25MB snapshot beside the workspace).
+const CLI_COMMAND_DENYLIST: &[&str] = &["heapdump"];
+
+fn is_listable_cli_name(name: &str) -> bool {
+    !name.starts_with("__")
+        && !CLI_COMMAND_DENYLIST
+            .iter()
+            .any(|blocked| name.eq_ignore_ascii_case(blocked))
 }
 
-fn advertised() -> &'static parking_lot::Mutex<HashMap<String, AdvertisedSnapshot>> {
-    static CELL: OnceLock<parking_lot::Mutex<HashMap<String, AdvertisedSnapshot>>> =
-        OnceLock::new();
+/// Command names the engine advertised in `system/init`, per workspace.
+/// Last init to arrive wins: every Claude launch for a workspace shares the
+/// user's plugin/config state, and a resumed process re-advertises on start.
+fn advertised() -> &'static parking_lot::Mutex<HashMap<String, Vec<String>>> {
+    static CELL: OnceLock<parking_lot::Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
     CELL.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
-}
-
-fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or(0)
 }
 
 /// Canonical key for the run → workspace string captured at spawn: the
@@ -272,43 +273,31 @@ fn workspace_key(workspace: &str) -> String {
         .unwrap_or_else(|_| workspace.to_string())
 }
 
-/// Record the command names a run's `system/init` advertised. Newest
-/// snapshot per workspace wins; a stale process that reports late must not
-/// roll the catalog back.
+/// Record the command names a run's `system/init` advertised. The latest init
+/// wins; a late process overwrites the snapshot instead of rolling it back,
+/// matching what the next launch of the same CLI would show.
 pub(crate) fn record_advertised(run_id: &str, commands: Vec<String>) {
     let Some(workspace) = crate::mcp::workspace_for_run(run_id) else {
         return;
     };
-    let key = workspace_key(&workspace);
-    let collected_at = now_ms();
-    let mut snapshots = advertised().lock();
-    let replace = snapshots
-        .get(&key)
-        .map(|snapshot| collected_at >= snapshot.collected_at)
-        .unwrap_or(true);
-    if replace {
-        snapshots.insert(
-            key,
-            AdvertisedSnapshot {
-                commands,
-                collected_at,
-            },
-        );
-    }
+    advertised()
+        .lock()
+        .insert(workspace_key(&workspace), commands);
 }
 
 fn advertised_for(root: &Path) -> Vec<String> {
     advertised()
         .lock()
         .get(&root.to_string_lossy().into_owned())
-        .map(|snapshot| snapshot.commands.clone())
+        .cloned()
         .unwrap_or_default()
 }
 
-/// Final catalog: engine-advertised names first (the init payload carries no
-/// description or hint, so they cannot borrow disk metadata), then the disk
-/// commands and skills. Disk entries win name collisions, so a user-defined
-/// command or skill overrides a built-in of the same name.
+/// Final catalog: disk commands and skills first, engine-advertised names
+/// last. An empty query renders at most 50 rows (`SLASH_MENU_LIMIT`), so the
+/// user's own commands/skills must keep their place there; typing a prefix
+/// still reaches the CLI group. Disk entries win name collisions, so a
+/// user-defined command or skill overrides a built-in of the same name.
 fn merge_catalog(
     command_sources: Vec<Vec<SlashCommandEntry>>,
     skill_sources: Vec<Vec<SlashCommandEntry>>,
@@ -328,6 +317,7 @@ fn merge_catalog(
         // would paste a broken `/foo bar` into the composer.
         if name.is_empty()
             || name.chars().any(char::is_whitespace)
+            || !is_listable_cli_name(&name)
             || !seen.insert(name.to_ascii_lowercase())
         {
             continue;
@@ -341,8 +331,8 @@ fn merge_catalog(
         });
     }
     cli.sort_by(|a, b| a.name.cmp(&b.name));
-    cli.extend(disk);
-    cli
+    disk.extend(cli);
+    disk
 }
 
 /// Merge source lists in priority order: the first source defining a
@@ -714,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn advertised_cli_commands_lead_the_catalog_without_shadowing_disk_entries() {
+    fn advertised_cli_commands_follow_the_disk_catalog_without_shadowing_disk_entries() {
         let merged = merge_catalog(
             vec![vec![
                 mk_entry("commit", SlashEntryKind::Command),
@@ -741,17 +731,42 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                ("superpowers:brainstorming", SlashEntryKind::Cli),
-                ("usage", SlashEntryKind::Cli),
                 ("commit", SlashEntryKind::Command),
                 ("loop", SlashEntryKind::Command),
                 ("code-review", SlashEntryKind::Skill),
+                ("superpowers:brainstorming", SlashEntryKind::Cli),
+                ("usage", SlashEntryKind::Cli),
             ]
         );
         assert!(merged
             .iter()
             .filter(|entry| entry.kind == SlashEntryKind::Cli)
             .all(|entry| entry.source == "cli" && entry.description.is_none()));
+    }
+
+    #[test]
+    fn disk_entries_stay_within_the_menu_cap_when_cli_advertises_many() {
+        // 前端 `/` 菜单默认只渲染前 50 条（SLASH_MENU_LIMIT）
+        let advertised: Vec<String> = (0..60).map(|i| format!("builtin-{i:02}")).collect();
+        let merged = merge_catalog(
+            vec![vec![mk_entry("commit", SlashEntryKind::Command)]],
+            vec![vec![mk_entry("code-review", SlashEntryKind::Skill)]],
+            advertised,
+        );
+        let first_50: Vec<&str> = merged.iter().take(50).map(|e| e.name.as_str()).collect();
+        assert!(first_50.contains(&"commit"), "用户命令被挤出前 50 条");
+        assert!(first_50.contains(&"code-review"), "用户技能被挤出前 50 条");
+    }
+
+    #[test]
+    fn internal_cli_names_are_not_listed() {
+        let merged = merge_catalog(
+            vec![],
+            vec![],
+            vec!["__remote-workflow".into(), "loop".into(), "heapdump".into()],
+        );
+        let names: Vec<&str> = merged.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["loop"]);
     }
 
     #[test]

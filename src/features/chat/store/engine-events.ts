@@ -929,11 +929,13 @@ function onSession(
   deps: EngineEventDeps,
 ) {
   const nativeId = event.data as string;
-  // `system/init` advertises the engine's built-in and plugin commands to the
-  // `/` picker and lands immediately before this event. Drop the picker's
-  // cached catalog so the next open sees them instead of waiting out the TTL;
-  // the backend has already recorded the snapshot.
-  invalidateSlashCommandCatalog();
+  // Init can arrive after this event: SessionStart hooks emit
+  // `system/hook_started` (with a session_id) before `system/init`, and the
+  // backend records the advertised command list only when init is parsed.
+  // This is a best-effort refresh; `onDone` invalidates again once the first
+  // turn settles, so a catalog fetched during the hook window is not cached
+  // for its full TTL.
+  if (event.engine === "claude") invalidateSlashCommandCatalog();
   const lifecycle = runLifecycles.get(event.runId);
   if (lifecycle) {
     lifecycle.sessionId = nativeId;
@@ -1865,6 +1867,11 @@ function onCompaction(event: ChatEngineEvent, key: string, deps: EngineEventDeps
 }
 
 function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  // `system/init` advertises the `/` picker's CLI commands, but a SessionStart
+  // hook can announce the session before init arrives. Refresh once the turn
+  // settles so a catalog fetched during the hook window is not cached for its
+  // full TTL.
+  if (event.engine === "claude") invalidateSlashCommandCatalog();
   clearRetry(key, deps);
   askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
