@@ -18,6 +18,23 @@ fn sidecar(path: &Path) -> PathBuf {
     path.with_extension("").join("custom-title.json")
 }
 
+const MAX_TITLE_BYTES: u64 = 64 * 1024;
+
+/// Open the final path component itself, never what a link points at.
+fn no_follow(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    options
+}
+
 pub(super) fn title_signature(path: &Path) -> String {
     match std::fs::symlink_metadata(sidecar(path)) {
         Ok(meta) => format!("{}|{:?}", meta.len(), meta.modified()),
@@ -35,12 +52,9 @@ pub(super) fn title_record<'a>(value: &'a serde_json::Value, path: &Path) -> Opt
 
 fn read_sidecar_text(path: &Path) -> Result<Option<String>, String> {
     let sidecar = sidecar(path);
-    // 不跟随会话目录或标题文件中的链接，也不把任意大文件当标题加载。
-    for target in [
-        path.parent().ok_or("missing Claude project")?.to_path_buf(),
-        path.with_extension(""),
-        sidecar.clone(),
-    ] {
+    // 项目目录可以是用户自建的链接（迁移仓库后让 --resume 仍找到历史）；
+    // 会话目录和标题文件不跟随链接，也不把任意大文件当标题加载。
+    for target in [path.with_extension(""), sidecar.clone()] {
         match std::fs::symlink_metadata(&target) {
             Ok(meta) if is_link(&meta) => return Err("Claude title symlink rejected".into()),
             Ok(_) => {}
@@ -52,21 +66,10 @@ fn read_sidecar_text(path: &Path) -> Result<Option<String>, String> {
     if !meta.is_file() {
         return Err("Claude title must be a regular file".into());
     }
-    const MAX_TITLE_BYTES: u64 = 64 * 1024;
     let mut text = String::new();
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let file = options.open(&sidecar).map_err(|e| e.to_string())?;
+    let file = no_follow(std::fs::OpenOptions::new().read(true))
+        .open(&sidecar)
+        .map_err(|e| e.to_string())?;
     let opened = file.metadata().map_err(|e| e.to_string())?;
     if !opened.is_file() || is_link(&opened) {
         return Err("Claude title must be a regular file".into());
@@ -137,11 +140,6 @@ fn validate(path: &Path) -> Result<(), String> {
             .ok()
             .zip(std::fs::canonicalize(root).ok())
             .is_none_or(|(a, b)| a != b)
-        || match std::fs::symlink_metadata(project) {
-            Ok(meta) => is_link(&meta),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(format!("read Claude project: {error}")),
-        }
     {
         return Err("remove Claude session: invalid projects path".into());
     }
@@ -168,6 +166,10 @@ fn rename_with(
     append: impl FnOnce(&Path, &str) -> Result<(), String>,
 ) -> Result<(), String> {
     validate(path)?;
+    // 读取端拒收超过上限的标题文件；写入端同一上限，免得写出之后再也改不了名。
+    if serde_json::json!({"customTitle": title}).to_string().len() as u64 > MAX_TITLE_BYTES {
+        return Err("Claude title exceeds 64 KiB".into());
+    }
     // 先确认正文可追加，标题副本写失败时正文保持不变。
     let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.permissions().readonly() {
@@ -270,19 +272,7 @@ fn append_title_with(
     title: &str,
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000);
-    }
-    let mut file = options
+    let mut file = no_follow(std::fs::OpenOptions::new().read(true).append(true))
         .open(path)
         .map_err(|e| format!("rename {}: {e}", path.display()))?;
     let opened = file.metadata().map_err(|e| e.to_string())?;
@@ -314,7 +304,15 @@ fn append_title_with(
             if tail != bytes.as_bytes()[..count as usize] {
                 return Err("transcript changed concurrently".into());
             }
-            file.set_len(original_len).map_err(|e| e.to_string())
+            // Windows 的追加句柄没有截断权限（缺 FILE_WRITE_DATA），另开写句柄截回；
+            // 长度再核对一次，期间有外部追加就不截。
+            let writer = no_follow(std::fs::OpenOptions::new().write(true))
+                .open(path)
+                .map_err(|e| e.to_string())?;
+            if writer.metadata().map_err(|e| e.to_string())?.len() != length {
+                return Err("transcript appended concurrently".into());
+            }
+            writer.set_len(original_len).map_err(|e| e.to_string())
         })();
         return match rollback {
             Ok(()) => Err(format!("append Claude title: {error}")),
@@ -333,7 +331,12 @@ pub(super) fn delete(path: &Path) -> Result<(), String> {
     }
     // 先清关联目录；失败时保留转录本和数据库记录，允许用户重试。
     let dir = path.with_extension("");
-    match std::fs::remove_dir_all(&dir) {
+    let removed = if dir.join(TOOL_RESULTS).is_dir() && tool_results_referenced_elsewhere(path) {
+        remove_dir_except_tool_results(&dir)
+    } else {
+        std::fs::remove_dir_all(&dir)
+    };
+    match removed {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("remove {}: {e}", dir.display())),
@@ -343,6 +346,74 @@ pub(super) fn delete(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("remove {}: {e}", path.display())),
     }
+}
+
+const TOOL_RESULTS: &str = "tool-results";
+
+/// Forks copy tool-result lines verbatim, so they keep pointing at the source's
+/// `<sid>/tool-results/` files. Any sibling transcript that still names them
+/// (or one we cannot read) keeps the folder.
+fn tool_results_referenced_elsewhere(path: &Path) -> bool {
+    let (Some(project), Some(id)) = (path.parent(), path.file_stem().and_then(|s| s.to_str()))
+    else {
+        return true;
+    };
+    // Unix separators, and Windows ones as they appear JSON-escaped on disk.
+    let needles = [
+        format!("{id}/{TOOL_RESULTS}/"),
+        format!("{id}\\\\{TOOL_RESULTS}\\\\"),
+    ];
+    let Ok(entries) = std::fs::read_dir(project) else {
+        return true;
+    };
+    entries.flatten().any(|entry| {
+        let other = entry.path();
+        other != path
+            && other.extension().and_then(|s| s.to_str()) == Some("jsonl")
+            && file_contains_any(&other, &needles).unwrap_or(true)
+    })
+}
+
+fn file_contains_any(path: &Path, needles: &[String]) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let overlap = needles.iter().map(String::len).max().unwrap_or(1) - 1;
+    let mut buffer = vec![0; 64 * 1024 + overlap];
+    let mut filled = 0;
+    loop {
+        let read = file.read(&mut buffer[filled..])?;
+        if read == 0 {
+            return Ok(false);
+        }
+        filled += read;
+        let window = &buffer[..filled];
+        if needles
+            .iter()
+            .any(|needle| window.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        {
+            return Ok(true);
+        }
+        // Keep the tail so a needle split across two reads is still found.
+        let keep_from = filled.saturating_sub(overlap);
+        buffer.copy_within(keep_from..filled, 0);
+        filled -= keep_from;
+    }
+}
+
+fn remove_dir_except_tool_results(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == TOOL_RESULTS {
+            continue;
+        }
+        let child = entry.path();
+        // remove_dir_all removes a link itself without following it.
+        if std::fs::symlink_metadata(&child)?.is_file() {
+            std::fs::remove_file(&child)?;
+        } else {
+            std::fs::remove_dir_all(&child)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -594,6 +665,76 @@ mod tests {
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .ends_with("external data"));
+    }
+
+    /// A project folder the user linked in (moved repo, `--resume` still finds
+    /// it) is ordinary Claude data: titles read, rename and delete work. Links
+    /// below it (session folder, title file) stay refused.
+    #[cfg(unix)]
+    #[test]
+    fn linked_project_folder_reads_titles_and_allows_rename_and_delete() {
+        let f = Fixture::new();
+        let real = f.home.join("real-project");
+        std::fs::create_dir(&real).unwrap();
+        let linked = f.home.join("projects/linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let path = linked.join("sid.jsonl");
+        std::fs::write(&path, "original").unwrap();
+        std::fs::create_dir(path.with_extension("")).unwrap();
+        std::fs::write(sidecar(&path), r#"{"customTitle":"linked"}"#).unwrap();
+        assert_eq!(read_sidecar_title(&path).unwrap().as_deref(), Some("linked"));
+        rename(&path, "renamed").unwrap();
+        assert_eq!(read_title(&path).unwrap().as_deref(), Some("renamed"));
+        delete(&path).unwrap();
+        assert!(!real.join("sid.jsonl").exists());
+        assert!(!real.join("sid").exists());
+        assert!(real.exists());
+    }
+
+    #[test]
+    fn rename_rejects_a_title_the_sidecar_reader_would_refuse() {
+        let f = Fixture::new();
+        let path = f.path();
+        std::fs::write(&path, "original").unwrap();
+        assert!(rename(&path, &"x".repeat(MAX_TITLE_BYTES as usize)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert!(!path.with_extension("").exists());
+    }
+
+    /// Forks copy tool results verbatim, so their lines keep pointing at the
+    /// source's `<sid>/tool-results/` files (unix and JSON-escaped Windows
+    /// separators). Deleting the source keeps that folder while anything
+    /// still points at it, and removes it once nothing does.
+    #[test]
+    fn delete_keeps_tool_results_that_another_transcript_references() {
+        for reference in [
+            "/projects/project/sid/tool-results/a.txt",
+            r"C:\\Users\\me\\.claude\\projects\\project\\sid\\tool-results\\a.txt",
+        ] {
+            let f = Fixture::new();
+            let path = f.path();
+            let dir = path.with_extension("");
+            std::fs::write(&path, "source").unwrap();
+            std::fs::create_dir_all(dir.join("tool-results")).unwrap();
+            std::fs::create_dir_all(dir.join("subagents")).unwrap();
+            std::fs::write(dir.join("tool-results/a.txt"), "large output").unwrap();
+            std::fs::write(sidecar(&path), r#"{"customTitle":"t"}"#).unwrap();
+            let fork = path.with_file_name("fork.jsonl");
+            let padding = "x".repeat(70 * 1024);
+            std::fs::write(
+                &fork,
+                format!("{{\"pad\":\"{padding}\"}}\n{{\"content\":\"saved to {reference}\"}}\n"),
+            )
+            .unwrap();
+            delete(&path).unwrap();
+            assert!(!path.exists());
+            assert!(dir.join("tool-results/a.txt").exists(), "{reference}");
+            assert!(!dir.join("subagents").exists());
+            assert!(!sidecar(&path).exists());
+            std::fs::write(&fork, "{\"content\":\"no reference\"}\n").unwrap();
+            delete(&path).unwrap();
+            assert!(!dir.exists());
+        }
     }
 
     #[test]

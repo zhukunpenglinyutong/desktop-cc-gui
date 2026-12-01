@@ -3,6 +3,7 @@ import FileImage from "lucide-react/dist/esm/icons/file-image";
 import { ipc } from "@/lib/ipc";
 import { ImageLightbox } from "@/components/base/image-lightbox";
 import { fileName } from "@/features/files/store";
+import { useTimelineVisible } from "./timeline-visibility";
 
 /** History pages reference stored images by content hash instead of shipping
  * base64 inline (see `src-tauri/src/history/images.rs`). */
@@ -76,6 +77,12 @@ export function MessageImages({ images }: { images: string[] }) {
   // ref -> resolved URL; absent = still loading, null = unreadable.
   const [urls, setUrls] = useState<Record<string, string | null>>(() => knownUrls(images));
   const [zoom, setZoom] = useState<{ src: string; name: string } | null>(null);
+  // A kept-alive timeline hides with visibility:hidden; a modal <dialog> left
+  // open in it stays modal but invisible and blocks the whole window.
+  const timelineVisible = useTimelineVisible();
+  useEffect(() => {
+    if (!timelineVisible) setZoom(null);
+  }, [timelineVisible]);
 
   useEffect(() => {
     let cancelled = false;
@@ -164,7 +171,7 @@ export function MessageImages({ images }: { images: string[] }) {
           );
         })}
       </div>
-      {zoom && (
+      {zoom && timelineVisible && (
         <ImageLightbox src={zoom.src} name={zoom.name} onClose={() => setZoom(null)} />
       )}
     </>

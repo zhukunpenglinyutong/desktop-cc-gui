@@ -307,7 +307,13 @@ function useProcessExpansion(
   thinkingAutoCollapse: boolean,
   searchRequest?: string,
 ) {
-  const [expanded, setExpanded] = useState(autoExpand || searchRequest !== undefined);
+  // Mount in the state the transitions below would have reached: a row that
+  // remounts (virtualized scroll, keep-alive eviction, revealed after its turn
+  // settled in the background) must not reopen a run that already folded.
+  const [expanded, setExpanded] = useState(
+    searchRequest !== undefined
+      || (autoExpand && !(thinkingAutoCollapse && (answered || !turnLive))),
+  );
   // Once the user clicks the header, their choice wins over the auto
   // expand/collapse driven by streaming state.
   const [overridden, setOverridden] = useState(searchRequest !== undefined);

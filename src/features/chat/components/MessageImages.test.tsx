@@ -31,6 +31,7 @@ vi.mock("@/components/base/image-lightbox", () => ({
 }));
 
 import { MessageImages } from "./MessageImages";
+import { TimelineVisibleContext } from "./timeline-visibility";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
@@ -97,6 +98,25 @@ describe("MessageImages", () => {
     expect(container.querySelector('[data-testid="lightbox"]')?.textContent).toBe(
       FULL,
     );
+  });
+
+  it("closes the lightbox when its kept-alive timeline is hidden", async () => {
+    // Hidden kept timelines use visibility:hidden; a modal dialog left open
+    // there would block the whole window while staying invisible.
+    const view = (visible: boolean) => (
+      <TimelineVisibleContext.Provider value={visible}>
+        <MessageImages images={[REF]} />
+      </TimelineVisibleContext.Provider>
+    );
+    await act(async () => root.render(view(true)));
+    await act(async () => {});
+    await act(async () => container.querySelector("button")?.click());
+    await act(async () => {});
+    expect(container.querySelector('[data-testid="lightbox"]')).not.toBeNull();
+    await act(async () => root.render(view(false)));
+    expect(container.querySelector('[data-testid="lightbox"]')).toBeNull();
+    await act(async () => root.render(view(true)));
+    expect(container.querySelector('[data-testid="lightbox"]')).toBeNull();
   });
 
   it("degrades an unavailable store reference to a chip", async () => {

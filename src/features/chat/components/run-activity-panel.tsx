@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Dialog as AriaDialog,
@@ -18,6 +18,7 @@ import {
 } from "../run-activity";
 import { useRunActivity, type RunActivityState } from "../use-run-activity";
 import { formatDuration } from "./format-duration";
+import { useTimelineVisible } from "./timeline-visibility";
 
 /**
  * The streaming tail's status line ("Responding · 15m35s · …") as a press
@@ -43,7 +44,15 @@ export function RunActivityTrigger({
   children: ReactNode;
 }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
+  const [requestedOpen, setOpen] = useState(false);
+  // The popover is portaled out of the timeline: a tab switch that hides this
+  // timeline without a pointer press (shortcut, palette) must still close it
+  // and stop the 1s polling.
+  const timelineVisible = useTimelineVisible();
+  const open = requestedOpen && timelineVisible;
+  useEffect(() => {
+    if (!timelineVisible) setOpen(false);
+  }, [timelineVisible]);
   const triggerRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLElement>(null);
   const activity = useRunActivity(sessionKey, open);

@@ -141,8 +141,15 @@ const SessionTimeline = memo(function SessionTimeline({
   if (filtered.length !== kept.length) nextKept = filtered;
 
   if (active && activeKey) {
-    const exists = nextKept.some((entry) => entry.key === activeKey);
-    if (!exists) {
+    const index = nextKept.findIndex((entry) => entry.key === activeKey);
+    if (index !== -1 && nextKept[index].session !== active) {
+      // Same key, updated tab (a scan corrected its workspace path): swap the
+      // entry in place so its DOM position, and with it scrollTop, is kept.
+      nextKept = nextKept.map((entry, i) =>
+        i === index ? { key: activeKey, session: active } : entry,
+      );
+    }
+    if (index === -1) {
       let base = nextKept;
       if (base.length >= MAX_KEPT_TIMELINES) {
         let victimIdx = 0;
