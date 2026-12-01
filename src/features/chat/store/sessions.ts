@@ -19,6 +19,7 @@ import {
 } from "@/features/settings/providers";
 import {
   ENGINE_PREF_KEY,
+  dedupeTabs,
   persistActiveTab,
   persistTabs,
   readPersistedActive,
@@ -57,6 +58,24 @@ import {
   isCompleteJobsRoster,
   type AgentTaskStepState,
 } from "../components/agent-task-steps";
+
+// Match the Windows host paths even when the UI runs in a remote browser.
+function windowsAgyWorkspace(tab: ActiveSession, sessions: SessionMeta[]) {
+  if (tab.engine !== "agy" || !tab.sessionId || !/^[a-z]:[\\/]/i.test(tab.workspacePath)) {
+    return tab.workspacePath;
+  }
+  const indexed = sessions.find(
+    (row) => !row.remote && row.engine === "agy" && row.sessionId === tab.sessionId,
+  );
+  return indexed?.filePath && /^[a-z]:[\\/]/i.test(indexed.workspacePath)
+    ? indexed.workspacePath
+    : tab.workspacePath;
+}
+
+function syncWindowsAgyTab(tab: ActiveSession, sessions: SessionMeta[]): ActiveSession {
+  const workspacePath = windowsAgyWorkspace(tab, sessions);
+  return workspacePath === tab.workspacePath ? tab : { ...tab, workspacePath };
+}
 
 function omitKey(rec: Record<string, boolean>, key: string) {
   const next = { ...rec };
@@ -831,7 +850,9 @@ export function createSessionActions(
       });
       ensureUsableEngine(engines);
       // Restore persisted tabs; drop ones whose workspace/session is gone.
-      const restoredTabs = readPersistedTabs().filter(
+      const savedTabs = readPersistedTabs();
+      const syncedTabs = savedTabs.map((tab) => syncWindowsAgyTab(tab, sessions));
+      const restoredTabs = dedupeTabs(syncedTabs).filter(
         (t) =>
           workspaces.some((w) => w.path === t.workspacePath) &&
           (t.sessionId === null ||
@@ -840,7 +861,8 @@ export function createSessionActions(
             )),
       );
       set({ openTabs: restoredTabs });
-      const persistedActive = readPersistedActive();
+      const savedActive = readPersistedActive();
+      const persistedActive = savedActive && syncWindowsAgyTab(savedActive, sessions);
       const activeTab =
         persistedActive &&
         restoredTabs.some((t) =>
@@ -853,6 +875,9 @@ export function createSessionActions(
         )
           ? persistedActive
           : (restoredTabs[0] ?? null);
+      if (syncedTabs.some((tab, index) => tab !== savedTabs[index])) {
+        persistTabs(restoredTabs, activeTab);
+      }
       // Hydrate the selection inputs (default models / current providers)
       // BEFORE the first activation: the retained session://activated payload
       // reads them via sessionSelection, and nothing re-emits after they
@@ -948,18 +973,22 @@ export function createSessionActions(
             activeProvider: meta.provider ?? current.activeProvider,
           };
         }
-        const openTabs = s.openTabs.filter(
+        const survivingTabs = s.openTabs.filter(
           (tab) =>
             tab.sessionId === null ||
             !archivedSessionKeys[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)],
         );
+        const syncedTabs = survivingTabs.map((tab) => syncWindowsAgyTab(tab, sessions));
+        const openTabs = syncedTabs.some((tab, index) => tab !== survivingTabs[index])
+          ? dedupeTabs(syncedTabs)
+          : survivingTabs;
         const active =
           s.active?.sessionId &&
           archivedSessionKeys[
             sessionKey(s.active.engine, s.active.sessionId, s.active.workspacePath)
           ]
             ? (openTabs[0] ?? null)
-            : s.active;
+            : s.active && syncWindowsAgyTab(s.active, sessions);
         persistTabs(openTabs, active);
         return {
           sessions: visible,
@@ -1017,7 +1046,11 @@ export function createSessionActions(
       ensureUsableEngine(engines);
     },
 
-    selectSession: async (engine, sessionId, workspacePath) => {
+    selectSession: async (engine, sessionId, requestedWorkspace) => {
+      const workspacePath = windowsAgyWorkspace(
+        { engine, sessionId, workspacePath: requestedWorkspace },
+        get().sessions,
+      );
       const key = sessionKey(engine, sessionId, workspacePath);
       const syncEngine = engine !== get().activeEngine;
       if (syncEngine) writeStored(ENGINE_PREF_KEY, engine);

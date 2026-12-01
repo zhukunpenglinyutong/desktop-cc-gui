@@ -1920,12 +1920,21 @@ fn remove_workspace_blocking(db: &crate::db::Db, id: &str) -> Result<(), String>
         // sessions that no longer exist. Remote sessions have no `sessions`
         // row, so the workspace the frame was accepted in is matched directly
         // — without it their identities would never be reclaimed.
+        // On Windows, AGY discovery can reassign a native session while its
+        // accepted frames still carry the workspace used when recording them.
         tx.execute(
             "DELETE FROM accepted_internal_frames
-              WHERE workspace_path=?1
+              WHERE (workspace_path=?1 AND NOT (
+                        ?2 AND engine='agy' AND EXISTS (
+                            SELECT 1 FROM sessions AS s JOIN workspaces AS w ON w.path=s.workspace_path
+                            WHERE s.engine=accepted_internal_frames.engine
+                              AND s.session_id=accepted_internal_frames.session_id
+                              AND s.workspace_path<>?1
+                        )
+                    ))
                  OR (engine, session_id) IN
                     (SELECT engine, session_id FROM sessions WHERE workspace_path=?1)",
-            rusqlite::params![path],
+            rusqlite::params![path, cfg!(windows)],
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
@@ -1956,6 +1965,34 @@ pub async fn remove_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn removing_old_windows_agy_workspace_preserves_reassigned_frames() {
+        let home = super::super::scanner::tests::scratch_dir("agy-frame-workspace");
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        db.0.lock().execute_batch(
+            r"INSERT INTO workspaces(id,path,name) VALUES
+                ('root','D:\','root'), ('project','D:\Projects\demo','project');
+              INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms) VALUES
+                ('agy','moved','D:\Projects\demo','',0,0), ('agy','old','D:\','',0,0),
+                ('omp','other','D:\Projects\demo','',0,0);
+              INSERT INTO accepted_internal_frames(engine,session_id,workspace_path,frame_hash) VALUES
+                ('agy','moved','D:\','moved'), ('agy','old','D:\','old'),
+                ('agy','unindexed','D:\','unindexed'), ('omp','other','D:\','other');",
+        ).unwrap();
+
+        remove_workspace_blocking(&db, "root").unwrap();
+        let (frames, _) = db.accepted_internal_frame_index().unwrap();
+        assert_eq!(frames["agy"].len(), 1);
+        assert!(frames["agy"]["moved"].hashes.contains("moved"));
+        assert!(!frames.contains_key("omp"));
+
+        remove_workspace_blocking(&db, "project").unwrap();
+        assert!(db.accepted_internal_frame_index().unwrap().0.is_empty());
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn rename_session_requires_existing_row_and_persists_title() {
