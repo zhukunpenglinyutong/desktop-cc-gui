@@ -6,6 +6,7 @@ import { ipc } from "@/lib/ipc";
 import type { RunActivitySnapshot } from "../run-activity";
 import { runRouting } from "../store/stream";
 import { RunActivityTrigger } from "./run-activity-panel";
+import { TimelineVisibleContext } from "./timeline-visibility";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: { runActivity: vi.fn() },
@@ -113,6 +114,32 @@ describe("RunActivityTrigger", () => {
       await Promise.resolve();
     });
     expect(runActivity).toHaveBeenCalledTimes(2);
+  });
+
+  it("closes and stops polling when its kept-alive timeline is hidden", async () => {
+    // A tab switch by shortcut or palette has no outside pointer press, and
+    // the popover is portaled out of the hidden timeline.
+    runActivity.mockResolvedValue([snapshot()]);
+    const view = (visible: boolean) => (
+      <TimelineVisibleContext.Provider value={visible}>
+        <RunActivityTrigger sessionKey={KEY}>
+          <span>Responding</span>
+        </RunActivityTrigger>
+      </TimelineVisibleContext.Provider>
+    );
+    act(() => root.render(view(true)));
+    await open();
+    expect(document.querySelector('[data-testid="run-activity-panel"]')).not.toBeNull();
+    const polls = runActivity.mock.calls.length;
+    await act(async () => root.render(view(false)));
+    expect(document.querySelector('[data-testid="run-activity-panel"]')).toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(5_000);
+      await Promise.resolve();
+    });
+    expect(runActivity).toHaveBeenCalledTimes(polls);
+    await act(async () => root.render(view(true)));
+    expect(document.querySelector('[data-testid="run-activity-panel"]')).toBeNull();
   });
 
   it("calls out a silent CLI while waiting on the model", async () => {

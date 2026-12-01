@@ -13,9 +13,16 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Activity from "lucide-react/dist/esm/icons/activity";
+import ChevronDown from "lucide-react/dist/esm/icons/chevron-down";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import Search from "lucide-react/dist/esm/icons/search";
 import { Button } from "@/components/base/buttons/button";
+import {
+  Dropdown,
+  DropdownItem,
+  DropdownPopover,
+  DropdownTrigger,
+} from "@/components/base/dropdown/dropdown";
 import { Input } from "@/components/base/input/input";
 import { CenteredSpinner, EmptyState } from "@/components/base/empty-state";
 import { Chip } from "@/components/base/chips/chip";
@@ -26,6 +33,12 @@ import { useChatStore } from "@/features/chat/store";
 import { isWeb } from "@/lib/transport";
 import { cx } from "@/utils/cx";
 import { McpDetailDialog } from "./McpDetailDialog";
+import {
+  EntryActionButtons,
+  McpConfigFormDialog,
+  McpDeleteConfirmDialog,
+  type McpConfigFormMode,
+} from "./McpConfigFormDialog";
 import { EnableToggle, LaunchModeToggle } from "./launch-ui";
 import { ProbeActionButton, ProbeStatusChip } from "./probe-ui";
 import {
@@ -34,14 +47,16 @@ import {
   useAutoProbe,
   useMcpProbeStore,
 } from "./probe-store";
-import { engineIdFromHash, engineLabel } from "./labels";
+import { configErrorText, engineIdFromHash, engineLabel } from "./labels";
 import type {
   McpConfigEntry,
+  McpConfigSource,
   McpEngineId,
   McpEngineInventory,
   McpRuntimeEntry,
   McpRuntimeSection,
   McpLaunchMode,
+  McpServerInput,
   McpSourceInfo,
 } from "./types";
 import { useMcpInventory } from "./useMcpInventory";
@@ -60,6 +75,8 @@ function ConfigRow({
   onOpen,
   onToggle,
   onLaunchMode,
+  onEdit,
+  onDelete,
 }: {
   entry: McpConfigEntry;
   pending: boolean;
@@ -68,6 +85,8 @@ function ConfigRow({
   onOpen: () => void;
   onToggle: (enabled: boolean) => void;
   onLaunchMode: (mode: McpLaunchMode) => void;
+  onEdit?: () => void;
+  onDelete?: () => void;
 }) {
   const { t } = useTranslation();
   const meta = entry.command
@@ -117,6 +136,7 @@ function ConfigRow({
       {probeable(entry) ? (
         <ProbeActionButton entry={entry} workspacePath={workspacePath} />
       ) : null}
+      <EntryActionButtons entry={entry} onEdit={onEdit} onDelete={onDelete} />
       <LaunchModeToggle entry={entry} pending={pending} onChange={onLaunchMode} />
       <EnableToggle entry={entry} pending={pending} onChange={onToggle} />
     </li>
@@ -133,6 +153,8 @@ export function McpConfigList({
   onOpen,
   onToggle,
   onLaunchMode,
+  onEdit,
+  onDelete,
 }: {
   entries: McpConfigEntry[];
   pendingId: string | null;
@@ -141,6 +163,8 @@ export function McpConfigList({
   onOpen: (entry: McpConfigEntry) => void;
   onToggle: (entry: McpConfigEntry, enabled: boolean) => void;
   onLaunchMode: (entry: McpConfigEntry, mode: McpLaunchMode) => void;
+  onEdit?: (entry: McpConfigEntry) => void;
+  onDelete?: (entry: McpConfigEntry) => void;
 }) {
   return (
     <ul className="flex flex-col gap-1">
@@ -154,6 +178,8 @@ export function McpConfigList({
           onOpen={() => onOpen(entry)}
           onToggle={(enabled) => onToggle(entry, enabled)}
           onLaunchMode={(mode) => onLaunchMode(entry, mode)}
+          onEdit={onEdit ? () => onEdit(entry) : undefined}
+          onDelete={onDelete ? () => onDelete(entry) : undefined}
         />
       ))}
     </ul>
@@ -547,6 +573,9 @@ function ConfigSection({
   onOpen,
   onToggle,
   onLaunchMode,
+  onCreate,
+  onEdit,
+  onDelete,
 }: {
   engine: McpEngineInventory;
   entries: McpConfigEntry[];
@@ -558,11 +587,33 @@ function ConfigSection({
   onOpen: (entry: McpConfigEntry) => void;
   onToggle: (entry: McpConfigEntry, enabled: boolean) => void;
   onLaunchMode: (entry: McpConfigEntry, mode: McpLaunchMode) => void;
+  onCreate?: (source: McpConfigSource) => void;
+  onEdit?: (entry: McpConfigEntry) => void;
+  onDelete?: (entry: McpConfigEntry) => void;
 }) {
   const { t } = useTranslation();
+  const creatableSources = engine.sources.filter(
+    (source) => source.creatable === true && source.crudForm,
+  );
+  const toggleSources = new Set(engine.config.entries.filter((entry) => entry.writable).map((entry) => entry.source));
+  const sourceLimits = engine.sources.flatMap(({ source, crudReasonCode }) => {
+    if (!crudReasonCode) return [];
+    const reason = crudReasonCode === "unverified" && toggleSources.has(source) ? "toggle_only" : crudReasonCode;
+    return [{ source, reason }];
+  });
   return (
     <section className="flex flex-col gap-2">
-      <SectionTitle>{t("mcp.config.title")}</SectionTitle>
+      <div className="flex items-center justify-between gap-2">
+        <SectionTitle>{t("mcp.config.title")}</SectionTitle>
+        {onCreate && creatableSources.length > 0 ? (
+          <CreateMenu sources={creatableSources} onSelect={onCreate} />
+        ) : null}
+      </div>
+      {sourceLimits.map(({ source, reason }) => (
+        <p key={source} className="text-caption-1-regular text-text-secondary">
+          {t(`mcp.source.${source}`)}: {t(`mcp.crudReason.${reason}`)}
+        </p>
+      ))}
       {entries.length === 0 ? (
         <>
           <EmptyState className="py-6">
@@ -579,9 +630,52 @@ function ConfigSection({
           onOpen={onOpen}
           onToggle={onToggle}
           onLaunchMode={onLaunchMode}
+          onEdit={onEdit}
+          onDelete={onDelete}
         />
       )}
     </section>
+  );
+}
+
+/** 「新增服务」：单一来源是按钮，多个来源是菜单，一个来源一项（标签见 i18n）。 */
+function CreateMenu({
+  sources,
+  onSelect,
+}: {
+  sources: McpSourceInfo[];
+  onSelect: (source: McpConfigSource) => void;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  if (sources.length === 1) {
+    return (
+      <Button variant="secondary" size="small" onClick={() => onSelect(sources[0].source)}>
+        {t("mcp.config.addServer")}
+      </Button>
+    );
+  }
+  return (
+    <Dropdown isOpen={open} onOpenChange={setOpen}>
+      <DropdownTrigger className="inline-flex h-8 items-center gap-1 rounded-lg border border-border-button-default bg-background-primary-default px-2.5 text-body-2-medium text-text-primary shadow-xs hover:border-border-button-hover hover:bg-background-primary-hover">
+        {t("mcp.config.addServerTo")}
+        <ChevronDown className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
+      </DropdownTrigger>
+      <DropdownPopover aria-label={t("mcp.config.addServer")} placement="bottom end" className="w-max min-w-56">
+        {sources.map((source) => (
+          <DropdownItem
+            key={source.source}
+            className="px-2 py-1.5 whitespace-nowrap"
+            onSelect={() => {
+              setOpen(false);
+              onSelect(source.source);
+            }}
+          >
+            {t(`mcp.source.${source.source}`)}
+          </DropdownItem>
+        ))}
+      </DropdownPopover>
+    </Dropdown>
   );
 }
 
@@ -589,12 +683,15 @@ export function McpSection() {
   const { t } = useTranslation();
   const activeWorkspace = useChatStore((state) => state.active?.workspacePath ?? null);
   const store = useMcpInventory(activeWorkspace);
+  const canManage = store.inventoryWorkspace === activeWorkspace;
   const [engineId, setEngineId] = useState<McpEngineId>(
     () => (engineIdFromHash(window.location.hash) as McpEngineId | null) ?? "claude",
   );
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<KindFilter>("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [formDialog, setFormDialog] = useState<McpConfigFormMode | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ entry: McpConfigEntry; workspace: string | null } | null>(null);
   const refreshAction = useActionFeedback({ spin: true });
   const [toggleError, setToggleError] = useState<string | null>(null);
   const probeAll = useMcpProbeStore((state) => state.probeAll);
@@ -641,7 +738,7 @@ export function McpSection() {
   const handleToggle = (entry: McpConfigEntry, enabled: boolean) => {
     setToggleError(null);
     void store.setEnabled(entry, enabled).catch((error: unknown) => {
-      setToggleError(error instanceof Error ? error.message : String(error));
+      setToggleError(configErrorText(t, error));
     });
   };
   const handleLaunchMode = (entry: McpConfigEntry, mode: McpLaunchMode) => {
@@ -649,6 +746,16 @@ export function McpSection() {
     void store.setLaunchMode(entry, mode).catch((error: unknown) => {
       setToggleError(error instanceof Error ? error.message : String(error));
     });
+  };
+  const handleFormSubmit = (input: McpServerInput): Promise<void> => {
+    if (formDialog?.kind === "create") return store.createEntry(formDialog.source, input, formDialog.workspace);
+    if (formDialog?.kind === "edit") return store.updateEntry(formDialog.entry, input, formDialog.workspace);
+    return Promise.resolve();
+  };
+  const handleDelete = async () => {
+    if (!deleteTarget) return;
+    await store.deleteEntry(deleteTarget.entry, deleteTarget.workspace);
+    if (selectedId === deleteTarget.entry.id) setSelectedId(null);
   };
 
   const handleRefresh = () => {
@@ -710,6 +817,15 @@ export function McpSection() {
           onOpen={(entry) => setSelectedId(entry.id)}
           onToggle={handleToggle}
           onLaunchMode={handleLaunchMode}
+          onCreate={canManage ? (source) => {
+            const info = engine.sources.find((candidate) => candidate.source === source);
+            if (info?.crudForm) setFormDialog({ kind: "create", source, path: info.path, options: info.crudForm, workspace: activeWorkspace });
+          } : undefined}
+          onEdit={canManage ? (entry) => {
+            const options = engine.sources.find((candidate) => candidate.source === entry.source)?.crudForm;
+            if (options) setFormDialog({ kind: "edit", entry, options, workspace: activeWorkspace });
+          } : undefined}
+          onDelete={canManage ? (entry) => setDeleteTarget({ entry, workspace: activeWorkspace }) : undefined}
         />
       ) : null}
       {engine && engine.support !== "none" ? (
@@ -723,6 +839,26 @@ export function McpSection() {
           onToggle={(enabled) => handleToggle(selected, enabled)}
           onLaunchMode={(mode) => handleLaunchMode(selected, mode)}
           onClose={() => setSelectedId(null)}
+        />
+      ) : null}
+      {formDialog ? (
+        <McpConfigFormDialog
+          mode={formDialog}
+          onSubmit={handleFormSubmit}
+          onClose={(refresh) => {
+            setFormDialog(null);
+            if (refresh) void store.reload();
+          }}
+        />
+      ) : null}
+      {deleteTarget ? (
+        <McpDeleteConfirmDialog
+          entry={deleteTarget.entry}
+          onConfirm={handleDelete}
+          onClose={(refresh) => {
+            setDeleteTarget(null);
+            if (refresh) void store.reload();
+          }}
         />
       ) : null}
     </div>

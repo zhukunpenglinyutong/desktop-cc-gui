@@ -329,6 +329,10 @@ mod tests {
             version: String::new(),
             launch_mode: EAGER.to_string(),
             launch_mode_unsupported: None,
+            updatable: true,
+            deletable: true,
+            crud_reason_code: None,
+            entry_version: String::new(),
         }
     }
 

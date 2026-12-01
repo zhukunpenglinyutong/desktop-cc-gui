@@ -30,6 +30,13 @@ fn snapshots() -> &'static parking_lot::Mutex<HashMap<String, Snapshot>> {
     CELL.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
 }
 
+/// The workspace registered for a run. Init-time snapshots other than MCP
+/// (e.g. the `/` picker's `slash_commands`) need the same run → workspace
+/// mapping, and this registry is already established at spawn.
+pub(crate) fn workspace_for_run(run_id: &str) -> Option<String> {
+    run_workspace().lock().get(run_id).cloned()
+}
+
 /// 记录 run → workspace：`dispatch_event` 只有 run_id，工作区在 spawn 时已知。
 pub(crate) fn register_run(run_id: &str, workspace: &str) {
     if run_id.is_empty() || workspace.is_empty() {

@@ -76,9 +76,29 @@ fn require_at(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Gate for every credential read: Err([`CONSENT_REQUIRED`]…) until granted.
-pub(crate) fn require() -> Result<(), String> {
-    require_at(&consent_path())
+pub(crate) enum CredentialAccess<'a> {
+    CliLogins,
+    McpConfig {
+        path: &'a Path,
+        confirmed_path: Option<&'a str>,
+    },
+}
+
+pub(crate) fn require(access: CredentialAccess<'_>) -> Result<(), String> {
+    match access {
+        CredentialAccess::CliLogins => require_at(&consent_path()),
+        CredentialAccess::McpConfig {
+            path,
+            confirmed_path,
+        } => {
+            let path = path.to_string_lossy();
+            if confirmed_path == Some(path.as_ref()) {
+                Ok(())
+            } else {
+                Err(path.into_owned())
+            }
+        }
+    }
 }
 
 /// The stores the lookup reads on this machine, in read order.

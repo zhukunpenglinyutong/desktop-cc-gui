@@ -8,7 +8,7 @@ import {
   SESSION_SELECTION_CHANGED_TOPIC,
 } from "@/features/plugins/runtime/events";
 import { setPluginSessionEffort, useChatStore } from "./store";
-import { OPEN_TABS_KEY } from "./store/persistence";
+import { OPEN_TABS_KEY, persistTabs } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
@@ -861,6 +861,70 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     messageCount: 1,
     pinned: false,
     customTitle: null,
+  });
+
+  it("reconciles a reattributed Windows Antigravity tab before reopening and sending", async () => {
+    const root = "D:\\";
+    const project = "D:\\Projects\\demo";
+    const tab = { engine: "agy", sessionId: "agy-resume", workspacePath: root };
+    const pending = { engine: "agy", sessionId: null, workspacePath: root };
+    useChatStore.setState({
+      active: tab,
+      activeEngine: "agy",
+      openTabs: [tab, pending],
+      drafts: { "agy/agy-resume": "draft" },
+    });
+    vi.mocked(ipc.listSessions).mockResolvedValue([
+      { ...meta(tab.sessionId), ...tab, workspacePath: project, filePath: "session.db" },
+    ]);
+
+    await useChatStore.getState().refreshSessions();
+    expect(useChatStore.getState().active?.workspacePath).toBe(project);
+    expect(useChatStore.getState().drafts["agy/agy-resume"]).toBe("draft");
+    // Opening an old search result must also use the indexed project.
+    await useChatStore.getState().selectSession("agy", tab.sessionId, root);
+    await useChatStore.getState().selectSession("agy", tab.sessionId, project);
+    expect(useChatStore.getState().openTabs).toEqual([{ ...tab, workspacePath: project }, pending]);
+    await useChatStore.getState().send("continue", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ engine: "agy", sessionId: tab.sessionId, workspacePath: project }),
+    );
+  });
+
+  it("restores a single Windows Antigravity tab after its old workspace is removed", async () => {
+    const root = "D:\\";
+    const project = "D:\\Projects\\demo";
+    const oldTab = { engine: "agy", sessionId: "agy-restored", workspacePath: root };
+    const newTab = { ...oldTab, workspacePath: project };
+    persistTabs([oldTab, newTab], oldTab);
+    vi.mocked(ipc.listSessions).mockResolvedValue([
+      { ...meta(newTab.sessionId), ...newTab, filePath: "session.db" },
+    ]);
+    vi.mocked(ipc.listWorkspaces).mockResolvedValueOnce([
+      { id: "project", name: "demo", path: project, lastOpenedAt: null, sortOrder: null, groupId: null },
+    ]);
+
+    await useChatStore.getState().init();
+
+    expect(useChatStore.getState().active).toEqual(newTab);
+    expect(useChatStore.getState().openTabs).toEqual([newTab]);
+    expect(JSON.parse(localStorage.getItem(OPEN_TABS_KEY) ?? "[]")).toEqual([newTab]);
+  });
+
+  it("keeps the existing POSIX and other-engine tab workspaces", async () => {
+    const tabs = [
+      { engine: "agy", sessionId: "posix", workspacePath: "/repo" },
+      { engine: "omp", sessionId: "other", workspacePath: "D:\\" },
+    ];
+    useChatStore.setState({ active: tabs[0], openTabs: tabs });
+    vi.mocked(ipc.listSessions).mockResolvedValue(tabs.map((tab) => ({
+      ...meta(tab.sessionId), ...tab, filePath: "session.db", workspacePath: "D:\\project",
+    })));
+
+    await useChatStore.getState().refreshSessions();
+
+    expect(useChatStore.getState().active).toBe(tabs[0]);
+    expect(useChatStore.getState().openTabs).toEqual(tabs);
   });
 
   it("keeps the new chat's row when a refresh lands before the scanner ingests its file", async () => {

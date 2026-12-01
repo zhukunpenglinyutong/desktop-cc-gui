@@ -946,7 +946,10 @@ pub fn pi_family_auth_set_api_key(
         "pi" => pi_set_api_key(&agent, &provider_id, &key),
         "omp" => omp_set_api_key(&agent, &provider_id, &key),
         _ => unreachable!(),
-    }
+    }?;
+    // Credentials decide which providers' models the CLI lists.
+    super::models::invalidate_local_catalog(&engine);
+    Ok(())
 }
 
 /// Delete an api_key credential (OAuth entries are refused).
@@ -957,7 +960,9 @@ pub fn pi_family_auth_delete_credential(engine: String, provider_id: String) -> 
         "pi" => pi_delete_credential(&agent, &provider_id),
         "omp" => omp_delete_credential(&agent, &provider_id),
         _ => unreachable!(),
-    }
+    }?;
+    super::models::invalidate_local_catalog(&engine);
+    Ok(())
 }
 
 /// Read models.json / models.yml: raw text + provider summaries + parse error.

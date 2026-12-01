@@ -1,4 +1,4 @@
-import { ipc } from "@/lib/ipc";
+import { ipc, type Message } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
@@ -698,6 +698,21 @@ export function createMessagingActions(
     });
   }
 
+  function cancelPendingQuestions(messages: Message[], runId?: string): Message[] {
+    return messages.map((message) => {
+      const question = message.question;
+      if (question?.status !== "pending" || (runId && question.runId !== runId)) return message;
+      return {
+        ...message,
+        question: {
+          ...question,
+          status: "cancelled",
+          ...(question.permission ? { permission: { toolName: question.permission.toolName } } : {}),
+        },
+      };
+    });
+  }
+
   function settleInterruptedSession(key: string) {
     // Settle locally FIRST: the killed run's done event can arrive while
     // the kill IPCs below are still in flight, and onDone drains the queue
@@ -716,7 +731,7 @@ export function createMessagingActions(
           ...s.bySession,
           [key]: {
             ...cur,
-            messages,
+            messages: cancelPendingQuestions(messages),
             streaming: false,
             interrupted: true,
             turnStartedAt: null,
@@ -759,6 +774,10 @@ export function createMessagingActions(
       const shared = (pending && pending.runId !== runId)
         || [...runRouting].some(([other, route]) => other !== runId && route === key);
       if (!shared) settleInterruptedSession(key);
+      else {
+        const messages = get().bySession[key]?.messages;
+        if (messages) patchSession(set, key, { messages: cancelPendingQuestions(messages, runId) });
+      }
       settleInterruptedRun(key, runId);
       if (!shared) void get().refreshSessionUsage(key);
     } finally {
@@ -916,10 +935,21 @@ export function createMessagingActions(
       ) {
         return;
       }
+      if (question.permission) {
+        try {
+          await ipc.answerQuestion(question.runId, question.requestId, answers);
+        } catch (error) {
+          const current = get().bySession[key]?.messages.find((m) => m.seq === seq)?.question;
+          if (current?.status === "pending") patchSession(set, key, { error: errorText(error) });
+        }
+        return;
+      }
       // A multi-select round is answered through the CLI's free-form row, whose
       // editor then carries the picked labels: replying to the select frame with
       // a label only toggles the CLI's own set and re-asks the same question.
-      const loop = answers ? beginAskSubmit(key, seq, answerText(answers)) : undefined;
+      const loop = answers
+        ? beginAskSubmit(key, seq, answerText(answers))
+        : undefined;
       try {
         await ipc.answerQuestion(
           question.runId,
@@ -1223,7 +1253,7 @@ export function createMessagingActions(
             100,
           );
           const latestUsage =
-            [...page.messages].reverse().find((m) => m.usage)?.usage ?? null;
+            [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null;
           if (!latestUsage) return;
           const current = get().bySession[targetKey]?.usage;
           // A report that landed while this read was in flight replaced the

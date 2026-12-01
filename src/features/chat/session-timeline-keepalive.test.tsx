@@ -55,7 +55,13 @@ vi.mock("@/features/chat/components/ConversationFooter", () => ({
   ConversationFooter: () => <div data-testid="footer" />,
 }));
 vi.mock("@/features/chat/components/MessageTimeline", () => ({
-  MessageTimeline: ({ session }: { session: { messages: { text: string }[] } }) => {
+  MessageTimeline: ({
+    session,
+    workspacePath,
+  }: {
+    session: { messages: { text: string }[] };
+    workspacePath: string;
+  }) => {
     const scoped = useScopedSession();
     const id = scoped?.sessionId ?? "none";
     timelineLifecycle.renders[id] = (timelineLifecycle.renders[id] ?? 0) + 1;
@@ -66,7 +72,15 @@ vi.mock("@/features/chat/components/MessageTimeline", () => ({
       };
     }, [id]);
     const lastText = session.messages[session.messages.length - 1]?.text ?? "";
-    return <div data-testid={`timeline-${id}`}>{lastText}</div>;
+    return (
+      <div
+        data-testid={`timeline-${id}`}
+        data-workspace={workspacePath}
+        data-scope-workspace={scoped?.workspacePath}
+      >
+        {lastText}
+      </div>
+    );
   },
 }));
 
@@ -164,6 +178,19 @@ describe("SessionTimeline keep-alive across tab switches", () => {
     expect(Array.from(host.children)).toEqual([node1, node3, node4, node5]);
     expect(appendSpy.mock.calls.map(([child]) => child)).toEqual([node5]);
     expect(insertSpy).not.toHaveBeenCalled();
+  });
+
+  it("hands a kept timeline the active tab's corrected workspace path", () => {
+    // Session keys omit the workspace for real sessions, so a scan that
+    // corrects the path (Windows Antigravity drive letters) keeps the key.
+    render(makeTab("s-1"));
+    render(makeTab("s-2"));
+    const corrected = { ...makeTab("s-1"), workspacePath: "D:\\ws" };
+    render(corrected);
+    const timeline = container.querySelector('[data-testid="timeline-s-1"]');
+    expect(timeline?.getAttribute("data-workspace")).toBe("D:\\ws");
+    expect(timeline?.getAttribute("data-scope-workspace")).toBe("D:\\ws");
+    expect(timelineLifecycle.unmounts).not.toContain("s-1");
   });
 
   it("keeps recent timelines mounted when switching back and evicts beyond cap or on tab close", () => {

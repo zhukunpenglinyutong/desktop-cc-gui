@@ -1,5 +1,6 @@
 import { ipc, type Message, type QuestionSpec, type SessionMeta } from "@/lib/ipc";
 import type { PlanReview, PlanReviewStatus } from "@/lib/ipc";
+import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
 import type { EngineEventPayload } from "@/lib/events";
 import {
   applyPlanDraft,
@@ -463,10 +464,10 @@ export function flushInternalFrameDelta(runId: string): string {
 }
 
 function dispatchNormalized(event: ChatEngineEvent, terminal?: EngineTerminalFact): void {
-  // Plan-review kinds ride the same run envelope but have no runtime-event
-  // projection; skip them so the transport normalizer only sees kinds from
-  // its own union (normalizeEngineEvent returns null for them anyway).
+  // Live tool permission details belong to the approval card. Plan-review
+  // events have no runtime-event projection.
   if (
+    (event.kind === "question" && (event.data as { permission?: unknown } | null)?.permission) ||
     event.kind === "plan_draft" ||
     event.kind === "plan_review" ||
     event.kind === "plan_review_settled"
@@ -481,7 +482,13 @@ function dispatchNormalized(event: ChatEngineEvent, terminal?: EngineTerminalFac
     occurredAt: new Date().toISOString(),
     ...(terminal ? { terminal } : {}),
   });
-  if (normalized) dispatchRuntimeEvent(normalized);
+  if (normalized) {
+    // 一次工具调用可能改多个文件（hashline / apply_patch），normalizer 以
+    // 数组返回多条 file-changed；其余事件仍是单个对象。
+    for (const item of Array.isArray(normalized) ? normalized : [normalized]) {
+      dispatchRuntimeEvent(item);
+    }
+  }
 }
 
 /**
@@ -935,6 +942,13 @@ function onSession(
   deps: EngineEventDeps,
 ) {
   const nativeId = event.data as string;
+  // Init can arrive after this event: SessionStart hooks emit
+  // `system/hook_started` (with a session_id) before `system/init`, and the
+  // backend records the advertised command list only when init is parsed.
+  // This is a best-effort refresh; `onDone` invalidates again once the first
+  // turn settles, so a catalog fetched during the hook window is not cached
+  // for its full TTL.
+  if (event.engine === "claude") invalidateSlashCommandCatalog();
   const lifecycle = runLifecycles.get(event.runId);
   if (lifecycle) {
     lifecycle.sessionId = nativeId;
@@ -1589,6 +1603,38 @@ function localizeOmpPermissionQuestions(
   }));
 }
 
+function onToolPermission(
+  event: ChatEngineEvent,
+  key: string,
+  deps: EngineEventDeps,
+  requestId: string,
+  permission: NonNullable<NonNullable<Message["question"]>["permission"]>,
+  toolUseId?: string | null,
+) {
+  if (event.engine !== "claude" || !permission.toolName || !permission.input) return;
+  let added = false;
+  updateLiveMessages(deps, key, event, (messages) => {
+    if (messages.some((m) => m.question?.permission &&
+      m.question.runId === event.runId && m.question.requestId === requestId)) return messages;
+    added = true;
+    return [...messages, {
+      seq: (messages.at(-1)?.seq ?? 0) + 1,
+      role: "question",
+      text: permission.toolName,
+      ts: new Date().toISOString(),
+      question: {
+        runId: event.runId,
+        requestId,
+        toolUseId,
+        permission,
+        questions: [],
+        status: "pending",
+      },
+    }];
+  });
+  if (added) void notifyQuestion(key, permission.toolName);
+}
+
 function onQuestion(
   event: ChatEngineEvent,
   key: string,
@@ -1602,10 +1648,17 @@ function onQuestion(
       extui?: { method?: string };
       ompAcpPermission?: { kinds?: Record<string, string> };
     };
+    permission?: NonNullable<Message["question"]>["permission"];
   };
   const requestId = data.requestId?.trim();
+  const permission = data.permission;
+  if (!requestId) return;
+  if (permission) {
+    onToolPermission(event, key, deps, requestId, permission, data.toolUseId);
+    return;
+  }
   const rawQuestions = data.input?.questions;
-  if (!requestId || !Array.isArray(rawQuestions) || rawQuestions.length === 0) return;
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return;
   const questions = localizeOmpPermissionQuestions(rawQuestions, data.input?.ompAcpPermission);
   const method = data.input?.extui?.method;
   // The CLI's free-form editor, opened by a multi-select submit: the picked
@@ -1710,10 +1763,8 @@ function onQuestion(
   }
 }
 
-/** Fold unflushed stream chunks into settled rows, then run a plan-card
- *  transform, so a plan card lands after the text streamed before it (the
- *  same fold the question/grant cards do). */
-function updatePlanMessages(
+/** Fold unflushed chunks before applying a live card update. */
+function updateLiveMessages(
   deps: EngineEventDeps,
   key: string,
   event: ChatEngineEvent,
@@ -1756,7 +1807,7 @@ function onPlanDraft(event: ChatEngineEvent, key: string, deps: EngineEventDeps)
   const planId = typeof data.planId === "string" ? data.planId.trim() : "";
   const text = typeof data.text === "string" ? data.text : "";
   if (!planId) return;
-  updatePlanMessages(deps, key, event, (messages) =>
+  updateLiveMessages(deps, key, event, (messages) =>
     applyPlanDraft(messages, {
       planId,
       text,
@@ -1785,7 +1836,7 @@ function onPlanReview(event: ChatEngineEvent, key: string, deps: EngineEventDeps
   const statusOf = () =>
     planRevisionStatus(deps.get().bySession[key]?.messages ?? [], record.planId, record.revision);
   const before = statusOf();
-  updatePlanMessages(deps, key, event, (messages) =>
+  updateLiveMessages(deps, key, event, (messages) =>
     applyPlanReview(messages, record),
   );
   // Notify a revision once, when it first enters review (new, or upgraded
@@ -1811,7 +1862,7 @@ function onPlanReviewSettled(
   const revision = typeof data.revision === "number" ? data.revision : -1;
   const status = data.status as PlanReviewStatus;
   if (!planId || revision < 0 || !PLAN_STATUSES.includes(status)) return;
-  updatePlanMessages(deps, key, event, (messages) =>
+  updateLiveMessages(deps, key, event, (messages) =>
     applyPlanSettled(messages, planId, revision, status),
   );
 }
@@ -1821,11 +1872,22 @@ function onQuestionSettled(
   key: string,
   deps: EngineEventDeps,
 ) {
-  const requestId = (event.data as { requestId?: string })?.requestId?.trim();
+  const data = event.data as { requestId?: string; decision?: "allow" | "deny" } | null;
+  const requestId = data?.requestId?.trim();
   if (!requestId) return;
-  patchQuestionByRequestId(deps.set, key, requestId, (question) =>
-    question.status === "pending" ? { ...question, status: "cancelled" as const } : question,
-  );
+  patchQuestionByRequestId(deps.set, key, requestId, (question) => {
+    if (question.status !== "pending") return question;
+    if (question.permission) {
+      if (question.runId !== event.runId) return question;
+      return {
+        ...question,
+        status: data?.decision === "allow" ? "answered" :
+          data?.decision === "deny" ? "dismissed" : "cancelled",
+        permission: { toolName: question.permission.toolName },
+      };
+    }
+    return data?.decision ? question : { ...question, status: "cancelled" };
+  });
   // A settled frame ends its round: whatever the CLI was waiting on is gone.
   if (askLoops.get(key)?.requestId === requestId) askLoops.delete(key);
 }
@@ -1898,6 +1960,11 @@ function onCompaction(event: ChatEngineEvent, key: string, deps: EngineEventDeps
 }
 
 function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  // `system/init` advertises the `/` picker's CLI commands, but a SessionStart
+  // hook can announce the session before init arrives. Refresh once the turn
+  // settles so a catalog fetched during the hook window is not cached for its
+  // full TTL.
+  if (event.engine === "claude") invalidateSlashCommandCatalog();
   clearRetry(key, deps);
   askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
@@ -2140,6 +2207,8 @@ export function handleEngineEvents(
       event.kind === "plan_draft" ||
       event.kind === "plan_review" ||
       event.kind === "plan_review_settled";
+    const isToolPermissionDecision = event.kind === "question_settled" &&
+      Boolean((event.data as { decision?: string } | null)?.decision);
     // EOF stderr/failure can follow Done, and the turn's final usage report
     // can trail either terminal event. Keep those, but never adopt the run
     // again or drain its queue a second time.
@@ -2148,6 +2217,7 @@ export function handleEngineEvents(
       !(
         event.kind === "usage" ||
         event.kind === "plan_review_settled" ||
+        isToolPermissionDecision ||
         (settled === "done" &&
           (event.kind === "warn" ||
             event.kind === "error" ||
@@ -2213,7 +2283,7 @@ export function handleEngineEvents(
       // is per computer-use send (messaging.ts); the call is idempotent.
       void ipc.computerUseSetActive?.(false)?.catch(() => {});
     }
-    if (!isPlanEvent &&
+    if (!isPlanEvent && !isToolPermissionDecision &&
       state.bySession[key]?.settledRunIds?.includes(event.runId)) {
       // A usage report trailing the terminal event carries the turn's final
       // occupancy. Re-read it from the transcript instead of patching the

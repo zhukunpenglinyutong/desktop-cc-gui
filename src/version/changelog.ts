@@ -29,6 +29,62 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.2.7",
+    date: "2026-12-01",
+    content: {
+      zh: `✨ 新功能
+- **Claude 工具审批可在对话里直接处理**（#1566，对应 #1562）：CLI 请求审批时，输入区显示工具名和完整参数，可选择「仅允许本次」或「拒绝」。同一回合的并行审批按到达顺序排队。
+- **设置页可新增、编辑、删除 MCP 配置**（#1559，对应 #1558）：按 CLI 和作用域管理 Claude Code、Codex（用户级与项目级）、OMP 与 OpenCode 的 MCP 条目。写入前会检查文件是否被其他程序改过。
+- **\`/\` 命令面板显示 CLI 自带命令**（#1569）：Claude Code 的内置命令和通过插件安装的命令、技能，会以「CLI 命令」分组列出。
+- **运行状态条展示 Codex 子代理**（#1551）：Codex 派生的子代理及其运行状态会显示在运行状态条里。
+- **侧栏插件入口支持折叠与排序**（#1545，对应 #1534）：注册了两个及以上入口时收进「插件」下方，可拖动排序、可折叠。
+- **插件 \`file-changed\` 事件带改动预览**（#1563，SDK 0.3.27）：插件能展示这次会话改了哪些内容；OMP hashline 编辑也能识别出文件路径。
+
+⚡ 性能
+- **切换会话页签更流畅**（#1537）：最近打开的 4 个会话保持挂载，切回时不再重新解析，并保留滚动位置。
+- **模型探测合并与缓存**（#1557）：多个地方同时请求模型列表时只启动一次 CLI；探测超时会结束整棵进程树；前台动画改用 GPU 合成，降低 CPU 占用。
+- **历史图片按需加载**（#1546）：历史会话中的图片改为引用、按需读取，图片多的会话不再因数据量过大导致连接失败或卡住。
+
+🐛 修复
+- **Claude 会话标题与 CLI 双向同步**（#1542，对应 #1540）：在应用里改名会写入 CLI 的标题记录，CLI 里改的名字也会显示在会话列表；删除会话时一并清理会话目录。
+- **Codex 子代理结束不再中断主会话回合**（#1547）。
+- **纯工具调用组在回答出现或回合结束后自动收起**（#1552，对应 #1548）。
+- **Windows 上 Antigravity 会话的项目归属与续聊路径正确**（#1571，对应 #1570）。
+- **发版审查修复**：
+  - 修复 Windows 上 Claude 标题写入失败后无法回滚的问题。
+  - omp/pi 模型探测超时后，不再把已保存的默认模型改掉。
+  - 切换页签时，图片查看器和「当前进展」浮层会随之关闭，不再出现看不见的弹窗挡住整个窗口。
+  - 软链接的 Claude 项目目录可以正常读取标题、改名和删除，也不再每次扫描都重新解析。
+  - 删除会话时保留分支会话仍在引用的工具输出。
+  - 过程组滚动出视口再回来，或会话关闭后重新打开，保持已收起的状态。`,
+      en: `✨ Features
+- **Approve Claude tool calls in the chat** (#1566, #1562): When the CLI asks for approval, the composer shows the tool name and its full arguments, with "Allow once" and "Deny". Parallel requests in one turn queue in arrival order.
+- **Add, edit and delete MCP servers in Settings** (#1559, #1558): Manage MCP entries by CLI and scope for Claude Code, Codex (user and project), OMP and OpenCode. Writes are refused if another program changed the file in the meantime.
+- **CLI commands in the \`/\` picker** (#1569): Claude Code's built-in commands, and commands or skills installed through plugins, appear in a "CLI commands" group.
+- **Codex sub-agents in the run status strip** (#1551): Sub-agents that Codex spawns, and their status, now show in the run status strip.
+- **Collapse and reorder sidebar plugin entries** (#1545, #1534): With two or more entries, they move under a "Plugins" row that you can reorder by dragging and collapse.
+- **Edit previews in the plugin \`file-changed\` event** (#1563, SDK 0.3.27): Plugins can show what a session changed, and OMP hashline edits now resolve their file paths.
+
+⚡ Performance
+- **Smoother session tab switching** (#1537): The 4 most recently opened sessions stay mounted, so switching back skips re-parsing and keeps your scroll position.
+- **Merged and cached model probes** (#1557): Concurrent requests for a model list start the CLI only once, a timed-out probe stops its whole process tree, and foreground animations run on the GPU compositor to cut CPU use.
+- **History images load on demand** (#1546): Images in history are stored as references and loaded when needed, so image-heavy sessions no longer fail to connect or stall.
+
+🐛 Fixes
+- **Claude session titles sync both ways with the CLI** (#1542, #1540): Renames in the app are written to the CLI's title records, names set in the CLI appear in the session list, and deleting a session also removes its session folder.
+- **A Codex sub-agent finishing no longer ends the main session's turn** (#1547).
+- **Tool-only process groups fold once the answer starts or the turn ends** (#1552, #1548).
+- **Correct project and resume path for Antigravity sessions on Windows** (#1571, #1570).
+- **Release review fixes**:
+  - A failed Claude title write on Windows can now be rolled back.
+  - A timed-out omp/pi model probe no longer overwrites your saved default model.
+  - Switching tabs closes the image viewer and the "current progress" popover, so no invisible dialog blocks the window.
+  - Symlinked Claude project folders read titles, rename and delete normally, and are no longer re-parsed on every scan.
+  - Deleting a session keeps tool outputs that a forked session still references.
+  - Process groups stay folded after scrolling back into view or reopening a finished session.`,
+    },
+  },
+  {
     version: "1.2.6",
     date: "2026-11-25",
     content: {

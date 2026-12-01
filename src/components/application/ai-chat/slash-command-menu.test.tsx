@@ -66,6 +66,86 @@ describe("SlashCommandMenu", () => {
     expect(rows[6]).toContain("chat.slashKindSkill");
   });
 
+  it("groups engine-advertised CLI commands after the disk catalog and hides app-owned names", async () => {
+    useSlashCommandStore.setState({
+      byRoot: {
+        "/ws": {
+          // Backend order: disk commands/skills first, CLI rows last.
+          entries: [
+            ...ENTRIES,
+            { name: "loop", source: "cli", kind: "cli" },
+            // /compact is app-intercepted: only the app row may appear.
+            { name: "compact", source: "cli", kind: "cli" },
+          ],
+          status: "ready",
+          fetchedAt: Date.now(),
+        },
+      },
+    });
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu
+          root="/ws"
+          engine="claude"
+          query=""
+          left={0}
+          onSelect={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      ),
+    );
+    const headers = [...node.querySelectorAll('[role="listbox"] > div > div > div:first-child')]
+      .map((el) => el.textContent)
+      .filter((text) => text?.startsWith("chat.slashGroup"));
+    expect(headers).toEqual([
+      "chat.slashGroupApp",
+      "chat.slashGroupCommands",
+      "chat.slashGroupSkills",
+      "chat.slashGroupCli",
+    ]);
+    const rows = optionTexts(node);
+    expect(rows.find((text) => text?.includes("/loop"))).toContain("chat.slashKindCli");
+    expect(rows.filter((text) => text?.includes("/compact"))).toHaveLength(1);
+    expect(rows.find((text) => text?.includes("/compact"))).toContain("chat.slashKindApp");
+  });
+
+  it("hides engine-advertised CLI rows in other engines' sessions", async () => {
+    useSlashCommandStore.setState({
+      byRoot: {
+        "/ws": {
+          entries: [
+            ...ENTRIES,
+            { name: "loop", source: "cli", kind: "cli" },
+          ],
+          status: "ready",
+          fetchedAt: Date.now(),
+        },
+      },
+    });
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu
+          root="/ws"
+          engine="codex"
+          query=""
+          left={0}
+          onSelect={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      ),
+    );
+    const headers = [...node.querySelectorAll('[role="listbox"] > div > div > div:first-child')]
+      .map((el) => el.textContent)
+      .filter((text) => text?.startsWith("chat.slashGroup"));
+    expect(headers).toEqual([
+      "chat.slashGroupApp",
+      "chat.slashGroupCommands",
+      "chat.slashGroupSkills",
+    ]);
+    const rows = optionTexts(node);
+    expect(rows.some((text) => text?.includes("/loop"))).toBe(false);
+  });
+
   it("a catalog command named like an app command shadows the app row", async () => {
     useSlashCommandStore.setState({
       byRoot: {

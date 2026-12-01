@@ -363,6 +363,53 @@ fn write_cached_local_catalog_with_meta(
     }
 }
 
+/// Expire an engine's cached catalog without dropping it as the last good
+/// result (credential edits change which models pi/omp list, but leave the
+/// models-file fingerprint alone).
+pub(crate) fn invalidate_local_catalog(engine: &str) {
+    if let Ok(mut guard) = LOCAL_CATALOG_CACHE.lock() {
+        if let Some(entry) = guard.get_mut(engine) {
+            entry.ttl = std::time::Duration::ZERO;
+        }
+    }
+}
+
+/// The newest probe outcome per engine, success or not. Only callers that
+/// queued on the single-flight lock while it ran may take it, so an uncached
+/// fallback or error still retries on the next independent call.
+struct FinishedProbe {
+    finished_at: std::time::Instant,
+    cache_key: String,
+    outcome: Result<EngineCatalog, String>,
+}
+
+static FINISHED_LOCAL_PROBES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, FinishedProbe>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn probe_finished_since(
+    engine: &str,
+    cache_key: &str,
+    since: std::time::Instant,
+) -> Option<Result<EngineCatalog, String>> {
+    let guard = FINISHED_LOCAL_PROBES.lock().ok()?;
+    let probe = guard.get(engine)?;
+    (probe.cache_key == cache_key && probe.finished_at > since).then(|| probe.outcome.clone())
+}
+
+fn record_finished_probe(engine: &str, cache_key: &str, outcome: Result<EngineCatalog, String>) {
+    if let Ok(mut guard) = FINISHED_LOCAL_PROBES.lock() {
+        guard.insert(
+            engine.to_string(),
+            FinishedProbe {
+                finished_at: std::time::Instant::now(),
+                cache_key: cache_key.to_string(),
+                outcome,
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 fn write_cached_local_catalog(engine: &str, cache_key: String, catalog: &EngineCatalog) {
     let stamp = engine_config_stamp(engine);
@@ -392,11 +439,17 @@ where
             return Ok(cached);
         }
     }
+    let queued_at = std::time::Instant::now();
     let probe_lock = engine_probe_lock(engine);
     let _probe_guard = probe_lock.lock().await;
     if !force {
         if let Some(cached) = read_cached_local_catalog(engine, cache_key) {
             return Ok(cached);
+        }
+        // The probe we queued behind may not cache (fallback, error): take its
+        // outcome rather than running the same CLI again after it.
+        if let Some(shared) = probe_finished_since(engine, cache_key, queued_at) {
+            return shared;
         }
     }
     // Capture the config fingerprint BEFORE running the probe: if the user
@@ -406,7 +459,13 @@ where
     let pre_probe_stamp = engine_config_stamp(engine);
     let last_good = read_last_good_local_catalog(engine, cache_key);
     let had_last_good = last_good.is_some();
-    let probed = probe(last_good).await?;
+    let probed = probe(last_good).await;
+    record_finished_probe(
+        engine,
+        cache_key,
+        probed.as_ref().map(|p| p.catalog.clone()).map_err(Clone::clone),
+    );
+    let probed = probed?;
     if let Some(ttl) = probed.ttl {
         write_cached_local_catalog_with_meta(
             engine,
@@ -745,9 +804,14 @@ where
             // A timeout means the binary is slow/contended (e.g. cold startup or
             // SQLite lock wait), NOT that it lacks the subcommand. Chaining two
             // more `--list-models` spawns immediately would triple the storm.
+            // The configured-only list is not everything the CLI can run, so it
+            // must not reset the user's saved pick (authoritative = false).
             Err(ProbeError::Timeout(_)) => {
                 return (
-                    last_good.unwrap_or_else(|| EngineCatalog::authoritative(configured)),
+                    last_good.unwrap_or(EngineCatalog {
+                        authoritative: false,
+                        ..EngineCatalog::authoritative(configured)
+                    }),
                     false,
                 );
             }
@@ -1087,6 +1151,89 @@ model = \"must-not-leak\"
             1,
             "concurrent misses must coalesce into a single CLI probe"
         );
+    }
+
+    fn fallback_probe(
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        outcome: Result<(), String>,
+    ) -> impl FnOnce(Option<EngineCatalog>) -> std::pin::Pin<Box<dyn Future<Output = Result<ProbedCatalog, String>> + Send>>
+    {
+        move |_last_good| {
+            Box::pin(async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                outcome.map(|()| ProbedCatalog {
+                    catalog: EngineCatalog::authoritative(Vec::new()),
+                    ttl: None,
+                    from_probe: false,
+                })
+            })
+        }
+    }
+
+    /// Uncached fallbacks and probe errors are still one CLI spawn per wave:
+    /// callers queued behind the lock take that result instead of re-probing
+    /// one after another (N × the probe budget for the last caller).
+    #[tokio::test]
+    async fn queued_callers_share_an_uncached_fallback_or_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        for (engine, outcome) in [
+            ("__test_single_flight_fallback__", Ok(())),
+            ("__test_single_flight_error__", Err("cli offline".to_string())),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (first, second) = tokio::join!(
+                resolve_local_catalog_with(engine, "/bin/x", false, fallback_probe(Arc::clone(&calls), outcome.clone())),
+                resolve_local_catalog_with(engine, "/bin/x", false, fallback_probe(Arc::clone(&calls), outcome.clone())),
+            );
+            assert_eq!(first.is_ok(), outcome.is_ok());
+            assert_eq!(second.is_ok(), outcome.is_ok());
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{engine}: queued caller re-probed");
+            // A later, non-overlapping call still retries the CLI.
+            let _ = resolve_local_catalog_with(engine, "/bin/x", false, fallback_probe(Arc::clone(&calls), outcome)).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "{engine}: fallback was pinned");
+        }
+    }
+
+    #[test]
+    fn invalidating_a_catalog_keeps_it_as_last_good_only() {
+        let engine = "__test_invalidate_catalog__";
+        let catalog = EngineCatalog::authoritative(vec![EngineModel {
+            id: "p/m1".to_string(),
+            name: None,
+            description: None,
+            provider: "p".to_string(),
+            context_window: None,
+        }]);
+        write_cached_local_catalog(engine, "/bin/x".to_string(), &catalog);
+        invalidate_local_catalog(engine);
+        assert!(read_cached_local_catalog(engine, "/bin/x").is_none());
+        assert_eq!(
+            read_last_good_local_catalog(engine, "/bin/x").map(|c| c.models.len()),
+            Some(1)
+        );
+    }
+
+    /// A timed-out probe with no earlier success returns only the models.yml /
+    /// models.json entries: that list is not everything the CLI can run, so it
+    /// must not let the frontend reset (and persist over) the user's pick.
+    #[tokio::test]
+    async fn pi_family_timeout_fallback_is_not_authoritative() {
+        let configured = vec![EngineModel {
+            id: "custom/m".to_string(),
+            name: None,
+            description: None,
+            provider: "custom".to_string(),
+            context_window: None,
+        }];
+        let (catalog, probed) = pi_family_catalog_with(configured, None, |_| async {
+            Err(ProbeError::Timeout("omp models --json timed out".into()))
+        })
+        .await;
+        assert!(!probed);
+        assert_eq!(catalog.models.len(), 1);
+        assert!(!catalog.authoritative);
     }
 
     #[tokio::test]

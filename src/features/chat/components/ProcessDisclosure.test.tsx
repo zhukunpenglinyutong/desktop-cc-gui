@@ -75,7 +75,8 @@ async function render(
       <ProcessDisclosure
         items={items}
         autoExpand={props.autoExpand ?? true}
-        turnLive={props.turnLive}
+        // Content tests render the live tail; fold tests pass turnLive explicitly.
+        turnLive={props.turnLive ?? true}
         answered={props.answered}
         thinkingAutoCollapse={props.thinkingAutoCollapse}
         processId={1}
@@ -421,6 +422,32 @@ describe("ProcessDisclosure tool-only expansion", () => {
     expect(headerExpanded()).toBe(expanded);
     await render(items, { turnLive: false, answered: true });
     expect(headerExpanded()).toBe(expanded);
+  });
+});
+
+describe("ProcessDisclosure remount", () => {
+  async function remount(items: ProcessItem[], props: Parameters<typeof render>[1]) {
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render(items, props);
+  }
+
+  it("comes back folded once its answer started or its turn settled", async () => {
+    // Virtualized scroll, keep-alive eviction, or a reveal after the turn
+    // finished in the background all mount the row fresh.
+    for (const items of [tools(3), [{ type: "thinking", text: "先分析需求" } as ProcessItem]]) {
+      await remount(items, { turnLive: true, answered: true });
+      expect(headerExpanded()).toBe(false);
+      await remount(items, { turnLive: false });
+      expect(headerExpanded()).toBe(false);
+    }
+  });
+
+  it("comes back open while it is the running tail or auto-collapse is off", async () => {
+    await remount(tools(3), { turnLive: true });
+    expect(headerExpanded()).toBe(true);
+    await remount(tools(3), { turnLive: false, answered: true, thinkingAutoCollapse: false });
+    expect(headerExpanded()).toBe(true);
   });
 });
 
