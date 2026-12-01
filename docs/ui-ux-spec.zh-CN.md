@@ -240,6 +240,8 @@
 
 **工作区置顶**：普通工作区右键提供「置顶工作区 / 取消置顶」，置顶行在名称后显示小图钉（图钉本身对读屏隐藏，行按钮名称里带「已置顶」文字）。置顶项仅在所属分组内排在普通项之前；未分组时在工作区列表内置顶，不新增全局置顶分组。两类分别拖拽排序，跨分组移动保留置顶状态。已归档行不显示置顶入口，取消归档后恢复原状态；Worktree 子项跟随父工作区，不单独置顶。状态持久化在工作区数据库；先乐观更新，写库失败时退回原状态并在错误横幅显示「置顶状态保存失败：原因」。
 
+- **`/` 命令面板区分磁盘命令与引擎上报的命令**：磁盘 `commands/`、`skills/` 先列，引擎在 `system/init` 上报的 `slash_commands` 作为「CLI 命令」分组排在最后——空查询只渲染前 50 条（`SLASH_MENU_LIMIT`），用户自己的命令/技能不能被挤出去；CLI 行只在该引擎（当前为 Claude）的会话展示，`__` 开头的内部命令与 `heapdump` 不列出。本地型内置命令（`/usage`、`/context` 等）由 CLI 本地处理、没有流式事件，解析器把 `num_turns: 0` 的 `result` 文本作为助手消息显示，避免选中后出现空白回合；stopped-task 的零轮记账行（空 `result`）仍被跳过。实现：`src-tauri/src/slash_commands.rs`、`src-tauri/src/engine/claude.rs`、`src/components/application/ai-chat/slash-command-menu.tsx`、`src/features/chat/store/engine-events.ts`。回归：`slash_commands::tests::disk_entries_stay_within_the_menu_cap_when_cli_advertises_many`、`internal_cli_names_are_not_listed`、`engine::claude::tests::local_command_output_reaches_the_chat`、`slash-command-menu.test.tsx`。
+
 ## 4. 动作反馈
 
 - **文件链接插件菜单**：聊天文件链接右键菜单在「打开文件」与「在浏览器中打开」（仅 HTML）之后、所选外部编辑器之前显示 `ctx.ui.registerFileLinkMenuItem` 的贡献项（权限 `ui:file-link-menu`，SDK 0.3.23）。插件项之间按 `order`、再按 scoped id 排序；接收右键链接自己的路径与会话工作区，不读取当前编辑器目标。无法解析的路径可见但禁用；点击后按「打开文件」同一链路重新解析，解析为 null、或期间插件卸载/同 key 重新注册时不调用旧回调；解析沿用现有候选路径回退，不保证文件存在。label 非字符串或空白、label/visible 抛错时只丢掉该行；run 同步抛错与 Promise 拒绝只记控制台，失败静默（与本菜单其他项一致）；图标包 PluginBoundary；卸载时已打开的菜单立即移除该行。web 访问模式下插件项照常显示，由插件用 `ctx.host.isWeb` 自行决定。回归：`FileLinkContextMenu.plugins.test.tsx` 与插件 context 权限/清理测试。

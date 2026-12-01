@@ -7,6 +7,7 @@ import {
   type MutableRefObject,
 } from "react";
 import { useTranslation } from "react-i18next";
+import Command from "lucide-react/dist/esm/icons/command";
 import Terminal from "lucide-react/dist/esm/icons/terminal";
 import Sparkles from "lucide-react/dist/esm/icons/sparkles";
 import Zap from "lucide-react/dist/esm/icons/zap";
@@ -19,7 +20,7 @@ import {
   matchSlashCommands,
   useSlashCommandStore,
 } from "./slash-commands";
-import { matchAppCommands } from "./app-commands";
+import { isAppCommandName, matchAppCommands } from "./app-commands";
 import { type SlashCommandEntry } from "@/lib/ipc";
 
 /**
@@ -59,7 +60,13 @@ const Row = memo(function Row({
 }) {
   const description = entry.description ?? "";
   const Icon =
-    entry.kind === "skill" ? Sparkles : entry.kind === "app" ? Zap : Terminal;
+    entry.kind === "skill"
+      ? Sparkles
+      : entry.kind === "app"
+        ? Zap
+        : entry.kind === "cli"
+          ? Command
+          : Terminal;
   return (
     <PickerOption
       active={active}
@@ -87,6 +94,7 @@ const Row = memo(function Row({
 
 export function SlashCommandMenu({
   root,
+  engine,
   query,
   /** Horizontal offset (px) of the `/` caret inside the composer wrapper. */
   left,
@@ -95,6 +103,8 @@ export function SlashCommandMenu({
   menuRef,
 }: {
   root: string;
+  /** Active session's engine; only Claude advertises `kind: "cli"` rows. */
+  engine?: string;
   query: string;
   left: number;
   onSelect: (entry: SlashCommandEntry) => void;
@@ -108,11 +118,24 @@ export function SlashCommandMenu({
   }, [root]);
 
   const entries = catalog?.entries;
+  // The advertised list belongs to the engine that reported it. Keep it out of
+  // other engines' sessions in the same workspace, and drop names the app
+  // intercepts (/clear, /compact, ...): the app handler owns that behavior,
+  // and the app row already sits above them.
+  const showCliRows = engine === "claude";
+  const catalogItems = useMemo(
+    () =>
+      matchSlashCommands(entries ?? [], query).filter((entry) => {
+        if (entry.kind !== "cli") return true;
+        return showCliRows && !isAppCommandName(entry.name);
+      }),
+    [entries, query, showCliRows],
+  );
   const items = useMemo(
     // Built-in app commands lead the list; a catalog command of the same
     // name shadows its app row (precedence parity with submit interception).
-    () => [...matchAppCommands(entries, query), ...matchSlashCommands(entries ?? [], query)],
-    [entries, query],
+    () => [...matchAppCommands(entries, query), ...catalogItems],
+    [entries, query, catalogItems],
   );
 
   return (
@@ -136,9 +159,11 @@ export function SlashCommandMenu({
           <div className={GROUP_HEADER}>
             {entry.kind === "app"
               ? t("chat.slashGroupApp")
-              : entry.kind === "skill"
-                ? t("chat.slashGroupSkills")
-                : t("chat.slashGroupCommands")}
+              : entry.kind === "cli"
+                ? t("chat.slashGroupCli")
+                : entry.kind === "skill"
+                  ? t("chat.slashGroupSkills")
+                  : t("chat.slashGroupCommands")}
           </div>
         ) : null
       }
@@ -150,9 +175,11 @@ export function SlashCommandMenu({
           kindLabel={
             entry.kind === "app"
               ? t("chat.slashKindApp")
-              : entry.kind === "skill"
-                ? t("chat.slashKindSkill")
-                : t("chat.slashKindCommand")
+              : entry.kind === "cli"
+                ? t("chat.slashKindCli")
+                : entry.kind === "skill"
+                  ? t("chat.slashKindSkill")
+                  : t("chat.slashKindCommand")
           }
           onSelect={onSelect}
           onHover={onHover}

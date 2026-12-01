@@ -1047,6 +1047,11 @@ impl TurnCore {
                     tools,
                 );
             }
+            EngineEvent::SlashCommands(commands) => {
+                // Not a chat event: the `/` picker's catalog merges this
+                // workspace-scoped snapshot on its next fetch.
+                crate::slash_commands::record_advertised(&self.run_id, commands);
+            }
             EngineEvent::BackgroundTasks { pending } => {
                 state.pending_background_tasks = pending;
             }

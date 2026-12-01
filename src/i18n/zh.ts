@@ -148,6 +148,8 @@ export const zh = {
     slashGroupSkills: "技能",
     slashKindCommand: "命令",
     slashKindSkill: "技能",
+    slashGroupCli: "CLI 命令",
+    slashKindCli: "CLI",
     agents: "智能体",
     agentsLoading: "正在加载智能体…",
     agentsEmpty: "暂无智能体，去设置创建",

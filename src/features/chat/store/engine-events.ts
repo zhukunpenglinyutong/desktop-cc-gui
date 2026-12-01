@@ -1,5 +1,6 @@
 import { ipc, type Message, type QuestionSpec, type SessionMeta } from "@/lib/ipc";
 import type { PlanReview, PlanReviewStatus } from "@/lib/ipc";
+import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
 import type { EngineEventPayload } from "@/lib/events";
 import {
   applyPlanDraft,
@@ -934,6 +935,13 @@ function onSession(
   deps: EngineEventDeps,
 ) {
   const nativeId = event.data as string;
+  // Init can arrive after this event: SessionStart hooks emit
+  // `system/hook_started` (with a session_id) before `system/init`, and the
+  // backend records the advertised command list only when init is parsed.
+  // This is a best-effort refresh; `onDone` invalidates again once the first
+  // turn settles, so a catalog fetched during the hook window is not cached
+  // for its full TTL.
+  if (event.engine === "claude") invalidateSlashCommandCatalog();
   const lifecycle = runLifecycles.get(event.runId);
   if (lifecycle) {
     lifecycle.sessionId = nativeId;
@@ -1913,6 +1921,11 @@ function onCompaction(event: ChatEngineEvent, key: string, deps: EngineEventDeps
 }
 
 function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  // `system/init` advertises the `/` picker's CLI commands, but a SessionStart
+  // hook can announce the session before init arrives. Refresh once the turn
+  // settles so a catalog fetched during the hook window is not cached for its
+  // full TTL.
+  if (event.engine === "claude") invalidateSlashCommandCatalog();
   clearRetry(key, deps);
   askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });

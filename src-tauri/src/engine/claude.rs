@@ -314,6 +314,27 @@ impl Engine for ClaudeEngine {
                         message: format_api_retry(&value),
                     });
                 } else if subtype == Some("init") {
+                    // The CLI only expands built-in, plugin and MCP-prompt
+                    // commands in this session's parser; they have no file
+                    // under `commands/` or `skills/`, so the `/` picker would
+                    // never discover them on its own. Capture the advertised
+                    // names here and let the catalog merge them.
+                    let commands = value
+                        .get("slash_commands")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if !commands.is_empty() {
+                        out.push(EngineEvent::SlashCommands(commands));
+                    }
                     // `system/init` is the only place the CLI reports which MCP
                     // servers it actually loaded. Capture it as an engine event
                     // (session-scoped snapshot for the MCP settings page); its
@@ -415,17 +436,17 @@ impl Engine for ClaudeEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                if let Some(model) = reported_model.clone() {
+                // `<synthetic>` marks messages the CLI fabricated locally
+                // (errors, interrupts, local commands): not a served model,
+                // and it must not replace the displayed model either.
+                let served_model = reported_model.filter(|model| !model.starts_with('<'));
+                if let Some(model) = served_model.clone() {
                     out.push(EngineEvent::Model(model));
                 }
                 if let Some(effort) = reported_effort.clone() {
                     out.push(EngineEvent::Effort(effort));
                 }
-                // The response's own account of what ran. `<synthetic>` marks
-                // messages the CLI fabricated locally (errors, interrupts):
-                // that is not a served model and must not read as one.
-                let served_model = reported_model
-                    .filter(|model| !model.starts_with('<'));
+                // The response's own account of what ran.
                 if served_model.is_some() || reported_effort.is_some() {
                     out.push(EngineEvent::Served {
                         model: served_model,
@@ -573,14 +594,37 @@ impl Engine for ClaudeEngine {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
+                let localized_result = value
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
                 if is_error || subtype.starts_with("error") {
-                    let message = value
-                        .get("result")
-                        .and_then(Value::as_str)
-                        .unwrap_or("claude turn failed")
-                        .to_string();
-                    out.push(EngineEvent::Error(message));
+                    out.push(EngineEvent::Error(
+                        localized_result.unwrap_or("claude turn failed").to_string(),
+                    ));
                 } else {
+                    // Local-only commands (`/usage`, `/context`, `/model`, ...)
+                    // finish with `num_turns: 0` and no stream events: the
+                    // CLI's answer exists only in `result`. Surface it as a
+                    // settled assistant message so selecting one is not a
+                    // blank turn. The stopped-task bookkeeping line returned
+                    // above (empty result), and model turns count at least one
+                    // turn.
+                    if value.get("num_turns").and_then(Value::as_u64) == Some(0) {
+                        if let Some(text) = localized_result {
+                            out.push(EngineEvent::Message {
+                                role: "assistant".to_string(),
+                                text: text.to_string(),
+                                path: None,
+                                todos: None,
+                                args: None,
+                                result: None,
+                                patch: false,
+                                tool_call_id: None,
+                            });
+                        }
+                    }
                     out.push(EngineEvent::Done { session_id, usage });
                 }
             }
@@ -1067,6 +1111,84 @@ mod tests {
         assert!(!out
             .iter()
             .any(|event| matches!(event, EngineEvent::McpServers { .. })));
+    }
+
+    #[test]
+    fn init_event_reports_advertised_slash_commands() {
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "s-3",
+                "slash_commands": ["loop", "  ", 7, "superpowers:brainstorming"]
+            })
+            .to_string(),
+            &mut out,
+        );
+        let commands = out
+            .iter()
+            .find_map(|event| match event {
+                EngineEvent::SlashCommands(commands) => Some(commands),
+                _ => None,
+            })
+            .expect("init must emit the advertised command list");
+        assert_eq!(
+            commands,
+            &vec!["loop".to_string(), "superpowers:brainstorming".to_string()]
+        );
+
+        // An init payload without the field advertises nothing.
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "s-4"
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(!out
+            .iter()
+            .any(|event| matches!(event, EngineEvent::SlashCommands(_))));
+    }
+
+    #[test]
+    fn local_command_output_reaches_the_chat() {
+        // 本地命令不走模型：文本只在 `<synthetic>` assistant 快照与 result.result 里。
+        let engine = ClaudeEngine::new();
+        let mut out = Vec::new();
+        for line in [
+            serde_json::json!({
+                "type": "assistant",
+                "session_id": "s-local",
+                "message": {
+                    "id": "m1", "model": "<synthetic>", "role": "assistant", "type": "message",
+                    "content": [{"type": "text", "text": "Estimated cost: $0.0000"}]
+                }
+            }),
+            serde_json::json!({
+                "type": "result", "subtype": "success", "is_error": false,
+                "num_turns": 0, "session_id": "s-local",
+                "result": "Estimated cost: $0.0000"
+            }),
+        ] {
+            engine.parse_line(&line.to_string(), &mut out);
+        }
+        let shown = out.iter().any(|event| match event {
+            EngineEvent::Delta(text) => text.contains("Estimated cost"),
+            EngineEvent::Message { role, text, .. } => {
+                role == "assistant" && text.contains("Estimated cost")
+            }
+            _ => false,
+        });
+        assert!(shown, "本地命令的输出没有产生任何文字事件：{out:?}");
+        assert!(
+            !out.iter()
+                .any(|event| matches!(event, EngineEvent::Model(model) if model.starts_with('<'))),
+            "`<synthetic>` 不应替换会话的模型显示：{out:?}"
+        );
     }
 
     #[test]
