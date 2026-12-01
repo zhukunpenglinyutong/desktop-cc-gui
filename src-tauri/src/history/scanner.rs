@@ -88,14 +88,34 @@ fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
     // transcript's recorded cwd. Its bounded cache reads only new/changed heads,
     // once per file rather than once per workspace.
     let codebuddy = codebuddy_transcripts();
+    #[cfg(windows)]
+    {
+        let roots: Vec<_> = workspaces.iter().map(PathBuf::from).collect();
+        let mut files = discover_agy(&roots);
+        files.sort_unstable_by(|a, b| a.session_id.cmp(&b.session_id));
+        for file in files {
+            if seen_paths.insert(file.file_path.clone()) {
+                candidates.push(Candidate {
+                    engine: file.engine,
+                    path: file.file_path,
+                    known_id: Some(file.session_id),
+                    known_workspace: Some(file.workspace_path),
+                });
+            }
+        }
+    }
     for workspace_path in workspaces {
         let workspace = PathBuf::from(workspace_path);
         // Filename/index-keyed engines identify cheaply per workspace.
+        #[cfg(not(windows))]
+        let agy = discover_agy(std::slice::from_ref(&workspace));
+        #[cfg(windows)]
+        let agy = std::iter::empty();
         for file in discover_claude(&workspace)
             .into_iter()
             .chain(discover_kimi(&workspace))
             .chain(discover_grok(&workspace))
-            .chain(discover_agy(&workspace))
+            .chain(agy)
             .chain(discover_minimax(&workspace))
             .chain(discover_qoder(
                 &workspace,
@@ -165,6 +185,16 @@ fn stat_all(
             signature_hasher.update(cand.path.to_string_lossy().as_bytes());
             signature_hasher.update(size.to_le_bytes());
             signature_hasher.update(mtime_ms.to_le_bytes());
+        }
+        #[cfg(windows)]
+        if cand.engine == "agy" {
+            // A changed owner must invalidate the scan even when the DB has
+            // the same path, size and mtime (including after upgrading).
+            if let Some(workspace) = &cand.known_workspace {
+                signature_hasher.update(b"|agy_workspace=");
+                signature_hasher.update(workspace.as_bytes());
+                signature_hasher.update(b"|");
+            }
         }
         if cand.engine == "claude" {
             signature_hasher.update(super::claude_sessions::title_signature(&cand.path).as_bytes());
@@ -1030,6 +1060,29 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_agy_owner_changes_scan_signature_without_file_changes() {
+        let home = scratch_dir("windows-agy-signature");
+        let path = home.join("session.db");
+        std::fs::write(&path, b"fixture").unwrap();
+        let workspaces = vec![r"D:\".to_string(), r"D:\Projects\demo".to_string()];
+        let mut candidate = Candidate {
+            engine: "agy",
+            path,
+            known_id: Some("session".to_string()),
+            known_workspace: Some(workspaces[0].clone()),
+        };
+
+        let (old_stats, old_signature) = stat_all(&workspaces, std::slice::from_ref(&candidate), "");
+        candidate.known_workspace = Some(workspaces[1].clone());
+        let (new_stats, new_signature) = stat_all(&workspaces, &[candidate], "");
+
+        assert_eq!(old_stats, new_stats);
+        assert_ne!(old_signature, new_signature);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     pub fn scratch_dir(tag: &str) -> PathBuf {
