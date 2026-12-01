@@ -169,6 +169,7 @@ pub(super) fn build_entry(
         readonly_reason: spec.readonly_reason.map(str::to_string),
         readonly_reason_code,
         version: version.to_string(),
+        entry_version: crate::mcp::config::json_entry_version(spec_object),
         launch_mode: crate::mcp::launch::EAGER.to_string(),
         launch_mode_unsupported: None,
         ..McpConfigEntry::default()

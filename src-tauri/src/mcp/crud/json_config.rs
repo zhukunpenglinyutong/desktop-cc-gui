@@ -1,5 +1,5 @@
 use super::{duplicate_entry, form_field_error, missing_entry, Adapter, Target};
-use crate::mcp::config::{claude_workspace_path, workspace_key};
+use crate::mcp::config::{claude_workspace_path, json_entry_version, workspace_key};
 use crate::mcp::sources::SOURCE_CLAUDE_LOCAL;
 use crate::mcp::{parse_json, McpError, McpServerInput, McpServerKeyValue};
 use serde_json::{Map, Value};
@@ -28,11 +28,11 @@ fn servers<'a>(
 ) -> Result<&'a mut Object, McpError> {
     let mut parent = root
         .as_object_mut()
-        .ok_or_else(|| McpError::format("Invalid MCP configuration object"))?;
+        .ok_or_else(|| McpError::format("invalid_config"))?;
     if target.source == SOURCE_CLAUDE_LOCAL {
         let workspace = target
             .workspace
-            .ok_or_else(|| McpError::invalid("Workspace required"))?;
+            .ok_or_else(|| McpError::invalid("workspace_required"))?;
         let projects = object_at(parent, "projects", create)?;
         let key = match workspace_key(projects, workspace) {
             Some(key) => key,
@@ -174,7 +174,7 @@ fn apply_form(
     let transport_changed = previous.is_some_and(|old| old.transport != input.transport);
     if transport_changed {
         let fields: &[_] = if local {
-            &["url", "headers", "oauth"]
+            &["url", "headers", "headersHelper", "oauth"]
         } else {
             &["command", "args", "env", "environment", "cwd"]
         };
@@ -264,6 +264,11 @@ pub(super) fn read(target: &Target<'_>, raw: &str, name: &str) -> Result<McpServ
     let mut root = parse_json(raw, &target.path.to_string_lossy())?;
     let entry = object_at(servers(target, &mut root, false)?, name, false)?;
     read_form(target.adapter, name, entry)
+}
+
+pub(super) fn entry_version(target: &Target<'_>, raw: &str, name: &str) -> Result<String, McpError> {
+    let mut root = parse_json(raw, &target.path.to_string_lossy())?;
+    Ok(json_entry_version(object_at(servers(target, &mut root, false)?, name, false)?))
 }
 
 pub(super) fn create(

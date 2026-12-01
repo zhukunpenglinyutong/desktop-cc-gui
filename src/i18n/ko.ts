@@ -2463,6 +2463,22 @@ export const ko: Messages = {
       opencode_override: "OpenCode가 설정 덮어쓰기를 사용합니다. 여기에서 이 소스를 변경할 수 없습니다.",
       opencode_alternate_file: "OpenCode에 JSONC 또는 다른 설정 파일이 있습니다. 이곳에서는 해당 설정을 변경할 수 없습니다."
     },
+    crudError: {
+      invalid_entry: "서버 ID가 올바르지 않습니다. 목록을 새로 고친 후 다시 시도하세요.",
+      name_required: "이름을 입력하세요.",
+      name_format: "이름에는 영문자, 숫자, 하이픈 또는 밑줄만 사용할 수 있습니다.",
+      name_locked: "편집할 때는 이름을 변경할 수 없습니다.",
+      duplicate_name: "이 소스에 같은 이름의 서버가 이미 있습니다. 다른 이름을 사용하세요.",
+      not_found: "설정 파일에 이 서버가 더 이상 없습니다. 목록을 새로 고치세요.",
+      still_present: "서버가 아직 설정 파일에 있습니다. 목록을 새로 고친 후 다시 시도하세요.",
+      unsupported_field: "이 설정의 {{detail}} 항목은 양식에서 편집할 수 없습니다. 설정 파일을 직접 수정하세요.",
+      invalid_transport: "지원되는 전송 방식을 선택하고 명령 또는 HTTP(S) 주소를 입력하세요.",
+      disabled_create_unsupported: "이 소스에서는 비활성화된 서버를 만들 수 없습니다.",
+      invalid_config: "설정 파일 형식이 올바르지 않아 변경하지 않았습니다.",
+      config_changed: "다른 프로그램이 이 서버를 변경했습니다. 이 창을 닫아 목록을 새로 고친 후 다시 시도하세요.",
+      version_missing: "설정 버전이 없습니다. 목록을 새로 고친 후 다시 시도하세요.",
+      workspace_required: "이 소스를 관리하려면 작업 공간을 선택하세요.",
+    },
     form: {
       titleCreate: "MCP 서버 추가",
       titleEdit: "{{name}} 편집",

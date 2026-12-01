@@ -13,9 +13,16 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Activity from "lucide-react/dist/esm/icons/activity";
+import ChevronDown from "lucide-react/dist/esm/icons/chevron-down";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import Search from "lucide-react/dist/esm/icons/search";
 import { Button } from "@/components/base/buttons/button";
+import {
+  Dropdown,
+  DropdownItem,
+  DropdownPopover,
+  DropdownTrigger,
+} from "@/components/base/dropdown/dropdown";
 import { Input } from "@/components/base/input/input";
 import { CenteredSpinner, EmptyState } from "@/components/base/empty-state";
 import { Chip } from "@/components/base/chips/chip";
@@ -631,7 +638,7 @@ function ConfigSection({
   );
 }
 
-/** 「新增服务」菜单：一个来源一项，标签是来源名（用户级 / 项目级见 i18n）。 */
+/** 「新增服务」：单一来源是按钮，多个来源是菜单，一个来源一项（标签见 i18n）。 */
 function CreateMenu({
   sources,
   onSelect,
@@ -640,6 +647,7 @@ function CreateMenu({
   onSelect: (source: McpConfigSource) => void;
 }) {
   const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
   if (sources.length === 1) {
     return (
       <Button variant="secondary" size="small" onClick={() => onSelect(sources[0].source)}>
@@ -648,23 +656,26 @@ function CreateMenu({
     );
   }
   return (
-    <select
-      aria-label={t("mcp.config.addServer")}
-      className="rounded-lg border border-border-primary bg-background-primary-default px-2 py-1 text-body-2-regular text-text-primary outline-none focus:border-border-brand"
-      value=""
-      onChange={(event) => {
-        const source = event.target.value as McpConfigSource;
-        if (source) onSelect(source);
-        event.target.value = "";
-      }}
-    >
-      <option value="">{t("mcp.config.addServerTo")}</option>
-      {sources.map((source) => (
-        <option key={source.source} value={source.source}>
-          {t(`mcp.source.${source.source}`)}
-        </option>
-      ))}
-    </select>
+    <Dropdown isOpen={open} onOpenChange={setOpen}>
+      <DropdownTrigger className="inline-flex h-8 items-center gap-1 rounded-lg border border-border-button-default bg-background-primary-default px-2.5 text-body-2-medium text-text-primary shadow-xs hover:border-border-button-hover hover:bg-background-primary-hover">
+        {t("mcp.config.addServerTo")}
+        <ChevronDown className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
+      </DropdownTrigger>
+      <DropdownPopover aria-label={t("mcp.config.addServer")} placement="bottom end" className="w-max min-w-56">
+        {sources.map((source) => (
+          <DropdownItem
+            key={source.source}
+            className="px-2 py-1.5 whitespace-nowrap"
+            onSelect={() => {
+              setOpen(false);
+              onSelect(source.source);
+            }}
+          >
+            {t(`mcp.source.${source.source}`)}
+          </DropdownItem>
+        ))}
+      </DropdownPopover>
+    </Dropdown>
   );
 }
 

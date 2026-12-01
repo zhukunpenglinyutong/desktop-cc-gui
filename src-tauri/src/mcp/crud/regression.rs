@@ -332,5 +332,129 @@ fn malformed_form_fields_are_not_silently_discarded() {
     }
 }
 
+fn stdio(name: &str, args: &[&str]) -> McpServerInput {
+    serde_json::from_value(json!({ "name": name, "transport": "stdio", "command": "node", "args": args }))
+        .unwrap()
+}
+
+/// Claude Code 运行时会改写 `~/.claude.json` 的其它键；只要目标条目没变，
+/// 用条目版本编辑和删除就不算冲突，写入保留别处的新内容。
+#[test]
+fn unrelated_writes_elsewhere_do_not_block_editing_or_deleting_an_entry() {
+    let _lock = crate::paths::HOME_ENV_LOCK.lock();
+    let mut home = TestHome::new();
+    let claude = home.path.join("claude");
+    std::fs::create_dir(&claude).unwrap();
+    let config = claude.join(".claude.json");
+    std::fs::write(
+        &config,
+        r#"{"numStartups":1,"mcpServers":{"a":{"command":"node"},"b":{"command":"node"}}}"#,
+    )
+    .unwrap();
+    home.set("CLAUDE_CONFIG_DIR", Some(claude.as_os_str()));
+    let confirmed = config.canonicalize().unwrap();
+    let confirmed = confirmed.to_str();
+    let entry = |name: &str| {
+        crate::mcp::config::read_claude_json(&config, None)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.name == name)
+            .unwrap()
+    };
+    let bump = |startups: u32| {
+        let mut root: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        root["numStartups"] = json!(startups);
+        std::fs::write(&config, root.to_string()).unwrap();
+    };
+    let (a, b) = (entry("a"), entry("b"));
+
+    bump(2);
+    let stale_file = read_raw("claude_user:a", &a.version, None, confirmed).unwrap_err();
+    assert_eq!(stale_file.code, "conflict");
+    read_raw("claude_user:a", &a.entry_version, None, confirmed).unwrap();
+    let updated = update("claude_user:a", &stdio("a", &["--edited"]), &a.entry_version, None).unwrap();
+    let root: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    assert_eq!(root["numStartups"], 2);
+    assert_eq!(root["mcpServers"]["a"]["args"], json!(["--edited"]));
+
+    bump(3);
+    delete("claude_user:b", &b.entry_version, None).unwrap();
+    let root: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    assert_eq!(root["numStartups"], 3);
+    assert!(root["mcpServers"].get("b").is_none());
+
+    // 这一条本身被别处改过：仍按冲突拒绝，文件不动。
+    let mut root: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    root["mcpServers"]["a"]["command"] = json!("changed-elsewhere");
+    std::fs::write(&config, root.to_string()).unwrap();
+    let before = std::fs::read(&config).unwrap();
+    for error in [
+        update("claude_user:a", &stdio("a", &["--mine"]), &updated.entry_version, None).unwrap_err(),
+        delete("claude_user:a", &updated.entry_version, None).unwrap_err(),
+    ] {
+        assert_eq!(error.code, "conflict");
+        assert_eq!(error.message, "config_changed");
+    }
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+}
+
+#[test]
+fn codex_entry_version_ignores_other_tables_but_tracks_its_own() {
+    let _lock = crate::paths::HOME_ENV_LOCK.lock();
+    let home = TestHome::new();
+    let config = home.path.join("config.toml");
+    let version = |name: &str| {
+        crate::mcp::config::read_codex_toml(&config, SOURCE_CODEX_USER)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.name == name)
+            .unwrap()
+            .entry_version
+    };
+    std::fs::write(&config, "[mcp_servers.a]\ncommand = 'node'\n").unwrap();
+    let original = version("a");
+    std::fs::write(
+        &config,
+        "model = 'x'\n[mcp_servers.z]\ncommand = 'other'\n[mcp_servers.a]\ncommand = 'node'\n",
+    )
+    .unwrap();
+    assert_eq!(version("a"), original);
+    update("codex_user:a", &stdio("a", &["--edited"]), &original, None).unwrap();
+    let edited = version("a");
+    assert_ne!(edited, original);
+
+    std::fs::write(
+        &config,
+        "model = 'y'\n[mcp_servers.z]\ncommand = 'other'\n[mcp_servers.a]\ncommand = 'changed'\n",
+    )
+    .unwrap();
+    assert_eq!(delete("codex_user:a", &edited, None).unwrap_err().message, "config_changed");
+    delete("codex_user:z", &version("z"), None).unwrap();
+    assert!(std::fs::read_to_string(&config).unwrap().contains("command = 'changed'"));
+}
+
+#[test]
+fn claude_switch_to_stdio_drops_remote_only_keys() {
+    let _lock = crate::paths::HOME_ENV_LOCK.lock();
+    let home = TestHome::new();
+    let workspace = home.path.to_string_lossy().into_owned();
+    let manifest = home.path.join(".mcp.json");
+    std::fs::write(
+        &manifest,
+        r#"{"mcpServers":{"web":{"type":"http","url":"http://127.0.0.1:1/x","headers":{"A":"b"},"headersHelper":"echo {}","oauth":{"clientId":"x"},"timeout":5}}}"#,
+    )
+    .unwrap();
+    let version = crate::mcp::config::file_hash(&std::fs::read(&manifest).unwrap());
+    update("claude_project:web", &stdio("web", &[]), &version, Some(&workspace)).unwrap();
+    let root: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    let web = &root["mcpServers"]["web"];
+    assert_eq!(web["type"], "stdio");
+    assert_eq!(web["command"], "node");
+    assert_eq!(web["timeout"], 5);
+    for key in ["url", "headers", "headersHelper", "oauth"] {
+        assert!(web.get(key).is_none(), "{key}: {web}");
+    }
+}
+
 #[path = "scoped_regression.rs"]
 mod scoped;

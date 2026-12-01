@@ -39,6 +39,20 @@ fn check_claude(home: &Path, work: &Path, name: &str, expected_path: &str) {
 
 fn cli_opencode(home: &Path, work: &Path, operation: [&str; 2]) -> Option<String> {
     let mut command = cli("CCGUI_TEST_OPENCODE_BIN", home, work)?;
+    // OpenCode 2.x 的 `mcp list` 走本机后台服务（可能正被用户占用），且不列出这里
+    // 的配置；改用私有服务打印实际加载的配置（无效条目会被丢弃）。
+    let version = Command::new(command.get_program()).arg("--version").output().unwrap();
+    let major = String::from_utf8_lossy(&version.stdout)
+        .trim()
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok());
+    let operation: &[&str] = if major.is_some_and(|major| major >= 2) {
+        &["debug", "config", "--standalone"]
+    } else {
+        &operation
+    };
     if !work.join(".git").exists() {
         git2::Repository::init_opts(
             work,
@@ -160,8 +174,17 @@ fn codex_project_crud_through_desktop_commands_keeps_user_config() {
     let work_arg = workspace(&work);
     let config = work.join(".codex").join("config.toml");
     let user = home.path.join("config.toml");
-    let work_key = serde_json::to_string(&work_arg).unwrap();
-    let original = format!("# user config\n[projects.{work_key}]\ntrust_level = 'trusted'\n[mcp_servers.user_only]\ncommand = 'unchanged'\n");
+    // Codex 按规范化路径找信任记录（macOS 的临时目录 /var 实为 /private/var）。
+    let mut trusted = vec![work_arg.clone()];
+    let canonical = work.canonicalize().unwrap().to_string_lossy().into_owned();
+    if canonical != work_arg {
+        trusted.push(canonical);
+    }
+    let trust: String = trusted
+        .iter()
+        .map(|path| format!("[projects.{}]\ntrust_level = 'trusted'\n", serde_json::to_string(path).unwrap()))
+        .collect();
+    let original = format!("# user config\n{trust}[mcp_servers.user_only]\ncommand = 'unchanged'\n");
     std::fs::write(&user, &original).unwrap();
 
     let sources = config::engine_source_infos("codex", Some(&work_arg));

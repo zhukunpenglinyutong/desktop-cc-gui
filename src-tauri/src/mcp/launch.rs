@@ -332,6 +332,7 @@ mod tests {
             updatable: true,
             deletable: true,
             crud_reason_code: None,
+            entry_version: String::new(),
         }
     }
 

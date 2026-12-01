@@ -156,6 +156,9 @@ pub(crate) struct McpConfigEntry {
     pub(crate) readonly_reason_code: Option<String>,
     /// 读取时的文件内容哈希；写入时回读比对，不一致即冲突。
     pub(crate) version: String,
+    /// 这一条服务定义本身的哈希：编辑、删除时文件别处变了（如 Claude Code 改写
+    /// `~/.claude.json`）只要这一条没变就不算冲突。
+    pub(crate) entry_version: String,
     /// 启动方式（launch.rs）：`eager` 随会话启动 / `onDemand` 首次调用时启动。
     pub(crate) launch_mode: String,
     /// 不能按需启动的原因码（engine | transport | workspace_file | workspace_env |
@@ -324,6 +327,7 @@ pub(crate) struct McpCreateEntryRequest {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpUpdateEntryRequest {
     pub(crate) entry_id: String,
+    /// 条目的 `entryVersion`（也接受整个文件的 `version`）。
     pub(crate) version: String,
     pub(crate) entry: McpServerInput,
     pub(crate) workspace: Option<String>,
@@ -333,6 +337,7 @@ pub(crate) struct McpUpdateEntryRequest {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpDeleteEntryRequest {
     pub(crate) entry_id: String,
+    /// 条目的 `entryVersion`（也接受整个文件的 `version`）。
     pub(crate) version: String,
     pub(crate) workspace: Option<String>,
 }
@@ -341,6 +346,7 @@ pub(crate) struct McpDeleteEntryRequest {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpGetRawEntryRequest {
     pub(crate) entry_id: String,
+    /// 条目的 `entryVersion`（也接受整个文件的 `version`）。
     pub(crate) version: String,
     pub(crate) workspace: Option<String>,
     pub(crate) confirmed_path: Option<String>,

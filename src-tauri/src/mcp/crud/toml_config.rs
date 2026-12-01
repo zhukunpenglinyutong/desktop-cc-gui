@@ -19,7 +19,7 @@ const HTTP_FIELDS: &[&str] = &[
 
 fn parse_config(raw: &str) -> Result<DocumentMut, McpError> {
     raw.parse()
-        .map_err(|_| McpError::format("Invalid TOML MCP configuration"))
+        .map_err(|_| McpError::format("invalid_config"))
 }
 
 fn server_table<'a>(doc: &'a DocumentMut, name: &str) -> Result<&'a dyn TableLike, McpError> {
@@ -161,6 +161,16 @@ pub(super) fn read(raw: &str, name: &str) -> Result<McpServerInput, McpError> {
     read_form(name, server_table(&parse_config(raw)?, name)?)
 }
 
+pub(super) fn entry_version(raw: &str, name: &str) -> Result<String, McpError> {
+    let doc = parse_config(raw)?;
+    doc.get(SERVERS)
+        .and_then(Item::as_table_like)
+        .and_then(|servers| servers.get(name))
+        .filter(|item| item.is_table_like())
+        .map(crate::mcp::config::toml_entry_version)
+        .ok_or_else(missing_entry)
+}
+
 pub(super) fn has_opposite_transport_fields(
     raw: &str,
     name: &str,
@@ -185,7 +195,7 @@ pub(super) fn create(
         .entry(SERVERS)
         .or_insert_with(|| Item::Table(Table::new()))
         .as_table_like_mut()
-        .ok_or_else(|| McpError::format("Invalid MCP server table"))?;
+        .ok_or_else(|| McpError::format("invalid_config"))?;
     if servers.contains_key(name) {
         return Err(super::duplicate_entry());
     }

@@ -126,34 +126,50 @@ fn entry_target<'a>(
 ) -> Result<(Target<'a>, &'a str), McpError> {
     let (source, name) = entry_id
         .split_once(':')
-        .ok_or_else(|| McpError::invalid("invalid MCP entry id"))?;
+        .ok_or_else(|| McpError::invalid("invalid_entry"))?;
     if name.trim().is_empty() {
-        return Err(McpError::invalid("MCP server name must not be empty"));
+        return Err(McpError::invalid("name_required"));
     }
     Ok((resolve_target(source, workspace)?, name))
 }
 
+// 增删改的错误信息都是原因码（`reason` 或 `reason:细节`），前端按
+// `mcp.crudError.<reason>` 本地化。
 fn missing_entry() -> McpError {
-    McpError::not_found("MCP server not found")
+    McpError::not_found("not_found")
 }
 
 fn duplicate_entry() -> McpError {
-    McpError::conflict("An MCP server with this name already exists")
+    McpError::conflict("duplicate_name")
 }
 
 fn form_field_error(field: &str) -> McpError {
-    McpError::format(format!(
-        "MCP configuration field '{field}' cannot be edited in this form"
-    ))
+    McpError::format(format!("unsupported_field:{field}"))
 }
 
-fn check_version(raw: &str, expected: &str) -> Result<(), McpError> {
+fn changed_config() -> McpError {
+    McpError::conflict("config_changed")
+}
+
+/// `expected` 可以是整个文件的版本，也可以是这一条的 `entry_version`：文件别处
+/// 被改（Claude Code 运行中会频繁改写 `~/.claude.json`）但这一条没变时照常继续，
+/// 写入时仍基于最新的文件内容。
+fn check_version(target: &Target<'_>, raw: &str, name: &str, expected: &str) -> Result<(), McpError> {
     if expected.is_empty() {
-        return Err(McpError::conflict(
-            "MCP configuration version is missing; refresh and try again",
-        ));
+        return Err(McpError::conflict("version_missing"));
     }
-    verify_version(raw, expected)
+    if verify_version(raw, expected).is_ok() {
+        return Ok(());
+    }
+    let current = match target.adapter {
+        Adapter::Codex => toml_config::entry_version(raw, name)?,
+        _ => json_config::entry_version(target, raw, name)?,
+    };
+    if current == expected {
+        Ok(())
+    } else {
+        Err(changed_config())
+    }
 }
 
 fn validate_transport(adapter: Adapter, input: &McpServerInput) -> Result<(), McpError> {
@@ -176,9 +192,7 @@ fn validate_transport(adapter: Adapter, input: &McpServerInput) -> Result<(), Mc
             }
         };
     if !valid {
-        return Err(McpError::invalid(
-            "Specify a supported MCP transport with a command or HTTP(S) URL",
-        ));
+        return Err(McpError::invalid("invalid_transport"));
     }
     Ok(())
 }
@@ -214,9 +228,7 @@ impl Target<'_> {
     fn save(&self, before: Option<&str>, updated: &str) -> Result<(), McpError> {
         let resolved = resolve_target(self.source, self.workspace)?;
         if resolved.path != self.path || load_optional(&self.path)?.as_deref() != before {
-            return Err(McpError::conflict(
-                "MCP configuration changed; refresh and try again",
-            ));
+            return Err(changed_config());
         }
         if before == Some(updated) {
             return Ok(());
@@ -224,7 +236,7 @@ impl Target<'_> {
         if self.source == SOURCE_CLAUDE_PROJECT {
             let workspace = self
                 .workspace
-                .ok_or_else(|| McpError::invalid("Workspace required"))?;
+                .ok_or_else(|| McpError::invalid("workspace_required"))?;
             config::validate_claude_project_approvals(Path::new(workspace))?;
         }
         if before.is_none() {
@@ -249,7 +261,7 @@ impl Target<'_> {
             }
             SOURCE_CLAUDE_PROJECT => config::read_claude_project(Path::new(
                 self.workspace
-                    .ok_or_else(|| McpError::invalid("Workspace required"))?,
+                    .ok_or_else(|| McpError::invalid("workspace_required"))?,
             )),
             _ => {
                 let source = sources::SOURCES
@@ -303,7 +315,7 @@ pub(super) fn read_raw(
     })
     .map_err(|path| McpError::new("consent_required", path))?;
     let raw = read_text(&target.path)?;
-    check_version(&raw, version)?;
+    check_version(&target, &raw, name, version)?;
     match target.adapter {
         Adapter::Codex => toml_config::read(&raw, name),
         _ => json_config::read(&target, &raw, name),
@@ -323,15 +335,11 @@ pub(super) fn create(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
-        return Err(McpError::invalid(
-            "Use letters, digits, hyphens, or underscores for the MCP server name",
-        ));
+        return Err(McpError::invalid("name_format"));
     }
     validate_transport(target.adapter, input)?;
     if !input.enabled && !adapter_form(target.adapter).enabled_on_create {
-        return Err(McpError::invalid(
-            "This source does not support creating a disabled MCP server",
-        ));
+        return Err(McpError::invalid("disabled_create_unsupported"));
     }
     let raw = load_optional(&target.path)?;
     let updated = match target.adapter {
@@ -352,11 +360,11 @@ pub(super) fn update(
     let _guard = WRITE_LOCK.lock();
     let (target, name) = entry_target(entry_id, workspace)?;
     if name != input.name {
-        return Err(McpError::invalid("The MCP server name cannot be changed"));
+        return Err(McpError::invalid("name_locked"));
     }
     validate_transport(target.adapter, input)?;
     let raw = read_text(&target.path)?;
-    check_version(&raw, version)?;
+    check_version(&target, &raw, name, version)?;
     let updated = match target.adapter {
         Adapter::Codex => toml_config::update(&raw, name, input)?,
         _ => json_config::update(&target, &raw, name, input)?,
@@ -374,7 +382,7 @@ pub(super) fn delete(
     let _guard = WRITE_LOCK.lock();
     let (target, name) = entry_target(entry_id, workspace)?;
     let raw = read_text(&target.path)?;
-    check_version(&raw, version)?;
+    check_version(&target, &raw, name, version)?;
     let updated = match target.adapter {
         Adapter::Codex => toml_config::delete(&raw, name)?,
         _ => json_config::delete(&target, &raw, name)?,
@@ -385,9 +393,7 @@ pub(super) fn delete(
         .iter()
         .any(|entry| entry.source == target.source && entry.name == name)
     {
-        return Err(McpError::conflict(
-            "MCP server is still present; refresh and try again",
-        ));
+        return Err(McpError::conflict("still_present"));
     }
     Ok(())
 }

@@ -21,6 +21,13 @@ declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean;
 }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+// jsdom lacks CSS.escape, which react-aria's listbox calls when a Select
+// opens. Transport keys are plain words, so a minimal polyfill suffices.
+if (typeof window.CSS === "undefined" || typeof window.CSS.escape !== "function") {
+  const css = (window.CSS ?? {}) as { escape?: (value: string) => string };
+  css.escape = (value: string) => value.replace(/[^a-zA-Z0-9_-]/g, (ch) => `\\${ch}`);
+  window.CSS = css as typeof CSS;
+}
 globalThis.ResizeObserver ??= class {
   observe() {}
   unobserve() {}
@@ -114,6 +121,16 @@ describe("McpConfigFormDialog", () => {
     });
   };
 
+  const press = async (element: Element) => {
+    await act(async () => {
+      for (const type of ["pointerdown", "mousedown", "mouseup", "click"]) {
+        element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+      }
+    });
+  };
+  const options = () =>
+    Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]'));
+
   it("确认后才读取并显示指定配置文件的原始值", async () => {
     const entry = remoteEntry();
     const path = "/isolated/actual/config.toml";
@@ -152,7 +169,8 @@ describe("McpConfigFormDialog", () => {
       name: "fs",
       transport: "stdio",
       command: "npx",
-      args: ["-y", "", "  @mcp/server-fs  ", ""],
+      // 中间的空行是空参数；末尾多按的回车不算参数。
+      args: ["-y", "", "  @mcp/server-fs  "],
       cwd: "",
       env: [
         { key: "TOKEN", value: "a=b " },
@@ -253,8 +271,41 @@ describe("McpConfigFormDialog", () => {
       transports: ["stdio", "http", "sse"], enabledOnCreate: false, workingDirectory: false,
     });
     expect(document.querySelector('input[type="checkbox"]')).toBeNull();
-    expect(document.querySelectorAll('input[type="radio"]')).toHaveLength(3);
+    await press(button("命令（stdio）"));
+    expect(options().map((option) => option.textContent?.trim())).toEqual([
+      "命令（stdio）", "Streamable HTTP", "SSE",
+    ]);
     expect(document.body.textContent).toContain("按 CLI 的默认规则");
+  });
+
+  it("用下拉切换传输方式，并可取消「创建后启用」", async () => {
+    await render({ kind: "create", source: "codex_user" });
+    await type(textInputs()[0], "remote");
+    await press(button("命令（stdio）"));
+    await press(options().find((option) => option.textContent?.trim() === "Streamable HTTP")!);
+    const [, url] = textInputs();
+    await type(url, "https://example.test/mcp");
+    await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    await act(async () => button("创建").click());
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      name: "remote", transport: "http", url: "https://example.test/mcp", command: "", enabled: false,
+    }));
+  });
+
+  it("后端原因码显示为本地化文案", async () => {
+    onSubmit.mockRejectedValue(Object.assign(new Error("duplicate_name"), { code: "conflict" }));
+    await render({ kind: "create", source: "codex_user" });
+    await type(textInputs()[0], "alpha");
+    await type(textInputs()[1], "uvx");
+    await act(async () => button("创建").click());
+    expect(document.body.textContent).toContain("此来源已有同名服务，请换一个名称。");
+    expect(document.body.textContent).not.toContain("duplicate_name");
+
+    api.getRawEntry.mockRejectedValue({ code: "format", message: "unsupported_field:args" });
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await render({ kind: "edit", entry: remoteEntry() });
+    expect(document.body.textContent).toContain("配置中的 args 无法用表单编辑，请直接修改配置文件。");
   });
 
   it("OpenCode 的远程条目回显地址并可以保存", async () => {

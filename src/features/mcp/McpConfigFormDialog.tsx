@@ -12,7 +12,9 @@ import Loader2 from "lucide-react/dist/esm/icons/loader-2";
 import Pencil from "lucide-react/dist/esm/icons/pencil";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import { Button } from "@/components/base/buttons/button";
+import { Checkbox } from "@/components/base/checkbox/checkbox";
 import { Input } from "@/components/base/input/input";
+import { Select, SelectItem } from "@/components/base/select/select";
 import { ModalShell } from "@/components/dialogs";
 import { mcpApi } from "./api";
 import { configErrorText } from "./labels";
@@ -63,8 +65,10 @@ function argsToText(args: string[]): string {
   return args.join("\n");
 }
 
+/** 末尾的空行多半是多按了一次回车，不当作空参数；中间的空行保留。 */
 function textToArgs(text: string): string[] {
-  return text ? text.split("\n") : [];
+  const trimmed = text.replace(/\n+$/, "");
+  return trimmed ? trimmed.split("\n") : [];
 }
 
 function kvNeedsRawEditor(items: McpServerKeyValue[]): boolean {
@@ -226,26 +230,22 @@ export function McpConfigFormDialog({
             onChange={(value) => patch({ name: value })}
           />
           <div className="flex flex-col gap-1">
-            <span className="text-body-2-medium text-text-secondary">
+            <span id={`${fieldId}-transport`} className="text-body-2-medium text-text-secondary">
               {t("mcp.form.transportLabel")}
             </span>
-            <div className="flex gap-2" role="radiogroup" aria-label={t("mcp.form.transportLabel")}>
+            <Select
+              aria-labelledby={`${fieldId}-transport`}
+              selectedKey={form.transport}
+              onSelectionChange={(key) => {
+                if (key != null) patch({ transport: String(key) as McpServerInput["transport"] });
+              }}
+            >
               {mode.options.transports.map((kind) => (
-                <label
-                  key={kind}
-                  className="flex cursor-pointer items-center gap-1.5 text-body-2-regular text-text-primary"
-                >
-                  <input
-                    type="radio"
-                    name="mcp-transport"
-                    checked={form.transport === kind}
-                    onChange={() => patch({ transport: kind })}
-                    className="accent-[var(--colors-foreground-fg-brand-primary)]"
-                  />
+                <SelectItem key={kind} id={kind}>
                   {t(`mcp.form.transport.${kind}`)}
-                </label>
+                </SelectItem>
               ))}
-            </div>
+            </Select>
           </div>
           {!isRemote ? (
             <>
@@ -320,15 +320,9 @@ export function McpConfigFormDialog({
             </>
           )}
           {!isEdit && mode.options.enabledOnCreate ? (
-            <label className="flex cursor-pointer items-center gap-2 text-body-2-regular text-text-primary">
-              <input
-                type="checkbox"
-                checked={form.enabled}
-                onChange={(event) => patch({ enabled: event.target.checked })}
-                className="accent-[var(--colors-foreground-fg-brand-primary)]"
-              />
+            <Checkbox isSelected={form.enabled} onChange={(enabled) => patch({ enabled })}>
               {t("mcp.form.enabledOnCreate")}
-            </label>
+            </Checkbox>
           ) : null}
           {!isEdit && !mode.options.enabledOnCreate ? (
             <p className="text-caption-1-regular text-text-secondary">{t("mcp.form.nativeEnablement")}</p>

@@ -32,6 +32,16 @@ pub(crate) fn file_hash(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// 单个 JSON 服务定义的版本（与 `McpConfigEntry::entry_version` 同一算法）。
+pub(crate) fn json_entry_version(spec: &Map<String, Value>) -> String {
+    file_hash(serde_json::to_string(spec).unwrap_or_default().as_bytes())
+}
+
+/// 单个 TOML 服务表的版本（与 `McpConfigEntry::entry_version` 同一算法）。
+pub(crate) fn toml_entry_version(item: &toml_edit::Item) -> String {
+    file_hash(item.to_string().as_bytes())
+}
+
 fn read_bytes(path: &Path) -> Result<Vec<u8>, McpError> {
     std::fs::read(path).map_err(|error| McpError::from_io(error, path))
 }
@@ -437,6 +447,7 @@ fn build_entry(
         readonly_reason: spec.readonly_reason.map(str::to_string),
         readonly_reason_code: spec.readonly_reason_code.map(str::to_string),
         version: version.to_string(),
+        entry_version: json_entry_version(spec_object),
         launch_mode: super::launch::EAGER.to_string(),
         launch_mode_unsupported: None,
         ..McpConfigEntry::default()
@@ -562,6 +573,7 @@ pub(crate) fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfig
             readonly_reason: spec.readonly_reason.map(str::to_string),
             readonly_reason_code: spec.readonly_reason_code.map(str::to_string),
             version: version.clone(),
+            entry_version: toml_entry_version(item),
             launch_mode: super::launch::EAGER.to_string(),
             launch_mode_unsupported: None,
             ..McpConfigEntry::default()

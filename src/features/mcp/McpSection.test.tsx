@@ -33,7 +33,7 @@ vi.mock("@/lib/transport", () => ({
   listen: async () => () => {},
 }));
 
-import "@/lib/i18n";
+import i18n from "@/lib/i18n";
 import { useChatStore } from "@/features/chat/store";
 import { engineLabel } from "./labels";
 import { useMcpProbeStore } from "./probe-store";
@@ -306,8 +306,20 @@ describe("McpSection", () => {
       config: { entries: [user, project], errors: [] },
     })] }));
     await renderSection();
-    const createSource = document.querySelector<HTMLSelectElement>('select[aria-label="新增服务"]');
-    expect(Array.from(createSource?.options ?? []).map((option) => option.value)).toEqual(["", userSource, projectSource]);
+    await act(async () => {
+      for (const type of ["pointerdown", "mousedown", "mouseup", "click"]) {
+        buttonExact("新增服务到…").dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+      }
+    });
+    const menu = document.querySelector('[role="dialog"][aria-label="新增服务"]');
+    const items = [...(menu?.querySelectorAll("button") ?? [])];
+    expect(items.map((item) => item.textContent?.trim())).toEqual(
+      [userSource, projectSource].map((source) => i18n.t(`mcp.source.${source}`)),
+    );
+    await act(async () => items[1].click());
+    expect(document.body.textContent).toContain("新增 MCP 服务");
+    expect(document.body.textContent).toContain(projectPath);
+    expect(document.querySelector('[role="dialog"][aria-label="新增服务"]')).toBeNull();
     for (const name of ["user", "project"]) {
       expect(document.querySelector(`[aria-label="编辑 ${name}"]`)).not.toBeNull();
       expect(document.querySelector(`[aria-label="删除 ${name}"]`)).not.toBeNull();

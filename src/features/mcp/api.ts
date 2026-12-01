@@ -36,6 +36,9 @@ function normalize(error: unknown): McpHubError {
   return new McpHubError("internal", String(error));
 }
 
+/** 增删改按条目版本比对：文件别处被改（如 Claude Code 改写 ~/.claude.json）不算冲突。 */
+const crudVersion = (entry: McpConfigEntry) => entry.entryVersion || entry.version;
+
 export const mcpApi = {
   inventory: async (workspace: string | null): Promise<McpInventory> => {
     try {
@@ -111,7 +114,7 @@ export const mcpApi = {
   ): Promise<McpServerInput> => {
     try {
       return await invoke<McpServerInput>("mcp_get_raw_entry", {
-        request: { entryId: entry.id, version: entry.version, workspace, confirmedPath },
+        request: { entryId: entry.id, version: crudVersion(entry), workspace, confirmedPath },
       });
     } catch (error) {
       throw normalize(error);
@@ -139,7 +142,7 @@ export const mcpApi = {
   ): Promise<McpConfigEntry> => {
     try {
       return await invoke<McpConfigEntry>("mcp_update_entry", {
-        request: { entryId: entry.id, version: entry.version, entry: input, workspace },
+        request: { entryId: entry.id, version: crudVersion(entry), entry: input, workspace },
       });
     } catch (error) {
       throw normalize(error);
@@ -152,7 +155,7 @@ export const mcpApi = {
   ): Promise<void> => {
     try {
       await invoke<void>("mcp_delete_entry", {
-        request: { entryId: entry.id, version: entry.version, workspace },
+        request: { entryId: entry.id, version: crudVersion(entry), workspace },
       });
     } catch (error) {
       throw normalize(error);

@@ -108,6 +108,8 @@ export interface McpConfigEntry {
   deletable?: boolean;
   /** 不能编辑/删除的原因码（`mcp.crudReason.<code>`）。 */
   crudReasonCode?: string | null;
+  /** 这一条服务定义本身的版本；增删改用它比对，文件别处的改动不算冲突。 */
+  entryVersion?: string;
 }
 
 /** 编辑表单的输入：与后端 `McpServerInput` 同形（camelCase）。 */
