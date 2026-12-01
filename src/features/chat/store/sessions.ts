@@ -1133,7 +1133,7 @@ export function createSessionActions(
           // Live "usage" events only cover fresh turns; a resumed session
           // adopts the newest usage snapshot carried by its history.
           usage:
-            [...page.messages].reverse().find((m) => m.usage)?.usage ?? null,
+            [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null,
         });
         armStatusRetry(key);
         // 历史页应用后再并入计划卡片(按 planId+revision 去重;活跃等待点
@@ -1183,12 +1183,14 @@ export function createSessionActions(
         let remaining = Math.max(100, snapshot.messages.length);
         let before: number | null = null;
         let subagentHistory = snapshot.subagentHistory;
+        let latestUsage: unknown = null;
         const pages = [];
         do {
           const page = await loadHistoryPage(engine, sessionId, workspacePath, Math.min(500, remaining), before, session, pages.length === 0);
           if (!unchanged()) return;
           markTranscriptRows(page.messages);
           markTranscriptRows(page.subagentHistory);
+          if (pages.length === 0) latestUsage = page.latestUsage ?? null;
           pages.push(page.messages);
           remaining -= page.messages.length;
           before = page.nextBefore;
@@ -1200,7 +1202,7 @@ export function createSessionActions(
         if (!unchanged()) return;
         const reviews = plans ?? snapshot.messages.flatMap((message) => message.planReview ? [message.planReview] : []);
         messages = mergePlanReviewHistory(messages, reviews) ?? messages;
-        let usage: unknown = null;
+        let usage: unknown = latestUsage;
         for (let index = messages.length - 1; index >= 0; index--) {
           if (messages[index].usage) {
             usage = messages[index].usage;

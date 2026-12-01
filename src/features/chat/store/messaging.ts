@@ -1253,7 +1253,7 @@ export function createMessagingActions(
             100,
           );
           const latestUsage =
-            [...page.messages].reverse().find((m) => m.usage)?.usage ?? null;
+            [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null;
           if (!latestUsage) return;
           const current = get().bySession[targetKey]?.usage;
           // A report that landed while this read was in flight replaced the
