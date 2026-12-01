@@ -15,6 +15,11 @@ pub struct SessionPage {
     pub next_before: Option<i64>,
     /// Earlier delegation rows and turn boundaries, independent of paging.
     pub subagent_history: Vec<Message>,
+    /// Newest usage before this page, sent only when the page itself carries
+    /// none: the byte budget can cut a page down to one large row, and the
+    /// context meter reads the newest usage it sees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_usage: Option<serde_json::Value>,
 }
 
 /// Run a parameterless query on the WAL read connection, so a background
@@ -471,6 +476,19 @@ pub(crate) fn forget_parsed_session(path: &Path) {
     PARSED_CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Parse for display: inline images leave as store references (see
+/// `history::images`) before the rows are cached or paged. Search indexing and
+/// fork call `parse_session_file` directly and never write to the store.
+fn parse_for_page(
+    engine: &str,
+    path: &Path,
+    accepted_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    let mut parsed = parse_session_file(engine, path, accepted_frames)?;
+    super::images::externalize_messages(&mut parsed.messages);
+    Ok(parsed)
+}
+
 fn cached_session(
     engine: &str,
     path: &Path,
@@ -481,7 +499,7 @@ fn cached_session(
     let generation = PARSED_CACHE_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
     let Some((size, mtime_ms)) = super::stat_signature(path) else {
         // Unstattable file: let the parse produce the real error.
-        let parsed = parse_session_file(engine, path, accepted_frames)?;
+        let parsed = parse_for_page(engine, path, accepted_frames)?;
         let fold = subagent_fold(&parsed.messages);
         return Ok(Arc::new(CachedSession { parsed, fold, footprint: 0 }));
     };
@@ -496,7 +514,7 @@ fn cached_session(
             return Ok(Arc::clone(hit));
         }
     }
-    let parsed = parse_session_file(engine, path, accepted_frames)?;
+    let parsed = parse_for_page(engine, path, accepted_frames)?;
     let fold = subagent_fold(&parsed.messages);
     // The fold's cloned delegation rows count toward the budget too.
     let footprint = parsed_footprint(&parsed)
@@ -767,10 +785,17 @@ fn page_from_cached(
     } else {
         None
     };
+    let page = &messages[start..end];
+    let latest_usage = if page.iter().any(|message| message.usage.is_some()) {
+        None
+    } else {
+        messages[..start].iter().rev().find_map(|message| message.usage.clone())
+    };
     SessionPage {
-        messages: messages[start..end].to_vec(),
+        messages: page.to_vec(),
         next_before,
         subagent_history: subagent_history_until(messages, &cached.fold, start),
+        latest_usage,
     }
 }
 
@@ -3633,6 +3658,101 @@ mod tests {
         assert_eq!(page.next_before, None);
     }
 
+    #[test]
+    fn budget_trimmed_page_still_reports_the_newest_usage() {
+        let mut with_usage = plain(0, "assistant");
+        with_usage.usage = Some(json!({ "input_tokens": 42 }));
+        let mut huge = plain(1, "tool");
+        huge.result = Some(json!({ "log": "z".repeat(3_000_000) }));
+        let messages = vec![with_usage, huge];
+        let cached = CachedSession {
+            fold: subagent_fold(&messages),
+            parsed: ParsedSession { messages },
+            footprint: 0,
+        };
+        let page = page_from_cached(&cached, Some(100), None);
+        assert_eq!(page.messages.len(), 1, "the budget keeps only the huge row");
+        assert_eq!(page.latest_usage, Some(json!({ "input_tokens": 42 })));
+        let wire = serde_json::to_value(&page).unwrap();
+        assert_eq!(wire["latestUsage"]["input_tokens"], 42);
+
+        // A page that carries its own usage does not repeat it.
+        let page = page_from_cached(&cached, Some(100), page.next_before);
+        assert!(page.messages[0].usage.is_some());
+        assert_eq!(page.latest_usage, None);
+        assert!(serde_json::to_value(&page).unwrap().get("latestUsage").is_none());
+    }
+
+    /// Regression for oversized history pages: a turn's screenshots must
+    /// leave the page as short references, whether they arrived as a user
+    /// attachment or inside a tool result. Shipping the base64 here is what
+    /// made a reconnect (IPC / WebSocket) carry the whole transcript.
+    #[test]
+    fn parsed_page_payload_has_no_inline_image_bytes() {
+        let dir = scratch_dir("image-payload");
+        let file = dir.join("sess-1.jsonl");
+        // A 1000x600 PNG: base64 is ~1MB, so a leak is unmistakable.
+        let mut png = Vec::new();
+        let image = image::RgbImage::from_fn(1000, 600, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 42])
+        });
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+        let attachment = format!("data:image/png;base64,{encoded}");
+        let image_block = json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": "image/png", "data": encoded }
+        });
+        let lines = [
+            json!({
+                "type": "user",
+                "timestamp": "2026-11-20T10:00:00.000Z",
+                "message": {"role": "user", "content": [
+                    {"type": "text", "text": "看这张图"}, image_block.clone()
+                ]}
+            }),
+            json!({
+                "type": "assistant",
+                "timestamp": "2026-11-20T10:00:01.000Z",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-1", "name": "screenshot", "input": {}},
+                    image_block.clone()
+                ]}
+            }),
+            json!({
+                "type": "user",
+                "timestamp": "2026-11-20T10:00:02.000Z",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-1", "content": [
+                        {"type": "text", "text": "screenshot ready"}, image_block
+                    ]}
+                ]}
+            }),
+        ];
+        let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&file, body).unwrap();
+
+        let parsed = parse_for_page("claude", &file, &HashSet::new()).unwrap();
+        let wire = serde_json::to_string(&parsed.messages).unwrap();
+        assert!(!wire.contains(&encoded), "raw base64 leaked into the page");
+        assert!(!wire.contains("data:image"), "data URL leaked into the page");
+        assert!(wire.len() < 32 * 1024, "page payload stayed bounded: {}", wire.len());
+
+        let user = parsed.messages.iter().find(|m| m.text == "看这张图").unwrap();
+        assert!(crate::history::images::is_ref(&user.images[0]));
+        assert_eq!(
+            crate::history::images::load(&user.images[0], true).unwrap(),
+            attachment
+        );
+        let tool = parsed.messages.iter().find(|m| m.role == "tool").unwrap();
+        let result = tool.result.as_ref().unwrap().to_string();
+        assert!(result.contains("ccgui-image:"), "{result}");
+        assert!(!result.contains(&encoded));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[tokio::test]
     async fn load_session_image_command_resolves_a_stored_reference() {
         let mut bytes = Vec::new();
@@ -3753,7 +3873,7 @@ mod tests {
         )
         .unwrap();
 
-        let parsed = parse_session_file("claude", &file, &HashSet::new()).unwrap();
+        let parsed = parse_for_page("claude", &file, &HashSet::new()).unwrap();
         let fold = subagent_fold(&parsed.messages);
         let cached = CachedSession {
             parsed,
@@ -3792,7 +3912,7 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var("PAYLOAD_PATH").unwrap());
         let engine = std::env::var("PAYLOAD_ENGINE").unwrap_or_else(|_| "codex".into());
         let started = std::time::Instant::now();
-        let parsed = super::super::parse_session_file(&engine, &path, &HashSet::new()).unwrap();
+        let parsed = parse_for_page(&engine, &path, &HashSet::new()).unwrap();
         let parse_ms = started.elapsed().as_millis();
         let wire = serde_json::to_string(&parsed.messages).unwrap();
         let images: usize = parsed.messages.iter().map(|m| m.images.len()).sum();

@@ -2,9 +2,10 @@
 //!
 //! Native transcripts keep images as base64 data URLs. A page of history that
 //! carried those strings re-sent every byte over IPC / WebSocket and made a
-//! normal reconnect look like a failed request. The parser now writes each
-//! image once into a content-addressed store and keeps only a short
-//! `ccgui-image:<sha>.<ext>` reference in the message. The renderer asks for a
+//! normal reconnect look like a failed request. The history page path (and
+//! live tool events) now write each image once into a content-addressed store
+//! and keep only a short `ccgui-image:<sha>.<ext>` reference in the message;
+//! the shared parser itself stays free of disk writes. The renderer asks for a
 //! thumbnail (or the original on click) through `load_session_image`.
 //! Stored images are content-addressed but not garbage-collected yet: deleting
 //! a session leaves its referenced images in the app home for a later cleanup.
@@ -25,6 +26,11 @@ pub(crate) const UNAVAILABLE: &str = "ccgui-image:unavailable";
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const THUMB_EDGE: u32 = 512;
 const MAX_EXT_LEN: usize = 8;
+/// Embedded data URLs shorter than this stay inline. Source code in tool
+/// arguments and file reads routinely inlines small icons (CSS / HTML / SVG);
+/// rewriting those would show code the agent never wrote, and they are far
+/// too small to strain a page. Screenshots run to hundreds of KB.
+const MIN_EMBEDDED_URL_LEN: usize = 16 * 1024;
 
 fn store_root() -> PathBuf {
     #[cfg(test)]
@@ -169,14 +175,32 @@ fn externalize_bytes(mime: &str, bytes: &[u8]) -> String {
 /// a malformed or oversized image becomes [`UNAVAILABLE`] rather than leaking
 /// its payload into the history page.
 pub(crate) fn externalize(raw: &str) -> Option<String> {
+    externalize_decoded(raw, false)
+}
+
+fn externalize_decoded(raw: &str, reject_truncated: bool) -> Option<String> {
     let (mime, payload) = parse_data_url(raw)?;
-    let Some(bytes) = decode_payload(payload) else {
-        // A data URL we cannot decode is still an image payload as far as the
-        // page is concerned: dropping it (rather than leaving the string
-        // untouched) is what keeps malformed megabytes out of the history.
-        return Some(UNAVAILABLE.to_string());
-    };
+    // A data URL we cannot decode is still an image payload as far as the
+    // page is concerned: dropping it (rather than leaving the string
+    // untouched) is what keeps malformed megabytes out of the history.
+    let bytes = decode_payload(payload)
+        .filter(|bytes| !(reject_truncated && truncated_image(bytes)))
+        .unwrap_or_default();
     Some(externalize_bytes(mime, &bytes))
+}
+
+/// Tool output is often cut at a character limit, and a cut inside a data URL
+/// still decodes. Nothing renders embedded references yet, so a PNG / JPEG
+/// span that does not end where its format ends becomes the unavailable
+/// marker instead of a broken file in the store.
+fn truncated_image(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return !bytes.ends_with(b"IEND\xaeB`\x82");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return !bytes.ends_with(&[0xFF, 0xD9]);
+    }
+    false
 }
 
 /// A data URL can also arrive inside a larger string: a tool result may be a
@@ -198,10 +222,13 @@ fn externalize_embedded(text: &str) -> Option<String> {
     let mut last = 0;
     let mut changed = false;
     for found in URL.find_iter(text) {
+        if found.len() < MIN_EMBEDDED_URL_LEN {
+            continue;
+        }
         // JSON may escape every `/` in the URL as `\/`; decode the copy while
         // replacing the whole escaped span in the original text.
         let candidate = found.as_str().replace("\\/", "/");
-        let Some(reference) = externalize(&candidate) else {
+        let Some(reference) = externalize_decoded(&candidate, true) else {
             continue;
         };
         out.push_str(&text[last..found.start()]);
@@ -281,12 +308,57 @@ pub(crate) fn externalize_value(value: &mut Value) {
     }
 }
 
+/// Swap the inline images of parsed history for store references. This runs
+/// on the page path (`history::reader`), not inside the shared parser: the
+/// search indexer and fork re-parse every session for its text and must not
+/// copy every image of every session into the app home.
+pub(crate) fn externalize_messages(messages: &mut [super::Message]) {
+    for message in messages {
+        for image in &mut message.images {
+            if let Some(reference) = externalize(image) {
+                *image = reference;
+            }
+        }
+        if let Some(args) = message.args.as_mut() {
+            externalize_value(args);
+        }
+        if let Some(result) = message.result.as_mut() {
+            externalize_value(result);
+        }
+    }
+}
+
 fn thumb_paths(root: &Path, hash: &str) -> (PathBuf, PathBuf) {
     let dir = root.join("thumbs");
     (
         dir.join(format!("{hash}-{THUMB_EDGE}.png")),
         dir.join(format!("{hash}-{THUMB_EDGE}.jpg")),
     )
+}
+
+fn cached_thumb(root: &Path, hash: &str) -> Option<(Vec<u8>, &'static str)> {
+    let (png, jpg) = thumb_paths(root, hash);
+    if let Ok(bytes) = std::fs::read(&png) {
+        return Some((bytes, "image/png"));
+    }
+    std::fs::read(&jpg).ok().map(|bytes| (bytes, "image/jpeg"))
+}
+
+/// Decode with the EXIF orientation applied. The browser rotates the original
+/// by it, so a thumbnail that ignored it would show a phone photo sideways.
+fn decode_oriented(bytes: &[u8]) -> Option<image::DynamicImage> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    Some(image)
 }
 
 fn thumb_bytes(
@@ -296,21 +368,23 @@ fn thumb_bytes(
     mime: &str,
 ) -> Option<(Vec<u8>, &'static str)> {
     let (png, jpg) = thumb_paths(root, hash);
-    if let Ok(bytes) = std::fs::read(&png) {
-        return Some((bytes, "image/png"));
-    }
-    if let Ok(bytes) = std::fs::read(&jpg) {
-        return Some((bytes, "image/jpeg"));
-    }
-    let image = image::load_from_memory(full).ok()?;
     // SVG and other formats the decoder does not understand still render at
     // their natural size; no thumbnail is better than a broken one.
-    if image.width() <= THUMB_EDGE && image.height() <= THUMB_EDGE && full.len() <= 256 * 1024 {
+    let image = decode_oriented(full)?;
+    let fits = image.width() <= THUMB_EDGE && image.height() <= THUMB_EDGE;
+    if fits && full.len() <= 256 * 1024 {
         return Some((full.to_vec(), mime_for_owned(mime)));
     }
-    let thumb = image.thumbnail(THUMB_EDGE, THUMB_EDGE);
+    let alpha = image.has_alpha();
+    // A small but heavy image is re-encoded at its own size: `thumbnail`
+    // scales up to the bound, which only costs bytes.
+    let thumb = if fits {
+        image
+    } else {
+        image.thumbnail(THUMB_EDGE, THUMB_EDGE)
+    };
     let mut out = Vec::new();
-    let (path, mime) = if image.has_alpha() {
+    let (path, mime) = if alpha {
         thumb
             .write_to(Cursor::new(&mut out), image::ImageFormat::Png)
             .ok()?;
@@ -341,15 +415,21 @@ fn mime_for_owned(mime: &str) -> &'static str {
 fn load_from(root: &Path, reference: &str, full: bool) -> Result<String, String> {
     let (hash, ext) =
         parse_ref(reference).ok_or_else(|| "invalid session image reference".to_string())?;
-    let path = root.join(format!("{hash}.{ext}"));
-    let bytes = std::fs::read(&path).map_err(|_| "session image is unavailable".to_string())?;
-    let mime = extension_mime(ext);
-    let (bytes, mime) = if full {
-        (bytes, mime)
-    } else {
-        thumb_bytes(root, hash, &bytes, mime)
-            .map(|(thumb, thumb_mime)| (thumb, thumb_mime))
-            .unwrap_or((bytes, mime))
+    // A cached thumbnail answers without reading the (up to 8 MiB) original.
+    let cached = if full { None } else { cached_thumb(root, hash) };
+    let (bytes, mime) = match cached {
+        Some(hit) => hit,
+        None => {
+            let path = root.join(format!("{hash}.{ext}"));
+            let bytes =
+                std::fs::read(&path).map_err(|_| "session image is unavailable".to_string())?;
+            let mime = extension_mime(ext);
+            if full {
+                (bytes, mime)
+            } else {
+                thumb_bytes(root, hash, &bytes, mime).unwrap_or((bytes, mime))
+            }
+        }
     };
     Ok(format!(
         "data:{mime};base64,{}",
@@ -418,6 +498,25 @@ mod tests {
             .write_to(Cursor::new(&mut bytes), image::ImageFormat::Png)
             .unwrap();
         bytes
+    }
+
+    /// A PNG whose base64 clears `MIN_EMBEDDED_URL_LEN`: noise does not
+    /// compress, so ~27 KB of raw bytes.
+    fn noisy_png(seed: u32) -> Vec<u8> {
+        let image = image::RgbImage::from_fn(96, 96, |x, y| {
+            let v = (x ^ (y << 8) ^ (seed << 16)).wrapping_mul(2_654_435_761);
+            image::Rgb([(v >> 3) as u8, (v >> 11) as u8, (v >> 19) as u8])
+        });
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    fn stored_bytes(reference: &str) -> Vec<u8> {
+        let (hash, ext) = parse_ref(reference).expect("stored reference");
+        std::fs::read(store_root().join(format!("{hash}.{ext}"))).unwrap()
     }
 
     #[test]
@@ -503,8 +602,11 @@ mod tests {
 
     #[test]
     fn embedded_json_escaped_data_urls_are_externalized() {
-        let rewritten =
-            externalize_embedded("before data:image\\/png;base64,\\/\\/\\/\\/ after").unwrap();
+        let bytes = noisy_png(1);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        assert!(encoded.contains('/'), "the escape path needs a `/` in the payload");
+        let escaped = format!("data:image\\/png;base64,{}", encoded.replace('/', "\\/"));
+        let rewritten = externalize_embedded(&format!("before {escaped} after")).unwrap();
         assert!(rewritten.starts_with("before ccgui-image:"), "{rewritten}");
         assert!(rewritten.ends_with(" after"), "{rewritten}");
         assert!(!rewritten.contains("data:image"), "{rewritten}");
@@ -512,9 +614,7 @@ mod tests {
             .strip_prefix("before ")
             .and_then(|rest| rest.strip_suffix(" after"))
             .unwrap();
-        let (hash, ext) = parse_ref(reference).expect("stored reference");
-        assert_eq!(ext, "png");
-        assert!(store_root().join(format!("{hash}.{ext}")).exists());
+        assert_eq!(stored_bytes(reference), bytes);
     }
 
     #[test]
@@ -573,13 +673,110 @@ mod tests {
 
     #[test]
     fn embedded_data_urls_keep_the_surrounding_text() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(noisy_png(2));
         let mut value = serde_json::json!({
-            "stdout": "before data:image/png;charset=utf-8;base64,aGk= after"
+            "stdout": format!("before data:image/png;charset=utf-8;base64,{encoded} after")
         });
         externalize_value(&mut value);
         let text = value["stdout"].as_str().unwrap();
         assert!(text.starts_with("before ccgui-image:"), "{text}");
         assert!(text.ends_with(" after"), "{text}");
-        assert!(!text.contains("aGk="));
+        assert!(!text.contains(&encoded));
+    }
+
+    #[test]
+    fn small_data_urls_inside_code_are_left_alone() {
+        // A 1x1 icon inlined in CSS is part of the code the agent wrote; the
+        // diff must show it verbatim.
+        let icon = base64::engine::general_purpose::STANDARD.encode(png(1, 1));
+        let css = format!(".logo {{ background: url(data:image/png;base64,{icon}); }}");
+        let mut args = serde_json::json!({"file_path": "a.css", "new_string": css});
+        externalize_value(&mut args);
+        assert_eq!(args["new_string"], css);
+    }
+
+    #[test]
+    fn truncated_embedded_images_are_not_stored() {
+        let bytes = noisy_png(3);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        // Cut on a 4-char boundary so the remainder still decodes cleanly.
+        let cut = &encoded[..encoded.len() / 2 / 4 * 4];
+        let partial = base64::engine::general_purpose::STANDARD.decode(cut).unwrap();
+        let hash = format!("{:x}", Sha256::digest(&partial));
+        let rewritten =
+            externalize_embedded(&format!("data:image/png;base64,{cut} [output truncated]"))
+                .unwrap();
+        assert_eq!(rewritten, format!("{UNAVAILABLE} [output truncated]"));
+        assert!(!store_root().join(format!("{hash}.png")).exists());
+    }
+
+    /// A JPEG carrying an EXIF orientation tag, built by splicing an APP1
+    /// segment after the SOI marker.
+    fn jpeg_with_orientation(width: u32, height: u32, orientation: u16) -> Vec<u8> {
+        let image = image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 7])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .encode_image(&image)
+            .unwrap();
+        let mut app1 = b"Exif\0\0II\x2a\x00\x08\x00\x00\x00".to_vec();
+        app1.extend_from_slice(&1u16.to_le_bytes());
+        app1.extend_from_slice(&0x0112u16.to_le_bytes());
+        app1.extend_from_slice(&3u16.to_le_bytes());
+        app1.extend_from_slice(&1u32.to_le_bytes());
+        app1.extend_from_slice(&u32::from(orientation).to_le_bytes());
+        app1.extend_from_slice(&0u32.to_le_bytes());
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        out.extend_from_slice(&u16::try_from(app1.len() + 2).unwrap().to_be_bytes());
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    fn thumbnail_of(root: &Path, reference: &str) -> image::DynamicImage {
+        let url = load_from(root, reference, false).unwrap();
+        let payload = url.split_once(',').unwrap().1;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(payload).unwrap();
+        image::load_from_memory(&bytes).unwrap()
+    }
+
+    #[test]
+    fn thumbnails_follow_exif_orientation() {
+        // Orientation 6 = rotate 90 degrees: the browser shows the original
+        // portrait, so the thumbnail must be portrait too.
+        let root = scratch("exif");
+        let reference =
+            store_in(&root, "image/jpeg", &jpeg_with_orientation(1200, 600, 6)).unwrap();
+        let thumb = thumbnail_of(&root, &reference);
+        assert_eq!((thumb.width(), thumb.height()), (256, 512));
+    }
+
+    #[test]
+    fn small_heavy_images_are_not_upscaled() {
+        let root = scratch("small-heavy");
+        let image = image::RgbImage::from_fn(320, 320, |x, y| {
+            let v = (x ^ (y << 9)).wrapping_mul(2_654_435_761);
+            image::Rgb([(v >> 3) as u8, (v >> 11) as u8, (v >> 19) as u8])
+        });
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        assert!(bytes.len() > 256 * 1024, "needs the re-encode path: {}", bytes.len());
+        let reference = store_in(&root, "image/png", &bytes).unwrap();
+        let thumb = thumbnail_of(&root, &reference);
+        assert_eq!((thumb.width(), thumb.height()), (320, 320));
+    }
+
+    #[test]
+    fn cached_thumbnail_is_served_without_the_original() {
+        let root = scratch("thumb-cache");
+        let reference = store_in(&root, "image/png", &png(1200, 800)).unwrap();
+        let first = load_from(&root, &reference, false).unwrap();
+        let (hash, ext) = parse_ref(&reference).unwrap();
+        std::fs::remove_file(root.join(format!("{hash}.{ext}"))).unwrap();
+        assert_eq!(load_from(&root, &reference, false).unwrap(), first);
+        assert!(load_from(&root, &reference, true).is_err());
     }
 }

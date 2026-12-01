@@ -69,6 +69,24 @@ describe("MessageImages", () => {
     expect(container.querySelector("img")?.getAttribute("src")).toBe(THUMB);
   });
 
+  it("repaints a remounted thumbnail from cache without another request", async () => {
+    // Virtualized rows unmount on scroll; a stored reference names immutable
+    // content, so coming back must not re-ask the backend or flash a placeholder.
+    const ref = `ccgui-image:${"b".repeat(64)}.png`;
+    await render([ref]);
+    expect(loadSessionImage).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<MessageImages images={[ref]} />);
+    });
+    expect(container.querySelector(".animate-pulse")).toBeNull();
+    expect(container.querySelector("img")?.getAttribute("src")).toBe(THUMB);
+    expect(loadSessionImage).toHaveBeenCalledTimes(1);
+  });
+
   it("asks for the original only after a click", async () => {
     await render([REF]);
     await act(async () => {

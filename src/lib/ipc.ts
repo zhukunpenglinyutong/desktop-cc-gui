@@ -166,6 +166,9 @@ export interface SessionPage {
   nextBefore: number | null;
   /** Delegation metadata before this page, restored from the session file. */
   subagentHistory: Message[];
+  /** Newest usage before this page, present only when no row on the page
+   *  carries one (the byte budget can cut a page to a single large row). */
+  latestUsage?: unknown;
 }
 
 /** Complete native source, or an editable native-record view for database CLIs. */

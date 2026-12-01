@@ -57,11 +57,11 @@ pub struct Message {
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
-    /// Image attachments on user messages: a `ccgui-image:<sha>.<ext>` store
-    /// reference (parsed from claude/pi/omp/opencode inline images or tool
-    /// output), `ccgui-image:unavailable`, or an absolute path (kimi/agy).
-    /// Empty for every other row. References are resolved by
-    /// `load_session_image`, so a page never carries pixel bytes inline.
+    /// Image attachments on user messages: data URLs (claude/pi/omp/opencode)
+    /// or absolute paths (kimi/agy) as parsed. Pages swap data URLs for a
+    /// `ccgui-image:<sha>.<ext>` store reference or `ccgui-image:unavailable`
+    /// (`history::reader`), resolved by `load_session_image`, so a page never
+    /// carries pixel bytes inline. Empty for every other row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
 }

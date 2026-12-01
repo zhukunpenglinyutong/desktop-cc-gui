@@ -982,6 +982,47 @@ mod tests {
         assert_eq!(count, 2);
     }
 
+    /// The index only needs text. Parsing for it must not copy a session's
+    /// inline images into the app-home image store: that ran for every
+    /// session after every scan, including ones the user never opened.
+    #[test]
+    fn indexing_does_not_copy_session_images_into_the_store() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let seed = uuid::Uuid::new_v4();
+        let image = image::RgbImage::from_fn(64, 64, |x, y| {
+            image::Rgb([seed.as_bytes()[(x % 16) as usize], y as u8, 9])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let stored = std::env::temp_dir()
+            .join("ccgui-next-session-images-test")
+            .join(format!("{:x}.png", sha2::Sha256::digest(&png)));
+        let line = serde_json::json!({
+            "type": "user",
+            "timestamp": "2026-11-30T10:00:00.000Z",
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": "索引里的图片会话"},
+                {"type": "image", "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": base64::engine::general_purpose::STANDARD.encode(&png)
+                }}
+            ]}
+        })
+        .to_string();
+        let path = write_session_file(&scratch, "img.jsonl", &[line]);
+        register_file_session(&db, "img", &path);
+
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert_eq!(search(&db, "索引里的图片", None, None).unwrap().hits.len(), 1);
+        assert!(!stored.exists(), "indexing wrote {}", stored.display());
+    }
+
     #[test]
     fn reindexing_unchanged_messages_keeps_their_rows_and_ids() {
         let scratch = Scratch::new();
