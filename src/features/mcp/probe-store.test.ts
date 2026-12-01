@@ -179,6 +179,13 @@ describe("probe store", () => {
     expect(autoProbeEligible([entry({ launchMode: "onDemand" })])).toEqual([]);
   });
 
+  it("only auto-probes user entries with a supported configuration operation", () => {
+    const viewOnly = entry({ id: "kimi_user:readonly", writable: false });
+    const toggleOnly = entry({ id: "grok_user:toggle", writable: true });
+    const editOnly = entry({ id: "claude_user:edit", writable: false, updatable: true });
+    expect(autoProbeEligible([viewOnly, toggleOnly, editOnly])).toEqual([toggleOnly, editOnly]);
+  });
+
   it("asks before probing a workspace server and does nothing when declined", async () => {
     const repo = entry({ id: "omp_project:x", name: "x", workspaceFile: true });
     api.probe.mockResolvedValue(connected());

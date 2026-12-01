@@ -29,7 +29,7 @@ import {
   useAutoProbe,
   useMcpProbeStore,
 } from "./probe-store";
-import { engineLabel, openMcpSettings } from "./labels";
+import { configErrorText, engineLabel, openMcpSettings } from "./labels";
 import { useMcpPanel } from "./panel";
 import type { McpConfigEntry, McpEngineInventory, McpLaunchMode } from "./types";
 import { useMcpInventory } from "./useMcpInventory";
@@ -380,7 +380,7 @@ function PanelBody() {
   const handleToggle = (entry: McpConfigEntry, enabled: boolean) => {
     setToggleError(null);
     void store.setEnabled(entry, enabled).catch((error: unknown) => {
-      setToggleError(error instanceof Error ? error.message : String(error));
+      setToggleError(configErrorText(t, error));
     });
   };
   const handleLaunchMode = (entry: McpConfigEntry, mode: McpLaunchMode) => {

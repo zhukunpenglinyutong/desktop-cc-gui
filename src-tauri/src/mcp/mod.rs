@@ -18,11 +18,13 @@ use serde_json::Value;
 use std::sync::Arc;
 
 mod config;
+mod crud;
 pub mod launch;
 pub(crate) mod lazy;
 pub(crate) mod probe;
 mod runtime;
 mod sources;
+mod write_target;
 
 use config::*;
 use sources::{engine_of_source, engine_support};
@@ -42,19 +44,36 @@ pub(crate) fn source_in_workspace(source: &str) -> bool {
     sources::source_spec(source).map_or(true, |spec| spec.scope == "project")
 }
 
-/// 连接检测的目标解析：条目 id → 真实命令/地址（未脱敏，仅供探针使用）。
+/// 条目 id → 配置里的真实命令或地址（未脱敏），供按需启动使用。
 pub(crate) fn probe_target(
     entry_id: &str,
     workspace: Option<&str>,
 ) -> Result<probe::ProbeTarget, McpError> {
+    resolve_target(entry_id, workspace, false)
+}
+
+/// 连接检测用：在静态定义之上补 Codex 经环境变量取值的请求头
+/// （`env_http_headers`、`bearer_token_env_var`）。
+pub(crate) fn probe_target_for_probe(
+    entry_id: &str,
+    workspace: Option<&str>,
+) -> Result<probe::ProbeTarget, McpError> {
+    resolve_target(entry_id, workspace, true)
+}
+
+fn resolve_target(
+    entry_id: &str,
+    workspace: Option<&str>,
+    env_headers: bool,
+) -> Result<probe::ProbeTarget, McpError> {
     let (source, name) = entry_id
         .split_once(':')
         .ok_or_else(|| McpError::invalid("invalid MCP entry id"))?;
-    let name = name.trim();
-    if name.is_empty() {
+    let name = sources::entry_name_for_source(source, name);
+    if name.trim().is_empty() {
         return Err(McpError::invalid("MCP server name must not be empty"));
     }
-    let mut target = config::probe_target(source, name, workspace)?;
+    let mut target = config::probe_target(source, name, workspace, env_headers)?;
     target.from_workspace = source_in_workspace(source);
     Ok(target)
 }
@@ -106,7 +125,7 @@ impl McpError {
 }
 
 /// 一个配置来源里的服务条目（URL / env / header 已脱敏）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpConfigEntry {
     /// 后端生成的条目标识：`"{source}:{name}"`，前端只回传，不解析。
@@ -137,11 +156,46 @@ pub(crate) struct McpConfigEntry {
     pub(crate) readonly_reason_code: Option<String>,
     /// 读取时的文件内容哈希；写入时回读比对，不一致即冲突。
     pub(crate) version: String,
+    /// 这一条服务定义本身的哈希：编辑、删除时文件别处变了（如 Claude Code 改写
+    /// `~/.claude.json`）只要这一条没变就不算冲突。
+    pub(crate) entry_version: String,
     /// 启动方式（launch.rs）：`eager` 随会话启动 / `onDemand` 首次调用时启动。
     pub(crate) launch_mode: String,
     /// 不能按需启动的原因码（engine | transport | workspace_file | workspace_env |
     /// project_trust | name | shadowed）；None = 可选。
     pub(crate) launch_mode_unsupported: Option<String>,
+    /// 该条目能否通过本应用编辑（update）：写语义已验证且来源可安全更新。
+    pub(crate) updatable: bool,
+    /// 该条目能否通过本应用删除（delete）。
+    pub(crate) deletable: bool,
+    /// 不能编辑/删除的原因码（UI 按 `mcp.crudReason.<code>` 本地化）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) crud_reason_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpSourceInfo {
+    pub(crate) source: String,
+    pub(crate) path: String,
+    pub(crate) exists: bool,
+    /// 该来源能否通过本应用新增服务（create）。
+    pub(crate) creatable: bool,
+    pub(crate) updatable: bool,
+    pub(crate) deletable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) crud_form: Option<McpCrudForm>,
+    /// 不能新增的原因码（UI 按 `mcp.crudReason.<code>` 本地化）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) crud_reason_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpCrudForm {
+    pub(crate) transports: &'static [&'static str],
+    pub(crate) enabled_on_create: bool,
+    pub(crate) working_directory: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,16 +204,6 @@ pub(crate) struct McpSourceError {
     pub(crate) source: String,
     pub(crate) path: String,
     pub(crate) message: String,
-}
-
-/// 一个被读取的来源文件：即使尚未创建也会列出，让空状态能说明本页看了
-/// 哪些位置。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct McpSourceInfo {
-    pub(crate) source: String,
-    pub(crate) path: String,
-    pub(crate) exists: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -233,6 +277,81 @@ pub(crate) struct McpSetLaunchModeRequest {
     pub(crate) workspace: Option<String>,
 }
 
+/// 新增 / 编辑 MCP 服务的表单输入。命令行与参数用字符串数组表示，
+/// 环境变量与请求头用键值对数组表示（保留插入顺序，允许同名键覆盖）。
+/// env / headers 的值是真实的原文；后端按 `is_sensitive_key` 脱敏后
+/// 只在探针/编辑回显里使用，列表/详情仍只带键名。
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpServerInput {
+    pub(crate) name: String,
+    /// stdio | http | sse
+    pub(crate) transport: String,
+    #[serde(default)]
+    pub(crate) command: String,
+    #[serde(default)]
+    pub(crate) args: Vec<String>,
+    #[serde(default)]
+    pub(crate) cwd: String,
+    #[serde(default)]
+    pub(crate) env: Vec<McpServerKeyValue>,
+    #[serde(default)]
+    pub(crate) url: String,
+    #[serde(default)]
+    pub(crate) headers: Vec<McpServerKeyValue>,
+    /// 仅 create 时生效；update 时忽略（启停走 `mcp_set_enabled`）。
+    #[serde(default = "default_true")]
+    pub(crate) enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpServerKeyValue {
+    pub(crate) key: String,
+    pub(crate) value: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpCreateEntryRequest {
+    pub(crate) source: String,
+    pub(crate) entry: McpServerInput,
+    pub(crate) workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpUpdateEntryRequest {
+    pub(crate) entry_id: String,
+    /// 条目的 `entryVersion`（也接受整个文件的 `version`）。
+    pub(crate) version: String,
+    pub(crate) entry: McpServerInput,
+    pub(crate) workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpDeleteEntryRequest {
+    pub(crate) entry_id: String,
+    /// 条目的 `entryVersion`（也接受整个文件的 `version`）。
+    pub(crate) version: String,
+    pub(crate) workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpGetRawEntryRequest {
+    pub(crate) entry_id: String,
+    /// 条目的 `entryVersion`（也接受整个文件的 `version`）。
+    pub(crate) version: String,
+    pub(crate) workspace: Option<String>,
+    pub(crate) confirmed_path: Option<String>,
+}
+
 /// 配置清单：每个引擎都有独立分区；运行时可查询的引擎给快照，其余显式
 /// 标注「当前构建无法查询」，不假装没有服务。
 #[tauri::command]
@@ -281,6 +400,22 @@ pub(crate) async fn mcp_inventory(
         });
         let mut sources = crate::mcp::config::engine_source_infos(engine, workspace.as_deref());
         sources.extend(sources::engine_source_infos(engine, workspace.as_deref()));
+        for entry in &mut section.entries {
+            if let Some(source) = sources.iter().find(|source| source.source == entry.source) {
+                crud::annotate_entry(entry, source);
+            }
+            if entry.writable
+                && matches!(entry.source.as_str(), "codex_project" | "claude_project" | "omp_project")
+            {
+                let target = workspace.as_deref().map(|workspace| {
+                    write_target::project_toggle_file(&entry.source, std::path::Path::new(workspace))
+                });
+                if let Some(Err(error)) = target {
+                    entry.writable = false;
+                    entry.readonly_reason_code = Some(error.message);
+                }
+            }
+        }
         McpEngineInventory {
             id: engine.to_string(),
             available: available(engine),
@@ -360,6 +495,51 @@ pub(crate) async fn mcp_set_launch_mode(
         .into_iter()
         .find(|entry| entry.id == request.entry_id)
         .ok_or_else(|| McpError::not_found("MCP entry not found"))
+}
+
+/// 读取一个条目的原始配置（编辑表单的回显，含未脱敏的 env / headers 值）。
+#[tauri::command]
+pub(crate) async fn mcp_get_raw_entry(
+    db: tauri::State<'_, Arc<crate::db::Db>>,
+    request: McpGetRawEntryRequest,
+) -> Result<McpServerInput, McpError> {
+    let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
+    crud::read_raw(
+        &request.entry_id,
+        &request.version,
+        workspace.as_deref(),
+        request.confirmed_path.as_deref(),
+    )
+}
+
+/// 新增一个 MCP 服务配置。
+#[tauri::command]
+pub(crate) async fn mcp_create_entry(
+    db: tauri::State<'_, Arc<crate::db::Db>>,
+    request: McpCreateEntryRequest,
+) -> Result<McpConfigEntry, McpError> {
+    let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
+    crud::create(&request.source, &request.entry, workspace.as_deref())
+}
+
+/// 编辑一个 MCP 服务配置：版本比对 → 原子替换 → 回读实际状态。
+#[tauri::command]
+pub(crate) async fn mcp_update_entry(
+    db: tauri::State<'_, Arc<crate::db::Db>>,
+    request: McpUpdateEntryRequest,
+) -> Result<McpConfigEntry, McpError> {
+    let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
+    crud::update(&request.entry_id, &request.entry, &request.version, workspace.as_deref())
+}
+
+/// 删除一个 MCP 服务配置：版本比对 → 原子替换。
+#[tauri::command]
+pub(crate) async fn mcp_delete_entry(
+    db: tauri::State<'_, Arc<crate::db::Db>>,
+    request: McpDeleteEntryRequest,
+) -> Result<(), McpError> {
+    let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
+    crud::delete(&request.entry_id, &request.version, workspace.as_deref())
 }
 
 pub(crate) fn now_ms() -> i64 {

@@ -6,11 +6,13 @@
 import { invoke } from "@/lib/transport";
 import type {
   McpConfigEntry,
+  McpConfigSource,
   McpErrorCode,
   McpInventory,
   McpLaunchMode,
   McpProbePlan,
   McpProbeResult,
+  McpServerInput,
 } from "./types";
 
 export class McpHubError extends Error {
@@ -33,6 +35,9 @@ function normalize(error: unknown): McpHubError {
   }
   return new McpHubError("internal", String(error));
 }
+
+/** 增删改按条目版本比对：文件别处被改（如 Claude Code 改写 ~/.claude.json）不算冲突。 */
+const crudVersion = (entry: McpConfigEntry) => entry.entryVersion || entry.version;
 
 export const mcpApi = {
   inventory: async (workspace: string | null): Promise<McpInventory> => {
@@ -96,6 +101,61 @@ export const mcpApi = {
     try {
       return await invoke<McpProbeResult>("mcp_probe", {
         request: { entryId: entry.id, workspace, planFingerprint },
+      });
+    } catch (error) {
+      throw normalize(error);
+    }
+  },
+  /** 编辑表单回显：读文件里的原始值（env / headers 不脱敏，只在表单里）。 */
+  getRawEntry: async (
+    entry: McpConfigEntry,
+    workspace: string | null,
+    confirmedPath: string | null,
+  ): Promise<McpServerInput> => {
+    try {
+      return await invoke<McpServerInput>("mcp_get_raw_entry", {
+        request: { entryId: entry.id, version: crudVersion(entry), workspace, confirmedPath },
+      });
+    } catch (error) {
+      throw normalize(error);
+    }
+  },
+  /** 新增一个服务配置。 */
+  createEntry: async (
+    source: McpConfigSource,
+    input: McpServerInput,
+    workspace: string | null,
+  ): Promise<McpConfigEntry> => {
+    try {
+      return await invoke<McpConfigEntry>("mcp_create_entry", {
+        request: { source, entry: input, workspace },
+      });
+    } catch (error) {
+      throw normalize(error);
+    }
+  },
+  /** 编辑一个服务配置：版本比对 → 原子替换。 */
+  updateEntry: async (
+    entry: McpConfigEntry,
+    input: McpServerInput,
+    workspace: string | null,
+  ): Promise<McpConfigEntry> => {
+    try {
+      return await invoke<McpConfigEntry>("mcp_update_entry", {
+        request: { entryId: entry.id, version: crudVersion(entry), entry: input, workspace },
+      });
+    } catch (error) {
+      throw normalize(error);
+    }
+  },
+  /** 删除一个服务配置：版本比对 → 原子替换。 */
+  deleteEntry: async (
+    entry: McpConfigEntry,
+    workspace: string | null,
+  ): Promise<void> => {
+    try {
+      await invoke<void>("mcp_delete_entry", {
+        request: { entryId: entry.id, version: crudVersion(entry), workspace },
       });
     } catch (error) {
       throw normalize(error);

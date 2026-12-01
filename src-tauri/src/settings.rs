@@ -611,6 +611,10 @@ pub fn read_settings() -> Result<AppSettings, String> {
 /// `<stem>.tmp` sibling nor a concurrent writer is clobbered.
 pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), String> {
     let target = write_target(path)?;
+    atomic_replace(&target, content)
+}
+
+pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<(), String> {
     let dir = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -620,8 +624,8 @@ pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), 
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = write_staged(&tmp, &target, content).and_then(|()| {
-        std::fs::rename(&tmp, &target).map_err(|e| format!("rename {}: {e}", target.display()))
+    let result = write_staged(&tmp, target, content).and_then(|()| {
+        std::fs::rename(&tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
     });
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);

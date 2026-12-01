@@ -33,7 +33,7 @@ vi.mock("@/lib/transport", () => ({
   listen: async () => () => {},
 }));
 
-import "@/lib/i18n";
+import i18n from "@/lib/i18n";
 import { useChatStore } from "@/features/chat/store";
 import { engineLabel } from "./labels";
 import { useMcpProbeStore } from "./probe-store";
@@ -68,6 +68,8 @@ function claudeUser(): McpConfigEntry {
     envKeys: ["API_KEY"],
     headerKeys: [],
     writable: false,
+    updatable: true,
+    deletable: true,
     readonlyReason: "Claude Code 未在该来源提供可验证的原生停用开关，这里只读展示",
     version: "v1",
   };
@@ -243,6 +245,121 @@ function engineTab(label: string): HTMLButtonElement {
 }
 
 describe("McpSection", () => {
+  it("offers configuration management only for sources and entries with permissions", async () => {
+    const codexProject: McpConfigEntry = {
+      ...claudeProject(), id: "codex_project:project", name: "project", engine: "codex", source: "codex_project",
+    };
+    const codexUser: McpConfigEntry = {
+      ...codexProject,
+      id: "codex_user:user",
+      name: "user",
+      source: "codex_user",
+      scope: "user",
+      workspaceFile: false,
+      updatable: true,
+      deletable: true,
+    };
+    api.inventory.mockResolvedValue(payload({ engines: [
+      engine("claude", {
+        sources: [{ source: "claude_user", path: "claude.json", exists: true }],
+        config: { entries: [claudeProject()], errors: [] },
+      }),
+      engine("codex", {
+        sources: [
+          { source: "codex_user", path: "config.toml", exists: true, creatable: true,
+            crudForm: { transports: ["stdio", "http"], enabledOnCreate: true, workingDirectory: true } },
+          { source: "codex_project", path: ".codex/config.toml", exists: true, creatable: false, crudReasonCode: "unsafe_workspace_file" },
+        ],
+        config: { entries: [codexUser, codexProject], errors: [] },
+      }),
+    ] }));
+    await renderSection();
+    expect(document.body.textContent).not.toContain("新增服务");
+    expect(document.querySelector('[aria-label="编辑 beta"]')).toBeNull();
+    await act(async () => engineTab("Codex").click());
+    expect(buttonExact("新增服务")).toBeTruthy();
+    expect(document.querySelector('li > button[aria-label="编辑 user"]')).not.toBeNull();
+    expect(document.querySelector('li > button[aria-label="删除 user"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="编辑 project"]')).toBeNull();
+    expect(document.querySelector('[aria-label="删除 project"]')).toBeNull();
+    expect(document.body.textContent).toContain("不能通过项目配置的链接或工作区外的路径修改服务。");
+  });
+
+  it.each([
+    ["codex", "codex_user", "codex_project", ".codex/config.toml"],
+    ["omp", "omp_user", "omp_project", ".omp/mcp.json"],
+  ] as const)("offers management for both %s scopes when the backend allows it", async (id, userSource, projectSource, projectPath) => {
+    const userPath = `/home/u/${projectPath}`;
+    const project: McpConfigEntry = {
+      ...claudeProject(), id: `${projectSource}:project`, engine: id, name: "project", source: projectSource,
+      path: projectPath, updatable: true, deletable: true,
+    };
+    const user: McpConfigEntry = {
+      ...project, id: `${userSource}:user`, name: "user", source: userSource, scope: "user",
+      workspaceFile: false, path: userPath,
+    };
+    api.inventory.mockResolvedValue(payload({ engines: [engine(id, {
+      sources: [user, project].map(({ source, path }) => ({
+        source, path, exists: true, creatable: true,
+        crudForm: { transports: ["stdio", "http"], enabledOnCreate: true, workingDirectory: true },
+      })),
+      config: { entries: [user, project], errors: [] },
+    })] }));
+    await renderSection();
+    await act(async () => {
+      for (const type of ["pointerdown", "mousedown", "mouseup", "click"]) {
+        buttonExact("新增服务到…").dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+      }
+    });
+    const menu = document.querySelector('[role="dialog"][aria-label="新增服务"]');
+    const items = [...(menu?.querySelectorAll("button") ?? [])];
+    expect(items.map((item) => item.textContent?.trim())).toEqual(
+      [userSource, projectSource].map((source) => i18n.t(`mcp.source.${source}`)),
+    );
+    await act(async () => items[1].click());
+    expect(document.body.textContent).toContain("新增 MCP 服务");
+    expect(document.body.textContent).toContain(projectPath);
+    expect(document.querySelector('[role="dialog"][aria-label="新增服务"]')).toBeNull();
+    for (const name of ["user", "project"]) {
+      expect(document.querySelector(`[aria-label="编辑 ${name}"]`)).not.toBeNull();
+      expect(document.querySelector(`[aria-label="删除 ${name}"]`)).not.toBeNull();
+    }
+    expect(document.body.textContent).not.toContain("暂不支持新增、编辑或删除");
+    if (id === "codex") expect(document.body.textContent).toContain("仅在受信任的工作区生效");
+  });
+
+  it("shows an unadapted source without managing or automatically checking its services", async () => {
+    const kimi: McpConfigEntry = {
+      ...claudeProject(),
+      id: "kimi_user:example",
+      engine: "kimi",
+      name: "example",
+      source: "kimi_user",
+      scope: "user",
+      workspaceFile: false,
+      path: "/home/u/.kimi-code/mcp.json",
+      enabled: true,
+      writable: false,
+      readonlyReasonCode: "unverified_write",
+    };
+    api.inventory.mockResolvedValue(payload({ engines: [
+      engine("kimi", {
+        sources: [
+          { source: "kimi_user", path: kimi.path, exists: true, creatable: false, crudReasonCode: "unverified" },
+        ],
+        config: { entries: [kimi], errors: [] },
+      }),
+    ] }));
+    await renderSection();
+    expect(document.body.textContent).toContain("当前版本未适配此来源的 MCP 配置管理，可查看现有配置。");
+    expect(document.body.textContent).toContain(kimi.name);
+    expect(document.body.textContent).not.toContain("新增服务");
+    expect(document.querySelector('[aria-label="编辑 example"], [aria-label="删除 example"]')).toBeNull();
+    expect(api.probe).not.toHaveBeenCalled();
+    await act(async () => buttonExact("检测全部").click());
+    expect(api.probe).toHaveBeenCalledWith(kimi, null);
+  });
+
   it("keeps config and runtime separate; a read-only entry keeps an inert switch with its reason", async () => {
     await renderSection();
     expect(document.body.textContent).toContain("alpha");

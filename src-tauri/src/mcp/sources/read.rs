@@ -93,7 +93,7 @@ pub(super) fn strip_jsonc(text: &str) -> Option<String> {
     Some(trimmed)
 }
 
-pub(super) fn read_json_source(source: &Source, path: &Path) -> Result<Vec<McpConfigEntry>, McpError> {
+pub(crate) fn read_json_source(source: &Source, path: &Path) -> Result<Vec<McpConfigEntry>, McpError> {
     let raw = read_text(path)?;
     let version = file_hash(raw.as_bytes());
     let is_jsonc = is_jsonc(path);
@@ -107,8 +107,8 @@ pub(super) fn read_json_source(source: &Source, path: &Path) -> Result<Vec<McpCo
         return Ok(entries);
     };
     for (name, raw_spec) in servers {
-        let name = name.trim();
-        if name.is_empty() {
+        let name = super::entry_name_for_source(source.id, name);
+        if name.trim().is_empty() {
             continue;
         }
         let Some(spec_object) = raw_spec.as_object() else {
@@ -119,7 +119,7 @@ pub(super) fn read_json_source(source: &Source, path: &Path) -> Result<Vec<McpCo
     Ok(entries)
 }
 
-pub(super) fn is_jsonc(path: &Path) -> bool {
+pub(crate) fn is_jsonc(path: &Path) -> bool {
     path.extension()
         .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("jsonc"))
         .unwrap_or(false)
@@ -169,8 +169,10 @@ pub(super) fn build_entry(
         readonly_reason: spec.readonly_reason.map(str::to_string),
         readonly_reason_code,
         version: version.to_string(),
+        entry_version: crate::mcp::config::json_entry_version(spec_object),
         launch_mode: crate::mcp::launch::EAGER.to_string(),
         launch_mode_unsupported: None,
+        ..McpConfigEntry::default()
     }
 }
 
@@ -237,7 +239,7 @@ fn entry_enabled(source: &Source, spec_object: &Map<String, Value>) -> bool {
 
 /// Grok：`[mcp_servers.<name>]`；用户级的 `disabled_mcp_servers` 列表按名称
 /// 停用（对项目级条目同样生效，所以项目来源也要读用户列表）。
-pub(super) fn read_toml_source(source: &Source, path: &Path) -> Result<Vec<McpConfigEntry>, McpError> {
+pub(crate) fn read_toml_source(source: &Source, path: &Path) -> Result<Vec<McpConfigEntry>, McpError> {
     let raw = read_text(path)?;
     let version = file_hash(raw.as_bytes());
     let document = raw
@@ -261,8 +263,8 @@ pub(super) fn read_toml_source(source: &Source, path: &Path) -> Result<Vec<McpCo
         return Ok(entries);
     };
     for (name, item) in servers.iter() {
-        let name = name.trim();
-        if name.is_empty() {
+        let name = super::entry_name_for_source(source.id, name);
+        if name.trim().is_empty() {
             continue;
         }
         let Some(table) = item.as_table_like() else {
@@ -331,6 +333,7 @@ pub(super) fn read_toml_source(source: &Source, path: &Path) -> Result<Vec<McpCo
             version: version.clone(),
             launch_mode: crate::mcp::launch::EAGER.to_string(),
             launch_mode_unsupported: None,
+            ..McpConfigEntry::default()
         });
     }
     Ok(entries)
@@ -494,6 +497,7 @@ pub(super) fn read_dsh_profile(path: &Path) -> Result<Vec<McpConfigEntry>, McpEr
             version: version.clone(),
             launch_mode: crate::mcp::launch::EAGER.to_string(),
             launch_mode_unsupported: None,
+            ..McpConfigEntry::default()
         });
     }
     Ok(entries)

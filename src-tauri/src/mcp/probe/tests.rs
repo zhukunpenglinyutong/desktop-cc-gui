@@ -384,6 +384,33 @@ fn probe_plan_shows_the_command_and_only_key_names() {
     assert!(shown.contains("host.example"));
 }
 
+#[tokio::test]
+async fn codex_http_probe_sends_static_env_and_bearer_headers() {
+    const TOKEN_VAR: &str = "CCGUI_TEST_MCP_BEARER";
+    const HEADER_VAR: &str = "CCGUI_TEST_MCP_TEAM";
+    std::env::set_var(TOKEN_VAR, "test-token");
+    std::env::set_var(HEADER_VAR, "test-team");
+    let (url, seen) = spawn_recording_http();
+    let doc: toml_edit::DocumentMut = format!(
+        "[mcp] \nbearer_token_env_var = '{TOKEN_VAR}'\nhttp_headers = {{ X-Static = 'test-static' }}\nenv_http_headers = {{ X-Team = '{HEADER_VAR}' }}\n"
+    )
+    .parse()
+    .unwrap();
+    let target = ProbeTarget {
+        url: Some(url),
+        headers: crate::mcp::config::codex_http_headers(doc["mcp"].as_table_like().unwrap()),
+        ..ProbeTarget::default()
+    };
+    let result = probe_http(&target).await;
+    std::env::remove_var(TOKEN_VAR);
+    std::env::remove_var(HEADER_VAR);
+    assert_eq!(result.status, "needs_auth");
+    let request = seen.lock().unwrap().to_ascii_lowercase();
+    for header in ["authorization: bearer test-token", "x-static: test-static", "x-team: test-team"] {
+        assert!(request.lines().any(|line| line == header), "missing {header}");
+    }
+}
+
 #[test]
 fn declarative_targets_map_engine_specific_fields() {
     let scratch = std::env::temp_dir().join(format!("ccgui-mcp-probe-map-{}", std::process::id()));
