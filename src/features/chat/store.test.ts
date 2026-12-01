@@ -8,7 +8,7 @@ import {
   SESSION_SELECTION_CHANGED_TOPIC,
 } from "@/features/plugins/runtime/events";
 import { setPluginSessionEffort, useChatStore } from "./store";
-import { OPEN_TABS_KEY } from "./store/persistence";
+import { OPEN_TABS_KEY, persistTabs } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
@@ -35,6 +35,7 @@ vi.mock("@/lib/ipc", () => ({
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
     loadRemoteSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
     deleteSession: vi.fn(async () => {}),
+    renameSession: vi.fn(async () => {}),
     deleteRemoteSession: vi.fn(async () => {}),
     // 回显被要求分叉的那个会话（真后端就是这样返回的）。
     forkSession: vi.fn(async (_engine: string, sessionId: string) => ({
@@ -554,6 +555,31 @@ describe("compactContext and refreshSessionUsage", () => {
     expect(useChatStore.getState().sessions).toEqual([]);
   });
 
+  it("preserves the active Claude session when native deletion or rename is refused", async () => {
+    const meta: SessionMeta = {
+      engine: "claude", sessionId: "busy-native", workspacePath: WS,
+      filePath: "/tmp/busy-native.jsonl", fileSize: 1, fileMtimeMs: 1,
+      title: "原名", customTitle: null, preview: "", createdAt: 1, updatedAt: 1,
+      messageCount: 1, pinned: false,
+    };
+    const key = "claude/busy-native";
+    const current = { ...EMPTY_SESSION, streaming: true };
+    const tab = { engine: "claude", sessionId: "busy-native", workspacePath: WS };
+    useChatStore.setState({ sessions: [meta], openTabs: [tab], active: tab,
+      bySession: { [key]: current }, streamingByKey: { [key]: true } });
+    vi.mocked(ipc.deleteSession).mockRejectedValueOnce("CCGUI_SESSION_NATIVE_BUSY: running");
+    await useChatStore.getState().deleteSession("claude", "busy-native");
+    expect(useChatStore.getState().sessions).toEqual([meta]);
+    expect(useChatStore.getState().openTabs).toEqual([tab]);
+    expect(useChatStore.getState().bySession[key]).toBe(current);
+    expect(useChatStore.getState().streamingByKey[key]).toBe(true);
+    expect(useChatStore.getState().actionError).toBeTruthy();
+    vi.mocked(ipc.renameSession).mockRejectedValueOnce("CCGUI_SESSION_NATIVE_BUSY: saving");
+    await useChatStore.getState().renameSession("claude", "busy-native", "新名");
+    expect(useChatStore.getState().sessions[0].title).toBe("原名");
+    expect(useChatStore.getState().actionError).toBeTruthy();
+  });
+
   it("archiveSession hides the row, closes its tab, and remembers the key", async () => {
     const meta: SessionMeta = {
       engine: "codex",
@@ -835,6 +861,70 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     messageCount: 1,
     pinned: false,
     customTitle: null,
+  });
+
+  it("reconciles a reattributed Windows Antigravity tab before reopening and sending", async () => {
+    const root = "D:\\";
+    const project = "D:\\Projects\\demo";
+    const tab = { engine: "agy", sessionId: "agy-resume", workspacePath: root };
+    const pending = { engine: "agy", sessionId: null, workspacePath: root };
+    useChatStore.setState({
+      active: tab,
+      activeEngine: "agy",
+      openTabs: [tab, pending],
+      drafts: { "agy/agy-resume": "draft" },
+    });
+    vi.mocked(ipc.listSessions).mockResolvedValue([
+      { ...meta(tab.sessionId), ...tab, workspacePath: project, filePath: "session.db" },
+    ]);
+
+    await useChatStore.getState().refreshSessions();
+    expect(useChatStore.getState().active?.workspacePath).toBe(project);
+    expect(useChatStore.getState().drafts["agy/agy-resume"]).toBe("draft");
+    // Opening an old search result must also use the indexed project.
+    await useChatStore.getState().selectSession("agy", tab.sessionId, root);
+    await useChatStore.getState().selectSession("agy", tab.sessionId, project);
+    expect(useChatStore.getState().openTabs).toEqual([{ ...tab, workspacePath: project }, pending]);
+    await useChatStore.getState().send("continue", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ engine: "agy", sessionId: tab.sessionId, workspacePath: project }),
+    );
+  });
+
+  it("restores a single Windows Antigravity tab after its old workspace is removed", async () => {
+    const root = "D:\\";
+    const project = "D:\\Projects\\demo";
+    const oldTab = { engine: "agy", sessionId: "agy-restored", workspacePath: root };
+    const newTab = { ...oldTab, workspacePath: project };
+    persistTabs([oldTab, newTab], oldTab);
+    vi.mocked(ipc.listSessions).mockResolvedValue([
+      { ...meta(newTab.sessionId), ...newTab, filePath: "session.db" },
+    ]);
+    vi.mocked(ipc.listWorkspaces).mockResolvedValueOnce([
+      { id: "project", name: "demo", path: project, lastOpenedAt: null, sortOrder: null, groupId: null },
+    ]);
+
+    await useChatStore.getState().init();
+
+    expect(useChatStore.getState().active).toEqual(newTab);
+    expect(useChatStore.getState().openTabs).toEqual([newTab]);
+    expect(JSON.parse(localStorage.getItem(OPEN_TABS_KEY) ?? "[]")).toEqual([newTab]);
+  });
+
+  it("keeps the existing POSIX and other-engine tab workspaces", async () => {
+    const tabs = [
+      { engine: "agy", sessionId: "posix", workspacePath: "/repo" },
+      { engine: "omp", sessionId: "other", workspacePath: "D:\\" },
+    ];
+    useChatStore.setState({ active: tabs[0], openTabs: tabs });
+    vi.mocked(ipc.listSessions).mockResolvedValue(tabs.map((tab) => ({
+      ...meta(tab.sessionId), ...tab, filePath: "session.db", workspacePath: "D:\\project",
+    })));
+
+    await useChatStore.getState().refreshSessions();
+
+    expect(useChatStore.getState().active).toBe(tabs[0]);
+    expect(useChatStore.getState().openTabs).toEqual(tabs);
   });
 
   it("keeps the new chat's row when a refresh lands before the scanner ingests its file", async () => {
@@ -2003,5 +2093,32 @@ describe("workspace default engine", () => {
     });
     expect(activeDuringCallback).toBeNull();
     expect(useChatStore.getState().active?.engine).toBe("codex");
+  });
+});
+
+describe("selectSession tab-switch stability", () => {
+  it("preserves openTabs and stored tab references when switching between open tabs", async () => {
+    const tabA = { engine: "codex", sessionId: "s-a", workspacePath: "/ws" };
+    const tabB = { engine: "codex", sessionId: "s-b", workspacePath: "/ws" };
+    useChatStore.setState({
+      openTabs: [tabA, tabB],
+      active: tabA,
+      activeEngine: "codex",
+      restoredSessionKeys: { "codex/s-a": true, "codex/s-b": true },
+      bySession: {
+        "codex/s-a": {
+          ...EMPTY_SESSION,
+          messages: [{ seq: 1, role: "user", text: "hi A", ts: null }],
+        },
+        "codex/s-b": {
+          ...EMPTY_SESSION,
+          messages: [{ seq: 1, role: "user", text: "hi B", ts: null }],
+        },
+      },
+    });
+    const openTabsBefore = useChatStore.getState().openTabs;
+    await useChatStore.getState().selectSession("codex", "s-b", "/ws");
+    expect(useChatStore.getState().openTabs).toBe(openTabsBefore);
+    expect(useChatStore.getState().active).toBe(tabB);
   });
 });

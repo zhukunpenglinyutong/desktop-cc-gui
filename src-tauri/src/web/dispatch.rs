@@ -189,6 +189,8 @@ struct AnswerQuestionArgs {
 struct EngineArgs {
     engine: String,
     workspace: Option<String>,
+    #[serde(default)]
+    force: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -248,6 +250,12 @@ struct LoadSessionPageArgs {
     limit: Option<usize>,
     before_seq: Option<i64>,
     force_reload: Option<bool>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadSessionImageArgs {
+    reference: String,
+    full: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -840,7 +848,10 @@ pub(super) async fn dispatch(
         "list_engines" => ser(crate::engine::list_engines().await),
         "list_engine_models" => {
             let a: EngineArgs = parse_args(&raw)?;
-            ser(crate::engine::models::list_engine_models(app.state(), a.engine, a.workspace).await)
+            ser(
+                crate::engine::models::list_engine_models(app.state(), a.engine, a.workspace, a.force)
+                    .await,
+            )
         }
         // Plugin model discovery is safe for remote hosts: the desktop that
         // owns the engines performs the authoritative probes and re-checks
@@ -961,6 +972,10 @@ pub(super) async fn dispatch(
                 a.force_reload,
             )
             .await)
+        }
+        "load_session_image" => {
+            let a: LoadSessionImageArgs = parse_args(&raw)?;
+            ser(crate::history::reader::load_session_image(a.reference, a.full).await)
         }
         "load_remote_session_page" => {
             let a: LoadRemoteSessionPageArgs = parse_args(&raw)?;

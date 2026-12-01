@@ -67,3 +67,425 @@ describe("normalizeEngineEvent permission projection", () => {
     }
   });
 });
+
+describe("normalizeEngineEvent file-change preview", () => {
+  function toolMessage(data: Record<string, unknown>) {
+    return event("message", { role: "tool", ...data });
+  }
+
+  it("attaches a display preview from same-message write args", () => {
+    const normalized = normalizeEngineEvent(
+      toolMessage({
+        text: "Write · create notes",
+        args: { file_path: "S:/work/project/notes.md", content: "one\ntwo" },
+        result: { ok: true },
+        toolCallId: "call-write",
+      }),
+      context,
+    );
+    expect(normalized).toMatchObject({
+      kind: "file-changed",
+      path: "notes.md",
+      preview: "+one\n+two",
+    });
+  });
+
+  it("correlates a split call row with its result by toolCallId", () => {
+    expect(
+      normalizeEngineEvent(
+        toolMessage({
+          text: "Edit · change greeting",
+          args: { file_path: "S:/work/project/a.ts", old_string: "one", new_string: "two" },
+          toolCallId: "call-edit",
+        }),
+        context,
+      ),
+    ).toBeNull();
+
+    const settled = normalizeEngineEvent(
+      toolMessage({
+        text: "Edit · change greeting",
+        result: { details: { path: "S:/work/project/a.ts" } },
+        toolCallId: "call-edit",
+      }),
+      context,
+    );
+    expect(settled).toMatchObject({
+      kind: "file-changed",
+      path: "a.ts",
+      preview: "-one\n+two",
+    });
+  });
+
+  it("omits the preview when only a result path is available", () => {
+    const normalized = normalizeEngineEvent(
+      toolMessage({
+        text: "Edit · change greeting",
+        result: { details: { path: "S:/work/project/a.ts" } },
+        toolCallId: "call-without-args",
+      }),
+      context,
+    );
+    expect(normalized).toMatchObject({ kind: "file-changed", path: "a.ts" });
+    expect(normalized).not.toHaveProperty("preview");
+  });
+
+  it("caps large previews instead of copying a whole file into the event", () => {
+    const content = "x".repeat(9_000);
+    const normalized = normalizeEngineEvent(
+      toolMessage({
+        text: "Write · huge file",
+        args: { file_path: "S:/work/project/huge.txt", content },
+        result: {},
+        toolCallId: "call-huge",
+      }),
+      context,
+    );
+    const preview = (normalized as { preview?: string } | null)?.preview;
+    expect(typeof preview).toBe("string");
+    expect(preview).toContain("预览已截断");
+    expect(preview!.length).toBeLessThan(8_300);
+  });
+
+  it("reads OMP hashline paths and previews from the input patch", () => {
+    const normalized = normalizeEngineEvent(
+      toolMessage({
+        text: "edit",
+        args: {
+          input:
+            "[privateDoc/jar/eam-custom-biz/restart.sh#4055]\nPUT 37.=45:\n+# Stop the old process\n+nsystemctl stop x",
+        },
+        result: {},
+        toolCallId: "call-hashline",
+      }),
+      context,
+    );
+    expect(normalized).toMatchObject({
+      kind: "file-changed",
+      path: "privateDoc/jar/eam-custom-biz/restart.sh",
+    });
+    expect((normalized as { preview?: string }).preview).toContain("PUT 37.=45:");
+  });
+
+  it("falls back to the call row's input paths when the result carries none", () => {
+    expect(
+      normalizeEngineEvent(
+        toolMessage({
+          text: "edit",
+          args: { input: "[src/a.ts#1A2B]\nPUT 1.=1:\n+x" },
+          toolCallId: "call-hashline-split",
+        }),
+        context,
+      ),
+    ).toBeNull();
+    const settled = normalizeEngineEvent(
+      toolMessage({ text: "edit", result: {}, toolCallId: "call-hashline-split" }),
+      context,
+    );
+    expect(settled).toMatchObject({ kind: "file-changed", path: "src/a.ts" });
+  });
+
+  it("returns one file-changed event per hashline section without leaking merged preview", () => {
+    const normalized = normalizeEngineEvent(
+      toolMessage({
+        text: "edit",
+        args: {
+          input:
+            "[src/a.ts#1A2B]\nPUT 1.=1:\n+x\n[src/b.ts#3C4D]\nPUT 2.=2:\n+y",
+        },
+        result: {},
+        toolCallId: "call-hashline-multi",
+      }),
+      context,
+    );
+    expect(Array.isArray(normalized)).toBe(true);
+    const events = normalized as Array<{ eventId: string; path?: string; preview?: string }>;
+    expect(events.map((item) => item.path)).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(new Set(events.map((item) => item.eventId)).size).toBe(2);
+    for (const item of events) {
+      expect(item).not.toHaveProperty("preview");
+    }
+  });
+
+  it("recognizes apply_patch file headers inside input", () => {
+    const normalized = normalizeEngineEvent(
+      toolMessage({
+        text: "apply_patch",
+        args: {
+          input: "*** Begin Patch\n*** Update File: src/x.ts\n@@\n-a\n+b\n*** End Patch",
+        },
+        result: {},
+        toolCallId: "call-apply",
+      }),
+      context,
+    );
+    expect(normalized).toMatchObject({ kind: "file-changed", path: "src/x.ts" });
+    expect((normalized as { preview?: string }).preview).toContain("*** Update File: src/x.ts");
+  });
+
+  it("recognizes OMP write results that only report details.resolvedPath", () => {
+    expect(
+      normalizeEngineEvent(
+        toolMessage({
+          text: "write",
+          args: {
+            path: "privateDoc/jar/start-all-apps.sh",
+            content: "#!/bin/bash\necho ok",
+          },
+          toolCallId: "call-write-omp",
+        }),
+        context,
+      ),
+    ).toBeNull();
+
+    const settled = normalizeEngineEvent(
+      toolMessage({
+        text: "write",
+        result: {
+          details: { resolvedPath: "S:/work/project/privateDoc/jar/start-all-apps.sh" },
+        },
+        toolCallId: "call-write-omp",
+      }),
+      context,
+    );
+    expect(settled).toMatchObject({
+      kind: "file-changed",
+      path: "privateDoc/jar/start-all-apps.sh",
+      preview: "+#!/bin/bash\n+echo ok",
+    });
+  });
+
+  it("prefers the engine post-edit diff and dedupes relative/absolute paths", () => {
+    const normalized = normalizeEngineEvent(
+      toolMessage({
+        text: "edit",
+        args: { input: "[src/a.ts#1A2B]\nPUT 1.=1:\n+x" },
+        result: {
+          details: {
+            path: "S:/work/project/src/a.ts",
+            diff: " 1| keep\n-2| old\n+2| new",
+          },
+        },
+        toolCallId: "call-edit-diff",
+      }),
+      context,
+    );
+    expect(Array.isArray(normalized)).toBe(false);
+    expect(normalized).toMatchObject({ kind: "file-changed", path: "src/a.ts" });
+    expect((normalized as { preview?: string }).preview).toContain("-2| old\n+2| new");
+  });
+
+  it("does not emit file-changed when a split edit call settles with isError", () => {
+    expect(
+      normalizeEngineEvent(
+        toolMessage({
+          text: "edit",
+          args: { file_path: "S:/work/project/a.txt", old_string: "NOT-THERE", new_string: "x" },
+          toolCallId: "call-failed-edit",
+        }),
+        context,
+      ),
+    ).toBeNull();
+
+    const settled = normalizeEngineEvent(
+      toolMessage({
+        text: "edit",
+        result: { content: "old_string not found", details: {}, isError: true },
+        toolCallId: "call-failed-edit",
+      }),
+      context,
+    );
+    expect(settled).toMatchObject({ kind: "tool-finished", toolName: "edit" });
+    expect(settled).not.toHaveProperty("preview");
+  });
+
+  it("does not emit file-changed when a multi-file hashline call fails", () => {
+    expect(
+      normalizeEngineEvent(
+        toolMessage({
+          text: "edit",
+          args: { input: "[src/a.ts#1A2B]\nPUT 1.=1:\n+x\n[src/b.ts#3C4D]\nPUT 2.=2:\n+y" },
+          toolCallId: "call-failed-multi",
+        }),
+        context,
+      ),
+    ).toBeNull();
+
+    const settled = normalizeEngineEvent(
+      toolMessage({
+        text: "edit",
+        result: { details: {}, is_error: true },
+        toolCallId: "call-failed-multi",
+      }),
+      context,
+    );
+    expect(settled).toMatchObject({ kind: "tool-finished", toolName: "edit" });
+  });
+
+  it("ignores non-file URI targets like proc://, xd://, agent:// without leaking content", () => {
+    for (const target of ["proc://999/stdin", "xd://tool/run", "agent://worker-1"]) {
+      const id = `call-uri-${target}`;
+      expect(
+        normalizeEngineEvent(
+          toolMessage({
+            text: "write",
+            args: { path: target, content: "my-secret-password" },
+            toolCallId: id,
+          }),
+          context,
+        ),
+      ).toBeNull();
+
+      const settled = normalizeEngineEvent(
+        toolMessage({
+          text: "write",
+          result: { content: "ok", details: {} },
+          toolCallId: id,
+        }),
+        context,
+      );
+      expect(settled).toMatchObject({ kind: "tool-finished", toolName: "write" });
+      expect(settled).not.toHaveProperty("preview");
+    }
+  });
+
+  it("uses details.perFileResults[] for multi-file edits including bracketed paths and isolates previews", () => {
+    expect(
+      normalizeEngineEvent(
+        toolMessage({
+          text: "edit",
+          args: {
+            input:
+              "[app/[id]/page.tsx#34A5]\nPUT 1.=1:\n+page\n[a.txt#1A2B]\nPUT 1.=1:\n+a\n[c.txt#5E6F]\nPUT 1.=1:\n+c",
+          },
+          toolCallId: "call-per-file",
+        }),
+        context,
+      ),
+    ).toBeNull();
+
+    const settled = normalizeEngineEvent(
+      toolMessage({
+        text: "edit",
+        result: {
+          details: {
+            diff: "-merged-a\n+merged-a\n-merged-page\n+merged-page",
+            perFileResults: [
+              {
+                path: "S:/work/project/app/[id]/page.tsx",
+                diff: "-old-page\n+new-page",
+              },
+              {
+                path: "S:/work/project/a.txt",
+                diff: "-old-a\n+new-a",
+              },
+              {
+                path: "S:/work/project/c.txt",
+                diff: "",
+              },
+              {
+                path: "S:/work/project/failed.txt",
+                diff: "-bad\n+bad",
+                isError: true,
+              },
+            ],
+          },
+        },
+        toolCallId: "call-per-file",
+      }),
+      context,
+    );
+
+    expect(Array.isArray(settled)).toBe(true);
+    const events = settled as Array<{ eventId: string; path: string; preview?: string }>;
+    expect(events.map((item) => item.path)).toEqual([
+      "app/[id]/page.tsx",
+      "a.txt",
+      "c.txt",
+    ]);
+    expect(events[0].preview).toBe("-old-page\n+new-page");
+    expect(events[1].preview).toBe("-old-a\n+new-a");
+    // 某项 diff 为空时不回退到合并 input，避免混入其他文件改动。
+    expect(events[2]).not.toHaveProperty("preview");
+  });
+
+  it("parses bracketed and hash-containing hashline paths without matching apply_patch context lines", () => {
+    const hashline = normalizeEngineEvent(
+      toolMessage({
+        text: "edit",
+        args: {
+          input: "[app/[id]/page.tsx#34A5]\nPUT 1.=1:\n+a\n[src/C#/Program.cs#9F0A]\nPUT 1.=1:\n+b",
+        },
+        result: {},
+        toolCallId: "call-edge-paths",
+      }),
+      context,
+    );
+    expect(Array.isArray(hashline)).toBe(true);
+    expect((hashline as Array<{ path: string }>).map((item) => item.path)).toEqual([
+      "app/[id]/page.tsx",
+      "src/C#/Program.cs",
+    ]);
+
+    const applyPatch = normalizeEngineEvent(
+      toolMessage({
+        text: "apply_patch",
+        args: {
+          input:
+            "*** Begin Patch\n*** Update File: docs/notes.md\n@@\n [PR#1234]: context line\n-old\n+new\n*** End Patch",
+        },
+        result: {},
+        toolCallId: "call-apply-context",
+      }),
+      context,
+    );
+    expect(Array.isArray(applyPatch)).toBe(false);
+    expect(applyPatch).toMatchObject({ kind: "file-changed", path: "docs/notes.md" });
+  });
+
+  it("does not add trailing empty lines for trailing newlines or pure deletions in previews", () => {
+    const written = normalizeEngineEvent(
+      toolMessage({
+        text: "Write",
+        args: { file_path: "S:/work/project/trailing.txt", content: "one\ntwo\n" },
+        result: {},
+        toolCallId: "call-trailing",
+      }),
+      context,
+    );
+    expect(written).toMatchObject({
+      kind: "file-changed",
+      path: "trailing.txt",
+      preview: "+one\n+two",
+    });
+
+    const deleted = normalizeEngineEvent(
+      toolMessage({
+        text: "Edit",
+        args: { file_path: "S:/work/project/del.txt", old_string: "gone\n", new_string: "" },
+        result: {},
+        toolCallId: "call-pure-delete",
+      }),
+      context,
+    );
+    expect(deleted).toMatchObject({
+      kind: "file-changed",
+      path: "del.txt",
+      preview: "-gone",
+    });
+  });
+
+  it("does not attach previews to non-mutating tools", () => {
+    const normalized = normalizeEngineEvent(
+      toolMessage({
+        text: "Read · open file",
+        args: { file_path: "S:/work/project/a.ts" },
+        result: { content: "private" },
+        toolCallId: "call-read",
+      }),
+      context,
+    );
+    expect(normalized).toMatchObject({ kind: "tool-finished" });
+    expect(normalized).not.toHaveProperty("preview");
+  });
+});

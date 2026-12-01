@@ -3,7 +3,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { ipc, type Message } from "@/lib/ipc";
-import { QuestionCard } from "./components/QuestionCard";
+import * as notifications from "@/lib/notifications";
+import { QuestionDock } from "./components/QuestionDock";
+import { QuestionCard, QuestionRecord } from "./components/QuestionCard";
 import { useChatStore } from "./store";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
@@ -19,6 +21,7 @@ vi.mock("@/lib/ipc", () => ({
     getAppSettings: vi.fn(async () => ({})),
     updateAppSettings: vi.fn(async () => {}),
     answerQuestion: vi.fn(async () => {}),
+    interruptSession: vi.fn(async () => true),
   },
 }));
 vi.mock("@/lib/events", () => ({
@@ -360,6 +363,104 @@ describe("QuestionCard free-form Other", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+  });
+
+  it.each([
+    ["仅允许本次", { decision: "allow" }, "answered"],
+    ["拒绝", null, "dismissed"],
+  ] as const)("tool approval sends the explicit decision for %s", async (label, decision, status) => {
+    const notify = vi.spyOn(notifications, "notifyQuestion").mockResolvedValue();
+    const event = {
+      ...questionEvent(),
+      data: {
+        requestId: "approval-1",
+        permission: { toolName: "Bash", input: { command: "pwd" } },
+      },
+    };
+    handleEngineEvents([event], deps());
+    expect(notify).toHaveBeenCalledExactlyOnceWith(KEY, "Bash");
+    notify.mockRestore();
+    const message = cardRows().at(-1)!;
+    act(() => root.render(<QuestionCard message={message} />));
+    expect(container.textContent).toContain("Bash");
+    expect(container.textContent).toContain("pwd");
+    expect(container.querySelectorAll("button")).toHaveLength(2);
+    await act(async () => buttonByText(label)?.click());
+    expect(ipc.answerQuestion).toHaveBeenCalledExactlyOnceWith("run-1", "approval-1", decision);
+    expect(cardRows().at(-1)?.question?.status).toBe("pending");
+    const observer = useChatStore.getState().bySession;
+    const settled = {
+      ...settledEvent("approval-1"),
+      data: { requestId: "approval-1", decision: decision?.decision ?? "deny" },
+    };
+    for (const client of [useChatStore.getState().bySession, observer]) {
+      useChatStore.setState({ bySession: client });
+      handleEngineEvents([settled], deps());
+      expect(cardRows().at(-1)?.question?.status).toBe(status);
+      expect(cardRows().at(-1)?.question?.permission).toEqual({ toolName: "Bash" });
+    }
+    act(() => root.render(<QuestionRecord message={cardRows().at(-1)!} />));
+    expect(container.textContent).toContain("Bash");
+    expect(container.textContent).not.toContain("pwd");
+  });
+
+  it("clears approval details when Stop finishes before the settle event", async () => {
+    handleEngineEvents([{
+      ...questionEvent(),
+      data: { requestId: "stop-1", permission: { toolName: "Bash", input: { command: "pwd" } } },
+    }], deps());
+    act(() => root.render(<QuestionDock onStop={() => void useChatStore.getState().interrupt()} />));
+    await act(async () => buttonByText("停止")!.click());
+    handleEngineEvents([settledEvent("stop-1")], deps());
+    expect(cardRows().at(-1)?.question?.status).toBe("cancelled");
+    expect(cardRows().at(-1)?.question?.permission).toEqual({ toolName: "Bash" });
+    expect(container.textContent).not.toContain("pwd");
+  });
+
+  it("renders directional controls literally in approval parameters", () => {
+    handleEngineEvents([{
+      ...questionEvent(),
+      data: {
+        requestId: "bidi-1",
+        permission: { toolName: "Bash", input: { command: "pwd\u202e.txt" } },
+      },
+    }], deps());
+    act(() => root.render(<QuestionCard message={cardRows().at(-1)!} />));
+    expect(container.querySelector("pre")?.textContent).toContain("pwd\\u202e.txt");
+    expect(container.querySelector("pre")?.textContent).not.toContain("\u202e");
+  });
+
+  it("preserves an ordinary answer when the CLI settles before IPC returns", async () => {
+    handleEngineEvents([questionEvent()], deps());
+    vi.mocked(ipc.answerQuestion).mockImplementationOnce(async () => {
+      handleEngineEvents([settledEvent()], deps());
+    });
+    await useChatStore.getState().respondToQuestion(KEY, cardRows().at(-1)!.seq, {
+      [QUESTION_TEXT]: "A",
+    });
+    expect(cardRows().at(-1)?.question?.status).toBe("answered");
+  });
+
+  it("queues same-turn approvals in arrival order and scrubs expired details", () => {
+    const permissionEvent = (requestId: string, command: string) => ({
+      ...questionEvent(),
+      data: { requestId, permission: { toolName: "Bash", input: { command } } },
+    });
+    act(() => {
+      handleEngineEvents([permissionEvent("first", "first command"),
+        permissionEvent("second", "second command"), questionEvent("ordinary")], deps());
+      root.render(<QuestionDock />);
+    });
+    expect(container.textContent).toContain("待审批 2 项");
+    expect(container.textContent).toContain("first command");
+    expect(container.textContent).not.toContain("second command");
+    act(() => handleEngineEvents([settledEvent("first")], deps()));
+    expect(container.textContent).toContain("待审批 1 项");
+    expect(container.textContent).toContain("second command");
+    expect(cardRows().find((m) => m.question?.requestId === "first")?.question?.permission)
+      .toEqual({ toolName: "Bash" });
+    act(() => handleEngineEvents([settledEvent("second")], deps()));
+    expect(container.textContent).toContain(QUESTION_TEXT);
   });
 
   it("a single-select question offers the free-form input; a multi-select one does not", () => {

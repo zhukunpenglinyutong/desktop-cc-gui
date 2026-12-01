@@ -75,7 +75,8 @@ async function render(
       <ProcessDisclosure
         items={items}
         autoExpand={props.autoExpand ?? true}
-        turnLive={props.turnLive}
+        // Content tests render the live tail; fold tests pass turnLive explicitly.
+        turnLive={props.turnLive ?? true}
         answered={props.answered}
         thinkingAutoCollapse={props.thinkingAutoCollapse}
         processId={1}
@@ -375,6 +376,78 @@ describe("ProcessDisclosure tool args", () => {
       showAll!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(container.textContent).toContain("line-449");
+  });
+});
+
+describe("ProcessDisclosure tool-only expansion", () => {
+  it("keeps tools visible while running and folds when the answer starts", async () => {
+    const items = tools(10);
+    await render(items, { turnLive: true });
+    expect(headerExpanded()).toBe(true);
+    items.push(...tools(1));
+    await render([...items], { turnLive: true });
+    expect(headerExpanded()).toBe(true);
+    await render(items, { turnLive: true, answered: true });
+    expect(headerExpanded()).toBe(false);
+    await render(items, { turnLive: false, answered: true });
+    expect(headerExpanded()).toBe(false);
+    await act(async () => container.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    expect(headerExpanded()).toBe(true);
+  });
+
+  it("folds tools when the turn ends without answer text", async () => {
+    const items = tools(10);
+    await render(items, { turnLive: true });
+    await render(items, { turnLive: false });
+    expect(headerExpanded()).toBe(false);
+  });
+
+  it("keeps tools expanded when automatic collapse is disabled", async () => {
+    const items = tools(10);
+    await render(items, { turnLive: true, thinkingAutoCollapse: false });
+    await render(items, { turnLive: true, answered: true, thinkingAutoCollapse: false });
+    expect(headerExpanded()).toBe(true);
+    await render(items, { turnLive: false, answered: true, thinkingAutoCollapse: false });
+    expect(headerExpanded()).toBe(true);
+  });
+
+  it.each([false, true])("preserves the user's expanded choice: %s", async (expanded) => {
+    const items = tools(10);
+    await render(items, { turnLive: true });
+    await act(async () => container.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    if (expanded) {
+      await act(async () => container.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    }
+    await render(items, { turnLive: true, answered: true });
+    expect(headerExpanded()).toBe(expanded);
+    await render(items, { turnLive: false, answered: true });
+    expect(headerExpanded()).toBe(expanded);
+  });
+});
+
+describe("ProcessDisclosure remount", () => {
+  async function remount(items: ProcessItem[], props: Parameters<typeof render>[1]) {
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render(items, props);
+  }
+
+  it("comes back folded once its answer started or its turn settled", async () => {
+    // Virtualized scroll, keep-alive eviction, or a reveal after the turn
+    // finished in the background all mount the row fresh.
+    for (const items of [tools(3), [{ type: "thinking", text: "先分析需求" } as ProcessItem]]) {
+      await remount(items, { turnLive: true, answered: true });
+      expect(headerExpanded()).toBe(false);
+      await remount(items, { turnLive: false });
+      expect(headerExpanded()).toBe(false);
+    }
+  });
+
+  it("comes back open while it is the running tail or auto-collapse is off", async () => {
+    await remount(tools(3), { turnLive: true });
+    expect(headerExpanded()).toBe(true);
+    await remount(tools(3), { turnLive: false, answered: true, thinkingAutoCollapse: false });
+    expect(headerExpanded()).toBe(true);
   });
 });
 

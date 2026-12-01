@@ -1203,10 +1203,19 @@ fn discover_grok_in(sessions_root: &Path, workspace: &Path) -> Vec<SessionFile> 
 
 /// Antigravity conversations live under `~/.gemini/antigravity-cli/` as
 /// sqlite files, indexed by `conversation_summaries.db` (`workspace_uris`).
-pub(super) fn discover_agy(workspace: &Path) -> Vec<SessionFile> {
-    let home = crate::engine::agy::agy_home();
+pub(super) fn discover_agy(workspaces: &[PathBuf]) -> Vec<SessionFile> {
+    discover_agy_in(&crate::engine::agy::agy_home(), workspaces)
+}
+
+fn discover_agy_in(home: &Path, workspaces: &[PathBuf]) -> Vec<SessionFile> {
+    let owner = |path: &Path| {
+        workspaces
+            .iter()
+            .filter(|workspace| same_or_child(path, workspace))
+            .max_by_key(|workspace| workspace.components().count())
+    };
     let conv_dir = home.join("conversations");
-    let mut by_id: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    let mut by_id = std::collections::HashMap::<String, &PathBuf>::new();
 
     if let Ok(conn) = rusqlite::Connection::open_with_flags(
         home.join("conversation_summaries.db"),
@@ -1223,9 +1232,15 @@ pub(super) fn discover_agy(workspace: &Path) -> Vec<SessionFile> {
                     if id.trim().is_empty() {
                         continue;
                     }
-                    if agy_uris_match_workspace(&uris, workspace) {
-                        let path = conv_dir.join(format!("{id}.db"));
-                        by_id.entry(id).or_insert(path);
+                    let Ok(uris) = serde_json::from_str::<Vec<String>>(&uris) else {
+                        continue;
+                    };
+                    if let Some(workspace) = uris
+                        .iter()
+                        .filter_map(|uri| file_uri_path(uri))
+                        .find_map(|path| owner(&path))
+                    {
+                        by_id.entry(id).or_insert(workspace);
                     }
                 }
             }
@@ -1238,10 +1253,13 @@ pub(super) fn discover_agy(workspace: &Path) -> Vec<SessionFile> {
                 let Some(id) = id.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                if same_or_child(Path::new(&cwd), workspace) {
-                    by_id
-                        .entry(id.to_string())
-                        .or_insert_with(|| conv_dir.join(format!("{id}.db")));
+                if let Some(workspace) = owner(Path::new(&cwd)) {
+                    #[cfg(windows)]
+                    // The cached cwd identifies where the CLI ran. Summary URIs
+                    // can also include directories granted through --add-dir.
+                    by_id.insert(id.to_string(), workspace);
+                    #[cfg(not(windows))]
+                    by_id.entry(id.to_string()).or_insert(workspace);
                 }
             }
         }
@@ -1249,12 +1267,14 @@ pub(super) fn discover_agy(workspace: &Path) -> Vec<SessionFile> {
 
     by_id
         .into_iter()
-        .filter(|(_, path)| path.is_file())
-        .map(|(session_id, file_path)| SessionFile {
-            engine: "agy",
-            session_id,
-            workspace_path: workspace.to_string_lossy().to_string(),
-            file_path,
+        .filter_map(|(session_id, workspace)| {
+            let file_path = conv_dir.join(format!("{session_id}.db"));
+            file_path.is_file().then(|| SessionFile {
+                engine: "agy",
+                session_id,
+                workspace_path: workspace.to_string_lossy().into_owned(),
+                file_path,
+            })
         })
         .collect()
 }
@@ -1322,17 +1342,14 @@ pub(super) fn discover_minimax(workspace: &Path) -> Vec<SessionFile> {
     out
 }
 
-fn agy_uris_match_workspace(uris_json: &str, workspace: &Path) -> bool {
-    let Ok(uris) = serde_json::from_str::<Vec<String>>(uris_json) else {
-        return false;
-    };
-    uris.iter()
-        .any(|uri| file_uri_path(uri).is_some_and(|path| same_or_child(&path, workspace)))
-}
-
 fn file_uri_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    Some(PathBuf::from(percent_decode_path(rest)))
+    let decoded = percent_decode_path(rest);
+    #[cfg(windows)]
+    if matches!(decoded.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
+        return Some(PathBuf::from(&decoded[1..]));
+    }
+    Some(PathBuf::from(decoded))
 }
 
 fn percent_decode_path(input: &str) -> String {
@@ -1577,6 +1594,75 @@ pub(super) fn path_is_under(path: &str, home: &Path) -> bool {
 mod tests {
     use super::super::scanner::tests::{scratch_dir, write_zstd_jsonl, HomeGuard, HOME_LOCK};
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_agy_discovers_drive_uris_and_prefers_the_cached_project() {
+        let home = scratch_dir("windows-agy-discovery");
+        let conversations = home.join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        std::fs::create_dir_all(home.join("cache")).unwrap();
+        let root = PathBuf::from(r"D:\");
+        let project = PathBuf::from(r"D:\Projects\中文 demo");
+        let extra = PathBuf::from(r"E:\shared");
+        let conn = rusqlite::Connection::open(home.join("conversation_summaries.db")).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)",
+            [],
+        )
+        .unwrap();
+        let project_uri = "file:///D:/Projects/%E4%B8%AD%E6%96%87%20demo";
+        for (id, uris) in [
+            ("uri-only", vec![project_uri]),
+            ("cached", vec!["file:///E:/shared", project_uri]),
+            ("missing", vec![project_uri]),
+        ] {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2)",
+                rusqlite::params![id, serde_json::to_string(&uris).unwrap()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        for file in ["uri-only.db", "cached.db", "fallback.db", "missing.db-wal"] {
+            std::fs::File::create(conversations.join(file)).unwrap();
+        }
+        let cwd = project.to_string_lossy();
+        let cached = serde_json::json!({
+            (cwd.as_ref()): "cached",
+            "D:\\Projects\\中文 demo\\src": "fallback",
+        });
+        std::fs::write(
+            home.join("cache").join("last_conversations.json"),
+            cached.to_string(),
+        )
+        .unwrap();
+
+        for workspaces in [
+            [root.clone(), extra.clone(), project.clone()],
+            [project.clone(), extra.clone(), root],
+        ] {
+            let files = discover_agy_in(&home, &workspaces);
+            let mut ids: Vec<_> = files.iter().map(|file| file.session_id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["cached", "fallback", "uri-only"]);
+            assert!(files.iter().all(|file| Path::new(&file.workspace_path) == project));
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn agy_file_uri_retains_posix_root() {
+        assert_eq!(
+            file_uri_path("file:///tmp/a%20b"),
+            Some(PathBuf::from("/tmp/a b"))
+        );
+        assert_eq!(
+            file_uri_path("file:///D:/Projects/demo"),
+            Some(PathBuf::from("/D:/Projects/demo"))
+        );
+    }
 
     /// Env-mutating guard for CLAUDE_CONFIG_DIR; shares HOME_LOCK so every
     /// env-dependent scanner test stays serialized.

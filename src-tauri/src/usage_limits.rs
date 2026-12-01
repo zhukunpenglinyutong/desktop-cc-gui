@@ -163,7 +163,7 @@ static STORE: LazyLock<Store> =
 pub async fn get(providers: Option<Vec<String>>, refresh: bool) -> Result<LimitsResponse, String> {
     let ids = resolve_ids(providers)?;
     // Nothing below may touch a credential store before the user agreed.
-    consent::require()?;
+    consent::require(consent::CredentialAccess::CliLogins)?;
     let http = ReqwestHttp::new();
     let env = Env {
         http: &http,

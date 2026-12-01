@@ -108,6 +108,8 @@ pub struct RunActivity {
     pub now_ms: i64,
     #[serde(skip)]
     touched_ms: i64,
+    #[serde(skip)]
+    pending_tool_permissions: std::collections::HashSet<String>,
 }
 
 impl RunActivity {
@@ -134,6 +136,7 @@ impl RunActivity {
             last_warn_at_ms: None,
             now_ms: now,
             touched_ms: now,
+            pending_tool_permissions: std::collections::HashSet::new(),
         }
     }
 
@@ -264,9 +267,11 @@ impl RunActivity {
                 self.event("question", now);
                 self.awaiting_user = true;
             }
-            EngineEvent::QuestionSettled { .. } => {
+            EngineEvent::QuestionSettled { request_id } => {
                 self.event("question_settled", now);
-                self.awaiting_user = false;
+                if !self.pending_tool_permissions.remove(request_id) {
+                    self.awaiting_user = false;
+                }
             }
             EngineEvent::BackgroundTasks { pending } => {
                 self.background_tasks = *pending;
@@ -277,6 +282,7 @@ impl RunActivity {
                 self.retrying = false;
                 self.compacting_since_ms = None;
                 self.awaiting_user = false;
+                self.pending_tool_permissions.clear();
                 self.tools.clear();
             }
             EngineEvent::Error(_) => {
@@ -518,6 +524,16 @@ pub(crate) fn observe(run_id: &str, engine: &str, event: &EngineEvent) {
     with_entry(run_id, engine, now, |entry| entry.apply(event, now));
 }
 
+pub(crate) fn tool_permission_requested(run_id: &str, engine: &str, request_id: &str) {
+    let now = now_ms();
+    with_entry(run_id, engine, now, |entry| {
+        entry.event("question", now);
+        entry
+            .pending_tool_permissions
+            .insert(request_id.to_string());
+    });
+}
+
 /// The run's reader context is gone: nothing will update this entry again.
 pub(crate) fn end(run_id: &str) {
     if let Ok(mut runs) = RUNS.lock() {
@@ -537,6 +553,7 @@ pub(crate) fn snapshot(run_ids: &[String]) -> Vec<RunActivity> {
         .map(|entry| {
             let mut copy = entry.clone();
             copy.now_ms = now;
+            copy.awaiting_user |= !copy.pending_tool_permissions.is_empty();
             copy
         })
         .collect()

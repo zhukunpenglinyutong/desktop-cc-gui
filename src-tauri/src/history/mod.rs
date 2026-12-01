@@ -1,8 +1,10 @@
 mod agy;
 mod codex_titles;
+pub(crate) mod claude_sessions;
 pub(crate) mod discovery;
 pub(crate) mod edit;
 mod extract;
+pub(crate) mod images;
 pub mod reader;
 pub mod scanner;
 pub mod search;
@@ -55,8 +57,11 @@ pub struct Message {
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
-    /// Image attachments on user messages: data URLs (claude/pi/omp) or
-    /// absolute paths (kimi/codex). Empty for every other row.
+    /// Image attachments on user messages: data URLs (claude/pi/omp/opencode)
+    /// or absolute paths (kimi/agy) as parsed. Pages swap data URLs for a
+    /// `ccgui-image:<sha>.<ext>` store reference or `ccgui-image:unavailable`
+    /// (`history::reader`), resolved by `load_session_image`, so a page never
+    /// carries pixel bytes inline. Empty for every other row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
 }

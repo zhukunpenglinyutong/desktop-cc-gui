@@ -19,6 +19,8 @@ import {
 } from "@/features/settings/providers";
 import {
   ENGINE_PREF_KEY,
+  dedupeTabs,
+  persistActiveTab,
   persistTabs,
   readPersistedActive,
   readPersistedTabs,
@@ -56,6 +58,24 @@ import {
   isCompleteJobsRoster,
   type AgentTaskStepState,
 } from "../components/agent-task-steps";
+
+// Match the Windows host paths even when the UI runs in a remote browser.
+function windowsAgyWorkspace(tab: ActiveSession, sessions: SessionMeta[]) {
+  if (tab.engine !== "agy" || !tab.sessionId || !/^[a-z]:[\\/]/i.test(tab.workspacePath)) {
+    return tab.workspacePath;
+  }
+  const indexed = sessions.find(
+    (row) => !row.remote && row.engine === "agy" && row.sessionId === tab.sessionId,
+  );
+  return indexed?.filePath && /^[a-z]:[\\/]/i.test(indexed.workspacePath)
+    ? indexed.workspacePath
+    : tab.workspacePath;
+}
+
+function syncWindowsAgyTab(tab: ActiveSession, sessions: SessionMeta[]): ActiveSession {
+  const workspacePath = windowsAgyWorkspace(tab, sessions);
+  return workspacePath === tab.workspacePath ? tab : { ...tab, workspacePath };
+}
 
 function omitKey(rec: Record<string, boolean>, key: string) {
   const next = { ...rec };
@@ -830,7 +850,9 @@ export function createSessionActions(
       });
       ensureUsableEngine(engines);
       // Restore persisted tabs; drop ones whose workspace/session is gone.
-      const restoredTabs = readPersistedTabs().filter(
+      const savedTabs = readPersistedTabs();
+      const syncedTabs = savedTabs.map((tab) => syncWindowsAgyTab(tab, sessions));
+      const restoredTabs = dedupeTabs(syncedTabs).filter(
         (t) =>
           workspaces.some((w) => w.path === t.workspacePath) &&
           (t.sessionId === null ||
@@ -839,7 +861,8 @@ export function createSessionActions(
             )),
       );
       set({ openTabs: restoredTabs });
-      const persistedActive = readPersistedActive();
+      const savedActive = readPersistedActive();
+      const persistedActive = savedActive && syncWindowsAgyTab(savedActive, sessions);
       const activeTab =
         persistedActive &&
         restoredTabs.some((t) =>
@@ -852,6 +875,9 @@ export function createSessionActions(
         )
           ? persistedActive
           : (restoredTabs[0] ?? null);
+      if (syncedTabs.some((tab, index) => tab !== savedTabs[index])) {
+        persistTabs(restoredTabs, activeTab);
+      }
       // Hydrate the selection inputs (default models / current providers)
       // BEFORE the first activation: the retained session://activated payload
       // reads them via sessionSelection, and nothing re-emits after they
@@ -947,18 +973,22 @@ export function createSessionActions(
             activeProvider: meta.provider ?? current.activeProvider,
           };
         }
-        const openTabs = s.openTabs.filter(
+        const survivingTabs = s.openTabs.filter(
           (tab) =>
             tab.sessionId === null ||
             !archivedSessionKeys[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)],
         );
+        const syncedTabs = survivingTabs.map((tab) => syncWindowsAgyTab(tab, sessions));
+        const openTabs = syncedTabs.some((tab, index) => tab !== survivingTabs[index])
+          ? dedupeTabs(syncedTabs)
+          : survivingTabs;
         const active =
           s.active?.sessionId &&
           archivedSessionKeys[
             sessionKey(s.active.engine, s.active.sessionId, s.active.workspacePath)
           ]
             ? (openTabs[0] ?? null)
-            : s.active;
+            : s.active && syncWindowsAgyTab(s.active, sessions);
         persistTabs(openTabs, active);
         return {
           sessions: visible,
@@ -1016,56 +1046,95 @@ export function createSessionActions(
       ensureUsableEngine(engines);
     },
 
-    selectSession: async (engine, sessionId, workspacePath) => {
+    selectSession: async (engine, sessionId, requestedWorkspace) => {
+      const workspacePath = windowsAgyWorkspace(
+        { engine, sessionId, workspacePath: requestedWorkspace },
+        get().sessions,
+      );
       const key = sessionKey(engine, sessionId, workspacePath);
-      // The session remembers the model it ran, and our own record is the
-      // only place that carries the provider ("agentrouter qunyou/x", while
-      // the engine transcript keeps the bare "x"). Without it a session
-      // reopened here — after a restart, or in another window — showed the
-      // engine default and sent that instead.
-      const remembered = get().sessions.find(
-        (x) => x.engine === engine && x.sessionId === sessionId,
-      )?.model;
-      if (remembered && !get().bySession[key]?.activeModel) {
-        patchSession(set, key, { activeModel: remembered });
-      }
-      // Same for the reasoning level: the picker and the next send follow the
-      // session, so an unset level adopts the one this session last ran.
-      const rememberedEffort = get().sessions.find(
-        (x) => x.engine === engine && x.sessionId === sessionId,
-      )?.effort;
-      if (rememberedEffort && !get().bySession[key]?.activeEffort) {
-        patchSession(set, key, { activeEffort: rememberedEffort });
-      }
-      const rememberedProvider = get().sessions.find(
-        (x) => x.engine === engine && x.sessionId === sessionId,
-      )?.provider;
-      if (rememberedProvider && !get().bySession[key]?.activeProvider) {
-        patchSession(set, key, { activeProvider: rememberedProvider });
-      }
       const syncEngine = engine !== get().activeEngine;
       if (syncEngine) writeStored(ENGINE_PREF_KEY, engine);
+      let shouldDispatchRestored = false;
       set((s) => {
-        // Native sessions read effort from SessionState/database. Strip the
-        // legacy per-tab field so an old localStorage value cannot shadow it.
+        // The session remembers the model/effort/provider it ran, and our own
+        // record is the only place that carries the provider ("agentrouter qunyou/x",
+        // while the engine transcript keeps the bare "x"). Fold any missing
+        // remembered fields, tab activation, unseen clearing, and restored
+        // bookkeeping into ONE store commit so tab switches do not fan out
+        // multiple renders.
+        const meta = s.sessions.find(
+          (x) => x.engine === engine && x.sessionId === sessionId,
+        );
+        const curSession = s.bySession[key];
+        let bySession = s.bySession;
+        if (meta) {
+          const needModel = Boolean(meta.model && !curSession?.activeModel);
+          const needEffort = Boolean(meta.effort && !curSession?.activeEffort);
+          const needProvider = Boolean(meta.provider && !curSession?.activeProvider);
+          if (needModel || needEffort || needProvider) {
+            bySession = {
+              ...s.bySession,
+              [key]: {
+                ...(curSession ?? EMPTY_SESSION),
+                ...(needModel ? { activeModel: meta.model } : {}),
+                ...(needEffort ? { activeEffort: meta.effort } : {}),
+                ...(needProvider ? { activeProvider: meta.provider } : {}),
+              },
+            };
+          }
+        }
+        // Native sessions read effort/provider from SessionState/database.
+        // Strip legacy per-tab fields only when actually present; otherwise
+        // preserve the stored tab & openTabs references so the sidebar and
+        // tab-strip memos skip rebuilding on every switch.
         const stored = s.openTabs.find((t) =>
           sameTab(t, engine, sessionId, workspacePath),
         );
+        const stripLegacy =
+          stored !== undefined &&
+          (stored.effort !== undefined || stored.provider !== undefined);
         const tab: ActiveSession = stored
-          ? { ...stored, effort: undefined, provider: undefined }
+          ? stripLegacy
+            ? { ...stored, effort: undefined, provider: undefined }
+            : stored
           : { engine, sessionId, workspacePath };
-        const openTabs = stored
-          ? s.openTabs.map((t) => (t === stored ? tab : t))
-          : [...s.openTabs, tab];
-        persistTabs(openTabs, tab);
+        const openTabs = !stored
+          ? [...s.openTabs, tab]
+          : stripLegacy
+            ? s.openTabs.map((t) => (t === stored ? tab : t))
+            : s.openTabs;
+        if (openTabs !== s.openTabs) persistTabs(openTabs, tab);
+        else if (s.active !== tab) persistActiveTab(tab);
         const unseen = key in s.unseen ? omitKey(s.unseen, key) : s.unseen;
-        return { openTabs, active: tab, unseen, activeEngine: engine };
+        shouldDispatchRestored = !s.restoredSessionKeys[key];
+        const restoredSessionKeys = shouldDispatchRestored
+          ? { ...s.restoredSessionKeys, [key]: true as const }
+          : s.restoredSessionKeys;
+        if (
+          openTabs === s.openTabs &&
+          s.active === tab &&
+          unseen === s.unseen &&
+          s.activeEngine === engine &&
+          bySession === s.bySession &&
+          restoredSessionKeys === s.restoredSessionKeys
+        ) {
+          return {};
+        }
+        return {
+          openTabs,
+          active: tab,
+          unseen,
+          activeEngine: engine,
+          ...(bySession !== s.bySession ? { bySession } : {}),
+          ...(restoredSessionKeys !== s.restoredSessionKeys
+            ? { restoredSessionKeys }
+            : {}),
+        };
       });
       // A selection restores the session whether or not its messages are
       // already cached (e.g. reopened after a tab close): the hook fires once
       // per frontend lifetime, before any load.
-      if (!get().restoredSessionKeys[key]) {
-        set((s) => ({ restoredSessionKeys: { ...s.restoredSessionKeys, [key]: true } }));
+      if (shouldDispatchRestored) {
         dispatchSessionRestored({ ...sessionLifecycleBase(get, { engine, sessionId, workspacePath }), sessionId });
       }
       emitSessionActivated(
@@ -1097,7 +1166,7 @@ export function createSessionActions(
           // Live "usage" events only cover fresh turns; a resumed session
           // adopts the newest usage snapshot carried by its history.
           usage:
-            [...page.messages].reverse().find((m) => m.usage)?.usage ?? null,
+            [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null,
         });
         armStatusRetry(key);
         // 历史页应用后再并入计划卡片(按 planId+revision 去重;活跃等待点
@@ -1147,12 +1216,14 @@ export function createSessionActions(
         let remaining = Math.max(100, snapshot.messages.length);
         let before: number | null = null;
         let subagentHistory = snapshot.subagentHistory;
+        let latestUsage: unknown = null;
         const pages = [];
         do {
           const page = await loadHistoryPage(engine, sessionId, workspacePath, Math.min(500, remaining), before, session, pages.length === 0);
           if (!unchanged()) return;
           markTranscriptRows(page.messages);
           markTranscriptRows(page.subagentHistory);
+          if (pages.length === 0) latestUsage = page.latestUsage ?? null;
           pages.push(page.messages);
           remaining -= page.messages.length;
           before = page.nextBefore;
@@ -1164,7 +1235,7 @@ export function createSessionActions(
         if (!unchanged()) return;
         const reviews = plans ?? snapshot.messages.flatMap((message) => message.planReview ? [message.planReview] : []);
         messages = mergePlanReviewHistory(messages, reviews) ?? messages;
-        let usage: unknown = null;
+        let usage: unknown = latestUsage;
         for (let index = messages.length - 1; index >= 0; index--) {
           if (messages[index].usage) {
             usage = messages[index].usage;

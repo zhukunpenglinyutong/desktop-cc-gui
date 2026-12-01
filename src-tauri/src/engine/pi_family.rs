@@ -1086,10 +1086,17 @@ fn parse_pi_family_line_with_sidecar(
         }
         "tool_execution_end" => {
             let name = value.get("toolName").and_then(Value::as_str).unwrap_or("");
-            let result = value.get("result");
+            // pi 只在事件顶层报告 isError（omp 在 result 里也带一份）；并进
+            // result，前端才能把失败的编辑与成功区分开（不误报 file-changed）。
+            let mut result = value.get("result").cloned();
+            if value.get("isError").and_then(Value::as_bool) == Some(true) {
+                if let Some(Value::Object(fields)) = result.as_mut() {
+                    fields.entry("isError").or_insert(Value::Bool(true));
+                }
+            }
             out.push(super::tool_result_patch_with_id(
                 name,
-                result,
+                result.as_ref(),
                 value.get("toolCallId").and_then(Value::as_str),
             ));
         }
@@ -2302,6 +2309,48 @@ mod tests {
             }
             _ => panic!("expected tool result"),
         }
+    }
+
+    /// pi 1.3.0 failed edit, verbatim shape: isError only at the event top
+    /// level. It must reach the frontend inside `result`, or the failed edit
+    /// is indistinguishable from success.
+    #[test]
+    fn tool_execution_end_folds_top_level_is_error_into_result() {
+        let parse = |line: serde_json::Value| {
+            let mut out = Vec::new();
+            parse_pi_family_line(&line.to_string(), &mut out);
+            match out.into_iter().next() {
+                Some(EngineEvent::Message { result, .. }) => result,
+                _ => panic!("expected tool result"),
+            }
+        };
+        let failed = parse(serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_fail",
+            "toolName": "edit",
+            "result": { "content": [{ "type": "text", "text": "Could not find the exact text in a.txt." }], "details": {} },
+            "isError": true
+        }));
+        assert_eq!(
+            failed.as_ref().and_then(|r| r.get("isError")),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            failed.as_ref().and_then(|r| r.get("details")),
+            Some(&serde_json::json!({}))
+        );
+
+        let succeeded = parse(serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_ok",
+            "toolName": "edit",
+            "result": { "content": [], "details": { "diff": "-1 hello\n+1 hi" } },
+            "isError": false
+        }));
+        assert_eq!(
+            succeeded,
+            Some(serde_json::json!({ "content": [], "details": { "diff": "-1 hello\n+1 hi" } }))
+        );
     }
 
     #[test]

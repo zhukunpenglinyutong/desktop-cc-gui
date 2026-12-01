@@ -12,8 +12,8 @@ use super::{parse_json, McpConfigEntry, McpConfigSection, McpSourceError, McpSou
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-mod read;
-mod write;
+pub(crate) mod read;
+pub(crate) mod write;
 
 pub(super) use read::{probe_target_from_json, probe_target_from_toml};
 pub(super) use write::write_enabled;
@@ -29,6 +29,17 @@ pub(super) const SOURCE_CLAUDE_LOCAL: &str = "claude_local";
 pub(super) const SOURCE_CLAUDE_PROJECT: &str = "claude_project";
 pub(super) const SOURCE_CODEX_USER: &str = "codex_user";
 pub(super) const SOURCE_CODEX_PROJECT: &str = "codex_project";
+pub(super) const SOURCE_OMP_USER: &str = "omp_user";
+pub(super) const SOURCE_OMP_PROJECT: &str = "omp_project";
+
+pub(super) fn entry_name_for_source<'a>(source: &str, name: &'a str) -> &'a str {
+    match source {
+        SOURCE_CODEX_USER | SOURCE_CODEX_PROJECT | SOURCE_CLAUDE_USER | SOURCE_CLAUDE_LOCAL
+        | SOURCE_CLAUDE_PROJECT | SOURCE_OMP_USER | SOURCE_OMP_PROJECT | "opencode_user"
+        | "opencode_project" | "grok_user" => name,
+        _ => name.trim(),
+    }
+}
 
 /// 只读原因码：UI 按 `mcp.readonlyReason.<code>` 本地化。
 pub(super) const REASON_UNVERIFIED_WRITE: &str = "unverified_write";
@@ -43,34 +54,34 @@ pub(super) const REASON_NEEDS_WORKSPACE: &str = "needs_workspace";
 pub(super) const REASON_OMP_SERVER_LIST: &str = "omp_server_list";
 
 /// 一个配置来源：条目标识前缀、引擎、作用域与写入能力。
-pub(super) struct SourceSpec {
-    pub id: &'static str,
-    pub engine: &'static str,
-    pub scope: &'static str,
-    pub writable: bool,
+pub(crate) struct SourceSpec {
+    pub(crate) id: &'static str,
+    pub(crate) engine: &'static str,
+    pub(crate) scope: &'static str,
+    pub(crate) writable: bool,
     /// 旧来源的说明文案（保留原样，不翻译）。
-    pub readonly_reason: Option<&'static str>,
+    pub(crate) readonly_reason: Option<&'static str>,
     /// 新来源的原因码（UI 本地化）。
-    pub readonly_reason_code: Option<&'static str>,
+    pub(crate) readonly_reason_code: Option<&'static str>,
 }
 
 /// 服务器表里的字段名（不同 CLI 的写法差异都收在这里；`*_alt` 是同一含义
 /// 的第二个键名，先看 `x` 再看 `x_alt`）。
 #[derive(Clone, Copy)]
-pub(super) struct Fields {
-    pub(super) command: &'static str,
-    pub(super) args: &'static str,
-    pub(super) env: &'static str,
-    pub(super) cwd: &'static str,
-    pub(super) url: &'static str,
-    pub(super) url_alt: &'static str,
-    pub(super) headers: &'static str,
-    pub(super) transport: &'static str,
-    pub(super) transport_alt: &'static str,
+pub(crate) struct Fields {
+    pub(crate) command: &'static str,
+    pub(crate) args: &'static str,
+    pub(crate) env: &'static str,
+    pub(crate) cwd: &'static str,
+    pub(crate) url: &'static str,
+    pub(crate) url_alt: &'static str,
+    pub(crate) headers: &'static str,
+    pub(crate) transport: &'static str,
+    pub(crate) transport_alt: &'static str,
 }
 
 /// Claude 形状：`command` 字符串 + `args` 数组。
-pub(super) const CLAUDE_FIELDS: Fields = Fields {
+pub(crate) const CLAUDE_FIELDS: Fields = Fields {
     command: "command",
     args: "args",
     env: "env",
@@ -80,6 +91,14 @@ pub(super) const CLAUDE_FIELDS: Fields = Fields {
     headers: "headers",
     transport: "type",
     transport_alt: "",
+};
+/// Codex：服务器表没有 `type`（有 `command` 即 stdio，有 `url` 即 streamable
+/// HTTP），静态请求头叫 `http_headers`。`env_http_headers` / `bearer_token_env_var`
+/// 不在表单管理范围内，更新时原样保留。
+pub(crate) const CODEX_FIELDS: Fields = Fields {
+    headers: "http_headers",
+    transport: "",
+    ..CLAUDE_FIELDS
 };
 /// Kimi CLI：传输方式键叫 `transport`（`type` 也兼容）。
 pub(super) const KIMI_FIELDS: Fields = Fields {
@@ -108,24 +127,24 @@ pub(super) const OPENCODE_FIELDS: Fields = Fields {
 
 /// 原生启停语义：`enabled` 缺省 true；`disabled` 缺省 false。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Toggle {
+pub(crate) enum Toggle {
     Enabled,
     Disabled,
 }
 
-struct Source {
-    id: &'static str,
-    engine: &'static str,
-    scope: &'static str,
+pub(crate) struct Source {
+    pub(crate) id: &'static str,
+    pub(crate) engine: &'static str,
+    pub(crate) scope: &'static str,
     /// json | toml | yaml
-    format: &'static str,
-    servers_key: &'static str,
-    fields: Fields,
+    pub(crate) format: &'static str,
+    pub(crate) servers_key: &'static str,
+    pub(crate) fields: Fields,
     /// `command` 是数组（opencode local 形式）。
-    command_is_array: bool,
-    toggle: Option<Toggle>,
-    writable: bool,
-    readonly_reason_code: &'static str,
+    pub(crate) command_is_array: bool,
+    pub(crate) toggle: Option<Toggle>,
+    pub(crate) writable: bool,
+    pub(crate) readonly_reason_code: &'static str,
 }
 
 macro_rules! json_source {
@@ -146,7 +165,7 @@ macro_rules! json_source {
 }
 
 /// 新来源表。`paths()` 负责把每个来源解析成候选文件（第一个存在的生效）。
-const SOURCES: &[Source] = &[
+pub(crate) const SOURCES: &[Source] = &[
     Source {
         id: "kimi_user",
         engine: "kimi",
@@ -377,7 +396,7 @@ const SOURCES: &[Source] = &[
 const DSH_MCP_PLUGIN: &str = "@deepseek-ai/dsh-mcp-client";
 
 /// 全部来源（Claude / Codex 的特殊来源 + 声明表）。
-pub(super) fn source_spec(id: &str) -> Option<SourceSpec> {
+pub(crate) fn source_spec(id: &str) -> Option<SourceSpec> {
     match id {
         SOURCE_CLAUDE_USER => Some(SourceSpec {
             id: SOURCE_CLAUDE_USER,
@@ -467,11 +486,7 @@ pub(super) fn engine_source_infos(engine: &str, workspace: Option<&str>) -> Vec<
             // 展示实际生效的候选（第一个存在的），否则第一个预期位置。
             let path = first_existing(candidates.clone())
                 .or_else(|| candidates.into_iter().next())?;
-            Some(McpSourceInfo {
-                source: source.id.to_string(),
-                exists: path.is_file(),
-                path: path.to_string_lossy().into_owned(),
-            })
+            Some(super::crud::source_info(source.id, &path, workspace))
         })
         .collect()
 }
@@ -497,14 +512,51 @@ fn kimi_home() -> PathBuf {
 fn grok_home() -> PathBuf {
     crate::engine::engine_home(Some("GROK_HOME"), ".grok")
 }
+fn omp_profile_name() -> Option<String> {
+    let selected = std::env::var("OMP_PROFILE")
+        .or_else(|_| std::env::var("PI_PROFILE"))
+        .ok()?;
+    let name = selected.trim();
+    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let valid_name = name != "default"
+        && !name.ends_with('.')
+        && name.len() <= 64
+        && name.bytes().next().is_some_and(alphanumeric)
+        && name.bytes().all(|byte| alphanumeric(byte) || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid_name {
+        return None;
+    }
+    let stem = name.split('.').next()?;
+    let reserved = matches!(stem, "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    (!reserved).then(|| name.to_owned())
+}
+
 /// OMP 的 agent 目录（用户级 mcp.json 就在其下）。
-fn omp_agent_dir() -> PathBuf {
-    for key in ["OMP_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"] {
-        if let Some(dir) = std::env::var_os(key).filter(|value| !value.is_empty()) {
-            return PathBuf::from(dir);
+fn omp_agent_dir() -> Option<PathBuf> {
+    let profile = omp_profile_name();
+    if profile.is_none() {
+        for key in ["PI_CODING_AGENT_DIR", "OMP_CODING_AGENT_DIR"] {
+            if let Some(dir) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+                return Some(PathBuf::from(dir));
+            }
         }
     }
-    crate::engine::engine_home(None, ".omp").join("agent")
+    let config = std::env::var_os("PI_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(".omp"), PathBuf::from);
+    if config.has_root()
+        || matches!(config.components().next(), Some(std::path::Component::Prefix(_)))
+    {
+        return None;
+    }
+    let root = crate::paths::home_dir().join(config);
+    Some(match profile {
+        Some(profile) => root.join("profiles").join(profile).join("agent"),
+        None => root.join("agent"),
+    })
 }
 fn opencode_home() -> PathBuf {
     crate::engine::engine_home(Some("XDG_CONFIG_HOME"), ".config").join("opencode")
@@ -528,7 +580,7 @@ fn join_all(home: PathBuf, names: &[&str]) -> Vec<PathBuf> {
 }
 
 /// 一个来源的候选文件（按优先级；读取时取第一个存在的）。
-fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf> {
+pub(super) fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf> {
     let workspace_path = workspace.map(PathBuf::from);
     match id {
         "kimi_user" => vec![kimi_home().join("mcp.json")],
@@ -548,8 +600,11 @@ fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf> {
         "grok_project" => workspace_path
             .map(|path| vec![path.join(".grok").join("config.toml")])
             .unwrap_or_default(),
-        "omp_user" => vec![omp_agent_dir().join("mcp.json")],
-        "omp_project" => workspace_path
+        SOURCE_OMP_USER => omp_agent_dir()
+            .into_iter()
+            .map(|dir| dir.join("mcp.json"))
+            .collect(),
+        SOURCE_OMP_PROJECT => workspace_path
             .map(|path| vec![path.join(".omp").join("mcp.json")])
             .unwrap_or_default(),
         "opencode_user" => join_all(opencode_home(), &["opencode.json", "opencode.jsonc"]),
