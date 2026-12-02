@@ -19,6 +19,7 @@ import {
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { openSessionBeside, sessionFromThreadId } from "@/features/chat/split/store";
+import { claudeResumeCommand } from "@/features/chat/claude-resume-command";
 import { isWeb } from "@/lib/platform";
 
 export interface ThreadMenuState {
@@ -80,6 +81,15 @@ function buildHostSections({
     });
   }
   if (onThreadAction && !isDraft) {
+    const target = parseThreadTarget(threadId);
+    if (target && claudeResumeCommand(target.engine, target.sessionId)) {
+      actions.push({
+        id: "copy-claude-resume",
+        label: t("chat.copyClaudeResume"),
+        icon: <Copy className="size-4" aria-hidden />,
+        onSelect: () => onThreadAction(threadId, "copyClaudeResume"),
+      });
+    }
     actions.push({
       id: "copy-path",
       label: t("chat.copySessionPath"),

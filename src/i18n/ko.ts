@@ -187,6 +187,8 @@ export const ko: Messages = {
     confirmDeleteClaudeSession: "이 Claude 세션을 삭제할까요? 원본 대화, 하위 에이전트 파일 및 도구 결과 디렉터리가 영구 삭제됩니다. 먼저 이 세션을 사용하는 외부 CLI를 중지하세요.",
     renameSessionMissing: "세션이 아직 색인되지 않았거나 삭제되어 이름을 저장하지 못했습니다. 세션 목록을 새로 고친 후 다시 시도하세요.",
     copySessionId: "ID 복사",
+    copyClaudeResume: "Claude 세션 이어가기 명령 복사",
+    copyClaudeResumeFailed: "Claude 세션 이어가기 명령을 복사하지 못했습니다",
     copySessionPath: "파일 경로 복사",
     revealSessionFile: "파일 위치 열기",
     editSession: "세션 편집",

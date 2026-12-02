@@ -195,6 +195,8 @@ export const en: Messages = {
     confirmDeleteClaudeSession: "Delete this Claude session? Its native transcript, subagent files, and tool-result directory will be permanently deleted. Stop any external CLI using this session first.",
     renameSessionMissing: "The session has not been indexed or has been removed. The name was not saved. Refresh the session list and try again.",
     copySessionId: "Copy ID",
+    copyClaudeResume: "Copy Claude resume command",
+    copyClaudeResumeFailed: "Could not copy the Claude resume command",
     copySessionPath: "Copy file path",
     revealSessionFile: "Open file location",
     editSession: "Edit session",
