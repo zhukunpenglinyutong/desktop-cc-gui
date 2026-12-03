@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     // The bin-path / custom-models rows read AppSettings on mount.
-    getAppSettings: () => Promise.resolve({ customModels: {} }),
+    getAppSettings: vi.fn(async () => ({ customModels: {} })),
+    updateAppSettings: vi.fn(async () => {}),
   },
 }));
 // The auth section owns its own ipc state; CliConfigBody only places it.
@@ -15,6 +16,8 @@ vi.mock("./PiFamilyAuthSection", () => ({
 
 import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 import i18n from "@/lib/i18n";
+import { ipc, type AppSettings } from "@/lib/ipc";
+import { CliEngineSettingsCard } from "./CliEngineSettingsCard";
 import { CliConfigBody } from "./CliConfigBody";
 import type { CliConfigState } from "./useCliConfig";
 
@@ -179,5 +182,115 @@ describe("CliEngineSettingsCard official edit entry", () => {
     expect(container.textContent).not.toContain(
       i18n.t("settings.cliCustomHome", { name: CLI_DISPLAY_NAMES.codex }),
     );
+  });
+});
+
+describe("workspace extension switches", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let saved: AppSettings;
+
+  beforeEach(() => {
+    saved = { customModels: {}, theme: "dark" } as AppSettings;
+    vi.mocked(ipc.getAppSettings).mockReset().mockImplementation(async () => ({ ...saved }));
+    vi.mocked(ipc.updateAppSettings).mockReset().mockImplementation(async (settings) => { saved = settings; });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  async function render(over: Partial<CliConfigState> = {}) {
+    await act(async () => root.render(<CliEngineSettingsCard cli={makeCli(over)} onEditOfficial={() => {}} />));
+  }
+
+  function toggle() {
+    return container.querySelector<HTMLInputElement>('[data-setting-anchor="cliWorkspaceExtensions"] input[role="switch"]')!;
+  }
+
+  it.each([
+    ["pi", "piWorkspaceExtensions", "ompWorkspaceExtensions"],
+    ["omp", "ompWorkspaceExtensions", "piWorkspaceExtensions"],
+  ] as const)("%s persists independently, preserves fresh settings and restores on remount", async (engine, field, other) => {
+    await render({ engine });
+    expect(toggle().checked).toBe(false);
+    // Another setting changed after this page loaded; do not overwrite it.
+    saved = { ...saved, theme: "light", [other]: true };
+    await act(async () => toggle().click());
+    expect(toggle().checked).toBe(true);
+    expect(saved).toMatchObject({ [field]: true, [other]: true, theme: "light" });
+    await act(async () => root.render(null));
+    await render({ engine });
+    expect(toggle().checked).toBe(true);
+    await act(async () => toggle().click());
+    expect(saved).toMatchObject({ [field]: false, [other]: true, theme: "light" });
+    expect(toggle().checked).toBe(false);
+  });
+
+  it("disables pending saves and restores the saved state after an error", async () => {
+    const { promise, reject: rejectSave } = Promise.withResolvers<void>();
+    vi.mocked(ipc.updateAppSettings).mockReturnValueOnce(promise);
+    await render();
+    await act(async () => toggle().click());
+    expect(toggle().disabled).toBe(true);
+    expect(toggle().checked).toBe(false);
+    await act(async () => rejectSave(new Error("Settings are read-only")));
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().checked).toBe(false);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Settings are read-only");
+    await act(async () => toggle().click());
+    expect(toggle().checked).toBe(true);
+    expect(saved.piWorkspaceExtensions).toBe(true);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("cannot toggle before settings have loaded", async () => {
+    const { promise, resolve: finishLoad } = Promise.withResolvers<AppSettings>();
+    vi.mocked(ipc.getAppSettings).mockReturnValue(promise);
+    await render();
+    expect(toggle().disabled).toBe(true);
+    await act(async () => toggle().click());
+    expect(ipc.updateAppSettings).not.toHaveBeenCalled();
+    await act(async () => finishLoad({ ...saved, piWorkspaceExtensions: true }));
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().checked).toBe(true);
+  });
+
+  it("reports an initial settings read error instead of silently offering an unchecked switch", async () => {
+    vi.mocked(ipc.getAppSettings).mockRejectedValue(new Error("Settings unavailable"));
+    await render();
+    expect(toggle().disabled).toBe(true);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Settings unavailable");
+    expect(ipc.updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it.each([{ enabled: false }, { busy: true }])("blocks keyboard or pointer changes when the CLI is unavailable: %j", async (over) => {
+    await render(over);
+    expect(toggle().disabled).toBe(true);
+    await act(async () => toggle().click());
+    expect(ipc.updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it("does not transfer a pending Pi save or error to the OMP tab", async () => {
+    const { promise, reject: rejectSave } = Promise.withResolvers<void>();
+    vi.mocked(ipc.updateAppSettings).mockReturnValueOnce(promise);
+    await render({ engine: "pi" });
+    await act(async () => toggle().click());
+    await render({ engine: "omp" });
+    expect(toggle().disabled).toBe(false);
+    await act(async () => rejectSave(new Error("Late Pi failure")));
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => toggle().click());
+    expect(saved.ompWorkspaceExtensions).toBe(true);
+    expect(saved.piWorkspaceExtensions).toBeUndefined();
+  });
+
+  it("does not offer the extension switch for unrelated engines", async () => {
+    await render({ engine: "claude" });
+    expect(toggle()).toBeNull();
   });
 });
