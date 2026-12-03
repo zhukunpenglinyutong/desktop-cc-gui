@@ -2,6 +2,7 @@ import { act, useMemo } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
+import { copyText } from "@/lib/clipboard";
 import type { AiChatRepo } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { ipc, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { useBrowserStore } from "@/features/browser/store";
@@ -15,6 +16,8 @@ import { UNBOUND_DRAFT_KEY } from "./store/persistence";
 import { sessionFileLocation, useChatSidebar } from "./use-chat-sidebar";
 // 命名空间导入：vi.mocked 必须走属性访问，命名导入会抛错。
 import * as platform from "@/lib/platform";
+
+vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(async () => true) }));
 
 vi.mock("@/lib/ipc", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc")>()),
@@ -594,14 +597,18 @@ describe("首启草稿迁移", () => {
   });
 });
 
-describe("会话右键：复制文件路径 / 打开文件路径", () => {
+describe("会话右键：终端续接与文件定位", () => {
+  const CLAUDE: SessionMeta = { ...SESSION, engine: "claude", sessionId: "12345678-abcd-4000-9000-123456789abc" };
+  const UNSAFE: SessionMeta = { ...CLAUDE, sessionId: CLAUDE.sessionId + "\n" };
+  const CODEX_UUID: SessionMeta = { ...SESSION, sessionId: "019a0000-0000-7000-8000-000000000001" };
   const OPENCODE: SessionMeta = { ...SESSION, engine: "opencode", sessionId: "ses_1", filePath: "/data/opencode.db\u001fses_1" };
   const REMOTE: SessionMeta = { ...SESSION, sessionId: "r-1", remote: true, remotePath: "/home/u/.codex/r-1.jsonl" };
   let handle: ReturnType<typeof useChatSidebar>;
 
   function MapHarness() {
+    const sessions = [SESSION, OPENCODE, REMOTE, CLAUDE, UNSAFE, CODEX_UUID];
     handle = useChatSidebar({
-      sessionById: new Map([["codex/s-1", SESSION], ["opencode/ses_1", OPENCODE], ["codex/r-1", REMOTE]]),
+      sessionById: new Map(sessions.map((session) => [`${session.engine}/${session.sessionId}`, session])),
       threadStreaming: [],
       threadRetrying: [],
       collapseSidebarOnMobile: () => {},
@@ -623,6 +630,22 @@ describe("会话右键：复制文件路径 / 打开文件路径", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+  });
+
+  it("复制原生 UUID 的续接命令并反馈失败，拒绝其他引擎和非法 ID", async () => {
+    vi.mocked(copyText).mockClear().mockResolvedValueOnce(false);
+    await act(async () => handle.handleThreadAction(`codex/${CODEX_UUID.sessionId}`, "copyClaudeResume"));
+    await act(async () => handle.handleThreadAction(`claude/${UNSAFE.sessionId}`, "copyClaudeResume"));
+    expect(copyText).not.toHaveBeenCalled();
+
+    await act(async () => handle.handleThreadAction(`claude/${CLAUDE.sessionId}`, "copyClaudeResume"));
+    expect(copyText).toHaveBeenCalledExactlyOnceWith(`claude --resume ${CLAUDE.sessionId}`);
+    expect(useChatStore.getState().actionError).toBe(i18n.t("chat.copyClaudeResumeFailed"));
+
+    await act(async () => useChatStore.setState({ actionError: null }));
+    await act(async () => handle.handleThreadAction(`claude/${CLAUDE.sessionId}`, "copyClaudeResume"));
+    expect(copyText).toHaveBeenCalledTimes(2);
+    expect(useChatStore.getState().actionError).toBeNull();
   });
 
   it("本地给原文件路径，OpenCode 数据库会话给真实 db 文件，远端给环境内路径", () => {

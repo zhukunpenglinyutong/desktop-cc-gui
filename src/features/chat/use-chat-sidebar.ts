@@ -14,6 +14,7 @@ import { ipc, worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc
 import { isWeb, pickDirectories } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
 import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups } from "./store";
+import { claudeResumeCommand } from "./claude-resume-command";
 import { dismissCenterSurfaces } from "./center-surfaces";
 import { focusComposerWhenVisible } from "./focus-composer";
 import { relativeTime } from "./time";
@@ -295,6 +296,13 @@ export function useChatSidebar({
           void pinSession(session.engine, session.sessionId, !session.pinned);
         } else if (action === "rename") {
           setDialog({ kind: "rename", session });
+        } else if (action === "copyClaudeResume") {
+          const command = claudeResumeCommand(session.engine, session.sessionId);
+          if (command) {
+            void copyText(command).then((copied) => {
+              if (!copied) useChatStore.setState({ actionError: t("chat.copyClaudeResumeFailed") });
+            });
+          }
         } else if (action === "copyPath") {
           void copyText(sessionFileLocation(session));
         } else if (action === "reveal") {
