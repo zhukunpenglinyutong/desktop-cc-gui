@@ -61,6 +61,14 @@ pub struct AppSettings {
     /// Per-app OMP OpenAI tier override; None preserves native CLI settings.
     #[serde(default)]
     pub omp_openai_service_tier: Option<String>,
+    /// Approve project-local `.pi` resources for this Pi launch (`--approve`).
+    /// Off preserves the CLI's native trust decision; no trust file is changed.
+    #[serde(default)]
+    pub pi_workspace_extensions: bool,
+    /// Load project-local `.pi/extensions` when launching OMP CLI
+    /// (`-e <workspace>/.pi/extensions`). Off by default for untrusted repos.
+    #[serde(default)]
+    pub omp_workspace_extensions: bool,
     /// Per-app Codex Fast override (`service_tier`); None preserves ~/.codex.
     #[serde(default)]
     pub codex_service_tier: Option<String>,
@@ -422,6 +430,8 @@ impl Default for AppSettings {
             custom_models: HashMap::new(),
             default_efforts,
             omp_openai_service_tier: None,
+            pi_workspace_extensions: false,
+            omp_workspace_extensions: false,
             codex_service_tier: None,
             codex_home: None,
             sidebar_thread_limit: default_sidebar_thread_limit(),
@@ -1189,6 +1199,31 @@ mod tests {
         let decoded: AppSettings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(decoded.workspace_default_engines, settings.workspace_default_engines);
+    }
+
+    #[test]
+    fn workspace_extensions_default_off_and_persist_independently() {
+        for settings in [AppSettings::default(), serde_json::from_str("{}").unwrap()] {
+            assert!(!settings.pi_workspace_extensions);
+            assert!(!settings.omp_workspace_extensions);
+        }
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        for (pi, omp) in [(true, false), (false, true), (true, true), (false, false)] {
+            let mut settings = AppSettings {
+                pi_workspace_extensions: pi,
+                omp_workspace_extensions: omp,
+                ..AppSettings::default()
+            };
+            persist_settings_to(&mut settings, &path).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let json: Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(json["piWorkspaceExtensions"], pi);
+            assert_eq!(json["ompWorkspaceExtensions"], omp);
+            let restored: AppSettings = serde_json::from_str(&saved).unwrap();
+            assert_eq!(restored.pi_workspace_extensions, pi);
+            assert_eq!(restored.omp_workspace_extensions, omp);
+        }
     }
 
     /// Rewriting another CLI's credential file (auth.json, ~/.claude.json)

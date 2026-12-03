@@ -1222,6 +1222,15 @@ export const zh = {
     cliCustomModelsPlaceholder: "模型 ID，例如 claude-sonnet-4-5",
     cliCustomModelsAdd: "添加",
     cliCustomModelsDup: "该模型已存在",
+    cliWorkspaceExtensions: "加载工作区 .pi 扩展",
+    cliWorkspaceExtensionsDesc: {
+      pi: "全局开关 · 下一次发送时信任并加载工作区 .pi 扩展与配置",
+      omp: "全局开关 · 下一次发送时加载工作区 .pi/extensions 扩展",
+    },
+    cliWorkspaceExtensionsTip: {
+      pi: "默认关闭。开启后，对本机非只读、非无工具回合传入 --approve，允许执行工作区代码；请仅在所有使用的工作区均可信时开启。关闭只是不再传入此参数，仍遵循 CLI 原生信任，不修改 trust.json。开启时不支持 WSL 工作区。",
+      omp: "默认关闭。开启后，对本机非受限回合通过 --extension 挂载存在的 .pi/extensions 目录，允许执行其中的代码；请仅在所有使用的工作区均可信时开启。关闭不影响原生 .omp 发现。开启时不支持 WSL 工作区。",
+    },
     cliEngineSection: "引擎设置",
     cliEnableTitle: "启用 {{name}}",
     cliEnableDesc:

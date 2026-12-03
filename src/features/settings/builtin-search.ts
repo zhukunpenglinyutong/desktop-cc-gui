@@ -318,6 +318,9 @@ function cliPageEntries(engine: EngineId): SettingsSearchEntry[] {
     rows.push({ anchor: "cliBinPath", labelKey: "settings.cliCustomPath" });
   }
   rows.push({ anchor: "cliCustomModels", labelKey: "settings.cliCustomModels" });
+  if (engine === "pi" || engine === "omp") {
+    rows.push({ anchor: "cliWorkspaceExtensions", labelKey: "settings.cliWorkspaceExtensions" });
+  }
   if (engine === "dsh") {
     rows.push({ anchor: "dshHost", labelKey: "settings.dshLocalHost" });
     rows.push({

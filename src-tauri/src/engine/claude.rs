@@ -2362,6 +2362,7 @@ mod tests {
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         };
         let built = engine.build_command(&request, "claude").unwrap();
         let args: Vec<String> = built
@@ -2415,6 +2416,7 @@ mod tests {
             memory_bot: None,
             allowed_tools: Some(vec!["Read".into(), "Grep".into()]),
             no_tools: false,
+            workspace_extensions: false,
         };
         let built = engine.build_command(&request, "claude").unwrap();
         let args: Vec<String> = built

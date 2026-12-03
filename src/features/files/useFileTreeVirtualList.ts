@@ -63,13 +63,14 @@ export function useFileTreeVirtualList() {
 
   const parentRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({
-    count: visible.length,
+    // visible[0] is the fixed root header, outside this scroll element.
+    count: Math.max(0, visible.length - 1),
     getScrollElement: () => parentRef.current,
     estimateSize: () => 28,
     overscan: 10,
     // Rows are recreated on every store update; key measurements by path so
     // expand/collapse/refresh never reassigns a cached size to the wrong row.
-    getItemKey: (index) => visible[index]?.path ?? index,
+    getItemKey: (index) => visible[index + 1]?.path ?? index,
     // ChatPage keeps this panel mounted under `display: none` while the
     // changes tab is active, and ResizeObserver then reports every rendered
     // row as 0px tall. virtual-core has no zero-size guard: accepting those
