@@ -314,6 +314,7 @@ it("opens the thread context menu on right-click and dispatches its entries", as
 
   await rightClick(threadRow("整理发布脚本"));
   menu = openMenu();
+  expect(menuItem(menu, "chat.copyClaudeResume").title).toBe("chat.copyClaudeResumeHint");
   await act(async () => menuItem(menu, "chat.copyClaudeResume").click());
   expect(onThreadAction).toHaveBeenCalledWith(thread.id, "copyClaudeResume");
 
@@ -335,7 +336,9 @@ it("opens the thread context menu on right-click and dispatches its entries", as
 
 it("「打开文件路径」只在桌面端出现：web 访问会在宿主机上开文件管理器", async () => {
   const onThreadAction = vi.fn();
-  const repos = [{ id: "a", label: "a", defaultOpen: true, threads: [{ id: "codex/s-1", label: "定位会话", time: "1m" }] }];
+  // Codex IDs are UUIDs too, so only the engine check can hide the Claude command.
+  const codexId = "codex/019a0000-0000-7000-8000-000000000001";
+  const repos = [{ id: "a", label: "a", defaultOpen: true, threads: [{ id: codexId, label: "定位会话", time: "1m" }] }];
   await act(async () => root.render(<AiChatSidebar repos={repos} onThreadAction={onThreadAction} />));
   await rightClick(threadRow("定位会话"));
   expect(openMenu().textContent).not.toContain("chat.copyClaudeResume");
@@ -347,7 +350,7 @@ it("「打开文件路径」只在桌面端出现：web 访问会在宿主机上
   try {
     await rightClick(threadRow("定位会话"));
     await act(async () => menuItem(openMenu(), "chat.revealSessionFile").click());
-    expect(onThreadAction).toHaveBeenCalledWith("codex/s-1", "reveal");
+    expect(onThreadAction).toHaveBeenCalledWith(codexId, "reveal");
   } finally {
     platform.isWeb = true;
   }

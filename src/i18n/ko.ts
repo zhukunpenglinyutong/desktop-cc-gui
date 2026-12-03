@@ -189,6 +189,7 @@ export const ko: Messages = {
     copySessionId: "ID 복사",
     copyClaudeResume: "Claude 세션 이어가기 명령 복사",
     copyClaudeResumeFailed: "Claude 세션 이어가기 명령을 복사하지 못했습니다",
+    copyClaudeResumeHint: "이 세션의 작업 공간 폴더에서 실행하세요. 다른 폴더에서도 대화는 열리지만 Claude는 현재 폴더에서 파일을 읽고 씁니다",
     copySessionPath: "파일 경로 복사",
     revealSessionFile: "파일 위치 열기",
     editSession: "세션 편집",

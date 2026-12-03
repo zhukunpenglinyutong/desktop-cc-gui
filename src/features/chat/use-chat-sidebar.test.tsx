@@ -600,12 +600,13 @@ describe("首启草稿迁移", () => {
 describe("会话右键：终端续接与文件定位", () => {
   const CLAUDE: SessionMeta = { ...SESSION, engine: "claude", sessionId: "12345678-abcd-4000-9000-123456789abc" };
   const UNSAFE: SessionMeta = { ...CLAUDE, sessionId: CLAUDE.sessionId + "\n" };
+  const CODEX_UUID: SessionMeta = { ...SESSION, sessionId: "019a0000-0000-7000-8000-000000000001" };
   const OPENCODE: SessionMeta = { ...SESSION, engine: "opencode", sessionId: "ses_1", filePath: "/data/opencode.db\u001fses_1" };
   const REMOTE: SessionMeta = { ...SESSION, sessionId: "r-1", remote: true, remotePath: "/home/u/.codex/r-1.jsonl" };
   let handle: ReturnType<typeof useChatSidebar>;
 
   function MapHarness() {
-    const sessions = [SESSION, OPENCODE, REMOTE, CLAUDE, UNSAFE];
+    const sessions = [SESSION, OPENCODE, REMOTE, CLAUDE, UNSAFE, CODEX_UUID];
     handle = useChatSidebar({
       sessionById: new Map(sessions.map((session) => [`${session.engine}/${session.sessionId}`, session])),
       threadStreaming: [],
@@ -633,7 +634,7 @@ describe("会话右键：终端续接与文件定位", () => {
 
   it("复制原生 UUID 的续接命令并反馈失败，拒绝其他引擎和非法 ID", async () => {
     vi.mocked(copyText).mockClear().mockResolvedValueOnce(false);
-    await act(async () => handle.handleThreadAction(`${SESSION.engine}/${SESSION.sessionId}`, "copyClaudeResume"));
+    await act(async () => handle.handleThreadAction(`codex/${CODEX_UUID.sessionId}`, "copyClaudeResume"));
     await act(async () => handle.handleThreadAction(`claude/${UNSAFE.sessionId}`, "copyClaudeResume"));
     expect(copyText).not.toHaveBeenCalled();
 

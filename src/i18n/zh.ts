@@ -193,6 +193,7 @@ export const zh = {
     copySessionId: "复制 ID",
     copyClaudeResume: "复制 Claude 续接命令",
     copyClaudeResumeFailed: "无法复制 Claude 续接命令",
+    copyClaudeResumeHint: "请在该会话的工作区目录中运行。Claude 在其他目录也能打开这段对话，但会在当前目录继续读写文件",
     copySessionPath: "复制文件路径",
     revealSessionFile: "打开文件路径",
     editSession: "编辑会话",

@@ -197,6 +197,7 @@ export const en: Messages = {
     copySessionId: "Copy ID",
     copyClaudeResume: "Copy Claude resume command",
     copyClaudeResumeFailed: "Could not copy the Claude resume command",
+    copyClaudeResumeHint: "Run it in this session's workspace folder. Claude opens the conversation from any folder, but keeps reading and writing files in the current one",
     copySessionPath: "Copy file path",
     revealSessionFile: "Open file location",
     editSession: "Edit session",
