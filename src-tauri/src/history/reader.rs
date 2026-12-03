@@ -2087,6 +2087,7 @@ mod tests {
             "{{\"type\":\"custom-title\",\"customTitle\":\"CLI新标题\",\"sessionId\":\"sid\"}}"
         )
         .unwrap();
+        drop(file);
         super::super::scanner::scan_with(&db, || {}).unwrap();
         assert_eq!(
             list_sessions_from(&db).unwrap()[0].custom_title.as_deref(),
@@ -2104,7 +2105,6 @@ mod tests {
         assert_eq!(sessions[0].custom_title, None);
         assert_eq!(sessions[0].title, "first");
         assert_eq!(sessions[0].message_count, 1);
-        drop(file);
         delete_session_blocking(&db, "claude", "sid").unwrap();
         assert!(!path.exists());
         assert!(!project.join("sid").exists());
