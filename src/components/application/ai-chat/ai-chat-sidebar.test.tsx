@@ -860,3 +860,138 @@ function worktreeDisclosure(): HTMLElement {
   if (!region) throw new Error("no worktree group disclosure");
   return region;
 }
+
+const FILTER_KEY = "ccgui-next.sidebarEngineFilter:v1";
+
+function mixedRepos(): AiChatRepo[] {
+  return [
+    {
+      id: "a",
+      label: "a",
+      defaultOpen: true,
+      threads: [
+        { id: "claude/c1", label: "c1", engine: "claude", time: "" },
+        { id: "codex/x1", label: "x1", engine: "codex", time: "" },
+      ],
+    },
+    {
+      id: "b",
+      label: "b",
+      defaultOpen: true,
+      threads: [{ id: "codex/x2", label: "x2", engine: "codex", time: "" }],
+    },
+  ];
+}
+
+/** Thread row label span (its title is the label, plus a hint when kept). */
+function threadLabel(label: string): HTMLElement | null {
+  return [...node.querySelectorAll<HTMLElement>("span[title]")].find(
+    (el) => el.textContent === label,
+  ) ?? null;
+}
+
+/** The workspace row's trailing count chip. */
+function countFor(label: string): string {
+  const row = rowFor(label).parentElement!;
+  return row.lastElementChild?.textContent ?? "";
+}
+
+it("filters sessions by engine across workspaces from the header menu", async () => {
+  await render(mixedRepos());
+  const trigger = node.querySelector<HTMLElement>('[aria-label="chat.engineFilter"]');
+  expect(trigger).not.toBeNull();
+  await act(async () => trigger!.click());
+
+  const claudeRow = [...document.querySelectorAll<HTMLElement>("button[aria-pressed]")].find(
+    (el) => el.textContent?.includes("Claude Code"),
+  );
+  const only = [...claudeRow!.parentElement!.querySelectorAll("button")].find(
+    (el) => el.textContent === "chat.engineFilterOnly",
+  );
+  await act(async () => only!.click());
+
+  expect(threadLabel("c1")).not.toBeNull();
+  expect(threadLabel("x1")).toBeNull();
+  expect(threadLabel("x2")).toBeNull();
+  // Matched / total, and the workspace with no match stays listed with a hint.
+  expect(countFor("a")).toBe("1/2");
+  expect(countFor("b")).toBe("0/1");
+  expect(node.textContent).toContain("chat.engineFilterNoMatch");
+  expect(JSON.parse(localStorage.getItem(FILTER_KEY) ?? "{}").engines).toEqual(["claude"]);
+});
+
+it("keeps the open session visible when the filter excludes it", async () => {
+  localStorage.setItem(FILTER_KEY, JSON.stringify({ engines: ["claude"], grouped: false }));
+  await act(async () => {
+    root.render(<AiChatSidebar repos={mixedRepos()} activeThreadId="codex/x1" />);
+  });
+  const kept = threadLabel("x1");
+  expect(kept).not.toBeNull();
+  expect(kept!.title).toContain("chat.engineFilterKeptActive");
+  expect(threadLabel("x2")).toBeNull();
+});
+
+it("groups each workspace's sessions by engine in grouped layout", async () => {
+  localStorage.setItem(FILTER_KEY, JSON.stringify({ engines: [], grouped: true }));
+  await render(mixedRepos());
+  const groupHeaders = [...node.querySelectorAll<HTMLElement>("button[aria-expanded]")]
+    .map((el) => el.textContent ?? "")
+    .filter((text) => text.startsWith("Claude Code") || text.startsWith("Codex CLI"));
+  // a: Claude + Codex groups, b: Codex group.
+  expect(groupHeaders).toEqual(["Claude Code1", "Codex CLI1", "Codex CLI1"]);
+  expect(threadLabel("c1")).not.toBeNull();
+  expect(threadLabel("x2")).not.toBeNull();
+});
+
+it("hides the engine filter when only one engine has sessions", async () => {
+  await render([
+    { id: "a", label: "a", threads: [{ id: "claude/c1", label: "c1", engine: "claude", time: "" }] },
+  ]);
+  expect(node.querySelector('[aria-label="chat.engineFilter"]')).toBeNull();
+});
+
+it("does not reopen the filter popover by itself once the button comes back", async () => {
+  // Grouped layout keeps the button visible with a single engine; switching
+  // back to the time layout hides it while the popover is open.
+  localStorage.setItem(FILTER_KEY, JSON.stringify({ engines: [], grouped: true }));
+  const single: AiChatRepo[] = [
+    { id: "a", label: "a", threads: [{ id: "claude/c1", label: "c1", engine: "claude", time: "" }] },
+  ];
+  await render(single);
+  await act(async () =>
+    node.querySelector<HTMLElement>('[aria-label="chat.engineFilter"]')!.click(),
+  );
+  const mixed = [...document.querySelectorAll<HTMLElement>("button")].find(
+    (el) => el.textContent === "chat.sessionLayoutMixed",
+  );
+  await act(async () => mixed!.click());
+  expect(node.querySelector('[aria-label="chat.engineFilter"]')).toBeNull();
+
+  // A second engine brings the button back: the popover must stay closed.
+  await render(mixedRepos());
+  expect(node.querySelector('[aria-label="chat.engineFilter"]')).not.toBeNull();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+});
+
+it("keeps a workspace lit when only its worktrees have matching sessions", async () => {
+  localStorage.setItem(FILTER_KEY, JSON.stringify({ engines: ["claude"], grouped: false }));
+  await render([
+    {
+      id: "parent-ws",
+      label: "parent-ws",
+      threads: [{ id: "codex/x1", label: "x1", engine: "codex", time: "" }],
+      worktrees: [
+        {
+          id: "child-wt",
+          label: "child-wt",
+          worktree: { branch: "child-wt" },
+          threads: [{ id: "claude/c1", label: "c1", engine: "claude", time: "" }],
+        },
+      ],
+    },
+  ]);
+  const label = [...rowFor("parent-ws").querySelectorAll("span")].find(
+    (el) => el.textContent === "parent-ws",
+  );
+  expect(label!.className).not.toContain("opacity-50");
+});
