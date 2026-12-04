@@ -594,6 +594,8 @@ export interface AppSettings {
   customModels: Record<string, string[]>;
   defaultEfforts: Record<string, string>;
   ompOpenaiServiceTier?: "default" | "priority" | null;
+  piWorkspaceExtensions?: boolean;
+  ompWorkspaceExtensions?: boolean;
   /** Codex Fast override; null preserves ~/.codex/config.toml. */
   codexServiceTier?: "default" | "priority" | null;
   /** Codex config/session home (`CODEX_HOME`); null uses ~/.codex. */

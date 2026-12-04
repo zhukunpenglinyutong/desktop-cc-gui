@@ -1272,6 +1272,15 @@ export const en: Messages = {
     cliCustomModelsPlaceholder: "Model id, e.g. claude-sonnet-4-5",
     cliCustomModelsAdd: "Add",
     cliCustomModelsDup: "Model already exists",
+    cliWorkspaceExtensions: "Workspace .pi extensions",
+    cliWorkspaceExtensionsDesc: {
+      pi: "Global · Trust and load workspace .pi extensions and config on the next send",
+      omp: "Global · Load workspace .pi/extensions on the next send",
+    },
+    cliWorkspaceExtensionsTip: {
+      pi: "Off by default. Passes --approve for local turns without read-only or no-tools restrictions, allowing workspace code to run. Enable only if all workspaces you use are trusted. Turning it off removes this flag, preserves native CLI trust, and does not change trust.json. WSL workspaces are unsupported while enabled.",
+      omp: "Off by default. Mounts an existing .pi/extensions directory with --extension for unrestricted local turns, allowing its code to run. Enable only if all workspaces you use are trusted. Turning it off leaves native .omp discovery unchanged. WSL workspaces are unsupported while enabled.",
+    },
     cliEngineSection: "Engine Settings",
     cliEnableTitle: "Enable {{name}}",
     cliEnableDesc:

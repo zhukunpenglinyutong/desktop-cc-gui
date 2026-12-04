@@ -1185,6 +1185,15 @@ export const ko: Messages = {
     cliCustomModelsPlaceholder: "모델 ID, 예: claude-sonnet-4-5",
     cliCustomModelsAdd: "추가",
     cliCustomModelsDup: "이미 존재하는 모델입니다",
+    cliWorkspaceExtensions: "작업 공간 .pi 확장 로드",
+    cliWorkspaceExtensionsDesc: {
+      pi: "전역 설정 · 다음 전송부터 작업 공간 .pi 확장과 설정을 신뢰하고 로드",
+      omp: "전역 설정 · 다음 전송부터 작업 공간 .pi/extensions 확장을 로드",
+    },
+    cliWorkspaceExtensionsTip: {
+      pi: "기본값은 꺼짐입니다. 읽기 전용 또는 도구 제한이 없는 로컬 요청에 --approve를 전달하여 작업 공간 코드를 실행할 수 있게 합니다. 사용하는 모든 작업 공간을 신뢰할 때만 켜세요. 꺼도 CLI의 기본 신뢰 판단은 유지되며 trust.json은 변경하지 않습니다. 켜진 상태에서는 WSL 작업 공간을 지원하지 않습니다.",
+      omp: "기본값은 꺼짐입니다. 제한 없는 로컬 요청에서 .pi/extensions 디렉터리가 있으면 --extension으로 로드하여 코드를 실행할 수 있게 합니다. 사용하는 모든 작업 공간을 신뢰할 때만 켜세요. 꺼도 기본 .omp 검색은 유지됩니다. 켜진 상태에서는 WSL 작업 공간을 지원하지 않습니다.",
+    },
     cliEngineSection: "엔진 설정",
     cliEnableTitle: "{{name}} 활성화",
     cliEnableDesc: "비활성화하면 CLI 선택기에서 숨겨지고 기록도 표시되지 않습니다.",

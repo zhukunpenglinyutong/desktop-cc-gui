@@ -56,8 +56,9 @@ type BinEngine = keyof typeof BIN_FIELDS;
 
 function useEngineAppSettings() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [loadError, setLoadError] = useState("");
   useEffect(() => {
-    void ipc.getAppSettings().then(setSettings).catch(() => {});
+    void ipc.getAppSettings().then(setSettings).catch((e) => setLoadError(String(e)));
   }, []);
   /** Patch onto a fresh read; returns the error message or null. */
   const save = useCallback(async (patch: Partial<AppSettings>): Promise<string | null> => {
@@ -66,12 +67,13 @@ function useEngineAppSettings() {
       const next = { ...latest, ...patch };
       await ipc.updateAppSettings(next);
       setSettings(next);
+      setLoadError("");
       return null;
     } catch (e) {
       return String(e);
     }
   }, []);
-  return { settings, save };
+  return { settings, loadError, save };
 }
 
 function RowShell({
@@ -563,6 +565,62 @@ function CustomModelsDialog({
     </ModalShell>
   );
 }
+// ── 工作区 .pi 扩展（pi / omp）────────────────────────────────────────────────
+
+const WORKSPACE_EXT_FIELDS = {
+  pi: "piWorkspaceExtensions",
+  omp: "ompWorkspaceExtensions",
+} as const;
+type WorkspaceExtEngine = keyof typeof WORKSPACE_EXT_FIELDS;
+
+function WorkspaceExtensionsRow({ engine, disabled }: { engine: WorkspaceExtEngine; disabled: boolean }) {
+  const { t } = useTranslation();
+  const { settings, loadError, save } = useEngineAppSettings();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const field = WORKSPACE_EXT_FIELDS[engine];
+  const checked = Boolean(settings?.[field]);
+
+  const toggle = async (next: boolean) => {
+    setBusy(true);
+    setError("");
+    const err = await save({ [field]: next });
+    setBusy(false);
+    if (err) setError(err);
+  };
+
+  return (
+    <RowShell
+      anchor="cliWorkspaceExtensions"
+      title={
+        <>
+          <span className="truncate">{t("settings.cliWorkspaceExtensions")}</span>
+          <InfoTip label={t(`settings.cliWorkspaceExtensionsTip.${engine}`)} />
+        </>
+      }
+      desc={t(`settings.cliWorkspaceExtensionsDesc.${engine}`)}
+    >
+      <div className="flex shrink-0 items-center gap-2">
+        {(error || loadError) && (
+          <span
+            role="alert"
+            className="max-w-48 truncate text-caption-1-regular text-text-error-primary"
+            title={error || loadError}
+          >
+            {t("common.error")}: {error || loadError}
+          </span>
+        )}
+        <Switch
+          size="sm"
+          aria-label={t("settings.cliWorkspaceExtensions")}
+          isSelected={checked}
+          isDisabled={disabled || busy || settings === null}
+          onChange={(next) => void toggle(next)}
+        />
+      </div>
+    </RowShell>
+  );
+}
 
 // ── Card ────────────────────────────────────────────────────────────────────
 
@@ -582,6 +640,9 @@ export function CliEngineSettingsCard({
       {engine !== "dsh" && engine !== "codex" && <BinPathRow engine={engine as BinEngine} />}
       {engine === "codex" && <CodexHomeRow />}
       <CustomModelsRow engine={engine} />
+      {(engine === "pi" || engine === "omp") && (
+        <WorkspaceExtensionsRow key={engine} engine={engine} disabled={!cli.enabled || cli.busy} />
+      )}
     </SettingsCard>
   );
 }
