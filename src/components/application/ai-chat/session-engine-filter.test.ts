@@ -13,26 +13,26 @@ const thread = (id: string, engine?: string): AiChatThread => ({ id, label: id, 
 describe("toggleFilterEngine", () => {
   const all = ["claude", "codex", "kimi"];
 
-  it("first uncheck from 'all' keeps every other engine", () => {
-    expect(toggleFilterEngine([], "codex", all)).toEqual(["claude", "kimi"]);
+  it("unchecking an engine hides only that engine", () => {
+    expect(toggleFilterEngine([], "codex", all)).toEqual(["codex"]);
   });
 
-  it("re-checking the last missing engine returns to 'all' (empty)", () => {
-    expect(toggleFilterEngine(["claude", "kimi"], "codex", all)).toEqual([]);
+  it("re-checking the last hidden engine returns to 'all' (empty)", () => {
+    expect(toggleFilterEngine(["codex"], "codex", all)).toEqual([]);
   });
 
   it("the last checked engine cannot be unchecked", () => {
-    const selected = ["claude"];
-    expect(toggleFilterEngine(selected, "claude", all)).toBe(selected);
+    const hidden = ["codex", "kimi"];
+    expect(toggleFilterEngine(hidden, "claude", all)).toBe(hidden);
   });
 
-  it("checks an extra engine without returning to 'all'", () => {
-    expect(toggleFilterEngine(["claude"], "kimi", all)).toEqual(["claude", "kimi"]);
+  it("hides a second engine on top of the first", () => {
+    expect(toggleFilterEngine(["codex"], "kimi", all)).toEqual(["codex", "kimi"]);
   });
 });
 
 describe("engineSessionCounts", () => {
-  it("counts worktree threads, sorts by count and keeps session-less selected engines", () => {
+  it("counts worktree threads, sorts by count and keeps session-less hidden engines", () => {
     const repos: AiChatRepo[] = [
       {
         label: "a",
@@ -47,16 +47,34 @@ describe("engineSessionCounts", () => {
       { engine: "kimi", count: 0 },
     ]);
   });
+
+  it("keeps rows in place when toggling engines with equal counts", () => {
+    const repos: AiChatRepo[] = [
+      { label: "a", threads: [thread("1", "gemini"), thread("2", "claude"), thread("3", "codex")] },
+    ];
+    const order = (hidden: string[]) => engineSessionCounts(repos, hidden).map((row) => row.engine);
+    expect(order([])).toEqual(["claude", "codex", "gemini"]);
+    expect(order(["gemini"])).toEqual(["claude", "codex", "gemini"]);
+    expect(order(["codex", "claude"])).toEqual(["claude", "codex", "gemini"]);
+  });
 });
 
 describe("threadMatchesEngines", () => {
-  it("matches everything when no engine is selected", () => {
+  it("matches everything when nothing is hidden", () => {
     expect(threadMatchesEngines(thread("1"), [])).toBe(true);
   });
 
-  it("drops engine-less threads once a filter is active", () => {
-    expect(threadMatchesEngines(thread("1"), ["claude"])).toBe(false);
-    expect(threadMatchesEngines(thread("2", "claude"), ["claude"])).toBe(true);
+  it("drops only the hidden engines' threads", () => {
+    expect(threadMatchesEngines(thread("1", "codex"), ["codex"])).toBe(false);
+    expect(threadMatchesEngines(thread("2", "claude"), ["codex"])).toBe(true);
+  });
+
+  it("shows an engine whose first session arrives after the filter was set", () => {
+    expect(threadMatchesEngines(thread("3", "gemini"), ["codex"])).toBe(true);
+  });
+
+  it("keeps engine-less threads visible", () => {
+    expect(threadMatchesEngines(thread("4"), ["codex"])).toBe(true);
   });
 });
 
@@ -79,7 +97,7 @@ describe("parseSessionEngineFilter", () => {
     expect(parseSessionEngineFilter(null)).toBeNull();
     expect(parseSessionEngineFilter("x")).toBeNull();
     expect(
-      parseSessionEngineFilter({ engines: ["claude", 3, "", "claude"], grouped: "yes" }),
-    ).toEqual({ engines: ["claude"], grouped: false });
+      parseSessionEngineFilter({ hidden: ["codex", 3, "", "codex"], grouped: "yes" }),
+    ).toEqual({ hidden: ["codex"], grouped: false });
   });
 });

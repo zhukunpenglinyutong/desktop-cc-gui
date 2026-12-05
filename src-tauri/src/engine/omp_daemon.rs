@@ -68,6 +68,10 @@ const PERMISSION_METHOD: &str = "session/request_permission";
 const PREVIOUS_TURN_SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upper bound on watching a prompt whose cancel OMP has not confirmed.
 const CANCELLED_PROMPT_WATCH: Duration = Duration::from_secs(120);
+/// OMP appends the aborted assistant line ~1 ms after it answers a cancel:
+/// how long a Stop's re-stamp waits for that line, and how often it looks.
+const CANCELLED_TRANSCRIPT_SETTLE: Duration = Duration::from_millis(1500);
+const TRANSCRIPT_POLL: Duration = Duration::from_millis(20);
 const DAEMON_IDLE_EXIT: Duration = Duration::from_secs(2 * 60 * 60);
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const EXTERNAL_FILE_MODIFIED_ERR: &str =
@@ -225,6 +229,29 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     let mut hasher = sha2::Sha256::new();
     hasher.update(&bytes[..end]);
     Some(hasher.finalize().into())
+}
+
+/// Whether the transcript's last entry is the assistant line OMP writes for
+/// a cancelled prompt. `stopReason` sits near the end of that line, so the
+/// file's tail is enough; JSON escaping keeps message text from matching.
+fn ends_with_aborted_entry(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 4096;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return false;
+    };
+    let mut tail = Vec::new();
+    if file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES))).is_err()
+        || file.read_to_end(&mut tail).is_err()
+    {
+        return false;
+    }
+    let tail = String::from_utf8_lossy(&tail);
+    let last = tail.trim_end().rsplit('\n').next().unwrap_or_default();
+    last.contains(r#""stopReason":"aborted""#)
 }
 
 fn session_file_stamp(path: &Path) -> Option<SessionFileStamp> {
@@ -818,19 +845,53 @@ impl OmpDaemonClient {
     fn watch_cancelled_prompt(
         self: &Arc<Self>,
         session_id: &str,
+        workspace: &Path,
         rpc_key: String,
         prompt_rx: oneshot::Receiver<Result<Value, AcpRpcError>>,
     ) {
         lock_unpoisoned(&self.settling).insert(session_id.to_string());
         let client = Arc::clone(self);
         let session_id = session_id.to_string();
+        let workspace = workspace.to_path_buf();
         tokio::spawn(async move {
             if timeout(CANCELLED_PROMPT_WATCH, prompt_rx).await.is_err() {
                 client.cancel_pending_rpc(&rpc_key);
             }
+            client.restamp_after_cancel(&session_id, &workspace).await;
             lock_unpoisoned(&client.settling).remove(&session_id);
             client.touch();
         });
+    }
+
+    /// After a Stop whose cancel OMP answered: keeps the session settling
+    /// while [`Self::restamp_after_cancel`] runs, so a send right after the
+    /// Stop waits for the fresh stamp instead of reading a stale one.
+    fn settle_cancelled_transcript(self: &Arc<Self>, session_id: &str, workspace: &Path) {
+        lock_unpoisoned(&self.settling).insert(session_id.to_string());
+        let client = Arc::clone(self);
+        let session_id = session_id.to_string();
+        let workspace = workspace.to_path_buf();
+        tokio::spawn(async move {
+            client.restamp_after_cancel(&session_id, &workspace).await;
+            lock_unpoisoned(&client.settling).remove(&session_id);
+            client.touch();
+        });
+    }
+
+    /// Re-stamps the transcript once OMP's aborted assistant line is its
+    /// last entry; stops waiting after [`CANCELLED_TRANSCRIPT_SETTLE`] and
+    /// stamps what is there.
+    async fn restamp_after_cancel(&self, session_id: &str, workspace: &Path) {
+        let known = lock_unpoisoned(&self.loaded_sessions)
+            .get(session_id)
+            .and_then(|meta| meta.session_file.clone());
+        if let Some(path) = known.or_else(|| locate_session_file(workspace, session_id)) {
+            let deadline = tokio::time::Instant::now() + CANCELLED_TRANSCRIPT_SETTLE;
+            while !ends_with_aborted_entry(&path) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(TRANSCRIPT_POLL).await;
+            }
+        }
+        self.refresh_session_file_stamp(session_id, workspace);
     }
 
     /// Exit after [`DAEMON_IDLE_EXIT`] without turns, so closing every OMP tab
@@ -1341,6 +1402,9 @@ pub(crate) async fn run_daemon_turn(
     // releases OMP if the turn ends before the user answers.
     let mut open_requests: Vec<(String, Value)> = Vec::new();
     let mut daemon_client: Option<Arc<OmpDaemonClient>> = None;
+    // Set once the session is loaded in the daemon and matches disk: only
+    // then are later transcript writes OMP's own and safe to stamp.
+    let mut session_ready = false;
 
     let result = turn_inner(
         &core,
@@ -1352,6 +1416,7 @@ pub(crate) async fn run_daemon_turn(
         &killed,
         &mut daemon_client,
         &mut open_requests,
+        &mut session_ready,
     )
     .await;
 
@@ -1375,7 +1440,12 @@ pub(crate) async fn run_daemon_turn(
             }
         }
         if let Some(sid) = state.native_session_id.as_deref() {
-            client.refresh_session_file_stamp(sid, &req.workspace);
+            // Never before the session was ready: a turn refused or stopped
+            // before that would bless an outside edit as our own. A cancelled
+            // prompt is still settling and re-stamps itself.
+            if session_ready && !client.is_settling(sid) {
+                client.refresh_session_file_stamp(sid, &req.workspace);
+            }
         }
     }
 
@@ -1415,6 +1485,7 @@ async fn turn_inner(
     killed: &Arc<AtomicBool>,
     daemon_out: &mut Option<Arc<OmpDaemonClient>>,
     open_requests: &mut Vec<(String, Value)>,
+    session_ready: &mut bool,
 ) -> Result<(), String> {
     if killed.load(Ordering::SeqCst) {
         return Ok(());
@@ -1498,6 +1569,7 @@ async fn turn_inner(
             (client, sid, meta)
         }
     };
+    *session_ready = true;
 
     if killed.load(Ordering::SeqCst) {
         return Ok(());
@@ -1653,8 +1725,16 @@ async fn turn_inner(
             }
         }
     };
+    let cancelled = matches!(
+        &prompt_result,
+        Ok(value) if value.get("stopReason").and_then(Value::as_str) == Some("cancelled")
+    );
     if abandoned {
-        client.watch_cancelled_prompt(&session_id, rpc_key, prompt_rx);
+        client.watch_cancelled_prompt(&session_id, &req.workspace, rpc_key, prompt_rx);
+    } else if cancelled {
+        // Marked before the turn guard drops, so nothing sees the session
+        // idle with a stamp that OMP's aborted line is about to break.
+        client.settle_cancelled_transcript(&session_id, &req.workspace);
     }
     let prompt_result = prompt_result?;
 
@@ -2506,7 +2586,7 @@ fn match_choice(choices: &[Value], text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn sample_req() -> SendRequest {
+    pub(super) fn sample_req() -> SendRequest {
         SendRequest {
             session_id: None,
             workspace: PathBuf::from("/tmp/ws"),
@@ -3221,5 +3301,150 @@ rl.on("close", () => {
 
         daemon.kill_spawned();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Real OMP answers `session/cancel` first and appends the aborted
+    /// assistant line ~1 ms later (later still while another session
+    /// streams). A stamp taken at the answer read that line as an external
+    /// edit, so the next send failed or cold-restarted the daemon.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_stop_restamps_after_the_aborted_line_lands() {
+        let root = std::env::temp_dir().join(format!("ccgui-omp-stop-{}", uuid::Uuid::new_v4()));
+        let agent = root.join("agent");
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let _env = AgentEnvGuard::set(&agent);
+
+        let sid = "sid-stop-1";
+        let sess_dir = agent.join("sessions").join(session_dir_name(&workspace));
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let session_file = sess_dir.join(format!("2026-12-05T00-00-00Z_{sid}.jsonl"));
+        std::fs::write(&session_file, initial_transcript(sid)).unwrap();
+        let log_file = root.join("rpc.log");
+
+        let bin = write_fake_acp_bin(&root);
+        let spec = fixture_spec(bin, &session_file, &log_file);
+        let daemon = OmpDaemonState::default();
+        daemon.prewarm(&spec, &workspace, Some(sid)).await.unwrap();
+        let client = daemon.live_clients().pop().unwrap();
+
+        // The turn was stopped and OMP has answered the cancel.
+        client.settle_cancelled_transcript(sid, &workspace);
+        let file = session_file.clone();
+        let omp_write = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let aborted = json!({"type": "message", "id": "e4", "parentId": "e3", "role": "assistant", "stopReason": "aborted"});
+            let mut out = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            std::io::Write::write_all(&mut out, format!("{aborted}\n").as_bytes()).unwrap();
+        });
+
+        // The next send waits for the settle first, then checks the stamp.
+        let killed = AtomicBool::new(false);
+        assert!(client.wait_prompt_settled(sid, &killed).await.unwrap());
+        omp_write.await.unwrap();
+        assert!(
+            !client.is_session_externally_modified(sid),
+            "OMP's own aborted line must not read as an external edit"
+        );
+
+        // A real edit afterwards is still caught.
+        std::fs::write(&session_file, initial_transcript(sid)).unwrap();
+        assert!(client.is_session_externally_modified(sid));
+
+        // The line usually lands before the settle even starts: then the
+        // session must not stay busy for the whole settle window.
+        let aborted = json!({"type": "message", "id": "e5", "parentId": "e3", "message": {"role": "assistant", "stopReason": "aborted"}});
+        std::fs::write(&session_file, format!("{}{aborted}\n", initial_transcript(sid))).unwrap();
+        let started = std::time::Instant::now();
+        client.settle_cancelled_transcript(sid, &workspace);
+        assert!(client.wait_prompt_settled(sid, &killed).await.unwrap());
+        assert!(started.elapsed() < CANCELLED_TRANSCRIPT_SETTLE, "{:?}", started.elapsed());
+        assert!(!client.is_session_externally_modified(sid));
+
+        daemon.kill_spawned();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A send refused because the session was edited outside the app while
+    /// the daemon was busy must not stamp that edit as the daemon's own: the
+    /// retry would answer from OMP's stale memory and cut the outside turns.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_refused_send_keeps_an_outside_edit_flagged() {
+        let root = std::env::temp_dir().join(format!("ccgui-omp-refused-{}", uuid::Uuid::new_v4()));
+        let agent = root.join("agent");
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let _env = AgentEnvGuard::set(&agent);
+
+        let sid = "sid-refused-1";
+        let sess_dir = agent.join("sessions").join(session_dir_name(&workspace));
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let session_file = sess_dir.join(format!("2026-12-05T00-00-00Z_{sid}.jsonl"));
+        std::fs::write(&session_file, initial_transcript(sid)).unwrap();
+        let log_file = root.join("rpc.log");
+
+        let bin = write_fake_acp_bin(&root);
+        let spec = fixture_spec(bin, &session_file, &log_file);
+        let daemon = Arc::new(OmpDaemonState::default());
+        daemon.prewarm(&spec, &workspace, Some(sid)).await.unwrap();
+        let client = daemon.live_clients().pop().unwrap();
+
+        // Another session is still ending a Stop, so the daemon can't be
+        // restarted; meanwhile this session's file is continued elsewhere.
+        lock_unpoisoned(&client.settling).insert("other-session".into());
+        let continued = format!(
+            "{}{}\n",
+            initial_transcript(sid),
+            json!({"type": "message", "id": "e4", "parentId": "e3", "role": "assistant"})
+        );
+        std::fs::write(&session_file, continued).unwrap();
+
+        struct Discard;
+        impl crate::event_sink::Emit for Discard {
+            fn emit_json(&self, _: &str, _: &str) {}
+        }
+        let core = TurnCore {
+            sink: crate::event_sink::EventSink::new(Arc::new(Discard)),
+            registry: Arc::new(crate::engine::ProcessRegistry::default()),
+            engine_id: "omp".into(),
+            run_id: "run-refused".into(),
+            db: None,
+            followup: None,
+        };
+        let mut req = super::tests::sample_req();
+        req.session_id = Some(sid.into());
+        req.workspace = workspace.clone();
+        req.model = None;
+        req.effort = None;
+        run_daemon_turn(core, req, spec, Arc::clone(&daemon), Arc::new(AtomicBool::new(false)), 1).await;
+
+        assert!(
+            client.is_session_externally_modified(sid),
+            "the outside edit must stay flagged for the next send"
+        );
+        lock_unpoisoned(&client.settling).remove("other-session");
+        daemon.kill_spawned();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_trailing_aborted_entry_counts() {
+        let dir = std::env::temp_dir().join(format!("ccgui-omp-tail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let aborted = json!({"message": {"role": "assistant", "stopReason": "aborted"}});
+        let quoted = json!({"message": {"role": "assistant", "content": [{"text": "\"stopReason\":\"aborted\""}], "stopReason": "stop"}});
+        for (text, expected) in [
+            (format!("{aborted}\n"), true),
+            (format!("{aborted}\n{}\n", json!({"type": "message", "role": "user"})), false),
+            (format!("{quoted}\n"), false),
+            (String::new(), false),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            assert_eq!(ends_with_aborted_entry(&path), expected, "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

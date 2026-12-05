@@ -39,7 +39,9 @@ function EngineFilterRow({
   /** The last checked engine: unchecking it would hide every session. */
   locked: boolean;
   onToggle: () => void;
-  onOnly: () => void;
+  /** Absent on a hidden engine with no sessions left: showing only it would
+   *  leave nothing checked in the list. */
+  onOnly?: () => void;
 }) {
   const { t } = useTranslation();
   const name = engineDisplayName(engine);
@@ -76,17 +78,24 @@ function EngineFilterRow({
         <EngineIcon engine={engine} size={14} className="size-3.5 shrink-0 text-foreground-icon-secondary" />
         <span className="min-w-0 flex-1 truncate text-body-medium text-text-primary">{name}</span>
       </button>
-      <span className="text-caption-2-medium text-text-tertiary group-focus-within/engine:hidden group-hover/engine:hidden">
+      <span
+        className={cx(
+          "text-caption-2-medium text-text-tertiary",
+          onOnly && "group-focus-within/engine:hidden group-hover/engine:hidden",
+        )}
+      >
         {count}
       </span>
-      <button
-        type="button"
-        onClick={onOnly}
-        title={t("chat.engineFilterOnlyHint", { engine: name })}
-        className="hidden shrink-0 cursor-pointer rounded-sm px-1 text-caption-2-medium text-button-ghost-foreground outline-none group-focus-within/engine:inline-flex group-hover/engine:inline-flex focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-      >
-        {t("chat.engineFilterOnly")}
-      </button>
+      {onOnly && (
+        <button
+          type="button"
+          onClick={onOnly}
+          title={t("chat.engineFilterOnlyHint", { engine: name })}
+          className="hidden shrink-0 cursor-pointer rounded-sm px-1 text-caption-2-medium text-button-ghost-foreground outline-none group-focus-within/engine:inline-flex group-hover/engine:inline-flex focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        >
+          {t("chat.engineFilterOnly")}
+        </button>
+      )}
     </div>
   );
 }
@@ -97,18 +106,18 @@ function EngineFilterRow({
 export function SessionEngineFilterMenu({
   repos,
   filter,
-  onEnginesChange,
+  onHiddenChange,
   onGroupedChange,
 }: {
   repos: readonly AiChatRepo[];
   filter: SessionEngineFilter;
-  onEnginesChange: (engines: readonly string[]) => void;
+  onHiddenChange: (hidden: readonly string[]) => void;
   onGroupedChange: (grouped: boolean) => void;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const counts = useMemo(() => engineSessionCounts(repos, filter.engines), [repos, filter.engines]);
-  const filtering = filter.engines.length > 0;
+  const counts = useMemo(() => engineSessionCounts(repos, filter.hidden), [repos, filter.hidden]);
+  const filtering = filter.hidden.length > 0;
   if (counts.length < 2 && !filtering && !filter.grouped) {
     // Close while hidden, or the popover would pop back open by itself the
     // next time a second engine brings the button back.
@@ -117,9 +126,9 @@ export function SessionEngineFilterMenu({
   }
 
   const available = counts.map((item) => item.engine);
-  const checkedCount = filtering ? filter.engines.length : available.length;
+  const shown = available.filter((engine) => !filter.hidden.includes(engine));
   const label = filtering
-    ? t("chat.engineFilterActive", { engines: filter.engines.map(engineDisplayName).join(", ") })
+    ? t("chat.engineFilterActive", { engines: shown.map(engineDisplayName).join(", ") })
     : t("chat.engineFilter");
   return (
     <Dropdown isOpen={open} onOpenChange={setOpen}>
@@ -149,16 +158,20 @@ export function SessionEngineFilterMenu({
       >
         <DropdownGroup label={t("chat.engineFilterTitle")}>
           {counts.map(({ engine, count }) => {
-            const checked = !filtering || filter.engines.includes(engine);
+            const checked = !filter.hidden.includes(engine);
             return (
               <EngineFilterRow
                 key={engine}
                 engine={engine}
                 count={count}
                 checked={checked}
-                locked={checked && checkedCount === 1}
-                onToggle={() => onEnginesChange(toggleFilterEngine(filter.engines, engine, available))}
-                onOnly={() => onEnginesChange(available.length === 1 ? [] : [engine])}
+                locked={checked && shown.length === 1}
+                onToggle={() => onHiddenChange(toggleFilterEngine(filter.hidden, engine, available))}
+                onOnly={
+                  count > 0
+                    ? () => onHiddenChange(available.filter((item) => item !== engine))
+                    : undefined
+                }
               />
             );
           })}
@@ -183,7 +196,7 @@ export function SessionEngineFilterMenu({
         {filtering && (
           <>
             <DropdownDivider />
-            <DropdownItem className="px-2 py-1.5" onSelect={() => onEnginesChange([])}>
+            <DropdownItem className="px-2 py-1.5" onSelect={() => onHiddenChange([])}>
               <span className="text-body-medium text-text-primary">{t("chat.clearEngineFilter")}</span>
             </DropdownItem>
           </>

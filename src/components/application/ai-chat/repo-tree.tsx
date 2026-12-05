@@ -88,10 +88,10 @@ function aggregateRunState(repo: AiChatRepo): { running: boolean; retrying: bool
 
 /** Any session of the workspace or its worktree descendants passes the
  *  engine filter: a parent whose matches all live in worktrees stays lit. */
-function hasEngineMatch(repo: AiChatRepo, engines: readonly string[]): boolean {
+function hasEngineMatch(repo: AiChatRepo, hidden: readonly string[]): boolean {
   return (
-    repo.threads.some((thread) => threadMatchesEngines(thread, engines)) ||
-    (repo.worktrees ?? []).some((child) => hasEngineMatch(child, engines))
+    repo.threads.some((thread) => threadMatchesEngines(thread, hidden)) ||
+    (repo.worktrees ?? []).some((child) => hasEngineMatch(child, hidden))
   );
 }
 
@@ -324,12 +324,12 @@ function RepoHeaderRow({
   const { running, retrying } = aggregateRunState(repo);
   // 引擎筛选生效时计数显示「匹配 / 总数」，没有匹配会话的工作区变暗但不隐藏
   // （仍可右键、新建会话）。运行状态点仍按全部会话聚合，不漏掉被筛掉的运行会话。
-  const { engines } = useSessionEngineFilterView();
-  const filtering = engines.length > 0;
+  const { hidden } = useSessionEngineFilterView();
+  const filtering = hidden.length > 0;
   const matched = filtering
-    ? repo.threads.filter((thread) => threadMatchesEngines(thread, engines)).length
+    ? repo.threads.filter((thread) => threadMatchesEngines(thread, hidden)).length
     : repo.threads.length;
-  const dimmed = filtering && !hasEngineMatch(repo, engines);
+  const dimmed = filtering && !hasEngineMatch(repo, hidden);
   return (
     <div
       onContextMenu={onContextMenu}
@@ -494,8 +494,8 @@ function WorktreeChildRow({
   // 话行 / 页签同一套 `sidebar-thread-status` 视觉语言。更深的 worktree
   // 子级会话一并计入。
   const { running, retrying } = aggregateRunState(repo);
-  const { engines } = useSessionEngineFilterView();
-  const dimmed = engines.length > 0 && !hasEngineMatch(repo, engines);
+  const { hidden } = useSessionEngineFilterView();
+  const dimmed = hidden.length > 0 && !hasEngineMatch(repo, hidden);
   return (
     <div
       onContextMenu={onContextMenu}
@@ -808,18 +808,24 @@ function RepoThreadList({
   );
 }
 
-/** 「按引擎分组」显示：一个工作区的（已分页）会话按引擎分成可折叠小组，组头
- *  沿用 worktree 子行的 chevron 样式，组内会话带自己的树形连线。折叠状态只
- *  在内存里，工作区收起后重开即全部展开。 */
+/** One engine group of a workspace: `total` matching sessions, of which the
+ *  current page shows `visibleThreads`. */
+interface PagedEngineGroup {
+  engine: string;
+  total: number;
+  visibleThreads: AiChatThread[];
+  hiddenCount: number;
+}
+
+/** 「按引擎分组」显示：一个工作区的全部匹配会话先按引擎分成可折叠小组，再在
+ *  组内分页（每组各显示 threadLimit 条，「显示更多」同时放宽每组），较旧引擎
+ *  的组不会被较新引擎挤出第一页。组头沿用 worktree 子行的 chevron 样式，组内
+ *  会话带自己的树形连线。折叠状态只在内存里，工作区收起后重开即全部展开。 */
 function EngineThreadGroups({
-  threads,
-  allThreads,
+  groups,
   renderThread,
 }: {
-  /** The current page of threads (what the rows render). */
-  threads: AiChatThread[];
-  /** Every filtered thread: group counts must not shrink to the page size. */
-  allThreads: AiChatThread[];
+  groups: PagedEngineGroup[];
   renderThread: (thread: AiChatThread, inGroup: boolean) => ReactNode;
 }) {
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
@@ -832,7 +838,7 @@ function EngineThreadGroups({
     });
   return (
     <>
-      {groupThreadsByEngine(threads).map(({ engine, threads: items }) => {
+      {groups.map(({ engine, total, visibleThreads: items }) => {
         const open = !collapsed.has(engine);
         return (
           <div key={engine} className="flex w-full flex-col">
@@ -860,7 +866,7 @@ function EngineThreadGroups({
                 {engineDisplayName(engine)}
               </span>
               <span className="text-caption-2-medium text-text-tertiary">
-                {allThreads.filter((thread) => (thread.engine ?? "") === engine).length}
+                {total}
               </span>
             </button>
             <SidebarDisclosure expanded={open}>
@@ -908,12 +914,12 @@ function PagedThreadList({
     setPrevExpanded(expanded);
     if (expanded) setPage(0);
   }
-  const { engines, grouped } = useSessionEngineFilterView();
-  const filtering = engines.length > 0;
+  const { hidden, grouped } = useSessionEngineFilterView();
+  const filtering = hidden.length > 0;
   // 换筛选从第一页重新开始，免得「没有符合筛选的会话」旁边还挂着「收起」。
-  const [prevEngines, setPrevEngines] = useState(engines);
-  if (prevEngines !== engines) {
-    setPrevEngines(engines);
+  const [prevHidden, setPrevHidden] = useState(hidden);
+  if (prevHidden !== hidden) {
+    setPrevHidden(hidden);
     setPage(0);
   }
   // 当前打开的会话即使不在筛选范围内也保留，避免选中项凭空消失。
@@ -922,13 +928,27 @@ function PagedThreadList({
       filtering
         ? threads.filter(
             (thread) =>
-              threadMatchesEngines(thread, engines) ||
+              threadMatchesEngines(thread, hidden) ||
               (thread.id !== undefined && thread.id === activeThreadId),
           )
         : threads,
-    [threads, engines, filtering, activeThreadId],
+    [threads, hidden, filtering, activeThreadId],
   );
-  const { visibleThreads, hiddenCount } = paginateThreads(shownThreads, threadLimit, page);
+  const engineGroups = useMemo(
+    () => (grouped ? groupThreadsByEngine(shownThreads) : []),
+    [grouped, shownThreads],
+  );
+  const groups: PagedEngineGroup[] = engineGroups.map(({ engine, threads: items }) => ({
+    engine,
+    total: items.length,
+    ...paginateThreads(items, threadLimit, page),
+  }));
+  const { visibleThreads, hiddenCount } = grouped
+    ? {
+        visibleThreads: [],
+        hiddenCount: groups.reduce((sum, group) => sum + group.hiddenCount, 0),
+      }
+    : paginateThreads(shownThreads, threadLimit, page);
   const pageButtonClasses =
     "flex w-full cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-4 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
   const renderThread = (thread: AiChatThread, inGroup = false) => (
@@ -937,7 +957,7 @@ function PagedThreadList({
       {...thread}
       // 分组标题已带引擎图标，组内行不再重复。
       engine={inGroup ? undefined : thread.engine}
-      filteredOut={filtering && !threadMatchesEngines(thread, engines)}
+      filteredOut={filtering && !threadMatchesEngines(thread, hidden)}
       isSelected={thread.id ? thread.id === activeThreadId : thread.isSelected}
       onSelect={onThreadSelect}
       onAction={onThreadAction}
@@ -951,11 +971,7 @@ function PagedThreadList({
           {t("chat.engineFilterNoMatch")}
         </span>
       ) : grouped ? (
-        <EngineThreadGroups
-          threads={visibleThreads}
-          allThreads={shownThreads}
-          renderThread={renderThread}
-        />
+        <EngineThreadGroups groups={groups} renderThread={renderThread} />
       ) : (
         <>
           <TreeConnector count={visibleThreads.length} />

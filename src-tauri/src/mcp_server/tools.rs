@@ -468,7 +468,9 @@ mod tests {
     #[test]
     fn rejects_relative_paths() {
         assert!(absolute_path("repo", "repo_path").is_err());
-        assert!(absolute_path(" /Users/me/repo ", "repo_path").unwrap() == "/Users/me/repo");
+        // `/Users/me` has no drive letter, so Windows reads it as relative.
+        let absolute = if cfg!(windows) { r"C:\Users\me\repo" } else { "/Users/me/repo" };
+        assert_eq!(absolute_path(&format!(" {absolute} "), "repo_path").unwrap(), absolute);
     }
 
     #[test]

@@ -1563,6 +1563,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&home).unwrap();
+        let previous_home = std::env::var_os("HOME");
         std::env::set_var("HOME", &home);
         let ws = std::env::temp_dir().join(format!(
             "ccgui-next-omp-plan-ws-{}",
@@ -1602,6 +1603,11 @@ mod tests {
         // 回合结束由 omp_acp 驱动恢复；这里直接验证恢复账不残留。
         built.mcp_restore.unwrap().restore();
         assert!(!ws.join(".omp").join("mcp.json").exists());
+        // Left pointing at the deleted dir, HOME broke later tests that read it.
+        match previous_home {
+            Some(previous) => std::env::set_var("HOME", previous),
+            None => std::env::remove_var("HOME"),
+        }
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&ws);
     }

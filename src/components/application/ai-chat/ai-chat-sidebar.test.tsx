@@ -861,7 +861,7 @@ function worktreeDisclosure(): HTMLElement {
   return region;
 }
 
-const FILTER_KEY = "ccgui-next.sidebarEngineFilter:v1";
+const FILTER_KEY = "ccgui-next.sidebarEngineFilter:v2";
 
 function mixedRepos(): AiChatRepo[] {
   return [
@@ -917,11 +917,34 @@ it("filters sessions by engine across workspaces from the header menu", async ()
   expect(countFor("a")).toBe("1/2");
   expect(countFor("b")).toBe("0/1");
   expect(node.textContent).toContain("chat.engineFilterNoMatch");
-  expect(JSON.parse(localStorage.getItem(FILTER_KEY) ?? "{}").engines).toEqual(["claude"]);
+  expect(JSON.parse(localStorage.getItem(FILTER_KEY) ?? "{}").hidden).toEqual(["codex"]);
+});
+
+it("offers no 'Only' on a hidden engine whose sessions are all gone", async () => {
+  // "Only" there would un-hide an engine with nothing to show and leave every
+  // listed engine unchecked.
+  localStorage.setItem(FILTER_KEY, JSON.stringify({ hidden: ["kimi"], grouped: false }));
+  await render(mixedRepos());
+  await act(async () =>
+    node.querySelector<HTMLElement>('[aria-label^="chat.engineFilter"]')!.click(),
+  );
+  const kimiRow = [...document.querySelectorAll<HTMLElement>("button[aria-pressed]")].find(
+    (el) => el.textContent?.includes("Kimi CLI"),
+  );
+  expect(kimiRow).toBeDefined();
+  const onlyIn = (row: HTMLElement) =>
+    [...row.parentElement!.querySelectorAll("button")].some(
+      (el) => el.textContent === "chat.engineFilterOnly",
+    );
+  expect(onlyIn(kimiRow!)).toBe(false);
+  const claudeRow = [...document.querySelectorAll<HTMLElement>("button[aria-pressed]")].find(
+    (el) => el.textContent?.includes("Claude Code"),
+  );
+  expect(onlyIn(claudeRow!)).toBe(true);
 });
 
 it("keeps the open session visible when the filter excludes it", async () => {
-  localStorage.setItem(FILTER_KEY, JSON.stringify({ engines: ["claude"], grouped: false }));
+  localStorage.setItem(FILTER_KEY, JSON.stringify({ hidden: ["codex"], grouped: false }));
   await act(async () => {
     root.render(<AiChatSidebar repos={mixedRepos()} activeThreadId="codex/x1" />);
   });
@@ -932,7 +955,7 @@ it("keeps the open session visible when the filter excludes it", async () => {
 });
 
 it("groups each workspace's sessions by engine in grouped layout", async () => {
-  localStorage.setItem(FILTER_KEY, JSON.stringify({ engines: [], grouped: true }));
+  localStorage.setItem(FILTER_KEY, JSON.stringify({ hidden: [], grouped: true }));
   await render(mixedRepos());
   const groupHeaders = [...node.querySelectorAll<HTMLElement>("button[aria-expanded]")]
     .map((el) => el.textContent ?? "")
@@ -941,6 +964,34 @@ it("groups each workspace's sessions by engine in grouped layout", async () => {
   expect(groupHeaders).toEqual(["Claude Code1", "Codex CLI1", "Codex CLI1"]);
   expect(threadLabel("c1")).not.toBeNull();
   expect(threadLabel("x2")).not.toBeNull();
+});
+
+it("pages each engine group on its own so older engines still get a group", async () => {
+  // The bug: grouping ran on the first page only, so three newer Claude
+  // sessions filled the limit and the Codex group did not exist at all.
+  localStorage.setItem(FILTER_KEY, JSON.stringify({ hidden: [], grouped: true }));
+  await render([
+    {
+      id: "a",
+      label: "a",
+      defaultOpen: true,
+      threadLimit: 2,
+      threads: [
+        { id: "claude/c1", label: "c1", engine: "claude", time: "" },
+        { id: "claude/c2", label: "c2", engine: "claude", time: "" },
+        { id: "claude/c3", label: "c3", engine: "claude", time: "" },
+        { id: "codex/x1", label: "x1", engine: "codex", time: "" },
+      ],
+    },
+  ]);
+  const groupHeaders = [...node.querySelectorAll<HTMLElement>("button[aria-expanded]")]
+    .map((el) => el.textContent ?? "")
+    .filter((text) => text.startsWith("Claude Code") || text.startsWith("Codex CLI"));
+  expect(groupHeaders).toEqual(["Claude Code3", "Codex CLI1"]);
+  expect(threadLabel("c2")).not.toBeNull();
+  expect(threadLabel("c3")).toBeNull();
+  expect(threadLabel("x1")).not.toBeNull();
+  expect(node.textContent).toContain("chat.showMoreSessions");
 });
 
 it("hides the engine filter when only one engine has sessions", async () => {
@@ -953,7 +1004,7 @@ it("hides the engine filter when only one engine has sessions", async () => {
 it("does not reopen the filter popover by itself once the button comes back", async () => {
   // Grouped layout keeps the button visible with a single engine; switching
   // back to the time layout hides it while the popover is open.
-  localStorage.setItem(FILTER_KEY, JSON.stringify({ engines: [], grouped: true }));
+  localStorage.setItem(FILTER_KEY, JSON.stringify({ hidden: [], grouped: true }));
   const single: AiChatRepo[] = [
     { id: "a", label: "a", threads: [{ id: "claude/c1", label: "c1", engine: "claude", time: "" }] },
   ];
@@ -974,7 +1025,7 @@ it("does not reopen the filter popover by itself once the button comes back", as
 });
 
 it("keeps a workspace lit when only its worktrees have matching sessions", async () => {
-  localStorage.setItem(FILTER_KEY, JSON.stringify({ engines: ["claude"], grouped: false }));
+  localStorage.setItem(FILTER_KEY, JSON.stringify({ hidden: ["codex"], grouped: false }));
   await render([
     {
       id: "parent-ws",

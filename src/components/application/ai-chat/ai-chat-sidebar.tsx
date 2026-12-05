@@ -130,7 +130,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
     [topLevelRepos],
   );
   // 引擎筛选只作用于侧栏树（全局），⌘L 搜索面板与页签不受影响。
-  const { filter: engineFilter, setEngines, setGrouped } = useSessionEngineFilter();
+  const { filter: engineFilter, setHidden, setGrouped } = useSessionEngineFilter();
   const { isRepoExpanded, toggleRepoExpanded } = useExpandedWorkspaces(allRepos, activeThreadId);
   const { workspaceMenu, closeWorkspaceMenu, openWorkspaceMenu, openArchivedMenu } =
     useWorkspaceMenu(onWorkspaceAlias, onSetWorkspaceArchived, onSetWorkspacePinned);
@@ -218,7 +218,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
                 <SessionEngineFilterMenu
                   repos={topLevelRepos}
                   filter={engineFilter}
-                  onEnginesChange={setEngines}
+                  onHiddenChange={setHidden}
                   onGroupedChange={setGrouped}
                 />
               }
