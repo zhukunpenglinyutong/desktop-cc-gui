@@ -55,6 +55,7 @@ import type {
   UsageLimitProvider,
   UsageLimitsResult,
   PluginManifest,
+  PluginMcpToolDef,
   PluginTier,
   PromptContribution,
   ResolvedDocumentStorageLocation,
@@ -212,6 +213,8 @@ export type _DocumentStorageRemoveParams = Assert<
 export type _ConversationProps = Assert<Mutual<PluginConversationProps, Pub.PluginConversationProps>>;
 export type _AgentCatalogEntry = Assert<Mutual<PluginAgentCatalogEntry, Pub.PluginAgentCatalogEntry>>;
 export type _AgentShape = Assert<Mutual<PluginContext["agent"], Pub.PluginContext["agent"]>>;
+export type _PluginMcpToolDef = Assert<Mutual<PluginMcpToolDef, Pub.PluginMcpToolDef>>;
+export type _McpShape = Assert<Mutual<PluginContext["mcp"], Pub.PluginContext["mcp"]>>;
 
 /** 单成员类型：ui 组含组件类型，整组不能双向赋值，但注册 def 里的可选
  *  回调/字段必须逐字一致（0.3.22 的 sidebar badge、worktree badge def）。 */
@@ -256,6 +259,8 @@ export type _WorkspaceKeys = Assert<KeyParity<PluginContext["workspace"], Pub.Pl
 export type _AssetsKeys = Assert<KeyParity<PluginContext["assets"], Pub.PluginContext["assets"]>>;
 export type _ShellKeys = Assert<KeyParity<PluginContext["shell"], Pub.PluginContext["shell"]>>;
 export type _AgentKeys = Assert<KeyParity<PluginContext["agent"], Pub.PluginContext["agent"]>>;
+export type _McpKeys = Assert<KeyParity<PluginContext["mcp"], Pub.PluginContext["mcp"]>>;
+export type _PluginMcpToolDefKeys = Assert<KeyParity<PluginMcpToolDef, Pub.PluginMcpToolDef>>;
 export type _DocumentStorageKeys = Assert<
   KeyParity<PluginContext["documentStorage"], Pub.PluginContext["documentStorage"]>
 >;

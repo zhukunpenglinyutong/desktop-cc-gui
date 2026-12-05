@@ -690,6 +690,7 @@ pub fn run() {
             mcp_server::mcp_server_set_enabled,
             mcp_server::mcp_server_rotate_token,
             mcp_server::mcp_server_reply,
+            mcp_server::mcp_server_set_plugin_tools,
             relay::web_relay_start,
             relay::web_relay_stop,
             relay::web_relay_unattended_set,

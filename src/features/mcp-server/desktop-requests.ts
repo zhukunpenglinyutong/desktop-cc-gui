@@ -1,3 +1,4 @@
+import { mcpToolRegistry } from "@ccgui/plugin-sdk";
 import { useChatStore } from "@/features/chat/store";
 import { ipc, worktreeMetaOf, type Workspace } from "@/lib/ipc";
 import { listen } from "@/lib/transport";
@@ -36,11 +37,34 @@ const creating = new Map<string, Promise<unknown>>();
 
 /** 只在桌面端调用；返回的函数取消订阅（effect 清理、HMR 时不重复挂）。 */
 export function startMcpServerRequests(): () => void {
-  return subscribeTauriEvent(() =>
+  const stopListening = subscribeTauriEvent(() =>
     listen<McpRequest>("mcp-server://request", (event) => {
       void answer(event.payload);
     }),
   );
+  const stopSyncing = syncPluginTools();
+  return () => {
+    stopListening();
+    stopSyncing();
+  };
+}
+
+/** 插件开放的工具（`ctx.mcp.registerTool`）一变就同步给后端，`tools/list`
+ *  不用等窗口回话。 */
+function syncPluginTools(): () => void {
+  const push = () => {
+    const tools = mcpToolRegistry
+      .getSnapshot()
+      .map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+    ipc.mcpServerSetPluginTools(tools).catch((cause: unknown) => {
+      console.error("[mcp-server] plugin tools not synced", cause);
+    });
+  };
+  push();
+  const unsubscribe = mcpToolRegistry.subscribe(push);
+  return () => {
+    unsubscribe();
+  };
 }
 
 async function answer(request: McpRequest): Promise<void> {
@@ -63,6 +87,8 @@ export async function handle(request: McpRequest): Promise<unknown> {
       return openPrWorktree(text(args.repoPath), text(args.pr));
     case "run":
       return startRun(args);
+    case "plugin_tool":
+      return runPluginTool(text(args.name), args.args);
     default:
       throw new Error(`unknown request ${request.kind}`);
   }
@@ -150,6 +176,18 @@ async function startRun(args: Record<string, unknown>) {
     effort: optionalText(args.effort),
     sessionId: optionalText(args.sessionId),
   });
+}
+
+async function runPluginTool(name: string, args: unknown) {
+  const tool = mcpToolRegistry.getSnapshot().find((entry) => entry.name === name);
+  if (!tool) throw new Error(`${name} is not offered by any enabled plugin`);
+  const result = await tool.run(isRecord(args) ? args : {});
+  // Serialized here: a value IPC can't carry fails the call instead of timing it out.
+  return JSON.parse(JSON.stringify(result ?? null) ?? "null");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function notOpen(field: string, path: string, open: Workspace[]): string {

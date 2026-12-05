@@ -76,10 +76,13 @@ async fn answer(app: &tauri::AppHandle, headers: &HeaderMap, body: &[u8]) -> Res
             rpc_result(id, initialize_result(&params))
         }
         "ping" => rpc_result(id, json!({})),
-        "tools/list" => rpc_result(id, json!({ "tools": tools::list() })),
+        "tools/list" => rpc_result(
+            id,
+            json!({ "tools": tools::list(&app.state::<McpServerState>()) }),
+        ),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default().to_string();
-            if !tools::exists(&name) {
+            if !tools::exists(&app.state::<McpServerState>(), &name) {
                 return rpc_error(id, -32602, &format!("Unknown tool: {name}"));
             }
             let arguments = match params.get("arguments") {

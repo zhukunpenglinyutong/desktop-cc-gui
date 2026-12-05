@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import Check from "lucide-react/dist/esm/icons/check";
 import Copy from "lucide-react/dist/esm/icons/copy";
+import { mcpToolRegistry, useRegistry } from "@ccgui/plugin-sdk";
 import { Button } from "@/components/base/buttons/button";
 import { Switch } from "@/components/base/switch/switch";
 import { ConfirmDialog } from "@/components/dialogs";
@@ -38,6 +39,7 @@ export function McpServerSection() {
 function McpServerPane() {
   const { t } = useTranslation();
   const server = useMcpServer();
+  const pluginTools = useRegistry(mcpToolRegistry);
   const [confirmingRotate, setConfirmingRotate] = useState(false);
   const info = server.info;
   const error = server.error ?? (info && !info.running && info.startError ? startErrorText(info.startError, t) : null);
@@ -92,10 +94,15 @@ function McpServerPane() {
           <SettingsSectionLabel className="pt-2">{t("settings.mcpServerTools")}</SettingsSectionLabel>
           <SettingsCard>
             {TOOLS.map((tool) => (
-              <div key={tool} className="flex w-full flex-col gap-0.5 border-b border-separator-border py-2.5 pr-2.5 last:border-b-0">
-                <code className="font-mono text-body-2-medium text-text-primary">{tool}</code>
-                <p className="text-body-2-regular text-text-secondary">{t(`settings.mcpServerTool.${tool}`)}</p>
-              </div>
+              <ToolRow key={tool} name={tool} description={t(`settings.mcpServerTool.${tool}`)} />
+            ))}
+            {pluginTools.map((tool) => (
+              <ToolRow
+                key={tool.id}
+                name={tool.name}
+                description={tool.description}
+                source={t("settings.mcpServerToolFromPlugin", { name: tool.pluginName })}
+              />
             ))}
           </SettingsCard>
           <SettingsSectionLabel className="pt-2">{t("settings.mcpServerClients")}</SettingsSectionLabel>
@@ -127,6 +134,16 @@ function McpServerPane() {
           }}
         />
       )}
+    </div>
+  );
+}
+
+function ToolRow({ name, description, source }: { name: string; description: string; source?: string }) {
+  return (
+    <div className="flex w-full flex-col gap-0.5 border-b border-separator-border py-2.5 pr-2.5 last:border-b-0">
+      <code className="font-mono text-body-2-medium text-text-primary">{name}</code>
+      <p className="text-body-2-regular text-text-secondary">{description}</p>
+      {source && <p className="text-body-2-regular text-text-tertiary">{source}</p>}
     </div>
   );
 }
