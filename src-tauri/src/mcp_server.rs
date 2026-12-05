@@ -36,6 +36,17 @@ pub struct McpServerState {
     runs: Arc<runs::Runs>,
     /// Why the launch-time start failed, shown on the settings page.
     start_error: Mutex<Option<String>>,
+    /// tools/list entries for the tools plugins offer, synced by the window.
+    plugin_tools: Mutex<Vec<Value>>,
+}
+
+/// A tool a plugin offers (`ctx.mcp.registerTool`), as the window syncs it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTool {
+    name: String,
+    description: String,
+    input_schema: Value,
 }
 
 struct Running {
@@ -257,6 +268,17 @@ pub async fn mcp_server_rotate_token(app: tauri::AppHandle) -> Result<McpServerI
         running.token = stored.token.clone();
     }
     info(&app)
+}
+
+/// The window's current list of the tools plugins offer.
+#[tauri::command]
+pub fn mcp_server_set_plugin_tools(
+    app: tauri::AppHandle,
+    tools: Vec<PluginTool>,
+) -> Result<(), String> {
+    let entries = tools::plugin_tool_entries(tools)?;
+    *app.state::<McpServerState>().plugin_tools.lock() = entries;
+    Ok(())
 }
 
 /// The desktop window's answer to an `mcp-server://request`.

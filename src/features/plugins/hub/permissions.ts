@@ -26,6 +26,7 @@ const BASE_LABELS: Record<string, string> = {
   "host:worktree": "hostWorktree",
   "host:window": "hostWindow",
   "host:models": "hostModels",
+  "mcp:tool": "mcpTool",
   "usage.read": "usageRead",
   "limits.read": "limitsRead",
   "network:none": "networkNone",

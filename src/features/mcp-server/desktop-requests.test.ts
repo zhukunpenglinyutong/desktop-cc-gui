@@ -4,9 +4,13 @@ const workspaces = vi.hoisted(() => ({ list: [] as unknown[] }));
 const gitResolvePr = vi.fn();
 const createPluginWorktree = vi.fn();
 const startPluginChatRun = vi.fn();
+const mcpServerSetPluginTools = vi.fn();
 
 vi.mock("@/lib/ipc", () => ({
-  ipc: { gitResolvePr: (...args: unknown[]) => gitResolvePr(...args) },
+  ipc: {
+    gitResolvePr: (...args: unknown[]) => gitResolvePr(...args),
+    mcpServerSetPluginTools: (...args: unknown[]) => mcpServerSetPluginTools(...args),
+  },
   worktreeMetaOf: (workspace: { meta?: { worktree?: unknown } }) => workspace.meta?.worktree ?? null,
 }));
 vi.mock("@/lib/transport", () => ({ listen: () => Promise.resolve(() => {}) }));
@@ -21,7 +25,19 @@ vi.mock("@/features/plugins/runtime/session-run-bridge", () => ({
   startPluginChatRun: (...args: unknown[]) => startPluginChatRun(...args),
 }));
 
-import { handle } from "./desktop-requests";
+import { mcpToolRegistry, type McpToolEntry } from "@ccgui/plugin-sdk";
+import { handle, startMcpServerRequests } from "./desktop-requests";
+
+function pluginTool(run: McpToolEntry["run"]): McpToolEntry {
+  return {
+    id: "plugin:github-tasks:mark_pr",
+    name: "github-tasks__mark_pr",
+    pluginName: "Git 任务管理",
+    description: "Mark a PR",
+    inputSchema: { type: "object" },
+    run,
+  };
+}
 
 const REPO = { id: "w1", path: "/Users/me/repo", name: "repo" };
 
@@ -41,6 +57,7 @@ beforeEach(() => {
     Promise.resolve({ worktreePath: `/Users/me/repo-worktrees/${def.branch}` }),
   );
   startPluginChatRun.mockReset().mockResolvedValue({ runId: "r1", sessionId: null });
+  mcpServerSetPluginTools.mockReset().mockResolvedValue(undefined);
 });
 
 describe("open_pr_worktree", () => {
@@ -136,5 +153,51 @@ describe("run", () => {
       handle({ requestId: "q", kind: "run", args: { engine: "claude", workspacePath: "/tmp/x", prompt: "hi" } }),
     ).rejects.toThrow(/workspace_path \/tmp\/x is not open in CC GUI/);
     expect(startPluginChatRun).not.toHaveBeenCalled();
+  });
+});
+
+describe("plugin tools", () => {
+  it("runs the tool a plugin registered and hands back its result", async () => {
+    const run = vi.fn().mockResolvedValue({ status: "changes_requested" });
+    const dispose = mcpToolRegistry.register(pluginTool(run));
+
+    const result = await handle({
+      requestId: "q",
+      kind: "plugin_tool",
+      args: { name: "github-tasks__mark_pr", args: { number: 1579 } },
+    });
+
+    expect(run).toHaveBeenCalledWith({ number: 1579 });
+    expect(result).toEqual({ status: "changes_requested" });
+    dispose();
+  });
+
+  it("fails the call when the tool's plugin is gone", async () => {
+    await expect(
+      handle({ requestId: "q", kind: "plugin_tool", args: { name: "github-tasks__mark_pr", args: {} } }),
+    ).rejects.toThrow(/not offered by any enabled plugin/);
+  });
+
+  it("fails the call when the tool returns something it cannot send back", async () => {
+    const dispose = mcpToolRegistry.register(pluginTool(() => Promise.resolve(1n)));
+
+    await expect(
+      handle({ requestId: "q", kind: "plugin_tool", args: { name: "github-tasks__mark_pr", args: {} } }),
+    ).rejects.toThrow(/BigInt/);
+    dispose();
+  });
+
+  it("keeps the server's list in step with what plugins register", () => {
+    const stop = startMcpServerRequests();
+    expect(mcpServerSetPluginTools).toHaveBeenLastCalledWith([]);
+
+    const dispose = mcpToolRegistry.register(pluginTool(() => Promise.resolve(null)));
+    expect(mcpServerSetPluginTools).toHaveBeenLastCalledWith([
+      { name: "github-tasks__mark_pr", description: "Mark a PR", inputSchema: { type: "object" } },
+    ]);
+
+    stop();
+    dispose();
+    expect(mcpServerSetPluginTools).toHaveBeenCalledTimes(2);
   });
 });

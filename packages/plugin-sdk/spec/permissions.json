@@ -19,6 +19,7 @@
     "ui:center-tab",
     "ui:conversation-mode",
     "ui:worktree-badge",
+    "mcp:tool",
     "agent",
     "theme",
     "i18n",

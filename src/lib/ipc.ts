@@ -1217,6 +1217,13 @@ export interface McpServerClient {
 }
 
 /** 设置 → MCP 服务 (`mcp_server_status`): desktop only. */
+/** A tool a plugin offers through the MCP server (`ctx.mcp.registerTool`). */
+export interface McpServerPluginTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
 export interface McpServerInfo {
   enabled: boolean;
   running: boolean;
@@ -2285,6 +2292,9 @@ export const ipc = {
   /** Answers an `mcp-server://request` the desktop window handled. */
   mcpServerReply: (requestId: string, result: unknown, error: string | null) =>
     invoke<void>("mcp_server_reply", { requestId, result, error }),
+  /** The tools enabled plugins offer, so tools/list answers without the window. */
+  mcpServerSetPluginTools: (tools: McpServerPluginTool[]) =>
+    invoke<void>("mcp_server_set_plugin_tools", { tools }),
   // DeepSeek Harness local host (dsh web --host H --port P)
   dshHostStatus: () => invoke<DshHostStatus>("dsh_host_status"),
   dshHostStart: () => invoke<DshHostStatus>("dsh_host_start"),

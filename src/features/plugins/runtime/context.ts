@@ -23,6 +23,7 @@ import {
   sidebarNavRegistry,
   centerTabRegistry,
   conversationModeRegistry,
+  mcpToolRegistry,
 } from "@ccgui/plugin-sdk";
 import type {
   AssetDirectoryGrant,
@@ -57,6 +58,7 @@ import { directoryAssetUrl, fileAssetUrl, remoteAssetUrl } from "./asset-url";
 import { usePluginTabsStore } from "./center-tabs";
 import { runAsPlugin, withAuthorizedHostInvoke } from "./hardening";
 import { createUsageCaps, type UsageBackend } from "./usage-bridge";
+import { mcpToolEntry } from "./mcp-tools";
 
 /** Storage transport the context talks to; the loader binds the IPC-backed
  *  implementation, tests bind fakes. */
@@ -861,6 +863,12 @@ export function createPluginContext(
       async interrupt(runId) {
         requirePermission("agent");
         return await withAuthorizedHostInvoke(() => backend.bridgeInvoke("plugin_agent_interrupt", { pluginId: id, runId })) as boolean;
+      },
+    },
+    mcp: {
+      registerTool(def) {
+        requirePermission("mcp:tool");
+        return track(mcpToolRegistry.register(mcpToolEntry(manifest, def)));
       },
     },
     bridge: {

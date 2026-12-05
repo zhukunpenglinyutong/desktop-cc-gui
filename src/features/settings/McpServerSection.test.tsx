@@ -19,6 +19,7 @@ vi.mock("@/lib/transport", () => ({ listen: () => Promise.resolve(() => {}) }));
 vi.mock("@/lib/clipboard", () => ({ copyText: (text: string) => copyText(text) }));
 
 import "@/lib/i18n";
+import { mcpToolRegistry } from "@ccgui/plugin-sdk";
 import { McpServerSection, mcpServerConfig } from "./McpServerSection";
 
 declare global {
@@ -142,6 +143,24 @@ describe("McpServerSection", () => {
     await render();
 
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("端口 14300 被占用了");
+  });
+
+  it("lists the tools plugins offer with the plugin they come from", async () => {
+    mcpServerStatus.mockResolvedValue(ON);
+    const dispose = mcpToolRegistry.register({
+      id: "plugin:github-tasks:mark_pr",
+      name: "github-tasks__mark_pr",
+      pluginName: "Git 任务管理",
+      description: "Mark a PR as needing changes",
+      inputSchema: { type: "object" },
+      run: () => Promise.resolve(null),
+    });
+    await render();
+
+    expect(container.textContent).toContain("github-tasks__mark_pr");
+    expect(container.textContent).toContain("Mark a PR as needing changes");
+    expect(container.textContent).toContain("来自插件「Git 任务管理」");
+    act(() => dispose());
   });
 
   it("lists connected apps", async () => {
