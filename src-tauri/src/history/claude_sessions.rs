@@ -272,20 +272,37 @@ fn append_title_with(
     title: &str,
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), String> {
-    let mut file = no_follow(std::fs::OpenOptions::new().read(true).append(true))
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        // 同一个可写句柄用于写入和截断，定位 EOF 后排除其他写入和替换。
+        options.write(true).share_mode(FILE_SHARE_READ.0);
+    }
+    let mut file = no_follow(&mut options)
         .open(path)
         .map_err(|e| format!("rename {}: {e}", path.display()))?;
     let opened = file.metadata().map_err(|e| e.to_string())?;
     if !opened.is_file() || is_link(&opened) {
         return Err("Claude transcript must be a regular file".into());
     }
-    let original_len = file.metadata().map_err(|e| e.to_string())?.len();
+    #[cfg(unix)]
+    let original_len = opened.len();
+    #[cfg(windows)]
+    let original_len = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     let id = path
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or("invalid Claude session id")?;
-    let record = serde_json::json!({"type":"custom-title", "customTitle":title, "sessionId":id});
-    let bytes = format!("\n{record}\n");
+    let custom_title =
+        serde_json::json!({"type":"custom-title", "customTitle":title, "sessionId":id});
+    // Claude Code 使用 agent-name 恢复终端标题。
+    let agent_name = serde_json::json!({"type":"agent-name", "agentName":title, "sessionId":id});
+    let bytes = format!("\n{custom_title}\n{agent_name}\n");
     if let Err(error) = write(&mut file, bytes.as_bytes()) {
         // 磁盘满等错误可能只写入半条 JSON。只在尾部确为本次写入时截回，
         // 检测到外部追加或截断则保留现场并明确报告，不能覆盖他人的数据。
@@ -304,15 +321,10 @@ fn append_title_with(
             if tail != bytes.as_bytes()[..count as usize] {
                 return Err("transcript changed concurrently".into());
             }
-            // Windows 的追加句柄没有截断权限（缺 FILE_WRITE_DATA），另开写句柄截回；
-            // 长度再核对一次，期间有外部追加就不截。
-            let writer = no_follow(std::fs::OpenOptions::new().write(true))
-                .open(path)
-                .map_err(|e| e.to_string())?;
-            if writer.metadata().map_err(|e| e.to_string())?.len() != length {
+            if file.metadata().map_err(|e| e.to_string())?.len() != length {
                 return Err("transcript appended concurrently".into());
             }
-            writer.set_len(original_len).map_err(|e| e.to_string())
+            file.set_len(original_len).map_err(|e| e.to_string())
         })();
         return match rollback {
             Ok(()) => Err(format!("append Claude title: {error}")),
@@ -472,13 +484,26 @@ mod tests {
             "{{\"type\":\"custom-title\",\"customTitle\":\"CLI rename\",\"sessionId\":\"sid\"}}"
         )
         .unwrap();
+        drop(file);
         assert_eq!(read_title(&path).unwrap().as_deref(), Some("CLI rename"));
         rename(&path, "").unwrap();
         assert_eq!(read_title(&path).unwrap().as_deref(), Some(""));
         assert!(!sidecar(&path).exists());
-        assert!(std::fs::read_to_string(&path)
-            .unwrap()
-            .starts_with(original));
+        let transcript = std::fs::read_to_string(&path).unwrap();
+        assert!(transcript.starts_with(original));
+        let agent_names: Vec<_> = transcript
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["type"] == "agent-name")
+            .collect();
+        assert_eq!(
+            agent_names,
+            vec![
+                serde_json::json!({"type":"agent-name", "agentName":"中文标题😀", "sessionId":"sid"}),
+                serde_json::json!({"type":"agent-name", "agentName":"", "sessionId":"sid"}),
+            ]
+        );
         let summary =
             super::super::scan_summary_file("claude", &path, &Default::default()).unwrap();
         assert_eq!(summary.title, "first");
@@ -560,7 +585,15 @@ mod tests {
         rename(&path, "old title").unwrap();
         let before = std::fs::read(&path).unwrap();
         let old_sidecar = std::fs::read(sidecar(&path)).unwrap();
-        assert!(rename_with(&path, "new", |_, _| Err("injected append failure".into())).is_err());
+        let error = rename_with(&path, "new", |path, title| {
+            append_title_with(path, title, |file, bytes| {
+                file.write_all(&bytes[..bytes.len() - 2])?;
+                Err(std::io::Error::other("injected disk full"))
+            })
+        })
+        .unwrap_err();
+        assert!(error.contains("injected disk full"));
+        assert!(!error.contains("rollback failed"));
         assert_eq!(std::fs::read(sidecar(&path)).unwrap(), old_sidecar);
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(rename_with(&path, "", |_, _| Err("injected append failure".into())).is_err());
@@ -621,6 +654,7 @@ mod tests {
         for _ in 0..10000 {
             writeln!(file, "{{\"type\":\"user\",\"sessionId\":\"sid\",\"message\":{{\"content\":\"中文😀测试消息\"}}}}").unwrap();
         }
+        drop(file);
         append_title(&path, "final title").unwrap();
         let started = std::time::Instant::now();
         let summary =
@@ -649,7 +683,7 @@ mod tests {
         let path = f.path();
         std::fs::write(&path, "original").unwrap();
         let error = append_title_with(&path, "new", |file, bytes| {
-            file.write_all(&bytes[..5])?;
+            file.write_all(&bytes[..bytes.len() - 2])?;
             Err(std::io::Error::other("injected disk full"))
         })
         .unwrap_err();
@@ -735,6 +769,23 @@ mod tests {
             delete(&path).unwrap();
             assert!(!dir.exists());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn title_append_rejects_an_existing_writer_without_changing_transcript() {
+        let f = Fixture::new();
+        let path = f.path();
+        std::fs::write(&path, "original").unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        assert!(append_title(&path, "new").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        drop(writer);
+        append_title(&path, "new").unwrap();
+        assert_eq!(read_title(&path).unwrap().as_deref(), Some("new"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 "use client";
 
-import type { MouseEvent as ReactMouseEvent } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
@@ -198,6 +198,7 @@ export function WorkspaceSection({
   creatingGroup = false,
   onCreateGroup,
   onCreateGroupCancel,
+  headerActions,
 }: {
   repos: AiChatRepo[];
   /** Grouped repo tree; absent/empty = legacy flat list. */
@@ -231,6 +232,8 @@ export function WorkspaceSection({
    *  open, or null when the name was accepted. */
   onCreateGroup?: (name: string) => string | null;
   onCreateGroupCancel?: () => void;
+  /** Extra header buttons left of 添加工作区 (the session engine filter). */
+  headerActions?: ReactNode;
 }) {
   const { t } = useTranslation();
   const hasGroups = Boolean(sections?.some((section) => section.id !== null));
@@ -309,17 +312,20 @@ export function WorkspaceSection({
         <span className="text-body-2-medium text-text-secondary">
           {t("chat.workspaces")}
         </span>
-        {!isWeb && (
-          <button
-            type="button"
-            aria-label={t("chat.addWorkspace")}
-            title={t("chat.addWorkspaceHint")}
-            onClick={onAddWorkspace}
-            className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
-          >
-            <FolderPlus className="size-4" aria-hidden />
-          </button>
-        )}
+        <div className="flex items-center gap-0.5">
+          {headerActions}
+          {!isWeb && (
+            <button
+              type="button"
+              aria-label={t("chat.addWorkspace")}
+              title={t("chat.addWorkspaceHint")}
+              onClick={onAddWorkspace}
+              className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
+            >
+              <FolderPlus className="size-4" aria-hidden />
+            </button>
+          )}
+        </div>
       </div>
       {!hasGroups && renderRepoList(repos, null)}
       {hasGroups &&
