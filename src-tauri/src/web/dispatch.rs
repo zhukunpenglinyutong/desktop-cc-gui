@@ -856,7 +856,7 @@ pub(super) async fn dispatch(
         }
         "interrupt_session" => {
             let a: SessionIdArgs = parse_args(&raw)?;
-            ser(crate::engine::interrupt_session(app.state(), a.session_id).await)
+            ser(crate::engine::interrupt_session(app.clone(), app.state(), a.session_id).await)
         }
         // The remote UI runs the same orphan sweep over the runs it observes;
         // without this case every silent run there would stay "running".

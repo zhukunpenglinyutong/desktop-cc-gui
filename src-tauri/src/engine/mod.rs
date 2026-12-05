@@ -1801,8 +1801,9 @@ pub async fn close_idle_codebuddy(
 /// Async + spawn_blocking: the kill waits for the Windows tree walk to
 /// finish (see `kill_process_group`), and a synchronous command would hold
 /// that wait on the UI thread — the app would visibly hitch on every Stop.
-#[tauri::command]
-pub async fn interrupt_session(
+/// Stops a run without needing an app handle, so tests with a mock runtime
+/// can drive the same path.
+pub async fn interrupt_run(
     state: tauri::State<'_, crate::AppState>,
     session_id: String,
 ) -> Result<bool, String> {
@@ -1810,6 +1811,16 @@ pub async fn interrupt_session(
     tauri::async_runtime::spawn_blocking(move || registry.kill(&session_id))
         .await
         .map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub async fn interrupt_session(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    // A client waiting over MCP must hear "stopped", not a plain done.
+    crate::mcp_server::note_interrupted(&app, &session_id);
+    interrupt_run(state, session_id).await
 }
 /// Which of `run_ids` the host still runs. The frontend's orphan sweep asks
 /// before settling a run that went silent: a long command or a question

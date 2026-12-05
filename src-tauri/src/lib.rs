@@ -22,6 +22,7 @@ pub mod git_ignore;
 pub mod git_worktree;
 pub mod history;
 pub mod mcp;
+pub mod mcp_server;
 pub mod memory;
 pub mod metrics;
 pub mod mission;
@@ -219,6 +220,10 @@ pub fn run() {
             // otherwise every provider mutation panics with "state() called
             // before manage()".
             app.manage(config::ConfigStore::default());
+            // 设置 → MCP 服务: managed before the window exists, which reads its
+            // status on the settings page; comes back on when left on.
+            app.manage(mcp_server::McpServerState::default());
+            mcp_server::spawn_autostart(app.handle());
             // Virtual cursor overlay + its loopback control channel: the
             // ccgui-computer-use helper posts action targets here so the
             // blue pointer can follow the agent.
@@ -680,6 +685,11 @@ pub fn run() {
             // every other device out.
             web::rotate_web_pair_key,
             web::remote_control_active,
+            // MCP server: desktop only, never in web/dispatch.rs.
+            mcp_server::mcp_server_status,
+            mcp_server::mcp_server_set_enabled,
+            mcp_server::mcp_server_rotate_token,
+            mcp_server::mcp_server_reply,
             relay::web_relay_start,
             relay::web_relay_stop,
             relay::web_relay_unattended_set,
