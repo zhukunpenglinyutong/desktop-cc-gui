@@ -229,6 +229,18 @@ export interface CenterTabDef {
   order?: number;
 }
 
+/** A tool a plugin offers the MCP server (0.3.28). The server lists it under
+ *  `name` and the desktop window runs it when a client calls it. */
+export interface McpToolEntry {
+  id: string;
+  /** `<pluginId>__<key>`: what MCP clients call it. */
+  name: string;
+  pluginName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  run: (args: Record<string, unknown>) => Promise<unknown>;
+}
+
 // ---------------------------------------------------------------------------
 // 注册表
 // ---------------------------------------------------------------------------
@@ -325,6 +337,8 @@ export const sidebarNavRegistry = new Registry<SidebarNavEntryDef>();
 /** Center-area tab definitions (0.3.12). */
 export const centerTabRegistry = new Registry<CenterTabDef>();
 export const conversationModeRegistry = new Registry<ConversationModeDef>();
+/** Tools plugins offer the MCP server (0.3.28). */
+export const mcpToolRegistry = new Registry<McpToolEntry>();
 
 // ---------------------------------------------------------------------------
 // 注册表 id / 排序辅助

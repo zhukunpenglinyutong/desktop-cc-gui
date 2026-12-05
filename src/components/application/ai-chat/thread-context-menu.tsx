@@ -9,6 +9,7 @@ import Link2 from "lucide-react/dist/esm/icons/link-2";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import Pencil from "lucide-react/dist/esm/icons/pencil";
 import Rows2 from "lucide-react/dist/esm/icons/rows-2";
+import SquareTerminal from "lucide-react/dist/esm/icons/square-terminal";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import {
   sessionMenuRegistry,
@@ -19,6 +20,7 @@ import {
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { openSessionBeside, sessionFromThreadId } from "@/features/chat/split/store";
+import { claudeResumeCommand } from "@/features/chat/claude-resume-command";
 import { isWeb } from "@/lib/platform";
 
 export interface ThreadMenuState {
@@ -80,6 +82,17 @@ function buildHostSections({
     });
   }
   if (onThreadAction && !isDraft) {
+    const target = parseThreadTarget(threadId);
+    if (target && claudeResumeCommand(target.engine, target.sessionId)) {
+      actions.push({
+        id: "copy-claude-resume",
+        label: t("chat.copyClaudeResume"),
+        icon: <SquareTerminal className="size-4" aria-hidden />,
+        // Claude resumes by ID from any directory but keeps working in the current one.
+        title: t("chat.copyClaudeResumeHint"),
+        onSelect: () => onThreadAction(threadId, "copyClaudeResume"),
+      });
+    }
     actions.push({
       id: "copy-path",
       label: t("chat.copySessionPath"),

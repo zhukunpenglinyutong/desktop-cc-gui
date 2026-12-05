@@ -1,7 +1,7 @@
 <!-- 由 src/features/plugins/skill/creator-skill-docs.ts 从源码生成，请勿手改。 -->
 <!-- 重新生成：pnpm plugin-skill:docs（测试 creator-skill-docs.test.ts 会断言本文件与源码一致）。 -->
 
-# CC GUI 插件 SDK 参考（SDK 0.3.27）
+# CC GUI 插件 SDK 参考（SDK 0.3.28）
 
 本文件由脚本从 `packages/plugin-sdk`（公共契约）与宿主运行时（权限门禁）派生，属于 `ccgui-plugin-creator` skill。
 字段、方法、权限以本文件为准：**文中没有的 API 一律视为不存在**，不要凭记忆猜测方法名或权限名。
@@ -110,6 +110,7 @@ export default function activate(ctx: PluginContext): void | (() => void) {
 | `ctx.agent.catalog` | `agent` | — |
 | `ctx.agent.start` | `agent` | 启动一个 agent 轮次；返回的 runId 用于事件过滤与 interrupt。 |
 | `ctx.agent.interrupt` | `agent` | 中断本插件启动的 run（run id 属主前缀由宿主强制）。 |
+| `ctx.mcp.registerTool` | `mcp:tool` | — |
 
 ## PluginContext 完整签名
 
@@ -447,6 +448,17 @@ agent: {
 }
 ```
 
+### ctx.mcp
+
+向本机「设置 → MCP 服务」开放工具（权限 `mcp:tool`，0.3.28 起）： 用户开着 MCP 服务时，连上的外部应用（如 Nengyong Bot）能列出并调用 它们，对外名为 `<pluginId>__<key>`。工具在桌面窗口里执行；同一 key 重新注册即覆盖，插件卸载时自动撤下。
+
+```ts
+mcp: {
+  /** 权限：mcp:tool */
+  registerTool(def: PluginMcpToolDef): Disposer;
+}
+```
+
 ### ctx.bridge
 
 通用能力出口（0.3.0 起；旧的 `cmd:<command>` 逐命令授权机制已删除）。 仅下列命令，`pluginId` 由宿主自动注入（插件无需也不能传）： - `plugin_http_request` `{ method, url, headers?, body? }` → `{ status, body }`：url 限 http/https，host(+端口) 须命中 manifest 的 `network:<host>` / `network:<host>:<port>` / `network:<host>:<a>-<b>` 授权 （形状与放行规则见 spec/permissions.json）。 - `plugin_exec_run` `{ bin, args, env?, timeoutMs? }` → `{ code, stdout, stderr }`：bin 须命中 `exec:<bin>` 授权（裸名，无路径）。 子进程 PATH 由宿主注入为"插件 env 的 PATH（如有，保持优先）+ 宿主 CLI 搜索目录（进程 PATH + 常见安装位置）"，保证 `#!/usr/bin/env node` 类 shim 能找到解释器；插件无法借 env 完全锁死 PATH。 - `plugin_exec_spawn` `{ bin, args, env?, lifecycle? }` → void： 同授权；成功时 resolve 为 void（Rust 返回 ()），失败 reject。 PATH 注入语义同 `plugin_exec_run`。 lifecycle 缺省 "detached"（用户级服务，活过插件）；"plugin" = 附属进程，宿主跟踪，插件禁用/卸载时自动 kill。 - `plugin_exec_kill` `{}` → `{ killed: number }`：kill 本插件全部 lifecycle="plugin" 子进程（配置变更改名重启用；需任意 exec: 授权）。 - `plugin_agent_start` / `plugin_agent_interrupt`（0.3.13 起）： 与 `ctx.agent` 同一能力（需 `agent` 授权）——引擎管线由宿主接管， run id 属主前缀在 Rust 侧强制。 授权未命中的调用在 JS 侧即 reject（不打 IPC）；Rust 侧对授权与插件 启用态另有强制（纵深防御）。
@@ -500,6 +512,7 @@ ctx.react: typeof React; // Shared host React instance: external bundles can't r
 | `ui:center-tab` | `ctx.ui.registerCenterTab`、`ctx.ui.openCenterTab` |
 | `ui:conversation-mode` | `ctx.ui.registerConversationMode` |
 | `ui:worktree-badge` | `ctx.ui.registerWorktreeBadges` |
+| `mcp:tool` | `ctx.mcp.registerTool` |
 | `agent` | `ctx.agent.catalog`、`ctx.agent.start`、`ctx.agent.interrupt` |
 | `theme` | `ctx.theme.injectCss`、`ctx.theme.setTokens` |
 | `i18n` | `ctx.i18n.addBundle` |

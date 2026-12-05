@@ -382,6 +382,16 @@ impl ProcessRegistry {
         }
     }
 
+    /// Whether `run_id` settled its turn but stays for a background task's
+    /// follow-up turn (see `set_awaiting_followup`).
+    pub fn is_awaiting_followup(&self, run_id: &str) -> bool {
+        self.2
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|waiting| waiting.run_id == run_id)
+    }
+
     /// The run no longer waits (follow-up arrived, run settled or exited).
     pub(crate) fn clear_awaiting_followup(&self, run_id: &str) {
         if let Ok(mut map) = self.2.lock() {

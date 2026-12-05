@@ -15,6 +15,7 @@ import FileText from "lucide-react/dist/esm/icons/file-text";
 import Smartphone from "lucide-react/dist/esm/icons/smartphone";
 import Sparkles from "lucide-react/dist/esm/icons/sparkles";
 import Plug from "lucide-react/dist/esm/icons/plug";
+import Cable from "lucide-react/dist/esm/icons/cable";
 import Languages from "lucide-react/dist/esm/icons/languages";
 // 电脑操控入口：暂时隐藏，恢复时取消注释。
 // import MousePointer2 from "lucide-react/dist/esm/icons/mouse-pointer-2";
@@ -25,6 +26,7 @@ import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands"
 import { settingsRegistry } from "@ccgui/plugin-sdk";
 import { cx } from "@/utils/cx";
 import { GeneralSection } from "./GeneralSection";
+import { McpServerSection } from "./McpServerSection";
 import { PetSection } from "./PetSection";
 import { ProxySection } from "./ProxySection";
 import { WorkspacesSection } from "./WorkspacesSection";
@@ -202,6 +204,15 @@ settingsRegistry.register({
   group: "capabilities",
   order: 1,
   component: LazyMcpSection,
+});
+settingsRegistry.register({
+  id: "mcpServer",
+  key: "mcpServer",
+  label: () => i18n.t("settings.mcpServer"),
+  icon: Cable,
+  group: "capabilities",
+  order: 3,
+  component: McpServerSection,
 });
 // 电脑操控入口：暂时隐藏，恢复时取消注释。
 // settingsRegistry.register({

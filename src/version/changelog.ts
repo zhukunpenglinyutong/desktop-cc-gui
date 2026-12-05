@@ -29,6 +29,56 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.2.8",
+    date: "2026-12-05",
+    content: {
+      zh: `✨ 新功能
+- **MCP 服务：本机其他应用可以驱动 CC GUI 会话**：在「设置 → MCP 服务」中开启后，会在本机 127.0.0.1:14300 提供一个需要访问凭证的 MCP 服务。MCP 客户端可以为 GitHub PR 创建 worktree、开新会话、在已有会话里继续发消息、等待结果或停止运行。这些会话会出现在侧栏，你可以随时查看。该服务默认关闭，网页无法访问。
+- **插件可以向 MCP 服务开放工具**（SDK 0.3.28，需要 \`mcp:tool\` 权限）：插件通过 \`ctx.mcp.registerTool\` 注册的工具，会以 \`<插件 id>__<名称>\` 的名字出现在 MCP 工具列表中。
+- **侧栏会话可按引擎筛选、分组**：工作区标题行新增筛选按钮。可以多选引擎，也可以点「仅此」只看一个引擎；筛选对所有工作区生效，并会被记住。显示方式可以切换为「按引擎分组」。
+- **复制 Claude 续接命令**（#1578，关联 #1576）：会话右键菜单可以复制 \`claude --resume <会话 ID>\`，用来在终端里接着这段对话。请在该会话的工作区目录中运行。
+
+⚡ 性能
+- **OMP 改用常驻进程**（#1539）：一个 \`omp --mode acp\` 进程供多个会话、多个工作区并发复用，发送不再每次冷启动；切换模型和推理强度立即生效；切换页签或新建对话时会提前预热；空闲 2 小时后自动退出。
+- **工具差异与参数预览更省**（#1539）：只生成显示上限内的行，点「显示全部」才构建完整内容；结果会缓存，重新打开面板或折叠后展开不再重复解析。
+
+🐛 修复
+- **OMP 工具行显示真实工具名**（#1539）：过程条不再把命令或文件内容当作工具名；同名工具并发执行时，结果能对应回各自的调用。
+- **OMP 权限确认交给用户**（#1539）：在非完全访问模式下，OMP 请求执行工具时会显示问题卡，由你决定是否允许，不再自动放行。
+- **OMP 会话的原模型被删除后仍能继续对话**（#1539）：会自动切换到本次发送所选的模型。
+- **OMP 上下文用量条显示真实占用**（#1539）：不再把整轮多步调用的累计值当作当前上下文大小。
+- **兼容 \`slug\` 形式的模型目录**（#1574）：智谱等服务商返回 \`{models:[{slug}]}\` 时，模型列表不再为空。
+- **改名后 Claude Code 终端里也显示会话标题**（#1577，关联 #1575）：改名、清空标题、分叉时，会同时写入 Claude Code 使用的两种标题记录。
+- **发版审查修复**：
+  - OMP 会话点击「停止」后，下一次发送不再误报「会话文件已被外部修改」，也不会因此重启 OMP 进程。
+  - 侧栏引擎筛选记录的是被隐藏的引擎。之后新用的引擎默认显示，不会一出现就被藏起来。
+  - 「按引擎分组」先分组再在组内分页，较旧引擎的组不会被挤出第一页。
+  - 筛选菜单里会话数相同的引擎按固定顺序排列，勾选时各行不再换位。`,
+      en: `✨ Features
+- **MCP server: let other apps on this computer drive CC GUI sessions**: Turn it on in Settings → MCP Server. It serves MCP on 127.0.0.1:14300 and requires an access token. MCP clients can create a worktree for a GitHub PR, start a session, send follow-ups to an existing session, wait for the result, or stop a run. These sessions appear in the sidebar, where you can watch them. The server is off by default and cannot be reached from web pages.
+- **Plugins can offer tools to the MCP server** (SDK 0.3.28, \`mcp:tool\` permission): Tools that a plugin registers with \`ctx.mcp.registerTool\` appear in the MCP tool list as \`<pluginId>__<key>\`.
+- **Filter and group sidebar sessions by engine**: A new filter button in the workspace header lets you pick several engines, or click "Only" to show a single engine. The filter applies to every workspace and is remembered. You can also switch the layout to "Group by engine".
+- **Copy a Claude resume command** (#1578, #1576): The session context menu can copy \`claude --resume <session id>\`, which continues the conversation in a terminal. Run it in the session's workspace folder.
+
+⚡ Performance
+- **OMP runs as one resident process** (#1539): A single \`omp --mode acp\` process serves sessions in every workspace concurrently, so sends no longer cold-start OMP. Model and effort changes apply immediately, OMP warms up when you switch tabs or open a new chat, and it exits after 2 hours idle.
+- **Lighter tool diff and argument previews** (#1539): Only the lines within the display limit are built, and the full content is built only when you click "Show all". Results are cached, so reopening a panel or expanding it again does not parse it again.
+
+🐛 Fixes
+- **OMP tool rows show the real tool name** (#1539): The process strip no longer uses a command or file contents as the tool name, and results from concurrent calls to the same tool match their own calls.
+- **You decide OMP permission requests** (#1539): Outside full access, a tool request from OMP shows a question card for you to answer instead of being approved automatically.
+- **OMP sessions keep working after their original model is removed** (#1539): The session switches to the model selected for the new message.
+- **OMP context bar shows the real context usage** (#1539): It no longer shows the total summed across a multi-step turn as the current context size.
+- **Model catalogs that list \`slug\`** (#1574): Providers such as Zhipu that return \`{models:[{slug}]}\` no longer produce an empty model list.
+- **Claude Code shows session titles in the terminal after a rename** (#1577, #1575): Renaming, clearing a title and forking now write both title records that Claude Code reads.
+- **Release review fixes**:
+  - After you stop an OMP turn, the next send no longer reports that the session file was changed outside the app, and no longer restarts the OMP process because of it.
+  - The sidebar engine filter stores the engines you hid, so engines you start using later show by default instead of being hidden as soon as they appear.
+  - "Group by engine" groups first and then pages within each group, so groups for older engines are not pushed off the first page.
+  - Engines with the same session count keep a fixed order in the filter menu, so rows no longer move when you check or uncheck one.`,
+    },
+  },
+  {
     version: "1.2.7",
     date: "2026-12-01",
     content: {

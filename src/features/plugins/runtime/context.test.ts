@@ -24,6 +24,7 @@ import {
   conversationModeRegistry,
   timelineRowRegistry,
   workspaceMenuRegistry,
+  mcpToolRegistry,
 } from "@ccgui/plugin-sdk";
 import { pluginBus } from "./events";
 import { setActiveComposerDraft } from "./composer-draft";
@@ -954,6 +955,47 @@ describe("createPluginContext", () => {
     expect(ran).toBe(1);
     dispose();
     expect(commandRegistry.get("plugin:test-plugin:go")).toBeUndefined();
+  });
+
+  it("mcp.registerTool needs mcp:tool, offers <pluginId>__<key> and withdraws it on dispose", async () => {
+    const denied = createPluginContext(manifest([]), fakeStorage(), { appVersion: "1.0.0" });
+    expect(() =>
+      denied.ctx.mcp.registerTool({ key: "mark_pr", description: "Mark", run: () => null }),
+    ).toThrow(/mcp:tool/);
+
+    const { ctx } = createPluginContext(manifest(["mcp:tool"]), fakeStorage(), {
+      appVersion: "1.0.0",
+    });
+    const dispose = ctx.mcp.registerTool({
+      key: "mark_pr",
+      description: " Mark a PR ",
+      inputSchema: { type: "object", properties: { number: { type: "integer" } } },
+      run: (args) => ({ marked: args.number }),
+    });
+
+    const entry = mcpToolRegistry.get("plugin:test-plugin:mark_pr");
+    expect(entry).toMatchObject({
+      name: "test-plugin__mark_pr",
+      pluginName: "Test",
+      description: "Mark a PR",
+      inputSchema: { type: "object", properties: { number: { type: "integer" } } },
+    });
+    await expect(entry?.run({ number: 7 })).resolves.toEqual({ marked: 7 });
+    dispose();
+    expect(mcpToolRegistry.get("plugin:test-plugin:mark_pr")).toBeUndefined();
+  });
+
+  it("mcp.registerTool refuses a tool MCP clients could not list or call", () => {
+    const { ctx } = createPluginContext(manifest(["mcp:tool"]), fakeStorage(), {
+      appVersion: "1.0.0",
+    });
+    const tool = { key: "mark_pr", description: "Mark", run: () => null };
+    expect(() => ctx.mcp.registerTool({ ...tool, key: "Mark-PR" })).toThrow(/key "Mark-PR"/);
+    expect(() => ctx.mcp.registerTool({ ...tool, description: "  " })).toThrow(/description/);
+    expect(() => ctx.mcp.registerTool({ ...tool, inputSchema: { type: "string" } })).toThrow(
+      /inputSchema/,
+    );
+    expect(mcpToolRegistry.getSnapshot()).toHaveLength(0);
   });
 
   it("registerSessionMenuItem wraps run with the plugin guard and passes the target", () => {

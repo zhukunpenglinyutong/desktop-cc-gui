@@ -30,6 +30,7 @@ describe("isKnownPermission", () => {
       "assets:directory",
       "ui:conversation-mode",
       "ui:worktree-badge",
+      "mcp:tool",
       "host:worktree",
       "host:window",
       "host:models",

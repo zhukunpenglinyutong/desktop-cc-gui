@@ -617,6 +617,19 @@ export interface PluginAssets {
 
 /** 插件唯一能力门面（plan §5.2）。每个 register* 需要对应权限声明，
  *  返回 Disposer；未显式回收也由宿主 disposer 栈兜底。 */
+/** 插件向 MCP 服务开放的一个工具（`ctx.mcp.registerTool`，0.3.28 起）。 */
+export interface PluginMcpToolDef {
+  /** 工具名的后半段：小写字母开头，只含小写字母、数字和下划线，最长 40。 */
+  key: string;
+  /** 给调用方（外部应用里的模型）看的说明：做什么、何时用、返回什么。 */
+  description: string;
+  /** 参数的 JSON Schema，根须是 `{ type: "object" }`；缺省为不收参数。 */
+  inputSchema?: Record<string, unknown>;
+  /** 参数来自外部应用、未经校验，插件自己校验。返回值须能 JSON 序列化，
+   *  原样交给调用方；抛错时以错误消息作为失败结果。 */
+  run(args: Record<string, unknown>): unknown;
+}
+
 export interface PluginContext {
   pluginId: string;
   version: string;
@@ -1050,6 +1063,13 @@ export interface PluginContext {
       requestId?: string;
     }): Promise<{ runId: string; sessionId: string | null }>;
     interrupt(runId: string): Promise<boolean>;
+  };
+  /** 向本机「设置 → MCP 服务」开放工具（权限 `mcp:tool`，0.3.28 起）：
+   *  用户开着 MCP 服务时，连上的外部应用（如 Nengyong Bot）能列出并调用
+   *  它们，对外名为 `<pluginId>__<key>`。工具在桌面窗口里执行；同一 key
+   *  重新注册即覆盖，插件卸载时自动撤下。 */
+  mcp: {
+    registerTool(def: PluginMcpToolDef): Disposer;
   };
   bridge: {
     /** 通用能力出口（0.3.0 起；旧的 `cmd:<command>` 逐命令授权机制已删除）。
