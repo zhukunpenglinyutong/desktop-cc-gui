@@ -415,7 +415,7 @@ sleep 60
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    let killed = engine::interrupt_session(app.state::<AppState>(), "fake-hang-1".to_string())
+    let killed = engine::interrupt_run(app.state::<AppState>(), "fake-hang-1".to_string())
         .await
         .unwrap();
     assert!(killed, "interrupt must find and kill the child");
@@ -1141,7 +1141,7 @@ async fn approval_pending_at_parked_done_still_gets_a_reply() {
         .await
         .expect("done");
     let reply = eventually(|| recorded_reply(&workspace)).await;
-    let _ = engine::interrupt_session(app.state(), run).await;
+    let _ = engine::interrupt_run(app.state(), run).await;
     let reply = reply.expect("the parked CLI must receive a reply");
     assert_eq!(reply["response"]["request_id"], "bg");
     assert_unshown_deny(&reply);
@@ -1167,7 +1167,7 @@ async fn approval_after_parked_done_is_denied_without_a_card() {
         .await
         .expect("done");
     let reply = eventually(|| recorded_reply(&workspace)).await;
-    let _ = engine::interrupt_session(app.state(), run).await;
+    let _ = engine::interrupt_run(app.state(), run).await;
     assert_unshown_deny(&reply.expect("the parked CLI must receive a reply"));
     assert!(position(&events, "question").is_none());
 }
@@ -1180,7 +1180,7 @@ async fn plan_exit_is_not_offered_as_a_one_off_tool_approval() {
     let body = [APPROVAL_INIT, APPROVAL_PLAN_EXIT, APPROVAL_RECORD_REPLY].concat();
     let (app, events, run, workspace) = start_approval_run("approval-plan", &body, "plan").await;
     let reply = eventually(|| recorded_reply(&workspace)).await;
-    let _ = engine::interrupt_session(app.state(), run).await;
+    let _ = engine::interrupt_run(app.state(), run).await;
     assert_unshown_deny(&reply.expect("the CLI must receive a reply"));
     assert!(position(&events, "question").is_none());
 }
@@ -1232,7 +1232,7 @@ async fn pending_approval_reports_awaiting_user_until_decided() {
     assert_eq!(between[0]["awaitingUser"], true);
     let after =
         serde_json::to_value(engine::run_activity(vec![run.clone()]).await.unwrap()).unwrap();
-    let _ = engine::interrupt_session(app.state(), run).await;
+    let _ = engine::interrupt_run(app.state(), run).await;
     assert_eq!(
         waiting[0]["awaitingUser"], true,
         "waiting for the user is not reported"

@@ -459,6 +459,7 @@ describe("SettingsPage capabilities rail", () => {
     expect(itemsUnder("settings.groupCapabilities")).toEqual([
       i18n.t("settings.skills"),
       i18n.t("settings.mcp"),
+      i18n.t("settings.mcpServer"),
       // 电脑操控入口暂时隐藏：恢复时取消注释。
       // i18n.t("settings.computerUse"),
     ]);

@@ -1209,6 +1209,25 @@ export interface WebAccessInfo {
   availableIps?: LanIpEntry[];
 }
 
+/** An app that connected to the MCP server (its MCP clientInfo). */
+export interface McpServerClient {
+  name: string;
+  version: string;
+  lastSeenAt: number;
+}
+
+/** 设置 → MCP 服务 (`mcp_server_status`): desktop only. */
+export interface McpServerInfo {
+  enabled: boolean;
+  running: boolean;
+  url: string;
+  /** Empty until the server is first switched on. */
+  token: string;
+  clients: McpServerClient[];
+  /** Why the launch-time start failed, if it did. */
+  startError: string | null;
+}
+
 // ---- DeepSeek Harness local host ----
 
 /** Snapshot of the DSH local host + CLI probe (`dsh_host_status`,
@@ -2259,6 +2278,13 @@ export const ipc = {
   webAccessStatus: () => invoke<WebAccessInfo | null>("web_access_status"),
   webAccessAvailableIps: () => invoke<LanIpEntry[]>("web_access_available_ips"),
   webAccessRotateToken: () => invoke<string>("web_access_rotate_token"),
+  mcpServerStatus: () => invoke<McpServerInfo>("mcp_server_status"),
+  mcpServerSetEnabled: (enabled: boolean) =>
+    invoke<McpServerInfo>("mcp_server_set_enabled", { enabled }),
+  mcpServerRotateToken: () => invoke<McpServerInfo>("mcp_server_rotate_token"),
+  /** Answers an `mcp-server://request` the desktop window handled. */
+  mcpServerReply: (requestId: string, result: unknown, error: string | null) =>
+    invoke<void>("mcp_server_reply", { requestId, result, error }),
   // DeepSeek Harness local host (dsh web --host H --port P)
   dshHostStatus: () => invoke<DshHostStatus>("dsh_host_status"),
   dshHostStart: () => invoke<DshHostStatus>("dsh_host_start"),
