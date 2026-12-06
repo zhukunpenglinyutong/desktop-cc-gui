@@ -197,6 +197,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     streamingByKey: {},
     retryingByKey: {},
     forkingByKey: {},
+    pendingRevert: null,
     unseen: {},
     drafts: {},
     composerAttachments: NO_COMPOSER_ATTACHMENTS,

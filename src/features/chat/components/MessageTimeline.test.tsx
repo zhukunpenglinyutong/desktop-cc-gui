@@ -680,6 +680,130 @@ describe("fork entry through the real row build", () => {
   });
 });
 
+/** 用户气泡上的编辑/撤回入口（真实行构建）。
+ *
+ *  跟分叉入口刻意不同：编辑/撤回挂在**每条用户消息**自己身上（不按
+ *  "本轮最后一段才显示"那套门槛），点击只打开确认框（`pendingRevert`），
+ *  不直接调用 revertTurn——那是会动工作区文件的操作，需要用户在确认框
+ *  里点一次"确定"才真的执行（见 ChatPageDialogs 的 ConfirmDialog）。 */
+describe("edit/revert entry on the user bubble", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const TAB = { engine: "claude", sessionId: "s-1", workspacePath: "/ws" };
+  // 两轮对话：第二轮的用户消息才有「前一轮」可以当撤回/编辑的分叉点。
+  const twoTurns: Message[] = [
+    { seq: 1, role: "user", text: "第一轮提问", ts: null },
+    { seq: 2, role: "assistant", text: "第一轮回复", ts: null },
+    { seq: 3, role: "user", text: "第二轮提问", ts: null },
+    { seq: 4, role: "assistant", text: "第二轮回复", ts: null },
+  ];
+
+  beforeEach(async () => {
+    await i18n.changeLanguage("zh");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    useChatStore.setState({
+      active: TAB,
+      sessions: [{ ...TAB, title: "甲会话" } as never],
+      pendingRevert: null,
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    useChatStore.setState({ active: null, sessions: [], pendingRevert: null });
+  });
+
+  async function renderTimeline(messages = twoTurns) {
+    await act(async () => {
+      root.render(
+        <MessageTimeline
+          session={{ ...EMPTY_SESSION, messages }}
+          streaming={false}
+          onLoadEarlier={() => {}}
+          workspacePath="/ws"
+        />,
+      );
+    });
+  }
+
+  function editButtons(): HTMLButtonElement[] {
+    return [...container.querySelectorAll<HTMLButtonElement>("button[aria-label='编辑']")];
+  }
+  function revertButtons(): HTMLButtonElement[] {
+    return [...container.querySelectorAll<HTMLButtonElement>("button[aria-label='撤回']")];
+  }
+
+  it("每条用户消息各有一对编辑/撤回按钮，不止本轮最后一段才有（跟分叉入口不同）", async () => {
+    await renderTimeline();
+    // 两条用户消息：第一轮没有「前一轮」可以撤回/编辑（禁用但不隐藏），
+    // 第二轮有——按钮数量仍是两对，只是可用性不同。
+    expect(editButtons()).toHaveLength(2);
+    expect(revertButtons()).toHaveLength(2);
+  });
+
+  it("第一轮禁用且说明原因：没有更早的一轮可以当分叉点", async () => {
+    await renderTimeline();
+    const [firstEdit] = editButtons();
+    expect(firstEdit.title).toBe(i18n.t("chat.revertNoEarlierTurn"));
+    expect(firstEdit.getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("点第二轮的「撤回」打开确认框，锚点方向正确（截断点是前一轮，不是自己）", async () => {
+    await renderTimeline();
+    const [, secondRevert] = revertButtons();
+    expect(secondRevert.disabled).toBe(false);
+
+    await act(async () => secondRevert.click());
+
+    const pending = useChatStore.getState().pendingRevert;
+    expect(pending).toMatchObject({
+      engine: "claude",
+      sessionId: "s-1",
+      workspacePath: "/ws",
+      mode: "revert",
+      text: "第二轮提问",
+    });
+    // forkAnchor（截断点）必须是第一轮的锚点，turnAnchor 是第二轮自己的。
+    expect(pending?.forkAnchor).toEqual({
+      userTextSha256: sha256Hex("第一轮提问"),
+      seqHint: 1,
+      tailOccurrence: 0,
+    });
+    expect(pending?.turnAnchor).toEqual({
+      userTextSha256: sha256Hex("第二轮提问"),
+      seqHint: 3,
+      tailOccurrence: 0,
+    });
+    // 点撤回本身只是打开确认框（设入 pendingRevert），还没真正执行。
+  });
+
+  it("点第二轮的「编辑」打开确认框，mode 为 edit", async () => {
+    await renderTimeline();
+    const [, secondEdit] = editButtons();
+
+    await act(async () => secondEdit.click());
+
+    expect(useChatStore.getState().pendingRevert?.mode).toBe("edit");
+    expect(useChatStore.getState().pendingRevert?.text).toBe("第二轮提问");
+  });
+
+  it("没有文本的消息（纯图片轮）不渲染这一整排按钮", async () => {
+    const imageOnly: Message[] = [
+      { seq: 1, role: "user", text: "第一轮", ts: null },
+      { seq: 2, role: "assistant", text: "第一轮回复", ts: null },
+      { seq: 3, role: "user", text: "", images: ["a.png"], ts: null },
+      { seq: 4, role: "assistant", text: "第二轮回复", ts: null },
+    ];
+    await renderTimeline(imageOnly);
+    // 只有第一轮那一对（第二轮没有文本，整排不渲染）。
+    expect(editButtons()).toHaveLength(1);
+    expect(revertButtons()).toHaveLength(1);
+  });
+});
+
 describe("settled response check record", () => {
   let container: HTMLDivElement;
   let root: Root;

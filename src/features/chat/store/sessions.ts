@@ -472,6 +472,9 @@ export function createSessionActions(
   | "reloadSession"
   | "forkSession"
   | "revertTurn"
+  | "requestRevert"
+  | "dismissPendingRevert"
+  | "confirmPendingRevert"
   | "loadEarlier"
   | "archiveSession"
   | "deleteSession"
@@ -1420,6 +1423,38 @@ export function createSessionActions(
           delete forkingByKey[key];
           return { forkingByKey };
         });
+      }
+    },
+
+    /** 打开确认框，不碰任何东西——真正的撤回/编辑动作等用户点"确定"才跑
+     * （`confirmPendingRevert`）。重复点击直接覆盖成最新的目标，不排队。 */
+    requestRevert: (args) => set({ pendingRevert: args }),
+
+    dismissPendingRevert: () => set({ pendingRevert: null }),
+
+    confirmPendingRevert: async () => {
+      const pending = get().pendingRevert;
+      if (!pending) return;
+      // 先关掉确认框：revertTurn 本身要跑一会儿（Fork + 文件还原两个 IPC），
+      // 确认框没必要陪跑，immediately 关闭更符合"点了确定就是答应了"的直觉。
+      set({ pendingRevert: null });
+      const result = await get().revertTurn(
+        pending.engine,
+        pending.sessionId,
+        pending.workspacePath,
+        pending.turnAnchor,
+        pending.forkAnchor,
+      );
+      // result === null：Fork 本身失败，revertTurn 内部已经写好 actionError，
+      // 这里没有新会话可以回填草稿，直接结束。
+      if (result === null || pending.mode !== "edit") return;
+      // 原地换页签后 active 就是新会话——用它的 key 回填草稿/附件。
+      const active = get().active;
+      if (!active) return;
+      const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+      get().setDraft(key, pending.text);
+      if (pending.images.length > 0) {
+        get().setComposerAttachments(key, { images: pending.images, previews: {}, error: null });
       }
     },
 

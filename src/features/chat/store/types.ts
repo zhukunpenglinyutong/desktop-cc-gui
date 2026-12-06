@@ -26,6 +26,22 @@ export type PlanReviewRespondResult =
   | { kind: "conflict"; record: PlanReview }
   | { kind: "error"; error: string };
 
+/** 用户点了气泡上的编辑/撤回按钮，等着在确认框里点"确定"的那一条。
+ *  `turnAnchor` 是目标消息自己这一轮的锚点（文件快照查找用），`forkAnchor`
+ *  是它前一轮的锚点（Fork 截断点用）——两者跟 `revertTurn` 的参数顺序和
+ *  含义一一对应，不要传反。`text`/`images` 是目标消息的原始内容，只有
+ *  `mode === "edit"` 时才用得上（撤回后回填到新会话的草稿框）。 */
+export interface PendingRevert {
+  engine: string;
+  sessionId: string;
+  workspacePath: string;
+  mode: "edit" | "revert";
+  text: string;
+  images: string[];
+  turnAnchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number };
+  forkAnchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number };
+}
+
 /** Per-send options carried from the composer to the spawn request. */
 export interface SendOptions {
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP
@@ -184,6 +200,18 @@ export interface ChatStore {
     turnAnchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number },
     forkAnchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number },
   ) => Promise<{ reverted: string[]; conflicts: string[] } | null>;
+  /** 点了用户气泡上的编辑/撤回按钮，但还没在确认框里点"确定"——`pendingRevert`
+   *  非空就显示确认框（ChatPageDialogs 里渲染），文案走 `mode` 区分编辑/
+   *  撤回。真正调用 `revertTurn` 发生在 `confirmPendingRevert`，取消走
+   *  `dismissPendingRevert`。 */
+  pendingRevert: PendingRevert | null;
+  requestRevert: (args: PendingRevert) => void;
+  dismissPendingRevert: () => void;
+  /** 用户在确认框里点了"确定"：调用 revertTurn；mode 为 "edit" 时成功后
+   *  把原文本/图片写回新会话（revertTurn 原地换过去的那个）的草稿框并
+   *  聚焦输入框，"revert" 不做任何回填——新会话本来就是空草稿，天然满足
+   *  "输入框清空等待新内容"。无论哪种 mode，确认框都会关闭。 */
+  confirmPendingRevert: () => Promise<void>;
   closeTab: (
     engine: string,
     sessionId: string | null,

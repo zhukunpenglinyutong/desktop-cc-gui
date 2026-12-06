@@ -46,6 +46,9 @@ export function ChatPageDialogs({
   );
   const unavailable = useChatStore((s) => s.unavailableNewChat);
   const dismissUnavailable = useChatStore((s) => s.dismissUnavailableNewChat);
+  const pendingRevert = useChatStore((s) => s.pendingRevert);
+  const dismissPendingRevert = useChatStore((s) => s.dismissPendingRevert);
+  const confirmPendingRevert = useChatStore((s) => s.confirmPendingRevert);
   const workspaces = useChatStore((s) => s.workspaces);
   const workspaceAliases = useChatStore((s) => s.workspaceAliases);
   const closeFile = useFilesStore((s) => s.closeFile);
@@ -55,6 +58,18 @@ export function ChatPageDialogs({
   return (
     <>
       {unavailable && <WorkspaceEngineDialog key={unavailable.workspacePath} unavailable={unavailable} onClose={dismissUnavailable} />}
+      {pendingRevert && (
+        <ConfirmDialog
+          danger
+          message={t(pendingRevert.mode === "edit" ? "chat.editConfirmMessage" : "chat.revertConfirmMessage")}
+          onConfirm={() => {
+            // 点确定不等它跑完再关：confirmPendingRevert 自己会先清空
+            // pendingRevert（见该动作的实现注释），这里不需要重复 onClose。
+            void confirmPendingRevert();
+          }}
+          onCancel={dismissPendingRevert}
+        />
+      )}
       {dialog?.kind === "rename" && (
         <PromptDialog
           title={t("chat.renameSession")}

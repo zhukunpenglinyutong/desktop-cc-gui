@@ -7,6 +7,8 @@ import Copy from "lucide-react/dist/esm/icons/copy";
 import Check from "lucide-react/dist/esm/icons/check";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import GitFork from "lucide-react/dist/esm/icons/git-fork";
+import Pencil from "lucide-react/dist/esm/icons/pencil";
+import Undo2 from "lucide-react/dist/esm/icons/undo-2";
 import type { Message } from "@/lib/ipc";
 
 import type { SessionState } from "../store";
@@ -175,32 +177,55 @@ export function resolveForkAnchors(
  * 返回 `null` 表示 M 是这个会话里的第一轮——没有更早的一轮可以当分叉点，
  * 现有的 Fork 机制回答不了"分叉到会话最开头之前"，调用方据此禁用编辑/
  * 撤回按钮，而不是瞎猜一个位置。
+ *
+ * 一次只问一条消息；时间线整体渲染要给**每一行**都算，走下面的批量版本
+ * `resolvePreviousTurnAnchors`（跟 `resolveForkAnchors` 一样一次扫完整
+ * 个列表），不要在循环里对每一行各调一次这个单条版本——那是 O(n²)。
  */
 export function resolvePreviousTurnAnchor(
   neighbors: readonly Message[],
   message: Message,
 ): ForkAnchorTarget | null {
+  if (neighbors.indexOf(message) < 0) return null;
+  return resolvePreviousTurnAnchors(neighbors).get(message) ?? null;
+}
+
+/**
+ * `resolvePreviousTurnAnchor` 的批量版本：一次扫完整个列表，给每一条消息
+ * （不论 user/assistant，还是夹在轮次中间的卡片行）都算出它所属那一轮
+ * **之前**一轮的锚点。时间线渲染用这个，不要对每一行各调一次单条版本。
+ *
+ * 做法：跟着 `resolveForkAnchors` 已经算好的"每条 user 行自己的锚点"走
+ * 一遍，维护「上一条 user 行的锚点」和「上上条（= 当前轮次之前那轮）的
+ * 锚点」两个滚动变量——遇到新的 user 行就说明进入了新的一轮，这时把
+ * 「之前那个滚动值」定为这一轮的"前一轮"，然后再更新滚动值。 */
+export function resolvePreviousTurnAnchors(
+  neighbors: readonly Message[],
+): ReadonlyMap<Message, ForkAnchorTarget> {
   const anchors = resolveForkAnchors(neighbors);
-  const idx = neighbors.indexOf(message);
-  if (idx < 0) return null;
-  // 先定位 M 自己这一轮的起点。
-  let ownTurnStart = -1;
-  for (let i = idx; i >= 0; i -= 1) {
-    if (neighbors[i].role === "user") {
-      ownTurnStart = i;
-      break;
+  const result = new Map<Message, ForkAnchorTarget>();
+  let previousTurnAnchor: ForkAnchorTarget | null = null;
+  let lastUserAnchor: ForkAnchorTarget | null = null;
+  for (const row of neighbors) {
+    if (row.role === "user") {
+      previousTurnAnchor = lastUserAnchor;
+      lastUserAnchor = anchors.get(row) ?? lastUserAnchor;
     }
+    if (previousTurnAnchor) result.set(row, previousTurnAnchor);
   }
-  if (ownTurnStart < 0) return null;
-  // 再从「自己这一轮起点」继续往前找最近的上一条 user 行。
-  for (let i = ownTurnStart - 1; i >= 0; i -= 1) {
-    if (neighbors[i].role === "user") return anchors.get(neighbors[i]) ?? null;
-  }
-  return null;
+  return result;
 }
 
 /** 取某一行的锚点；非消息行（过程组 / 压缩痕迹）没有锚点。 */
 function forkAnchorFor(
+  row: TimelineRow,
+  anchors: ReadonlyMap<Message, ForkAnchorTarget>,
+): ForkAnchorTarget | null {
+  return row.kind === "msg" ? (anchors.get(row.message) ?? null) : null;
+}
+
+/** 同 `forkAnchorFor`，取编辑/撤回用的「前一轮」锚点。 */
+function previousTurnAnchorFor(
   row: TimelineRow,
   anchors: ReadonlyMap<Message, ForkAnchorTarget>,
 ): ForkAnchorTarget | null {
@@ -218,6 +243,7 @@ const TimelineRowView = memo(function TimelineRowView({
   seenTools,
   searchTarget,
   forkAnchor,
+  revertAnchor,
   sessionRemote,
   forkPending,
 }: {
@@ -241,6 +267,10 @@ const TimelineRowView = memo(function TimelineRowView({
   /** 这一行自己的分叉锚点（`resolveForkAnchors` 预先算好）。**不要**改回传整份
    *  消息列表：它在每次流式 flush 时都是新数组，行级 `memo` 会全部失效。 */
   forkAnchor: ForkAnchorTarget | null;
+  /** 编辑/撤回用：这一行所属那一轮**之前**一轮的锚点（`resolvePreviousTurnAnchors`
+   *  预先算好）。跟 `forkAnchor` 不同，这个**不**按 `turnFinal` 置空——编辑/
+   *  撤回按钮挂在每一条用户消息自己身上，不是"本轮最后一个分段"那套可见性。 */
+  revertAnchor: ForkAnchorTarget | null;
   /** 远程会话（不分叉）与该来源会话的分叉在飞标记，透传给消息行。 */
   sessionRemote: boolean;
   forkPending: boolean;
@@ -289,6 +319,11 @@ const TimelineRowView = memo(function TimelineRowView({
       turnStartSeq={turnStartSeq}
       sessionRemote={sessionRemote}
       forkPending={forkPending}
+      // 编辑/撤回不走"本轮最后一段才显示"那套门槛——每条用户消息自己
+      // 身上都要有。`forkAnchor`（本函数收到的、未按 turnFinal 置空的
+      // 那份）正好是这一行自己的锚点，用户行就是它自己。
+      ownTurnAnchor={forkAnchor}
+      revertAnchor={revertAnchor}
       // 一轮里的每个助手分段都解析到**同一个**锚点（`resolveForkAnchors` 按用户
       // 消息分发），把入口摊到每一段只是把同一个操作重复 N 次——真机反馈：一句话
       // 被工具调用拆成几段，每个分段下方都挂一颗分叉图标，长对话看着像刷屏。
@@ -547,24 +582,125 @@ function MessageActions({
   );
 }
 
-/** 用户气泡的复制入口：**hover / 聚焦时出现**，不常驻。
+/** 用户气泡的编辑/撤回/复制一整排：**编辑在复制左边，撤回在复制右边**
+ *  （用户要求的布局）。跟复制共用同一条 hover 常驻规则。
  *
- *  用户气泡上刻意**没有**分叉入口：实际使用中创建分支几乎都是基于助手回复发起的
- *  （「这一轮答得不错，从这儿分个支」），用户气泡常驻一组图标只会让长对话更密。
- *  分叉入口只出现在助手消息下方，且只在该轮最后一个分段、悬停 / 聚焦时显形
- *  （可 Tab 聚焦），见 `MessageActions` 与 `TimelineRowView`。
+ *  编辑/撤回都复用同一套底层机制（Fork 截断 + 按轮快照还原文件），只是
+ *  点击先打开确认框（见 `pendingRevert`/ChatPageDialogs），真正调用
+ *  `revertTurn` 发生在用户确认之后——这是会真的改工作区文件、不可逆的
+ *  操作，不能一点就动手。
  *
- *  复制保留：它是气泡上唯一有用的动作，沿用改动前的 hover 形态
- *  （`opacity-0 group-hover:opacity-100 focus-visible:opacity-100`）——
- *  `focus-visible` 一并点亮，键盘用户 Tab 到时才看得见。 */
-function UserCopyActions({ text }: { text: string }) {
+ *  不可用判定复用 `ForkButton` 的 `forkUnavailableReason`（远程会话/
+ *  引擎不支持/纯图片轮/流式中/分叉在飞），多一种本功能专属的原因：这是
+ *  会话第一轮，没有更早一轮可以当分叉点（`revertNoEarlierTurn`）。两类
+ *  禁用分开表达，同 ForkButton 的既有约定：解释型用 `title` + `aria-disabled`
+ *  （原生 `disabled` 收不到 hover/focus，文案形同没写），进行中用原生
+ *  `disabled` + `cursor-wait`。 */
+function UserActions({
+  text,
+  images,
+  ownTurnAnchor,
+  previousTurnAnchor,
+  engine,
+  sessionId,
+  workspacePath,
+  sessionRemote,
+  forkPending,
+  messageLive,
+}: {
+  text: string;
+  images: string[];
+  ownTurnAnchor: ForkAnchorTarget | null;
+  previousTurnAnchor: ForkAnchorTarget | null;
+  engine: string;
+  sessionId: string | null;
+  workspacePath: string;
+  sessionRemote: boolean;
+  forkPending: boolean;
+  messageLive: boolean;
+}) {
+  const { t } = useTranslation();
+  const requestRevert = useChatStore((s) => s.requestRevert);
   if (!text.trim()) return null;
+  // 待发会话（还没落地的新对话）没有 sessionId，跟"引擎不支持"用同一个
+  // 文案槛——用户看到的是"现在还不能用"，原因对他不重要。
+  const unavailable: ForkUnavailable | "no-earlier-turn" | null = !sessionId
+    ? "engine"
+    : !previousTurnAnchor
+      ? "no-earlier-turn"
+      : forkUnavailableReason({
+          engine,
+          remote: sessionRemote,
+          imageOnly: !(ownTurnAnchor?.text.trim()),
+          live: messageLive,
+          pending: forkPending,
+        });
+  const blockedReason =
+    unavailable === "remote"
+      ? t("chat.forkUnavailableRemote")
+      : unavailable === "engine"
+        ? t("chat.forkUnavailableEngine")
+        : unavailable === "image-only"
+          ? t("chat.forkUnavailableImageOnly")
+          : unavailable === "no-earlier-turn"
+            ? t("chat.revertNoEarlierTurn")
+            : null;
+  const disabled = unavailable !== null && !blockedReason;
+  const request = (mode: "edit" | "revert") => {
+    if (unavailable !== null || !sessionId || !ownTurnAnchor || !previousTurnAnchor) return;
+    requestRevert({
+      engine,
+      sessionId,
+      workspacePath,
+      mode,
+      text,
+      images,
+      turnAnchor: {
+        userTextSha256: sha256Hex(ownTurnAnchor.text),
+        seqHint: ownTurnAnchor.seq,
+        tailOccurrence: ownTurnAnchor.tail,
+      },
+      forkAnchor: {
+        userTextSha256: sha256Hex(previousTurnAnchor.text),
+        seqHint: previousTurnAnchor.seq,
+        tailOccurrence: previousTurnAnchor.tail,
+      },
+    });
+  };
+  const btnClass = cx(
+    ICON_BTN,
+    "message-revert-btn",
+    unavailable === "busy" ? ICON_BTN_BUSY : ICON_BTN_FROZEN,
+    "opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100",
+  );
   return (
     <div className="mt-0.5 flex items-center gap-0.5">
+      <button
+        type="button"
+        aria-label={t("chat.editMessage")}
+        title={blockedReason ?? t("chat.editMessage")}
+        aria-disabled={blockedReason ? true : undefined}
+        disabled={disabled}
+        onClick={() => request("edit")}
+        className={btnClass}
+      >
+        <Pencil className="size-3.5" aria-hidden />
+      </button>
       <CopyButton
         text={text}
         className="opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100"
       />
+      <button
+        type="button"
+        aria-label={t("chat.revertMessage")}
+        title={blockedReason ?? t("chat.revertMessage")}
+        aria-disabled={blockedReason ? true : undefined}
+        disabled={disabled}
+        onClick={() => request("revert")}
+        className={btnClass}
+      >
+        <Undo2 className="size-3.5" aria-hidden />
+      </button>
     </div>
   );
 }
@@ -607,7 +743,24 @@ function AgentBadge({
 /** User bubble. The agent block sendPrompt appended stays in history (the
  *  CLI transcript owns it), but the bubble strips it and carries the agent
  *  identity as a small badge above, mirroring the meta row's caption type. */
-function UserMessageRow({ message, workspacePath }: { message: Message; workspacePath: string }) {
+function UserMessageRow({
+  message,
+  workspacePath,
+  ownTurnAnchor,
+  previousTurnAnchor,
+  sessionRemote,
+  forkPending,
+  messageLive,
+}: {
+  message: Message;
+  workspacePath: string;
+  ownTurnAnchor: ForkAnchorTarget | null;
+  previousTurnAnchor: ForkAnchorTarget | null;
+  sessionRemote: boolean;
+  forkPending: boolean;
+  messageLive: boolean;
+}) {
+  const scoped = useScopedSession();
   const stripped = useMemo(() => stripAgentBlock(message.text), [message.text]);
   const renderedText = useMemo(() => {
     const root = workspacePath;
@@ -652,8 +805,20 @@ function UserMessageRow({ message, workspacePath }: { message: Message; workspac
           一致；而分叉锚点用 `message.text` 原文——后端要拿它算 sha256 与转录本比对，
           转录本里含 sendPrompt 追加的 agent 区块。两者**故意不同源，不要"统一"**：
           改成原文复制会让用户把 agent 区块一起复制走，改成 strip 文本做锚点则后端
-          定位不到该轮。用户气泡只有复制（hover 出现），没有分叉入口。 */}
-      <UserCopyActions text={stripped.text} />
+          定位不到该轮。编辑/撤回同样用 `message.text` 原文算锚点，跟分叉一个来源，
+          理由相同。 */}
+      <UserActions
+        text={stripped.text}
+        images={message.images ?? []}
+        ownTurnAnchor={ownTurnAnchor}
+        previousTurnAnchor={previousTurnAnchor}
+        engine={scoped?.engine ?? ""}
+        sessionId={scoped?.sessionId ?? null}
+        workspacePath={scoped?.workspacePath ?? workspacePath}
+        sessionRemote={sessionRemote}
+        forkPending={forkPending}
+        messageLive={messageLive}
+      />
     </div>
   );
 }
@@ -663,6 +828,8 @@ export const MessageRow = memo(function MessageRow({
   workspacePath,
   turnFinal,
   forkAnchor,
+  ownTurnAnchor = null,
+  revertAnchor = null,
   turnLive = false,
   turnStartSeq = null,
   sessionRemote = false,
@@ -674,6 +841,12 @@ export const MessageRow = memo(function MessageRow({
   /** 这条消息的分叉锚点（`resolveForkAnchors` 预先算好）。`null` 表示这条消息
    *  回溯不到「该轮的用户消息」——此时不显示分叉入口，而不是猜一个位置。 */
   forkAnchor?: ForkAnchorTarget | null;
+  /** 编辑/撤回用：这条消息自己这一轮的锚点（用户行就是它自己）；不按
+   *  turnFinal 置空。只有 message.role === "user" 时才会用到。 */
+  ownTurnAnchor?: ForkAnchorTarget | null;
+  /** 编辑/撤回用：这条消息所属那一轮**之前**一轮的锚点（Fork 截断点）。
+   *  `null` 表示这是会话第一轮，没有更早一轮可以当分叉点。 */
+  revertAnchor?: ForkAnchorTarget | null;
   /** 本轮还在流式：分叉入口保留占位但禁用。 */
   turnLive?: boolean;
   /** 当前这一轮起点那条用户消息的 seq；`null` = 不区分轮次（只认 `message.live`）。 */
@@ -751,7 +924,17 @@ export const MessageRow = memo(function MessageRow({
   const onFork = () =>
     forkTarget && forkTarget.text.trim() && requestFork(forkTarget.text, forkTarget.seq, forkTarget.tail);
   if (message.role === "user") {
-    return <UserMessageRow message={message} workspacePath={workspacePath} />;
+    return (
+      <UserMessageRow
+        message={message}
+        workspacePath={workspacePath}
+        ownTurnAnchor={ownTurnAnchor}
+        previousTurnAnchor={revertAnchor}
+        sessionRemote={sessionRemote}
+        forkPending={forkPending}
+        messageLive={messageLive}
+      />
+    );
   }
   return (
     <div className="group flex flex-col text-left">
@@ -1061,6 +1244,9 @@ export const MessageTimeline = memo(function MessageTimeline({
   // 每行拿到的是自己的 `{text, seq}`——行级 memo 因此仍然有效。详见
   // `resolveForkAnchors` 的注释。
   const forkAnchors = useMemo(() => resolveForkAnchors(items), [items]);
+  // 编辑/撤回用：每一行所属那一轮**之前**一轮的锚点，跟 forkAnchors 一样
+  // 只在消息列表变化时重算一次（不是每行各算一次，见函数注释的 O(n²) 提醒）。
+  const previousTurnAnchors = useMemo(() => resolvePreviousTurnAnchors(items), [items]);
   // Anchor rail: one dash per user message (reference: messageAnchors).
   const buildAnchorRows = useMemo(createAnchorRowsBuilder, []);
   const anchors = useMemo(() => buildAnchorRows(rows), [buildAnchorRows, rows]);
@@ -1393,6 +1579,7 @@ export const MessageTimeline = memo(function MessageTimeline({
                     seenTools={seenTools}
                     searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
                     forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
+                    revertAnchor={previousTurnAnchorFor(rows[item.index], previousTurnAnchors)}
                     sessionRemote={sessionRemote}
                     forkPending={forkPending}
                   />

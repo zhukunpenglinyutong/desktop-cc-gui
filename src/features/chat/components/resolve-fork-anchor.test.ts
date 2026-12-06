@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveForkAnchor, resolveForkAnchors, resolvePreviousTurnAnchor } from "./MessageTimeline";
+import { resolveForkAnchor, resolveForkAnchors, resolvePreviousTurnAnchor, resolvePreviousTurnAnchors } from "./MessageTimeline";
 import type { Message } from "@/lib/ipc";
 
 const msg = (seq: number, role: string, text: string): Message => ({
@@ -187,5 +187,27 @@ describe("resolvePreviousTurnAnchor（编辑/撤回用的锚点：目标这一�
       seq: 3,
       tail: 1,
     });
+  });
+});
+
+describe("resolvePreviousTurnAnchors（批量版本，时间线渲染实际用这个）", () => {
+  it("跟逐条调用单条版本的结果一致（每一行都对得上）", () => {
+    const withCard: Message[] = [
+      msg(1, "user", "第一轮"),
+      msg(2, "assistant", "第一轮回复"),
+      msg(3, "user", "第二轮"),
+      msg(4, "grant", "授权"),
+      msg(5, "question", "问答"),
+      msg(6, "assistant", "第二轮回复"),
+      msg(7, "user", "第三轮"),
+    ];
+    const batch = resolvePreviousTurnAnchors(withCard);
+    for (const row of withCard) {
+      expect(batch.get(row) ?? null).toEqual(resolvePreviousTurnAnchor(withCard, row));
+    }
+  });
+
+  it("空列表返回空 map，不抛错", () => {
+    expect(resolvePreviousTurnAnchors([]).size).toBe(0);
   });
 });
