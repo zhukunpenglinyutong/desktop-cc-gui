@@ -614,6 +614,24 @@ export const ChatConversation = memo(function ChatConversation({
     supportsImages,
     composerInputRef,
   });
+  // 把排队里的一条消息编辑回输入框：图片/文本都原样搬回去，再把那一条
+  // 从队列摘掉——用户在输入框里改完照常发送即可，不需要新开一条路径。
+  const setComposerAttachments = useChatStore((s) => s.setComposerAttachments);
+  const handleEditQueued = useCallback(
+    (id: string) => {
+      const item = queue.find((q) => q.id === id);
+      if (!item) return;
+      removeQueued(id, key);
+      handleDraftChange(item.text);
+      // 没有图片时不写一次空附件——会盖掉用户这期间自己粘贴/拖进来的图片
+      // （setComposerAttachments(key, null) 是显式清空，跟"不碰"不是一回事）。
+      if (item.images.length > 0) {
+        setComposerAttachments(key, { images: item.images, previews: {}, error: null });
+      }
+      composerInputRef.current?.focus();
+    },
+    [queue, removeQueued, key, handleDraftChange, setComposerAttachments, composerInputRef],
+  );
   // 插件桥给出该工作区的引擎允许表(meta 形状留在插件侧,宿主不解释);
   // null = 非接管工作区,按本机探针展示。
   const uiHooks = useWorkspaceUIHooks();
@@ -681,6 +699,7 @@ export const ChatConversation = memo(function ChatConversation({
         onRemoveQueued={handleRemoveQueued}
         onMoveQueued={handleMoveQueued}
         onSendQueuedNow={handleSendQueuedNow}
+        onEditQueued={handleEditQueued}
         onClearQueued={handleClearQueue}
         imageError={imageError}
         branchError={branchError}

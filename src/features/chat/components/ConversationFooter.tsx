@@ -492,6 +492,7 @@ export function ConversationFooter({
   onRemoveQueued,
   onMoveQueued,
   onSendQueuedNow,
+  onEditQueued,
   onClearQueued,
   imageError,
   branchError,
@@ -530,6 +531,8 @@ export function ConversationFooter({
   onRemoveQueued: (id: string) => void;
   onMoveQueued: (id: string, direction: QueueMoveDirection) => void;
   onSendQueuedNow: (id: string) => void;
+  /** Load a queued row back into the composer for editing. Absent = no edit button. */
+  onEditQueued?: (id: string) => void;
   onClearQueued?: () => void;
   imageError: string | null;
   branchError: string | null;
@@ -635,7 +638,7 @@ export function ConversationFooter({
             </span>
           </div>
         )}
-        <MessageQueue queue={queue} onRemove={onRemoveQueued} onMove={onMoveQueued} onSendNow={onSendQueuedNow} onClear={onClearQueued} className={centerColumnClass(wideLayout)} />
+        <MessageQueue queue={queue} onRemove={onRemoveQueued} onMove={onMoveQueued} onSendNow={onSendQueuedNow} onEdit={onEditQueued} onClear={onClearQueued} className={centerColumnClass(wideLayout)} />
         <ErrorBanner message={imageError} onDismiss={onDismissImageError} />
         <ErrorBanner message={branchError} onDismiss={onDismissBranchError} />
         <AttachmentChips

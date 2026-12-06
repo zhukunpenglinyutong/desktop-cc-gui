@@ -180,6 +180,7 @@ export const ko: Messages = {
     send: "보내기",
     stop: "중지",
     queueRemove: "대기열에서 제거",
+    queueEdit: "편집",
     queueSendNow: "보내기",
     queueMoveUp: "위로 이동",
     queueMoveDown: "아래로 이동",

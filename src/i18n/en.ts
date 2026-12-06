@@ -188,6 +188,7 @@ export const en: Messages = {
     send: "Send",
     stop: "Stop",
     queueRemove: "Remove from queue",
+    queueEdit: "Edit",
     queueSendNow: "Send",
     queueMoveUp: "Move up",
     queueMoveDown: "Move down",

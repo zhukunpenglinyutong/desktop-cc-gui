@@ -184,6 +184,7 @@ export const zh = {
     send: "发送",
     stop: "停止",
     queueRemove: "移出队列",
+    queueEdit: "编辑",
     queueSendNow: "发送",
     queueMoveUp: "上移",
     queueMoveDown: "下移",
