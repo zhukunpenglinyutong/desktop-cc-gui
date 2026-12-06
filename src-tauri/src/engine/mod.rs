@@ -49,6 +49,8 @@ mod reader;
 mod registry;
 pub mod resolve;
 mod shell_env;
+/// 每轮文件快照：撤回 / 编辑功能的后盾，见模块文档。
+pub mod snapshot;
 pub mod wsl_transport;
 
 pub(crate) use resolve::command_for_binary;
