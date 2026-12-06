@@ -23,6 +23,11 @@ const MissionWorkbench = lazy(() =>
     default: m.MissionWorkbench,
   })),
 );
+const SubagentWorkbench = lazy(() =>
+  import("@/features/subagents/components/SubagentWorkbench").then((m) => ({
+    default: m.SubagentWorkbench,
+  })),
+);
 // 插件 hub 也在打开时才加载（插件商店/管理不是启动路径）。
 const PluginHub = lazy(() =>
   import("@/features/plugins/hub/PluginHub").then((m) => ({ default: m.PluginHub })),
@@ -81,6 +86,7 @@ function centerSurfaces(input: {
   pluginHubActive: boolean;
   missionActive: boolean;
   notesActive: boolean;
+  subagentsActive: boolean;
   diffOpen: boolean;
 }): {
   chat: boolean;
@@ -90,6 +96,7 @@ function centerSurfaces(input: {
   hub: boolean;
   mission: boolean;
   notes: boolean;
+  subagents: boolean;
 } {
   if (input.diffOpen) {
     return {
@@ -100,6 +107,7 @@ function centerSurfaces(input: {
       hub: false,
       mission: false,
       notes: false,
+      subagents: false,
     };
   }
   const browserInView = input.activeBrowserId !== null;
@@ -110,6 +118,9 @@ function centerSurfaces(input: {
   // 插件中心 / 任务工作台（自动弹出时若前两者在视，页签高亮先落到自己的页签，
   // 用户点一下即可切回来）。
   const notesInView = input.notesActive && !missionInView && !hubInView;
+  // 子智能体工作台同级：用户主动打开，但任务工作台/插件中心仍优先在视。
+  const subagentsInView =
+    input.subagentsActive && !missionInView && !hubInView && !notesInView;
   return {
     chat: !(
       input.activeFilePath ||
@@ -117,7 +128,8 @@ function centerSurfaces(input: {
       pluginInView ||
       hubInView ||
       missionInView ||
-      notesInView
+      notesInView ||
+      subagentsInView
     ),
     editor:
       input.activeFilePath !== null &&
@@ -125,12 +137,14 @@ function centerSurfaces(input: {
       !pluginInView &&
       !hubInView &&
       !missionInView &&
-      !notesInView,
-    browser: browserInView && !missionInView && !hubInView && !notesInView,
-    plugin: pluginInView && !missionInView && !hubInView && !notesInView,
+      !notesInView &&
+      !subagentsInView,
+    browser: browserInView && !missionInView && !hubInView && !notesInView && !subagentsInView,
+    plugin: pluginInView && !missionInView && !hubInView && !notesInView && !subagentsInView,
     hub: hubInView,
     mission: missionInView,
     notes: notesInView,
+    subagents: subagentsInView,
   };
 }
 
@@ -154,6 +168,8 @@ export function ChatCenterPane({
   missionActive,
   notesOpen,
   notesActive,
+  subagentsOpen,
+  subagentsActive,
   diffView,
   diffStatus,
   closeDiff,
@@ -181,6 +197,9 @@ export function ChatCenterPane({
   /** 版本更新说明中心页签（更新检查发现新版本时自动打开）：是否打开 / 是否在视。 */
   notesOpen: boolean;
   notesActive: boolean;
+  /** 子智能体工作台中心页签：是否打开 / 是否在视。 */
+  subagentsOpen: boolean;
+  subagentsActive: boolean;
   diffView: { workspacePath: string; target: DiffTarget } | null;
   diffStatus: GitStatus | undefined;
   closeDiff: () => void;
@@ -205,6 +224,7 @@ export function ChatCenterPane({
     pluginHubActive,
     missionActive,
     notesActive,
+    subagentsActive,
     diffOpen: diffView !== null,
   });
   return (
@@ -226,6 +246,16 @@ export function ChatCenterPane({
                 <EditorPane path={path} />
               </SurfaceItem>
             ))}
+          </Suspense>
+      </Surface>
+      )}
+
+      {/* 子智能体工作台（原生单实例页签）：打开后保持挂载，只切可见性，
+          实时泳道随 chat store 的 bySession 流式更新，切页签不丢状态。 */}
+      {subagentsOpen && (
+        <Surface visible={surfaces.subagents}>
+          <Suspense fallback={<CenteredSpinner />}>
+            <SubagentWorkbench />
           </Suspense>
         </Surface>
       )}

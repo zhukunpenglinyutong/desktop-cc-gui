@@ -6,6 +6,7 @@ import { useBrowserStore } from "@/features/browser/store";
 import { useFilesStore } from "@/features/files/store";
 import { useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
+import { useSubagentWorkbenchStore } from "@/features/subagents/store";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { ARCHIVED_SECTION_ID } from "@/components/application/ai-chat/use-sidebar-state";
 import { copyText } from "@/lib/clipboard";
@@ -456,6 +457,13 @@ export function useChatSidebar({
     useMissionStore.getState().openWorkbench();
     collapseSidebarOnMobile();
   }, [collapseSidebarOnMobile]);
+  // Sidebar 子智能体 nav entry（原生）：打开中心页签的实时泳道面板，其他
+  // 中心面（浏览器/文件/插件页/差异）暂时让位；数据留在 chat store。
+  const handleOpenSubagents = useCallback(() => {
+    dismissCenterSurfaces();
+    useSubagentWorkbenchStore.getState().openWorkbench();
+    collapseSidebarOnMobile();
+  }, [collapseSidebarOnMobile]);
   // Sidebar 插件 nav entry（原生）：打开插件中心中心页签（市场 + 已安装管理）。
   const handleOpenPlugins = useCallback(() => {
     dismissCenterSurfaces();
@@ -518,6 +526,7 @@ export function useChatSidebar({
     handleNewBrowser,
     handleOpenPlugins,
     handleOpenMission,
+    handleOpenSubagents,
     handleReorderWorkspaces,
     handleDropWorkspaceToSection,
     handleCreateGroup,

@@ -1989,6 +1989,17 @@ export const ko: Messages = {
       composerGroup: "입력창"
     }
   },
+  subagents: {
+    title: "하위 에이전트",
+    subtitle: "실시간 · 현재 열린 대화만 표시",
+    laneProgress: "{{done}}/{{total}}",
+    emptyTitle: "진행 중인 하위 에이전트가 없습니다",
+    emptyBody: "열려 있는 대화에서 하위 에이전트가 생성되면 여기에 실시간으로 표시됩니다. 대화를 닫으면 기록도 함께 사라집니다.",
+    detailEyebrow: "하위 에이전트 상세",
+    detailInstruction: "지시 내용",
+    detailReadonlyNote: "대부분의 엔진은 하위 에이전트의 지시 내용과 최종 결과만 보고하며, 턴 단위의 대화 과정은 공개하지 않습니다.",
+    openSession: "\"{{name}}\" 대화 열기"
+  },
   mission: {
     title: "미션 작업대",
     nativeTag: "네이티브",

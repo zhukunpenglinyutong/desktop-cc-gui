@@ -2118,6 +2118,17 @@ export const en: Messages = {
       composerGroup: "Composer",
     },
   },
+  subagents: {
+    title: "Subagents",
+    subtitle: "Real-time · open sessions only",
+    laneProgress: "{{done}}/{{total}}",
+    emptyTitle: "No subagent activity yet",
+    emptyBody: "A lane appears here the moment any open conversation dispatches a subagent, in real time. Closing that conversation clears its lane too.",
+    detailEyebrow: "Subagent detail",
+    detailInstruction: "Instruction",
+    detailReadonlyNote: "Most engines' subagent protocols only report the instruction and the final result — not the turn-by-turn exchange.",
+    openSession: "Open “{{name}}”",
+  },
   mission: {
     // Entry & frame
     title: "Mission Workbench",

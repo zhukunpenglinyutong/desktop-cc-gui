@@ -2049,6 +2049,17 @@ export const zh = {
       composerGroup: "输入框",
     },
   },
+  subagents: {
+    title: "子智能体",
+    subtitle: "实时 · 仅展示当前已打开的会话",
+    laneProgress: "{{done}}/{{total}}",
+    emptyTitle: "暂无子智能体任务",
+    emptyBody: "当任一已打开的对话派生出子智能体时，会在这里实时显示进度；关闭对话后其记录也会一起消失。",
+    detailEyebrow: "子智能体详情",
+    detailInstruction: "指令",
+    detailReadonlyNote: "多数引擎的子智能体协议只上报指令与最终结果，不对外暴露逐轮往来过程。",
+    openSession: "打开「{{name}}」对话",
+  },
   mission: {
     // 入口与框架
     title: "任务工作台",

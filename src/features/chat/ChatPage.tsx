@@ -147,6 +147,8 @@ export default function ChatPage() {
     pluginHubActive,
     missionOpen,
     missionActive,
+    subagentsOpen,
+    subagentsActive,
     notesOpen,
     notesActive,
     diffView,
@@ -175,6 +177,7 @@ export default function ChatPage() {
     handleNewBrowser,
     handleOpenPlugins,
     handleOpenMission,
+    handleOpenSubagents,
     handleReorderWorkspaces,
     handleDropWorkspaceToSection,
     handleCreateGroup,
@@ -250,6 +253,7 @@ export default function ChatPage() {
         onNewBrowser={!isWeb && betaNewBrowser ? handleNewBrowser : undefined}
         onOpenPlugins={handleOpenPlugins}
         onOpenMission={betaMissionWorkbench ? handleOpenMission : undefined}
+        onOpenSubagents={handleOpenSubagents}
         onReorderWorkspaces={handleReorderWorkspaces}
         onDropWorkspaceToSection={handleDropWorkspaceToSection}
         onCreateGroup={handleCreateGroup}
@@ -330,6 +334,8 @@ export default function ChatPage() {
             pluginHubActive={pluginHubActive}
             missionOpen={missionOpen}
             missionActive={missionActive}
+            subagentsOpen={subagentsOpen}
+            subagentsActive={subagentsActive}
             notesOpen={notesOpen}
             notesActive={notesActive}
             diffView={diffView}
