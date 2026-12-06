@@ -167,11 +167,14 @@ pub struct UndoReport {
 
 /// 按 `before`/`after` 两份清单还原工作区。
 ///
-/// 四种落点（按"这个路径在 before/after 里有没有记录"分类，而不是只看
+/// 五种落点（按"这个路径在 before/after 里有没有记录"分类，而不是只看
 /// "现在存在不存在"——两份清单都缺失 vs. 只在一份里缺失,含义完全不同）：
 ///
 /// - 两份都没有这个路径：这一轮完全没碰过它（或者一直超限被跳过），
 ///   永不触碰。
+/// - 两份都有且哈希相同：这一轮也没碰过它（内容从头到尾没变）——不能
+///   当成"安全还原"去重写一遍同样的内容再计进 reverted，那是把"什么都
+///   没发生"误报成"改动过"（CI 跑出来的真实回归，见下方同名测试）。
 /// - 只在 before 里有（after 没有）：可能是"这一轮删掉了它"，也可能是
 ///   "这一轮把它改大超过了快照上限,after 跳过了它但它还在"——这两种解释
 ///   互相矛盾,不能瞎猜。磁盘上这个路径**确实不存在**才采信"删掉了"的
@@ -179,7 +182,7 @@ pub struct UndoReport {
 ///   报冲突,不碰它。
 /// - 只在 after 里有（before 没有）：这一轮创建的。当前内容跟 after 记录
 ///   的一致才安全还原成"删除"；不一致（被后续动过）报冲突。
-/// - 两份都有：标准情形，当前内容跟 after 记录一致才安全还原成 before
+/// - 两份都有且哈希不同：标准情形，当前内容跟 after 记录一致才安全还原成 before
 ///   的内容；不一致报冲突。
 pub(crate) fn restore_manifest(
     workspace_path: &Path,
@@ -196,12 +199,19 @@ pub(crate) fn restore_manifest(
         let target = workspace_path.join(rel);
         let before_hash = before.get(rel);
         let after_hash = after.get(rel);
+        // 两头哈希一致：这一轮根本没碰过这个路径（CI 跑出来的真实回归：
+        // 漏了这一支,原来会把它当成"安全还原"重新写一遍同样的内容,
+        // 还计进 reverted——对一个这一轮完全没动过的文件,正确动作是
+        // 什么都不做,不是"改"也不是"冲突"）。
+        if before_hash == after_hash {
+            continue;
+        }
         let current_hash = std::fs::read(&target).ok().map(|bytes| sha256_hex(&bytes));
 
         let safe_to_revert = match (before_hash, after_hash) {
             (Some(_), None) => target.exists().not_(),
             (_, Some(expected)) => current_hash.as_deref() == Some(expected.as_str()),
-            (None, None) => unreachable!("paths collected from before/after keys"),
+            (None, None) => unreachable!("before_hash == after_hash handled above"),
         };
 
         if !safe_to_revert {
@@ -583,11 +593,11 @@ mod tests {
         let ws = Scratch::new("restore-oversize-ws");
         std::fs::write(ws.0.join("grew.txt"), b"small").unwrap();
         let before = capture_snapshot(&ws.0).unwrap().unwrap();
-        // 真实场景是文件被改到超过 MAX_SNAPSHOT_FILE_BYTES,这里直接
-        // 构造一份"after 清单里没有这个路径,但磁盘上文件还在"的
-        // after 清单来复现同样的歧义,不必真的写 8MB。
-        let mut after = Manifest::new();
-        after.insert("other.txt".to_string(), sha256_hex(b"irrelevant"));
+        // 真实场景是文件被改到超过 MAX_SNAPSHOT_FILE_BYTES,after 清单
+        // 跳过了它。模拟成一份空的 after 清单——"没有任何记录",而不是
+        // 塞一个磁盘上并不存在的无关路径(那样会让该路径自己也被判成
+        // 冲突,污染这条测试只想验证 grew.txt 一条路径的本意)。
+        let after = Manifest::new();
         std::fs::write(ws.0.join("grew.txt"), b"now huge (simulated)").unwrap();
 
         let report = restore_manifest(&ws.0, &before, &after);
