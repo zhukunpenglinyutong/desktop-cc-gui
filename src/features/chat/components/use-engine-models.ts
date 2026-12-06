@@ -56,6 +56,16 @@ function configuredModel(
   return raw ? providerModel(engineId as EngineId, raw).trim() : "";
 }
 
+/** The engine's default channel id (`section.current`), the same channel
+ *  `configuredModel(engineId, cliConfig)` (no override) reads from. The pin
+ *  effect follows this channel, never the session-resolved one — so its
+ *  "known ids" must be sourced from here too. */
+function engineDefaultChannelId(engineId: string, cliConfig: CliConfig | null): string {
+  const section = cliConfig?.[engineId as EngineId];
+  const id = (section?.current || "").trim();
+  return id && !isPseudoProvider(id) ? id : "";
+}
+
 /** Catalog ids can be `provider/model` composites (DSH's session/modelCatalog
  *  flattens to them) while the channel's configured model is stored bare —
  *  the same model then listed twice: once raw, once catalogued. Resolve a
@@ -134,6 +144,10 @@ export function useEngineModels(
         .getAppSettings()
         .then((s) => setCustomModels(s.customModels ?? {}))
         .catch(() => {});
+      // 渠道编辑弹窗可能改了 baseUrl/apiKey，也可能是用户在一次失败的探测后
+      // 手动保存了设置：两种情况都应该重新探测，而不是让旧地址的结果或者
+      // 一次性的失败永久占住这个渠道的缓存位。
+      channelProbed.current.clear();
     };
     reload();
     window.addEventListener(CLI_CONFIG_CHANGED_EVENT, reload);
@@ -250,6 +264,10 @@ export function useEngineModels(
   // channel for an engine names a real channel with a baseUrl configured.
   useEffect(() => {
     for (const engine of engines) {
+      // 停用的引擎（设置 → CLI 管理）不该被联网探测——跟引擎 catalog 探测
+      // effect 同样的理由：这是会真的带着 API Key 发请求的敏感操作，用户
+      // 关掉的引擎必须真正不被触发，而不是只在手动 refresh 时才过滤。
+      if (!engine.enabled) continue;
       const channelId = (providers[engine.id] ?? "").trim();
       if (!channelId || isPseudoProvider(channelId)) continue;
       const entry = providerEntries(
@@ -284,7 +302,12 @@ export function useEngineModels(
       const channelId = (providers[engine.id] ?? "").trim();
       const channelKey =
         channelId && !isPseudoProvider(channelId) ? `${engine.id}:${channelId}` : "";
-      const channelModels = channelKey ? channelModelsByKey[channelKey] ?? [] : [];
+      // 探测返回的是渠道中继的裸 id；DSH 这类引擎的 catalog 用的是
+      // provider/model 复合 id，裸 id 不折叠会在列表里重复一行（回归：
+      // 这正是已有用例在修过的问题，这里对渠道探测结果做同样的折叠）。
+      const channelModels = (channelKey ? channelModelsByKey[channelKey] ?? [] : []).map((id) =>
+        resolveCompositeId(id, catalogIds),
+      );
       const current = resolveCompositeId(models[engine.id]?.trim() ?? "", catalogIds);
       // Remote workspace (WSL distro): local channel/custom models cannot
       // run there — the distro CLI's own list is the entire menu.
@@ -348,18 +371,28 @@ export function useEngineModels(
       // Pin/invalidation follows the engine default, not the session channel —
       // opening a session on another channel must not rewrite defaultModels.
       const configured = configuredModel(engine.id, cliConfig);
-      const ids = new Set((catalogs[engine.id]?.models ?? []).map((m) => m.id));
+      const catalogIds = (catalogs[engine.id]?.models ?? []).map((m) => m.id);
+      const ids = new Set(catalogIds);
       // Remote workspace: only the distro CLI's list is selectable — no
       // local channel/custom ids. Custom ids stay selectable past the
       // authoritative-catalog reset on local workspaces only.
       if (!catalogs[engine.id]?.remote) {
         if (configured) ids.add(configured);
         for (const id of customModels[engine.id] ?? []) ids.add(id);
+        // 渠道探测结果也要并进来——否则一个 authoritative catalog 的引擎
+        // （claude/codex/kimi/grok）选中探测到的模型后，pin effect 会判定
+        // 它不在"已知集合"里，立刻把选择改回渠道配置的单个模型（阻塞项：
+        // 新对话里选中探测到的模型会被 pin effect 改回去）。
+        const defaultChannel = engineDefaultChannelId(engine.id, cliConfig);
+        if (defaultChannel) {
+          const key = `${engine.id}:${defaultChannel}`;
+          for (const id of channelModelsByKey[key] ?? []) ids.add(resolveCompositeId(id, catalogIds));
+        }
       }
       result[engine.id] = ids;
     }
     return result;
-  }, [engines, cliConfig, catalogs, wsKey, customModels]);
+  }, [engines, cliConfig, catalogs, wsKey, customModels, channelModelsByKey]);
   // Official + custom channels for the flyout. Skip the list when the engine
   // has no in-app channels — a lone 官方配置 row is noise.
   const channelsByEngine = useMemo(() => {

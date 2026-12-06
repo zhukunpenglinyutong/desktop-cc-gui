@@ -5,6 +5,7 @@ import type { CliConfig, EngineCatalog, EngineInfo, ProviderSection } from "@/li
 import { ipc } from "@/lib/ipc";
 import "@/lib/i18n";
 import i18n from "@/lib/i18n";
+import { notifyCliConfigChanged } from "@/features/settings/providers";
 import { useEngineModels, type EngineModelsState } from "./use-engine-models";
 
 vi.mock("@/lib/ipc", () => ({
@@ -39,6 +40,24 @@ const engineInfo = (id: string, available: boolean, enabled = true): EngineInfo 
 });
 
 const noopPin = async () => {};
+
+// \u6a21\u5757\u7ea7\uff0c\u4ee5\u4fbf\u6240\u6709 describe \u5757\u5171\u7528\uff08\u539f\u6765\u53ea\u5728\u7b2c\u4e00\u4e2a describe \u91cc\uff09\u3002
+const EMPTY_SECTION: ProviderSection = { providers: {}, current: null };
+const cliConfigWith = (claude: ProviderSection): CliConfig => ({
+  claude,
+  kimi: EMPTY_SECTION,
+  grok: EMPTY_SECTION,
+  codex: EMPTY_SECTION,
+  pi: EMPTY_SECTION,
+  omp: EMPTY_SECTION,
+  dsh: EMPTY_SECTION,
+  agy: EMPTY_SECTION,
+  opencode: EMPTY_SECTION,
+  qoder: EMPTY_SECTION,
+  "qoder-cn": EMPTY_SECTION,
+  minimax: EMPTY_SECTION,
+  codebuddy: EMPTY_SECTION,
+});
 
 beforeEach(() => {
   container = document.createElement("div");
@@ -100,23 +119,6 @@ async function show(
 }
 
 describe("useEngineModels channel models", () => {
-  const EMPTY_SECTION: ProviderSection = { providers: {}, current: null };
-  const cliConfigWith = (claude: ProviderSection): CliConfig => ({
-    claude,
-    kimi: EMPTY_SECTION,
-    grok: EMPTY_SECTION,
-    codex: EMPTY_SECTION,
-    pi: EMPTY_SECTION,
-    omp: EMPTY_SECTION,
-    dsh: EMPTY_SECTION,
-    agy: EMPTY_SECTION,
-    opencode: EMPTY_SECTION,
-    qoder: EMPTY_SECTION,
-    "qoder-cn": EMPTY_SECTION,
-    minimax: EMPTY_SECTION,
-    codebuddy: EMPTY_SECTION,
-  });
-
   it("切换渠道后别名行改指该渠道映射的模型", async () => {
     // 报告的问题:选中渠道 ss2a 后模型列表仍是官方 settings.json 解析出的行
     // （后端 catalog 只认 CLI 自己的配置）。渠道自己的 ANTHROPIC_DEFAULT_*_MODEL
@@ -282,6 +284,32 @@ describe("useEngineModels channel models", () => {
     expect(idsForB).toEqual(expect.arrayContaining(["b-model-1", "b-model-2"]));
     expect(idsForB).not.toContain("a-model-1");
   });
+
+  it("渠道探测到的裸模型 id 与目录的 provider/model 复合 id 合并为一行，不再重复（issue 5 回归）", async () => {
+    // 维护者反馈：渠道探测返回的是裸 id（如 deepseek-v4-pro），没有经过
+    // resolveCompositeId，会跟 DSH catalog 的 provider/model 复合 id 重复
+    // 成两行——这正是已有用例在修过的回归问题，这次探测结果又带回来了。
+    vi.mocked(ipc.getCliConfig).mockResolvedValue({
+      ...cliConfigWith(EMPTY_SECTION),
+      dsh: {
+        current: "ch1",
+        providers: { ch1: { name: "Deepseek", baseUrl: "https://dsh.example", apiKey: "k" } },
+      },
+    });
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [{ id: "deepseek-official/deepseek-v4-pro", name: "DeepSeek-V4-Pro", provider: "deepseek-official" }],
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValue({
+      models: ["deepseek-v4-pro"],
+      endpoint: "https://dsh.example",
+    });
+
+    await show([engineInfo("dsh", true)], undefined, { dsh: "ch1" });
+    const ids = latest.modelsByEngine.dsh?.map((m) => m.id) ?? [];
+    expect(ids.filter((id) => id === "deepseek-official/deepseek-v4-pro")).toHaveLength(1);
+    expect(ids).not.toContain("deepseek-v4-pro");
+  });
 });
 
 describe("useEngineModels pin effect", () => {
@@ -306,6 +334,35 @@ describe("useEngineModels pin effect", () => {
     const pinModels = vi.fn(async () => {});
     await render({ models: { omp: "stale-id" }, pinModels });
     expect(pinModels).toHaveBeenCalledWith({ omp: "m1" });
+  });
+
+  it("渠道探测到的模型被选中后，不会被 pin effect 改回渠道配置的单个模型（issue 1 阻塞项回归）", async () => {
+    // 维护者复现：claude catalog 是 authoritative 的 [default, opus]，渠道
+    // relay1 自己的 model 字段是 saved-default，探测返回 [relay-model-a]；
+    // 把 models.claude 设为 relay-model-a 后，之前会立刻收到
+    // pinModels({ claude: "saved-default" })，把用户刚选的模型改回去。
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: {
+          relay1: { name: "relay-one", baseUrl: "https://relay-one.example", apiKey: "key-1", model: "saved-default" },
+        },
+      }),
+    );
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [{ id: "default", name: "Default" }, { id: "opus", name: "Opus" }],
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValue({
+      models: ["relay-model-a"],
+      endpoint: "https://relay-one.example",
+    });
+
+    const pinModels = vi.fn(async () => {});
+    await show([engineInfo("claude", true)], undefined, { claude: "relay1" });
+    await render({ models: { claude: "relay-model-a" }, pinModels, providers: { claude: "relay1" } });
+    await settle();
+    expect(pinModels).not.toHaveBeenCalled();
   });
 });
 
@@ -441,5 +498,89 @@ describe("useEngineModels refresh scope", () => {
     // 回到本地工作区:本地目录同样刷新过,且没有被发行版目录污染。
     await show(null, "/ws-other");
     expect(latest.catalogs.omp?.models[0]?.id).toBe("local-new");
+  });
+});
+
+describe("useEngineModels channel probe safety", () => {
+  it("停用的引擎即使配置了渠道，也不会被自动联网探测模型（issue 3 回归）", async () => {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: { relay1: { name: "r", baseUrl: "https://x.example", apiKey: "k" } },
+      }),
+    );
+    await show([engineInfo("claude", true, false)], undefined, { claude: "relay1" });
+    expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
+  });
+
+  it("渠道地址变更（notifyCliConfigChanged）后会重新探测，不再残留旧地址的结果（issue 4 回归）", async () => {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: { relay1: { name: "r", baseUrl: "https://a.example", apiKey: "k" } },
+      }),
+    );
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValueOnce({
+      models: ["a-model"],
+      endpoint: "https://a.example",
+    });
+    await show([engineInfo("claude", true)], undefined, { claude: "relay1" });
+    expect(latest.modelsByEngine.claude?.map((m) => m.id)).toEqual(
+      expect.arrayContaining(["a-model"]),
+    );
+
+    // 在渠道编辑弹窗里把地址改成了 b.example。
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: { relay1: { name: "r", baseUrl: "https://b.example", apiKey: "k" } },
+      }),
+    );
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValueOnce({
+      models: ["b-model"],
+      endpoint: "https://b.example",
+    });
+    await act(async () => {
+      notifyCliConfigChanged();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await settle();
+    expect(ipc.fetchProviderModels).toHaveBeenLastCalledWith("https://b.example", "k");
+    expect(latest.modelsByEngine.claude?.map((m) => m.id)).toEqual(
+      expect.arrayContaining(["b-model"]),
+    );
+  });
+
+  it("探测失败一次后，配置变更事件会让它重新探测，而不是永久停在失败状态（issue 4 回归）", async () => {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: { relay1: { name: "r", baseUrl: "https://down.example", apiKey: "k" } },
+      }),
+    );
+    vi.mocked(ipc.fetchProviderModels).mockRejectedValueOnce(new Error("down"));
+    await show([engineInfo("claude", true)], undefined, { claude: "relay1" });
+    expect(ipc.fetchProviderModels).toHaveBeenCalledTimes(1);
+
+    // 真实后端每次应答都是新反序列化出来的对象，不会是同一个引用；这里重新
+    // mock 一份内容相同但引用不同的新对象，否则 React 的 setState 会因为
+    // 引用相等直接跳过重渲染，探测 effect 也就不会重新跑。
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: { relay1: { name: "r", baseUrl: "https://down.example", apiKey: "k" } },
+      }),
+    );
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValueOnce({
+      models: ["now-up"],
+      endpoint: "https://down.example",
+    });
+    await act(async () => {
+      notifyCliConfigChanged();
+      await Promise.resolve();
+    });
+    await settle();
+    expect(ipc.fetchProviderModels).toHaveBeenCalledTimes(2);
   });
 });
