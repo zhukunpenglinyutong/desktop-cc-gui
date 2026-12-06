@@ -1209,6 +1209,32 @@ export interface WebAccessInfo {
   availableIps?: LanIpEntry[];
 }
 
+/** An app that connected to the MCP server (its MCP clientInfo). */
+export interface McpServerClient {
+  name: string;
+  version: string;
+  lastSeenAt: number;
+}
+
+/** 设置 → MCP 服务 (`mcp_server_status`): desktop only. */
+/** A tool a plugin offers through the MCP server (`ctx.mcp.registerTool`). */
+export interface McpServerPluginTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpServerInfo {
+  enabled: boolean;
+  running: boolean;
+  url: string;
+  /** Empty until the server is first switched on. */
+  token: string;
+  clients: McpServerClient[];
+  /** Why the launch-time start failed, if it did. */
+  startError: string | null;
+}
+
 // ---- DeepSeek Harness local host ----
 
 /** Snapshot of the DSH local host + CLI probe (`dsh_host_status`,
@@ -1618,6 +1644,19 @@ export const ipc = {
      *  开启了记忆、引擎支持挂载时传）。 */
     memoryBot?: string | null;
   }) => invoke<SendResult>("send_message", args),
+  /** 预热常驻 OMP ACP 守护进程（若带 sessionId 则同步预加载会话，不产生用户回合）。 */
+  prewarmOmpSession: (args: {
+    workspacePath: string;
+    sessionId: string | null;
+    model: string | null;
+    effort: string | null;
+    permission: string | null;
+    providerId: string | null;
+    memoryBot: string | null;
+  }) => invoke<void>("prewarm_omp_session", args),
+  /** 关闭常驻 OMP ACP 守护进程中的空闲会话句柄（释放内存，不影响守护进程与其他会话）。 */
+  closeOmpSession: (sessionId: string) =>
+    invoke<void>("close_omp_session", { sessionId }),
   closeIdleCodeBuddy: (sessionId: string) =>
     invoke<void>("close_idle_codebuddy", { sessionId }),
   interruptSession: (sessionId: string) =>
@@ -2246,6 +2285,16 @@ export const ipc = {
   webAccessStatus: () => invoke<WebAccessInfo | null>("web_access_status"),
   webAccessAvailableIps: () => invoke<LanIpEntry[]>("web_access_available_ips"),
   webAccessRotateToken: () => invoke<string>("web_access_rotate_token"),
+  mcpServerStatus: () => invoke<McpServerInfo>("mcp_server_status"),
+  mcpServerSetEnabled: (enabled: boolean) =>
+    invoke<McpServerInfo>("mcp_server_set_enabled", { enabled }),
+  mcpServerRotateToken: () => invoke<McpServerInfo>("mcp_server_rotate_token"),
+  /** Answers an `mcp-server://request` the desktop window handled. */
+  mcpServerReply: (requestId: string, result: unknown, error: string | null) =>
+    invoke<void>("mcp_server_reply", { requestId, result, error }),
+  /** The tools enabled plugins offer, so tools/list answers without the window. */
+  mcpServerSetPluginTools: (tools: McpServerPluginTool[]) =>
+    invoke<void>("mcp_server_set_plugin_tools", { tools }),
   // DeepSeek Harness local host (dsh web --host H --port P)
   dshHostStatus: () => invoke<DshHostStatus>("dsh_host_status"),
   dshHostStart: () => invoke<DshHostStatus>("dsh_host_start"),

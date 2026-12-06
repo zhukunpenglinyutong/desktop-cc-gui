@@ -287,12 +287,15 @@ interface PluginContext {
     }): Promise<{ runId: string; sessionId: string | null }>;
     interrupt(runId: string): Promise<boolean>;
   };
+  mcp: { registerTool(def: PluginMcpToolDef): Disposer };   // 权限 mcp:tool（0.3.28）
   bridge: { invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> };
   host: { appVersion: string; sdkVersion: string; locale: string; isWeb: boolean };
 }
 ```
 
 `ui:conversation-mode` 允许插件注册当前会话的替代界面；`PluginConversationProps.setExitBlocked` 锁定期间，关闭标签不会派发会话关闭事件或清除该会话的提示贡献。`ctx.agent.catalog` 需要 `agent` 权限，只返回引擎可用性、只读能力与渠道/模型显示信息，不返回认证或环境变量。`agent.start` 的可选 `requestId` 必须是 32 位十六进制标识；`interrupt` 返回是否已路由中断，`true` 仍需等待终态事件。
+
+`ctx.mcp.registerTool` 需要 `mcp:tool` 权限，把插件的一个动作开放给本机「设置 → MCP 服务」：用户开着 MCP 服务时，连上的外部应用（如 Nengyong Bot）在工具清单里看到 `<pluginId>__<key>`，调用由桌面窗口在插件上下文中执行。`key` 小写字母开头、只含小写字母 / 数字 / 下划线、最长 40；`description` 写给调用方的模型看；`inputSchema` 根须是 `{ type: "object" }`。`run(args)` 的参数来自外部应用，插件必须自己校验；返回值须能 JSON 序列化，抛错以错误消息作为失败结果。只开放用户在界面上本来就能点的动作，效果和用户自己点一样（可见、可撤销）。
 
 生命周期 hook 按插件注册顺序调用且逐插件隔离错误；`beforeTurn` 与 `beforeSwitch` 最多等待 2 秒，超时或异常均不阻断聊天或客户端切换。`beforeTurn` 可返回 `PromptContribution[]` 及内部消息捕获声明。内部提示不会进入 CCGUI 聊天画布、乐观用户消息或标题；当 CLI 无真正 system channel 时，`system-tail` 会降级为带清晰标记的 request tail，因此仍可能进入 CLI 自身原生历史。
 
@@ -405,6 +408,7 @@ interface PluginAssets {
 | `runtime.switch.observe` | 观察切换前后生命周期；失败不阻断切换 | 中 |
 | `usage.read` | 读取宿主从本机 CLI 会话日志算出的用量统计（只读、不上传，含按价格表估算的费用） | 中 |
 | `limits.read` | 读取本机 CLI 登录状态对应的 Claude / Codex 订阅限额（只返回窗口与用量，不返回凭据） | 中 |
+| `mcp:tool` | 经 `ctx.mcp.registerTool` 向本机 MCP 服务开放工具，用户开着 MCP 服务时外部应用可调用；参数视为不可信输入，只开放用户本来就能在界面上做、做了看得见的动作 | 高（外部应用可触发，安装时必须明确告知） |
 | `workspace.metadata.read` | 读取稳定 workspace ID 与绝对路径 | 中 |
 | `plugin.storage` | 使用受控文档存储和位置选择 | 中 |
 | `prompt.contribute.internal` | 向有效 CLI 请求加入用户不可见的内部提示，并接收捕获的内部消息 | 高（安装时必须明确告知） |

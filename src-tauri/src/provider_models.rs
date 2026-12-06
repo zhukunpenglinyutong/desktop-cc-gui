@@ -2,9 +2,10 @@
 //! list shown in the provider dialog's datalists.
 //!
 //! Ported from the reference desktop-cc-gui's `vendor_fetch_claude_models`,
-//! generalized for every channel engine: relays speak either the OpenAI
-//! (`{ data: [{ id }] }`) or the Anthropic (`{ data: [...] }` /
-//! `{ models: [...] }`) list shape, so the parser accepts all three.
+//! generalized for every channel engine: relays speak the OpenAI
+//! (`{ data: [{ id }] }`) shape, the Anthropic (`{ data: [...] }` /
+//! `{ models: [...] }`) shape, or Codex's model catalog
+//! (`{ models: [{ slug }] }`), so the parser accepts all of them.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -64,7 +65,16 @@ fn model_list_candidates(base_url: &str) -> Vec<String> {
 fn push_model_id(models: &mut Vec<String>, value: &Value) {
     let candidate = match value {
         Value::String(value) => Some(value.as_str()),
-        Value::Object(map) => map.get("id").and_then(Value::as_str),
+        Value::Object(map) => {
+            if map.get("visibility").and_then(Value::as_str) == Some("hide") {
+                return;
+            }
+            map.get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .or_else(|| map.get("slug").and_then(Value::as_str))
+        }
         _ => None,
     };
     let Some(candidate) = candidate.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -75,8 +85,9 @@ fn push_model_id(models: &mut Vec<String>, value: &Value) {
     }
 }
 
-/// Model ids out of the OpenAI (`data`), bare-array, and Anthropic (`models`)
-/// response shapes.
+/// Model ids out of the OpenAI (`data`), bare-array, Anthropic (`models`), and
+/// Codex (`models[].slug`) response shapes. `data` keeps precedence when it
+/// yields usable entries; otherwise the parser falls back to `models`.
 fn extract_model_ids(value: &Value) -> Vec<String> {
     let mut models = Vec::new();
 
@@ -84,7 +95,6 @@ fn extract_model_ids(value: &Value) -> Vec<String> {
         for item in data {
             push_model_id(&mut models, item);
         }
-        return models;
     }
 
     if let Some(data) = value.as_array() {
@@ -94,9 +104,11 @@ fn extract_model_ids(value: &Value) -> Vec<String> {
         return models;
     }
 
-    if let Some(data) = value.get("models").and_then(Value::as_array) {
-        for item in data {
-            push_model_id(&mut models, item);
+    if models.is_empty() {
+        if let Some(data) = value.get("models").and_then(Value::as_array) {
+            for item in data {
+                push_model_id(&mut models, item);
+            }
         }
     }
 
@@ -234,9 +246,62 @@ mod tests {
 
     #[test]
     fn extract_bare_array_and_anthropic_models_shape() {
-        let bare = serde_json::json!(["x", {"id": "y"}]);
-        assert_eq!(extract_model_ids(&bare), vec!["x", "y"]);
+        let bare = serde_json::json!(["x", {"id": "y"}, {"slug": "z"}]);
+        assert_eq!(extract_model_ids(&bare), vec!["x", "y", "z"]);
         let anthropic = serde_json::json!({"models": [{"id": "m1"}]});
         assert_eq!(extract_model_ids(&anthropic), vec!["m1"]);
+    }
+
+    #[test]
+    fn extract_codex_slug_shape_and_skip_hidden_models() {
+        let value = serde_json::json!({
+            "models": [
+                {
+                    "id": null,
+                    "slug": "deepseek/deepseek-v4.1-flash-1017",
+                    "display_name": "TokenPlus/DeepSeek-V4.1-Flash-1017",
+                    "visibility": "list"
+                },
+                {
+                    "slug": "hidden-model",
+                    "visibility": "hide"
+                },
+                {
+                    "id": "id-wins",
+                    "slug": "slug-loses",
+                    "visibility": "list"
+                },
+                {
+                    "id": "",
+                    "slug": "empty-id-falls-back"
+                }
+            ]
+        });
+        assert_eq!(
+            extract_model_ids(&value),
+            vec![
+                "deepseek/deepseek-v4.1-flash-1017",
+                "id-wins",
+                "empty-id-falls-back",
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_falls_back_to_models_when_data_has_no_usable_ids() {
+        let value = serde_json::json!({
+            "data": [],
+            "models": [{"slug": "fallback-model"}]
+        });
+        assert_eq!(extract_model_ids(&value), vec!["fallback-model"]);
+    }
+
+    #[test]
+    fn extract_keeps_data_precedence_when_it_has_usable_ids() {
+        let value = serde_json::json!({
+            "data": [{"id": "openai-model"}],
+            "models": [{"slug": "codex-model"}]
+        });
+        assert_eq!(extract_model_ids(&value), vec!["openai-model"]);
     }
 }

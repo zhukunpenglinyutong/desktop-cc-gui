@@ -21,6 +21,11 @@ import {
   SidebarPrimaryNav,
 } from "@/components/application/ai-chat/sidebar-chrome";
 import { SessionSearchPalette } from "@/components/application/ai-chat/session-search-palette";
+import {
+  SessionEngineFilterContext,
+  useSessionEngineFilter,
+} from "@/components/application/ai-chat/session-engine-filter";
+import { SessionEngineFilterMenu } from "@/components/application/ai-chat/session-engine-filter-menu";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 
@@ -115,11 +120,17 @@ export const AiChatSidebar = memo(function AiChatSidebar({
   const { t } = useTranslation();
   const { searchOpen, openSearch, closeSearch } = useSearchPalette();
   const { collapsedGroups, toggleGroup } = useCollapsedGroups();
+  const topLevelRepos = useMemo(
+    () => (sections ? sections.flatMap((section) => section.repos) : repos),
+    [sections, repos],
+  );
   // Worktree 子行也进展开集/搜索面板的数据源：跟着父行扁平化。
-  const allRepos = useMemo(() => {
-    const topLevel = sections ? sections.flatMap((section) => section.repos) : repos;
-    return topLevel.flatMap((repo) => [repo, ...(repo.worktrees ?? [])]);
-  }, [sections, repos]);
+  const allRepos = useMemo(
+    () => topLevelRepos.flatMap((repo) => [repo, ...(repo.worktrees ?? [])]),
+    [topLevelRepos],
+  );
+  // 引擎筛选只作用于侧栏树（全局），⌘L 搜索面板与页签不受影响。
+  const { filter: engineFilter, setHidden, setGrouped } = useSessionEngineFilter();
   const { isRepoExpanded, toggleRepoExpanded } = useExpandedWorkspaces(allRepos, activeThreadId);
   const { workspaceMenu, closeWorkspaceMenu, openWorkspaceMenu, openArchivedMenu } =
     useWorkspaceMenu(onWorkspaceAlias, onSetWorkspaceArchived, onSetWorkspacePinned);
@@ -180,29 +191,39 @@ export const AiChatSidebar = memo(function AiChatSidebar({
             onOpenMission={onOpenMission}
           />
 
-          <WorkspaceSection
-            repos={repos}
-            sections={sections}
-            collapsedGroups={collapsedGroups}
-            isRepoExpanded={isRepoExpanded}
-            onToggleRepo={toggleRepoExpanded}
-            activeThreadId={activeThreadId}
-            onThreadSelect={onThreadSelect}
-            onThreadAction={onThreadAction}
-            onThreadContextMenu={openThreadMenu}
-            onAddWorkspace={onAddWorkspace}
-            onRemoveWorkspace={onRemoveWorkspace}
-            onNewSessionInWorkspace={onNewSessionInWorkspace}
-            onNewWorktree={onNewWorktree}
-            onReorderWorkspaces={onReorderWorkspaces}
-            onToggleGroup={toggleGroup}
-            onRepoContextMenu={openWorkspaceMenu}
-            onWorkspaceDragActiveChange={setWorkspaceDragging}
-            onDropWorkspaceToSection={handleDropWorkspaceToSection}
-            creatingGroup={creatingGroup}
-            onCreateGroup={onCreateGroup && handleCreateGroupCommit}
-            onCreateGroupCancel={() => setCreatingGroup(false)}
-          />
+          <SessionEngineFilterContext.Provider value={engineFilter}>
+            <WorkspaceSection
+              repos={repos}
+              sections={sections}
+              collapsedGroups={collapsedGroups}
+              isRepoExpanded={isRepoExpanded}
+              onToggleRepo={toggleRepoExpanded}
+              activeThreadId={activeThreadId}
+              onThreadSelect={onThreadSelect}
+              onThreadAction={onThreadAction}
+              onThreadContextMenu={openThreadMenu}
+              onAddWorkspace={onAddWorkspace}
+              onRemoveWorkspace={onRemoveWorkspace}
+              onNewSessionInWorkspace={onNewSessionInWorkspace}
+              onNewWorktree={onNewWorktree}
+              onReorderWorkspaces={onReorderWorkspaces}
+              onToggleGroup={toggleGroup}
+              onRepoContextMenu={openWorkspaceMenu}
+              onWorkspaceDragActiveChange={setWorkspaceDragging}
+              onDropWorkspaceToSection={handleDropWorkspaceToSection}
+              creatingGroup={creatingGroup}
+              onCreateGroup={onCreateGroup && handleCreateGroupCommit}
+              onCreateGroupCancel={() => setCreatingGroup(false)}
+              headerActions={
+                <SessionEngineFilterMenu
+                  repos={topLevelRepos}
+                  filter={engineFilter}
+                  onHiddenChange={setHidden}
+                  onGroupedChange={setGrouped}
+                />
+              }
+            />
+          </SessionEngineFilterContext.Provider>
           {(archivedRepos.length > 0 || workspaceDragging) && (
             <ArchivedSection
               repos={archivedRepos}
