@@ -2126,6 +2126,7 @@ export const en: Messages = {
     emptyBody: "A lane appears here the moment any open conversation dispatches a subagent, in real time. Closing that conversation clears its lane too.",
     detailEyebrow: "Subagent detail",
     detailInstruction: "Instruction",
+    detailResult: "Result",
     detailReadonlyNote: "Most engines' subagent protocols only report the instruction and the final result — not the turn-by-turn exchange.",
     openSession: "Open “{{name}}”",
   },

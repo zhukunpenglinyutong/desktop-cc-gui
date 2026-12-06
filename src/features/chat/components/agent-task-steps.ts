@@ -11,6 +11,11 @@ export interface AgentTaskStep {
   subagentType?: string;
   /** Detailed description or prompt preview */
   detail?: string;
+  /** The subagent's final report, when the host can confidently attribute
+   *  one to this specific agent (a per-job result field, or a single-agent
+   *  dispatch's own tool result). Absent when a batch's shared result can't
+   *  be split per agent, or the agent hasn't reported one yet. */
+  result?: string;
   /** The current turn names this agent but no row reports its state. Display
    *  may infer "complete" from the turn's shape; a status refresh must keep
    *  asking, or a late background delivery would never settle it. */
@@ -292,6 +297,48 @@ function jobStatesFromResult(result: unknown): ReadonlyMap<string, AgentTaskStep
   return states;
 }
 
+/** A readable result string off a result-shaped object: common field names
+ *  across the engines' delegation protocols. */
+function resultTextFromRow(row: Record<string, unknown>): string | undefined {
+  for (const key of ["result", "output", "summary", "report", "message"]) {
+    const value = row[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+/** Per-job final reports from `details.jobs` / `details.peers` /
+ *  `details.progress` \u2014 the same buckets `jobStatesFromResult` reads
+ *  states from, kept as a separate map so this purely-additive read never
+ *  changes the existing state fold's behavior or its cache. */
+function jobResultsFromResult(result: unknown): ReadonlyMap<string, string> {
+  const texts = new Map<string, string>();
+  if (!result || typeof result !== "object") return texts;
+  const details = (result as Record<string, unknown>).details;
+  if (!details || typeof details !== "object") return texts;
+  const buckets = ["jobs", "peers", "progress"].map((key) => (details as Record<string, unknown>)[key]);
+  for (const bucket of buckets) {
+    if (!Array.isArray(bucket)) continue;
+    for (const entry of bucket) {
+      if (!entry || typeof entry !== "object") continue;
+      const row = entry as Record<string, unknown>;
+      const id = argText(row.id) ?? argText(row.agentId) ?? argText(row.jobId);
+      const text = resultTextFromRow(row);
+      if (id && text) texts.set(id, text);
+    }
+  }
+  return texts;
+}
+
+/** The result of a tool call itself, when readable as text \u2014 used as the
+ *  fallback report for a solo step or a single-agent dispatch (no per-job
+ *  result bucket to split by agent). */
+function topLevelResultText(result: unknown): string | undefined {
+  if (typeof result === "string" && result.trim()) return result.trim();
+  if (result && typeof result === "object") return resultTextFromRow(result as Record<string, unknown>);
+  return undefined;
+}
+
 /** An unfiltered `hub jobs` result is the complete process-local roster. A
  *  refresh re-reads such a result as a hidden status row: it keeps its `op`
  *  and arguments, so absence still means "ended" there. */
@@ -368,6 +415,7 @@ interface ToolRowFacts {
   waitIds?: string[];
   argsKey?: string;
   jobStates?: ReadonlyMap<string, AgentTaskStepState>;
+  jobResults?: ReadonlyMap<string, string>;
   roster?: boolean;
   progress?: Map<SubagentRef, string>;
 }
@@ -429,6 +477,9 @@ export function deriveAgentTaskSteps(
   // outrank a later reply's completion inference.
   const states = new Map<string, AgentTaskStepState>();
   const observed = new Set<string>();
+  // Per-agent final reports, populated from the same job snapshots `states`
+  // reads from — purely additive, never influences settlement.
+  const results = new Map<string, string>();
   // Every `tasks[]` entry, by the name its dispatch asked for: the only place
   // an agent's kind and assignment are stated.
   const dispatched = new Map<string, SubagentRef>();
@@ -518,6 +569,10 @@ export function deriveAgentTaskSteps(
       states.set(id, state);
       observed.add(id);
     }
+    const resultSnapshot = facts
+      ? (facts.jobResults ??= jobResultsFromResult(message.result))
+      : jobResultsFromResult(message.result);
+    for (const [id, text] of resultSnapshot) results.set(id, text);
     if (message.role === AGENT_STATUS_ROLE) {
       // Refreshes can carry a tool result as a hidden row with a new seq.
       // Bind it to its own dispatch by call id, or — for history rows that
@@ -625,6 +680,9 @@ export function deriveAgentTaskSteps(
         state: settledTurn ? "complete" : state,
         subagentType: info.subagentType,
         detail: info.detail,
+        // 单独一次工具调用本身就是这个“子智能体”，它自己的 result 就是
+        // 最终汇报——没有批量派发那种拆不清是谁的结果的问题。
+        result: message.result !== undefined ? topLevelResultText(message.result) : undefined,
       });
       continue;
     }
@@ -656,6 +714,11 @@ export function deriveAgentTaskSteps(
         ...(pending ? { pending } : {}),
         subagentType: ref.agent ?? source?.agent ?? info.subagentType ?? toolHead(message.text),
         detail: ref.detail ?? source?.detail ?? info.detail,
+        // 优先用按 job id 拆分出来的结果（hub wait/roster 场景，能精确对应
+        // 到某一个子智能体）；批量派发里拆不开时，只有只派了一个 agent 的批次
+        // 才退回用派发工具自己的 result 兜底，避免把一整批的共享结果
+        // 错挂到某一个 agent 名下。
+        result: results.get(runtimeId) ?? (refs.length === 1 ? topLevelResultText(message.result) : undefined),
       });
     }
   }

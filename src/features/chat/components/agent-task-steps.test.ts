@@ -823,6 +823,7 @@ describe("sameSummaryHistory", () => {
       { seq: 2, role: "thinking", text: "分析", ts: null },
       { seq: 3, role: "assistant", text: "正在写", ts: null },
     ];
+
     const grown = rows.map((row, i) =>
       i === 0 ? row : { ...row, text: `${row.text}更多` },
     );
@@ -844,5 +845,59 @@ describe("sameSummaryHistory", () => {
         { ...toolRow, seq: 9 },
       ]),
     ).toBe(false);
+  });
+});
+
+describe("subagent final report", () => {
+  it("独立一次工具调用（无 refs）用自己的 result 作为最终汇报", () => {
+    const solo = tool(2, "task · One-off review", undefined, "Reviewed relay.rs, no issues found.");
+    const steps = deriveAgentTaskSteps([solo], false, "omp");
+    expect(steps[0].result).toBe("Reviewed relay.rs, no issues found.");
+  });
+
+  it("独立调用的 result 是对象时，从常见字段名里取可读文本", () => {
+    const solo = tool(2, "task · One-off review", undefined, { output: "All good." });
+    expect(deriveAgentTaskSteps([solo], false, "omp")[0].result).toBe("All good.");
+  });
+
+  it("只派了一个 agent 的批次，没有按 job 拆分的结果时，退回用派发工具自己的 result", () => {
+    const dispatch = tool(2, "task", { tasks: [{ name: "Worker" }] }, "Worker finished: relay.rs is clean.");
+    const steps = deriveAgentTaskSteps([dispatch], false, "omp");
+    expect(steps[0].result).toBe("Worker finished: relay.rs is clean.");
+  });
+
+  it("按 job id 拆分出来的结果精确对应到各自的 agent（不是整批共享）", () => {
+    const dispatch = tool(2, "task", {
+      tasks: [{ name: "WorkerA" }, { name: "WorkerB" }],
+    });
+    const delivery: Message = {
+      seq: 3, role: AGENT_STATUS_ROLE, text: "", ts: null,
+      result: {
+        details: {
+          jobs: [
+            { id: "WorkerA", status: "completed", result: "A 的结论：没问题" },
+            { id: "WorkerB", status: "completed", result: "B 的结论：有一处要改" },
+          ],
+        },
+      },
+    };
+    const steps = deriveAgentTaskSteps([dispatch, delivery], false, "omp");
+    expect(steps.map((s) => ({ label: s.label, result: s.result }))).toEqual([
+      { label: "WorkerA", result: "A 的结论：没问题" },
+      { label: "WorkerB", result: "B 的结论：有一处要改" },
+    ]);
+  });
+
+  it("多个 agent 共享同一条批次结果时，不把它错挂到某一个 agent 名下", () => {
+    // 批量派发且没有 per-job 结果拆分（例如整批只返回了一条汇总文本）时，
+    // 不能把这条共享结果当成是某一个 agent 自己的汇报——拆不开就不挂。
+    const dispatch = tool(
+      2,
+      "task",
+      { tasks: [{ name: "WorkerA" }, { name: "WorkerB" }] },
+      "Both workers done.",
+    );
+    const steps = deriveAgentTaskSteps([dispatch], false, "omp");
+    expect(steps.map((s) => s.result)).toEqual([undefined, undefined]);
   });
 });

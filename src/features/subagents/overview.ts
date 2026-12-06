@@ -13,6 +13,11 @@ export interface SubagentLane {
   engine: string;
   sessionId: string | null;
   workspacePath: string;
+  /** The session's own tab-strip title (`customTitle || title`), when
+   *  known — lets lanes read apart when the same project has several
+   *  conversations open; falls back to the workspace folder name in the UI
+   *  when a session has none (a new, untitled chat). */
+  title?: string;
   /** Still streaming right now — drives the lane's breathing dot. */
   streaming: boolean;
   steps: AgentTaskStep[];
@@ -39,6 +44,9 @@ export function baseName(path: string): string {
 export function buildSubagentLanes(
   openTabs: ActiveSession[],
   bySession: Record<string, SessionState>,
+  /** `${engine}/${sessionId}` → tab-strip title, the same lookup
+   *  `use-chat-tabs` builds from `sessions` (`SessionMeta[]`). */
+  sessionTitles: Record<string, string> = {},
 ): SubagentLane[] {
   const lanes: SubagentLane[] = [];
   for (const tab of openTabs) {
@@ -50,11 +58,13 @@ export function buildSubagentLanes(
       : session.messages;
     const steps = deriveAgentTaskSteps(allHistory, session.streaming, tab.engine);
     if (steps.length === 0) continue;
+    const title = tab.sessionId ? sessionTitles[`${tab.engine}/${tab.sessionId}`] : undefined;
     lanes.push({
       key,
       engine: tab.engine,
       sessionId: tab.sessionId,
       workspacePath: tab.workspacePath,
+      title,
       streaming: session.streaming,
       steps,
     });

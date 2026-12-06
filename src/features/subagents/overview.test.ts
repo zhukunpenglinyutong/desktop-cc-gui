@@ -48,6 +48,24 @@ describe("buildSubagentLanes", () => {
     expect(lanes[0].streaming).toBe(true);
   });
 
+  it("传入会话标题表后，泳道带上 customTitle || title（issue 6 回归：同项目多对话时分得清）", () => {
+    const bySession: Record<string, SessionState> = {
+      [`${TAB_A.engine}/${TAB_A.sessionId}`]: session({ messages: [DISPATCH] }),
+    };
+    const lanes = buildSubagentLanes([TAB_A], bySession, {
+      [`${TAB_A.engine}/${TAB_A.sessionId}`]: "修复登录重定向",
+    });
+    expect(lanes[0].title).toBe("修复登录重定向");
+  });
+
+  it("没有对应标题时 title 留空，由界面自己退回「新对话」", () => {
+    const bySession: Record<string, SessionState> = {
+      [`${TAB_A.engine}/${TAB_A.sessionId}`]: session({ messages: [DISPATCH] }),
+    };
+    const lanes = buildSubagentLanes([TAB_A], bySession, {});
+    expect(lanes[0].title).toBeUndefined();
+  });
+
   it("关闭的标签页（不在 openTabs 里）不会出现在泳道中——这是实时检测而非历史扫描", () => {
     // bySession 里仍留着一条旧记录（例如刚关闭的瞬间），但 openTabs 已经不含它。
     const bySession: Record<string, SessionState> = {
