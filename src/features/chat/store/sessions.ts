@@ -471,6 +471,7 @@ export function createSessionActions(
   | "cancelSubagentStatusRefresh"
   | "reloadSession"
   | "forkSession"
+  | "revertTurn"
   | "loadEarlier"
   | "archiveSession"
   | "deleteSession"
@@ -1332,6 +1333,88 @@ export function createSessionActions(
         }
       } finally {
         // 失败也要清，否则入口会永远停在"进行中"。
+        set((s) => {
+          const forkingByKey = { ...s.forkingByKey };
+          delete forkingByKey[key];
+          return { forkingByKey };
+        });
+      }
+    },
+
+    /** 编辑/撤回一条已发送的用户消息：复用 Fork 在该轮之前截断生成新会话，
+     * **原地**把当前标签页换成它（不像 forkSession 继续对话那样另开一个
+     * 标签页），再按每轮快照还原工作区文件。
+     *
+     * `forkAnchor` 决定 Fork 截断点（目标那一轮**之前**一轮，排除目标
+     * 本身）；`turnAnchor` 是目标**自己这一轮**的锚点，决定文件快照去哪
+     * 查——两者方向相反，快照是按"原始 engine/sessionId"记录的，查找时
+     * 不能换成新分支的 id。
+     *
+     * 跟 forkSession 共用同一把 forkingByKey 锁（同一个来源会话，两种
+     * 分叉动作不该同时跑）。 */
+    revertTurn: async (engine, sessionId, workspacePath, turnAnchor, forkAnchor) => {
+      const key = sessionKey(engine, sessionId, workspacePath);
+      if (get().forkingByKey[key]) return null;
+      set((s) => ({ forkingByKey: { ...s.forkingByKey, [key]: true } }));
+      try {
+        let plan;
+        try {
+          plan = await ipc.forkSession(engine, sessionId, forkAnchor);
+        } catch (error) {
+          // 跟 forkSession 一样：只有分叉本身失败才说"创建分支失败"。
+          set({ actionError: i18n.t("chat.forkFailed", { reason: errorText(error) }) });
+          return null;
+        }
+        const branchWorkspace = plan.workspacePath ?? workspacePath;
+        if (plan.degraded && plan.degraded.length > 0) {
+          set({
+            actionError: i18n.t("chat.forkDegraded", {
+              items: plan.degraded.map((item) => i18n.t(`chat.forkDegradedItem.${item}`)).join("、"),
+            }),
+          });
+        }
+        const newTab: ActiveSession = {
+          engine: plan.sourceEngine,
+          sessionId: plan.targetSessionId,
+          workspacePath: branchWorkspace,
+        };
+        set((s) => {
+          const idx = s.openTabs.findIndex((t) => sameTab(t, engine, sessionId, workspacePath));
+          // 原地换页签：找到源标签页就在同一个位置替换掉，不新插一条；
+          // 找不到就退化成追加（已经被用户关掉之类的边界情况，不丢这次
+          // 撤回）。跟 forkSession 的既有行为一致：新标签页**总是**激活
+          // ——撤回/编辑的点击入口本身就在那个会话的时间线上，用户点下去
+          // 就是要立刻看到结果，不需要按"源标签页是不是当前激活项"分支。
+          const openTabs =
+            idx < 0
+              ? [...s.openTabs, newTab]
+              : s.openTabs.map((t, i) => (i === idx ? newTab : t));
+          persistTabs(openTabs, newTab);
+          return { openTabs, active: newTab, activeEngine: newTab.engine };
+        });
+        // 立刻把继承过来的历史读进时间线，跟 forkSession 的既有行为一致。
+        try {
+          await get().selectSession(plan.sourceEngine, plan.targetSessionId, branchWorkspace);
+        } catch (error) {
+          console.error("[revertTurn] 分支已创建，但读取历史失败", error);
+        }
+        // 文件还原：快照按"原始会话"记录，查找必须用原始 engine/sessionId，
+        // 跟上面刚切换过去的新分支无关。
+        try {
+          const result = await ipc.restoreTurnFiles(engine, sessionId, workspacePath, turnAnchor);
+          if (result.conflicts.length > 0) {
+            set({
+              actionError: i18n.t("chat.revertFileConflicts", { count: result.conflicts.length }),
+            });
+          }
+          return result;
+        } catch (error) {
+          // 对话已经撤回成功了（Fork 那一步没失败）；文件还原是锦上添花，
+          // 失败只报告，不回滚已经成功的会话撤回。
+          set({ actionError: i18n.t("chat.revertFileRestoreFailed", { reason: errorText(error) }) });
+          return { reverted: [], conflicts: [] };
+        }
+      } finally {
         set((s) => {
           const forkingByKey = { ...s.forkingByKey };
           delete forkingByKey[key];

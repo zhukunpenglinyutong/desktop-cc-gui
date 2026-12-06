@@ -158,6 +158,47 @@ export function resolveForkAnchors(
   return anchors;
 }
 
+/**
+ * 编辑/撤回用的锚点：目标消息 M **自己这一轮之前**那一轮的用户消息锚点。
+ *
+ * 方向跟 `resolveForkAnchor`/`resolveForkAnchors` 正相反——那两个给的是
+ * 「继续对话」用的锚点，分支**包含**点中的那一轮；编辑/撤回要把 M 这一轮
+ * 整个排除掉（M 本身要被替换/撤销），所以分叉点必须落在 M 的**前一轮**，
+ * 让 `fork_keep_count` 的"锚点轮之后第一条 user 记录"边界正好停在 M 处。
+ *
+ * 必须先定位 M **自己这一轮**的起点（往回找最近的 user 行，M 本身是
+ * user 行就是它自己），再从那个起点继续往前找上一条 user 行——不能直接
+ * 从 M 的上一行往回扫：M 是助手回复时，往回扫到的第一条 user 行正是
+ * M 自己那一轮的提问，不是"前一轮"，这是会把编辑/撤回的分叉点定错的
+ * 真实 bug（固定下来，别在后续重构里退回去）。
+ *
+ * 返回 `null` 表示 M 是这个会话里的第一轮——没有更早的一轮可以当分叉点，
+ * 现有的 Fork 机制回答不了"分叉到会话最开头之前"，调用方据此禁用编辑/
+ * 撤回按钮，而不是瞎猜一个位置。
+ */
+export function resolvePreviousTurnAnchor(
+  neighbors: readonly Message[],
+  message: Message,
+): ForkAnchorTarget | null {
+  const anchors = resolveForkAnchors(neighbors);
+  const idx = neighbors.indexOf(message);
+  if (idx < 0) return null;
+  // 先定位 M 自己这一轮的起点。
+  let ownTurnStart = -1;
+  for (let i = idx; i >= 0; i -= 1) {
+    if (neighbors[i].role === "user") {
+      ownTurnStart = i;
+      break;
+    }
+  }
+  if (ownTurnStart < 0) return null;
+  // 再从「自己这一轮起点」继续往前找最近的上一条 user 行。
+  for (let i = ownTurnStart - 1; i >= 0; i -= 1) {
+    if (neighbors[i].role === "user") return anchors.get(neighbors[i]) ?? null;
+  }
+  return null;
+}
+
 /** 取某一行的锚点；非消息行（过程组 / 压缩痕迹）没有锚点。 */
 function forkAnchorFor(
   row: TimelineRow,

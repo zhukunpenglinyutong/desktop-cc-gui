@@ -1694,6 +1694,170 @@ describe("forkSession", () => {
   });
 });
 
+describe("revertTurn", () => {
+  const SRC = "11111111-2222-4333-8444-555555555555";
+  const TURN_ANCHOR = { userTextSha256: "turn-hash", seqHint: 5 };
+  const FORK_ANCHOR = { userTextSha256: "prev-turn-hash", seqHint: 3 };
+
+  it("原地把源标签页换成新分支（不像 forkSession 继续对话那样追加一个新标签页）", async () => {
+    useChatStore.setState({
+      openTabs: [
+        { engine: "claude", sessionId: "other", workspacePath: WS },
+        { engine: "claude", sessionId: SRC, workspacePath: WS },
+      ],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      activeEngine: "claude",
+      sessions: [
+        { engine: "claude", sessionId: SRC, workspacePath: WS, title: "甲会话" } as never,
+      ],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    // Fork 的截断点必须是「目标这一轮之前」的锚点，不是目标自己的锚点。
+    expect(ipc.forkSession).toHaveBeenCalledWith("claude", SRC, FORK_ANCHOR);
+    // 原地换页签：标签页数量不变，源会话的位置被新分支顶替，另一条标签页不受影响。
+    expect(s.openTabs).toHaveLength(2);
+    expect(s.openTabs.some((t) => t.sessionId === SRC)).toBe(false);
+    expect(s.openTabs.some((t) => t.sessionId === "other")).toBe(true);
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    expect(s.active?.sessionId).toBe("target-session");
+    // 文件还原按「原始会话」查找，不是刚切过去的新分支。
+    expect(ipc.restoreTurnFiles).toHaveBeenCalledWith("claude", SRC, WS, TURN_ANCHOR);
+    expect(result).toEqual({ reverted: [], conflicts: [] });
+    expect(s.actionError).toBeFalsy();
+  });
+
+  it("源标签页已经被关掉时退化成追加 + 激活，不丢失这次撤回", async () => {
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: "other", workspacePath: WS }],
+      active: { engine: "claude", sessionId: "other", workspacePath: WS },
+      activeEngine: "claude",
+      sessions: [],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    await useChatStore.getState().revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    expect(s.openTabs).toHaveLength(2);
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    // 跟 forkSession 一样，新分支总是被激活——用户点撤回就是要立刻看到结果。
+    expect(s.active?.sessionId).toBe("target-session");
+  });
+
+  it("Fork 本身失败时返回 null，不换页签、不碰文件", async () => {
+    vi.mocked(ipc.forkSession).mockRejectedValueOnce(new Error("boom"));
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      forkingByKey: {},
+      actionError: null,
+    });
+    vi.mocked(ipc.restoreTurnFiles).mockClear();
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    expect(result).toBeNull();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+    const s = useChatStore.getState();
+    expect(s.openTabs).toHaveLength(1);
+    expect(s.openTabs[0].sessionId).toBe(SRC);
+    expect(s.actionError).toContain("boom");
+  });
+
+  it("文件还原报冲突时写 actionError，但撤回本身（会话层面）仍算成功", async () => {
+    vi.mocked(ipc.restoreTurnFiles).mockResolvedValueOnce({
+      reverted: ["a.ts"],
+      conflicts: ["b.ts", "c.ts"],
+    });
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    // 会话已经换过去了——冲突不回滚已经成功的那部分。
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    expect(result).toEqual({ reverted: ["a.ts"], conflicts: ["b.ts", "c.ts"] });
+    expect(s.actionError).toContain("2");
+  });
+
+  it("文件还原调用本身抛错时不算整体失败，只报告，且不影响已完成的会话撤回", async () => {
+    vi.mocked(ipc.restoreTurnFiles).mockRejectedValueOnce(new Error("disk full"));
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    expect(result).toEqual({ reverted: [], conflicts: [] });
+    expect(s.actionError).toContain("disk full");
+  });
+
+  it("跟 forkSession 共用同一把锁：同一会话的撤回和继续对话不能同时跑", async () => {
+    vi.mocked(ipc.forkSession).mockClear();
+    let releaseFork!: (plan: ForkPlan) => void;
+    vi.mocked(ipc.forkSession).mockImplementationOnce(
+      () =>
+        new Promise<ForkPlan>((resolve) => {
+          releaseFork = resolve;
+        }),
+    );
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      bySession: {},
+      forkingByKey: {},
+    });
+
+    const revertPromise = useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+    const forkPromise = useChatStore.getState().forkSession("claude", SRC, WS);
+
+    expect(ipc.forkSession).toHaveBeenCalledTimes(1);
+
+    releaseFork({
+      sourceSessionId: SRC,
+      sourceEngine: "claude",
+      targetSessionId: "target-session",
+      atTip: true,
+      sourceTitle: "甲会话",
+    });
+    await Promise.all([revertPromise, forkPromise]);
+
+    expect(useChatStore.getState().forkingByKey[`claude/${SRC}`]).toBeUndefined();
+  });
+});
+
 describe("插件续接原生会话", () => {
   const target: SessionMeta = {
     engine: "claude", sessionId: "plugin-resume", workspacePath: WS,

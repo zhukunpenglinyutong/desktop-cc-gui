@@ -168,6 +168,22 @@ export interface ChatStore {
     workspacePath: string,
     anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
   ) => Promise<void>;
+  /** 编辑/撤回一条已发送的用户消息：复用 Fork 机制在该轮之前截断生成
+   *  新会话，**原地**把当前标签页换成新会话（不像 `forkSession` 那样
+   *  另开一个标签页、保留原标签页），然后用每轮快照还原工作区文件。
+   *  `turnAnchor` 是目标消息自己这一轮的锚点（快照查找用）；`forkAnchor`
+   *  是它前一轮的锚点（Fork 截断点用，排除目标这一轮）——两者方向不同，
+   *  不能传反，调用方用 `resolvePreviousTurnAnchor`/`resolveForkAnchors`
+   *  分别算出来。返回 `null` 表示 Fork 本身失败（`actionError` 已经
+   *  写好原因）；文件还原失败不算整体失败，仍返回 `{reverted, conflicts}`
+   *  但 `conflicts` 会非空，调用方据此提示用户哪些文件没能还原。 */
+  revertTurn: (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+    turnAnchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number },
+    forkAnchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number },
+  ) => Promise<{ reverted: string[]; conflicts: string[] } | null>;
   closeTab: (
     engine: string,
     sessionId: string | null,
