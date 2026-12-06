@@ -106,6 +106,20 @@ export function useEngineModels(
   const [pendingByWs, setPendingByWs] = useState<Record<string, Record<string, true>>>({});
   // Probes already dispatched, keyed by workspace — see the probe effect.
   const probedByWs = useRef<Record<string, Set<string>>>({});
+  // Per-channel model lists, probed via the channel's own baseUrl/apiKey
+  // (fetch_provider_models) — keyed by `${engineId}:${channelId}`. Unlike the
+  // engine catalog above (CLI-derived, shared across all local workspaces),
+  // a custom relay channel's full model list is channel-specific: without
+  // this, every non-active channel showed only its single configured
+  // `model` field (报告的问题：每个渠道只能拉取一个模型), and a session channel
+  // the picker switched to — without touching the engine's global `current`
+  // — kept showing the ACTIVE channel's models (报告的问题：选中了渠道却仍显示
+  // 其他渠道的模型)。
+  const [channelModelsByKey, setChannelModelsByKey] = useState<Record<string, string[]>>({});
+  // Probes already dispatched per channel key — same contract as probedByWs:
+  // a probe that resolves without any models (relay down, empty response)
+  // must not be re-dispatched on every re-render.
+  const channelProbed = useRef<Set<string>>(new Set());
 
   // Provider configs feed the model picker's per-engine model lists.
   useEffect(() => {
@@ -221,6 +235,35 @@ export function useEngineModels(
       });
   }, [engines, catalogs, wsKey, probeCatalog]);
 
+  // Probe a single channel's own relay for its full model list. A failed
+  // probe leaves the channel showing just its configured model rather than
+  // blanking the list.
+  const probeChannelModels = useCallback((key: string, baseUrl: string, apiKey: string) => {
+    return ipc
+      .fetchProviderModels(baseUrl, apiKey)
+      .then((result) => {
+        setChannelModelsByKey((prev) => ({ ...prev, [key]: result.models }));
+      })
+      .catch(() => {});
+  }, []);
+  // One probe per (engine, channel): fires whenever the session's resolved
+  // channel for an engine names a real channel with a baseUrl configured.
+  useEffect(() => {
+    for (const engine of engines) {
+      const channelId = (providers[engine.id] ?? "").trim();
+      if (!channelId || isPseudoProvider(channelId)) continue;
+      const entry = providerEntries(
+        engine.id as EngineId,
+        cliConfig?.[engine.id as EngineId],
+      ).find((e) => e.id === channelId);
+      if (!entry?.baseUrl) continue;
+      const key = `${engine.id}:${channelId}`;
+      if (channelProbed.current.has(key)) continue;
+      channelProbed.current.add(key);
+      void probeChannelModels(key, entry.baseUrl, entry.apiKey);
+    }
+  }, [engines, providers, cliConfig, probeChannelModels]);
+
   // Per-engine model lists for the CLI menu flyouts: the backend catalog
   // plus the session (or engine-default) channel's configured model — spawn
   // injects that channel's env, including claude; native files stay official.
@@ -238,6 +281,10 @@ export function useEngineModels(
         channelRaw(engine.id, cliConfig, providers[engine.id]),
       );
       const providerModels = configured ? [configured] : [];
+      const channelId = (providers[engine.id] ?? "").trim();
+      const channelKey =
+        channelId && !isPseudoProvider(channelId) ? `${engine.id}:${channelId}` : "";
+      const channelModels = channelKey ? channelModelsByKey[channelKey] ?? [] : [];
       const current = resolveCompositeId(models[engine.id]?.trim() ?? "", catalogIds);
       // Remote workspace (WSL distro): local channel/custom models cannot
       // run there — the distro CLI's own list is the entire menu.
@@ -252,10 +299,15 @@ export function useEngineModels(
       }
       // Channel model leads (it is what the CLI would run unprompted), the
       // backend catalog follows, then engine-level custom models, and the
-      // current-override append last so the selection never vanishes.
+      // current-override append last so the selection never vanishes. The
+      // channel's own probed catalog (relay-specific, fetched via
+      // fetch_provider_models) sits right after it — it names every model
+      // THAT channel actually offers, not just the one saved in its `model`
+      // field.
       const known = [
         ...new Set([
           ...providerModels,
+          ...channelModels,
           ...catalog.map((m) => m.id),
           ...(customModels[engine.id] ?? []),
           ...(current ? [current] : []),
@@ -287,7 +339,7 @@ export function useEngineModels(
       });
     }
     return result;
-  }, [engines, cliConfig, catalogs, wsKey, models, customModels, providers, t]);
+  }, [engines, cliConfig, catalogs, wsKey, models, customModels, providers, channelModelsByKey, t]);
   // Selectable ids WITHOUT the current-override append: what the channel,
   // the backend catalog, and the custom model list can actually serve.
   const knownIdsByEngine = useMemo(() => {
@@ -369,7 +421,8 @@ export function useEngineModels(
   // share one catalog, so refreshing any of them covers the rest, while each
   // remote (distro) workspace keeps its own and would otherwise stay stale.
   const refresh = useCallback(async () => {
-    await ipc.getCliConfig().then(setCliConfig).catch(() => {});
+    const freshCliConfig = await ipc.getCliConfig().catch(() => null);
+    if (freshCliConfig) setCliConfig(freshCliConfig);
     // Local context first — probed with the active workspace when that one is
     // local, so the spinner lands in the bucket the picker reads — then every
     // cached remote context, each of which owns its own catalog.
@@ -398,8 +451,25 @@ export function useEngineModels(
         );
       }
     }
+    // Each session channel's own relay also gets a forced re-probe —
+    // channel keys aren't workspace-scoped (one relay serves every
+    // workspace alike), so this runs once per engine, not per target.
+    if (freshCliConfig) {
+      for (const engine of engines.filter((e) => e.enabled)) {
+        const channelId = (providers[engine.id] ?? "").trim();
+        if (!channelId || isPseudoProvider(channelId)) continue;
+        const entry = providerEntries(
+          engine.id as EngineId,
+          freshCliConfig[engine.id as EngineId],
+        ).find((e) => e.id === channelId);
+        if (!entry?.baseUrl) continue;
+        const key = `${engine.id}:${channelId}`;
+        channelProbed.current.add(key);
+        probes.push(probeChannelModels(key, entry.baseUrl, entry.apiKey));
+      }
+    }
     await Promise.all(probes);
-  }, [engines, wsKey, context, applyCatalog, markPending, contextByWs]);
+  }, [engines, wsKey, context, applyCatalog, markPending, contextByWs, providers, probeChannelModels]);
 
   return {
     catalogs,

@@ -12,6 +12,7 @@ vi.mock("@/lib/ipc", () => ({
     getCliConfig: vi.fn(async () => ({})),
     getAppSettings: vi.fn(async () => ({})),
     listEngineModels: vi.fn(async () => ({ models: [], authoritative: false })),
+    fetchProviderModels: vi.fn(async () => ({ models: [], endpoint: "" })),
   },
 }));
 
@@ -50,6 +51,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   vi.mocked(ipc.listEngineModels).mockReset();
+  vi.mocked(ipc.fetchProviderModels).mockReset();
 });
 
 function Harness({
@@ -215,6 +217,70 @@ describe("useEngineModels channel models", () => {
     expect(rows[0]?.id).toBe("deepseek-official/deepseek-v4-pro");
     expect(rows[0]?.label).toBe("DeepSeek-V4-Pro");
     expect(rows[0]?.description).toBe("Stronger agentic coding");
+  });
+
+  it("自定义渠道探测自己的完整模型列表，不再只显示配置的单个模型", async () => {
+    // 报告的问题：CLI 管理里配置了多渠道，但每个渠道在对话里只能选到一个模型
+    // （渠道自己 settingsConfig.model 里存的那一个）——渠道的中继端点明明能
+    // 列出一整份模型清单，却从未被探测过。
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: null,
+        providers: {
+          relay1: {
+            name: "relay-one",
+            baseUrl: "https://relay-one.example/api",
+            apiKey: "key-1",
+            model: "saved-default",
+          },
+        },
+      }),
+    );
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValue({
+      models: ["relay-model-a", "relay-model-b", "relay-model-c"],
+      endpoint: "https://relay-one.example/api/v1/models",
+    });
+
+    await show([engineInfo("claude", true)], undefined, { claude: "relay1" });
+    expect(ipc.fetchProviderModels).toHaveBeenCalledWith(
+      "https://relay-one.example/api",
+      "key-1",
+    );
+    const ids = latest.modelsByEngine.claude?.map((m) => m.id) ?? [];
+    expect(ids).toEqual(
+      expect.arrayContaining(["saved-default", "relay-model-a", "relay-model-b", "relay-model-c"]),
+    );
+  });
+
+  it("切换渠道后只展示该渠道自己探测到的模型，不残留上一个渠道的列表", async () => {
+    // 报告的问题：主页新对话里选中了渠道 B，模型列表却还是渠道 A 的——
+    // 探测结果此前只按引擎缓存，从不区分渠道。
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: null,
+        providers: {
+          relayA: { name: "A", baseUrl: "https://a.example", apiKey: "ka" },
+          relayB: { name: "B", baseUrl: "https://b.example", apiKey: "kb" },
+        },
+      }),
+    );
+    vi.mocked(ipc.fetchProviderModels).mockImplementation(async (baseUrl: string) => ({
+      models: baseUrl === "https://a.example" ? ["a-model-1"] : ["b-model-1", "b-model-2"],
+      endpoint: baseUrl,
+    }));
+
+    await show([engineInfo("claude", true)], undefined, { claude: "relayA" });
+    expect(latest.modelsByEngine.claude?.map((m) => m.id)).toEqual(
+      expect.arrayContaining(["a-model-1"]),
+    );
+    expect(latest.modelsByEngine.claude?.map((m) => m.id)).not.toEqual(
+      expect.arrayContaining(["b-model-1"]),
+    );
+
+    await show(null, undefined, { claude: "relayB" });
+    const idsForB = latest.modelsByEngine.claude?.map((m) => m.id) ?? [];
+    expect(idsForB).toEqual(expect.arrayContaining(["b-model-1", "b-model-2"]));
+    expect(idsForB).not.toContain("a-model-1");
   });
 });
 
