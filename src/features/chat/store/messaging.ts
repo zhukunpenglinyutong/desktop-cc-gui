@@ -86,6 +86,7 @@ import {
   runBeforeSwitch,
 } from "@/features/plugins/runtime/hooks";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
+import { captureBeforeTurn } from "../turn-snapshots";
 import { sessionSelection } from "./selection";
 import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
@@ -340,6 +341,10 @@ export function createMessagingActions(
         responseCheck: null,
       },
     );
+    // 每轮文件快照的"开始前"那一半：越早拍越好（引擎一旦 spawn 就可能
+    // 立刻动手改文件），所以放在乐观消息落地后立刻触发，不等 ipc.sendMessage
+    // 的往返。fire-and-forget，失败不影响发送（见 turn-snapshots.ts）。
+    captureBeforeTurn(engine, tab.sessionId, tab.workspacePath, prompt);
     // A pending switch prepares its handoff in beforeSwitch, which must run
     // before the turn's contributions are collected so the first target turn
     // carries the handoff (and not the second one).

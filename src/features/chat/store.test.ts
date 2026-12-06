@@ -21,6 +21,8 @@ vi.mock("@/lib/ipc", () => ({
   ipc: {
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
     interruptSession: vi.fn(async () => true),
+    captureTurnSnapshot: vi.fn(async () => true),
+    restoreTurnFiles: vi.fn(async () => ({ reverted: [], conflicts: [] })),
     resolveEnabledBuiltInAgent: vi.fn(),
     closeIdleCodeBuddy: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),

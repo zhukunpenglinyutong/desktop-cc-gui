@@ -26,6 +26,14 @@ export type SplitDragPayload =
   | { kind: "session"; session: ActiveSession; label: string }
   | { kind: "pane"; paneId: string; label: string };
 
+/** 把侧边栏会话行拖到输入框（任一已挂载 `ConversationFooter` 标记为
+ *  `[data-composer-session-drop]` 的节点）时派发的自定义事件：输入框
+ *  监听它，取出被拖会话的转录本路径，插入一个 `@` 引用（不是真的复制
+ *  文件——跟 Codex 等原生工具拖会话进输入框的做法一样，模型按需读取，
+ *  不占额外存储）。 */
+export const SESSION_DROP_TO_COMPOSER_EVENT = "ccgui:session-drop-to-composer";
+export type SessionDropToComposerDetail = { session: ActiveSession; label: string };
+
 /** 发起拖拽只需要这几个字段：页签条的指针拖拽是原生 PointerEvent，
  *  行/标题栏给的是 React 合成事件，两者都满足。 */
 export interface SplitDragStartEvent {
@@ -122,6 +130,23 @@ export function SplitDragProvider({ children }: { children: ReactNode }) {
         setTimeout(() => window.removeEventListener("click", suppress, true), 0);
       }
       if (!dropped || !pending?.dragging) return;
+      // 输入框是会话行拖拽的另一个合法落点（跟格子中心的"替换会话"是
+      // 两件不同的事）：先查这个，查到就在这里结束——不能落到下面的
+      // dropTargetAt 分支，否则输入框恰好叠在某个格子中心时，会被当成
+      // "替换这个格子的会话"，把用户正在看的对话换掉。
+      if (pending.payload.kind === "session") {
+        const composerEl = document
+          .elementFromPoint(event.clientX, event.clientY)
+          ?.closest<HTMLElement>("[data-composer-session-drop]");
+        if (composerEl) {
+          composerEl.dispatchEvent(
+            new CustomEvent<SessionDropToComposerDetail>(SESSION_DROP_TO_COMPOSER_EVENT, {
+              detail: { session: pending.payload.session, label: pending.payload.label },
+            }),
+          );
+          return;
+        }
+      }
       const drop = dropTargetAt(event.clientX, event.clientY);
       if (!drop) return;
       const store = useSplitStore.getState();

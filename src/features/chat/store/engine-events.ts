@@ -80,6 +80,7 @@ import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import type { AfterTurnEvent, InternalMessageCapture, WorkspaceMetadata } from "@ccgui/plugin-sdk";
 import { migrateSelectedBot } from "@/features/bots/selected-bot";
+import { captureAfterTurn } from "../turn-snapshots";
 interface RunLifecycle {
   turnId: string;
   engine: string;
@@ -1394,6 +1395,8 @@ function onError(
   ipc.rescanSessions().catch(() => {});
   deps.markUnseenIfBackground(key);
   dispatchNormalized(event);
+  // 必须在 finishRunLifecycle 之前：它会把这个 runId 的 lifecycle 清掉。
+  captureAfterTurnSettled(event, key, deps);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
   if (!prev.interrupted) {
     const errText = typeof event.data === "string" ? event.data : "";
@@ -1959,6 +1962,36 @@ function onCompaction(event: ChatEngineEvent, key: string, deps: EngineEventDeps
   }
 }
 
+/** 轮次结束（成功 / 中断 / 错误）时拍一次"结束后"快照，供撤回比对冲突。
+ *  跟 Fork 同样只对已有会话生效（见 `turn-snapshots.ts` 顶部注释）。读取
+ *  的是刚落定的 `bySession[key].messages`——这一轮的用户消息此刻必然是
+ *  列表里最后一条 `role === "user"` 的记录（跟 `resolveForkAnchor` 定位
+ *  "该轮用户消息"的方式一致，只是方向相反：那边从某一行往回找，这里直接
+ *  从尾部找最近一条）。
+ *
+ *  ⚠️ 调用方必须在 `finishRunLifecycle(event.runId, ...)` **之前**调用
+ *  这个函数：`finishRunLifecycle` 内部会 `unregisterRunLifecycle` 把
+ *  `runLifecycles` 里这个 runId 的条目删掉，晚一步调用就什么都拿不到了
+ *  （这是本函数写出来时就踩过的一次真实 bug，修的时候顺带写下）。 */
+function captureAfterTurnSettled(event: ChatEngineEvent, key: string, deps: EngineEventDeps): void {
+  const lifecycle = runLifecycles.get(event.runId);
+  const sessionId = lifecycle?.sessionId ?? event.sessionId ?? null;
+  if (!sessionId) return;
+  const workspacePath =
+    lifecycle?.workspace.path ||
+    deps.get().openTabs.find((t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key)?.workspacePath ||
+    deps.get().active?.workspacePath ||
+    "";
+  if (!workspacePath) return;
+  const messages = deps.get().bySession[key]?.messages ?? [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "user") {
+      captureAfterTurn(event.engine, sessionId, workspacePath, messages[i].text);
+      return;
+    }
+  }
+}
+
 function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   // `system/init` advertises the `/` picker's CLI commands, but a SessionStart
   // hook can announce the session before init arrives. Refresh once the turn
@@ -2064,6 +2097,8 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   runRouting.delete(event.runId);
   const cancelled = prev.interrupted;
   dispatchNormalized(event, { status: cancelled ? "cancelled" : "completed" });
+  // 必须在 finishRunLifecycle 之前：它会把这个 runId 的 lifecycle 清掉。
+  captureAfterTurnSettled(event, key, deps);
   finishRunLifecycle(event.runId, cancelled ? "cancelled" : "completed", undefined, event.sessionId);
   untrackRun(event.runId);
   // Native file changed; refresh list cache in background.

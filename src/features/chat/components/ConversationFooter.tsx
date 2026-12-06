@@ -24,6 +24,11 @@ import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/even
 import { USAGE_PART_LABEL_KEYS, usageBreakdown } from "./usage-breakdown";
 import { useComposerFileDrop } from "./use-composer-file-drop";
 import {
+  SESSION_DROP_TO_COMPOSER_EVENT,
+  type SessionDropToComposerDetail,
+} from "../split/drag";
+import { mentionToken } from "@/components/application/ai-chat/file-tags";
+import {
   hasPendingUserInput,
   setAutoCompactEnabled,
   setAutoCompactThreshold,
@@ -589,10 +594,38 @@ export function ConversationFooter({
     onDropFiles,
   });
 
+  // 侧边栏会话行拖到这里：跟上面的 OS 文件拖放是两套完全不同的机制
+  // （那套走 Tauri 原生拖拽事件，这套走 split 分屏的自定义指针拖拽），
+  // 但落点共用同一个 DOM 节点（`data-composer-session-drop`，drag.tsx
+  // 的 `finish` 在这里查到就派发事件，不往下走格子级的"替换会话"）。
+  // 插入的是一条 `@` 路径引用，不是真的复制聊天记录文件——模型按需
+  // 读取，不占额外存储（跟 Codex 等原生工具的做法一致）。
+  useEffect(() => {
+    const el = dropRef.current;
+    if (!el) return;
+    const onSessionDrop = (event: Event) => {
+      const detail = (event as CustomEvent<SessionDropToComposerDetail>).detail;
+      if (!detail) return;
+      const meta = useChatStore
+        .getState()
+        .sessions.find(
+          (s) => s.engine === detail.session.engine && s.sessionId === detail.session.sessionId,
+        );
+      // 待发（还没落盘）的会话没有转录本文件，没有东西可引用。
+      const filePath = meta?.filePath;
+      if (!filePath) return;
+      composerInputRef.current?.focus();
+      composerInputRef.current?.insertText(`${mentionToken(filePath)} `);
+    };
+    el.addEventListener(SESSION_DROP_TO_COMPOSER_EVENT, onSessionDrop);
+    return () => el.removeEventListener(SESSION_DROP_TO_COMPOSER_EVENT, onSessionDrop);
+  }, [dropRef, composerInputRef]);
+
   return (
     <>
       <div
         ref={dropRef}
+        data-composer-session-drop=""
         className="relative flex w-full flex-col gap-2.5 bg-background-primary-default px-4 pt-2.5 pb-2"
       >
         {isDragOver && (

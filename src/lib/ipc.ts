@@ -1852,6 +1852,42 @@ export const ipc = {
       sessionId,
       at: anchor ?? null,
     }),
+  /** 每轮文件快照（撤回/编辑的后盾）：发消息前、轮次结束时各调一次，
+   *  `phase` 区分哪一半。只在已有会话（sessionId 非空）上才有意义——跟
+   *  `forkSession` 同样的前提：没有落盘的转录本，就没有东西可以定位、
+   *  也没有东西可以撤回。失败不抛：调用方按 best-effort 处理（见
+   *  `src/features/chat/turn-snapshots.ts`），一次快照没存上不该挡住
+   *  发消息。返回 false 表示工作区太大没能拍（后端 `capture_snapshot`
+   *  的条目上限），调用方据此知道这一轮撤回能力关闭了。 */
+  captureTurnSnapshot: (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+    anchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number },
+    phase: "before" | "after",
+  ) =>
+    invoke<boolean>("capture_turn_snapshot", {
+      engine,
+      sessionId,
+      workspacePath,
+      anchor,
+      phase,
+    }),
+  /** 按该轮 before/after 两份快照还原工作区文件（不碰会话转录本，那部分
+   *  由 `forkSession` 负责）。冲突的路径跳过未动，见
+   *  `src-tauri/src/engine/snapshot.rs` 的 `restore_manifest`。 */
+  restoreTurnFiles: (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+    anchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number },
+  ) =>
+    invoke<{ reverted: string[]; conflicts: string[] }>("restore_turn_files", {
+      engine,
+      sessionId,
+      workspacePath,
+      anchor,
+    }),
   /** Remember the model id this session ran ("provider/model", as the picker
    * spells it) — the engine's own transcript keeps only the bare name, so
    * this is what survives a restart or another client. */
