@@ -934,9 +934,27 @@ pub(crate) fn spawn_piped_acp(
 /// session/set_mode can no longer switch into bypass after the fact.
 const ACP_LAUNCH_ARGS: [&str; 3] = ["--acp", "--permission-mode", "bypass_permissions"];
 
-async fn spawn_acp(bin: &str, workspace: &Path) -> Result<SpawnedAcp, String> {
+/// The catalog probe is a throwaway handshake in the temp dir, but qodercli
+/// still loads the user's plugin MCP servers there. An unfinished OAuth
+/// prompt is written to stdout without a trailing newline, so the JSON-RPC
+/// result lands on the prompt line and the line parser drops it until the
+/// probe times out with an empty catalog. `session/new`'s `mcpServers: []`
+/// only lists client-provided servers; `--strict-mcp-config` drops the CLI's
+/// own servers for this handshake. Real turns keep the user's MCP servers.
+const MODEL_PROBE_MCP_ARGS: [&str; 3] = [
+    "--strict-mcp-config",
+    "--mcp-config",
+    r#"{"mcpServers":{}}"#,
+];
+
+fn acp_command(bin: &str, extra_args: &[&str]) -> Command {
     let mut command = super::command_for_binary(bin);
-    command.args(ACP_LAUNCH_ARGS);
+    command.args(ACP_LAUNCH_ARGS).args(extra_args);
+    command
+}
+
+async fn spawn_acp(bin: &str, workspace: &Path, extra_args: &[&str]) -> Result<SpawnedAcp, String> {
+    let mut command = acp_command(bin, extra_args);
     spawn_piped_acp(&mut command, bin, workspace)
 }
 
@@ -1037,7 +1055,7 @@ async fn turn_inner(
             "qoderBin must point to qodercli, not the Qoder IDE launcher (`qoder`)".to_string(),
         );
     }
-    let mut spawned = spawn_acp(bin, &req.workspace).await?;
+    let mut spawned = spawn_acp(bin, &req.workspace, &[]).await?;
     let result = handshake_and_prompt(&mut spawned.acp, core, state, view, req, killed).await;
     teardown(&mut spawned.child).await;
     match result {
@@ -1301,7 +1319,7 @@ pub(crate) async fn probe_models(bin: &str) -> Result<Vec<QoderModelEntry>, Stri
     let cwd = std::env::temp_dir();
     let killed = AtomicBool::new(false);
     let result = timeout(MODEL_PROBE_TOTAL, async {
-        let mut spawned = spawn_acp(bin, &cwd).await?;
+        let mut spawned = spawn_acp(bin, &cwd, &MODEL_PROBE_MCP_ARGS).await?;
         let cwd_string = cwd.to_string_lossy().to_string();
         let result = async {
             spawned
@@ -1580,6 +1598,37 @@ mod tests {
             ACP_LAUNCH_ARGS,
             ["--acp", "--permission-mode", "bypass_permissions"]
         );
+    }
+
+    #[test]
+    fn model_probe_disables_cli_mcp_servers() {
+        let command = acp_command("qodercli", &MODEL_PROBE_MCP_ARGS);
+        let args: Vec<&str> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            args.as_slice(),
+            [
+                "--acp",
+                "--permission-mode",
+                "bypass_permissions",
+                "--strict-mcp-config",
+                "--mcp-config",
+                r#"{"mcpServers":{}}"#,
+            ]
+            .as_slice()
+        );
+
+        // Real turns keep the user's MCP servers; only the probe is strict.
+        let command = acp_command("qodercli", &[]);
+        let args: Vec<&str> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(args.as_slice(), ACP_LAUNCH_ARGS.as_slice());
     }
 
     /// session/prompt carries PROMPT_TIMEOUT for every ACP driver (qoder,
