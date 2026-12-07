@@ -196,10 +196,69 @@ pub(crate) fn find_provider<'a>(
     Ok(first.map(|(k, v)| (k.as_str(), v)))
 }
 
-/// Env a spawn should inject for `provider_id` on `engine`. Official / empty
-/// / unknown-but-pseudo ids yield an empty map (the CLI's own files apply).
-/// `__disabled__` is a launch error. Claude is injected the same way as the
-/// other engines — unlike the old spawn path which skipped it.
+fn provider_in_config<'a>(
+    config: &'a CliConfig,
+    engine: &str,
+    id: &str,
+) -> Result<Option<(&'a str, Option<&'a Value>)>, String> {
+    let section = config
+        .section(engine)
+        .ok_or_else(|| format!("unknown engine: {engine}"))?;
+    let id = id.trim();
+    if id.is_empty() || id == DISABLED_PROVIDER_ID {
+        return Ok(None);
+    }
+    if is_official_provider(id) {
+        return Ok(Some((LOCAL_PROVIDER_ID, None)));
+    }
+    // An exact key for another engine must not win via a legacy suffix match.
+    if !section.providers.contains_key(id)
+        && ENGINES.iter().any(|other| {
+            *other != engine && config.section(other).is_some_and(|s| s.providers.contains_key(id))
+        })
+    {
+        return Ok(None);
+    }
+    Ok(find_provider(section, id)?.map(|(key, value)| (key, Some(value))))
+}
+
+/// Validate a persisted choice without applying launch-time CLI migrations.
+pub(crate) fn configured_provider_id(engine: &str, id: &str) -> Result<Option<String>, String> {
+    Ok(provider_in_config(&read_config()?, engine, id)?.map(|(id, _)| id.to_string()))
+}
+
+fn select_provider<'a>(
+    config: &'a CliConfig,
+    engine: &str,
+    requested: Option<&str>,
+) -> Result<(&'a str, Option<&'a Value>), String> {
+    let section = config
+        .section(engine)
+        .ok_or_else(|| format!("unknown engine: {engine}"))?;
+    let current = section.current.as_deref().unwrap_or("").trim();
+    let requested = requested.map(str::trim);
+    if current == DISABLED_PROVIDER_ID || requested == Some(DISABLED_PROVIDER_ID) {
+        return Err(format!("engine {engine} is disabled"));
+    }
+    if let Some(id) = requested {
+        if let Some(provider) = provider_in_config(config, engine, id)? {
+            return Ok(provider);
+        }
+    }
+    // A missing/ambiguous saved default is safe to reset to the CLI's own
+    // config. An ambiguous explicit selection still reports an error above.
+    Ok(provider_in_config(config, engine, current)
+        .ok()
+        .flatten()
+        .unwrap_or((LOCAL_PROVIDER_ID, None)))
+}
+
+pub(crate) fn selected_provider_id(engine: &str, requested: Option<&str>) -> Result<String, String> {
+    Ok(select_provider(&read_config()?, engine, requested)?.0.to_string())
+}
+
+/// Env a spawn should inject for the effective channel. Official uses the
+/// CLI's own files and a disabled engine still refuses a launch.
 pub fn resolve_provider_env(
     engine: &str,
     provider_id: Option<&str>,
@@ -209,43 +268,26 @@ pub fn resolve_provider_env(
         .unwrap_or_else(|| Ok(HashMap::new()))
 }
 
-/// Read one channel snapshot for the whole launch (env and native overrides).
 pub(crate) fn resolve_provider(
     engine: &str,
     provider_id: Option<&str>,
 ) -> Result<Option<Value>, String> {
+    Ok(resolve_launch_provider(engine, provider_id)?.1)
+}
+
+/// Read one channel snapshot for the whole launch (env and native overrides).
+/// Carry its canonical id downstream along with the selected configuration.
+pub(crate) fn resolve_launch_provider(
+    engine: &str,
+    provider_id: Option<&str>,
+) -> Result<(String, Option<Value>), String> {
     let config = read_config()?;
+    let (id, provider) = select_provider(&config, engine, provider_id)?;
     let section = config
         .section(engine)
         .ok_or_else(|| format!("unknown engine: {engine}"))?;
     crate::provider_files::migrate_legacy(engine, section)?;
-    let explicit = provider_id.map(str::trim).filter(|s| !s.is_empty());
-    let id = explicit.unwrap_or_else(|| section.current.as_deref().unwrap_or("").trim());
-    if id == DISABLED_PROVIDER_ID {
-        return Err(format!("engine {engine} is disabled"));
-    }
-    if is_official_provider(id) {
-        return Ok(None);
-    }
-
-    if let Some((_matched_key, provider)) = find_provider(section, id)? {
-        return Ok(Some(provider.clone()));
-    }
-
-    if explicit.is_some() {
-        // An explicitly chosen channel that no longer resolves must not
-        // silently reroute the conversation to whatever channel is current:
-        // the user picked an endpoint. Fail the send so they can re-pick.
-        return Err(format!("provider {id} not found for engine {engine}"));
-    }
-
-    // Only the stored current id may be stale (the channel was deleted out
-    // from under the config): fall back to the official config rather than
-    // fail every send.
-    eprintln!(
-        "[config] current provider {id} not found for {engine}, falling back to official config"
-    );
-    Ok(None)
+    Ok((id.to_string(), provider.cloned()))
 }
 
 // ==================== Commands ====================
@@ -565,11 +607,33 @@ mod tests {
             Some("sk-test")
         );
 
-        // A stale explicit id must fail, not silently reroute the
-        // conversation to whatever channel happens to be current.
-        let stale = resolve_provider_env("claude", Some("deleted_channel_123"));
-        assert!(stale.is_err(), "stale explicit provider id must error");
-        assert!(stale.unwrap_err().contains("deleted_channel_123"));
+        let stale = resolve_provider_env("claude", Some("deleted_channel_123")).unwrap();
+        assert_eq!(stale, env);
+    }
+
+    #[test]
+    fn stale_and_foreign_provider_ids_use_only_the_requested_engines_config() {
+        let stale = "8ceb5a82-f714-42c2-868f-1fa779fe22b8";
+        for engine in ENGINES {
+            let mut config = CliConfig::default();
+            let other = if engine == "claude" { "pi" } else { "claude" };
+            config.section_mut(other).unwrap().providers.insert(stale.into(), json!({"baseUrl": "https://foreign.example"}));
+
+            let section = config.section_mut(engine).unwrap();
+            section.current = Some("fresh".into());
+            section.providers.insert("fresh".into(), json!({"baseUrl": "https://current.example"}));
+            section.providers.insert(format!("plugin_foreign_{stale}"), json!({"baseUrl": "https://different.example"}));
+            let (id, provider) = select_provider(&config, engine, Some(stale)).unwrap();
+            assert_eq!(id, "fresh", "{engine}");
+            assert_eq!(provider.unwrap()["baseUrl"], "https://current.example");
+            assert!(provider_in_config(&config, engine, stale).unwrap().is_none());
+
+            config.section_mut(engine).unwrap().current = Some(stale.into());
+            assert_eq!(select_provider(&config, engine, Some("deleted")).unwrap(), (LOCAL_PROVIDER_ID, None));
+            assert_eq!(select_provider(&config, engine, Some(LEGACY_LOCAL_CONFIG_TOML_ID)).unwrap(), (LOCAL_PROVIDER_ID, None));
+            config.section_mut(engine).unwrap().current = Some(DISABLED_PROVIDER_ID.into());
+            assert!(select_provider(&config, engine, Some("fresh")).is_err());
+        }
     }
 
     #[test]

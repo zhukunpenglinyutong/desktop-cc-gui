@@ -64,6 +64,13 @@ export default function ChatPage() {
   // 全局 composer ref 是一层「读到当前聚焦栏」的桥：单栏就是原来那一个输入框，
   // 分屏后落到聚焦格（空格子没有输入框时为空，不抢焦点）。
   const composerInputRef = useComposerBridge();
+  const narrowPanel = useMediaQuery(PANEL_MEDIA);
+  const [narrowPanelExpanded, setNarrowPanelExpanded] = useState(false);
+  const revealNarrowPanel = useCallback(() => {
+    if (!narrowPanel) return false;
+    setNarrowPanelExpanded(true);
+    return true;
+  }, [narrowPanel]);
   const {
     panelWidth,
     panelCollapsed,
@@ -80,14 +87,12 @@ export default function ChatPage() {
     panelHeaderRef,
     sidebarRef,
     sidebarResizerRef,
-  } = useLayoutPanels();
+  } = useLayoutPanels(revealNarrowPanel);
 
   // Narrow windows default to a collapsed panel. The override is local and
   // deliberately NOT persisted: toggling while narrow must not clobber the
   // wide-window preference, and every breakpoint crossing re-applies the
   // default while an explicit expand sticks until the next crossing.
-  const narrowPanel = useMediaQuery(PANEL_MEDIA);
-  const [narrowPanelExpanded, setNarrowPanelExpanded] = useState(false);
   useEffect(() => {
     setNarrowPanelExpanded(false);
   }, [narrowPanel]);
@@ -147,6 +152,8 @@ export default function ChatPage() {
     pluginHubActive,
     missionOpen,
     missionActive,
+    subagentsOpen,
+    subagentsActive,
     notesOpen,
     notesActive,
     diffView,
@@ -175,6 +182,7 @@ export default function ChatPage() {
     handleNewBrowser,
     handleOpenPlugins,
     handleOpenMission,
+    handleOpenSubagents,
     handleReorderWorkspaces,
     handleDropWorkspaceToSection,
     handleCreateGroup,
@@ -250,6 +258,7 @@ export default function ChatPage() {
         onNewBrowser={!isWeb && betaNewBrowser ? handleNewBrowser : undefined}
         onOpenPlugins={handleOpenPlugins}
         onOpenMission={betaMissionWorkbench ? handleOpenMission : undefined}
+        onOpenSubagents={handleOpenSubagents}
         onReorderWorkspaces={handleReorderWorkspaces}
         onDropWorkspaceToSection={handleDropWorkspaceToSection}
         onCreateGroup={handleCreateGroup}
@@ -330,6 +339,8 @@ export default function ChatPage() {
             pluginHubActive={pluginHubActive}
             missionOpen={missionOpen}
             missionActive={missionActive}
+            subagentsOpen={subagentsOpen}
+            subagentsActive={subagentsActive}
             notesOpen={notesOpen}
             notesActive={notesActive}
             diffView={diffView}
@@ -351,7 +362,7 @@ export default function ChatPage() {
         <AppStatusBar />
       </div>
 
-      <ChatPageDialogs dialog={dialog} onClose={() => setDialog(null)} />
+      <ChatPageDialogs dialog={dialog} onClose={() => setDialog(null)} composerInputRef={composerInputRef} />
     </div>
     </SplitDragProvider>
   );

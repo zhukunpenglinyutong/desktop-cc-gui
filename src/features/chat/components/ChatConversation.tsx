@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
@@ -21,12 +21,14 @@ import {
 } from "../store";
 import type { SessionState } from "../store/stream";
 
+import { ChatSurfaceVisibleContext } from "./timeline-visibility";
 import { MessageTimeline } from "./MessageTimeline";
 import { ConversationFooter } from "./ConversationFooter";
 import { useComposerActions } from "./use-composer-actions";
 import { filterEngineOptions, orderEngineOptions } from "./engine-options";
 import { useCliNavOrder } from "@/lib/cli-nav-order";
 import { ErrorBanner } from "./ErrorBanner";
+import { runStatusAnchorId } from "./RunStatusStrip";
 import { useBranchSwitcher } from "./use-branch-switcher";
 import { useComposerImages } from "./use-composer-images";
 import { useEngineModels } from "./use-engine-models";
@@ -41,6 +43,7 @@ import { ConversationModePane, ConversationModePicker } from "@/features/plugins
 import { SessionScope } from "../split/session-scope";
 import { usePlanReviewGateActive } from "./PlanReviewDock";
 import { useConversationMode } from "@/features/plugins/conversation/use-conversation-mode";
+import { isOfficialProvider } from "@/features/settings/providers";
 
 
 const EMPTY_QUEUE: QueuedMessage[] = [];
@@ -62,13 +65,15 @@ interface KeptTimelineEntry {
  *  zero React re-renders until the tab becomes visible again. */
 const KeptSessionTimeline = memo(function KeptSessionTimeline({
   entry,
-  visible,
+  visible: currentTab,
   onLoadEarlier,
 }: {
   entry: KeptTimelineEntry;
   visible: boolean;
   onLoadEarlier: (sessionKey: string) => void;
 }) {
+  const chatVisible = useContext(ChatSurfaceVisibleContext);
+  const visible = currentTab && chatVisible;
   const frozenRef = useRef<SessionState | undefined>(undefined);
   const session = useChatStore((s) => {
     const live = s.bySession[entry.key];
@@ -229,7 +234,9 @@ function ConversationBody({
   return (
     <>
       {showTimeline && sessionError && (
-        <ErrorBanner className="mx-4 mt-3" message={sessionError} onDismiss={onDismissError} />
+        <div id={runStatusAnchorId(key, "error")} tabIndex={-1} className="shrink-0">
+          <ErrorBanner className="mx-4 mt-3" message={sessionError} onDismiss={onDismissError} />
+        </div>
       )}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {!showTimeline && (
@@ -455,12 +462,11 @@ export const ChatConversation = memo(function ChatConversation({
     key ? s.bySession[key]?.usage : undefined,
   );
   const hasSession = useChatStore((s) => key in s.bySession);
-  const draft = useChatStore((s) => s.drafts[key] ?? "");
   const sendShortcut = useChatStore((s) => s.sendShortcut);
   // Engine/effort/model prefs: low-frequency, grouped into one shallow watch.
-  const { activeEngine, efforts, models, providers, ompServiceTier, codexServiceTier } = useChatStore(
+  const { enginePreference, efforts, models, providers, ompServiceTier, codexServiceTier } = useChatStore(
     useShallow((s) => ({
-      activeEngine: s.activeEngine,
+      enginePreference: s.activeEngine,
       efforts: s.efforts,
       ompServiceTier: s.ompServiceTier,
       codexServiceTier: s.codexServiceTier,
@@ -468,6 +474,7 @@ export const ChatConversation = memo(function ChatConversation({
       providers: s.providers,
     })),
   );
+  const activeEngine = active?.engine ?? enginePreference;
   const {
     setActiveEngine,
     setEffort,
@@ -476,6 +483,7 @@ export const ChatConversation = memo(function ChatConversation({
     setModel,
     setProvider,
     pinModels,
+    resetTabModel,
     loadEarlier,
     removeQueued,
     moveQueued,
@@ -490,6 +498,7 @@ export const ChatConversation = memo(function ChatConversation({
       setModel: s.setModel,
       setProvider: s.setProvider,
       pinModels: s.pinModels,
+      resetTabModel: s.resetTabModel,
       loadEarlier: s.loadEarlier,
       removeQueued: s.removeQueued,
       moveQueued: s.moveQueued,
@@ -539,15 +548,31 @@ export const ChatConversation = memo(function ChatConversation({
     catalogs,
     modelsByEngine,
     channelsByEngine,
+    selectedChannels,
+    selectedModels,
+    modelResets,
     refresh: refreshModels,
     pendingEngines,
-  } = useEngineModels(engines, models, pinModels, displayProviders, active?.workspacePath);
+  } = useEngineModels(
+    engines, models, pinModels, displayProviders, active?.workspacePath, displayModels, providers,
+  );
+  const resetModel = modelResets[activeEngine];
+  useLayoutEffect(() => {
+    if (active && resetModel !== undefined) resetTabModel(active, resetModel);
+  }, [active, resetModel, resetTabModel]);
   const loadingEngines = useMemo(
     () => Object.keys(pendingEngines),
     [pendingEngines],
   );
 
-  const displayModel = displayModels[activeEngine];
+  const displayModel = selectedModels[activeEngine] ?? displayModels[activeEngine];
+  // A legacy relay can still be discovering its models. Submit with a model
+  // already available on that relay while waiting to reconcile the saved pick.
+  const composerTarget = useMemo(() => {
+    if (!active || isOfficialProvider(selectedChannels[activeEngine] ?? "") ||
+        displayModel === undefined || displayModel === displayModels[activeEngine]) return active;
+    return { ...active, model: displayModel };
+  }, [active, activeEngine, selectedChannels, displayModel, displayModels]);
   // Conversation-reported window (Codex token_count, Claude's modelUsage)
   // wins; a fresh session starts from the last window this engine+model was
   // seen reporting; the model catalog is the fallback for engines that never
@@ -605,7 +630,7 @@ export const ChatConversation = memo(function ChatConversation({
     handleStop,
     handlePickSkills,
   } = useComposerActions({
-    active,
+    active: composerTarget,
     sessionKey: key,
     streaming,
     images,
@@ -614,6 +639,24 @@ export const ChatConversation = memo(function ChatConversation({
     supportsImages,
     composerInputRef,
   });
+  // 把排队里的一条消息编辑回输入框：图片/文本都原样搬回去，再把那一条
+  // 从队列摘掉——用户在输入框里改完照常发送即可，不需要新开一条路径。
+  const setComposerAttachments = useChatStore((s) => s.setComposerAttachments);
+  const handleEditQueued = useCallback(
+    (id: string) => {
+      const item = queue.find((q) => q.id === id);
+      if (!item) return;
+      removeQueued(id, key);
+      handleDraftChange(item.text);
+      // 没有图片时不写一次空附件——会盖掉用户这期间自己粘贴/拖进来的图片
+      // （setComposerAttachments(key, null) 是显式清空，跟"不碰"不是一回事）。
+      if (item.images.length > 0) {
+        setComposerAttachments(key, { images: item.images, previews: {}, error: null });
+      }
+      composerInputRef.current?.focus();
+    },
+    [queue, removeQueued, key, handleDraftChange, setComposerAttachments, composerInputRef],
+  );
   // 插件桥给出该工作区的引擎允许表(meta 形状留在插件侧,宿主不解释);
   // null = 非接管工作区,按本机探针展示。
   const uiHooks = useWorkspaceUIHooks();
@@ -631,10 +674,10 @@ export const ChatConversation = memo(function ChatConversation({
       modelsByEngine,
       onPickFiles: handleAddAttachments,
       onPickSkills: handlePickSkills,
-      displayModels,
+      displayModels: selectedModels,
       displayEfforts,
       channelsByEngine,
-      displayProviders,
+      displayProviders: selectedChannels,
       ompServiceTier,
       codexServiceTier,
       permission,
@@ -681,6 +724,7 @@ export const ChatConversation = memo(function ChatConversation({
         onRemoveQueued={handleRemoveQueued}
         onMoveQueued={handleMoveQueued}
         onSendQueuedNow={handleSendQueuedNow}
+        onEditQueued={handleEditQueued}
         onClearQueued={handleClearQueue}
         imageError={imageError}
         branchError={branchError}
@@ -689,7 +733,6 @@ export const ChatConversation = memo(function ChatConversation({
         images={images}
         previews={previews}
         onRemoveImage={removeImage}
-        draft={draft}
         onDraftChange={handleDraftChange}
         onSubmit={submit}
         sendShortcut={sendShortcut}

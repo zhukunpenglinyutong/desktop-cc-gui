@@ -115,6 +115,7 @@ struct TurnView {
     /// it would print the answer twice. Same for reasoning.
     streamed_message: Option<String>,
     streamed_reasoning: Option<String>,
+    command_output: HashMap<String, String>,
     /// Turn id from the `turn/start` reply — the handle `turn/interrupt` needs.
     turn_id: Option<String>,
     /// The thread this run drives, set once `thread/start`/`thread/resume`
@@ -443,6 +444,21 @@ fn handle_notification(
                 }
             }
         }
+        "item/commandExecution/outputDelta" => {
+            if let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str()) {
+                if let Some(output) = view.command_output.get_mut(id) {
+                    output.push_str(delta);
+                    let mut trim = output.len().saturating_sub(64 * 1024);
+                    while !output.is_char_boundary(trim) {
+                        trim += 1;
+                    }
+                    output.drain(..trim);
+                    core.dispatch_event(state, tool_result_patch_with_id(
+                        "shell", Some(&json!({"aggregatedOutput": output, "status": "running"})), Some(id),
+                    ));
+                }
+            }
+        }
         "item/started" | "item/completed" => {
             if let Some(item) = params.get("item") {
                 let thread_id = params.get("threadId").and_then(Value::as_str);
@@ -686,14 +702,20 @@ fn handle_item(
             let command = item.get("command").and_then(Value::as_str).unwrap_or("");
             let name = row_name(command);
             if completed {
-                core.dispatch_event(
-                    state,
-                    tool_result_patch(name, Some(&pick(item, &["aggregatedOutput", "exitCode"]))),
-                );
+                let mut result = pick(item, &["aggregatedOutput", "exitCode", "status"]);
+                if let Some(output) = item_id.and_then(|id| view.command_output.remove(id)) {
+                    if result.get("aggregatedOutput").is_none_or(Value::is_null) {
+                        result["aggregatedOutput"] = Value::String(output);
+                    }
+                }
+                core.dispatch_event(state, tool_result_patch_with_id(name, Some(&result), item_id));
             } else {
+                if let Some(id) = item_id {
+                    view.command_output.entry(id.to_string()).or_default();
+                }
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["command", "cwd"]))),
+                    tool_call_message_with_id(name, Some(&pick(item, &["command", "cwd"])), item_id),
                 );
             }
         }
@@ -2164,7 +2186,8 @@ pub(crate) async fn run_plan_decision(
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = super::engine_bin(&settings, "codex");
     let provider_id = session_provider_id(&state.db, &thread_id);
-    let provider = crate::config::resolve_provider("codex", provider_id.as_deref())?;
+    let (provider_id, provider) =
+        crate::config::resolve_launch_provider("codex", provider_id.as_deref())?;
     let channel_env = provider
         .as_ref()
         .map(|provider| crate::provider_files::channel_env("codex", provider))
@@ -2184,7 +2207,7 @@ pub(crate) async fn run_plan_decision(
         service_tier: settings.codex_service_tier.clone(),
         permission: Some(spec.permission),
         additional_dirs: state.db.granted_roots().unwrap_or_default(),
-        provider_id,
+        provider_id: Some(provider_id),
         computer_use: None,
         memory_bot: None,
         allowed_tools: None,
@@ -2892,7 +2915,7 @@ mod tests {
         let peer = r#"
 const assert = require('node:assert/strict');
 const mode = process.argv[1];
-const resumed = mode !== 'new';
+const resumed = mode === 'resume' || mode === 'decision';
 const methods = ['initialize', resumed ? 'thread/resume' : 'thread/start'];
 if (mode === 'decision') methods.push('thread/turns/list');
 methods.push('turn/start');
@@ -2917,7 +2940,17 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     result = {data: [{id: 'plan-turn', items: [{id: 'plan-1', type: 'plan', text: '# Plan'}]}]};
   } else {
     assert.equal(params.threadId, 'thread-123');
-    assert.equal(params.input[0].text, 'Continue the conversation');
+    if (mode === 'rewind') {
+      assert.ok(params.input[0].text.startsWith('Edited message'));
+      assert.ok(params.input[0].text.includes('Recent answer'));
+      assert.ok(Buffer.byteLength(JSON.stringify(params.input[0].text)) < 25 * 1024);
+      assert.equal(params.input.length, 2);
+      assert.equal(params.input[1].type, 'localImage');
+      assert.ok(params.input[1].path.endsWith('current.png'));
+    } else {
+      assert.equal(params.input[0].text, 'Continue the conversation');
+      assert.equal(params.input.length, 1);
+    }
     assert.equal(params.history, undefined);
     if (resumed) {
       // A plain resumed turn restates Default too: an earlier planning turn
@@ -2935,7 +2968,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   });
 });
 "#;
-        for mode in ["new", "resume", "decision"] {
+        for mode in ["new", "resume", "decision", "rewind"] {
             let mut child = Command::new("node")
                 .args(["-e", peer, mode])
                 .stdin(Stdio::piped())
@@ -2945,13 +2978,18 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                 .expect("protocol test requires the project's Node runtime");
             let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
             let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+            let rewind = mode == "rewind";
             let req = SendRequest {
-                session_id: (mode != "new").then(|| "thread-123".into()),
+                session_id: matches!(mode, "resume" | "decision").then(|| "thread-123".into()),
                 workspace: std::env::temp_dir(),
-                prompt: "Continue the conversation".into(),
+                prompt: if rewind {
+                    format!("Edited message\n\n[CCGUI internal request-tail]\nRecent answer {}", "x".repeat(23 * 1024))
+                } else {
+                    "Continue the conversation".into()
+                },
                 prompt_contributions: Vec::new(),
                 native_compact: false,
-                images: Vec::new(),
+                images: if rewind { vec!["current.png".into()] } else { Vec::new() },
                 model: None,
                 effort: None,
                 service_tier: None,

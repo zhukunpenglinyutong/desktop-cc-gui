@@ -2031,7 +2031,10 @@ fn qualified_model(model: Option<&str>, provider_hint: Option<&str>) -> Option<S
     if model.contains('/') {
         return Some(model.to_string());
     }
-    let provider = provider_hint.map(str::trim).filter(|p| !p.is_empty())?;
+    let provider = provider_hint.map(str::trim).filter(|p| {
+        !p.is_empty() && *p != crate::config::LOCAL_PROVIDER_ID
+            && *p != crate::config::LEGACY_LOCAL_CONFIG_TOML_ID
+    })?;
     Some(format!("{provider}/{model}"))
 }
 

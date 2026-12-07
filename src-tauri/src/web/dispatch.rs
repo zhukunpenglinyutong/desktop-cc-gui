@@ -270,6 +270,33 @@ struct LoadSessionPageArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SessionReferenceArgs {
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    title: Option<String>,
+    live_messages: Option<Vec<crate::history::reader::ReferenceMessage>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnSnapshotArgs {
+    engine: String,
+    session_id: Option<String>,
+    workspace_path: String,
+    anchor: crate::engine::fork::ForkAnchor,
+    phase: String,
+    run_id: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnRestoreArgs {
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    anchor: crate::engine::fork::ForkAnchor,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LoadSessionImageArgs {
     reference: String,
     full: Option<bool>,
@@ -318,6 +345,14 @@ struct ForkSessionArgs {
     engine: String,
     session_id: String,
     at: Option<crate::engine::fork::ForkAnchor>,
+    for_revert: Option<bool>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeTaskArgs {
+    session_id: String,
+    task_id: String,
+    stop: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -858,6 +893,10 @@ pub(super) async fn dispatch(
             let a: SessionIdArgs = parse_args(&raw)?;
             ser(crate::engine::interrupt_session(app.clone(), app.state(), a.session_id).await)
         }
+        "control_claude_task" => {
+            let a: ClaudeTaskArgs = parse_args(&raw)?;
+            ser(crate::engine::control_claude_task(app.state(), a.session_id, a.task_id, a.stop).await)
+        }
         // The remote UI runs the same orphan sweep over the runs it observes;
         // without this case every silent run there would stay "running".
         "live_runs" => {
@@ -1008,6 +1047,12 @@ pub(super) async fn dispatch(
             )
             .await)
         }
+        "resolve_session_reference" => {
+            let a: SessionReferenceArgs = parse_args(&raw)?;
+            ser(crate::history::reader::resolve_session_reference(
+                app.state(), a.engine, a.session_id, a.workspace_path, a.title, a.live_messages,
+            ).await)
+        }
         "load_session_image" => {
             let a: LoadSessionImageArgs = parse_args(&raw)?;
             ser(crate::history::reader::load_session_image(a.reference, a.full).await)
@@ -1080,8 +1125,21 @@ pub(super) async fn dispatch(
                 a.engine,
                 a.session_id,
                 a.at,
+                a.for_revert,
             )
             .await)
+        }
+        "capture_turn_snapshot" => {
+            let a: TurnSnapshotArgs = parse_args(&raw)?;
+            ser(crate::engine::snapshot::capture_turn_snapshot(
+                app.state(), a.engine, a.session_id, a.workspace_path, a.anchor, a.phase, a.run_id,
+            ).await)
+        }
+        "restore_turn_files" => {
+            let a: TurnRestoreArgs = parse_args(&raw)?;
+            ser(crate::engine::snapshot::restore_turn_files(
+                app.state(), a.engine, a.session_id, a.workspace_path, a.anchor,
+            ).await)
         }
         "remember_session_model" => {
             let a: RememberModelArgs = parse_args(&raw)?;

@@ -63,6 +63,9 @@ vi.mock("@/features/chat/components/use-engine-models", () => ({
     catalogs: {},
     modelsByEngine: {},
     channelsByEngine: {},
+    selectedChannels: {},
+    selectedModels: {},
+    modelResets: {},
     pendingEngines: {},
     refresh: vi.fn(),
   }),
@@ -81,14 +84,16 @@ const footerState = vi.hoisted(() => ({
 }));
 vi.mock("@/features/chat/components/ConversationFooter", () => ({
   ConversationFooter: ({
+    active,
     images,
-    draft,
     onPasteImages,
   }: {
+    active: ActiveSession | null;
     images: string[];
-    draft: string;
     onPasteImages: (files: File[]) => void;
   }) => {
+    const key = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+    const draft = useChatStore((s) => s.drafts[key] ?? "");
     footerState.images = images;
     footerState.draft = draft;
     footerState.onPasteImages = onPasteImages;

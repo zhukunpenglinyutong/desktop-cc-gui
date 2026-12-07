@@ -96,6 +96,8 @@ pub enum EngineEvent {
         tool_use_id: Option<String>,
         input: Value,
     },
+    /// Reply to a task control request sent over a CLI's interactive stdin.
+    TaskControlReply { request_id: String, result: Result<Value, String> },
     /// A parked question no longer needs an answer (the CLI cancelled it or
     /// the run settled): the UI resolves the card without a choice.
     QuestionSettled { request_id: String },

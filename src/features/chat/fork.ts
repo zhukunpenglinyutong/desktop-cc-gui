@@ -21,6 +21,19 @@ export type ForkUnavailable = "remote" | "engine" | "image-only" | "live" | "bus
 
 export const FORK_ENGINES: readonly string[] = ["claude", "codex", "dsh"];
 
+export function revertUnavailableReason(input: {
+  sessionId: string | null;
+  remote: boolean;
+  live: boolean;
+  pending: boolean;
+}): "remote" | "unsaved" | "live" | "busy" | null {
+  if (input.remote) return "remote";
+  if (!input.sessionId) return "unsaved";
+  if (input.pending) return "busy";
+  if (input.live) return "live";
+  return null;
+}
+
 export function engineSupportsFork(engine: string): boolean {
   return FORK_ENGINES.includes(engine);
 }

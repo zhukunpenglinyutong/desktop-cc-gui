@@ -21,6 +21,7 @@ function state(overrides: Partial<SelectionState> = {}): SelectionState {
     openTabs: [tab()],
     bySession: {},
     providers: {},
+    providerIds: { pi: ["channel-1", "channel-pending", "channel-default"] },
     models: {},
     sessions: [],
     ...overrides,

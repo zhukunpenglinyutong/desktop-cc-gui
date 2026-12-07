@@ -346,13 +346,15 @@ fn cached_thumb(root: &Path, hash: &str) -> Option<(Vec<u8>, &'static str)> {
 
 /// Decode with the EXIF orientation applied. The browser rotates the original
 /// by it, so a thumbnail that ignored it would show a phone photo sideways.
-fn decode_oriented(bytes: &[u8]) -> Option<image::DynamicImage> {
+pub(crate) fn decode_oriented(bytes: &[u8]) -> Option<image::DynamicImage> {
     use image::ImageDecoder as _;
-    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_decoder()
-        .ok()?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -461,13 +463,10 @@ pub(crate) fn original_path(reference: &str) -> Result<PathBuf, String> {
 /// Read the original bytes of a stored image for prompt delivery. A queued or
 /// history message holds only the short reference after a restart, so resending
 /// it must resolve the reference back into the bytes every engine expects.
-pub(crate) fn load_original(reference: &str) -> Result<(String, String), String> {
+pub(crate) fn load_original(reference: &str) -> Result<(String, Vec<u8>), String> {
     let (path, ext) = resolve_path(reference)?;
     let bytes = std::fs::read(&path).map_err(|_| "session image is unavailable".to_string())?;
-    Ok((
-        extension_mime(ext).to_string(),
-        base64::engine::general_purpose::STANDARD.encode(bytes),
-    ))
+    Ok((extension_mime(ext).to_string(), bytes))
 }
 
 /// Read a stored image for the UI. `full = false` returns a bounded thumbnail

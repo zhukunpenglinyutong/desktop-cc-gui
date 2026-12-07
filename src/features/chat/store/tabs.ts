@@ -14,7 +14,6 @@ import {
   moveStreamingFlag,
   resolveSessionEffort,
   resolveSessionModel,
-  resolveSessionProvider,
 } from "./stream";
 import { effectivePermission } from "./permissions";
 import { getSelectedBot } from "@/features/bots/selected-bot";
@@ -22,7 +21,7 @@ import { botById } from "@/features/bots/bot-store";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { isEmptyAttachments, moveComposerState } from "./attachments";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionSelection } from "./selection";
+import { cleanTabProvider, sessionProvider, sessionSelection } from "./selection";
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
 import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
@@ -67,7 +66,7 @@ export function createTabActions(
 ): TabHelpers &
   Pick<
     ChatStore,
-    "startNewChat" | "closeTab" | "focusTab" | "moveTab" | "setActiveEngine"
+    "startNewChat" | "closeTab" | "focusTab" | "moveTab" | "setActiveEngine" | "resetTabModel"
   > {
   const { set, get } = deps;
 
@@ -94,8 +93,7 @@ export function createTabActions(
         model: resolveSessionModel(tab, session, get().models.omp) ?? null,
         effort: resolveSessionEffort(tab, session, get().efforts.omp) ?? null,
         permission: effectivePermission(get().engines, "omp", get().permission),
-        providerId:
-          resolveSessionProvider(tab, session, get().providers.omp) ?? null,
+        providerId: sessionProvider(get(), tab) ?? null,
         memoryBot,
       })
       ?.catch(() => {});
@@ -125,19 +123,19 @@ export function createTabActions(
     else {
       // A pending tab sends with its own engine, so the picker must follow it
       // — otherwise the chip shows one CLI while sends go to another.
-      const syncEngine = tab.engine !== get().activeEngine;
-      if (syncEngine) writeStored(ENGINE_PREF_KEY, tab.engine);
-      set(
-        syncEngine
-          ? { active: tab, activeEngine: tab.engine }
-          : { active: tab },
+      const state = get();
+      const next = cleanTabProvider(tab, state.providerIds);
+      if (next.engine !== state.activeEngine) writeStored(ENGINE_PREF_KEY, next.engine);
+      const openTabs = next === tab ? state.openTabs : state.openTabs.map((item) =>
+        sameTab(item, tab.engine, null, tab.workspacePath) ? next : item,
       );
-      persistTabs(get().openTabs, tab);
-      prewarmOmpSession(tab);
+      set({ active: next, activeEngine: next.engine, openTabs });
+      persistTabs(openTabs, next);
+      prewarmOmpSession(next);
       emitSessionActivated(
-        tab.engine,
+        next.engine,
         null,
-        sessionSelection(get(), tab.engine, null, tab.workspacePath),
+        sessionSelection(get(), next.engine, null, next.workspacePath),
       );
     }
   }
@@ -145,19 +143,20 @@ export function createTabActions(
   /** Stamp a per-tab composer override (model/effort) onto the active tab, so
    * the picker follows each session across tab switches. Persists with the
    * tab list; no-op without an active tab. */
-  function stampActiveTab(patch: Partial<ActiveSession>) {
+  function stampTab(current: ActiveSession, patch: Partial<ActiveSession>) {
     set((s) => {
-      const current = s.active;
-      if (!current) return {};
-      const active: ActiveSession = { ...current, ...patch };
-      const openTabs = s.openTabs.map((t) =>
-        sameTab(t, current.engine, current.sessionId, current.workspacePath)
-          ? active
-          : t,
-      );
+      const matches = (tab: ActiveSession) =>
+        sameTab(tab, current.engine, current.sessionId, current.workspacePath);
+      const active = s.active && matches(s.active) ? { ...s.active, ...patch } : s.active;
+      const openTabs = s.openTabs.map((tab) => matches(tab) ? { ...tab, ...patch } : tab);
       persistTabs(openTabs, active);
       return { openTabs, active };
     });
+  }
+
+  function stampActiveTab(patch: Partial<ActiveSession>) {
+    const active = get().active;
+    if (active) stampTab(active, patch);
   }
 
   /** Reopen cache for closed tabs: keys whose bySession entry survives tab
@@ -274,6 +273,16 @@ export function createTabActions(
     forgetClosedTab,
     forgetClosedTabs,
 
+    resetTabModel: (target, model) => {
+      const { active, openTabs } = get();
+      const matches = (tab: ActiveSession) =>
+        sameTab(tab, target.engine, target.sessionId, target.workspacePath);
+      const tab = active && matches(active) ? active : openTabs.find(matches);
+      if (tab && tab.model === target.model && tab.provider === target.provider && tab.model !== model) {
+        stampTab(tab, { model });
+      }
+    },
+
     startNewChat: (workspacePath, engineOverride, onOpened) => {
       const state = get();
       const source = state.active;
@@ -308,19 +317,23 @@ export function createTabActions(
       // piling up empty "new" tabs.
       const previous = get().active;
       set((s) => {
+        const newKey = sessionKey(engine, null, workspacePath);
         const existing = s.openTabs.find(
           (t) =>
             t.sessionId === null &&
             t.engine === engine &&
             t.workspacePath === workspacePath,
         );
-        const tab: ActiveSession = existing ?? {
+        const saved = s.parkedPendingChats[newKey];
+        const parked = existing ? undefined : saved?.[0];
+        const tab = cleanTabProvider(existing ?? parked?.tab ?? {
           engine,
           sessionId: null,
           workspacePath,
-        };
-        const openTabs = existing ? s.openTabs : [...s.openTabs, tab];
-        const newKey = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+        }, s.providerIds);
+        const openTabs = existing
+          ? existing === tab ? s.openTabs : s.openTabs.map((item) => item === existing ? tab : item)
+          : [...s.openTabs, tab];
         const source = s.active;
         const pendingRuntimeSwitch =
           !usesWorkspaceEngine &&
@@ -342,6 +355,20 @@ export function createTabActions(
               ? null
               : s.pendingRuntimeSwitch;
         persistTabs(openTabs, tab);
+        if (parked && saved) {
+          const parkedPendingChats = { ...s.parkedPendingChats };
+          if (saved.length > 1) parkedPendingChats[newKey] = saved.slice(1);
+          else delete parkedPendingChats[newKey];
+          const bySession = parked.session ? { ...s.bySession, [newKey]: parked.session } : s.bySession;
+          const drafts = parked.draft ? { ...s.drafts, [newKey]: parked.draft } : s.drafts;
+          const composerAttachments = parked.attachments
+            ? { ...s.composerAttachments, [newKey]: parked.attachments }
+            : s.composerAttachments;
+          return {
+            openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch,
+            parkedPendingChats, bySession, drafts, composerAttachments,
+          };
+        }
         // 没有标签页时贴的图（composerAttachments[""]）同样交给这个会话。
         // 图片能合并去重、不会丢，所以总是搬（不像草稿要让位给已有文字）。
         // 无标签页输入框正显示着时（!s.active），即使图还没保存完也记一笔
@@ -421,9 +448,11 @@ export function createTabActions(
 
     setActiveEngine: (engine) => {
       const current = get().active;
-      if (current && getConversationModeState().isTabCloseBlocked(
-        sessionKey(current.engine, current.sessionId, current.workspacePath), current.workspacePath,
-      )) return;
+      if (current) {
+        const key = sessionKey(current.engine, current.sessionId, current.workspacePath);
+        if (get().forkingByKey[key] || getConversationModeState().isTabCloseBlocked(key, current.workspacePath)) return;
+        if (current.sessionId === null && get().forkingByKey[sessionKey(engine, null, current.workspacePath)]) return;
+      }
       writeStored(ENGINE_PREF_KEY, engine);
       // Plugins follow the active engine through `session://activated`; the
       // picker is one of the ways it changes. Only the retarget below actually
@@ -468,8 +497,14 @@ export function createTabActions(
         // Carry unsent drafts / session state over to the new key.
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
-        if (bySession[oldKey] && !bySession[newKey])
-          bySession[newKey] = bySession[oldKey];
+        if (bySession[oldKey] && !bySession[newKey]) {
+          bySession[newKey] = {
+            ...bySession[oldKey],
+            activeProvider: undefined,
+            activeModel: undefined,
+            activeEffort: undefined,
+          };
+        }
         delete bySession[oldKey];
         // The text the user is looking at belongs to the tab the picker is
         // retargeting, so it wins over an empty destination draft. A
@@ -496,7 +531,10 @@ export function createTabActions(
                 active.workspacePath,
               ),
           );
-          nextActive = existing;
+          nextActive = cleanTabProvider(existing, s.providerIds);
+          if (nextActive !== existing) {
+            openTabs = openTabs.map((item) => item === existing ? nextActive : item);
+          }
         } else {
           // Engine retarget: the old engine's model/effort overrides don't
           // apply to the new one — drop them so defaults resolve fresh.

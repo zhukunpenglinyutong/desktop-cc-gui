@@ -156,6 +156,8 @@ export function useCliConfig(engine: EngineId): CliConfigState {
     put("remark", value.remark);
     put("baseUrl", value.baseUrl);
     put("apiKey", value.apiKey);
+    if (value.models === undefined) delete next.models;
+    else next.models = value.models;
     if (engine === "claude") {
       // The JSON editor is the source of truth for env; the flat `model`
       // field is migrated into it (ANTHROPIC_MODEL) at dialog open.
@@ -188,6 +190,7 @@ export function useCliConfig(engine: EngineId): CliConfigState {
       }
       if (Object.keys(sc).length > 0) next.settingsConfig = sc;
     } else {
+      delete next.model;
       put("model", value.model);
     }
     const id = dialog?.entry?.id ?? newId();

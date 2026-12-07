@@ -8,7 +8,8 @@ import { buildBotBlock } from "./agent-block";
 import { useChatStore } from "../store";
 import { useBotStore } from "@/features/bots/bot-store";
 import type { BotConfig, Message } from "@/lib/ipc";
-import { EMPTY_SESSION, type SessionState } from "../store/stream";
+import { applyStreamParts, EMPTY_SESSION, type SessionState } from "../store/stream";
+import { buildRows, createTimelineRowsBuilder } from "./timeline-rows";
 import { sha256Hex } from "@/lib/sha256";
 import i18n from "@/lib/i18n";
 
@@ -680,6 +681,165 @@ describe("fork entry through the real row build", () => {
   });
 });
 
+/** 用户气泡上的编辑/撤回入口（真实行构建）。
+ *
+ *  跟分叉入口刻意不同：编辑/撤回挂在**每条用户消息**自己身上（不按
+ *  "本轮最后一段才显示"那套门槛），点击只打开确认框（`pendingRevert`），
+ *  不直接调用 revertTurn——那是会动工作区文件的操作，需要用户在确认框
+ *  里点一次"确定"才真的执行（见 ChatPageDialogs 的 ConfirmDialog）。 */
+describe("edit/revert entry on the user bubble", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const TAB = { engine: "claude", sessionId: "s-1", workspacePath: "/ws" };
+  const twoTurns: Message[] = [
+    { seq: 1, role: "user", text: "第一轮提问", ts: null },
+    { seq: 2, role: "assistant", text: "第一轮回复", ts: null },
+    { seq: 3, role: "user", text: "第二轮提问", ts: null },
+    { seq: 4, role: "assistant", text: "第二轮回复", ts: null },
+  ];
+
+  beforeEach(async () => {
+    await i18n.changeLanguage("zh");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    useChatStore.setState({
+      active: TAB,
+      sessions: [{ ...TAB, title: "甲会话" } as never],
+      pendingRevert: null,
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    useChatStore.setState({ active: null, sessions: [], pendingRevert: null });
+  });
+
+  async function renderTimeline(messages = twoTurns, streaming = false) {
+    await act(async () => {
+      root.render(
+        <MessageTimeline
+          session={{ ...EMPTY_SESSION, messages }}
+          streaming={streaming}
+          onLoadEarlier={() => {}}
+          workspacePath="/ws"
+        />,
+      );
+    });
+  }
+
+  function editButtons(): HTMLButtonElement[] {
+    return [...container.querySelectorAll<HTMLButtonElement>("button[aria-label='编辑']")];
+  }
+  function revertButtons(): HTMLButtonElement[] {
+    return [...container.querySelectorAll<HTMLButtonElement>("button[aria-label='撤回']")];
+  }
+
+  it("每条用户消息各有一对编辑/撤回按钮，不止本轮最后一段才有（跟分叉入口不同）", async () => {
+    await renderTimeline();
+    expect(editButtons()).toHaveLength(2);
+    expect(revertButtons()).toHaveLength(2);
+  });
+
+  it("首轮和后续轮在非原生 Fork 引擎上都可操作", async () => {
+    useChatStore.setState({ active: { ...TAB, engine: "kimi" } });
+    await renderTimeline();
+    const [firstEdit, secondEdit] = editButtons();
+    expect(firstEdit.disabled).toBe(false);
+    expect(firstEdit.getAttribute("aria-disabled")).toBeNull();
+    await act(async () => firstEdit.click());
+    expect(useChatStore.getState().pendingRevert).toMatchObject({ engine: "kimi", mode: "edit", forkAnchor: null });
+    await act(async () => secondEdit.click());
+    expect(useChatStore.getState().pendingRevert?.turnAnchor.seqHint).toBe(3);
+  });
+
+  it("正在流式时整段历史不可编辑或撤回", async () => {
+    await renderTimeline(twoTurns, true);
+    expect(editButtons().every((button) => button.disabled)).toBe(true);
+    expect(revertButtons().every((button) => button.disabled)).toBe(true);
+  });
+
+  it("待发续接会话显示前序对话及回退提示", async () => {
+    useChatStore.setState({ active: { ...TAB, engine: "pi", sessionId: null } as never });
+    await renderTimeline([
+      ...twoTurns.slice(0, 2),
+      { seq: 3, role: "revert_notice", text: "", ts: null },
+    ]);
+    expect(container.textContent).toContain("第一轮回复");
+    expect(container.textContent).toContain(i18n.t("chat.revertContextNotice"));
+    expect(container.textContent).not.toContain("第二轮提问");
+  });
+
+  it("点第二轮的「撤回」打开确认框，锚点方向正确（截断点是前一轮，不是自己）", async () => {
+    await renderTimeline();
+    const [, secondRevert] = revertButtons();
+    expect(secondRevert.disabled).toBe(false);
+
+    await act(async () => secondRevert.click());
+
+    const pending = useChatStore.getState().pendingRevert;
+    expect(pending).toMatchObject({
+      engine: "claude",
+      sessionId: "s-1",
+      workspacePath: "/ws",
+      mode: "revert",
+      text: "第二轮提问",
+    });
+    // forkAnchor（截断点）必须是第一轮的锚点，turnAnchor 是第二轮自己的。
+    expect(pending?.forkAnchor).toEqual({
+      userTextSha256: sha256Hex("第一轮提问"),
+      seqHint: 1,
+      tailOccurrence: 0,
+    });
+    expect(pending?.turnAnchor).toEqual({
+      userTextSha256: sha256Hex("第二轮提问"),
+      seqHint: 3,
+      tailOccurrence: 0,
+    });
+    // 点撤回本身只是打开确认框（设入 pendingRevert），还没真正执行。
+  });
+
+  it("点第二轮的「编辑」打开确认框，mode 为 edit", async () => {
+    await renderTimeline();
+    const [, secondEdit] = editButtons();
+
+    await act(async () => secondEdit.click());
+
+    expect(useChatStore.getState().pendingRevert?.mode).toBe("edit");
+    expect(useChatStore.getState().pendingRevert?.text).toBe("第二轮提问");
+  });
+
+  it("带 Windows 会话引用的 Codex 消息可以编辑，按原始全文定位", async () => {
+    const text = '@/C:/Users/example/.codex/sessions/rollout.jsonl (会话 codex/old-id) 继续';
+    useChatStore.setState({ active: { ...TAB, engine: "codex" } });
+    await renderTimeline([{ seq: 1, role: "user", text, ts: null }]);
+
+    expect(editButtons()[0].disabled).toBe(false);
+    await act(async () => editButtons()[0].click());
+    expect(useChatStore.getState().pendingRevert).toMatchObject({
+      engine: "codex", text, forkAnchor: null,
+      turnAnchor: { seqHint: 1, userTextSha256: sha256Hex(text), tailOccurrence: 0 },
+    });
+  });
+
+  it("纯图片轮可编辑并保留原图引用", async () => {
+    const imageOnly: Message[] = [
+      { seq: 1, role: "user", text: "第一轮", ts: null },
+      { seq: 2, role: "assistant", text: "第一轮回复", ts: null },
+      { seq: 3, role: "user", text: "", images: ["a.png"], ts: null },
+      { seq: 4, role: "assistant", text: "第二轮回复", ts: null },
+    ];
+    await renderTimeline(imageOnly);
+    expect(editButtons()).toHaveLength(2);
+    expect(revertButtons()).toHaveLength(2);
+    await act(async () => editButtons()[1].click());
+    expect(useChatStore.getState().pendingRevert).toMatchObject({
+      text: "", images: ["a.png"], turnAnchor: { userTextSha256: sha256Hex("") },
+    });
+  });
+});
+
 describe("settled response check record", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -1252,4 +1412,32 @@ describe("scroll position preservation and modal dialog cleanup across tab switc
     await renderView(false);
     expect(container.querySelector("dialog")).toBeNull();
   });
+});
+
+it("patches only live timeline rows while preserving interleaved thinking and assistant output", () => {
+  const build = createTimelineRowsBuilder();
+  const start: Message[] = [
+    { seq: 1, role: "user", text: "Earlier", ts: null },
+    { seq: 2, role: "assistant", text: "Finished", ts: null },
+    { seq: 3, role: "user", text: "Follow-up", ts: null },
+    { seq: 4, role: "tool", text: "Read", ts: null },
+    { seq: 5, role: "thinking", text: "Reason", ts: null, live: true },
+    { seq: 6, role: "assistant", text: "\ud83d", ts: null, live: true },
+  ];
+  const initial = build(start);
+  const visible = applyStreamParts(start, [
+    { kind: "delta", text: "\ude04" },
+    { kind: "thinking", text: "🤔" },
+  ], null);
+  const first = build(visible);
+  expect(first.rows).toEqual(buildRows(visible));
+  expect(first.structure).not.toBe(initial.structure);
+  const growing = applyStreamParts(visible, [
+    { kind: "delta", text: "你好 🧪" },
+    { kind: "thinking", text: "…" },
+  ], null);
+  const next = build(growing);
+  expect(next.rows).toEqual(buildRows(growing));
+  expect(next.structure).toBe(first.structure);
+  expect(next.rows[1]).toBe(initial.rows[1]);
 });

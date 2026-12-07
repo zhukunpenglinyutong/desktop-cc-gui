@@ -202,7 +202,7 @@ impl ProcessRegistry {
         };
         for sender in pending {
             let _ = sender.send(Err(
-                "Codex turn ended before the answer was acknowledged".to_string(),
+                "The CLI exited before acknowledging the request".to_string(),
             ));
         }
     }
@@ -397,6 +397,12 @@ impl ProcessRegistry {
         if let Ok(mut map) = self.2.lock() {
             map.retain(|_, waiting| waiting.run_id != run_id);
         }
+    }
+
+    /// Check without taking ownership so a failed input preparation leaves the
+    /// live process available for the next send.
+    pub(crate) fn has_awaiting_followup(&self, session_id: &str) -> bool {
+        self.2.lock().is_ok_and(|map| map.contains_key(session_id))
     }
 
     /// Take the run idling on `session_id` for a follow-up turn, if any. The

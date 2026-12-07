@@ -7,7 +7,7 @@ import {
   type ActiveSession,
 } from "./persistence";
 import { patchSession } from "./stream";
-import { notifyCliConfigChanged } from "@/features/settings/providers";
+import { configuredProviderId, notifyCliConfigChanged } from "@/features/settings/providers";
 import { persistSettings } from "./settings-persist";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
@@ -73,6 +73,7 @@ export function createPreferenceActions(
     },
     setModel: async (engine, model) => {
       const active = get().active;
+      if (active?.engine === engine) stampActiveTab({ model: model || undefined });
       // Model choice is a property of the CONVERSATION: picking one inside a
       // session must not rewrite the engine-wide default, or a second session
       // of the same CLI would silently switch models with it. Only a pending
@@ -90,25 +91,26 @@ export function createPreferenceActions(
           return { defaultModels };
         });
       }
-      if (active?.engine === engine) {
-        // Empty = "CLI default": clear the tab override so the session falls
-        // back to its own history/model default again.
-        stampActiveTab({ model: model || undefined });
-      }
     },
     setProvider: async (engine, providerId) => {
       const active = get().active;
+      const known = configuredProviderId(get().providerIds, engine, providerId);
+      const id = known ?? providerId.trim();
+      if (!id) return;
       try {
         if (active?.engine === engine && active.sessionId) {
-          await ipc.rememberSessionProvider(engine, active.sessionId, providerId);
+          await ipc.rememberSessionProvider(engine, active.sessionId, id);
+          if (!known) await get().refreshEngines();
           const key = sessionKey(engine, active.sessionId, active.workspacePath);
-          patchSession(set, key, { activeProvider: providerId });
+          patchSession(set, key, { activeProvider: configuredProviderId(get().providerIds, engine, id) });
           if (get().active === active) stampActiveTab({ provider: undefined });
         } else {
-          await ipc.setCurrentProvider(engine, providerId);
-          set({ providers: { ...get().providers, [engine]: providerId } });
+          await ipc.setCurrentProvider(engine, id);
+          if (!known) await get().refreshEngines();
+          const provider = configuredProviderId(get().providerIds, engine, id);
+          if (provider) set({ providers: { ...get().providers, [engine]: provider } });
           if (get().active === active && active?.engine === engine) {
-            stampActiveTab({ provider: providerId || undefined });
+            stampActiveTab({ provider });
           }
           notifyCliConfigChanged();
         }

@@ -172,6 +172,14 @@ export interface SessionPage {
   latestUsage?: unknown;
 }
 
+export interface SessionReference {
+  engine: string;
+  sessionId: string;
+  title: string;
+  filePath: string;
+  exported: boolean;
+}
+
 /** Complete native source, or an editable native-record view for database CLIs. */
 export interface SessionFileDocument {
   path: string;
@@ -1661,6 +1669,8 @@ export const ipc = {
     invoke<void>("close_idle_codebuddy", { sessionId }),
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
+  controlClaudeTask: (sessionId: string, taskId: string, stop: boolean) =>
+    invoke<{ output?: string } | null>("control_claude_task", { sessionId, taskId, stop }),
   /** Which of these run ids the host still runs: the orphan sweep asks
    *  before settling a run that has gone silent. */
   liveRuns: (runIds: string[]) => invoke<string[]>("live_runs", { runIds }),
@@ -1786,6 +1796,13 @@ export const ipc = {
     beforeSeq?: number | null,
     forceReload?: boolean,
   ) => invoke<SessionPage>("load_session_page", { engine, sessionId, limit, beforeSeq, forceReload }),
+  resolveSessionReference: (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+    title?: string,
+    liveMessages?: Pick<Message, "role" | "text">[],
+  ) => invoke<SessionReference>("resolve_session_reference", { engine, sessionId, workspacePath, title, liveMessages }),
   /** History pages carry `ccgui-image:<sha>.<ext>` references instead of
    *  base64. `full` returns the original for the lightbox; otherwise a
    *  bounded thumbnail is generated once and cached by the backend. */
@@ -1846,11 +1863,45 @@ export const ipc = {
     engine: string,
     sessionId: string,
     anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
+    forRevert?: boolean,
   ) =>
     invoke<ForkPlan>("fork_session", {
       engine,
       sessionId,
       at: anchor ?? null,
+      forRevert,
+    }),
+  /** A run id ties both snapshots together even before the CLI has a session id. */
+  captureTurnSnapshot: (
+    engine: string,
+    sessionId: string | null,
+    workspacePath: string,
+    anchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number },
+    phase: "before" | "after",
+    runId?: string,
+  ) =>
+    invoke<boolean>("capture_turn_snapshot", {
+      engine,
+      sessionId,
+      workspacePath,
+      anchor,
+      phase,
+      runId,
+    }),
+  /** 按该轮 before/after 两份快照还原工作区文件（不碰会话转录本，那部分
+   *  由 `forkSession` 负责）。冲突的路径跳过未动，见
+   *  `src-tauri/src/engine/snapshot.rs` 的 `restore_manifest`。 */
+  restoreTurnFiles: (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+    anchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number },
+  ) =>
+    invoke<{ reverted: string[]; conflicts: string[] }>("restore_turn_files", {
+      engine,
+      sessionId,
+      workspacePath,
+      anchor,
     }),
   /** Remember the model id this session ran ("provider/model", as the picker
    * spells it) — the engine's own transcript keeps only the bare name, so

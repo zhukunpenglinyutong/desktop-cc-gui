@@ -1,4 +1,5 @@
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
+import { assistantHasContent, historyBeforeTextGrowth } from "../store/stream";
 import { isCompactCommandRow, isResumeNudgeRow } from "../internal-rows";
 
 export type ProcessItem = {
@@ -20,14 +21,8 @@ export type TimelineRow =
    *  bubble and stays there, so the compaction is still traceable later. */
   | { kind: "curtain"; seq: number };
 
-/** Letters, digits, or emoji make a segment real content. Harnesses emit
- * bare placeholder segments ("·", ".") between tool batches; rendered as a
- * bubble they read as an empty box with a lone dot, and each one splits what
- * should be a single folded tool run into alternating chips. */
-const CONTENT_RE = /[\p{L}\p{N}\p{Extended_Pictographic}]/u;
-
 function isPlaceholderMessage(message: Message): boolean {
-  return message.role === "assistant" && !CONTENT_RE.test(message.text);
+  return message.role === "assistant" && !assistantHasContent(message);
 }
 
 /** Row wrapper caches keyed by message reference. The store grows rows
@@ -165,6 +160,59 @@ export function buildRows(messages: Message[]): TimelineRow[] {
     }
   }
   return rows;
+}
+
+type LiveSlot = { messageIndex: number; rowIndex: number; processIndex?: number };
+
+/** Stable row topology and live tail values are separate. The virtualizer
+ * keeps its measurement keys while the text of an existing row grows. */
+export function createTimelineRowsBuilder() {
+  let source: Message[] | undefined;
+  let baseline: Message[] = [];
+  let structure: TimelineRow[] = [];
+  let slots: LiveSlot[] = [];
+  return (messages: Message[]) => {
+    const base = historyBeforeTextGrowth(messages);
+    if (base === source && baseline === messages) return { structure, rows: structure };
+    if (base !== source) {
+      source = base;
+      baseline = messages;
+      structure = buildRows(messages);
+      slots = [];
+      // The stream store only replaces rows in the contiguous live suffix.
+      for (let i = messages.length - 1; i >= 0 && messages[i].live; i--) {
+        const message = messages[i];
+        if (message.role === "thinking") {
+          const item = getProcessItem(message);
+          const rowIndex = structure.findLastIndex((row) => row.kind === "process" && row.items.includes(item));
+          if (rowIndex >= 0) {
+            const row = structure[rowIndex] as Extract<TimelineRow, { kind: "process" }>;
+            slots.push({ messageIndex: i, rowIndex, processIndex: row.items.indexOf(item) });
+          }
+        } else if (message.role === "assistant") {
+          const rowIndex = structure.findLastIndex((row) => row.kind === "msg" && row.message === message);
+          if (rowIndex >= 0) slots.push({ messageIndex: i, rowIndex });
+        }
+      }
+      return { structure, rows: structure };
+    }
+
+    let rows = structure;
+    for (const { messageIndex, rowIndex, processIndex } of slots) {
+      const message = messages[messageIndex];
+      if (baseline[messageIndex] === message) continue;
+      if (rows === structure) rows = structure.slice();
+      const row = rows[rowIndex];
+      if (row.kind === "msg") {
+        rows[rowIndex] = getMsgRow(message, row.turnFinal);
+      } else if (row.kind === "process" && processIndex !== undefined) {
+        const items = row.items.slice();
+        items[processIndex] = getProcessItem(message);
+        rows[rowIndex] = { ...row, items };
+      }
+    }
+    return { structure, rows };
+  };
 }
 
 export function rowKey(row: TimelineRow): string | number {

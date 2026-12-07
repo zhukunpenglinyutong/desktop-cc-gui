@@ -26,6 +26,22 @@ export type PlanReviewRespondResult =
   | { kind: "conflict"; record: PlanReview }
   | { kind: "error"; error: string };
 
+/** 用户点了气泡上的编辑/撤回按钮，等着在确认框里点"确定"的那一条。
+ *  `turnAnchor` 是目标消息自己这一轮的锚点（文件快照查找用），`forkAnchor`
+ *  是它前一轮的锚点（Fork 截断点用）——两者跟 `revertTurn` 的参数顺序和
+ *  含义一一对应，不要传反。`text`/`images` 是目标消息的原始内容，只有
+ *  `mode === "edit"` 时才用得上（撤回后回填到新会话的草稿框）。 */
+export interface PendingRevert {
+  engine: string;
+  sessionId: string;
+  workspacePath: string;
+  mode: "edit" | "revert";
+  text: string;
+  images: string[];
+  turnAnchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number };
+  forkAnchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null;
+}
+
 /** Per-send options carried from the composer to the spawn request. */
 export interface SendOptions {
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP
@@ -67,6 +83,8 @@ export interface ChatStore {
    *  that never recorded one fall back to this; spawn injects env, never
    *  writes the CLI's own config file. */
   providers: Record<string, string>;
+  /** Configured channel ids per engine, without credentials. */
+  providerIds: Record<string, readonly string[]>;
   /** Max sessions listed per workspace in the sidebar, persisted in app settings. */
   threadLimit: number;
   /** Sidebar workspace groups, persisted in app settings. The assignment
@@ -104,6 +122,13 @@ export interface ChatStore {
    * keyed `${engine}/${sessionId}` like the sidebar thread id. In-memory only. */
   unseen: Record<string, boolean>;
   drafts: Record<string, string>;
+  /** Displaced pending chats, restored by New Chat after the rewind tab leaves its pending slot. */
+  parkedPendingChats: Record<string, Array<{
+    tab: ActiveSession;
+    draft?: string;
+    attachments?: ComposerAttachments;
+    session?: SessionState;
+  }>>;
   /** Pending image attachments per session key. Keyed like `drafts` because a
    * single ChatConversation instance serves every session the tab strip and
    * the split panes show: attachments belong to the conversation, not to the
@@ -168,6 +193,25 @@ export interface ChatStore {
     workspacePath: string,
     anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
   ) => Promise<void>;
+  /** 原地回退到目标轮之前。turnAnchor 定位目标轮的文件快照，forkAnchor
+   *  是原生分叉可选的前一轮锚点。返回 null 表示未切换会话。 */
+  revertTurn: (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+    turnAnchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number },
+    forkAnchor: PendingRevert["forkAnchor"],
+    onReplaced?: (key: string) => void,
+  ) => Promise<{ reverted: string[]; conflicts: string[] } | null>;
+  /** 点了用户气泡上的编辑/撤回按钮，但还没在确认框里点"确定"——`pendingRevert`
+   *  非空就显示确认框（ChatPageDialogs 里渲染），文案走 `mode` 区分编辑/
+   *  撤回。真正调用 `revertTurn` 发生在 `confirmPendingRevert`，取消走
+   *  `dismissPendingRevert`。 */
+  pendingRevert: PendingRevert | null;
+  requestRevert: (args: PendingRevert) => void;
+  dismissPendingRevert: () => void;
+  /** 编辑成功时返回已经回填草稿的会话键，供确认框关闭后聚焦。 */
+  confirmPendingRevert: () => Promise<string | undefined>;
   closeTab: (
     engine: string,
     sessionId: string | null,
@@ -197,6 +241,7 @@ export interface ChatStore {
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setModel: (engine: string, model: string) => Promise<void>;
+  resetTabModel: (tab: ActiveSession, model: string) => void;
   /** Session-scoped channel. An existing conversation keeps the pick; only a
    *  pending new-chat tab also updates the engine default for the next chat. */
   setProvider: (engine: string, providerId: string) => Promise<void>;

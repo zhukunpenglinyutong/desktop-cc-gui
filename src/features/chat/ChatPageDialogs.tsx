@@ -7,7 +7,9 @@ import { WorktreeCreateDialog } from "@/features/worktree/WorktreeCreateDialog";
 import { DeleteWorktreeDialog } from "@/features/worktree/DeleteWorktreeDialog";
 import { useTerminalStore } from "@/features/terminal/store";
 import { worktreeMetaOf, type SessionMeta } from "@/lib/ipc";
-import { useChatStore } from "./store";
+import { sessionKey, useChatStore } from "./store";
+import { focusComposerWhenVisible } from "./focus-composer";
+import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 
 /** Modal dialogs owned by the chat page. */
 export type ChatPageDialog =
@@ -31,9 +33,11 @@ export type ChatPageDialog =
 export function ChatPageDialogs({
   dialog,
   onClose,
+  composerInputRef,
 }: {
   dialog: ChatPageDialog | null;
   onClose: () => void;
+  composerInputRef: React.RefObject<ComposerInputHandle | null>;
 }) {
   const { t } = useTranslation();
   const { renameSession, removeWorkspace, setWorkspaceAlias, setWorkspaceArchived } = useChatStore(
@@ -46,6 +50,9 @@ export function ChatPageDialogs({
   );
   const unavailable = useChatStore((s) => s.unavailableNewChat);
   const dismissUnavailable = useChatStore((s) => s.dismissUnavailableNewChat);
+  const pendingRevert = useChatStore((s) => s.pendingRevert);
+  const dismissPendingRevert = useChatStore((s) => s.dismissPendingRevert);
+  const confirmPendingRevert = useChatStore((s) => s.confirmPendingRevert);
   const workspaces = useChatStore((s) => s.workspaces);
   const workspaceAliases = useChatStore((s) => s.workspaceAliases);
   const closeFile = useFilesStore((s) => s.closeFile);
@@ -55,6 +62,21 @@ export function ChatPageDialogs({
   return (
     <>
       {unavailable && <WorkspaceEngineDialog key={unavailable.workspacePath} unavailable={unavailable} onClose={dismissUnavailable} />}
+      {pendingRevert && (
+        <ConfirmDialog
+          danger
+          message={t(pendingRevert.mode === "edit" ? "chat.editConfirmMessage" : "chat.revertConfirmMessage")}
+          onConfirm={() => {
+            void confirmPendingRevert().then((key) => {
+              const active = useChatStore.getState().active;
+              if (active && key === sessionKey(active.engine, active.sessionId, active.workspacePath)) {
+                focusComposerWhenVisible(composerInputRef);
+              }
+            });
+          }}
+          onCancel={dismissPendingRevert}
+        />
+      )}
       {dialog?.kind === "rename" && (
         <PromptDialog
           title={t("chat.renameSession")}

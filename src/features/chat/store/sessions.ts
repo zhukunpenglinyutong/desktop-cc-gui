@@ -2,7 +2,9 @@ import { normalizeOmpServiceTier } from "@/lib/omp-service-tier";
 import {
   AGENT_STATUS_ROLE,
   ipc,
+  type CliConfig,
   type EngineInfo,
+  type ForkPlan,
   type Message,
   type SessionMeta,
   type SessionPage,
@@ -14,8 +16,9 @@ import { errorText } from "@/lib/errors";
 import { writeStored } from "@/lib/storage";
 import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
 import {
+  chatProviderConfig,
   CLI_CONFIG_CHANGED_EVENT,
-  engineCurrents,
+  configuredProviderId,
 } from "@/features/settings/providers";
 import {
   ENGINE_PREF_KEY,
@@ -28,17 +31,21 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
-import { EMPTY_SESSION, patchSession } from "./stream";
+import { EMPTY_SESSION, patchSession, resolveSessionEffort, resolveSessionModel, type SessionState } from "./stream";
 import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
 import { mergePlanReviewHistory } from "./plan-review";
 import { withoutComposerAttachments } from "./attachments";
 import i18n from "@/lib/i18n";
+import { sha256Hex } from "@/lib/sha256";
+import { engineSupportsFork, revertUnavailableReason } from "../fork";
+import { waitForTurnSnapshot } from "../turn-snapshots";
+import { buildRewindContext } from "./rewind-context";
 import {
   listExternalSessionMetas,
   setSessionSourcesChangedCallback,
 } from "@/features/plugins/runtime/session-source";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionSelection } from "./selection";
+import { cleanTabProvider, ownSessionProvider, sessionSelection } from "./selection";
 import {
   dispatchSessionClosed,
   dispatchSessionRestored,
@@ -459,6 +466,63 @@ export interface SessionDeps {
   turnSettled: (key: string) => void;
 }
 
+function applyProviderConfig(state: ChatStore, config: CliConfig): Partial<ChatStore> {
+  const catalog = chatProviderConfig(config);
+  const { providerIds } = catalog;
+  const openTabs = state.openTabs.map((tab) => cleanTabProvider(tab, providerIds));
+  const active = state.active && cleanTabProvider(state.active, providerIds);
+  const tabsChanged = active !== state.active || openTabs.some((tab, i) => tab !== state.openTabs[i]);
+  if (tabsChanged) persistTabs(openTabs, active);
+
+  let bySession = state.bySession;
+  for (const [key, session] of Object.entries(state.bySession)) {
+    if (!session.activeProvider) continue;
+    const engine = key.startsWith("new:") ? key.split(":", 2)[1] : key.split("/", 1)[0];
+    const activeProvider = configuredProviderId(providerIds, engine, session.activeProvider);
+    if (activeProvider === session.activeProvider) continue;
+    if (bySession === state.bySession) bySession = { ...bySession };
+    bySession[key] = { ...session, activeProvider };
+  }
+  return { ...catalog, bySession, ...(tabsChanged ? { active, openTabs } : {}) };
+}
+
+async function messagesBeforeTurn(
+  source: SessionState,
+  anchor: { userTextSha256: string; seqHint?: number; tailOccurrence?: number },
+  loadEarlier: (before: number) => Promise<SessionPage>,
+): Promise<Message[]> {
+  const pages: Message[][] = [];
+  let { messages, nextBefore } = source;
+  let remaining = anchor.tailOccurrence;
+  let found = false;
+  for (;;) {
+    if (found) {
+      pages.push(messages);
+    } else {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const row = messages[i];
+        if (row.role !== "user" || (remaining === undefined && row.seq !== anchor.seqHint) ||
+            sha256Hex(row.text) !== anchor.userTextSha256) continue;
+        if (remaining !== undefined && remaining > 0) {
+          remaining--;
+          continue;
+        }
+        pages.push(messages.slice(0, i));
+        found = true;
+        break;
+      }
+    }
+    if (nextBefore === null) break;
+    const page = await loadEarlier(nextBefore);
+    if (page.nextBefore !== null && page.nextBefore >= nextBefore) {
+      throw new Error("history cursor did not advance");
+    }
+    ({ messages, nextBefore } = page);
+  }
+  if (!found) throw new Error("turn is no longer in the loaded history");
+  return pages.reverse().flat().filter((row) => row.role !== "revert_notice");
+}
+
 export function createSessionActions(
   deps: SessionDeps,
 ): Pick<
@@ -471,6 +535,10 @@ export function createSessionActions(
   | "cancelSubagentStatusRefresh"
   | "reloadSession"
   | "forkSession"
+  | "revertTurn"
+  | "requestRevert"
+  | "dismissPendingRevert"
+  | "confirmPendingRevert"
   | "loadEarlier"
   | "archiveSession"
   | "deleteSession"
@@ -490,6 +558,13 @@ export function createSessionActions(
     turnSettled,
   } = deps;
   let historyReloadId = 0;
+  let providerConfigRead = 0;
+
+  const refreshProviderConfig = async () => {
+    const read = ++providerConfigRead;
+    const config = await Promise.resolve(ipc.getCliConfig?.()).catch(() => null);
+    if (config && read === providerConfigRead) set((s) => applyProviderConfig(s, config));
+  };
 
   const statusRefreshes = new Map<string, StatusRefreshTask>();
 
@@ -905,11 +980,7 @@ export function createSessionActions(
           wideLayout: settings.chatWideLayout ?? false,
         });
       }
-      await Promise.resolve(ipc.getCliConfig?.())
-        .then((config) => {
-          if (config) set({ providers: engineCurrents(config) });
-        })
-        .catch(() => {});
+      await refreshProviderConfig();
       if (activeTab) activateTab(activeTab);
     },
 
@@ -970,7 +1041,8 @@ export function createSessionActions(
               ? current.activeModel
               : meta.model ?? current.activeModel,
             activeEffort: meta.effort ?? current.activeEffort,
-            activeProvider: meta.provider ?? current.activeProvider,
+            activeProvider: configuredProviderId(s.providerIds, meta.engine, meta.provider) ??
+              configuredProviderId(s.providerIds, meta.engine, current.activeProvider),
           };
         }
         const survivingTabs = s.openTabs.filter(
@@ -1006,12 +1078,12 @@ export function createSessionActions(
     },
 
     refreshEngines: async () => {
-      const [engines, sessions, external, archivedSessions, config] = await Promise.all([
+      const [engines, sessions, external, archivedSessions] = await Promise.all([
         ipc.listEngines().catch(() => null),
         ipc.listSessions().catch(() => null),
         listExternalSessionMetas(),
         ipc.listArchivedSessions().catch(() => null),
-        ipc.getCliConfig?.().catch(() => null) ?? Promise.resolve(null),
+        refreshProviderConfig(),
       ]);
       if (!engines) return;
       set((s) => {
@@ -1040,7 +1112,6 @@ export function createSessionActions(
                 ),
               }
             : {}),
-          ...(config ? { providers: engineCurrents(config) } : {}),
         };
       });
       ensureUsableEngine(engines);
@@ -1070,7 +1141,9 @@ export function createSessionActions(
         if (meta) {
           const needModel = Boolean(meta.model && !curSession?.activeModel);
           const needEffort = Boolean(meta.effort && !curSession?.activeEffort);
-          const needProvider = Boolean(meta.provider && !curSession?.activeProvider);
+          const provider = configuredProviderId(s.providerIds, engine, curSession?.activeProvider) ??
+            configuredProviderId(s.providerIds, engine, meta.provider);
+          const needProvider = provider !== curSession?.activeProvider;
           if (needModel || needEffort || needProvider) {
             bySession = {
               ...s.bySession,
@@ -1078,7 +1151,7 @@ export function createSessionActions(
                 ...(curSession ?? EMPTY_SESSION),
                 ...(needModel ? { activeModel: meta.model } : {}),
                 ...(needEffort ? { activeEffort: meta.effort } : {}),
-                ...(needProvider ? { activeProvider: meta.provider } : {}),
+                ...(needProvider ? { activeProvider: provider } : {}),
               },
             };
           }
@@ -1155,6 +1228,11 @@ export function createSessionActions(
         .catch(() => null);
       try {
         const page = await loadHistoryPage(engine, sessionId, workspacePath, 100);
+        const current = get().bySession[key];
+        if (!current?.loading || current.streaming || current.messages.length) {
+          if (current?.loading) patchSession(set, key, { loading: false });
+          return;
+        }
         markTranscriptRows(page.messages);
         markTranscriptRows(page.subagentHistory);
         patchSession(set, key, {
@@ -1184,7 +1262,12 @@ export function createSessionActions(
           });
         }
       } catch (error) {
-        patchSession(set, key, { loading: false, error: String(error) });
+        const current = get().bySession[key];
+        if (!current?.loading) return;
+        patchSession(set, key, {
+          loading: false,
+          ...(!current.streaming && current.messages.length === 0 ? { error: String(error) } : {}),
+        });
       }
     },
 
@@ -1315,7 +1398,14 @@ export function createSessionActions(
             ? s.openTabs
             : [...s.openTabs, tab];
           persistTabs(openTabs, tab);
-          return { openTabs, active: tab, activeEngine: tab.engine };
+          const provider = !plan.degraded?.includes("provider") && ownSessionProvider(s, { engine, sessionId, workspacePath });
+          const targetKey = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+          return {
+            openTabs, active: tab, activeEngine: tab.engine,
+            ...(provider ? { bySession: {
+              ...s.bySession, [targetKey]: { ...(s.bySession[targetKey] ?? EMPTY_SESSION), activeProvider: provider },
+            } } : {}),
+          };
         });
         // 立刻把继承过来的历史读进时间线：分支页签要**马上**显示分叉点之前的
         // 对话，而不是等用户切走再切回来。会话激活广播由 selectSession 发出
@@ -1338,6 +1428,202 @@ export function createSessionActions(
           return { forkingByKey };
         });
       }
+    },
+
+    revertTurn: async (engine, sessionId, workspacePath, turnAnchor, forkAnchor, onReplaced) => {
+      const key = sessionKey(engine, sessionId, workspacePath);
+      const pendingKey = sessionKey(engine, null, workspacePath);
+      const state = get();
+      const source = state.bySession[key];
+      if (revertUnavailableReason({
+        sessionId,
+        remote: state.sessions.some((row) => row.engine === engine && row.sessionId === sessionId && row.remote),
+        live: Boolean(state.streamingByKey[key] || source?.streaming),
+        pending: Boolean(state.forkingByKey[key]),
+      })) return null;
+      set((s) => ({ forkingByKey: { ...s.forkingByKey, [key]: true }, actionError: null }));
+      let lockedPending = false;
+      try {
+        let nativeAnchor = engineSupportsFork(engine) ? forkAnchor : null;
+        let prefix: Message[] | undefined;
+        const readPrefix = (session: SessionState) => messagesBeforeTurn(
+          session, turnAnchor, (before) => loadHistoryPage(engine, sessionId, workspacePath, 500, before),
+        );
+        // A native anchor may be just outside the currently loaded page.
+        if (!nativeAnchor) {
+          if (!source) {
+            set({ actionError: i18n.t("chat.revertHistoryFailed") });
+            return null;
+          }
+          try {
+            prefix = await readPrefix(source);
+          } catch {
+            set({ actionError: i18n.t("chat.revertHistoryFailed") });
+            return null;
+          }
+          const previous = prefix.findLast((row) => row.role === "user");
+          if (engineSupportsFork(engine) && previous?.text.trim()) {
+            nativeAnchor = {
+              userTextSha256: sha256Hex(previous.text),
+              seqHint: previous.seq,
+              tailOccurrence: source.messages.filter((row) =>
+                row.seq > previous.seq && row.role === "user" && row.text === previous.text,
+              ).length,
+            };
+          }
+        }
+        let plan: ForkPlan | undefined;
+        if (nativeAnchor) {
+          try {
+            plan = await ipc.forkSession(engine, sessionId, nativeAnchor, true);
+          } catch (error) {
+            if (!source) {
+              set({ actionError: i18n.t("chat.forkFailed", { reason: errorText(error) }) });
+              return null;
+            }
+            try {
+              prefix ??= await readPrefix(source);
+            } catch {
+              set({ actionError: i18n.t("chat.revertHistoryFailed") });
+              return null;
+            }
+          }
+        }
+        if (plan?.degraded?.length) {
+          set({
+            actionError: i18n.t("chat.forkDegraded", {
+              items: plan.degraded.map((item) => i18n.t(`chat.forkDegradedItem.${item}`)).join("、"),
+            }),
+          });
+        }
+        if (!plan) {
+          const now = get();
+          if (now.bySession[pendingKey]?.streaming || now.streamingByKey[pendingKey] || now.forkingByKey[pendingKey]) {
+            set({ actionError: i18n.t("chat.revertPendingChatBusy") });
+            return null;
+          }
+          lockedPending = true;
+          set({ forkingByKey: { ...now.forkingByKey, [pendingKey]: true } });
+        }
+        const sourceTab = { engine, sessionId, workspacePath };
+        const newTab: ActiveSession = {
+          engine: plan?.sourceEngine ?? engine,
+          sessionId: plan?.targetSessionId ?? null,
+          workspacePath: plan?.workspacePath ?? workspacePath,
+        };
+        let result = { reverted: [] as string[], conflicts: [] as string[] };
+        try {
+          await waitForTurnSnapshot(engine, sessionId);
+          result = await ipc.restoreTurnFiles(engine, sessionId, workspacePath, turnAnchor);
+          if (result.conflicts.length > 0) {
+            set({ actionError: i18n.t("chat.revertFileConflicts", { count: result.conflicts.length }) });
+          }
+        } catch (error) {
+          set({ actionError: i18n.t("chat.revertFileRestoreFailed", { reason: errorText(error) }) });
+        }
+        set((s) => {
+          const provider = !plan?.degraded?.includes("provider") && ownSessionProvider(s, sourceTab);
+          const replacement = !newTab.sessionId && provider ? { ...newTab, provider } : newTab;
+          const tabs = s.openTabs.filter((t) => !sameTab(t, newTab.engine, newTab.sessionId, newTab.workspacePath));
+          const idx = tabs.findIndex((t) => sameTab(t, engine, sessionId, workspacePath));
+          const openTabs: ActiveSession[] =
+            idx < 0
+              ? [...tabs, replacement]
+              : tabs.map((t, i) => (i === idx ? replacement : t));
+          persistTabs(openTabs, replacement);
+          if (newTab.sessionId) {
+            const targetKey = sessionKey(newTab.engine, newTab.sessionId, newTab.workspacePath);
+            return {
+              openTabs, active: replacement, activeEngine: newTab.engine,
+              ...(provider ? { bySession: {
+                ...s.bySession, [targetKey]: { ...(s.bySession[targetKey] ?? EMPTY_SESSION), activeProvider: provider },
+              } } : {}),
+            };
+          }
+          const bySession = { ...s.bySession };
+          const drafts = { ...s.drafts };
+          const composerAttachments = { ...s.composerAttachments };
+          let parkedPendingChats = s.parkedPendingChats;
+          const displaced = s.openTabs.find((tab) => sameTab(tab, engine, null, workspacePath));
+          const oldSession = bySession[pendingKey];
+          if (displaced && (drafts[pendingKey] || composerAttachments[pendingKey] || oldSession?.messages.length)) {
+            parkedPendingChats = {
+              ...parkedPendingChats,
+              [pendingKey]: [...(parkedPendingChats[pendingKey] ?? []), {
+                tab: displaced,
+                draft: drafts[pendingKey],
+                attachments: composerAttachments[pendingKey],
+                session: oldSession,
+              }],
+            };
+          }
+          delete drafts[pendingKey];
+          delete composerAttachments[pendingKey];
+          if (prefix?.some((message) => message.role === "user")) {
+            bySession[pendingKey] = {
+              ...EMPTY_SESSION,
+              continuation: buildRewindContext(prefix),
+              activeModel: provider ? resolveSessionModel(sourceTab, source) : undefined,
+              activeEffort: resolveSessionEffort(sourceTab, source),
+              messages: [...prefix, { seq: prefix.at(-1)!.seq + 1, role: "revert_notice", text: "", ts: null }],
+            };
+          } else {
+            delete bySession[pendingKey];
+          }
+          const handoff = s.pendingRuntimeSwitch;
+          return {
+            openTabs, active: replacement, activeEngine: engine, bySession, drafts, composerAttachments, parkedPendingChats,
+            pendingRuntimeSwitch: handoff?.targetEngine === engine && handoff.workspacePath === workspacePath ? null : handoff,
+          };
+        });
+        onReplaced?.(sessionKey(newTab.engine, newTab.sessionId, newTab.workspacePath));
+        if (newTab.sessionId) {
+          try {
+            await get().selectSession(newTab.engine, newTab.sessionId, newTab.workspacePath);
+          } catch {
+            set({ actionError: i18n.t("chat.revertHistoryFailed") });
+          }
+        } else {
+          emitSessionActivated(engine, null, sessionSelection(get(), engine, null, workspacePath));
+        }
+        return result;
+      } finally {
+        set((s) => {
+          const forkingByKey = { ...s.forkingByKey };
+          delete forkingByKey[key];
+          if (lockedPending) delete forkingByKey[pendingKey];
+          return { forkingByKey };
+        });
+      }
+    },
+
+    /** 打开确认框，不碰任何东西——真正的撤回/编辑动作等用户点"确定"才跑
+     * （`confirmPendingRevert`）。重复点击直接覆盖成最新的目标，不排队。 */
+    requestRevert: (args) => set({ pendingRevert: args }),
+
+    dismissPendingRevert: () => set({ pendingRevert: null }),
+
+    confirmPendingRevert: async () => {
+      const pending = get().pendingRevert;
+      if (!pending) return;
+      // 先关掉确认框：revertTurn 本身要跑一会儿（Fork + 文件还原两个 IPC），
+      // 确认框没必要陪跑，immediately 关闭更符合"点了确定就是答应了"的直觉。
+      set({ pendingRevert: null });
+      let editedKey: string | undefined;
+      await get().revertTurn(
+        pending.engine,
+        pending.sessionId,
+        pending.workspacePath,
+        pending.turnAnchor,
+        pending.forkAnchor,
+        (key) => {
+          if (pending.mode !== "edit") return;
+          get().setDraft(key, pending.text);
+          get().setComposerAttachments(key, { images: pending.images, previews: {}, error: null });
+          editedKey = key;
+        },
+      );
+      return editedKey;
     },
 
     loadEarlier: async (key) => {

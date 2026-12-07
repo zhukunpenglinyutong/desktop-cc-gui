@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Composer,
@@ -7,13 +7,13 @@ import {
 } from "@/components/application/ai-chat/ai-chat-composer";
 import { MessageQueue } from "@/components/application/ai-chat/message-queue";
 import type { ContextSegment } from "@/components/application/agent-limits/agent-limits-card";
-import type { BranchInfo, Workspace } from "@/lib/ipc";
+import { ipc, type BranchInfo, type Workspace } from "@/lib/ipc";
 import type { ActiveSession, QueuedMessage, QueueMoveDirection } from "../store";
 import { useChatStore } from "../store";
 import { ImageLightbox } from "@/components/base/image-lightbox";
 import { imageMetaText } from "@/utils/image-meta";
 import type { AttachmentPreview } from "./use-composer-images";
-import { RunStatusStrip } from "./RunStatusStrip";
+import { RunStatusStrip, runStatusAnchorId } from "./RunStatusStrip";
 import { QuestionDock, usePendingQuestion } from "./QuestionDock";
 import { PlanReviewDock, usePendingPlanReview } from "./PlanReviewDock";
 import { ErrorBanner } from "./ErrorBanner";
@@ -23,6 +23,12 @@ import { ComposerSlotExtras } from "@/features/plugins/boundary/composer-slot-ex
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
 import { USAGE_PART_LABEL_KEYS, usageBreakdown } from "./usage-breakdown";
 import { useComposerFileDrop } from "./use-composer-file-drop";
+import {
+  SESSION_DROP_TO_COMPOSER_EVENT,
+  type SessionDropToComposerDetail,
+  useOptionalSplitDrag,
+} from "../split/drag";
+import { mentionToken } from "@/components/application/ai-chat/file-tags";
 import {
   hasPendingUserInput,
   setAutoCompactEnabled,
@@ -129,24 +135,50 @@ function AttachmentChips({
   );
 }
 
-/** Active session's run status; renders idle placeholders with no session. */
-function ActiveRunStatus({ active }: { active: ActiveSession | null }) {
+/** Keep the active session's progress aligned with the composer column. */
+const ActiveRunStatus = memo(function ActiveRunStatus({
+  active,
+  integrated = true,
+  onStop,
+  awaiting,
+}: {
+  active: ActiveSession | null;
+  integrated?: boolean;
+  onStop?: () => void;
+  awaiting?: "permission" | "question" | "plan";
+}) {
   const wide = useChatStore((s) => s.wideLayout);
+  if (!active) return null;
   return (
-    <div className={centerColumnClass(wide)}>
-      <RunStatusStrip
-        sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : ""}
-        engine={active?.engine ?? ""}
-        workspacePath={active?.workspacePath ?? ""}
-      />
-    </div>
+    <RunStatusStrip
+      className={integrated ? undefined : centerColumnClass(wide)}
+      integrated={integrated}
+      onStop={onStop}
+      awaiting={awaiting}
+      sessionKey={sessionKey(active.engine, active.sessionId, active.workspacePath)}
+      engine={active.engine}
+      workspacePath={active.workspacePath}
+    />
   );
+});
+
+function useComposerDraft(active: ActiveSession | null, controlledDraft: string | undefined) {
+  const key = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  return useChatStore((s) => controlledDraft ?? s.drafts[key] ?? "");
+}
+
+function ComposerDraftEvents({ active, draft: controlledDraft }: { active: ActiveSession | null; draft?: string }) {
+  const draft = useComposerDraft(active, controlledDraft);
+  useEffect(() => {
+    pluginBus.emit(COMPOSER_DRAFT_TOPIC, { text: draft });
+  }, [draft]);
+  return null;
 }
 
 /** Composer with its slot menus, disabled state, and image-paste wiring. */
 function FooterComposer({
   active,
-  draft,
+  draft: controlledDraft,
   onDraftChange,
   onSubmit,
   sendShortcut,
@@ -161,9 +193,10 @@ function FooterComposer({
   supportsImages,
   onPasteImages,
   onPastePaths,
+  headerSlot,
 }: {
   active: ActiveSession | null;
-  draft: string;
+  draft?: string;
   onDraftChange: (value: string) => void;
   onSubmit: (value: string) => void;
   sendShortcut: string;
@@ -178,7 +211,9 @@ function FooterComposer({
   supportsImages: boolean;
   onPasteImages: (files: File[]) => void;
   onPastePaths?: (paths: string[]) => void;
+  headerSlot?: ReactNode;
 }) {
+  const draft = useComposerDraft(active, controlledDraft);
   const wide = useChatStore((s) => s.wideLayout);
   const { t } = useTranslation();
   // 「前置条件未满足」的原因：发送键用它做 tooltip，输入框用它顶掉那句会
@@ -192,6 +227,11 @@ function FooterComposer({
       : undefined;
   // 占位提示用输入框口吻的那句「再在这里输入」；其余情形沿用发送键的原因。
   const blockedPlaceholder = !active ? t("chat.inputBlockedNoSession") : blockedReason;
+  const menus = useMemo(() => ({
+    addMenu: <>{addMenu}<ComposerSlotExtras slot="addMenu" /></>,
+    cliMenu: <>{cliMenu}<ComposerSlotExtras slot="cliMenu" /></>,
+    permissionMenu: <>{permissionMenu}<ComposerSlotExtras slot="permissionMenu" /></>,
+  }), [addMenu, cliMenu, permissionMenu]);
   return (
     <Composer
       className={centerColumnClass(wide)}
@@ -205,13 +245,12 @@ function FooterComposer({
       disabledReason={blockedReason}
       placeholder={blockedPlaceholder}
       inputRef={composerInputRef}
-      addMenu={<>{addMenu}<ComposerSlotExtras slot="addMenu" /></>}
-      cliMenu={<>{cliMenu}<ComposerSlotExtras slot="cliMenu" /></>}
-      permissionMenu={<>{permissionMenu}<ComposerSlotExtras slot="permissionMenu" /></>}
+      {...menus}
       onPasteImages={supportsImages ? onPasteImages : undefined}
       onPastePaths={onPastePaths}
       workspacePath={active?.workspacePath}
       engine={active?.engine}
+      headerSlot={headerSlot}
     />
   );
 }
@@ -219,7 +258,7 @@ function FooterComposer({
 /** Branch/folder/usage status bar under the composer. The quick-switch
  * folder chip mirrors the sidebar: archived workspaces stay hidden until
  * unarchived. */
-function FooterStatusBar({
+const FooterStatusBar = memo(function FooterStatusBar({
   active,
   streaming,
   workspaces,
@@ -464,7 +503,7 @@ function FooterStatusBar({
       />
     </div>
   );
-}
+});
 
 /** Attachment preview lightbox; hidden until a chip is clicked. */
 function AttachmentLightbox({
@@ -487,6 +526,7 @@ export function ConversationFooter({
   onRemoveQueued,
   onMoveQueued,
   onSendQueuedNow,
+  onEditQueued,
   onClearQueued,
   imageError,
   branchError,
@@ -525,6 +565,8 @@ export function ConversationFooter({
   onRemoveQueued: (id: string) => void;
   onMoveQueued: (id: string, direction: QueueMoveDirection) => void;
   onSendQueuedNow: (id: string) => void;
+  /** Load a queued row back into the composer for editing. Absent = no edit button. */
+  onEditQueued?: (id: string) => void;
   onClearQueued?: () => void;
   imageError: string | null;
   branchError: string | null;
@@ -533,7 +575,7 @@ export function ConversationFooter({
   images: string[];
   previews: Record<string, AttachmentPreview>;
   onRemoveImage: (path: string) => void;
-  draft: string;
+  draft?: string;
   onDraftChange: (value: string) => void;
   onSubmit: (value: string) => void;
   sendShortcut: string;
@@ -573,13 +615,6 @@ export function ConversationFooter({
   // backend serializes native waiting points, so at most one is pending.
   const pendingPlan = usePendingPlanReview();
 
-  // The draft prop is the store's per-session value, so watching it covers
-  // every change source at once: typing, submit-clear, and session switches
-  // all re-emit with the latest text (empty string included).
-  useEffect(() => {
-    pluginBus.emit(COMPOSER_DRAFT_TOPIC, { text: draft });
-  }, [draft]);
-
   const { t } = useTranslation();
   // OS file drop target: the whole footer column (chips + composer + status
   // bar). Images become attachments, other files @mentions at the caret.
@@ -589,20 +624,74 @@ export function ConversationFooter({
     onDropFiles,
   });
 
+  const composerTarget = useOptionalSplitDrag()?.composerTarget;
+  const isSessionDragOver = composerTarget != null && composerTarget === dropRef.current;
+  const composerKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  const acceptsSessionDrop = !pendingPlan && !pendingQuestion && !noEnabledEngines;
+  useEffect(() => {
+    const el = dropRef.current;
+    if (!el || !acceptsSessionDrop) return;
+    let cancelled = false;
+    const onSessionDrop = async (event: Event) => {
+      const detail = (event as CustomEvent<SessionDropToComposerDetail>).detail;
+      if (!detail?.session.sessionId) return;
+      const { engine, sessionId, workspacePath } = detail.session;
+      let path: string | undefined;
+      try {
+        const resolved = await ipc.resolveSessionReference(engine, sessionId, workspacePath, detail.label);
+        path = resolved?.filePath?.trim();
+      } catch {
+        // A newly announced native id may still have no transcript to read.
+      }
+      if (!path && !cancelled) {
+        const key = sessionKey(engine, sessionId, workspacePath);
+        const messages = useChatStore.getState().bySession[key]?.messages;
+        const liveMessages = messages?.filter((row) => row.role === "user" || row.role === "assistant")
+          .slice(-40)
+          .map(({ role, text }) => ({ role, text: text.slice(-8_192) }))
+          .filter((row) => row.text.trim());
+        if (liveMessages?.length) {
+          try {
+            const resolved = await ipc.resolveSessionReference(engine, sessionId, workspacePath, detail.label, liveMessages);
+            path = resolved?.filePath?.trim();
+          } catch {
+            // The id remains available when neither source could be exported.
+          }
+        }
+      }
+      if (cancelled) return;
+      if (!path) {
+        useChatStore.setState({ actionError: t("chat.sessionReferenceUnavailable", { engine, id: sessionId }) });
+      }
+      const composer = composerInputRef.current;
+      if (!composer) return;
+      const reference = path ? mentionToken(path) : t("chat.sessionReferenceId", { engine, id: sessionId });
+      composer.focus();
+      composer.insertText(`${reference} `);
+    };
+    el.addEventListener(SESSION_DROP_TO_COMPOSER_EVENT, onSessionDrop);
+    return () => {
+      cancelled = true;
+      el.removeEventListener(SESSION_DROP_TO_COMPOSER_EVENT, onSessionDrop);
+    };
+  }, [acceptsSessionDrop, composerKey, dropRef, composerInputRef, t]);
+
   return (
     <>
+      <ComposerDraftEvents active={active} draft={draft} />
       <div
         ref={dropRef}
+        data-composer-session-drop={acceptsSessionDrop ? "" : undefined}
         className="relative flex w-full flex-col gap-2.5 bg-background-primary-default px-4 pt-2.5 pb-2"
       >
-        {isDragOver && (
+        {(isDragOver || isSessionDragOver) && (
           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-border-focus-ring bg-background-primary-default/85">
             <span className="text-body-medium text-text-secondary">
-              {t("chat.dropFilesHint")}
+              {t(isSessionDragOver ? "chat.dropSessionHint" : "chat.dropFilesHint")}
             </span>
           </div>
         )}
-        <MessageQueue queue={queue} onRemove={onRemoveQueued} onMove={onMoveQueued} onSendNow={onSendQueuedNow} onClear={onClearQueued} className={centerColumnClass(wideLayout)} />
+        <MessageQueue queue={queue} onRemove={onRemoveQueued} onMove={onMoveQueued} onSendNow={onSendQueuedNow} onEdit={onEditQueued} onClear={onClearQueued} className={centerColumnClass(wideLayout)} />
         <ErrorBanner message={imageError} onDismiss={onDismissImageError} />
         <ErrorBanner message={branchError} onDismiss={onDismissBranchError} />
         <AttachmentChips
@@ -611,11 +700,15 @@ export function ConversationFooter({
           onRemoveImage={onRemoveImage}
           onZoomImage={setZoomImage}
         />
-        <ActiveRunStatus active={active} />
-        {pendingPlan ? (
-          <PlanReviewDock />
-        ) : pendingQuestion ? (
-          <QuestionDock onStop={onStop} />
+        {(pendingPlan || pendingQuestion) && <ActiveRunStatus
+          active={active}
+          integrated={false}
+          awaiting={pendingPlan ? "plan" : pendingQuestion?.question?.permission ? "permission" : "question"}
+        />}
+        {pendingPlan || pendingQuestion ? (
+          <div id={runStatusAnchorId(composerKey, "approval")} tabIndex={-1} className="min-w-0">
+            {pendingPlan ? <PlanReviewDock /> : <QuestionDock onStop={onStop} />}
+          </div>
         ) : (
           <FooterComposer
             active={active}
@@ -634,6 +727,7 @@ export function ConversationFooter({
             supportsImages={supportsImages}
             onPasteImages={onPasteImages}
             onPastePaths={onPastePaths}
+            headerSlot={<ActiveRunStatus active={active} onStop={onStop} integrated />}
           />
         )}
         <FooterStatusBar

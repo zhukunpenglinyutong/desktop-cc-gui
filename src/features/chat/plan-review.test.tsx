@@ -60,6 +60,7 @@ vi.mock("@/features/chat/components/use-branch-switcher", () => ({ useBranchSwit
 vi.mock("@/features/chat/components/use-engine-models", () => ({
   useEngineModels: () => ({
     catalogs: {}, modelsByEngine: {}, channelsByEngine: {}, pendingEngines: {}, refresh: vi.fn(),
+    selectedChannels: {}, selectedModels: {}, modelResets: {},
   }),
 }));
 vi.mock("@/features/chat/components/MessageTimeline", () => ({

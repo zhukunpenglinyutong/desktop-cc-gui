@@ -378,11 +378,27 @@ impl Engine for ClaudeEngine {
                             .unwrap_or_default();
                         out.push(EngineEvent::McpServers { servers, tools });
                     }
-                } else if subtype == Some("task_notification") {
-                    if value.get("status").and_then(Value::as_str) == Some("stopped") {
+                } else if matches!(subtype, Some("task_started" | "task_progress" | "task_notification")) {
+                    if subtype == Some("task_notification") && value.get("status").and_then(Value::as_str) == Some("stopped") {
                         if let Ok(mut lock) = self.stopped_task_result_pending.lock() {
                             *lock = true;
                         }
+                    }
+                    if let Some(task_id) = value.get("task_id").and_then(Value::as_str) {
+                        let mut task = serde_json::json!({
+                            "id": task_id,
+                            "status": value.get("status").and_then(Value::as_str).unwrap_or("running"),
+                        });
+                        for key in ["description", "summary", "task_type", "last_tool_name", "tool_use_id"] {
+                            if let Some(text) = value.get(key).and_then(Value::as_str) {
+                                task[key] = Value::String(text.to_string());
+                            }
+                        }
+                        out.push(EngineEvent::Message {
+                            role: "__agent_status__".into(), text: String::new(), path: None,
+                            todos: None, args: None, result: Some(serde_json::json!({"claudeTask": task})),
+                            patch: false, tool_call_id: None,
+                        });
                     }
                 } else if subtype == Some("background_tasks_changed") {
                     let pending = value
@@ -414,6 +430,17 @@ impl Engine for ClaudeEngine {
                 &value,
                 out,
             ),
+            "control_response" => {
+                let response = &value["response"];
+                if let Some(id) = response["request_id"].as_str().filter(|id| id.starts_with("ccgui-task-")) {
+                    let result = if response["subtype"] == "success" {
+                        Ok(response["response"].clone())
+                    } else {
+                        Err(response["error"].as_str().unwrap_or("Task control failed").to_string())
+                    };
+                    out.push(EngineEvent::TaskControlReply { request_id: id.to_string(), result });
+                }
+            }
             "assistant" => {
                 // Full message snapshot; used as session-id and actual model source.
                 push_session_id(&value, "session_id", out);
@@ -1316,6 +1343,29 @@ mod tests {
             !out.iter().any(|event| matches!(event, EngineEvent::Effort(_))),
             "missing stream effort must not be inferred: {out:?}"
         );
+    }
+
+    #[test]
+    fn task_control_replies_and_lifecycle_keep_native_task_identity() {
+        let engine = ClaudeEngine::new();
+        let mut events = Vec::new();
+        engine.parse_line(r#"{"type":"system","subtype":"task_started","task_id":"job1","tool_use_id":"call1","task_type":"local_bash"}"#, &mut events);
+        match &events[0] {
+            EngineEvent::Message { role, result: Some(result), .. } => {
+                assert_eq!(role, "__agent_status__");
+                assert_eq!(result["claudeTask"]["id"], "job1");
+                assert_eq!(result["claudeTask"]["tool_use_id"], "call1");
+            }
+            event => panic!("unexpected task start: {event:?}"),
+        }
+        engine.parse_line(r#"{"type":"control_response","response":{"request_id":"ccgui-task-1","subtype":"success","response":{"output":"log"}}}"#, &mut events);
+        match &events[1] {
+            EngineEvent::TaskControlReply { request_id, result: Ok(result) } => {
+                assert_eq!(request_id, "ccgui-task-1");
+                assert_eq!(result["output"], "log");
+            }
+            event => panic!("unexpected task reply: {event:?}"),
+        }
     }
 
     #[test]

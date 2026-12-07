@@ -9,11 +9,11 @@ import {
   emitSessionSelectionChanged,
   type SessionSelection,
 } from "@/features/plugins/runtime/events";
-import { PSEUDO_LOCAL } from "@/features/settings/providers";
+import { configuredProviderId, PSEUDO_LOCAL, type ProviderIds } from "@/features/settings/providers";
 import { sameTab, sessionKey, type ActiveSession } from "./persistence";
 import {
+  historyBeforeTextGrowth,
   resolveSessionModel,
-  resolveSessionProvider,
   type SessionState,
 } from "./stream";
 
@@ -26,10 +26,35 @@ export interface SelectionState {
     Pick<SessionState, "activeProvider" | "activeModel" | "messages">
   >;
   providers: Record<string, string>;
+  providerIds: ProviderIds;
   models: Record<string, string>;
   /** Session rows: the only place that remembers a session's last model
    *  before its history has loaded. */
   sessions: { engine: string; sessionId: string; model?: string | null; provider?: string | null }[];
+}
+
+export function cleanTabProvider(tab: ActiveSession, providerIds: ProviderIds): ActiveSession {
+  if (tab.sessionId === null && !providerIds[tab.engine]) return tab;
+  const provider = tab.sessionId === null
+    ? configuredProviderId(providerIds, tab.engine, tab.provider)
+    : undefined;
+  return tab.provider === provider ? tab : { ...tab, provider };
+}
+
+type ProviderSelectionState = Pick<SelectionState, "bySession" | "providerIds" | "providers" | "sessions">;
+
+export function ownSessionProvider(state: ProviderSelectionState, tab: ActiveSession): string | undefined {
+  const { engine, sessionId, workspacePath } = tab;
+  const valid = (id?: string | null) => configuredProviderId(state.providerIds, engine, id);
+  const session = state.bySession[sessionKey(engine, sessionId, workspacePath)];
+  return (sessionId === null ? valid(tab.provider) : undefined)
+    ?? valid(session?.activeProvider)
+    ?? (sessionId ? valid(state.sessions.find((row) => row.engine === engine && row.sessionId === sessionId)?.provider) : undefined);
+}
+
+export function sessionProvider(state: ProviderSelectionState, tab: ActiveSession): string | undefined {
+  return ownSessionProvider(state, tab)
+    ?? configuredProviderId(state.providerIds, tab.engine, state.providers[tab.engine]);
 }
 
 /**
@@ -56,19 +81,13 @@ export function sessionSelection(
       : state.openTabs.find((item) =>
           sameTab(item, engine, sessionId, workspacePath),
         );
-  const target = tab ?? { engine, sessionId };
+  const target = tab ?? { engine, sessionId, workspacePath };
   const session = state.bySession[sessionKey(engine, sessionId, workspacePath)];
-  const ownChannel = resolveSessionProvider(target, session);
   const ownModel = resolveSessionModel(target, session);
-  // The row scan only runs when the tab and the session say nothing: the
-  // watcher resolves on every stream flush of the active session.
-  const meta =
-    sessionId && (ownChannel === undefined || ownModel === undefined)
-      ? state.sessions.find(
-          (item) => item.engine === engine && item.sessionId === sessionId,
-        )
-      : undefined;
-  const channel = ownChannel ?? meta?.provider ?? state.providers[engine];
+  const meta = sessionId && ownModel === undefined
+    ? state.sessions.find((item) => item.engine === engine && item.sessionId === sessionId)
+    : undefined;
+  const channel = sessionProvider(state, target);
   const model = ownModel ?? meta?.model ?? state.models[engine];
   return {
     provider: channel && channel !== PSEUDO_LOCAL ? channel : null,
@@ -110,8 +129,9 @@ export function watchSessionSelection(
       state.openTabs,
       session?.activeProvider,
       session?.activeModel,
-      session?.messages,
+      session && historyBeforeTextGrowth(session.messages),
       state.providers,
+      state.providerIds,
       state.models,
       state.sessions,
     ];

@@ -88,6 +88,8 @@ describe("selectCurrentSession", () => {
       : {},
     models: { claude: "sonnet" },
     providers: { claude: "global-channel" },
+    providerIds: { claude: ["global-channel", "session-relay", "tab-channel"] },
+    sessions: [],
   }) as never;
 
   it("uses the model and channel a created session runs with, not stale tab fields", () => {

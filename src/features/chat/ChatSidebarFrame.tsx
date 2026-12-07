@@ -39,6 +39,7 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
   onNewBrowser,
   onOpenPlugins,
   onOpenMission,
+  onOpenSubagents,
   onReorderWorkspaces,
   onDropWorkspaceToSection,
   onCreateGroup,
@@ -75,6 +76,8 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
   onOpenPlugins?: () => void;
   /** 任务工作台入口（原生中心页签）。 */
   onOpenMission?: () => void;
+  /** 子智能体入口（原生中心页签）。 */
+  onOpenSubagents?: () => void;
   onReorderWorkspaces: (orderedIds: string[]) => void;
   /** Workspace row dropped onto a group / 已归档 / ungrouped container. */
   onDropWorkspaceToSection: (workspaceId: string, targetSectionId: string | null) => void;
@@ -122,6 +125,7 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
         onNewBrowser={onNewBrowser}
         onOpenPlugins={onOpenPlugins}
         onOpenMission={onOpenMission}
+        onOpenSubagents={onOpenSubagents}
         onReorderWorkspaces={onReorderWorkspaces}
         onDropWorkspaceToSection={onDropWorkspaceToSection}
         onCreateGroup={onCreateGroup}

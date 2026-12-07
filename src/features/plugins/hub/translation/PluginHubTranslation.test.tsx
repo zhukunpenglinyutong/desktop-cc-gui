@@ -289,6 +289,7 @@ describe("plugin hub translation", () => {
       bySession: { [sessionKey("claude", "s1", "/ws")]: { activeModel: "opus", activeProvider: "relay", messages: [] } },
       models: { claude: "sonnet" },
       providers: { claude: "official" },
+      providerIds: { claude: ["relay"] },
     } as never);
     runTranslationPrompt.mockClear();
     try {

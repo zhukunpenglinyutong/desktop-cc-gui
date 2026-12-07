@@ -23,7 +23,7 @@ import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
 import { NO_ATTACHMENT_MOVES, NO_COMPOSER_ATTACHMENTS } from "./store/attachments";
-import { watchSessionSelection } from "./store/selection";
+import { sessionProvider, watchSessionSelection } from "./store/selection";
 import type { ChatStore } from "./store/types";
 
 // Facade re-exports: callers keep importing everything from "../store".
@@ -107,7 +107,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
       key,
       botId: bot.id,
       engine,
-      providerId: session.activeProvider ?? s.providers[engine] ?? null,
+      providerId: sessionProvider(s, { engine, sessionId, workspacePath }) ?? null,
       model: resolveSessionModel(tab ?? { engine }, session, s.models[engine]) ?? null,
       everyNTurns: schedule.everyNTurns,
       transcript,
@@ -183,6 +183,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     codexServiceTier: null,
     models: {},
     providers: {},
+    providerIds: {},
     threadLimit: 10,
     workspaceGroups: [],
     workspaceAliases: {},
@@ -197,8 +198,10 @@ export const useChatStore = create<ChatStore>((set, get) => {
     streamingByKey: {},
     retryingByKey: {},
     forkingByKey: {},
+    pendingRevert: null,
     unseen: {},
     drafts: {},
+    parkedPendingChats: {},
     composerAttachments: NO_COMPOSER_ATTACHMENTS,
     composerAttachmentMoves: NO_ATTACHMENT_MOVES,
     pendingMention: null,

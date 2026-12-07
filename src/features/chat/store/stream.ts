@@ -24,6 +24,8 @@ export type QueueMoveDirection = "up" | "down";
 
 export interface SessionState {
   messages: Message[];
+  /** Bounded replay of the history inherited by a fresh CLI session. */
+  continuation?: string;
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];
   nextBefore: number | null;
@@ -117,7 +119,7 @@ export function resolveSessionModel(
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
-  if (tab.model) return tab.model;
+  if (tab.model !== undefined) return tab.model;
   if (session?.activeModel) return session.activeModel;
   const messages = session?.messages;
   if (messages) {
@@ -148,21 +150,6 @@ export function resolveSessionEffort(
       if (effort) return effort;
     }
   }
-  return engineDefault;
-}
-
-/** The in-app channel one session runs with. A native session owns it in
- * SessionState / session_providers; only a not-yet-created tab may carry a
- * starting override. There is no message-history scan: the transcript does
- * not record the channel. */
-export function resolveSessionProvider(
-  tab: { engine: string; sessionId?: string | null; provider?: string | null } | null | undefined,
-  session: Pick<SessionState, "activeProvider"> | undefined,
-  engineDefault?: string,
-): string | undefined {
-  if (!tab) return engineDefault;
-  if (tab.sessionId === null && tab.provider) return tab.provider;
-  if (session?.activeProvider) return session.activeProvider;
   return engineDefault;
 }
 
@@ -254,6 +241,36 @@ const pendingStreams = new Map<string, PendingStream>();
 let rafScheduled = false;
 let fallbackScheduled = false;
 
+// Text-only flushes share one structural snapshot as long as the growing
+// reply keeps its summary/visibility state. Never retain a chain of copies.
+const textGrowthBase = new WeakMap<Message[], Message[]>();
+const replyFacts = new WeakMap<Message, number>();
+const NON_BLANK = 1;
+const HAS_CONTENT = 2;
+
+function textFacts(text: string): number {
+  return (/\S/.test(text) ? NON_BLANK : 0) |
+    (/[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(text) ? HAS_CONTENT : 0);
+}
+
+function replyFactsOf(message: Message): number {
+  let facts = replyFacts.get(message);
+  if (facts === undefined) {
+    facts = textFacts(message.text);
+    replyFacts.set(message, facts);
+  }
+  return facts;
+}
+
+export function assistantHasContent(message: Message): boolean {
+  // Placeholder segments such as "·" should not break up a tool group.
+  return Boolean(replyFactsOf(message) & HAS_CONTENT);
+}
+
+export function historyBeforeTextGrowth(messages: Message[]): Message[] {
+  return textGrowthBase.get(messages) ?? messages;
+}
+
 /** Fold stream parts into the message list in place. omp interleaves the
  *  thinking and text channels within ONE assistant message (GLM emits
  *  reasoning deltas between text deltas), so each channel must grow a
@@ -271,6 +288,7 @@ export function applyStreamParts(
   effort: string | null = null,
 ): Message[] {
   let out = messages;
+  let sameStructure = true;
   for (const part of parts) {
     if (!part.text) continue;
     const role = part.kind === "thinking" ? "thinking" : "assistant";
@@ -290,9 +308,21 @@ export function applyStreamParts(
     if (target >= 0) {
       if (out === messages) out = messages.slice();
       const last = out[target];
-      out[target] = { ...last, text: last.text + part.text };
+      const grown = { ...last, text: last.text + part.text };
+      if (role === "assistant") {
+        const before = replyFactsOf(last);
+        // A Unicode code point can straddle two chunks. Include the last
+        // UTF-16 code unit when classifying growth at that boundary.
+        const after = before === (NON_BLANK | HAS_CONTENT)
+          ? before
+          : before | textFacts(last.text.slice(-1) + part.text);
+        if (before !== after) sameStructure = false;
+        replyFacts.set(grown, after);
+      }
+      out[target] = grown;
       continue;
     }
+    sameStructure = false;
     const seq = out.length ? out[out.length - 1].seq + 1 : 1;
     if (out === messages) out = messages.slice();
     out.push({
@@ -304,6 +334,7 @@ export function applyStreamParts(
       ...(role === "assistant" ? { model, effort } : {}),
     });
   }
+  if (sameStructure && out !== messages) textGrowthBase.set(out, historyBeforeTextGrowth(messages));
   return out;
 }
 

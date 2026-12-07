@@ -336,7 +336,9 @@ pub async fn remember_session_provider(
     let db = Arc::clone(&state.db);
     let sink = Arc::clone(&state.sink);
     tauri::async_runtime::spawn_blocking(move || {
-        db.remember_session_provider(&engine, &session_id, &provider_id, now)
+        let provider = crate::config::configured_provider_id(&engine, &provider_id)?
+            .ok_or_else(|| format!("provider is no longer available for {engine}"))?;
+        db.remember_session_provider(&engine, &session_id, &provider, now)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -349,7 +351,12 @@ pub(crate) fn session_file_path(
     engine: &str,
     session_id: &str,
 ) -> Result<PathBuf, String> {
-    find_session_file_path(db, engine, session_id)?
+    if let Some(path) = find_session_file_path(db, engine, session_id)?
+        .filter(|path| super::stat_signature(path).is_some())
+    {
+        return Ok(path);
+    }
+    super::scanner::index_discovered_session(db, engine, session_id, None, |_| Ok(()))?
         .ok_or_else(|| format!("session not found: {engine}/{session_id}"))
 }
 
@@ -813,6 +820,216 @@ pub(super) fn load_session_page_blocking(
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
     let cached = cached_session(engine, &path, &accepted_frames, &accepted_signature, force_reload)?;
     Ok(page_from_cached(&cached, limit, before_seq))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionReference {
+    engine: String,
+    session_id: String,
+    title: String,
+    file_path: PathBuf,
+    exported: bool,
+}
+
+fn readable_transcript(engine: &str, path: &Path) -> bool {
+    use std::io::Read;
+
+    // These formats store message bodies separately from the indexed file.
+    if matches!(engine, "agy" | "opencode") || !path.is_absolute() || !path.is_file() {
+        return false;
+    }
+    if !matches!(path.extension().and_then(|ext| ext.to_str()), Some("jsonl" | "ndjson" | "json" | "txt" | "md")) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(8192).read_to_end(&mut bytes))
+        .is_ok_and(|count| count > 0)
+        && !bytes.contains(&0)
+        && std::str::from_utf8(&bytes).map_or_else(|error| error.error_len().is_none(), |_| true)
+}
+
+fn write_reference_messages(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    path: Option<&Path>,
+    mut output: impl std::io::Write,
+) -> Result<bool, String> {
+    let mut write = |role: &str, text: &str| {
+        writeln!(output, "\n[{role}]\n{text}").map_err(|error| error.to_string())
+    };
+    if let Some(path) = path {
+        let (frames, signature) = db.accepted_internal_frames(engine, session_id)?;
+        // Force a fresh read: a SQLite WAL write can leave the main file's
+        // stat unchanged, and multipart transcripts have the same issue.
+        if let Ok(history) = cached_session(engine, path, &frames, &signature, true) {
+            let mut count = 0;
+            for row in &history.parsed.messages {
+                if matches!(row.role.as_str(), "user" | "assistant" | "tool") {
+                    write(&row.role, &row.text)?;
+                    if !row.images.is_empty() {
+                        write("attachments", &format!("{} image(s)", row.images.len()))?;
+                    }
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                return Ok(true);
+            }
+        }
+    }
+    let conn = db.read();
+    let mut stmt = conn.prepare(
+        "SELECT role, text FROM session_messages WHERE engine=?1 AND session_id=?2 ORDER BY seq, id",
+    ).map_err(|error| error.to_string())?;
+    let mut rows = stmt.query(rusqlite::params![engine, session_id]).map_err(|error| error.to_string())?;
+    let mut count = 0;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let (role, text): (String, String) = (row.get(0).map_err(|error| error.to_string())?, row.get(1).map_err(|error| error.to_string())?);
+        write(&role, &text)?;
+        count += 1;
+    }
+    Ok(count > 0)
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ReferenceMessage {
+    role: String,
+    text: String,
+}
+
+fn resolve_session_reference_blocking(
+    db: &crate::db::Db,
+    app_home: &Path,
+    engine: String,
+    session_id: String,
+    workspace_path: &str,
+    title: Option<String>,
+    live_messages: &[ReferenceMessage],
+) -> Result<SessionReference, String> {
+    let meta = db.read().query_row(
+        "SELECT file_path, COALESCE(NULLIF(custom_title, ''), NULLIF(title, ''))
+         FROM sessions WHERE engine=?1 AND session_id=?2",
+        rusqlite::params![&engine, &session_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+    ).optional().map_err(|error| error.to_string())?;
+    let title = meta.as_ref().and_then(|(_, title)| title.clone())
+        .or_else(|| title.filter(|title| !title.trim().is_empty()))
+        .unwrap_or_else(|| session_id.clone());
+    let mut source = meta.as_ref()
+        .filter(|(path, _)| !path.is_empty())
+        .map(|(path, _)| PathBuf::from(path));
+    if source.as_ref().is_none_or(|path| super::stat_signature(path).is_none()) {
+        source = super::scanner::index_discovered_session(
+            db, &engine, &session_id, Some(workspace_path), |_| Ok(()),
+        )?.or(source);
+    }
+    if let Some(path) = source.as_ref().filter(|path| readable_transcript(&engine, path)) {
+        return Ok(SessionReference { engine, session_id, title, file_path: path.clone(), exported: false });
+    }
+
+    let identity = format!("session\0{engine}\0{session_id}");
+    let file_path = write_session_reference(app_home, &identity, |output| {
+        use std::io::Write as _;
+        writeln!(output, "{title}\nSession: {engine}/{session_id}").map_err(|error| error.to_string())?;
+        if write_reference_messages(db, &engine, &session_id, source.as_deref(), &mut *output)? {
+            return Ok(());
+        }
+        if !live_messages.is_empty() {
+            return write_live_reference(live_messages, output);
+        }
+        Err(format!("conversation history not found: {engine}/{session_id}"))
+    })?;
+    Ok(SessionReference { engine, session_id, title, file_path, exported: true })
+}
+
+/// The frontend only supplies its buffered, visible conversation after the
+/// native reader misses. Keep the most recent text within a fixed budget.
+fn write_live_reference(messages: &[ReferenceMessage], mut output: impl std::io::Write) -> Result<(), String> {
+    let mut remaining = 128 * 1024;
+    let mut recent = Vec::new();
+    for message in messages.iter().rev().take(40) {
+        if !matches!(message.role.as_str(), "user" | "assistant") || message.text.trim().is_empty() {
+            continue;
+        }
+        let text = &message.text;
+        let mut start = text.len().saturating_sub(remaining.min(32 * 1024));
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let text = &text[start..];
+        remaining -= text.len();
+        recent.push((&message.role, text));
+        if remaining < 4 {
+            break;
+        }
+    }
+    if recent.is_empty() {
+        return Err("conversation history is empty".into());
+    }
+    for (role, text) in recent.into_iter().rev() {
+        writeln!(output, "\n[{role}]\n{text}").map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_session_reference(
+    app_home: &Path,
+    identity: &str,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+
+    let dir = app_home.join("session-refs");
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let root = app_home.canonicalize().map_err(|error| error.to_string())?;
+    let actual_dir = dir.canonicalize().map_err(|error| error.to_string())?;
+    if actual_dir != root.join("session-refs") {
+        return Err("session reference directory must be inside the application data directory".into());
+    }
+    let identity = super::internal_frame_hash(identity);
+    let file_path = dir.join(format!("{identity}.txt"));
+    let temporary = dir.join(format!(".{identity}-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(&temporary).map_err(|error| error.to_string())?;
+        let mut output = std::io::BufWriter::new(file);
+        write(&mut output)?;
+        output.flush().map_err(|error| error.to_string())?;
+        drop(output);
+        std::fs::rename(&temporary, &file_path).map_err(|error| error.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result?;
+    Ok(file_path)
+}
+
+#[tauri::command]
+pub async fn resolve_session_reference(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    title: Option<String>,
+    live_messages: Option<Vec<ReferenceMessage>>,
+) -> Result<SessionReference, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        resolve_session_reference_blocking(
+            &db, &crate::paths::app_home(), engine, session_id, &workspace_path, title,
+            live_messages.as_deref().unwrap_or_default(),
+        )
+    }).await.map_err(|error| error.to_string())?
 }
 
 /// Sync body of `load_remote_session_page`, once the remote transcript is
@@ -2714,6 +2931,99 @@ mod tests {
              VALUES(?1,?2,'/ws',?3,1,1)",
             rusqlite::params![engine, id, path.to_string_lossy()],
         ).unwrap();
+    }
+
+    #[test]
+    fn resolve_session_reference_reuses_a_readable_native_transcript() {
+        let dir = scratch_dir("session-reference-native");
+        let db = crate::db::Db::open_at(&dir.join("index.db")).unwrap();
+        let path = dir.join("conversation.jsonl");
+        write_session(&path, &dir, "native reply");
+        register_history_source(&db, "claude", "native", &path);
+        let reference = resolve_session_reference_blocking(
+            &db, &dir, "claude".into(), "native".into(), "", Some("Fallback title".into()), &[],
+        ).unwrap();
+        assert!(!reference.exported);
+        assert_eq!(reference.file_path, path);
+        assert_eq!(reference.session_id, "native");
+        assert!(!dir.join("session-refs").exists());
+    }
+
+    #[test]
+    fn resolve_session_reference_exports_indexed_history_without_a_path() {
+        let dir = scratch_dir("session-reference-index");
+        let db = crate::db::Db::open_at(&dir.join("index.db")).unwrap();
+        let id = "../../indexed";
+        register_history_source(&db, "pi", id, Path::new(""));
+        {
+            let conn = db.0.lock();
+            conn.execute("UPDATE sessions SET custom_title='Indexed title' WHERE session_id=?1", [id]).unwrap();
+            conn.execute(
+                "INSERT INTO session_messages(engine, session_id, seq, role, text)
+                 VALUES('pi', ?1, 2, 'assistant', 'second'), ('pi', ?1, 1, 'user', '第一条')",
+                [id],
+            ).unwrap();
+        }
+        let reference = resolve_session_reference_blocking(
+            &db, &dir, "pi".into(), id.into(), "", None, &[],
+        ).unwrap();
+        assert!(reference.exported);
+        assert_eq!(reference.session_id, id);
+        assert_eq!(reference.file_path.parent(), Some(dir.join("session-refs").as_path()));
+        let text = std::fs::read_to_string(&reference.file_path).unwrap();
+        assert!(text.starts_with("Indexed title\nSession: pi/../../indexed"));
+        assert!(text.contains("[user]\n第一条\n\n[assistant]\nsecond"));
+        let again = resolve_session_reference_blocking(&db, &dir, "pi".into(), id.into(), "", None, &[]).unwrap();
+        assert_eq!(again.file_path, reference.file_path);
+    }
+
+    #[test]
+    fn resolve_session_reference_reads_opencode_sqlite_through_history_parser() {
+        let dir = scratch_dir("session-reference-opencode");
+        let db = crate::db::Db::open_at(&dir.join("index.db")).unwrap();
+        let native = dir.join("opencode.db");
+        rusqlite::Connection::open(&native).unwrap().execute_batch(
+            "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);
+             INSERT INTO message VALUES('m', 'ses_ref', 1000, '{\"role\":\"user\"}');
+             INSERT INTO part VALUES('p', 'm', 1000, '{\"type\":\"text\",\"text\":\"Build an index\"}');",
+        ).unwrap();
+        let address = crate::history::opencode_db_session_path(&native, "ses_ref");
+        register_history_source(&db, "opencode", "ses_ref", &address);
+        let reference = resolve_session_reference_blocking(&db, &dir, "opencode".into(), "ses_ref".into(), "", None, &[]).unwrap();
+        assert!(reference.exported);
+        assert!(std::fs::read_to_string(reference.file_path).unwrap().contains("[user]\nBuild an index"));
+    }
+
+    #[test]
+    fn resolve_session_reference_exports_visible_messages_before_the_first_transcript_flush() {
+        let dir = scratch_dir("session-reference-live");
+        let db = crate::db::Db::open_at(&dir.join("index.db")).unwrap();
+        let id = "new-codex-thread";
+        let live = [
+            ReferenceMessage { role: "user".into(), text: "刚发出的消息".into() },
+            ReferenceMessage { role: "thinking".into(), text: "internal".into() },
+            ReferenceMessage { role: "assistant".into(), text: "收到".into() },
+        ];
+        let reference = resolve_session_reference_blocking(
+            &db, &dir, "codex".into(), id.into(), "", None, &live,
+        ).unwrap();
+        assert!(reference.exported);
+        assert_eq!(reference.session_id, id);
+        let text = std::fs::read_to_string(reference.file_path).unwrap();
+        assert!(text.contains("[user]\n刚发出的消息\n\n[assistant]\n收到"));
+        assert!(!text.contains("internal"));
+        assert!(session_meta_by_id(&db, "codex", id).unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_session_reference_leaves_no_file_when_history_is_missing() {
+        let dir = scratch_dir("session-reference-missing");
+        let db = crate::db::Db::open_at(&dir.join("index.db")).unwrap();
+        let error = resolve_session_reference_blocking(&db, &dir, "kimi".into(), "missing".into(), "", None, &[])
+            .unwrap_err();
+        assert!(error.contains("conversation history not found"));
+        assert_eq!(std::fs::read_dir(dir.join("session-refs")).unwrap().count(), 0);
     }
 
     fn assistant_text(page: &SessionPage) -> &str {

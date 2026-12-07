@@ -1,6 +1,8 @@
 import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type ForkPlan, type SessionMeta } from "@/lib/ipc";
+import { sha256Hex } from "@/lib/sha256";
+import { PSEUDO_LOCAL } from "@/features/settings/providers";
 import {
   pluginBus,
   resetPluginBusForTests,
@@ -8,7 +10,7 @@ import {
   SESSION_SELECTION_CHANGED_TOPIC,
 } from "@/features/plugins/runtime/events";
 import { setPluginSessionEffort, useChatStore } from "./store";
-import { OPEN_TABS_KEY, persistTabs } from "./store/persistence";
+import { OPEN_TABS_KEY, persistTabs, sessionKey } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
@@ -16,15 +18,20 @@ import { startPluginChatRun, interruptPluginChatRun } from "@/features/plugins/r
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
+import { buildRewindContext, promptStringBytes } from "./store/rewind-context";
+import { engineSupportsFork } from "./fork";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
     interruptSession: vi.fn(async () => true),
+    captureTurnSnapshot: vi.fn(async () => true),
+    restoreTurnFiles: vi.fn(async () => ({ reverted: [], conflicts: [] })),
     resolveEnabledBuiltInAgent: vi.fn(),
     closeIdleCodeBuddy: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
+    rememberSessionProvider: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
     listSessions: vi.fn(async () => []),
@@ -76,6 +83,7 @@ function resetStore() {
     unavailableNewChat: null,
     models: { omp: "kimi-k3" },
     providers: {},
+    providerIds: {},
     efforts: {},
     archivedSessionKeys: {},
     bySession: {},
@@ -84,6 +92,7 @@ function resetStore() {
     forkingByKey: {},
     unseen: {},
     drafts: {},
+    parkedPendingChats: {},
     restoredSessionKeys: {},
     createdSessionKeys: {},
     sessionContributions: {},
@@ -157,6 +166,17 @@ describe("per-session composer selection", () => {
     );
   });
 
+  it.each(["codex", "claude", "opencode"])("sends legacy Windows session labels as native paths to %s", async (engine) => {
+    useChatStore.setState({ activeEngine: engine });
+    useChatStore.getState().startNewChat(WS);
+    const id = useChatStore.getState().active;
+    expect(id?.engine).toBe(engine);
+    const prompt = 'Review @"/C:/Users/Test User/sessions/rollout-1.jsonl" and @/D:/session.jsonl';
+    const expected = 'Review @"C:/Users/Test User/sessions/rollout-1.jsonl" and @D:/session.jsonl';
+    await useChatStore.getState().send(prompt, []);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ engine, prompt: expected, sessionId: null }));
+  });
+
   it("a tab without overrides sends with the engine default", async () => {
     useChatStore.setState({ activeEngine: "omp", models: { omp: "kimi-k3" } });
     useChatStore.getState().startNewChat(WS);
@@ -165,6 +185,29 @@ describe("per-session composer selection", () => {
     expect(vi.mocked(ipc.sendMessage)).toHaveBeenCalledWith(
       expect.objectContaining({ model: "kimi-k3", effort: null }),
     );
+  });
+
+  it("sends with the repaired channel model and clears a stale override for an empty list", async () => {
+    useChatStore.setState({
+      activeEngine: "claude",
+      models: { claude: "old-channel-model" },
+      providers: { claude: "new-channel" },
+      providerIds: { claude: ["new-channel"] },
+    });
+    useChatStore.getState().startNewChat(WS);
+    const tab = useChatStore.getState().active!;
+    useChatStore.getState().resetTabModel(tab, "new-channel-model");
+    // A late reset for the previous tab snapshot must not overwrite the new pick.
+    useChatStore.getState().resetTabModel(tab, "stale-model");
+    expect(useChatStore.getState().models.claude).toBe("old-channel-model");
+    await useChatStore.getState().send("hi", []);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      model: "new-channel-model",
+      providerId: "new-channel",
+    }));
+    useChatStore.getState().resetTabModel(useChatStore.getState().active!, "");
+    expect(useChatStore.getState().active?.model).toBe("");
+    expect(useChatStore.getState().openTabs[0]?.model).toBe("");
   });
 
   it("retargeting a pending tab to another engine drops the old overrides", async () => {
@@ -1395,12 +1438,14 @@ describe("session://selection-changed emissions", () => {
   });
 
   it("follows a default-channel edit made outside the picker (Settings)", async () => {
-    useChatStore.setState({ activeEngine: "omp", providers: { omp: "chan-a" } });
+    useChatStore.setState({
+      activeEngine: "omp", providers: { omp: "chan-a" }, providerIds: { omp: ["chan-a"] },
+    });
     useChatStore.getState().startNewChat(WS);
     const changed = watch(SESSION_SELECTION_CHANGED_TOPIC);
     try {
       vi.mocked(ipc.getCliConfig).mockResolvedValueOnce({
-        omp: { current: "chan-b", providers: [] },
+        omp: { current: "chan-b", providers: { "chan-b": {} } },
       } as never);
 
       await useChatStore.getState().refreshEngines();
@@ -1692,6 +1737,609 @@ describe("forkSession", () => {
   });
 });
 
+describe("revertTurn", () => {
+  const SRC = "11111111-2222-4333-8444-555555555555";
+  const TURN_ANCHOR = { userTextSha256: "turn-hash", seqHint: 5 };
+  const FORK_ANCHOR = { userTextSha256: "prev-turn-hash", seqHint: 3 };
+
+  it("原地把源标签页换成新分支（不像 forkSession 继续对话那样追加一个新标签页）", async () => {
+    useChatStore.setState({
+      openTabs: [
+        { engine: "claude", sessionId: "other", workspacePath: WS },
+        { engine: "claude", sessionId: SRC, workspacePath: WS },
+      ],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      activeEngine: "claude",
+      sessions: [
+        { engine: "claude", sessionId: SRC, workspacePath: WS, title: "甲会话" } as never,
+      ],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    // Fork 的截断点必须是「目标这一轮之前」的锚点，不是目标自己的锚点。
+    expect(ipc.forkSession).toHaveBeenCalledWith("claude", SRC, FORK_ANCHOR, true);
+    // 原地换页签：标签页数量不变，源会话的位置被新分支顶替，另一条标签页不受影响。
+    expect(s.openTabs).toHaveLength(2);
+    expect(s.openTabs.some((t) => t.sessionId === SRC)).toBe(false);
+    expect(s.openTabs.some((t) => t.sessionId === "other")).toBe(true);
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    expect(s.active?.sessionId).toBe("target-session");
+    // 文件还原按「原始会话」查找，不是刚切过去的新分支。
+    expect(ipc.restoreTurnFiles).toHaveBeenCalledWith("claude", SRC, WS, TURN_ANCHOR);
+    expect(result).toEqual({ reverted: [], conflicts: [] });
+    expect(s.actionError).toBeFalsy();
+  });
+
+  it("源标签页已经被关掉时退化成追加 + 激活，不丢失这次撤回", async () => {
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: "other", workspacePath: WS }],
+      active: { engine: "claude", sessionId: "other", workspacePath: WS },
+      activeEngine: "claude",
+      sessions: [],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    await useChatStore.getState().revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    expect(s.openTabs).toHaveLength(2);
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    // 跟 forkSession 一样，新分支总是被激活——用户点撤回就是要立刻看到结果。
+    expect(s.active?.sessionId).toBe("target-session");
+  });
+
+  it("Fork 本身失败时返回 null，不换页签、不碰文件", async () => {
+    vi.mocked(ipc.forkSession).mockRejectedValueOnce(new Error("boom"));
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      forkingByKey: {},
+      actionError: null,
+    });
+    vi.mocked(ipc.restoreTurnFiles).mockClear();
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    expect(result).toBeNull();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+    const s = useChatStore.getState();
+    expect(s.openTabs).toHaveLength(1);
+    expect(s.openTabs[0].sessionId).toBe(SRC);
+    expect(s.actionError).toContain("boom");
+  });
+
+  it("文件还原报冲突时写 actionError，但撤回本身（会话层面）仍算成功", async () => {
+    vi.mocked(ipc.restoreTurnFiles).mockResolvedValueOnce({
+      reverted: ["a.ts"],
+      conflicts: ["b.ts", "c.ts"],
+    });
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    // 会话已经换过去了——冲突不回滚已经成功的那部分。
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    expect(result).toEqual({ reverted: ["a.ts"], conflicts: ["b.ts", "c.ts"] });
+    expect(s.actionError).toContain("2");
+  });
+
+  it("文件还原调用本身抛错时不算整体失败，只报告，且不影响已完成的会话撤回", async () => {
+    vi.mocked(ipc.restoreTurnFiles).mockRejectedValueOnce(new Error("disk full"));
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    expect(result).toEqual({ reverted: [], conflicts: [] });
+    expect(s.actionError).toContain("disk full");
+  });
+
+  it("跟 forkSession 共用同一把锁：同一会话的撤回和继续对话不能同时跑", async () => {
+    vi.mocked(ipc.forkSession).mockClear();
+    let releaseFork!: (plan: ForkPlan) => void;
+    vi.mocked(ipc.forkSession).mockImplementationOnce(
+      () =>
+        new Promise<ForkPlan>((resolve) => {
+          releaseFork = resolve;
+        }),
+    );
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      bySession: {},
+      forkingByKey: {},
+    });
+
+    const revertPromise = useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+    const forkPromise = useChatStore.getState().forkSession("claude", SRC, WS);
+
+    expect(ipc.forkSession).toHaveBeenCalledTimes(1);
+
+    releaseFork({
+      sourceSessionId: SRC,
+      sourceEngine: "claude",
+      targetSessionId: "target-session",
+      atTip: true,
+      sourceTitle: "甲会话",
+    });
+    await Promise.all([revertPromise, forkPromise]);
+
+    expect(useChatStore.getState().forkingByKey[`claude/${SRC}`]).toBeUndefined();
+  });
+});
+
+describe("engine-independent turn rewind", () => {
+  const rows = [
+    { seq: 1, role: "user", text: "Previous question", ts: null },
+    { seq: 2, role: "assistant", text: "Previous answer", ts: null },
+    { seq: 3, role: "user", text: "Discard this turn", ts: null, images: ["original.png"] },
+    { seq: 4, role: "assistant", text: "Discard this answer", ts: null },
+  ];
+
+  beforeEach(() => {
+    resetStore();
+    vi.mocked(ipc.forkSession).mockClear();
+    vi.mocked(ipc.restoreTurnFiles).mockClear();
+    vi.mocked(ipc.captureTurnSnapshot).mockClear();
+    useChatStore.setState({ sessions: [], composerAttachments: {}, pendingRevert: null });
+  });
+
+  function open(engine: string, messages = rows, nextBefore: number | null = null) {
+    const tab = { engine, sessionId: "source", workspacePath: WS };
+    const key = sessionKey(engine, tab.sessionId, WS);
+    useChatStore.setState({
+      active: tab,
+      openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, messages, nextBefore } },
+    });
+    return { tab, key, pendingKey: sessionKey(engine, null, WS) };
+  }
+
+  it.each(["claude", "codex", "dsh", "grok", "qoder-cn", "pi", "omp", "opencode", "codebuddy"])(
+    "edits the first turn in %s and resends with a valid channel",
+    async (engine) => {
+    const { tab, key, pendingKey } = open(engine);
+    useChatStore.setState((state) => ({
+      bySession: { [key]: { ...state.bySession[key], activeProvider: "deleted-uuid" } },
+      providers: { [engine]: "working-channel" },
+      providerIds: { [engine]: ["working-channel"] },
+    }));
+    const turnAnchor = { seqHint: 1, userTextSha256: sha256Hex(rows[0].text) };
+    useChatStore.getState().requestRevert({
+      ...tab, mode: "edit", text: "First draft", images: ["first.png"], turnAnchor, forkAnchor: null,
+    });
+    expect(await useChatStore.getState().confirmPendingRevert()).toBe(pendingKey);
+    const state = useChatStore.getState();
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(ipc.restoreTurnFiles).toHaveBeenCalledWith(engine, tab.sessionId, WS, turnAnchor);
+    expect(state.openTabs).toEqual([{ ...tab, sessionId: null }]);
+    expect(state.bySession[pendingKey]?.messages ?? []).toEqual([]);
+    expect(state.drafts[pendingKey]).toBe("First draft");
+    expect(state.composerAttachments[pendingKey]?.images).toEqual(["first.png"]);
+
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async (args) => ({ runId: args.runId!, sessionId: "replacement" }));
+    await useChatStore.getState().send(state.drafts[pendingKey], state.composerAttachments[pendingKey]!.images);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      engine, sessionId: null, providerId: "working-channel", imagePaths: ["first.png"], prompt: "First draft",
+    }));
+    expect(ipc.rememberSessionProvider).toHaveBeenCalledWith(engine, "replacement", "working-channel");
+    expect(useChatStore.getState().active).toMatchObject({ engine, sessionId: "replacement" });
+  });
+
+  it.each([
+    "claude", "codex", "dsh", "kimi", "minimax", "codebuddy", "grok",
+    "pi", "omp", "agy", "opencode", "qoder", "qoder-cn",
+  ])("bounds a large rewind before it reaches %s", async (engine) => {
+    const repeated = ('😀汉字"\\\n\u0000').repeat(600);
+    const old = Array.from({ length: 55 }, (_, turn) => [
+      { seq: turn * 2 + 1, role: "user", text: `Old question ${turn} ${repeated}`, ts: null },
+      { seq: turn * 2 + 2, role: "assistant", text: `Old answer ${turn} ${repeated}`, ts: null },
+    ]).flat();
+    const huge = "NEVER_REPLAY_THIS".repeat(150_000);
+    const recent = [
+      { seq: 111, role: "user", text: "Recent question", ts: null, images: ["historical.png"] },
+      {
+        seq: 112, role: "tool", text: "Read historic file", path: "src/file.ts", ts: null,
+        args: { fullDocument: huge }, result: { output: huge, exitCode: 0 },
+      },
+      {
+        seq: 113, role: "tool", text: "Shell", args: { command: `git ${huge}` },
+        result: { isError: true, error: { message: "repository unavailable\n" + huge } }, ts: null,
+      },
+      { seq: 114, role: "assistant", text: "Recent answer", ts: null },
+    ];
+    const target = { seq: 115, role: "user", text: "Discarded message", ts: null };
+    const { tab, key, pendingKey } = open(engine, [...old, ...recent, target]);
+    if (engineSupportsFork(engine)) {
+      vi.mocked(ipc.forkSession).mockRejectedValueOnce("rewind_native_context_too_large");
+    }
+    await useChatStore.getState().revertTurn(
+      engine, tab.sessionId, WS,
+      { seqHint: target.seq, userTextSha256: sha256Hex(target.text) },
+      { seqHint: recent[0].seq, userTextSha256: sha256Hex(recent[0].text) },
+    );
+    expect(useChatStore.getState().bySession[key].messages.at(-1)).toBe(target);
+    expect(useChatStore.getState().bySession[pendingKey].messages[111]).toBe(recent[1]);
+
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async (args) => ({ runId: args.runId!, sessionId: "bounded" }));
+    await useChatStore.getState().send("Edited text", ["current.png", "current.png"]);
+    const payload = vi.mocked(ipc.sendMessage).mock.lastCall![0];
+    expect(payload).toMatchObject({ engine, sessionId: null, prompt: "Edited text", imagePaths: ["current.png"] });
+    const context = payload.promptContributions.find((part) => part.id === "ccgui:reverted-context")!.content;
+    expect(promptStringBytes(context)).toBeLessThanOrEqual(24 * 1024);
+    expect(new TextEncoder().encode(JSON.stringify(payload)).length).toBeLessThan(25 * 1024);
+    expect(context).toMatch(/\d+ earlier or lower-priority records omitted/);
+    expect(context).not.toMatch(/NEVER_REPLAY_THIS|Old question 0|Discarded message|historical.png/);
+    expect(context).toContain("Recent question");
+    expect(context).toContain("Recent answer");
+    expect(context.indexOf("Recent question")).toBeLessThan(context.indexOf("Recent answer"));
+    expect(useChatStore.getState().bySession[sessionKey(engine, "bounded", WS)].continuation).toBeUndefined();
+
+    const short = buildRewindContext(recent);
+    expect(short).toContain("Read src/file.ts — completed (output omitted)");
+    expect(short).toContain("Shell git — failed: repository unavailable");
+    expect(short).not.toMatch(/NEVER_REPLAY_THIS|args|result|historical.png/);
+  });
+
+  it("loads older history and sends the small prefix once as internal context", async () => {
+    const { tab, pendingKey } = open("opencode", rows.slice(2), 3);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+      messages: rows.slice(0, 2), nextBefore: null, subagentHistory: [],
+    });
+    const turnAnchor = { seqHint: 3, userTextSha256: sha256Hex(rows[2].text) };
+    useChatStore.getState().requestRevert({
+      ...tab, mode: "edit", text: rows[2].text, images: rows[2].images!, turnAnchor, forkAnchor: null,
+    });
+    await useChatStore.getState().confirmPendingRevert();
+    expect(ipc.loadSessionPage).toHaveBeenCalledWith("opencode", tab.sessionId, 500, 3);
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(ipc.restoreTurnFiles).toHaveBeenCalledWith("opencode", tab.sessionId, WS, turnAnchor);
+    expect(useChatStore.getState().bySession[pendingKey].messages.map((message) => message.role))
+      .toEqual(["user", "assistant", "revert_notice"]);
+    expect(useChatStore.getState().drafts[pendingKey]).toBe(rows[2].text);
+    expect(useChatStore.getState().composerAttachments[pendingKey]?.images).toEqual(rows[2].images);
+
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async (args) => ({ runId: args.runId!, sessionId: "continued" }));
+    await useChatStore.getState().send("My new prompt", []);
+    const send = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+    expect(send).toMatchObject({ sessionId: null, prompt: "My new prompt" });
+    expect(send.promptContributions[0]).toMatchObject({ placement: "request-tail", visibility: "internal" });
+    expect(send.promptContributions[0].content).toContain("Previous answer");
+    expect(send.promptContributions[0].content).not.toContain("Discard this");
+    expect(ipc.captureTurnSnapshot).toHaveBeenCalledWith("opencode", null, WS, { userTextSha256: sha256Hex("My new prompt") }, "before", send.runId);
+    expect(vi.mocked(ipc.captureTurnSnapshot).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(ipc.sendMessage).mock.invocationCallOrder[0]);
+    const nativeKey = sessionKey("opencode", "continued", WS);
+    expect(useChatStore.getState().bySession[nativeKey].messages.at(-1)?.text).toBe("My new prompt");
+    handleEngineEvents([{ kind: "done", engine: "opencode", runId: send.runId!, sessionId: "continued", seq: 1, data: {} }], engineDeps());
+    expect(ipc.captureTurnSnapshot).toHaveBeenCalledWith("opencode", "continued", WS, { userTextSha256: sha256Hex("My new prompt") }, "after", send.runId);
+    await useChatStore.getState().send("Another prompt", []);
+    expect(vi.mocked(ipc.sendMessage).mock.lastCall?.[0].promptContributions).toEqual([]);
+  });
+
+  it("does not send a deleted Codex channel when editing and resuming a native fork", async () => {
+    const { tab, key } = open("codex");
+    const deletedId = "8ceb5a82-f714-42c2-868f-1fa779fe22b8";
+    useChatStore.setState((state) => ({
+      bySession: { [key]: { ...state.bySession[key], activeProvider: deletedId } },
+      providerIds: { claude: [deletedId], codex: [] },
+      providers: { codex: PSEUDO_LOCAL },
+    }));
+    const forkAnchor = { seqHint: 1, userTextSha256: sha256Hex(rows[0].text), tailOccurrence: 0 };
+    const turnAnchor = { seqHint: 3, userTextSha256: sha256Hex(rows[2].text), tailOccurrence: 0 };
+    vi.mocked(ipc.forkSession).mockResolvedValueOnce({
+      sourceSessionId: tab.sessionId, sourceEngine: "codex", targetSessionId: "rewound",
+      atTip: false, keepRecords: 2, sourceTitle: "Source",
+    });
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+      messages: rows.slice(0, 2), nextBefore: null, subagentHistory: [],
+    });
+
+    useChatStore.getState().requestRevert({
+      ...tab, mode: "edit", text: rows[2].text, images: rows[2].images!, turnAnchor, forkAnchor,
+    });
+    const target = await useChatStore.getState().confirmPendingRevert();
+    expect(target).toBe("codex/rewound");
+    expect(ipc.forkSession).toHaveBeenCalledWith("codex", tab.sessionId, forkAnchor, true);
+    expect(ipc.restoreTurnFiles).toHaveBeenCalledWith("codex", tab.sessionId, WS, turnAnchor);
+    const state = useChatStore.getState();
+    expect(state.bySession[target!].messages).toEqual(rows.slice(0, 2));
+    expect(state.drafts[target!]).toBe(rows[2].text);
+    await state.send("Send again", state.composerAttachments[target!]!.images);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      engine: "codex", sessionId: "rewound", providerId: PSEUDO_LOCAL,
+    }));
+    expect(vi.mocked(ipc.sendMessage).mock.lastCall![0].promptContributions)
+      .not.toEqual(expect.arrayContaining([expect.objectContaining({ id: "ccgui:reverted-context" })]));
+  });
+
+  it("finds a repeated turn by its position from the end after its sequence number changes", async () => {
+    const duplicate = [
+      ...rows.slice(0, 2),
+      { seq: 7, role: "user", text: rows[0].text, ts: null },
+      { seq: 8, role: "assistant", text: "Discard this reply", ts: null },
+      { seq: 9, role: "user", text: rows[0].text, ts: null },
+    ];
+    const { tab, pendingKey } = open("omp", duplicate.slice(2), 7);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+      messages: duplicate.slice(0, 2), nextBefore: null, subagentHistory: [],
+    });
+    const anchor = { seqHint: 4, userTextSha256: sha256Hex(rows[0].text), tailOccurrence: 1 };
+    await useChatStore.getState().revertTurn("omp", tab.sessionId, WS, anchor, null);
+    expect(ipc.restoreTurnFiles).toHaveBeenCalledWith("omp", tab.sessionId, WS, anchor);
+    expect(useChatStore.getState().bySession[pendingKey].continuation).toBe(buildRewindContext(rows.slice(0, 2)));
+  });
+
+  it("rechecks the channel after a snapshot if the channel is deleted mid-send", async () => {
+    const { tab, key } = open("codex");
+    const snapshot = Promise.withResolvers<boolean>();
+    useChatStore.setState((state) => ({
+      providers: { codex: "to-delete" }, providerIds: { codex: ["to-delete"] },
+      bySession: { [key]: { ...state.bySession[key], activeProvider: "to-delete" } },
+    }));
+    vi.mocked(ipc.captureTurnSnapshot).mockReturnValueOnce(snapshot.promise);
+    const sending = useChatStore.getState().send("Check", []);
+    await vi.waitFor(() => expect(ipc.captureTurnSnapshot).toHaveBeenCalled());
+    vi.mocked(ipc.getCliConfig).mockResolvedValueOnce({
+      codex: { current: "replacement", providers: { replacement: {} } },
+    } as never);
+    await useChatStore.getState().refreshEngines();
+    snapshot.resolve(true);
+    await sending;
+
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      sessionId: tab.sessionId, providerId: "replacement",
+    }));
+    expect(useChatStore.getState().bySession[key].activeProvider).toBe("replacement");
+  });
+
+  it("keeps the context for retry when launching the first request fails", async () => {
+    const { tab, pendingKey } = open("pi");
+    await useChatStore.getState().revertTurn("pi", tab.sessionId, WS, { seqHint: 3, userTextSha256: sha256Hex(rows[2].text) }, null);
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("unavailable"));
+    await useChatStore.getState().send("Try again", []);
+    expect(useChatStore.getState().bySession[pendingKey].continuation).toBe(buildRewindContext(rows.slice(0, 2)));
+    await useChatStore.getState().send("Try again", []);
+    expect(vi.mocked(ipc.sendMessage).mock.lastCall?.[0].promptContributions[0].content).toContain("Previous answer");
+  });
+
+  it("keeps a displaced new-chat draft separate from the rewind and restores it on New Chat", async () => {
+    const { tab, pendingKey } = open("pi");
+    useChatStore.setState({
+      openTabs: [tab, { ...tab, sessionId: null }],
+      drafts: { [pendingKey]: "Unrelated draft" },
+      composerAttachments: { [pendingKey]: { images: ["unrelated.png"], previews: {}, error: null } },
+    });
+    await useChatStore.getState().revertTurn("pi", tab.sessionId, WS, { seqHint: 1, userTextSha256: sha256Hex(rows[0].text) }, null);
+    expect(useChatStore.getState().drafts[pendingKey]).toBeUndefined();
+    expect(useChatStore.getState().composerAttachments[pendingKey]).toBeUndefined();
+    useChatStore.getState().closeTab("pi", null, WS);
+    useChatStore.getState().startNewChat(WS, "pi");
+    expect(useChatStore.getState().drafts[pendingKey]).toBe("Unrelated draft");
+    expect(useChatStore.getState().composerAttachments[pendingKey]?.images).toEqual(["unrelated.png"]);
+  });
+
+  it("continues from the exact prefix if a native fork fails", async () => {
+    const { tab, pendingKey } = open("claude");
+    const turn = { seqHint: 3, userTextSha256: sha256Hex(rows[2].text) };
+    const previous = { seqHint: 1, userTextSha256: sha256Hex(rows[0].text), tailOccurrence: 0 };
+    vi.mocked(ipc.forkSession).mockRejectedValueOnce(new Error("transcript format changed"));
+    await useChatStore.getState().revertTurn("claude", tab.sessionId, WS, turn, previous);
+    expect(ipc.forkSession).toHaveBeenCalledWith("claude", tab.sessionId, previous, true);
+    expect(ipc.restoreTurnFiles).toHaveBeenCalledWith("claude", tab.sessionId, WS, turn);
+    expect(useChatStore.getState().bySession[pendingKey].continuation).toBe(buildRewindContext(rows.slice(0, 2)));
+  });
+});
+
+describe("pendingRevert 流程（requestRevert / dismissPendingRevert / confirmPendingRevert）", () => {
+  const SRC = "11111111-2222-4333-8444-555555555555";
+  const TURN_ANCHOR = { userTextSha256: "turn-hash", seqHint: 5 };
+  const FORK_ANCHOR = { userTextSha256: "prev-turn-hash", seqHint: 3 };
+
+  it("requestRevert 只打开确认框，不碰任何会话/文件状态", () => {
+    useChatStore.setState({ pendingRevert: null });
+    vi.mocked(ipc.forkSession).mockClear();
+    const before = useChatStore.getState().openTabs;
+
+    useChatStore.getState().requestRevert({
+      engine: "claude",
+      sessionId: SRC,
+      workspacePath: WS,
+      mode: "revert",
+      text: "原始文本",
+      images: [],
+      turnAnchor: TURN_ANCHOR,
+      forkAnchor: FORK_ANCHOR,
+    });
+
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(useChatStore.getState().openTabs).toBe(before);
+    expect(useChatStore.getState().pendingRevert).toMatchObject({ mode: "revert", text: "原始文本" });
+  });
+
+  it("dismissPendingRevert 取消时不调用任何 IPC", () => {
+    useChatStore.setState({
+      pendingRevert: {
+        engine: "claude",
+        sessionId: SRC,
+        workspacePath: WS,
+        mode: "revert",
+        text: "x",
+        images: [],
+        turnAnchor: TURN_ANCHOR,
+        forkAnchor: FORK_ANCHOR,
+      },
+    });
+    vi.mocked(ipc.forkSession).mockClear();
+
+    useChatStore.getState().dismissPendingRevert();
+
+    expect(useChatStore.getState().pendingRevert).toBeNull();
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+  });
+
+  it("confirmPendingRevert 在 revert 模式下不回填草稿——新会话本来就是空的", async () => {
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      drafts: {},
+      forkingByKey: {},
+      pendingRevert: {
+        engine: "claude",
+        sessionId: SRC,
+        workspacePath: WS,
+        mode: "revert",
+        text: "原始文本",
+        images: ["img.png"],
+        turnAnchor: TURN_ANCHOR,
+        forkAnchor: FORK_ANCHOR,
+      },
+    });
+
+    await useChatStore.getState().confirmPendingRevert();
+
+    const s = useChatStore.getState();
+    // 确认框已经关闭。
+    expect(s.pendingRevert).toBeNull();
+    // Fork 的截断点是前一轮锚点，不是目标自己的锚点。
+    expect(ipc.forkSession).toHaveBeenCalledWith("claude", SRC, FORK_ANCHOR, true);
+    // 换过去的新会话没有被写入任何草稿/附件——revert 模式天然留空。
+    const newKey = sessionKey("claude", "target-session", WS);
+    expect(s.drafts[newKey]).toBeUndefined();
+    expect(s.composerAttachments[newKey]).toBeUndefined();
+  });
+
+  it("confirmPendingRevert 在 edit 模式下把原文本/图片回填到新会话的草稿框", async () => {
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      drafts: {},
+      composerAttachments: {},
+      forkingByKey: {},
+      pendingRevert: {
+        engine: "claude",
+        sessionId: SRC,
+        workspacePath: WS,
+        mode: "edit",
+        text: "改一下这句话",
+        images: ["a.png", "b.png"],
+        turnAnchor: TURN_ANCHOR,
+        forkAnchor: FORK_ANCHOR,
+      },
+    });
+
+    await useChatStore.getState().confirmPendingRevert();
+
+    const s = useChatStore.getState();
+    const newKey = sessionKey("claude", "target-session", WS);
+    expect(s.drafts[newKey]).toBe("改一下这句话");
+    expect(s.composerAttachments[newKey]?.images).toEqual(["a.png", "b.png"]);
+  });
+
+  it("edit 模式下原消息没有图片时不写入空附件", async () => {
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      drafts: {},
+      composerAttachments: {},
+      forkingByKey: {},
+      pendingRevert: {
+        engine: "claude",
+        sessionId: SRC,
+        workspacePath: WS,
+        mode: "edit",
+        text: "没有图片的编辑",
+        images: [],
+        turnAnchor: TURN_ANCHOR,
+        forkAnchor: FORK_ANCHOR,
+      },
+    });
+
+    await useChatStore.getState().confirmPendingRevert();
+
+    const s = useChatStore.getState();
+    const newKey = sessionKey("claude", "target-session", WS);
+    expect(s.drafts[newKey]).toBe("没有图片的编辑");
+    expect(s.composerAttachments[newKey]).toBeUndefined();
+  });
+
+  it("Fork 失败时（result === null）不回填任何草稿，即使 mode 是 edit", async () => {
+    vi.mocked(ipc.forkSession).mockRejectedValueOnce(new Error("boom"));
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      drafts: {},
+      forkingByKey: {},
+      pendingRevert: {
+        engine: "claude",
+        sessionId: SRC,
+        workspacePath: WS,
+        mode: "edit",
+        text: "不该出现在任何草稿里",
+        images: [],
+        turnAnchor: TURN_ANCHOR,
+        forkAnchor: FORK_ANCHOR,
+      },
+    });
+
+    await useChatStore.getState().confirmPendingRevert();
+
+    const s = useChatStore.getState();
+    expect(s.pendingRevert).toBeNull();
+    for (const draft of Object.values(s.drafts)) {
+      expect(draft).not.toBe("不该出现在任何草稿里");
+    }
+  });
+
+  it("没有 pendingRevert 时调用 confirmPendingRevert 是安全的空操作", async () => {
+    useChatStore.setState({ pendingRevert: null });
+    vi.mocked(ipc.forkSession).mockClear();
+
+    await useChatStore.getState().confirmPendingRevert();
+
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+  });
+});
+
 describe("插件续接原生会话", () => {
   const target: SessionMeta = {
     engine: "claude", sessionId: "plugin-resume", workspacePath: WS,
@@ -1796,6 +2444,7 @@ describe("插件续接原生会话", () => {
   it("续接时模型、渠道和推理强度都沿用会话自己的，忽略本轮覆盖", async () => {
     useChatStore.setState({
       sessions: [{ ...target, model: "session-model", provider: "session-channel", effort: "low" }],
+      providerIds: { [target.engine]: ["session-channel"] },
     });
     vi.mocked(ipc.rememberSessionModel).mockClear();
 

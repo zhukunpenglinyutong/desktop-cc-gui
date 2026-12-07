@@ -15,7 +15,7 @@ import { isWeb, pickDirectories } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
 import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups } from "./store";
 import { claudeResumeCommand } from "./claude-resume-command";
-import { dismissCenterSurfaces } from "./center-surfaces";
+import { dismissCenterSurfaces, openSubagentWorkbench } from "./center-surfaces";
 import { focusComposerWhenVisible } from "./focus-composer";
 import { relativeTime } from "./time";
 import { useWorkspaceUIHooks, workspaceLabelSuffix } from "./workspace-ui-bridge";
@@ -456,6 +456,12 @@ export function useChatSidebar({
     useMissionStore.getState().openWorkbench();
     collapseSidebarOnMobile();
   }, [collapseSidebarOnMobile]);
+  // Sidebar 子智能体 nav entry（原生）：打开中心页签的实时泳道面板，其他
+  // 中心面（浏览器/文件/插件页/差异）暂时让位；数据留在 chat store。
+  const handleOpenSubagents = useCallback(() => {
+    openSubagentWorkbench();
+    collapseSidebarOnMobile();
+  }, [collapseSidebarOnMobile]);
   // Sidebar 插件 nav entry（原生）：打开插件中心中心页签（市场 + 已安装管理）。
   const handleOpenPlugins = useCallback(() => {
     dismissCenterSurfaces();
@@ -518,6 +524,7 @@ export function useChatSidebar({
     handleNewBrowser,
     handleOpenPlugins,
     handleOpenMission,
+    handleOpenSubagents,
     handleReorderWorkspaces,
     handleDropWorkspaceToSection,
     handleCreateGroup,

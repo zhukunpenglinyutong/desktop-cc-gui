@@ -1064,6 +1064,9 @@ impl TurnCore {
                 // workspace-scoped snapshot on its next fetch.
                 crate::slash_commands::record_advertised(&self.run_id, commands);
             }
+            EngineEvent::TaskControlReply { request_id, result } => {
+                self.registry.resolve_pending_rpc_reply(&self.run_id, &request_id, result);
+            }
             EngineEvent::BackgroundTasks { pending } => {
                 state.pending_background_tasks = pending;
             }
@@ -1142,6 +1145,9 @@ impl Drop for RunContext {
     fn drop(&mut self) {
         // Also runs when the reader is aborted during interrupt or shutdown.
         super::activity::end(&self.core.run_id);
+        if self.core.engine_id == "claude" {
+            self.core.registry.settle_pending_rpc_replies(&self.core.run_id);
+        }
         if self.core.engine_id == "claude" && self.core.sink.is_chat() {
             if let Ok(mut senders) = self.core.registry.5.lock() {
                 senders.remove(&self.core.run_id);

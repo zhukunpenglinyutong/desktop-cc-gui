@@ -5,6 +5,7 @@ import FileText from "lucide-react/dist/esm/icons/file-text";
 import GitBranch from "lucide-react/dist/esm/icons/git-branch";
 import Globe from "lucide-react/dist/esm/icons/globe";
 import LayoutGrid from "lucide-react/dist/esm/icons/layout-grid";
+import Bot from "lucide-react/dist/esm/icons/bot";
 import Network from "lucide-react/dist/esm/icons/network";
 import Sparkles from "lucide-react/dist/esm/icons/sparkles";
 import { BROWSER_TAB_PREFIX, useBrowserStore, type BrowserTab } from "@/features/browser/store";
@@ -12,6 +13,7 @@ import { browserTabLabel } from "@/features/browser/address";
 import { useBetaFeature } from "@/features/settings/beta-features";
 import { MISSION_WORKBENCH_TAB_KEY, useMissionStore } from "@/features/mission/store";
 import { PLUGIN_HUB_TAB_KEY, usePluginHubStore } from "@/features/plugins/hub/store";
+import { SUBAGENTS_WORKBENCH_TAB_KEY, useSubagentWorkbenchStore } from "@/features/subagents/store";
 import { centerTabRegistry, useRegistry } from "@ccgui/plugin-sdk";
 import type { LucideIcon } from "lucide-react";
 import { PLUGIN_TAB_PREFIX, usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
@@ -68,6 +70,8 @@ export interface UseChatTabsResult {
   missionActive: boolean;
   notesOpen: boolean;
   notesActive: boolean;
+  subagentsOpen: boolean;
+  subagentsActive: boolean;
   diffView: { workspacePath: string; target: DiffTarget } | null;
   closeDiff: () => void;
 }
@@ -152,6 +156,9 @@ export function useChatTabs({
   const notesOpen = useReleaseNotesTabStore((s) => s.open);
   const notesActive = useReleaseNotesTabStore((s) => s.active);
   const notesUnread = useReleaseNotesTabStore((s) => s.unreadVersion);
+  // 子智能体工作台中心页签（原生单实例，常驻开放，不走内测开关）。
+  const subagentsOpen = useSubagentWorkbenchStore((s) => s.open);
+  const subagentsActive = useSubagentWorkbenchStore((s) => s.active);
   // 内测入口关闭时对应的中心面整体隐藏（store 状态保留，重新开启即恢复）。
   const browserEntryEnabled = useBetaFeature("newBrowser");
   const missionEntryEnabled = useBetaFeature("missionWorkbench");
@@ -307,6 +314,22 @@ export function useChatTabs({
         : [],
     [visibleMissionOpen, t],
   );
+  // 子智能体工作台页签紧跟在任务工作台之后、版本更新说明之前。
+  const subagentsTabItems = useMemo(
+    () =>
+      subagentsOpen
+        ? [
+            {
+              key: SUBAGENTS_WORKBENCH_TAB_KEY,
+              label: t("subagents.title"),
+              title: t("subagents.title"),
+              icon: Bot as LucideIcon,
+              streaming: false,
+            },
+          ]
+        : [],
+    [subagentsOpen, t],
+  );
   // 版本更新说明页签排在最尾：它由更新检查自动弹出，不插到用户自己的页签中间。
   const notesTabItems = useMemo(
     () =>
@@ -333,6 +356,7 @@ export function useChatTabs({
       ...pluginTabItems,
       ...hubTabItems,
       ...missionTabItems,
+      ...subagentsTabItems,
       ...notesTabItems,
       ...(diffView
         ? [
@@ -346,7 +370,7 @@ export function useChatTabs({
           ]
         : []),
     ],
-    [sessionTabItems, fileTabItems, browserTabItems, pluginTabItems, hubTabItems, missionTabItems, notesTabItems, diffView],
+    [sessionTabItems, fileTabItems, browserTabItems, pluginTabItems, hubTabItems, missionTabItems, subagentsTabItems, notesTabItems, diffView],
   );
   const activeTabKey = activeCenterTabKey({
     diffView,
@@ -354,6 +378,7 @@ export function useChatTabs({
     activePluginTabId,
     hubActive,
     missionActive: visibleMissionActive,
+    subagentsActive,
     notesActive,
     activeFilePath,
     active,
@@ -420,6 +445,8 @@ export function useChatTabs({
     pluginHubActive: hubActive,
     missionOpen: visibleMissionOpen,
     missionActive: visibleMissionActive,
+    subagentsOpen,
+    subagentsActive,
     notesOpen,
     notesActive,
     diffView,
@@ -440,13 +467,14 @@ interface SessionTabItem {
 
 /** Tab-kind routing shared by select/close/reorder: keys carry a prefix so
  *  each kind lands in its own store. */
-type TabKind = "session" | "file" | "browser" | "plugin" | "hub" | "mission" | "notes";
+type TabKind = "session" | "file" | "browser" | "plugin" | "hub" | "mission" | "subagents" | "notes";
 
 function tabKindOf(key: string): TabKind {
   if (key.startsWith(BROWSER_TAB_PREFIX)) return "browser";
   if (key.startsWith(PLUGIN_TAB_PREFIX)) return "plugin";
   if (key === PLUGIN_HUB_TAB_KEY) return "hub";
   if (key === MISSION_WORKBENCH_TAB_KEY) return "mission";
+  if (key === SUBAGENTS_WORKBENCH_TAB_KEY) return "subagents";
   if (key === RELEASE_NOTES_TAB_KEY) return "notes";
   if (key.startsWith(FILE_TAB_PREFIX)) return "file";
   return "session";
@@ -463,6 +491,7 @@ function activeCenterTabKey({
   hubActive,
   missionActive,
   notesActive,
+  subagentsActive,
   activeFilePath,
   active,
 }: {
@@ -472,6 +501,7 @@ function activeCenterTabKey({
   hubActive: boolean;
   missionActive: boolean;
   notesActive: boolean;
+  subagentsActive: boolean;
   activeFilePath: string | null;
   active: ActiveSession | null;
 }): string | null {
@@ -480,6 +510,7 @@ function activeCenterTabKey({
   if (activePluginTabId) return PLUGIN_TAB_PREFIX + activePluginTabId;
   if (hubActive) return PLUGIN_HUB_TAB_KEY;
   if (missionActive) return MISSION_WORKBENCH_TAB_KEY;
+  if (subagentsActive) return SUBAGENTS_WORKBENCH_TAB_KEY;
   if (notesActive) return RELEASE_NOTES_TAB_KEY;
   if (activeFilePath) return FILE_TAB_PREFIX + activeFilePath;
   return active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : null;
@@ -570,6 +601,7 @@ function useChatTabHandlers({
         deactivateBrowserTab();
         deactivatePluginTab();
         useMissionStore.getState().deactivate();
+        useSubagentWorkbenchStore.getState().deactivate();
         useReleaseNotesTabStore.getState().deactivate();
         usePluginHubStore.getState().activate();
         return;
@@ -579,8 +611,19 @@ function useChatTabHandlers({
         deactivateBrowserTab();
         deactivatePluginTab();
         usePluginHubStore.getState().deactivate();
+        useSubagentWorkbenchStore.getState().deactivate();
         useReleaseNotesTabStore.getState().deactivate();
         useMissionStore.getState().activate();
+        return;
+      }
+      if (kind === "subagents") {
+        clearActiveFile();
+        deactivateBrowserTab();
+        deactivatePluginTab();
+        usePluginHubStore.getState().deactivate();
+        useMissionStore.getState().deactivate();
+        useReleaseNotesTabStore.getState().deactivate();
+        useSubagentWorkbenchStore.getState().activate();
         return;
       }
       if (kind === "notes") {
@@ -589,10 +632,12 @@ function useChatTabHandlers({
         deactivatePluginTab();
         usePluginHubStore.getState().deactivate();
         useMissionStore.getState().deactivate();
+        useSubagentWorkbenchStore.getState().deactivate();
         useReleaseNotesTabStore.getState().activate();
         return;
       }
       useMissionStore.getState().deactivate();
+      useSubagentWorkbenchStore.getState().deactivate();
       usePluginHubStore.getState().deactivate();
       useReleaseNotesTabStore.getState().deactivate();
       if (kind === "browser") {
@@ -633,6 +678,10 @@ function useChatTabHandlers({
         useMissionStore.getState().close();
         return;
       }
+      if (kind === "subagents") {
+        useSubagentWorkbenchStore.getState().close();
+        return;
+      }
       if (kind === "notes") {
         useReleaseNotesTabStore.getState().close();
         return;
@@ -664,8 +713,8 @@ function useChatTabHandlers({
       if (draggedKey === DIFF_TAB_KEY || targetKey === DIFF_TAB_KEY) return;
       const kind = tabKindOf(draggedKey);
       if (kind !== tabKindOf(targetKey)) return;
-      // 任务工作台、插件中心与版本更新说明是单实例页签，不参与拖拽排序。
-      if (kind === "mission" || kind === "hub" || kind === "notes") return;
+      // 任务工作台、子智能体工作台、插件中心与版本更新说明是单实例页签，不参与拖拽排序。
+      if (kind === "mission" || kind === "subagents" || kind === "hub" || kind === "notes") return;
       if (kind === "browser") {
         const draggedId = draggedKey.slice(BROWSER_TAB_PREFIX.length);
         const targetId = targetKey.slice(BROWSER_TAB_PREFIX.length);
@@ -709,6 +758,7 @@ function useChatTabHandlers({
       const keysSet = new Set(keysToClose);
       if (keysSet.has(DIFF_TAB_KEY)) closeDiff();
       if (keysSet.has(MISSION_WORKBENCH_TAB_KEY)) useMissionStore.getState().close();
+      if (keysSet.has(SUBAGENTS_WORKBENCH_TAB_KEY)) useSubagentWorkbenchStore.getState().close();
       if (keysSet.has(PLUGIN_HUB_TAB_KEY)) usePluginHubStore.getState().close();
       if (keysSet.has(RELEASE_NOTES_TAB_KEY)) useReleaseNotesTabStore.getState().close();
       for (const item of sessionTabItems) {

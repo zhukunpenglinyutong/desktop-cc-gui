@@ -12,7 +12,7 @@ export interface ActiveSession {
   /** null => not yet created (first message not sent) */
   sessionId: string | null;
   workspacePath: string;
-  /** Per-tab model override; undefined => follow the engine's global default. */
+  /** Per-tab model override. Undefined inherits; "" uses the channel default. */
   model?: string;
   /** Per-tab effort override; undefined => follow the engine's global default. */
   effort?: EffortLevel;

@@ -1,5 +1,6 @@
 import { ipc, type Message } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
+import { normalizeWindowsFileMentions } from "@/components/application/ai-chat/file-tags";
 import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
 import {
@@ -17,7 +18,6 @@ import {
   patchSession,
   resolveSessionModel,
   resolveSessionEffort,
-  resolveSessionProvider,
   routeRun,
   rememberSettledRun,
   runRouting,
@@ -67,6 +67,7 @@ import { engineSupportsMemory } from "@/features/bots/memory";
 import { botById } from "@/features/bots/bot-store";
 import { assembleBotPrompt, builtInBotShell } from "@/features/bots/bot-prompt";
 import { appendCommittedRows } from "./session-utils";
+import { MAX_SEND_IMAGES, promptFits, REWIND_CONTEXT_ID } from "./rewind-context";
 import {
   prepareSessionContributions,
   sessionContributionScope,
@@ -86,7 +87,8 @@ import {
   runBeforeSwitch,
 } from "@/features/plugins/runtime/hooks";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionSelection } from "./selection";
+import { bindTurnSnapshot, captureBeforeTurn, discardTurnSnapshot } from "../turn-snapshots";
+import { sessionProvider, sessionSelection } from "./selection";
 import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
 import type {
@@ -175,6 +177,8 @@ export function createMessagingActions(
     options?: SendOptions,
   ) {
     if (!prompt.trim() && images.length === 0) return;
+    // Use the same spelling in the optimistic row, file snapshot and CLI transcript.
+    prompt = normalizeWindowsFileMentions(prompt);
     // A pinned bot's assembled prompt rides along as a tail block the
     // transcript keeps (the bubble strips it back out for display). Slash
     // prompts ("/compact") never get it, and a re-sent committed message
@@ -233,6 +237,17 @@ export function createMessagingActions(
     }
     const engine = tab.engine;
     const key = sessionKey(engine, tab.sessionId, tab.workspacePath);
+    if (get().forkingByKey[key]) return;
+    images = [...new Set(images)];
+    const sizeError = !promptFits(prompt) ? "chat.promptTooLarge"
+      : images.length > MAX_SEND_IMAGES ? "chat.sendImagesTooLarge" : null;
+    if (sizeError) {
+      const error = i18n.t(sizeError);
+      patchSession(set, key, { error });
+      if (options?.onStarted) throw new Error(error);
+      return;
+    }
+    const continuation = tab.sessionId === null ? get().bySession[key]?.continuation : undefined;
     if (options?.onStarted && tab.sessionId && (get().streamingByKey[key] || get().bySession[key]?.loading)) {
       throw new Error("session_busy: the session is already running or loading");
     }
@@ -284,21 +299,7 @@ export function createMessagingActions(
         rememberEffortForRun(key, effort);
       }
     }
-    const provider =
-      resolveSessionProvider(
-        tab,
-        get().bySession[key],
-        get().providers[engine],
-      ) ?? null;
-    if (provider) {
-      if (tab.sessionId) {
-        void ipc
-          .rememberSessionProvider?.(engine, tab.sessionId, provider)
-          ?.catch(() => {});
-      } else {
-        rememberProviderForRun(key, provider);
-      }
-    }
+    let provider = sessionProvider(get(), tab) ?? null;
     // Optimistic user message.
     const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
     const hookRunId = newId();
@@ -406,6 +407,11 @@ export function createMessagingActions(
       void ipc.computerUseSetActive?.(true)?.catch(() => {});
     }
     try {
+      await captureBeforeTurn(engine, tab.sessionId, tab.workspacePath, prompt, requestedRunId);
+      if (pendingSend.cancelled) {
+        discardTurnSnapshot(requestedRunId);
+        return;
+      }
       // Read-only launch observation, after the lifecycle registration so a
       // fast engine's events cannot precede it, and before the send so the
       // hook sees the turn start rather than its result. Same turnId as
@@ -418,13 +424,32 @@ export function createMessagingActions(
         workspace,
         occurredAt: new Date().toISOString(),
       });
+      // A channel can be deleted while a before-turn hook or snapshot is in flight.
+      const launchProvider = sessionProvider(get(), tab) ?? null;
+      if (launchProvider !== provider) {
+        provider = launchProvider;
+        patchSession(set, key, { activeProvider: provider });
+      }
+      if (tab.sessionId) {
+        if (provider) void ipc.rememberSessionProvider?.(engine, tab.sessionId, provider)?.catch(() => {});
+      } else {
+        rememberProviderForRun(key, provider);
+      }
       const result = await ipc.sendMessage({
         runId: requestedRunId,
         engine,
         workspacePath: tab.workspacePath,
         sessionId: tab.sessionId,
         prompt,
-        promptContributions,
+        promptContributions: continuation
+          ? [...promptContributions, {
+            id: REWIND_CONTEXT_ID,
+            content: continuation,
+            placement: "request-tail",
+            visibility: "internal",
+            persistence: "turn",
+          }]
+          : promptContributions,
         nativeCompact: options?.nativeCompact === true,
         imagePaths: images.length ? images : null,
         model,
@@ -452,6 +477,7 @@ export function createMessagingActions(
       settleLaunch(result.sessionId ?? tab.sessionId);
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
+        bindTurnSnapshot(requestedRunId, result.runId);
         runRouting.delete(requestedRunId);
         untrackRun(requestedRunId);
       }
@@ -465,6 +491,12 @@ export function createMessagingActions(
         (candidate) => get().bySession[candidate]?.settledRunIds?.includes(result.runId),
       );
       const settled = knownKey && get().bySession[knownKey]?.settledRunIds?.includes(result.runId);
+      if (continuation && (result.sessionId || (knownKey && !knownKey.startsWith("new:")))) {
+        const continuationKey = knownKey ?? key;
+        if (get().bySession[continuationKey]?.continuation === continuation) {
+          patchSession(set, continuationKey, { continuation: undefined });
+        }
+      }
       // A turn that settled while invoke was pending still needs the adoption
       // when its session announcement never arrived (an older backend, or a
       // done that carried the id silently): without it the tab stays pending
@@ -508,7 +540,7 @@ export function createMessagingActions(
         set((s) => {
           const bySession = { ...s.bySession };
           if (bySession[key]) {
-            bySession[newKey] = bySession[key];
+            bySession[newKey] = continuation ? { ...bySession[key], continuation: undefined } : bySession[key];
             if (newKey !== key) delete bySession[key];
           }
           // Stamp only the tab that owns this run; blanketing every pending
@@ -525,7 +557,7 @@ export function createMessagingActions(
                 return t;
               }
               stamped = true;
-              return { ...t, sessionId: result.sessionId, effort: undefined };
+              return { ...t, sessionId: result.sessionId, effort: undefined, provider: undefined };
             }),
           );
           // Only the active tab adopts the native id on `active`; a
@@ -535,7 +567,7 @@ export function createMessagingActions(
             s.active.engine === engine &&
             s.active.sessionId === null &&
             s.active.workspacePath === tab.workspacePath
-              ? { ...s.active, sessionId: result.sessionId, effort: undefined }
+              ? { ...s.active, sessionId: result.sessionId, effort: undefined, provider: undefined }
               : s.active;
           // The draft typed while the CLI was starting follows the tab to the
           // native key: the composer reads the native key afterwards, so a
@@ -638,6 +670,7 @@ export function createMessagingActions(
         await ipc.interruptSession(result.runId).catch(() => false);
       }
     } catch (error) {
+      discardTurnSnapshot(requestedRunId);
       finishRunLifecycle(hookRunId, "failed", String(error));
       settleLaunch();
       const failedKey = runRouting.get(requestedRunId) ?? key;
@@ -650,8 +683,10 @@ export function createMessagingActions(
       set((s) => ({
         streamingByKey: setStreamingFlag(s.streamingByKey, failedKey, false),
       }));
+      const reason = errorText(error);
       patchSession(set, failedKey, {
-        error: String(error),
+        error: reason === "send_prompt_too_large" ? i18n.t("chat.promptTooLarge")
+          : reason === "send_images_too_large" ? i18n.t("chat.sendImagesTooLarge") : String(error),
         streaming: false,
         turnStartedAt: null,
       });
@@ -745,6 +780,7 @@ export function createMessagingActions(
   }
 
   function settleInterruptedRun(key: string, runId: string) {
+    discardTurnSnapshot(runId);
     finishRunLifecycle(runId, "cancelled");
     patchSession(set, key, {
       settledRunIds: rememberSettledRun(get().bySession[key], runId),

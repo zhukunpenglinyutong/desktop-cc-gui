@@ -38,7 +38,7 @@ export function useComposerFileDrop({
     disabledRef.current = disabled;
     pathsRef.current = onDropPaths;
     filesRef.current = onDropFiles;
-  });
+  }, [disabled, onDropPaths, onDropFiles]);
 
   useEffect(() => {
     if (disabled || isWeb) return;

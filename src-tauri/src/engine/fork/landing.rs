@@ -797,7 +797,13 @@ fn inherit_session_memory(
         }
     }
     if let Some(provider) = present(&source.provider) {
-        if let Err(e) = db.remember_session_provider(engine, target_session_id, &provider, now) {
+        let inherited = crate::config::configured_provider_id(engine, &provider).and_then(|valid| {
+            if let Some(id) = valid {
+                db.remember_session_provider(engine, target_session_id, &id, now)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = inherited {
             degraded.push("provider".into());
             eprintln!("[fork] 分支 {target_session_id} 未能继承供应商（{e}）");
         }

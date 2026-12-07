@@ -26,6 +26,10 @@ export type SplitDragPayload =
   | { kind: "session"; session: ActiveSession; label: string }
   | { kind: "pane"; paneId: string; label: string };
 
+/** The receiving composer resolves the transcript and inserts its reference. */
+export const SESSION_DROP_TO_COMPOSER_EVENT = "ccgui:session-drop-to-composer";
+export type SessionDropToComposerDetail = { session: ActiveSession; label: string };
+
 /** 发起拖拽只需要这几个字段：页签条的指针拖拽是原生 PointerEvent，
  *  行/标题栏给的是 React 合成事件，两者都满足。 */
 export interface SplitDragStartEvent {
@@ -47,6 +51,7 @@ interface SplitDragContextValue {
   target: SplitDropTarget | null;
   /** 拖动中的载荷（提示层文案、测试断言用），未拖动时为 null。 */
   payload: SplitDragPayload | null;
+  composerTarget: HTMLElement | null;
   startDrag: (payload: SplitDragPayload, event: SplitDragStartEvent) => void;
   /** 分隔条拖动中：布局过渡要关掉，否则跟手会滞后。 */
   setResizing: (resizing: boolean) => void;
@@ -57,9 +62,14 @@ const SplitDragContext = createContext<SplitDragContextValue | null>(null);
 
 const DRAG_THRESHOLD = 4;
 
+function composerTargetAt(x: number, y: number) {
+  return document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-composer-session-drop]") ?? null;
+}
+
 export function SplitDragProvider({ children }: { children: ReactNode }) {
   const [target, setTarget] = useState<SplitDropTarget | null>(null);
   const [payload, setPayload] = useState<SplitDragPayload | null>(null);
+  const [composerTarget, setComposerTarget] = useState<HTMLElement | null>(null);
   const [resizing, setResizing] = useState(false);
   const pendingRef = useRef<{
     payload: SplitDragPayload;
@@ -93,7 +103,11 @@ export function SplitDragProvider({ children }: { children: ReactNode }) {
         document.body.style.userSelect = "none";
         document.body.style.cursor = "grabbing";
       }
-      const next = dropTargetAt(event.clientX, event.clientY);
+      const composer = pending.payload.kind === "session" && pending.payload.session.sessionId
+        ? composerTargetAt(event.clientX, event.clientY)
+        : null;
+      setComposerTarget(composer);
+      const next = composer ? null : dropTargetAt(event.clientX, event.clientY);
       setTarget((prev) =>
         prev?.paneId === next?.paneId &&
         prev?.zone === next?.zone &&
@@ -110,6 +124,7 @@ export function SplitDragProvider({ children }: { children: ReactNode }) {
       pendingRef.current = null;
       setPayload(null);
       setTarget(null);
+      setComposerTarget(null);
       if (pending?.dragging) {
         document.body.style.userSelect = "";
         document.body.style.cursor = "";
@@ -122,6 +137,21 @@ export function SplitDragProvider({ children }: { children: ReactNode }) {
         setTimeout(() => window.removeEventListener("click", suppress, true), 0);
       }
       if (!dropped || !pending?.dragging) return;
+      // 输入框是会话行拖拽的另一个合法落点（跟格子中心的"替换会话"是
+      // 两件不同的事）：先查这个，查到就在这里结束——不能落到下面的
+      // dropTargetAt 分支，否则输入框恰好叠在某个格子中心时，会被当成
+      // "替换这个格子的会话"，把用户正在看的对话换掉。
+      if (pending.payload.kind === "session" && pending.payload.session.sessionId) {
+        const composerEl = composerTargetAt(event.clientX, event.clientY);
+        if (composerEl) {
+          composerEl.dispatchEvent(
+            new CustomEvent<SessionDropToComposerDetail>(SESSION_DROP_TO_COMPOSER_EVENT, {
+              detail: { session: pending.payload.session, label: pending.payload.label },
+            }),
+          );
+          return;
+        }
+      }
       const drop = dropTargetAt(event.clientX, event.clientY);
       if (!drop) return;
       const store = useSplitStore.getState();
@@ -140,12 +170,16 @@ export function SplitDragProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
+      if (pendingRef.current?.dragging) {
+        document.body.style.userSelect = "";
+        document.body.style.cursor = "";
+      }
     };
   }, []);
 
   const value = useMemo<SplitDragContextValue>(
-    () => ({ target, payload, startDrag, setResizing, resizing }),
-    [target, payload, startDrag, resizing],
+    () => ({ target, payload, composerTarget, startDrag, setResizing, resizing }),
+    [target, payload, composerTarget, startDrag, resizing],
   );
 
   return (

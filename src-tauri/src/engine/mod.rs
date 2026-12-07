@@ -43,12 +43,15 @@ pub mod pi_family;
 pub mod pi_family_auth;
 mod pi_family_env;
 pub mod plan_review;
+mod prompt;
 pub mod qoder;
 mod qoder_session;
 mod reader;
 mod registry;
 pub mod resolve;
 mod shell_env;
+/// 每轮文件快照：撤回 / 编辑功能的后盾，见模块文档。
+pub mod snapshot;
 pub mod wsl_transport;
 
 pub(crate) use resolve::command_for_binary;
@@ -73,7 +76,9 @@ pub(crate) use reader::{
 };
 
 use crate::event_sink;
-use serde::{Deserialize, Serialize};
+use prompt::effective_prompt;
+pub use prompt::{PromptContribution, PromptPlacement};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -91,46 +96,39 @@ pub(crate) fn hide_console(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PromptPlacement {
-    SystemTail,
-    RequestTail,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PromptContribution {
-    pub id: String,
-    pub content: String,
-    pub placement: PromptPlacement,
-    pub visibility: String,
-    pub persistence: String,
-}
-
-fn effective_prompt(prompt: &str, contributions: Vec<PromptContribution>) -> String {
-    let mut effective = prompt.to_string();
-    for (placement, label) in [
-        (PromptPlacement::SystemTail, "system-tail"),
-        (PromptPlacement::RequestTail, "request-tail"),
-    ] {
-        for contribution in contributions.iter().filter(|contribution| {
-            matches!(
-                (&contribution.placement, &placement),
-                (PromptPlacement::SystemTail, PromptPlacement::SystemTail)
-                    | (PromptPlacement::RequestTail, PromptPlacement::RequestTail)
-            )
-        }) {
-            if contribution.visibility != "internal" || contribution.content.trim().is_empty() {
-                continue;
-            }
-            effective.push_str("\n\n[CCGUI internal ");
-            effective.push_str(label);
-            effective.push_str("]\n");
-            effective.push_str(&contribution.content);
-        }
+/// Leave room for shell wrappers and launch flags on Windows. CLI transports
+/// that pass the prompt in argv can point at the same local reference format
+/// used by the composer when the historical context would overflow argv.
+#[cfg(windows)]
+fn fit_rewind_context_in_argv(
+    engine: &str,
+    prompt: &str,
+    contributions: &mut [PromptContribution],
+    app_home: impl FnOnce() -> PathBuf,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    if !matches!(engine, "kimi" | "grok" | "agy" | "minimax") {
+        return Ok(());
     }
-    effective
+    let units = prompt.encode_utf16().count()
+        + contributions.iter().map(|part| part.content.encode_utf16().count()).sum::<usize>();
+    if units < 6_000 {
+        return Ok(());
+    }
+    if let Some(context) = contributions
+        .iter_mut()
+        .find(|part| part.id == prompt::REWIND_CONTEXT_ID)
+    {
+        let identity = format!("rewind\0{}", context.content);
+        let path = crate::history::reader::write_session_reference(&app_home(), &identity, |output| {
+            output.write_all(context.content.as_bytes()).map_err(|error| error.to_string())
+        })?;
+        context.content = format!(
+            "Resume the conversation before this message. Read the historical context at the local path below, then answer the new user message above.\n{}",
+            path.display(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -617,8 +615,8 @@ fn prepare_launch(
             return Err("tool-less runs cannot carry tools, computer use or memory".into());
         }
     }
-    let provider_id = provider_id.filter(|s| !s.trim().is_empty());
-    let provider = crate::config::resolve_provider(engine, provider_id.as_deref())?;
+    let (provider_id, provider) =
+        crate::config::resolve_launch_provider(engine, provider_id.as_deref())?;
     let channel_env = provider
         .as_ref()
         .map(|p| crate::provider_files::channel_env(engine, p))
@@ -661,7 +659,7 @@ fn prepare_launch(
             .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
             .take(32)
             .collect(),
-        provider_id,
+        provider_id: Some(provider_id),
         // Only honored by engines that can actually mount the driver.
         computer_use: computer_use.filter(|on| *on && engine_impl.supports_computer_use()),
         // Same rule for the memory tool: a bot id is only useful to an engine
@@ -1013,21 +1011,42 @@ async fn send_message_inner_with_sink(
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
 ) -> Result<SendResult, String> {
+    prompt::validate_visible_prompt(&prompt)?;
+    let prompt_contributions = prompt::bound_contributions(prompt_contributions);
     // A claude process may still be alive for a background task's follow-up
     // turn on this very session. A new process would stop that task, so the
     // prompt goes into the live one instead and its events keep their run id.
     // Chat sends only: plugin and mission turns report on their own event
     // streams, and the idle process reports on the chat one. Computer-use
     // sends must launch fresh — the driver is mounted via launch flags.
-    if engine == "claude" && Arc::ptr_eq(&sink, &state.sink) && computer_use != Some(true) {
+    if engine == "claude"
+        && Arc::ptr_eq(&sink, &state.sink)
+        && computer_use != Some(true)
+        && session_id.as_deref().is_some_and(|id| state.processes.has_awaiting_followup(id))
+    {
         let workspace = PathBuf::from(&workspace_path);
-        let images = image_paths.clone().unwrap_or_default();
+        let mut images = image_paths.clone().unwrap_or_default();
+        if !images.is_empty() {
+            let db = Arc::clone(&state.db);
+            let path = workspace_path.clone();
+            images = tauri::async_runtime::spawn_blocking(move || {
+                if wsl_transport::transport_for_workspace(&db, &path).is_some() {
+                    return Ok(images);
+                }
+                images::prepare_turn_images(&images, Path::new(&path), &images::pasted_images_dir())
+            })
+            .await
+            .map_err(|error| format!("prepare attachments task failed: {error}"))??;
+        }
         let effective = effective_prompt(&prompt, prompt_contributions.clone());
         let prefs = registry::FollowupPrefs {
             model: model.clone(),
             effort: effort.clone(),
             permission: permission.clone(),
-            provider_id: provider_id.clone(),
+            provider_id: Some(crate::config::selected_provider_id(
+                &engine,
+                provider_id.as_deref(),
+            )?),
             memory_bot: memory_bot.clone(),
             allowed_tools: allowed_tools.clone(),
             // Only non-computer-use sends reach this branch.
@@ -1295,6 +1314,26 @@ async fn send_reserved(
     let (wsl_tp, mut launch, child_search_path) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
+            let image_paths = match image_paths {
+                Some(paths) if !paths.is_empty() && wsl_tp.is_none() => {
+                    Some(images::prepare_turn_images(
+                        &paths,
+                        Path::new(&workspace_for_launch),
+                        &images::pasted_images_dir(),
+                    )?)
+                }
+                paths => paths,
+            };
+            #[cfg(windows)]
+            let prompt_contributions = {
+                let mut contributions = prompt_contributions;
+                if wsl_tp.is_none() && session_id.is_none() {
+                    fit_rewind_context_in_argv(
+                        &engine_for_launch, &prompt, &mut contributions, crate::paths::app_home,
+                    )?;
+                }
+                contributions
+            };
             // Every user-granted directory rides along as a launch argument, so
             // a grant approved mid-conversation takes effect on the next send
             // (each send is a fresh process). Tool-less runs have no file tool
@@ -1822,6 +1861,34 @@ pub async fn interrupt_session(
     crate::mcp_server::note_interrupted(&app, &session_id);
     interrupt_run(state, session_id).await
 }
+/// Send a typed request to the exact Claude process that reported this task.
+#[tauri::command]
+pub async fn control_claude_task(
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+    task_id: String,
+    stop: bool,
+) -> Result<Value, String> {
+    let registry = &state.processes;
+    let entry = registry.get(&session_id)
+        .filter(|entry| activity::owns_claude_task(&entry.run_id, &task_id))
+        .ok_or("The CLI task has ended")?;
+    let id = format!("ccgui-task-{}", uuid::Uuid::new_v4());
+    let response = registry.register_pending_rpc_reply(&entry.run_id, &id)?;
+    let subtype = if stop { "stop_task" } else { "get_task_output" };
+    let line = serde_json::json!({
+        "type": "control_request",
+        "request_id": id,
+        "request": { "subtype": subtype, "task_id": task_id },
+    }).to_string();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        registry.write_line(&entry.run_id, line).await?;
+        response.await.map_err(|_| "The CLI stopped accepting task requests".to_string())?
+    }).await.unwrap_or_else(|_| Err("The CLI task did not respond".into()));
+    registry.remove_pending_rpc_reply(&entry.run_id, &id);
+    result
+}
+
 /// Which of `run_ids` the host still runs. The frontend's orphan sweep asks
 /// before settling a run that went silent: a long command or a question
 /// waiting on the user emits nothing, and silence alone is not a dead run.
@@ -2349,6 +2416,17 @@ fn frame_to_line(frame: &Value) -> String {
 #[cfg(test)]
 mod prompt_contribution_tests {
     use super::*;
+
+    #[test]
+    fn windows_session_file_mentions_reach_every_launch_transport_in_native_form() {
+        let prompt = r#"Read @/C:/Users/cli/sessions/rollout-1.jsonl and @"/D:/User Data/sessions/a.jsonl"; unix @/tmp/log.jsonl"#;
+        let normalized = effective_prompt(prompt, Vec::new());
+        assert_eq!(
+            normalized,
+            r#"Read @C:/Users/cli/sessions/rollout-1.jsonl and @"D:/User Data/sessions/a.jsonl"; unix @/tmp/log.jsonl"#,
+        );
+        assert_eq!(effective_prompt(&normalized, Vec::new()), normalized);
+    }
 
     #[test]
     fn internal_contributions_append_after_the_visible_prompt_in_stable_order() {
