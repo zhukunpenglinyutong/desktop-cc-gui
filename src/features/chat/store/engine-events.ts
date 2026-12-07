@@ -78,6 +78,7 @@ import { normalizeEngineEvent, type EngineTerminalFact } from "../normalized-run
 import { workspaceMetadata } from "./lifecycle";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
+import { appendCommittedRows } from "./session-utils";
 import type { AfterTurnEvent, InternalMessageCapture, WorkspaceMetadata } from "@ccgui/plugin-sdk";
 import { migrateSelectedBot } from "@/features/bots/selected-bot";
 interface RunLifecycle {
@@ -2153,6 +2154,36 @@ function adoptObservedRun(
   }
 }
 
+function onRemotePrompt(event: ChatEngineEvent, key: string, deps: EngineEventDeps): void {
+  const { remoteRequestId, remotePrompt, sessionId, workspacePath } = event;
+  if (!remoteRequestId || !remotePrompt || !sessionId || !workspacePath || knownRunIds.has(remoteRequestId)) return;
+  rememberRunId(remoteRequestId);
+  if (remoteRequestId !== event.runId && settledRuns.has(event.runId)) {
+    reopenSettledRun(event, deps);
+  }
+  const state = deps.get();
+  const current = state.bySession[key] ?? EMPTY_SESSION;
+  const alreadyLoaded = current.messages.some((message) =>
+    message.role === "user" && message.text === remotePrompt.text && Date.parse(message.ts ?? "") >= remotePrompt.ts,
+  );
+  if (!alreadyLoaded) {
+    appendCommittedRows(deps.set, key, [{
+      role: "user",
+      text: remotePrompt.text,
+      ts: new Date(remotePrompt.ts).toISOString(),
+      images: remotePrompt.images?.length ? remotePrompt.images : undefined,
+    }], {
+      error: null,
+      interrupted: false,
+      turnStartedAt: remotePrompt.ts,
+    });
+  }
+  if (!state.sessions.some((session) => session.sessionId === sessionId && session.engine === event.engine) &&
+      !state.archivedSessionKeys[key]) {
+    deps.upsertSessionMeta(optimisticMeta(event.engine, sessionId, workspacePath, firstLineTitle(remotePrompt.text)));
+  }
+}
+
 // Retain terminal run identities after routing is removed. A delayed retry
 // can otherwise fall back to sessionId and masquerade as a new observed run.
 // Bound this history; real new turns always carry a fresh runId.
@@ -2195,10 +2226,18 @@ export function handleEngineEvents(
       stopping.push(event);
       continue;
     }
+    const remoteObserver = event.remoteRequestId !== undefined &&
+      !runLifecycles.has(event.remoteRequestId) && !runLifecycles.has(event.runId);
+    const remoteKey = remoteObserver && event.sessionId
+      ? sessionKey(event.engine, event.sessionId, event.workspacePath ?? "")
+      : undefined;
+    if (remoteObserver && !remoteKey) continue;
     if (event.kind === "turn_resumed") {
       reopenSettledRun(event, deps);
+      if (remoteKey) onRemotePrompt(event, remoteKey, deps);
       continue;
     }
+    if (remoteKey) onRemotePrompt(event, remoteKey, deps);
     const settled = settledRuns.get(event.runId);
     // Plans outlive their run's terminal event: expire_parked_plans settles
     // parked approvals after done/error at teardown (either order for a
@@ -2231,7 +2270,7 @@ export function handleEngineEvents(
     // A fast engine's events can land before the send returns its run id:
     // adopt the pre-registered lifecycle (and route the run) so no session,
     // runtime, or afterTurn event is dropped.
-    if (bindUnboundRun(event)) {
+    if (!remoteObserver && bindUnboundRun(event)) {
       const lifecycle = runLifecycles.get(event.runId);
       if (lifecycle) {
         void reapOrphanedRuns(
@@ -2253,7 +2292,7 @@ export function handleEngineEvents(
       replayBufferedEngineEvents(event.runId, deps);
     }
     const state = deps.get();
-    let key = runRouting.get(event.runId) ?? Object.keys(state.bySession).find(
+    let key = remoteKey ?? runRouting.get(event.runId) ?? Object.keys(state.bySession).find(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     );
     if (key) touchRun(event.runId);
@@ -2281,7 +2320,7 @@ export function handleEngineEvents(
       // Every turn funnels through here: drop the computer-use global
       // Esc-to-stop so a system-wide hotkey never outlives its run. Arming
       // is per computer-use send (messaging.ts); the call is idempotent.
-      void ipc.computerUseSetActive?.(false)?.catch(() => {});
+      if (!remoteObserver) void ipc.computerUseSetActive?.(false)?.catch(() => {});
     }
     if (!isPlanEvent && !isToolPermissionDecision &&
       state.bySession[key]?.settledRunIds?.includes(event.runId)) {
@@ -2332,7 +2371,7 @@ export function handleEngineEvents(
         }
         break;
       case "session":
-        onSession(event, key, deps);
+        if (!remoteObserver) onSession(event, key, deps);
         break;
       case "usage":
         onUsage(event, key, deps);

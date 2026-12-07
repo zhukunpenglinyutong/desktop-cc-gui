@@ -846,6 +846,7 @@ pub(crate) async fn plugin_agent_send(
         None,
         allowed_tools,
         false,
+        false,
     )
     .await
 }
@@ -909,6 +910,7 @@ pub(crate) async fn mission_agent_send(
         None,
         allowed_tools,
         false,
+        false,
     )
     .await
 }
@@ -947,6 +949,7 @@ pub(crate) async fn translate_text_send(
         None,
         None,
         true,
+        false,
     )
     .await
 }
@@ -988,6 +991,49 @@ pub async fn send_message_inner(
         memory_bot,
         None,
         false,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_remote_message(
+    state: &crate::AppState,
+    engine: String,
+    workspace_path: String,
+    session_id: Option<String>,
+    prompt: String,
+    prompt_contributions: Vec<PromptContribution>,
+    native_compact: Option<bool>,
+    image_paths: Option<Vec<String>>,
+    model: Option<String>,
+    effort: Option<String>,
+    permission: Option<String>,
+    provider_id: Option<String>,
+    run_id: Option<String>,
+    computer_use: Option<bool>,
+    memory_bot: Option<String>,
+) -> Result<SendResult, String> {
+    send_message_inner_with_sink(
+        state,
+        Arc::clone(&state.sink),
+        engine,
+        workspace_path,
+        session_id,
+        prompt,
+        prompt_contributions,
+        native_compact,
+        image_paths,
+        model,
+        effort,
+        permission,
+        provider_id,
+        run_id,
+        computer_use,
+        memory_bot,
+        None,
+        false,
+        true,
     )
     .await
 }
@@ -1012,7 +1058,20 @@ async fn send_message_inner_with_sink(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    observe_remote_input: bool,
 ) -> Result<SendResult, String> {
+    let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if run_id.is_empty()
+        || run_id.len() > 128
+        || !run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err("invalid run id".into());
+    }
+    let remote_input = observe_remote_input.then(|| registry::RemoteTurnInput::new(
+        &run_id, &workspace_path, session_id.as_deref(), &prompt, image_paths.as_deref(),
+    ));
     // A claude process may still be alive for a background task's follow-up
     // turn on this very session. A new process would stop that task, so the
     // prompt goes into the live one instead and its events keep their run id.
@@ -1037,6 +1096,7 @@ async fn send_message_inner_with_sink(
             &state.processes,
             session_id.as_deref(),
             &prefs,
+            remote_input.as_ref(),
             || images::claude_stdin_message(&effective, &images, &workspace),
         )
         .await?
@@ -1047,16 +1107,10 @@ async fn send_message_inner_with_sink(
             });
         }
     }
-    let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    if run_id.is_empty()
-        || run_id.len() > 128
-        || !run_id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-    {
-        return Err("invalid run id".into());
-    }
     let (killed, reader_abort) = reserve_chat_run(&state, session_id.as_deref(), &run_id)?;
+    if let Some(input) = remote_input {
+        state.processes.track_remote_turn(&run_id, input);
+    }
     let reserved = run_id.clone();
     let result = send_reserved(
         state,
@@ -1082,6 +1136,7 @@ async fn send_message_inner_with_sink(
     )
     .await;
     if result.is_err() {
+        state.processes.take_remote_turn(&reserved);
         state.processes.remove_reservation(&reserved);
     }
     result
@@ -1234,6 +1289,7 @@ async fn deliver_to_idle_followup(
     registry: &Arc<ProcessRegistry>,
     session_id: Option<&str>,
     prefs: &registry::FollowupPrefs,
+    remote_input: Option<&registry::RemoteTurnInput>,
     message: impl FnOnce() -> Result<String, String>,
 ) -> Result<Option<String>, String> {
     let Some(awaiting) = session_id.and_then(|id| registry.take_awaiting_followup(id)) else {
@@ -1252,8 +1308,16 @@ async fn deliver_to_idle_followup(
         return Ok(None);
     }
     let line = message()?;
+    if let Some(input) = remote_input {
+        let mut input = input.clone();
+        input.wait_for_resume = true;
+        registry.track_remote_turn(&idle_run, input);
+    }
     if registry.write_line(&idle_run, line).await.is_ok() {
         return Ok(Some(idle_run));
+    }
+    if remote_input.is_some() {
+        registry.take_remote_turn(&idle_run);
     }
     kill_idle(registry, &idle_run).await;
     Ok(None)
@@ -3689,7 +3753,7 @@ mod retry_lifecycle_tests {
         let mut child = idle_followup_child(&registry, "idle-run", "s-1").await;
 
         let delivered =
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), || {
+            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), None, || {
                 Ok("{\"type\":\"user\"}".to_string())
             })
             .await
@@ -3723,13 +3787,13 @@ mod retry_lifecycle_tests {
         let registry = Arc::new(ProcessRegistry::default());
         let make = || Ok("{}".to_string());
         assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), make)
+            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), None, make)
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
-            deliver_to_idle_followup(&registry, None, &test_followup_prefs(), make)
+            deliver_to_idle_followup(&registry, None, &test_followup_prefs(), None, make)
                 .await
                 .unwrap(),
             None
@@ -3744,7 +3808,7 @@ mod retry_lifecycle_tests {
             .await
             .take();
         assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-2"), &test_followup_prefs(), make)
+            deliver_to_idle_followup(&registry, Some("s-2"), &test_followup_prefs(), None, make)
                 .await
                 .unwrap(),
             None
@@ -3765,7 +3829,7 @@ mod retry_lifecycle_tests {
             model: Some("opus".to_string()),
             ..test_followup_prefs()
         };
-        let delivered = deliver_to_idle_followup(&registry, Some("s-3"), &drifted, || {
+        let delivered = deliver_to_idle_followup(&registry, Some("s-3"), &drifted, None, || {
             panic!("the prompt must not be built for a mismatched process")
         })
         .await
@@ -3801,7 +3865,7 @@ mod retry_lifecycle_tests {
             },
         )
         .await;
-        let delivered = deliver_to_idle_followup(&registry, Some("s-cu"), &test_followup_prefs(), || {
+        let delivered = deliver_to_idle_followup(&registry, Some("s-cu"), &test_followup_prefs(), None, || {
             panic!("the prompt must not reach the computer-use process")
         })
         .await

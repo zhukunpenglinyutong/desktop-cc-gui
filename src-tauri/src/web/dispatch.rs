@@ -813,8 +813,8 @@ pub(super) async fn dispatch(
         // engine
         "send_message" => {
             let a: SendMessageArgs = parse_args(&raw)?;
-            ser(crate::engine::send_message(
-                app.state(),
+            ser(crate::engine::send_remote_message(
+                &app.state(),
                 a.engine,
                 a.workspace_path,
                 a.session_id,

@@ -74,6 +74,36 @@ pub(crate) struct AwaitingFollowup {
     pub prefs: FollowupPrefs,
 }
 
+#[derive(Clone)]
+pub(crate) struct RemoteTurnInput {
+    request_id: String,
+    workspace_path: String,
+    session_id: Option<String>,
+    prompt: Option<Value>,
+    pub(crate) wait_for_resume: bool,
+}
+
+impl RemoteTurnInput {
+    pub(crate) fn new(
+        request_id: &str,
+        workspace_path: &str,
+        session_id: Option<&str>,
+        text: &str,
+        images: Option<&[String]>,
+    ) -> Self {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64);
+        Self {
+            request_id: request_id.to_string(),
+            workspace_path: workspace_path.to_string(),
+            session_id: session_id.map(str::to_string),
+            prompt: Some(serde_json::json!({ "text": text, "images": images, "ts": ts })),
+            wait_for_resume: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ProcessRegistry(
     pub Mutex<HashMap<String, ChildEntry>>,
@@ -86,6 +116,7 @@ pub struct ProcessRegistry(
     /// CodeBuddy children between turns, excluded from active-run accounting.
     pub(crate) Mutex<HashMap<String, super::codebuddy::IdleProcess>>,
     pub(crate) Mutex<HashMap<String, tokio::sync::mpsc::Sender<ToolPermissionDecision>>>,
+    Mutex<HashMap<String, RemoteTurnInput>>,
 );
 
 pub(crate) struct ToolPermissionDecision {
@@ -118,6 +149,43 @@ pub(crate) fn active_run_count(map: &HashMap<String, ChildEntry>) -> usize {
 /// Two concurrent runs of one session must never evict each other's entries:
 /// an evicted child leaks (no key routes an interrupt to it).
 impl ProcessRegistry {
+    pub(crate) fn track_remote_turn(&self, run_id: &str, input: RemoteTurnInput) {
+        if let Ok(mut turns) = self.6.lock() {
+            turns.insert(run_id.to_string(), input);
+        }
+    }
+
+    pub(crate) fn take_remote_turn(&self, run_id: &str) -> Option<RemoteTurnInput> {
+        self.6.lock().ok()?.remove(run_id)
+    }
+
+    pub(crate) fn project_remote_turn(&self, run_id: &str, kind: &str, payload: &mut Value) {
+        let Ok(mut turns) = self.6.lock() else {
+            return;
+        };
+        let Some(input) = turns.get_mut(run_id) else {
+            return;
+        };
+        let terminal = matches!(kind, "done" | "error");
+        payload["remoteRequestId"] = Value::from(input.request_id.as_str());
+        payload["workspacePath"] = Value::from(input.workspace_path.as_str());
+        if payload["sessionId"].is_null() {
+            if let Some(session_id) = input.session_id.as_deref() {
+                payload["sessionId"] = Value::from(session_id);
+            }
+        }
+        if payload["sessionId"].is_string()
+            && (!input.wait_for_resume || kind == "turn_resumed" || terminal)
+        {
+            if let Some(prompt) = input.prompt.take() {
+                payload["remotePrompt"] = prompt;
+            }
+        }
+        if terminal {
+            turns.remove(run_id);
+        }
+    }
+
     /// Atomically exclude existing/launching turns and new sends to this session.
     pub(crate) fn begin_session_edit<'a>(&'a self, session_id: &'a str) -> Result<SessionEditGuard<'a>, String> {
         let map = self.0.lock().map_err(|_| "native session process registry is unavailable".to_string())?;
@@ -517,6 +585,7 @@ impl ProcessRegistry {
                 .unwrap_or(false);
             if reserved {
                 map.retain(|_, entry| entry.run_id != key || entry.pid != 0 || entry.child.is_some());
+                let _ = self.take_remote_turn(key);
             }
         }
     }
@@ -539,6 +608,9 @@ impl ProcessRegistry {
     /// the live successor.
     pub(crate) fn remove_run_if_pid(&self, run_id: &str, pid: u32) {
         if let Ok(mut map) = self.0.lock() {
+            if map.get(run_id).is_some_and(|entry| entry.pid == pid) {
+                let _ = self.take_remote_turn(run_id);
+            }
             map.retain(|_, entry| entry.run_id != run_id || entry.pid != pid);
         }
     }
