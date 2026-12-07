@@ -25,7 +25,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::opencode_server::{self, OpencodeServerState};
+use super::opencode_server::{self, ApiFlavor, OpencodeServerState, ServerHandle};
 use super::{EngineEvent, SendRequest, TurnCore, TurnState};
 
 /// The killed-flag poll cadence inside the select loop.
@@ -45,6 +45,12 @@ struct TurnView {
     /// counts, so the window has to be attached from here or the gauge falls
     /// back to its assumed 200k.
     context_windows: HashMap<String, u64>,
+    /// Latest model seen on a v2 step; used to attach the context window to
+    /// the step's token report.
+    last_model: Option<(String, String)>,
+    /// v2 tool call id → tool name, so the success/failure event can patch the
+    /// row opened by `session.tool.input.started`.
+    tool_names: HashMap<String, String>,
     turn_ended: bool,
     saw_content: bool,
 }
@@ -138,21 +144,25 @@ async fn turn_inner(
     killed: &Arc<AtomicBool>,
     probe_port: u16,
 ) -> Result<(), String> {
-    let origin = opencode_server::ensure_server(server, bin, probe_port).await?;
+    let server = opencode_server::ensure_server(server, bin, probe_port).await?;
     let directory = req.workspace.to_string_lossy().to_string();
 
     // The context gauge needs the model's window; opencode's usage payload
     // never carries one, so read the server's merged config once per turn and
     // attach it on each usage event (a probe failure just keeps the gauge's
     // own fallback — never fails the turn).
-    view.context_windows = load_context_windows(&origin, &directory).await;
+    view.context_windows = load_context_windows(&server, &directory).await;
 
     // Session continuity: resume the stored ses_ id, else create one. The
     // question tool only exists server-side, so the session must live on the
     // server even though the transcript renders here.
     let session_id = match req.session_id.as_deref() {
-        Some(id) => id.to_string(),
-        None => create_session(&origin, &directory, &req.prompt).await?,
+        Some(id) => {
+            let id = id.to_string();
+            prepare_session(&server, &directory, &id, req).await?;
+            id
+        }
+        None => create_session(&server, &directory, req).await?,
     };
     core.dispatch_event(state, EngineEvent::SessionId(session_id.clone()));
 
@@ -160,7 +170,7 @@ async fn turn_inner(
     // the very top of the turn would park unnoticed. Spawning the reader is
     // not enough — wait for the subscription to actually connect (bounded:
     // a wedged stream must not stall sends, but the user hears about it).
-    let (mut events, ready) = spawn_event_stream(&origin, &directory, session_id.clone());
+    let (mut events, ready) = spawn_event_stream(&server, &directory, session_id.clone());
     let ready = tokio::time::timeout(Duration::from_secs(5), ready).await;
     if !matches!(ready, Ok(Ok(true))) {
         core.dispatch_event(
@@ -168,7 +178,7 @@ async fn turn_inner(
             EngineEvent::Warn("事件流未就绪，本轮中的提问请求可能无法显示".to_string()),
         );
     }
-    prompt(&origin, &directory, &session_id, req).await?;
+    prompt(&server, &directory, &session_id, req).await?;
 
     let mut kill_poll = tokio::time::interval(KILL_POLL);
     kill_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -180,7 +190,7 @@ async fn turn_inner(
         tokio::select! {
             frame = events.recv() => match frame {
                 Some(value) => {
-                    handle_server_event(core, state, view, &value, &origin, &directory, permission_reply).await;
+                    handle_server_event(core, state, view, &value, &server, &directory, permission_reply).await;
                     if view.turn_ended {
                         return Ok(());
                     }
@@ -197,9 +207,12 @@ async fn turn_inner(
             },
             _ = kill_poll.tick() => {
                 if killed.load(Ordering::SeqCst) {
-                    let _ = opencode_server::post(
-                        &origin,
-                        &format!("/session/{session_id}/abort"),
+                    let path = match server.api {
+                        ApiFlavor::V1 => format!("/session/{session_id}/abort"),
+                        ApiFlavor::V2 => format!("/api/session/{session_id}/interrupt"),
+                    };
+                    let _ = server.post(
+                        &path,
                         &directory,
                         None,
                     )
@@ -211,62 +224,314 @@ async fn turn_inner(
     }
 }
 
+/// OpenCode 2.x event projection. The v2 stream is typed per part
+/// (`session.text.delta`, `session.tool.success`, …) instead of v1's generic
+/// part snapshots, but the engine event surface is the same.
+async fn handle_v2_event(
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut TurnView,
+    value: &Value,
+    server: &ServerHandle,
+    directory: &str,
+    permission_reply: &str,
+) {
+    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    let data = value.get("data").cloned().unwrap_or(Value::Null);
+    let session_id = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "session.text.delta" => {
+            if let Some(delta) = data.get("delta").and_then(Value::as_str) {
+                if !delta.is_empty() {
+                    view.saw_content = true;
+                    core.dispatch_event(state, EngineEvent::Delta(delta.to_string()));
+                }
+            }
+        }
+        "session.reasoning.delta" => {
+            if let Some(delta) = data.get("delta").and_then(Value::as_str) {
+                if !delta.is_empty() {
+                    view.saw_content = true;
+                    core.dispatch_event(state, EngineEvent::Thinking(delta.to_string()));
+                }
+            }
+        }
+        "session.tool.input.started" => {
+            let Some(id) = data.get("id").and_then(Value::as_str) else {
+                return;
+            };
+            let name = data.get("name").and_then(Value::as_str).unwrap_or("tool");
+            view.tool_names.insert(id.to_string(), name.to_string());
+            core.dispatch_event(
+                state,
+                super::tool_call_message_with_id(name, None, Some(id)),
+            );
+        }
+        "session.tool.called" => {
+            let Some(id) = data.get("id").and_then(Value::as_str) else {
+                return;
+            };
+            let name = view
+                .tool_names
+                .get(id)
+                .map(String::as_str)
+                .unwrap_or("tool");
+            core.dispatch_event(
+                state,
+                super::tool_call_patch_with_id(name, data.get("input"), Some(id)),
+            );
+        }
+        "session.tool.success" => {
+            let Some(id) = data.get("id").and_then(Value::as_str) else {
+                return;
+            };
+            let name = view
+                .tool_names
+                .get(id)
+                .map(String::as_str)
+                .unwrap_or("tool");
+            let result = v2_tool_result(&data, false);
+            core.dispatch_event(
+                state,
+                super::tool_result_patch_with_id(name, Some(&result), Some(id)),
+            );
+        }
+        "session.tool.failed" => {
+            let Some(id) = data.get("id").and_then(Value::as_str) else {
+                return;
+            };
+            let name = view
+                .tool_names
+                .get(id)
+                .map(String::as_str)
+                .unwrap_or("tool");
+            let result = v2_tool_result(&data, true);
+            core.dispatch_event(
+                state,
+                super::tool_result_patch_with_id(name, Some(&result), Some(id)),
+            );
+        }
+        "session.step.started" => {
+            if let Some(model) = data.get("model") {
+                let provider = model
+                    .get("providerID")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let id = model.get("id").and_then(Value::as_str).unwrap_or("");
+                if !provider.is_empty() && !id.is_empty() {
+                    view.last_model = Some((provider.to_string(), id.to_string()));
+                }
+            }
+        }
+        "session.step.ended" => {
+            if let Some(tokens) = data.get("tokens").filter(|tokens| !tokens.is_null()) {
+                let usage = attach_v2_context(v2_usage(tokens), view, &view.context_windows);
+                view.last_usage = Some(usage.clone());
+                core.dispatch_event(state, EngineEvent::Usage(usage));
+            }
+        }
+        "session.step.failed" => {
+            if let Some(message) = extract_error_message(&data) {
+                core.dispatch_event(state, EngineEvent::Warn(message));
+            }
+        }
+        "session.retry.scheduled" => {
+            core.dispatch_event(
+                state,
+                EngineEvent::Retry {
+                    attempt: data.get("attempt").and_then(Value::as_u64).unwrap_or(0),
+                    max: 0,
+                    message: extract_error_message(&data).unwrap_or_default(),
+                },
+            );
+        }
+        "session.execution.succeeded" | "session.execution.interrupted" => {
+            view.turn_ended = true;
+        }
+        // Fired when the session stops being busy. It backs up
+        // `execution.succeeded` for paths that never emit it.
+        "session.idle" => {
+            view.turn_ended = true;
+        }
+        "session.execution.failed" => {
+            let message =
+                extract_error_message(&data).unwrap_or_else(|| "opencode 会话错误".to_string());
+            view.turn_ended = true;
+            core.dispatch_event(state, EngineEvent::Error(message));
+        }
+        "permission.asked" => {
+            if let Some(request_id) = data.get("id").and_then(Value::as_str) {
+                let path = format!("/api/session/{session_id}/permission/{request_id}/reply");
+                let _ = server
+                    .post(
+                        &path,
+                        directory,
+                        Some(json!({ "decision": permission_reply })),
+                    )
+                    .await;
+            }
+        }
+        "form.created" => {
+            if let Some(form) = data.get("form") {
+                park_form(core, state, form, server, directory);
+            }
+        }
+        "form.replied" | "form.cancelled" => {
+            if let Some(request_id) = data.get("id").and_then(Value::as_str) {
+                core.dispatch_event(
+                    state,
+                    EngineEvent::QuestionSettled {
+                        request_id: request_id.to_string(),
+                    },
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn v2_usage(tokens: &Value) -> Value {
+    // The schema types token counts as `number`; accept integer-valued floats.
+    fn count(value: Option<&Value>) -> u64 {
+        value
+            .and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
+            })
+            .unwrap_or(0)
+    }
+    let input = count(tokens.get("input"));
+    let output = count(tokens.get("output"));
+    let reasoning = count(tokens.get("reasoning"));
+    let cache_read = count(tokens.pointer("/cache/read"));
+    let cache_write = count(tokens.pointer("/cache/write"));
+    json!({
+        "input_tokens": input,
+        "output_tokens": output,
+        "reasoning_tokens": reasoning,
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": cache_write,
+        "total_tokens": input + output + reasoning + cache_read + cache_write,
+    })
+}
+
+fn attach_v2_context(usage: Value, view: &TurnView, windows: &HashMap<String, u64>) -> Value {
+    let Some((provider, model)) = view.last_model.as_ref() else {
+        return usage;
+    };
+    attach_context_window(
+        usage,
+        &json!({ "providerID": provider, "modelID": model }),
+        windows,
+    )
+}
+
+fn v2_tool_result(data: &Value, failed: bool) -> Value {
+    let text = data
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    if failed {
+        let error = data
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let text = if !text.is_empty() {
+            text
+        } else if !error.is_empty() {
+            error.to_string()
+        } else {
+            "tool error".to_string()
+        };
+        json!({ "text": text, "isError": true })
+    } else if !text.is_empty() {
+        json!({ "text": text })
+    } else {
+        data.get("content").cloned().unwrap_or(Value::Null)
+    }
+}
+
 /// Effective model context windows from the server's merged config:
 /// `provider.<pid>.models.<mid>.limit.context` → `"pid/mid"`. Best effort —
 /// a missing/unreachable config just yields an empty map, and the gauge keeps
 /// its own fallback.
-async fn load_context_windows(origin: &str, directory: &str) -> HashMap<String, u64> {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
-        return HashMap::new();
+async fn load_context_windows(server: &ServerHandle, directory: &str) -> HashMap<String, u64> {
+    let response = match server.api {
+        ApiFlavor::V1 => {
+            server
+                .get_json(
+                    "/config",
+                    &[("directory", directory)],
+                    Duration::from_secs(10),
+                )
+                .await
+        }
+        ApiFlavor::V2 => {
+            server
+                .get_json(
+                    "/api/config",
+                    &[("location[directory]", directory)],
+                    Duration::from_secs(10),
+                )
+                .await
+        }
     };
-    let Ok(response) = client
-        .get(format!("{origin}/config"))
-        .query(&[("directory", directory)])
-        .send()
-        .await
-    else {
-        return HashMap::new();
-    };
-    if !response.status().is_success() {
-        return HashMap::new();
-    }
-    match response.json::<Value>().await {
-        Ok(config) => parse_context_windows(&config),
-        Err(_) => HashMap::new(),
-    }
+    response
+        .map(|config| parse_context_windows(&config))
+        .unwrap_or_default()
 }
 
 /// Pull `provider.<pid>.models.<mid>.limit.context` into a `"pid/mid"` map.
 fn parse_context_windows(config: &Value) -> HashMap<String, u64> {
     let mut windows = HashMap::new();
-    let Some(providers) = config.get("provider").and_then(Value::as_object) else {
-        return windows;
-    };
-    for (provider_id, provider) in providers {
-        let Some(models) = provider.get("models").and_then(Value::as_object) else {
+    // v1 returns one merged config object; v2 returns config documents from
+    // lowest to highest priority, each carrying its own `info`.
+    let mut configs = Vec::new();
+    if let Some(array) = config.as_array() {
+        for entry in array {
+            configs.push(entry.get("info").unwrap_or(entry));
+        }
+    } else {
+        configs.push(config);
+    }
+    for config in configs {
+        merge_context_windows(config, &mut windows);
+    }
+    windows
+}
+
+fn merge_context_windows(config: &Value, windows: &mut HashMap<String, u64>) {
+    // v1 calls the map `provider`; v2 config documents call it `providers`.
+    for key in ["provider", "providers"] {
+        let Some(providers) = config.get(key).and_then(Value::as_object) else {
             continue;
         };
-        for (model_id, model) in models {
-            if let Some(context) = model.pointer("/limit/context").and_then(Value::as_u64) {
-                windows.insert(format!("{provider_id}/{model_id}"), context);
+        for (provider_id, provider) in providers {
+            let Some(models) = provider.get("models").and_then(Value::as_object) else {
+                continue;
+            };
+            for (model_id, model) in models {
+                if let Some(context) = model.pointer("/limit/context").and_then(Value::as_u64) {
+                    windows.insert(format!("{provider_id}/{model_id}"), context);
+                }
             }
         }
     }
-    windows
 }
 
 /// Attach the model's window to a usage payload when opencode didn't report
 /// one, keyed as `model_context_window` — the field the rest of the app reads.
 /// The provider/model come off the assistant message, so resumed sessions and
 /// model switches both resolve correctly.
-fn attach_context_window(
-    mut usage: Value,
-    info: &Value,
-    windows: &HashMap<String, u64>,
-) -> Value {
+fn attach_context_window(mut usage: Value, info: &Value, windows: &HashMap<String, u64>) -> Value {
     if usage.get("model_context_window").is_some() {
         return usage;
     }
@@ -283,23 +548,63 @@ fn attach_context_window(
     usage
 }
 
-async fn create_session(origin: &str, directory: &str, prompt: &str) -> Result<String, String> {
-    let title: String = prompt.trim().chars().take(40).collect();
-    let body = if title.is_empty() {
-        json!({})
-    } else {
-        json!({ "title": title })
+fn model_ref(req: &SendRequest) -> Option<Value> {
+    // GUI model selectors are `provider/model`; both API generations expect
+    // the split (`modelID` in v1 prompt_async, `id` in v2 Model.Ref).
+    let (provider, model) = req.model.as_deref()?.split_once('/')?;
+    if provider.is_empty() || model.is_empty() {
+        return None;
+    }
+    let mut value = json!({ "providerID": provider, "id": model });
+    if let Some(effort) = req
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+    {
+        value["variant"] = json!(effort);
+    }
+    Some(value)
+}
+
+async fn create_session(
+    server: &ServerHandle,
+    directory: &str,
+    req: &SendRequest,
+) -> Result<String, String> {
+    let title: String = req.prompt.trim().chars().take(40).collect();
+    let (path, body) = match server.api {
+        ApiFlavor::V1 => {
+            let body = if title.is_empty() {
+                json!({})
+            } else {
+                json!({ "title": title })
+            };
+            ("/session", body)
+        }
+        ApiFlavor::V2 => {
+            let mut body = json!({ "location": { "directory": directory } });
+            if !title.is_empty() {
+                body["title"] = json!(title);
+            }
+            if let Some(model) = model_ref(req) {
+                body["model"] = model;
+            }
+            if req.permission.as_deref() == Some("plan") {
+                body["agent"] = json!("plan");
+            }
+            ("/api/session", body)
+        }
     };
-    let created = reqwest::Client::new()
-        .post(format!("{origin}/session"))
-        .query(&[("directory", directory)])
-        .json(&body)
-        .send()
+    let created = server
+        .post_json(path, directory, Some(body))
         .await
-        .map_err(|e| format!("opencode 创建会话失败:{e}"))?
-        .json::<Value>()
-        .await
-        .map_err(|e| format!("opencode 创建会话响应无法解析:{e}"))?;
+        .map_err(|e| format!("opencode 创建会话失败:{e}"))?;
+    let created = if server.api == ApiFlavor::V2 {
+        created.get("data").cloned().unwrap_or(created)
+    } else {
+        created
+    };
     created
         .get("id")
         .and_then(Value::as_str)
@@ -307,72 +612,130 @@ async fn create_session(origin: &str, directory: &str, prompt: &str) -> Result<S
         .ok_or_else(|| "opencode 创建会话未返回 id".to_string())
 }
 
-async fn prompt(
-    origin: &str,
+/// v2 stores model/agent on the session; switch them before resuming a turn
+/// whose UI selection changed.
+async fn prepare_session(
+    server: &ServerHandle,
     directory: &str,
     session_id: &str,
     req: &SendRequest,
 ) -> Result<(), String> {
-    let mut parts = vec![json!({ "type": "text", "text": req.prompt })];
-    // Images ride as data-URL file parts (the serve transport).
-    for raw in &req.images {
-        let (mime, data) = super::images::load_image(raw, &req.workspace)?;
-        parts.push(json!({
-            "type": "file",
-            "mime": mime,
-            "url": format!("data:{mime};base64,{data}"),
-        }));
+    if server.api != ApiFlavor::V2 {
+        return Ok(());
     }
-    let mut body = json!({ "parts": parts });
-    // GUI model selectors are `provider/model`; prompt_async wants the split.
-    if let Some(model) = req.model.as_deref().and_then(|m| m.split_once('/')) {
-        body["model"] = json!({ "providerID": model.0, "modelID": model.1 });
+    if let Some(model) = model_ref(req) {
+        server
+            .post(
+                &format!("/api/session/{session_id}/model"),
+                directory,
+                Some(json!({ "model": model })),
+            )
+            .await?;
     }
-    // "plan" selects the read-only plan agent; "auto" is the default build agent.
     if req.permission.as_deref() == Some("plan") {
-        body["agent"] = json!("plan");
-    }
-    if let Some(effort) = req
-        .effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-    {
-        body["variant"] = json!(effort);
-    }
-    let response = reqwest::Client::new()
-        .post(format!("{origin}/session/{session_id}/prompt_async"))
-        .query(&[("directory", directory)])
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("opencode 任务下发失败:{e}"))?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let detail = response.text().await.unwrap_or_default();
-        return Err(format!("opencode 任务下发失败（{status}）: {detail}"));
+        server
+            .post(
+                &format!("/api/session/{session_id}/agent"),
+                directory,
+                Some(json!({ "agent": "plan" })),
+            )
+            .await?;
     }
     Ok(())
+}
+
+async fn prompt(
+    server: &ServerHandle,
+    directory: &str,
+    session_id: &str,
+    req: &SendRequest,
+) -> Result<(), String> {
+    let body = match server.api {
+        ApiFlavor::V1 => {
+            let mut parts = vec![json!({ "type": "text", "text": req.prompt })];
+            for raw in &req.images {
+                let (mime, data) = super::images::load_image(raw, &req.workspace)?;
+                parts.push(json!({
+                    "type": "file",
+                    "mime": mime,
+                    "url": format!("data:{mime};base64,{data}"),
+                }));
+            }
+            let mut body = json!({ "parts": parts });
+            if let Some(model) = req.model.as_deref().and_then(|m| m.split_once('/')) {
+                body["model"] = json!({ "providerID": model.0, "modelID": model.1 });
+            }
+            if req.permission.as_deref() == Some("plan") {
+                body["agent"] = json!("plan");
+            }
+            if let Some(effort) = req
+                .effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+            {
+                body["variant"] = json!(effort);
+            }
+            body
+        }
+        ApiFlavor::V2 => {
+            let mut files = Vec::new();
+            for raw in &req.images {
+                let (mime, data) = super::images::load_image(raw, &req.workspace)?;
+                files.push(json!({
+                    "uri": format!("data:{mime};base64,{data}"),
+                    "source": { "type": "inline" },
+                }));
+            }
+            let mut body = json!({ "text": req.prompt });
+            if !files.is_empty() {
+                body["files"] = Value::Array(files);
+            }
+            body
+        }
+    };
+    let path = match server.api {
+        ApiFlavor::V1 => format!("/session/{session_id}/prompt_async"),
+        ApiFlavor::V2 => format!("/api/session/{session_id}/prompt"),
+    };
+    server
+        .post(&path, directory, Some(body))
+        .await
+        .map_err(|e| format!("opencode 任务下发失败:{e}"))
 }
 
 /// Spawn the global SSE reader (`GET /event`) and forward decoded frames for
 /// this session only. The channel closes when the stream ends. The oneshot
 /// reports whether the subscription connected, so the prompt can gate on it.
 fn spawn_event_stream(
-    origin: &str,
+    server: &ServerHandle,
     directory: &str,
     session_id: String,
 ) -> (mpsc::Receiver<Value>, tokio::sync::oneshot::Receiver<bool>) {
     let (tx, rx) = mpsc::channel::<Value>(64);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<bool>();
-    let url = format!("{origin}/event");
+    let path = match server.api {
+        ApiFlavor::V1 => "/event",
+        ApiFlavor::V2 => "/api/event",
+    }
+    .to_string();
+    let server = server.clone();
     let directory = directory.to_string();
     tokio::spawn(async move {
-        let response = reqwest::Client::new()
-            .get(&url)
-            .query(&[("directory", directory.as_str())])
-            .send()
-            .await;
+        let request = match server.stream_request(&path) {
+            Ok(request) => {
+                if server.api == ApiFlavor::V1 {
+                    request.query(&[("directory", directory.as_str())])
+                } else {
+                    request
+                }
+            }
+            Err(_) => {
+                let _ = ready_tx.send(false);
+                return;
+            }
+        };
+        let response = request.send().await;
         let Ok(response) = response else {
             let _ = ready_tx.send(false);
             return;
@@ -384,9 +747,9 @@ fn spawn_event_stream(
             let Ok(chunk) = chunk else { break };
             buffer.push_str(&String::from_utf8_lossy(&chunk));
             // SSE frames are blank-line separated; only `data:` lines matter.
-            while let Some(at) = buffer.find("\n\n") {
+            while let Some((at, width)) = next_sse_delimiter(&buffer) {
                 let frame = buffer[..at].to_string();
-                buffer.drain(..at + 2);
+                buffer.drain(..at + width);
                 for line in frame.lines() {
                     let Some(data) = line.strip_prefix("data:") else {
                         continue;
@@ -397,10 +760,7 @@ fn spawn_event_stream(
                     // Only this turn's session: the global stream mixes every
                     // session on the server. Session-less frames (heartbeats,
                     // server.connected) never match and drop here.
-                    let matches_session = value
-                        .pointer("/properties/sessionID")
-                        .and_then(Value::as_str)
-                        == Some(session_id.as_str());
+                    let matches_session = event_session_id(&value) == Some(session_id.as_str());
                     if matches_session && tx.send(value).await.is_err() {
                         return;
                     }
@@ -409,6 +769,26 @@ fn spawn_event_stream(
         }
     });
     (rx, ready_rx)
+}
+
+/// v1 uses `\n\n`, v2 generally sends `\r\n\r\n`; accept both.
+fn next_sse_delimiter(buffer: &str) -> Option<(usize, usize)> {
+    let crlf = buffer.find("\r\n\r\n").map(|at| (at, 4));
+    let lf = buffer.find("\n\n").map(|at| (at, 2));
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn event_session_id(value: &Value) -> Option<&str> {
+    value
+        .pointer("/properties/sessionID")
+        .or_else(|| value.pointer("/data/sessionID"))
+        .or_else(|| value.pointer("/data/form/sessionID"))
+        .and_then(Value::as_str)
 }
 
 /// Reply sent to `permission.asked`: bypass pre-approves matching asks for
@@ -429,10 +809,23 @@ async fn handle_server_event(
     state: &mut TurnState,
     view: &mut TurnView,
     value: &Value,
-    origin: &str,
+    server: &ServerHandle,
     directory: &str,
     permission_reply: &str,
 ) {
+    if server.api == ApiFlavor::V2 {
+        handle_v2_event(
+            core,
+            state,
+            view,
+            value,
+            server,
+            directory,
+            permission_reply,
+        )
+        .await;
+        return;
+    }
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     let properties = value.get("properties").cloned().unwrap_or(Value::Null);
     match kind {
@@ -546,7 +939,7 @@ async fn handle_server_event(
             view.turn_ended = true;
             core.dispatch_event(state, EngineEvent::Error(message));
         }
-        "question.asked" => park_question(core, state, &properties, origin, directory),
+        "question.asked" => park_question(core, state, &properties, server, directory),
         "question.replied" | "question.rejected" => {
             if let Some(request_id) = properties
                 .get("requestID")
@@ -562,13 +955,13 @@ async fn handle_server_event(
             // instead of parking the turn: "always" under bypass (the
             // server remembers it for the session), "once" otherwise.
             if let Some(request_id) = properties.get("id").and_then(Value::as_str) {
-                let _ = opencode_server::post(
-                    origin,
-                    &format!("/permission/{request_id}/reply"),
-                    directory,
-                    Some(json!({ "reply": permission_reply })),
-                )
-                .await;
+                let _ = server
+                    .post(
+                        &format!("/permission/{request_id}/reply"),
+                        directory,
+                        Some(json!({ "reply": permission_reply })),
+                    )
+                    .await;
             }
         }
         _ => {}
@@ -613,7 +1006,7 @@ fn park_question(
     core: &TurnCore,
     state: &mut TurnState,
     properties: &Value,
-    origin: &str,
+    server: &ServerHandle,
     directory: &str,
 ) {
     let request_id = properties
@@ -637,18 +1030,204 @@ fn park_question(
     // context the answer command actually needs.
     if let Some(entry) = core.registry.get(&core.run_id) {
         if let Ok(mut parked) = entry.questions.lock() {
-            parked.insert(
-                request_id,
-                json!({
-                    "opencode": {
-                        "origin": origin,
-                        "directory": directory,
-                        "requestId": properties.get("id").cloned().unwrap_or(Value::Null),
-                        "request": properties,
-                    }
-                }),
-            );
+            let mut context = server.to_json();
+            context["directory"] = json!(directory);
+            context["requestId"] = properties.get("id").cloned().unwrap_or(Value::Null);
+            context["request"] = properties.clone();
+            parked.insert(request_id, json!({ "opencode": context }));
         }
+    }
+}
+
+/// Park a v2 `form.created`: render its fields as a question card and stash
+/// the original form for the answer command's keyboard/type-aware reply.
+fn park_form(
+    core: &TurnCore,
+    state: &mut TurnState,
+    form: &Value,
+    server: &ServerHandle,
+    directory: &str,
+) {
+    let request_id = form
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let questions = form_questions(form);
+    if request_id.is_empty() || questions.is_empty() {
+        return;
+    }
+    core.dispatch_event(
+        state,
+        EngineEvent::Question {
+            request_id: request_id.clone(),
+            tool_use_id: None,
+            input: json!({ "questions": questions }),
+        },
+    );
+    if let Some(entry) = core.registry.get(&core.run_id) {
+        if let Ok(mut parked) = entry.questions.lock() {
+            let mut context = server.to_json();
+            context["directory"] = json!(directory);
+            context["formId"] = json!(request_id);
+            context["sessionID"] = form.get("sessionID").cloned().unwrap_or(Value::Null);
+            context["form"] = form.clone();
+            parked.insert(request_id, json!({ "opencode": context }));
+        }
+    }
+}
+
+fn form_question(field: &Value) -> String {
+    let title = field.get("title").and_then(Value::as_str).unwrap_or("");
+    let description = field
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !description.is_empty() {
+        description.to_string()
+    } else if !title.is_empty() {
+        title.to_string()
+    } else {
+        field
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    }
+}
+
+fn form_questions(form: &Value) -> Vec<Value> {
+    let Some(fields) = form.get("fields").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let form_title = form.get("title").and_then(Value::as_str).unwrap_or("提问");
+    fields
+        .iter()
+        .filter(|field| field.get("hidden").and_then(Value::as_bool) != Some(true))
+        .map(|field| {
+            let field_type = field.get("type").and_then(Value::as_str).unwrap_or("string");
+            let title = field.get("title").and_then(Value::as_str).unwrap_or("");
+            let mut options: Vec<Value> = field
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|options| {
+                    options
+                        .iter()
+                        .map(|option| {
+                            json!({
+                                "label": option.get("label").and_then(Value::as_str).unwrap_or(""),
+                                "description": option.get("description").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if field_type == "boolean" {
+                options = vec![json!({ "label": "true" }), json!({ "label": "false" })];
+            }
+            json!({
+                "question": form_question(field),
+                "header": if title.is_empty() { form_title } else { title },
+                "multiSelect": field_type == "multiselect",
+                "options": options,
+            })
+        })
+        .collect()
+}
+
+/// Build the v2 `Form.Reply` body from the UI's answer map (rendered question
+/// text → label(s) or free-form text), converting to the field's declared type.
+pub(crate) fn form_reply_body(form: &Value, answers: &Value) -> Option<Value> {
+    let fields = form.get("fields").and_then(Value::as_array)?;
+    let map = answers.as_object()?;
+    let mut answer = serde_json::Map::new();
+    for field in fields {
+        if field.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(key) = field.get("key").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(raw) = map.get(&form_question(field)) else {
+            continue;
+        };
+        let field_type = field
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("string");
+        let value = match field_type {
+            "multiselect" => {
+                let values: Vec<Value> = match raw {
+                    Value::Array(items) => items
+                        .iter()
+                        .map(|item| json!(option_value(field, &answer_text(item))))
+                        .collect(),
+                    Value::String(text) => vec![json!(option_value(field, text))],
+                    _ => Vec::new(),
+                };
+                Value::Array(values)
+            }
+            "boolean" => {
+                let text = match raw {
+                    Value::Bool(value) => value.to_string(),
+                    Value::String(text) => text.clone(),
+                    Value::Array(items) => items
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    _ => String::new(),
+                };
+                json!(matches!(
+                    text.trim().to_ascii_lowercase().as_str(),
+                    "true" | "yes" | "1" | "on"
+                ))
+            }
+            "integer" => {
+                let text = answer_text(raw);
+                json!(text.trim().parse::<i64>().ok()?)
+            }
+            "number" => {
+                let text = answer_text(raw);
+                json!(text.trim().parse::<f64>().ok()?)
+            }
+            _ => json!(option_value(field, &answer_text(raw))),
+        };
+        answer.insert(key.to_string(), value);
+    }
+    Some(json!({ "answer": Value::Object(answer) }))
+}
+
+/// The UI only carries option labels, but `Form.Reply` expects each option's
+/// `value`. Free-form text (and a `custom` option) has no matching label and
+/// passes through unchanged.
+fn option_value(field: &Value, label: &str) -> String {
+    field
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options.iter().find_map(|option| {
+                let option_label = option.get("label").and_then(Value::as_str)?;
+                if option_label != label {
+                    return None;
+                }
+                option
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| Some(label.to_string()))
+            })
+        })
+        .unwrap_or_else(|| label.to_string())
+}
+
+fn answer_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Array(items) => items.first().map(answer_text).unwrap_or_default(),
+        _ => String::new(),
     }
 }
 
@@ -971,18 +1550,18 @@ mod tests {
         }
         let parked = parked.expect("question never parked");
         let context = parked.get("opencode").cloned().expect("answer context");
-        let origin = context["origin"].as_str().unwrap().to_string();
+        let handle = opencode_server::ServerHandle::from_json(&context).expect("server handle");
         let directory = context["directory"].as_str().unwrap().to_string();
         let answers = reply_answers(&context["request"], &json!({ "部署到哪?": "prod" }))
             .expect("reply answers");
-        opencode_server::post(
-            &origin,
-            "/question/que_mock/reply",
-            &directory,
-            Some(json!({ "answers": answers })),
-        )
-        .await
-        .expect("reply post");
+        handle
+            .post(
+                "/question/que_mock/reply",
+                &directory,
+                Some(json!({ "answers": answers })),
+            )
+            .await
+            .expect("reply post");
         turn.await.expect("turn task");
         server_task.abort();
 
@@ -1071,6 +1650,112 @@ mod tests {
         assert!(parse_context_windows(&json!({})).is_empty());
         // The mock server's unmocked reply must not match or panic.
         assert!(parse_context_windows(&json!({ "error": "unmocked" })).is_empty());
+    }
+
+    #[test]
+    fn parses_context_windows_from_v2_config_documents() {
+        // v2 returns an array of config documents (lowest priority first) and
+        // spells the provider map `providers`.
+        let config = json!([
+            { "type": "document", "path": "a", "info": { "providers": {
+                "qf": { "models": { "m": { "limit": { "context": 100 } } } }
+            }}},
+            { "type": "directory", "path": "ignored" },
+            { "type": "document", "path": "b", "info": { "providers": {
+                "qf": { "models": { "m": { "limit": { "context": 456 } } } }
+            }}},
+        ]);
+        let windows = parse_context_windows(&config);
+        assert_eq!(windows.get("qf/m"), Some(&456));
+    }
+
+    fn v2_form() -> Value {
+        json!({
+            "id": "frm_1",
+            "sessionID": "ses_1",
+            "title": "部署",
+            "fields": [
+                { "key": "target", "type": "string", "title": "目标", "options": [
+                    { "value": "staging", "label": "预发" },
+                    { "value": "prod", "label": "生产" },
+                ]},
+                { "key": "components", "type": "multiselect", "title": "组件", "options": [
+                    { "value": "api", "label": "API" },
+                    { "value": "web", "label": "Web" },
+                ]},
+                { "key": "dry", "type": "boolean", "title": "演练" },
+                { "key": "replicas", "type": "integer", "title": "副本数" },
+            ],
+        })
+    }
+
+    #[test]
+    fn renders_v2_form_fields_as_question_card() {
+        let questions = form_questions(&v2_form());
+        assert_eq!(questions.len(), 4);
+        assert_eq!(questions[0]["question"], "目标");
+        assert_eq!(questions[0]["options"][1]["label"], "生产");
+        assert_eq!(questions[1]["multiSelect"], true);
+        assert_eq!(questions[2]["options"][1]["label"], "false");
+    }
+
+    #[test]
+    fn form_reply_maps_labels_to_values_and_converts_types() {
+        let answers = json!({
+            "目标": "生产",
+            "组件": ["API", "Web"],
+            "演练": "false",
+            "副本数": "3",
+        });
+        let body = form_reply_body(&v2_form(), &answers).expect("reply body");
+        assert_eq!(body["answer"]["target"], "prod");
+        assert_eq!(body["answer"]["components"], json!(["api", "web"]));
+        assert_eq!(body["answer"]["dry"], json!(false));
+        assert_eq!(body["answer"]["replicas"], json!(3));
+        // Free-form text with no matching option passes through.
+        let free = form_reply_body(&v2_form(), &json!({ "目标": "canary" })).expect("reply");
+        assert_eq!(free["answer"]["target"], "canary");
+    }
+
+    #[test]
+    fn sse_delimiters_accept_lf_and_crlf() {
+        assert_eq!(next_sse_delimiter("a\n\nb"), Some((1, 2)));
+        assert_eq!(next_sse_delimiter("data: x\r\n\r\n"), Some((7, 4)));
+        assert_eq!(next_sse_delimiter("partial"), None);
+    }
+
+    #[test]
+    fn event_session_id_reads_v2_frames() {
+        assert_eq!(
+            event_session_id(&json!({ "data": { "sessionID": "ses_1" } })),
+            Some("ses_1")
+        );
+        assert_eq!(
+            event_session_id(&json!({ "data": { "form": { "sessionID": "ses_2" } } })),
+            Some("ses_2")
+        );
+        assert_eq!(
+            event_session_id(&json!({ "properties": { "sessionID": "ses_3" } })),
+            Some("ses_3")
+        );
+        assert_eq!(
+            event_session_id(&json!({ "type": "server.connected" })),
+            None
+        );
+    }
+
+    #[test]
+    fn v2_usage_sums_token_buckets() {
+        let usage = v2_usage(&json!({
+            "input": 10, "output": 5, "reasoning": 2,
+            "cache": { "read": 3, "write": 1 }
+        }));
+        assert_eq!(usage["input_tokens"], 10);
+        assert_eq!(usage["output_tokens"], 5);
+        assert_eq!(usage["reasoning_tokens"], 2);
+        assert_eq!(usage["cache_read_input_tokens"], 3);
+        assert_eq!(usage["cache_creation_input_tokens"], 1);
+        assert_eq!(usage["total_tokens"], 21);
     }
 
     #[test]
