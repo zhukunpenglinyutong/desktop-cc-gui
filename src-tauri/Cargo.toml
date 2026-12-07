@@ -37,6 +37,7 @@ toml_edit = "0.22"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["rt", "macros", "net", "process", "time", "sync", "io-util"] }
 sha2 = "0.10"
+flate2 = "1"
 dirs = "6"
 dunce = "1"
 # vendored-libgit2 mirrors the openssl-sys treatment below: on a dev Mac with
