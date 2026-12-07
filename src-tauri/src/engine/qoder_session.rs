@@ -137,6 +137,20 @@ pub(crate) fn jsonrpc_id_key(id: &Value) -> Option<String> {
     }
 }
 
+/// qodercli can print an interactive prompt to stdout without a trailing
+/// newline (an unfinished MCP OAuth consent), gluing the prompt to the
+/// JSON-RPC frame that follows on the same line. A strict whole-line parse
+/// then drops the frame and the request waits out its timeout. Recover the
+/// frame from its `{"jsonrpc"` start marker; plain lines keep parsing as-is.
+fn parse_acp_value(line: &str) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str::<Value>(line) {
+        return Some(value);
+    }
+    let start = line.rfind("{\"jsonrpc\"")?;
+    let value: Value = serde_json::from_str(&line[start..]).ok()?;
+    (value.get("jsonrpc").and_then(Value::as_str) == Some("2.0")).then_some(value)
+}
+
 pub(crate) fn parse_acp_line(value: &Value) -> AcpLine {
     if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
         && value.get("method").is_none()
@@ -836,7 +850,7 @@ impl AcpProcess {
             if line.is_empty() {
                 continue;
             }
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
+            let Some(value) = parse_acp_value(line) else {
                 continue;
             };
             let parsed = parse_acp_line(&value);
@@ -1392,6 +1406,27 @@ mod tests {
             }
             _ => panic!("expected error response"),
         }
+    }
+
+    #[test]
+    fn recovers_a_jsonrpc_frame_after_a_prompt_without_a_newline() {
+        let line =
+            r#"Do you want to continue? [Y/n]: {"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#;
+        let value = parse_acp_value(line).expect("frame after the prompt");
+        match parse_acp_line(&value) {
+            AcpLine::Response { id, result, error } => {
+                assert_eq!(id, json!(2));
+                assert_eq!(result, Some(json!({"ok": true})));
+                assert!(error.is_none());
+            }
+            _ => panic!("expected the glued frame to parse as a response"),
+        }
+        // A prompt that itself contains JSON must not hide the real frame.
+        let line = r#"Proceed? {"detail":true} [Y/n] {"jsonrpc":"2.0","id":3,"result":{}}"#;
+        assert!(parse_acp_value(line).is_some());
+        // Plain frames and unparseable lines keep their old behavior.
+        assert!(parse_acp_value(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).is_some());
+        assert!(parse_acp_value("no frame here").is_none());
     }
 
     #[test]
