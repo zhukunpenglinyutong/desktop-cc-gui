@@ -137,8 +137,8 @@ it("按会话和步骤共同定位，选中已打开工作台中的正确泳道"
   const details = container.querySelectorAll("aside");
   expect(details).toHaveLength(1);
   expect(details[0].dataset.testid).toBe("swimlane-node-detail");
-  const detailText = [...details[0].querySelectorAll("pre")].map((block) => block.textContent);
-  expect(detailText).toEqual(["检查回归", "验证通过"]);
+  expect(details[0].querySelector('section p')?.textContent).toBe("检查回归");
+  expect(details[0].textContent).toContain("验证通过");
 });
 
 it("only reads lanes while the workbench surface is visible", () => {

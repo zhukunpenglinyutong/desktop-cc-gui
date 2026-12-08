@@ -23,8 +23,7 @@ import {
   currentTurnMessages,
   deriveEditedFiles,
   deriveSessionRunGraph,
-  deriveTodoList,
-  joinedRunHistory,
+  deriveRunTodos,
   parseTimestampMs,
   shortTaskTitle,
 } from "./agent-task-steps";
@@ -311,11 +310,7 @@ function SessionRunStatus({
     [messages, subagentHistory, streaming, engine],
   );
   const files = useMemo(() => deriveEditedFiles(turn), [turn]);
-  const todos = useMemo(() => {
-    const history = joinedRunHistory(messages, subagentHistory);
-    const items = deriveTodoList(history);
-    return items.some((item) => item.status !== "complete") || deriveTodoList(currentTurnMessages(history)).length ? items : [];
-  }, [messages, subagentHistory]);
+  const todos = useMemo(() => deriveRunTodos(messages, subagentHistory), [messages, subagentHistory]);
   const buildEditStats = useMemo(createEditLineStatsBuilder, []);
   const lineStats = useMemo(() => {
     const stats = [...buildEditStats(turn).values()];

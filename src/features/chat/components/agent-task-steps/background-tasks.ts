@@ -143,6 +143,7 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
       operation,
       ...(command ? { command } : {}),
       taskType,
+      args: message.args,
       state,
       isPersistent,
       ...(output ? { output } : {}),

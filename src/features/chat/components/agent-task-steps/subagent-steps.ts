@@ -10,6 +10,7 @@ import {
   jobResultsFromResult,
   jobStatesFromResult,
   reportedActivity,
+  reportedModel,
   resolveDispatch,
   toolHead,
   waitIdsFromArgs,
@@ -55,6 +56,7 @@ export function deriveAgentTaskSteps(
   // reads from — purely additive, never influences settlement.
   const results = new Map<string, string>();
   const reportedSteps = new Map<string, AgentTaskStep["activity"]>();
+  const reportedModels = new Map<string, string>();
   // Every `tasks[]` entry, by the name its dispatch asked for: the only place
   // an agent's kind and assignment are stated.
   const dispatched = new Map<string, SubagentRef>();
@@ -121,6 +123,8 @@ export function deriveAgentTaskSteps(
         lastRestart.set(ref.id, i);
         const alias = runtimeIds.get(ref);
         if (alias) lastRestart.set(alias, i);
+        reportedModels.delete(ref.id);
+        if (alias) reportedModels.delete(alias);
       }
     }
     const facts = factsOf(message);
@@ -149,6 +153,8 @@ export function deriveAgentTaskSteps(
         const id = argText(report.id) ?? argText(report.agentId) ?? argText(report.jobId);
         const steps = reportedActivity(report);
         if (id && steps) reportedSteps.set(id, steps);
+        const model = reportedModel(report);
+        if (id && model) reportedModels.set(id, model);
       }
     }
     if (message.role === AGENT_STATUS_ROLE) {
@@ -261,6 +267,7 @@ export function deriveAgentTaskSteps(
         sourceSeq: message.seq,
         activity: reportedActivity(message.result),
         subagentType: info.subagentType,
+        model: info.model,
         detail: info.detail,
         // 单独一次工具调用本身就是这个“子智能体”，它自己的 result 就是
         // 最终汇报——没有批量派发那种拆不清是谁的结果的问题。
@@ -292,6 +299,9 @@ export function deriveAgentTaskSteps(
         ? "complete"
         : reportedState ?? state;
       const pending = !previousRun && isCurrentTurn && !observed.has(runtimeId);
+      const dispatchedModel = ref.model ?? source?.model
+        // The app-server's synthetic Codex dispatch puts the model in tasks[].agent.
+        ?? (engine === "codex" && message.text === "spawn_agent" ? ref.agent : undefined);
       steps.push({
         // The engine can allocate a new name after the chip is selected.
         // Keep its dispatch position as the identity across that update.
@@ -302,6 +312,7 @@ export function deriveAgentTaskSteps(
         activity: previousRun ? undefined : reportedSteps.get(runtimeId),
         ...(pending ? { pending } : {}),
         subagentType: ref.agent ?? source?.agent ?? info.subagentType ?? toolHead(message.text),
+        model: (previousRun ? undefined : reportedModels.get(runtimeId)) ?? dispatchedModel ?? info.model,
         detail: ref.detail ?? source?.detail ?? info.detail,
         // 优先用按 job id 拆分出来的结果（hub wait/roster 场景，能精确对应
         // 到某一个子智能体）；批量派发里拆不开时，只有只派了一个 agent 的批次

@@ -1,4 +1,5 @@
 export type {
+  AgentActivityStep,
   AgentTaskStep,
   AgentTaskStepState,
   BackgroundTaskItem,
@@ -33,4 +34,4 @@ export {
   subagentRefsFromArgs,
 } from "./agent-task-steps/subagent-protocol";
 export { deriveAgentTaskSteps } from "./agent-task-steps/subagent-steps";
-export { deriveTodoList } from "./agent-task-steps/todos";
+export { deriveRunTodos, deriveTodoList } from "./agent-task-steps/todos";

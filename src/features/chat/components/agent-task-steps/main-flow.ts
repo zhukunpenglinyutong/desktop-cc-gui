@@ -17,7 +17,7 @@ import {
 import { todoPayloadOf } from "./todos";
 import type { MainFlowStep } from "./types";
 
-function classifyMainTool(message: Message): Pick<MainFlowStep, "kind" | "label" | "detail" | "title"> {
+function classifyMainTool(message: Message): Pick<MainFlowStep, "kind" | "label" | "detail" | "title" | "command"> {
   const args = message.args && typeof message.args === "object" ? message.args as Record<string, unknown> : {};
   const title = message.text.split("·")[0].trim();
   const executable = commandHead(title).name;
@@ -35,7 +35,7 @@ function classifyMainTool(message: Message): Pick<MainFlowStep, "kind" | "label"
     const label = commandTaskLabel(value);
     return {
       kind: label === "readFiles" || label === "searchCode" ? "read" : label === "editCode" ? "edit" : "exec",
-      label, detail, title: commandTitle(value),
+      label, detail, command: value, title: commandTitle(value),
     };
   };
   if (shell || RIPGREP.test(executable)) return classifyCommand(command ?? title);
@@ -97,7 +97,7 @@ export function deriveMainFlowSteps(messages: Message[], streaming: boolean): Ma
 
     const dispatch = isSubagentToolLabel(row.text) ||
       (facts.refs ??= dispatchRefsByIndex(row.args)).some((ref) => ref !== undefined);
-    const classification = dispatch
+    const classification: ReturnType<typeof classifyMainTool> = dispatch
       ? { kind: "dispatch" as const, label: "dispatchAgents" as const }
       : (facts.mainTool ??= classifyMainTool(row));
     const args = row.args && typeof row.args === "object" ? row.args as Record<string, unknown> : {};
@@ -114,16 +114,17 @@ export function deriveMainFlowSteps(messages: Message[], streaming: boolean): Ma
       (row.result != null || (!row.toolCallId && index < messages.length - 1))) || dispatch;
     const command = classification.kind === "dispatch"
       ? undefined
-      : commandArgument(row.args) ?? row.text.split("·")[0].trim();
+      : classification.command ?? commandArgument(row.args) ?? row.text.split("·")[0].trim();
     const state = resultIndicatesFailure(row.result, command) ? "failed" : complete ? "complete" : "active";
-    const result = dispatch ? undefined
-      : commandOutput(row.result).output ??
-        (row.result != null && typeof row.result === "object" ? JSON.stringify(row.result, null, 2) : undefined);
+    const { output, stderr } = dispatch ? {} : commandOutput(row.result);
+    const result = output ?? (!dispatch && row.result != null && typeof row.result === "object"
+      ? JSON.stringify(row.result, null, 2) : undefined);
     steps.push({
       ...classification,
       key: `main:${row.seq}`, seq: row.seq, tool: taskToolName(row.text),
-      target, editPath,
-      result, state, startedAtMs,
+      target, editPath, args: row.args,
+      command: classification.command,
+      result, stdout: classification.command ? output : undefined, stderr, state, startedAtMs,
       endedAtMs: state === "active" ? undefined : nextTime ?? startedAtMs,
     });
   }

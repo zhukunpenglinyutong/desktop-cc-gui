@@ -4,6 +4,8 @@ import type { SessionState } from "@/features/chat/store/stream";
 import {
   deriveSessionRunGraph,
   type AgentTaskStep,
+  type BackgroundTaskItem,
+  type PhaseGroup,
   type SessionRunGraph,
 } from "@/features/chat/components/agent-task-steps";
 
@@ -86,16 +88,20 @@ export function laneStepId(laneKey: string, stepKey: string): string {
   return `${laneKey}::${stepKey}`;
 }
 
-/** Find the lane + step a selection id names, or undefined once either side
+/** Find the lane and node a selection id names, or undefined once either side
  *  has moved on (session closed, step list changed shape). */
 export function resolveSelection(
   lanes: SubagentLane[],
   selectedKey: string | null,
-): { lane: SubagentLane; step: AgentTaskStep } | undefined {
+): { lane: SubagentLane; step: AgentTaskStep | BackgroundTaskItem | PhaseGroup } | undefined {
   if (!selectedKey) return undefined;
   for (const lane of lanes) {
-    if (!selectedKey.startsWith(`${lane.key}::`)) continue;
-    const step = lane.steps.find((item) => laneStepId(lane.key, item.key) === selectedKey);
+    const prefix = laneStepId(lane.key, "");
+    if (!selectedKey.startsWith(prefix)) continue;
+    const key = selectedKey.slice(prefix.length);
+    const step = lane.steps.find((item) => item.key === key)
+      ?? lane.graph.backgroundTasks.find((task) => task.key === key)
+      ?? lane.graph.phases.find((phase) => phase.key === key || phase.steps.some((item) => item.key === key));
     if (step) return { lane, step };
   }
 }

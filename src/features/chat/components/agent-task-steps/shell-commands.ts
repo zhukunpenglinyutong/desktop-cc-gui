@@ -99,13 +99,17 @@ export function commandTaskLabel(command: string): CommandTaskLabel {
   return "runCommand";
 }
 
+function outputText(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
 export function commandOutput(value: unknown): { output?: string; stderr?: string } {
   const result = value && typeof value === "object" ? value as Record<string, unknown> : {};
   const nested = result.details && typeof result.details === "object" ? result.details as Record<string, unknown> : {};
   return {
-    output: argText(result.stdout) ?? argText(nested.stdout) ?? argText(result.aggregatedOutput) ??
-      argText(nested.output) ?? topLevelResultText(value),
-    stderr: argText(result.stderr) ?? argText(nested.stderr),
+    output: outputText(result.stdout) ?? outputText(nested.stdout) ?? outputText(result.aggregatedOutput) ??
+      outputText(nested.output) ?? topLevelResultText(value),
+    stderr: outputText(result.stderr) ?? outputText(nested.stderr),
   };
 }
 

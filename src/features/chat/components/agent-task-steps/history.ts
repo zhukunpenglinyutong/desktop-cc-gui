@@ -90,7 +90,7 @@ interface ToolRowFacts {
   jobResults?: ReadonlyMap<string, string>;
   roster?: boolean;
   progress?: Map<SubagentRef, string>;
-  mainTool?: Pick<MainFlowStep, "kind" | "label" | "detail" | "title">;
+  mainTool?: Pick<MainFlowStep, "kind" | "label" | "detail" | "title" | "command">;
   controlTool?: boolean;
   backgroundCommand?: boolean;
 }

@@ -1,5 +1,17 @@
 export type AgentTaskStepState = "active" | "complete";
 
+export interface AgentActivityStep {
+  label: string;
+  status?: string;
+  tool?: string;
+  command?: string;
+  args?: unknown;
+  stdout?: string;
+  stderr?: string;
+  result?: unknown;
+  state?: MainFlowStepState;
+}
+
 export interface AgentTaskStep {
   /** Stable identity across renders (steps only append within a run). */
   key: string;
@@ -7,6 +19,7 @@ export interface AgentTaskStep {
   state: AgentTaskStepState;
   /** Subagent type / role, e.g. "code-reviewer", "planner" */
   subagentType?: string;
+  model?: string;
   /** Detailed description or prompt preview */
   detail?: string;
   /** The subagent's final report, when the host can confidently attribute
@@ -25,13 +38,14 @@ export interface AgentTaskStep {
   /** Message seq of the main-conversation tool call that spawned this step. */
   sourceSeq?: number;
   nativeTaskId?: string;
-  activity?: { label: string; status?: string }[];
+  activity?: AgentActivityStep[];
 }
 
 export type SubagentRef = {
   id: string;
   label?: string;
   agent?: string;
+  model?: string;
   detail?: string;
 };
 
@@ -46,6 +60,7 @@ export interface BackgroundTaskItem {
   operation: CommandTaskLabel;
   command?: string;
   taskType: string;
+  args?: unknown;
   state: BackgroundTaskState;
   isPersistent: boolean;
   output?: string;
@@ -69,7 +84,11 @@ export interface MainFlowStep {
   target?: string;
   editPath?: string;
   detail?: string;
+  command?: string;
+  args?: unknown;
   result?: string;
+  stdout?: string;
+  stderr?: string;
   state: MainFlowStepState;
   startedAtMs?: number;
   endedAtMs?: number;

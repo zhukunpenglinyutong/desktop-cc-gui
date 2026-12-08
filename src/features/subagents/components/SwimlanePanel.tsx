@@ -6,12 +6,19 @@ import Workflow from "lucide-react/dist/esm/icons/workflow";
 import { useChatStore } from "@/features/chat/store";
 import { sessionKey, type ActiveSession } from "@/features/chat/store/persistence";
 import { useRunHistory } from "@/features/chat/components/use-run-history";
-import { deriveSessionRunGraph } from "@/features/chat/components/agent-task-steps";
-import { ipc } from "@/lib/ipc";
+import {
+  currentTurnMessages, deriveRunTodos, deriveSessionRunGraph, parseTimestampMs,
+} from "@/features/chat/components/agent-task-steps";
+import { openSubagentWorkbench } from "@/features/chat/center-surfaces";
 import { requestOpenChangesPanel } from "@/features/git/store";
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { laneStepId } from "../overview";
 import { useSubagentWorkbenchStore } from "../store";
-import { SwimlaneCanvas, type SwimlaneViewState } from "./SwimlaneCanvas";
+import { RunProgress } from "./RunProgress";
+import { SwimlaneCanvas } from "./SwimlaneCanvas";
+import { SwimlaneInspectorFrame } from "./SwimlaneInspector";
+import { useSwimlaneTaskStop } from "./SwimlaneTaskStop";
+import { selectSwimlaneNode, type SwimlaneViewState } from "./swimlane-node";
 
 export const SwimlanePanel = memo(function SwimlanePanel({
   workspacePath,
@@ -33,44 +40,34 @@ function SessionSwimlane({ target, scope, viewState }: {
 }) {
   const { t } = useTranslation();
   const { messages, subagentHistory, streaming } = useRunHistory(scope);
+  const turnStartedAt = useChatStore((state) => state.bySession[scope]?.turnStartedAt);
+  const todos = useMemo(() => deriveRunTodos(messages, subagentHistory), [messages, subagentHistory]);
+  const turn = currentTurnMessages(messages);
+  const startedAtMs = parseTimestampMs(turn[0]?.ts) ?? turnStartedAt ?? parseTimestampMs(turn.find((row) => row.ts)?.ts);
+  const durationMs = turn.findLast((row) => row.durationMs != null)?.durationMs;
+  const endedAtMs = startedAtMs !== undefined && durationMs != null
+    ? startedAtMs + durationMs : parseTimestampMs(turn.findLast((row) => row.role !== AGENT_STATUS_ROLE && row.ts)?.ts);
   const graph = useMemo(
     () => deriveSessionRunGraph(messages, subagentHistory, streaming, target.engine),
     [messages, subagentHistory, streaming, target.engine],
   );
   const prefix = laneStepId(scope, "");
-  const selected = useSubagentWorkbenchStore((state) =>
+  const selectedKey = useSubagentWorkbenchStore((state) =>
     state.selectedKey?.startsWith(prefix) ? state.selectedKey.slice(prefix.length) : null,
   );
+  const workbenchActive = useSubagentWorkbenchStore((state) => state.active);
+  const selected = useMemo(() => selectSwimlaneNode(graph, selectedKey, t), [graph, selectedKey, t]);
+  const stop = useSwimlaneTaskStop(target);
   const select = useCallback((key: string | null) => {
+    viewState.detailScrollTop = 0;
     useSubagentWorkbenchStore.getState().select(key ? laneStepId(scope, key) : null);
-  }, [scope]);
+  }, [scope, viewState]);
   const openChanges = useCallback((path?: string) => {
     requestOpenChangesPanel(path ? { workspacePath: target.workspacePath, path } : undefined);
   }, [target.workspacePath]);
 
-  const stopTask = useCallback(async (nativeTaskId?: string) => {
-    const state = useChatStore.getState();
-    const active = state.active;
-    if (!active || sessionKey(active.engine, active.sessionId, active.workspacePath) !== scope) return false;
-    if (nativeTaskId && active.engine === "claude" && active.sessionId) {
-      await ipc.controlClaudeTask(active.sessionId, nativeTaskId, true);
-      return true;
-    }
-    if (state.bySession[scope]?.streaming || state.streamingByKey[scope]) {
-      await state.interrupt(active);
-      return true;
-    }
-    // The native registry also owns parked CLI processes (e.g. Claude).
-    // A transcript task id is not a native process handle.
-    return active.sessionId ? ipc.interruptSession(active.sessionId) : false;
-  }, [scope]);
-  const readTaskOutput = useCallback(async (taskId: string) => {
-    if (target.engine !== "claude" || !target.sessionId) return undefined;
-    const response = await ipc.controlClaudeTask(target.sessionId, taskId, false);
-    return response?.output;
-  }, [target.engine, target.sessionId]);
-
-  if (!graph.phases.length && !graph.subagents.length && !graph.backgroundTasks.length) {
+  const hasWorkbenchLane = graph.subagents.length > 0 || graph.backgroundTasks.length > 0;
+  if (!graph.phases.length && !hasWorkbenchLane && !todos.length) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
         <span className="flex size-9 items-center justify-center rounded-xl border border-border-button-default bg-background-secondary-default text-foreground-icon-tertiary">
@@ -84,17 +81,37 @@ function SessionSwimlane({ target, scope, viewState }: {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background-primary-default" data-testid="swimlane-panel">
-      <SwimlaneCanvas
-        graph={graph}
-        selectedKey={selected}
-        onSelectKey={select}
-        onStopTask={stopTask}
-        readTaskOutput={readTaskOutput}
-        onOpenChanges={openChanges}
-        viewState={viewState}
-        overlayDetails
-        compact
-      />
+      <SwimlaneInspectorFrame
+        suspended={workbenchActive}
+        onClose={() => select(null)}
+        inspector={selected ? {
+          node: selected,
+          target,
+          viewState,
+          stop,
+          onOpenChanges: openChanges,
+          onOpenWorkbench: hasWorkbenchLane ? () => openSubagentWorkbench(laneStepId(scope, selected.key)) : undefined,
+        } : undefined}
+      >
+        <SwimlaneCanvas
+          graph={graph}
+          selected={selected}
+          onSelectKey={select}
+          stop={stop}
+          viewState={viewState}
+          summary={
+            <RunProgress
+              graph={graph}
+              todos={todos}
+              streaming={streaming}
+              startedAtMs={startedAtMs}
+              endedAtMs={endedAtMs}
+              onSelectKey={select}
+            />
+          }
+          compact
+        />
+      </SwimlaneInspectorFrame>
     </div>
   );
 }

@@ -51,6 +51,37 @@ describe("engine status words", () => {
   });
 });
 
+describe("subagent models", () => {
+  it("reads named models from Agent and Task args, nested payloads and Codex rows", () => {
+    const calls = [
+      tool(1, "Agent", { description: "Review", subagent_type: "reviewer", model: "  sonnet " }),
+      tool(2, "Task", { subagent: { model: "gpt-6.2-sol", prompt: "Read the patch" } }),
+      tool(3, "Agent", { subagent_type: "reviewer", model: "  " }, { subagent: { model: "opus" } }),
+      tool(4, "Task", { subagent_type: "explorer" }),
+    ];
+    expect(deriveAgentTaskSteps(calls, false, "claude").map((step) => step.model)).toEqual([
+      "sonnet", "gpt-6.2-sol", "opus", undefined,
+    ]);
+
+    const codex = tool(1, "spawn_agent", { tasks: [{ id: "thread-1", agent: "gpt-6.2-sol" }] });
+    expect(deriveAgentTaskSteps([codex], true, "codex")[0].model).toBe("gpt-6.2-sol");
+  });
+
+  it("keeps model IDs scoped to their individual dispatch and status reports", () => {
+    const dispatch = tool(1, "task", { tasks: [
+      { id: "a", agent: "reviewer", model: "model-a" },
+      { id: "b", agent: "explorer", subagent: { model: "model-b" } },
+      { id: "c", agent: "tester" },
+    ] });
+    const poll = tool(2, "hub", { op: "jobs" }, {
+      details: { jobs: [{ id: "c", status: "running", model: "model-c" }] },
+    });
+    expect(deriveAgentTaskSteps([dispatch, poll], true, "omp").map((step) => step.model)).toEqual([
+      "model-a", "model-b", "model-c",
+    ]);
+  });
+});
+
 describe("subagent counting", () => {
   it("counts the agents a call names, not the call", () => {
     const steps = deriveAgentTaskSteps([DISPATCH], true, "omp");

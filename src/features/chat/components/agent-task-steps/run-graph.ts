@@ -79,12 +79,12 @@ export function deriveSessionRunGraph(
       const call = agent.sourceSeq === undefined ? undefined : calls.get(agent.sourceSeq);
       const report = call ? reports.get(call) : undefined;
       if (!report) return agent;
-      const steps = report.step ? [{ label: report.step, status: report.summary }] : agent.activity;
       return {
         ...agent,
         nativeTaskId: report.id,
+        model: report.model ?? agent.model,
         state: report.state === "active" ? "active" : "complete",
-        activity: steps,
+        activity: agent.activity ?? report.activity,
         result: agent.result ?? (report.state === "active" ? undefined : report.summary),
         endedAtMs: report.endedAtMs ?? agent.endedAtMs,
       };

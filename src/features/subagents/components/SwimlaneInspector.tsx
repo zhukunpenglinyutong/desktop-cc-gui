@@ -1,0 +1,230 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import ArrowUpRight from "lucide-react/dist/esm/icons/arrow-up-right";
+import X from "lucide-react/dist/esm/icons/x";
+import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
+import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
+import { LiveElapsed } from "@/features/chat/components/LiveElapsed";
+import type { ActiveSession } from "@/features/chat/store/persistence";
+import { ipc } from "@/lib/ipc";
+import { cx } from "@/utils/cx";
+import { ModelBadge } from "./ModelBadge";
+import { RunToolGroup } from "./RunToolGroup";
+import { SwimlaneActivity } from "./SwimlaneActivity";
+import { SwimlaneStatusIcon } from "./SwimlaneStatusIcon";
+import { SwimlaneStopButton, type SwimlaneTaskStop } from "./SwimlaneTaskStop";
+import { TaskPromptBubble } from "./TaskPromptBubble";
+import type { SwimlaneSelection, SwimlaneViewState } from "./swimlane-node";
+
+interface InspectorProps {
+  node: SwimlaneSelection;
+  target: ActiveSession;
+  viewState: SwimlaneViewState;
+  stop: SwimlaneTaskStop;
+  onOpenChanges: (path?: string) => void;
+  onOpenWorkbench?: () => void;
+}
+
+export function SwimlaneInspectorFrame({ children, inspector, onClose, suspended = false }: {
+  children: ReactNode;
+  inspector?: InspectorProps;
+  onClose: () => void;
+  suspended?: boolean;
+}) {
+  const reduceMotion = useReducedMotion();
+  const trackRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLElement>();
+  const drawerRef = useRef<HTMLElement>(null);
+  const detail = suspended ? undefined : inspector;
+  const detailKey = detail?.node.key;
+  const scope = detail?.target;
+  useLayoutEffect(() => {
+    if (!detailKey) return;
+    const focus = document.activeElement;
+    if (focus instanceof HTMLElement && trackRef.current?.contains(focus)) triggerRef.current = focus;
+    drawerRef.current?.focus({ preventScroll: true });
+  }, [detailKey, scope?.engine, scope?.sessionId, scope?.workspacePath]);
+
+  const close = () => {
+    const trigger = triggerRef.current?.isConnected ? triggerRef.current : trackRef.current?.querySelector<HTMLElement>(
+      '[data-swimlane-node][aria-pressed="true"], [data-swimlane-logs][aria-expanded="true"]',
+    );
+    triggerRef.current = undefined;
+    trigger?.focus({ preventScroll: true });
+    onClose();
+  };
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div ref={trackRef} className={cx(
+        "absolute inset-0 flex min-h-0 flex-col transition-[bottom] duration-[180ms] ease-out motion-reduce:transition-none",
+        detail && "bottom-[40%]",
+      )}>
+        {children}
+      </div>
+      {!suspended && (
+        <AnimatePresence initial={false}>
+          {detail && (
+            <motion.aside
+              ref={drawerRef}
+              key="swimlane-inspector"
+              initial={reduceMotion ? false : { y: "100%" }}
+              animate={{ y: 0 }}
+              exit={reduceMotion ? undefined : { y: "100%" }}
+              transition={{ duration: reduceMotion ? 0 : 0.18, ease: "easeOut" }}
+              role="region"
+              aria-label={detail.node.title}
+              tabIndex={-1}
+              onKeyDown={(event) => {
+                if (event.key !== "Escape") return;
+                event.stopPropagation();
+                close();
+              }}
+              data-testid="swimlane-node-detail"
+              className="absolute inset-x-0 bottom-0 z-10 flex h-[40%] min-h-0 flex-col overflow-hidden rounded-t-xl border-t border-separator-border bg-background-primary-default outline-none"
+            >
+              <Inspector key={JSON.stringify([scope?.engine, scope?.sessionId, scope?.workspacePath, detailKey])} {...detail} onClose={close} />
+            </motion.aside>
+          )}
+        </AnimatePresence>
+      )}
+    </div>
+  );
+}
+
+function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOpenWorkbench }: InspectorProps & {
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const [liveOutput, setLiveOutput] = useState<string>();
+  const present = useIsPresent();
+  const nativeTaskId = node.lane === "subagent" ? node.agent.nativeTaskId
+    : node.lane === "background" ? node.task.nativeTaskId : undefined;
+  const liveTask = present && node.lane === "background" && node.state === "active" ? nativeTaskId : undefined;
+  useEffect(() => {
+    if (!liveTask || target.engine !== "claude" || !target.sessionId) return;
+    const session = target.sessionId;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = async () => {
+      try {
+        const response = await ipc.controlClaudeTask(session, liveTask, false);
+        if (cancelled) return;
+        if (response?.output !== undefined) setLiveOutput(response.output);
+        timer = setTimeout(() => void refresh(), 1000);
+      } catch {
+        // The task may end between ticks. Keep the last output.
+      }
+    };
+    void refresh();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [liveTask, target.engine, target.sessionId]);
+
+  const bodyRef = useCallback((element: HTMLDivElement | null) => {
+    if (!element) return;
+    if (viewState.detailKey === node.key) element.scrollTop = viewState.detailScrollTop ?? 0;
+    else viewState.detailScrollTop = 0;
+    viewState.detailKey = node.key;
+  }, [node.key, viewState]);
+
+  const stepCount = node.lane === "main" ? node.phase.steps.length
+    : node.lane === "subagent" ? node.agent.activity?.length : undefined;
+  const steps = stepCount !== undefined ? t("subagents.stepCount", { count: stepCount }) : undefined;
+  const engine = CLI_DISPLAY_NAMES[target.engine] ?? target.engine;
+  const model = node.lane === "subagent" ? node.agent.model : undefined;
+  const role = node.lane === "subagent" ? node.agent.subagentType : node.lane === "background" ? node.task.taskType : undefined;
+  const feedback = stop.state?.key === node.key ? stop.state.status : undefined;
+  const { startedAtMs, endedAtMs } = node;
+  const hasElapsed = startedAtMs !== undefined && (node.state === "active" || endedAtMs !== undefined);
+
+  return (
+    <>
+      <header className="shrink-0 border-b border-separator-border bg-background-primary-default px-3 py-2 sm:px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <SwimlaneStatusIcon state={node.state} />
+          <h2 className="min-w-0 flex-1 truncate text-body-2-medium text-text-primary" title={node.title}>{node.title}</h2>
+          {onOpenWorkbench && (
+            <button type="button" onClick={onOpenWorkbench}
+              className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 text-caption-1-medium text-text-secondary outline-none hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring">
+              <ArrowUpRight className="size-3.5" aria-hidden />
+              {t("subagents.fullView")}
+            </button>
+          )}
+          <button type="button" aria-label={t("common.close")} title={t("common.close")} onClick={onClose}
+            className="grid size-6 shrink-0 cursor-pointer place-items-center rounded text-foreground-icon-secondary outline-none hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring">
+            <X className="size-4" aria-hidden />
+          </button>
+        </div>
+        {(hasElapsed || steps) && (
+          <div className="mt-0.5 flex items-center gap-1.5 text-caption-2-regular tabular-nums text-text-tertiary">
+            {hasElapsed && (
+              <span className="inline-flex items-center gap-1.5">
+                <span>{t("subagents.elapsed")}</span>
+                <LiveElapsed startedAtMs={startedAtMs} endedAtMs={endedAtMs} active={present && node.state === "active"} clock />
+              </span>
+            )}
+            {hasElapsed && steps && <span aria-hidden>·</span>}
+            {steps && <span>{steps}</span>}
+          </div>
+        )}
+      </header>
+      <div ref={bodyRef} className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto overscroll-contain px-3 py-2.5 sm:px-4"
+        onScroll={(event) => { viewState.detailScrollTop = event.currentTarget.scrollTop; }}
+      >
+        {feedback && feedback !== "pending" && (
+          <p role="status" className={cx("text-caption-1-regular", feedback === "failed" ? "text-text-error-primary" : "text-text-secondary")}>
+            {t(feedback === "failed" ? "subagents.stopUnavailable" : "subagents.stopRequested")}
+          </p>
+        )}
+        {node.lane === "main" && (
+          <ol className="space-y-2" data-testid="swimlane-phase-steps">
+            {node.phase.steps.map((step) => (
+              <li key={step.key}>
+                <RunToolGroup tools={[{
+                  ...step,
+                  label: step.tool,
+                  args: step.args ?? step.detail,
+                  result: step.stdout === undefined ? step.result : undefined,
+                }]} action={step.kind === "edit" && (
+                  <button type="button" className="cursor-pointer rounded text-caption-1-medium text-text-secondary underline underline-offset-2 outline-none hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                    onClick={() => onOpenChanges(step.editPath)}>
+                    {t("chat.runOpenChanges")}
+                  </button>
+                )} />
+              </li>
+            ))}
+          </ol>
+        )}
+        {node.lane === "subagent" && (
+          <>
+            <TaskPromptBubble prompt={node.agent.detail ?? node.agent.label} />
+            {node.agent.activity && <SwimlaneActivity activity={node.agent.activity} />}
+            {node.agent.result && (
+              <p className="rounded-lg bg-background-secondary-default px-3 py-2 text-body-2-regular whitespace-pre-wrap text-text-primary [overflow-wrap:anywhere] select-text">
+                {node.agent.result}
+              </p>
+            )}
+          </>
+        )}
+        {node.lane === "background" && (
+          <RunToolGroup label={t("subagents.commandGroup")} defaultOpen={node.task.isPersistent && node.state === "active"} tools={[{
+            ...node.task,
+            label: node.title,
+            stdout: liveOutput || node.task.output,
+          }]} />
+        )}
+      </div>
+      <footer className="flex min-w-0 shrink-0 items-center gap-1.5 border-t border-separator-border bg-background-primary-default px-3 py-2 sm:px-4">
+        <span className="min-w-0 truncate rounded-md bg-background-secondary-default px-1.5 py-0.5 text-caption-2-medium leading-4 text-text-secondary" title={engine}>{engine}</span>
+        {model && <ModelBadge model={model} />}
+        {role && role !== model && <span title={role} className="min-w-0 truncate text-caption-2-regular text-text-tertiary">{role}</span>}
+        {steps && <span className="shrink-0 text-caption-2-regular tabular-nums text-text-tertiary">{steps}</span>}
+        {node.lane !== "main" && node.state === "active" && (
+          <div className="ml-auto shrink-0">
+            <SwimlaneStopButton stop={stop} nodeKey={node.key} nativeTaskId={nativeTaskId} />
+          </div>
+        )}
+      </footer>
+    </>
+  );
+}

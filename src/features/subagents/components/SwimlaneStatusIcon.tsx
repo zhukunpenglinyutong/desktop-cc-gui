@@ -1,0 +1,21 @@
+import Circle from "lucide-react/dist/esm/icons/circle";
+import CircleAlert from "lucide-react/dist/esm/icons/circle-alert";
+import CircleCheck from "lucide-react/dist/esm/icons/circle-check";
+import LoaderCircle from "lucide-react/dist/esm/icons/loader-circle";
+
+export type SwimlaneStatus = "active" | "complete" | "pending" | "failed" | "blocked";
+
+export function SwimlaneStatusIcon({ state }: { state: SwimlaneStatus }) {
+  if (state === "active") {
+    return <LoaderCircle className="size-3.5 shrink-0 text-button-ghost-foreground motion-safe:animate-spin" aria-hidden />;
+  }
+  if (state === "complete") {
+    return <CircleCheck className="size-3.5 shrink-0 text-notification-success-foreground" aria-hidden />;
+  }
+  if (state === "failed" || state === "blocked") {
+    return <CircleAlert className={state === "failed"
+      ? "size-3.5 shrink-0 text-text-error-primary"
+      : "size-3.5 shrink-0 text-text-warning-primary"} aria-hidden />;
+  }
+  return <Circle className="size-3.5 shrink-0 text-foreground-icon-tertiary" aria-hidden />;
+}

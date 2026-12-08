@@ -1,7 +1,7 @@
 import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { type Message } from "@/lib/ipc";
 import { argText, parseTimestampMs, resultTextFromRow, runRowsOf } from "./history";
-import { commandHead, COMMAND_TOOLS, RIPGREP, SHELLS } from "./shell-commands";
+import { commandArgument, commandHead, commandOutput, COMMAND_TOOLS, resultIndicatesFailure, RIPGREP, SHELLS } from "./shell-commands";
 import type { AgentTaskStep, AgentTaskStepState, BackgroundTaskState, SubagentRef } from "./types";
 
 /**
@@ -29,28 +29,40 @@ export function isSubagentToolLabel(text: string): boolean {
   return false;
 }
 
-/** Extract descriptive label, role type, and detail from tool call payload. */
+function recordOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" ? value as Record<string, unknown> : {};
+}
+
+export function reportedModel(value: unknown): string | undefined {
+  const row = recordOf(value);
+  return argText(row.model) ?? argText(recordOf(row.subagent).model);
+}
+
+/** Extract descriptive label, role, model and prompt from a tool call. */
 export function extractSubagentTaskInfo(message: Message): {
   label: string;
   subagentType?: string;
+  model?: string;
   detail?: string;
 } {
-  const args = (message.args && typeof message.args === "object" ? message.args : {}) as Record<string, unknown>;
+  const args = recordOf(message.args);
+  const subagent = recordOf(args.subagent);
+  const prompt = argText(args.prompt) ?? argText(subagent.prompt) ?? argText(args.task) ?? argText(subagent.task);
 
   const subagentType =
     typeof args.subagent_type === "string" && args.subagent_type.trim()
       ? args.subagent_type.trim()
       : typeof args.type === "string" && args.type.trim()
         ? args.type.trim()
-        : undefined;
+        : argText(subagent.type);
 
   const descCandidates = [
     args.description,
     args.subject,
     args.activeForm,
     args.title,
-    args.task,
-    args.prompt,
+    subagent.description,
+    prompt,
   ];
   let description: string | undefined;
   for (const c of descCandidates) {
@@ -79,14 +91,11 @@ export function extractSubagentTaskInfo(message: Message): {
     label = `[${name}] ${message.text}`;
   }
 
-  let detail: string | undefined;
-  if (typeof args.prompt === "string" && args.prompt.trim() && args.prompt.trim() !== description) {
-    detail = args.prompt.trim();
-  } else if (typeof args.description === "string" && args.description.trim() && args.description.trim() !== description) {
-    detail = args.description.trim();
-  }
-
-  return { label, subagentType, detail };
+  return {
+    label, subagentType,
+    model: reportedModel(message.result) ?? reportedModel(args),
+    detail: prompt,
+  };
 }
 
 /** The harness may send an array directly or encode it as JSON text. */
@@ -115,6 +124,7 @@ export function dispatchRefsByIndex(args: unknown): (SubagentRef | undefined)[] 
       id,
       label: argText(row.description) ?? id,
       agent: argText(row.agent) ?? argText(row.subagent_type),
+      model: reportedModel(row),
       // The assignment is what the panel shows on click, so it stays whole.
       detail: argText(row.task) ?? argText(row.prompt),
     };
@@ -271,17 +281,42 @@ export function jobStatesFromResult(result: unknown): ReadonlyMap<string, AgentT
   return states;
 }
 
+const reportedActivities = new WeakMap<object, NonNullable<AgentTaskStep["activity"]>>();
+
 export function reportedActivity(value: unknown): AgentTaskStep["activity"] {
   if (!value || typeof value !== "object") return undefined;
-  const source = value as { steps?: unknown; details?: { steps?: unknown } };
-  const steps = source.steps ?? source.details?.steps;
+  const cached = reportedActivities.get(value);
+  if (cached) return cached.length ? cached : undefined;
+  const source = recordOf(value);
+  const steps = source.steps ?? recordOf(source.details).steps;
   if (!Array.isArray(steps)) return undefined;
-  const activity = steps.flatMap((step) => {
-    if (typeof step === "string" && step.trim()) return [{ label: step.trim() }];
-    if (!step || typeof step !== "object") return [];
-    const label = argText(step.title) ?? argText(step.label) ?? argText(step.name);
-    return label ? [{ label, status: argText(step.status) }] : [];
+
+  const activity = steps.flatMap<NonNullable<AgentTaskStep["activity"]>[number]>((entry) => {
+    if (typeof entry === "string" && entry.trim()) return [{ label: entry.trim() }];
+    const step = recordOf(entry);
+    const args = step.args ?? step.arguments ?? step.input;
+    const command = commandArgument(step) ?? (typeof args === "object" ? commandArgument(args) : undefined);
+    const kind = step.type ?? step.kind ?? step.role;
+    const label = argText(step.title) ?? argText(step.label) ?? argText(step.text) ?? argText(step.name);
+    const tool = argText(step.tool) ?? argText(step.toolName) ?? argText(step.tool_name)
+      ?? (command || kind === "tool" || kind === "tool_call" || kind === "command_execution" ? argText(step.name) ?? label ?? command : undefined);
+    const status = argText(step.status);
+    if (!tool) return label ? [{ label, status }] : [];
+
+    const result = step.result ?? step.output;
+    // Some engines put status on the step and the exit code in its result.
+    // Classify the envelope together so an rg no-match stays a normal result.
+    const report = { ...step, ...recordOf(result) };
+    const { output, stderr } = commandOutput(report);
+    const stdout = output ?? (command ? argText(result) : undefined);
+    const state = resultIndicatesFailure(report, command) ? "failed"
+      : agentState(report.status) ?? (result != null || stdout || stderr ? "complete" : undefined);
+    return [{
+      label: label ?? tool, status, tool, command, args, stdout, stderr, state,
+      result: stdout || stderr ? undefined : result,
+    }];
   });
+  reportedActivities.set(value, activity);
   return activity.length ? activity : undefined;
 }
 
@@ -354,9 +389,10 @@ type ClaudeTaskReport = {
   state: BackgroundTaskState;
   toolCallId?: string;
   type?: string;
+  model?: string;
   description?: string;
   summary?: string;
-  step?: string;
+  activity?: NonNullable<AgentTaskStep["activity"]>;
   endedAtMs?: number;
 };
 
@@ -374,13 +410,23 @@ export function claudeTaskReports(messages: Message[]) {
     if (!id) continue;
     const previous = reports.get(id);
     const state = task.status === "failed" ? "failed" : agentState(task.status) ?? previous?.state ?? "active";
+    const lastTool = argText(task.last_tool_name);
+    const summary = argText(task.summary);
+    let activity = previous?.activity;
+    if (lastTool) {
+      activity ??= [];
+      const status = state === "active" ? summary : undefined;
+      if (activity.at(-1)?.label !== lastTool) activity.push({ label: lastTool, status });
+      else if (status) activity[activity.length - 1] = { label: lastTool, status };
+    }
     reports.set(id, {
       id, state,
       toolCallId: argText(task.tool_use_id) ?? previous?.toolCallId,
       type: argText(task.task_type) ?? previous?.type,
+      model: reportedModel(task) ?? previous?.model,
       description: argText(task.description) ?? previous?.description,
-      summary: argText(task.summary) ?? previous?.summary,
-      step: argText(task.last_tool_name) ?? previous?.step,
+      summary: summary ?? previous?.summary,
+      activity,
       endedAtMs: state === "active" ? undefined : parseTimestampMs(row.ts),
     });
   }

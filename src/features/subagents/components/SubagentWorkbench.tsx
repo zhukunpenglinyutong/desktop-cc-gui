@@ -7,30 +7,34 @@ import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 import { useChatStore } from "@/features/chat/store";
 import { dismissCenterSurfaces } from "@/features/chat/center-surfaces";
+import { requestOpenChangesPanel } from "@/features/git/store";
 import { useSubagentWorkbenchStore } from "../store";
 import { useSubagentLanes } from "../use-subagent-lanes";
 import { baseName, laneStepId, resolveSelection, type SubagentLane } from "../overview";
-import { SwimlaneCanvas, type SwimlaneViewState } from "./SwimlaneCanvas";
+import { SwimlaneCanvas } from "./SwimlaneCanvas";
+import { SwimlaneInspectorFrame } from "./SwimlaneInspector";
+import { useSwimlaneTaskStop } from "./SwimlaneTaskStop";
+import { selectSwimlaneNode, type SwimlaneSelection, type SwimlaneViewState } from "./swimlane-node";
 
-/** One lane: the session's short label (workspace folder + engine) and a
- *  horizontally scrolling row of its subagent blocks, in dispatch order —
- *  the swimlane the user asked for: progress reads left→right per
- *  session, one row per conversation. */
+/** One card per open conversation with its own filter and scroll position. */
 const SubagentLaneRow = memo(function SubagentLaneRow({
   lane,
-  selectedKey,
+  selected,
   onSelectStep,
   onOpenSession,
   viewState,
 }: {
   lane: SubagentLane;
-  selectedKey: string | null;
+  selected: SwimlaneSelection | null;
   onSelectStep: (id: string) => void;
   onOpenSession: (lane: SubagentLane) => void;
   viewState: SwimlaneViewState;
 }) {
   const { t } = useTranslation();
-  const selectNode = useCallback((key: string | null) => onSelectStep(key ? laneStepId(lane.key, key) : ""), [onSelectStep, lane.key]);
+  const selectNode = useCallback((key: string | null) => {
+    viewState.detailScrollTop = 0;
+    onSelectStep(key ? laneStepId(lane.key, key) : "");
+  }, [onSelectStep, lane.key, viewState]);
   // 跟页签条同一套标题规则（customTitle || title || 新对话）：同一个项目
   // 开了多个对话时，光靠文件夹名 + 引擎名分不清是哪一个（issue 6 回归）。
   const sessionLabel = lane.title ?? t("chat.newChat");
@@ -58,7 +62,7 @@ const SubagentLaneRow = memo(function SubagentLaneRow({
       <div className="overflow-hidden rounded-lg border border-separator-border bg-background-primary-default">
         <SwimlaneCanvas
           graph={lane.graph}
-          selectedKey={selectedKey?.slice(lane.key.length + 2) ?? null}
+          selected={selected}
           onSelectKey={selectNode}
           viewState={viewState}
           compact
@@ -86,12 +90,16 @@ function VisibleWorkbench({ viewState }: { viewState: WorkbenchViewState }) {
   const select = useSubagentWorkbenchStore((s) => s.select);
   const focusTab = useChatStore((s) => s.focusTab);
 
-  const selection = resolveSelection(lanes, selectedKey);
+  const selection = useMemo(() => resolveSelection(lanes, selectedKey), [lanes, selectedKey]);
+  const selectedLane = selection?.lane;
+  const node = useMemo(() => selection
+    ? selectSwimlaneNode(selection.lane.graph, selection.step.key, t) : null, [selection, t]);
+  const stop = useSwimlaneTaskStop(selectedLane, true);
   const laneListRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (laneListRef.current) laneListRef.current.scrollTop = viewState.scrollTop;
   }, [viewState]);
-  const resolvedKey = selection ? selectedKey : null;
+  const resolvedKey = node ? selectedKey : null;
   useEffect(() => {
     if (!resolvedKey) return;
     laneListRef.current?.querySelector('[data-swimlane-node][aria-pressed="true"]')?.scrollIntoView?.({
@@ -115,37 +123,51 @@ function VisibleWorkbench({ viewState }: { viewState: WorkbenchViewState }) {
     viewState.lanes = new Map(lanes.map((lane, index) => [lane.key, laneViews[index]]));
   }, [lanes, laneViews, viewState]);
 
+  const detailView = selectedLane ? laneViews[lanes.indexOf(selectedLane)] : undefined;
   return (
-    <div className="@container h-full min-h-0 w-full">
-      <div className="flex h-full min-h-0 flex-col @min-[40rem]:flex-row">
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <header className="flex flex-wrap items-center gap-2 border-b border-separator-border px-4 py-3">
-            <Bot className="size-4 text-foreground-icon-primary" aria-hidden />
-            <h2 className="text-body-medium text-text-primary">{t("subagents.title")}</h2>
-            <span className="text-caption-1-regular text-text-tertiary">{t("subagents.subtitle")}</span>
-          </header>
-          <div ref={laneListRef} onScroll={(e) => { viewState.scrollTop = e.currentTarget.scrollTop; }} className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-4">
-            {lanes.length === 0 ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-1.5 text-center">
-                <Bot className="size-6 text-foreground-icon-tertiary" aria-hidden />
-                <p className="text-body-2-medium text-text-secondary">{t("subagents.emptyTitle")}</p>
-                <p className="max-w-sm text-caption-1-regular text-text-tertiary">{t("subagents.emptyBody")}</p>
-              </div>
-            ) : (
-              lanes.map((lane, index) => (
-                <SubagentLaneRow
-                  key={lane.key}
-                  lane={lane}
-                  selectedKey={selectedKey?.startsWith(lane.key + "::") ? selectedKey : null}
-                  onSelectStep={selectStep}
-                  viewState={laneViews[index]}
-                  onOpenSession={openSession}
-                />
-              ))
-            )}
-          </div>
+    <div className="flex h-full min-h-0 w-full flex-col">
+      <SwimlaneInspectorFrame
+        onClose={() => {
+          if (detailView) detailView.detailScrollTop = 0;
+          select(null);
+        }}
+        inspector={node && selectedLane && detailView ? {
+          node,
+          target: selectedLane,
+          viewState: detailView,
+          stop,
+          onOpenChanges: (path) => {
+            openSession(selectedLane);
+            requestOpenChangesPanel(path ? { workspacePath: selectedLane.workspacePath, path } : undefined);
+          },
+        } : undefined}
+      >
+        <header className="flex flex-wrap items-center gap-2 border-b border-separator-border px-4 py-3">
+          <Bot className="size-4 text-foreground-icon-primary" aria-hidden />
+          <h2 className="text-body-medium text-text-primary">{t("subagents.title")}</h2>
+          <span className="text-caption-1-regular text-text-tertiary">{t("subagents.subtitle")}</span>
+        </header>
+        <div ref={laneListRef} onScroll={(e) => { viewState.scrollTop = e.currentTarget.scrollTop; }} className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-4">
+          {lanes.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-1.5 text-center">
+              <Bot className="size-6 text-foreground-icon-tertiary" aria-hidden />
+              <p className="text-body-2-medium text-text-secondary">{t("subagents.emptyTitle")}</p>
+              <p className="max-w-sm text-caption-1-regular text-text-tertiary">{t("subagents.emptyBody")}</p>
+            </div>
+          ) : (
+            lanes.map((lane, index) => (
+              <SubagentLaneRow
+                key={lane.key}
+                lane={lane}
+                selected={lane === selectedLane ? node : null}
+                onSelectStep={selectStep}
+                viewState={laneViews[index]}
+                onOpenSession={openSession}
+              />
+            ))
+          )}
         </div>
-      </div>
+      </SwimlaneInspectorFrame>
     </div>
   );
 }
