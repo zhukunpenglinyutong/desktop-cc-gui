@@ -836,7 +836,7 @@ impl AcpProcess {
             if line.is_empty() {
                 continue;
             }
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
+            let Some(value) = parse_jsonrpc_line(line) else {
                 continue;
             };
             let parsed = parse_acp_line(&value);
@@ -871,6 +871,16 @@ impl AcpProcess {
     async fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         self.write_line(&jsonrpc_notification(method, params)).await
     }
+}
+
+/// One stdout line as JSON. A CLI prompt printed without a newline (qodercli's
+/// MCP OAuth "Do you want to continue? [Y/n]:") glues the next JSON-RPC message
+/// onto its line, so a line that fails whole is retried from that message.
+fn parse_jsonrpc_line(line: &str) -> Option<Value> {
+    serde_json::from_str(line).ok().or_else(|| {
+        let start = line.find(r#"{"jsonrpc""#).filter(|start| *start > 0)?;
+        serde_json::from_str(&line[start..]).ok()
+    })
 }
 
 pub(crate) struct SpawnedAcp {
@@ -935,17 +945,13 @@ pub(crate) fn spawn_piped_acp(
 const ACP_LAUNCH_ARGS: [&str; 3] = ["--acp", "--permission-mode", "bypass_permissions"];
 
 /// The catalog probe is a throwaway handshake in the temp dir, but qodercli
-/// still loads the user's plugin MCP servers there. An unfinished OAuth
-/// prompt is written to stdout without a trailing newline, so the JSON-RPC
-/// result lands on the prompt line and the line parser drops it until the
-/// probe times out with an empty catalog. `session/new`'s `mcpServers: []`
-/// only lists client-provided servers; `--strict-mcp-config` drops the CLI's
-/// own servers for this handshake. Real turns keep the user's MCP servers.
-const MODEL_PROBE_MCP_ARGS: [&str; 3] = [
-    "--strict-mcp-config",
-    "--mcp-config",
-    r#"{"mcpServers":{}}"#,
-];
+/// still loads the user's plugin MCP servers there (an unfinished OAuth among
+/// them prints a prompt onto stdout). `session/new`'s `mcpServers: []` only
+/// lists client-provided servers; `--strict-mcp-config` alone drops the CLI's
+/// own and plugin servers (qodercli 1.1.28+). No inline `--mcp-config` JSON:
+/// its quotes break `cmd /c` for a `.cmd` shim on a path with spaces.
+/// Real turns keep the user's MCP servers.
+const MODEL_PROBE_MCP_ARGS: [&str; 1] = ["--strict-mcp-config"];
 
 fn acp_command(bin: &str, extra_args: &[&str]) -> Command {
     let mut command = super::command_for_binary(bin);
@@ -1615,8 +1621,6 @@ mod tests {
                 "--permission-mode",
                 "bypass_permissions",
                 "--strict-mcp-config",
-                "--mcp-config",
-                r#"{"mcpServers":{}}"#,
             ]
             .as_slice()
         );
@@ -1731,6 +1735,41 @@ mod tests {
             "{settled_in:?}"
         );
         assert!(sent.contains("\"session/cancel\""), "{sent}");
+    }
+
+    /// A CLI prompt printed without a newline (qodercli's MCP OAuth
+    /// "[Y/n]:") glues the JSON-RPC reply onto its line; the reply must still
+    /// settle the request instead of being dropped until the timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reply_glued_to_a_cli_prompt_still_settles_the_request() {
+        let directory =
+            std::env::temp_dir().join(format!("ccgui-acp-glued-reply-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": { "ok": true } });
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            &format!(
+                "read request; printf 'Do you want to continue? [Y/n]: '; echo '{response}'; exec sleep 30"
+            ),
+        ]);
+        let mut spawned = spawn_piped_acp(&mut command, "sh", &directory).unwrap();
+        let killed = AtomicBool::new(false);
+        let result = spawned
+            .acp
+            .request(
+                "session/new",
+                json!({ "cwd": "/tmp", "mcpServers": [] }),
+                Duration::from_secs(5),
+                &killed,
+                None,
+                &mut |_| {},
+            )
+            .await;
+        teardown(&mut spawned.child).await;
+        let _ = std::fs::remove_dir_all(&directory);
+        assert_eq!(result.unwrap(), json!({ "ok": true }));
     }
 
     /// Paused time races past the child process, so wait on the wall clock
