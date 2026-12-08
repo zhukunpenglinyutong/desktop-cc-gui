@@ -1,0 +1,389 @@
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
+import { type Message } from "@/lib/ipc";
+import { argText, parseTimestampMs, resultTextFromRow, runRowsOf } from "./history";
+import { commandHead, COMMAND_TOOLS, RIPGREP, SHELLS } from "./shell-commands";
+import type { AgentTaskStep, AgentTaskStepState, BackgroundTaskState, SubagentRef } from "./types";
+
+/**
+ * Live subagent/task detection from the message stream.
+ *
+ * Engine events carry tool calls as `role: "tool"` rows whose text is the
+ * tool label (engine-dependent: Claude "Task" / "Agent" / "Workflow",
+ * pi-family "task · intent", Codex/Grok spawn_* names, Kimi agent swarm).
+ */
+export function isSubagentToolLabel(text: string): boolean {
+  if (!text) return false;
+  // pi-family labels are "name · intent" — match on the tool name head.
+  const head = text.split("·")[0].trim().toLowerCase();
+  const executable = commandHead(head).name;
+  if (SHELLS.test(executable) || RIPGREP.test(executable) || COMMAND_TOOLS.test(executable.replace(/-/g, "_"))) return false;
+  const first = head.split(/[\s/\\]+/)[0].replace(/-/g, "_");
+  if (first === "task" || first === "agent" || first === "subagent") return true;
+  if (first === "spawn" || first === "spawn_agent" || first === "spawn_subagent") return true;
+  if (first === "workflow" || first === "run_workflow" || first === "pipeline") return true;
+  if (first === "dispatch" || first === "dispatch_agent" || first === "delegate") return true;
+  if (/^subagent\s*\d+/.test(head)) return true;
+  if (head.includes("spawn agent") || head.includes("spawn subagent")) return true;
+  if (head.includes("agent swarm") || head.includes("agent_swarm")) return true;
+  if (head.includes("workflow") || head.includes("subagent")) return true;
+  return false;
+}
+
+/** Extract descriptive label, role type, and detail from tool call payload. */
+export function extractSubagentTaskInfo(message: Message): {
+  label: string;
+  subagentType?: string;
+  detail?: string;
+} {
+  const args = (message.args && typeof message.args === "object" ? message.args : {}) as Record<string, unknown>;
+
+  const subagentType =
+    typeof args.subagent_type === "string" && args.subagent_type.trim()
+      ? args.subagent_type.trim()
+      : typeof args.type === "string" && args.type.trim()
+        ? args.type.trim()
+        : undefined;
+
+  const descCandidates = [
+    args.description,
+    args.subject,
+    args.activeForm,
+    args.title,
+    args.task,
+    args.prompt,
+  ];
+  let description: string | undefined;
+  for (const c of descCandidates) {
+    if (typeof c === "string" && c.trim()) {
+      description = c.trim();
+      break;
+    }
+  }
+
+  const name = typeof args.name === "string" && args.name.trim() ? args.name.trim() : undefined;
+
+  let label = message.text;
+  if (message.text.includes("·")) {
+    label = message.text;
+  } else if (description) {
+    if (subagentType) {
+      label = `[${subagentType}] ${description}`;
+    } else if (name) {
+      label = `[${name}] ${description}`;
+    } else {
+      label = description;
+    }
+  } else if (subagentType) {
+    label = name ? `[${subagentType}] ${name}` : `[${subagentType}] ${message.text}`;
+  } else if (name) {
+    label = `[${name}] ${message.text}`;
+  }
+
+  let detail: string | undefined;
+  if (typeof args.prompt === "string" && args.prompt.trim() && args.prompt.trim() !== description) {
+    detail = args.prompt.trim();
+  } else if (typeof args.description === "string" && args.description.trim() && args.description.trim() !== description) {
+    detail = args.description.trim();
+  }
+
+  return { label, subagentType, detail };
+}
+
+/** The harness may send an array directly or encode it as JSON text. */
+const argArray = (value: unknown): unknown[] => {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== "string") return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+/** The agents a `tasks[]` dispatch spells out. This is the only call shape
+ *  that states an agent's kind and assignment, so it is also the source every
+ *  later id-only reference inherits from. */
+export function dispatchRefsByIndex(args: unknown): (SubagentRef | undefined)[] {
+  if (!args || typeof args !== "object") return [];
+  return argArray((args as Record<string, unknown>).tasks).map((entry) => {
+    if (!entry || typeof entry !== "object") return undefined;
+    const row = entry as Record<string, unknown>;
+    const id = argText(row.name) ?? argText(row.id) ?? argText(row.label);
+    if (!id) return undefined;
+    return {
+      id,
+      label: argText(row.description) ?? id,
+      agent: argText(row.agent) ?? argText(row.subagent_type),
+      // The assignment is what the panel shows on click, so it stays whole.
+      detail: argText(row.task) ?? argText(row.prompt),
+    };
+  });
+}
+
+export function dispatchRefsFromArgs(args: unknown): SubagentRef[] {
+  return dispatchRefsByIndex(args).filter((ref): ref is SubagentRef => ref !== undefined);
+}
+
+/** OMP progress indexes are zero-based positions in the original tasks array,
+ *  including partial/out-of-order snapshots. `id` is the allocated agent id,
+ *  not the async job handle. Only a singleton is unambiguous without index. */
+export function dispatchIdsFromProgress(
+  refs: (SubagentRef | undefined)[],
+  result: unknown,
+): Map<SubagentRef, string> {
+  const ids = new Map<SubagentRef, string>();
+  if (!result || typeof result !== "object") return ids;
+  const details = (result as Record<string, unknown>).details;
+  if (!details || typeof details !== "object") return ids;
+  const progress = (details as Record<string, unknown>).progress;
+  if (!Array.isArray(progress)) return ids;
+  const byIndex = new Map<number, string>();
+  const byId = new Map<string, number>();
+  const ambiguous = new Set<number>();
+  for (const entry of progress) {
+    if (!entry || typeof entry !== "object") continue;
+    const row = entry as Record<string, unknown>;
+    const id = argText(row.id);
+    const index = row.index === undefined && refs.length === 1 && progress.length === 1
+      ? 0
+      : row.index;
+    if (!id || typeof index !== "number" || !Number.isSafeInteger(index) || !refs[index]) continue;
+    if (byIndex.has(index)) ambiguous.add(index);
+    const previous = byId.get(id);
+    if (previous !== undefined && previous !== index) {
+      ambiguous.add(previous);
+      ambiguous.add(index);
+    }
+    byIndex.set(index, id);
+    byId.set(id, index);
+  }
+  for (const [index, id] of byIndex) {
+    const ref = refs[index];
+    if (ref && !ambiguous.has(index)) ids.set(ref, id);
+  }
+  return ids;
+}
+
+/** The ids a coordination (`hub`) call names on its own — a wait, a cancel,
+ *  a targeted roster check. These say who is out there, never what kind of
+ *  agent it is or what it was told to do. */
+export function waitIdsFromArgs(args: unknown): string[] {
+  if (!args || typeof args !== "object") return [];
+  const ids: string[] = [];
+  for (const entry of argArray((args as Record<string, unknown>).ids)) {
+    const id = argText(entry);
+    // hub background job handles are processes/waits, not delegated agents.
+    if (id && !/^bg_/i.test(id)) ids.push(id);
+  }
+  return ids;
+}
+
+/** The subagents one delegation call names, in call order. A `task` call
+ *  spells out the agents it spawns under `tasks[]`; a `hub` wait names the
+ *  ids it is waiting on. A call that names none (a roster check, a bare
+ *  delegation) is left to the caller as a single step of its own. */
+export function subagentRefsFromArgs(args: unknown): SubagentRef[] {
+  const refs = dispatchRefsFromArgs(args);
+  for (const id of waitIdsFromArgs(args)) refs.push({ id });
+  return refs;
+}
+
+/** The dispatch behind an id a `hub` call named on its own. The id the run
+ *  reports back is not always the name the dispatch asked for: a re-spawn is
+ *  disambiguated with a numeric suffix, so "PluginReview-2" is the runtime id
+ *  of the agent dispatched as "PluginReview". Only a trailing `-<digits>`
+ *  counts — looser prefix matching would let unrelated agents inherit each
+ *  other's kind and assignment. */
+export function resolveDispatch(
+  id: string,
+  dispatched: Map<string, SubagentRef>,
+): SubagentRef | undefined {
+  const exact = dispatched.get(id);
+  if (exact) return exact;
+  const base = id.replace(/-\d+$/, "");
+  return base === id ? undefined : dispatched.get(base);
+}
+
+/** Engine status word → panel state. One table for both the panel and the
+ *  hidden-delivery filter: a word this returns `undefined` for is never
+
+ *  treated as settled by either side. */
+export function agentState(status: unknown): AgentTaskStepState | undefined {
+  if (typeof status !== "string") return undefined;
+  switch (status.trim().toLowerCase()) {
+    case "active":
+    case "in_progress":
+    case "pending":
+    case "queued":
+    case "running":
+      return "active";
+    case "aborted":
+    case "canceled":
+    case "cancelled":
+    case "complete":
+    case "completed":
+    case "done":
+    case "error":
+    case "errored":
+    case "failed":
+    case "finished":
+    case "idle":
+    case "killed":
+    case "parked":
+    case "stopped":
+    case "succeeded":
+    case "success":
+    case "timed_out":
+    case "timeout":
+      return "complete";
+    default:
+      return undefined;
+  }
+}
+
+/** Shared empty result: most rows carry no tool result, and the fold runs on
+ *  every stream flush, so allocating a Map per row is pure churn. Callers only
+ *  read it. */
+const NO_JOB_STATES: ReadonlyMap<string, AgentTaskStepState> = new Map();
+
+/** Job states from tool results and hidden status deliveries: `details.jobs`
+ *  on a wait, `details.peers` on a roster, `details.progress` on a dispatch.
+ *  Unknown states are ignored instead of being guessed terminal. */
+export function jobStatesFromResult(result: unknown): ReadonlyMap<string, AgentTaskStepState> {
+  if (!result || typeof result !== "object") return NO_JOB_STATES;
+  const states = new Map<string, AgentTaskStepState>();
+  const details = (result as Record<string, unknown>).details;
+  if (!details || typeof details !== "object") return NO_JOB_STATES;
+  const buckets = ["jobs", "peers", "progress"].map((key) =>
+    (details as Record<string, unknown>)[key],
+  );
+  for (const bucket of buckets) {
+    if (!Array.isArray(bucket)) continue;
+    for (const entry of bucket) {
+      if (!entry || typeof entry !== "object") continue;
+      const row = entry as Record<string, unknown>;
+      const id = argText(row.id) ?? argText(row.agentId) ?? argText(row.jobId);
+      const state = agentState(row.status);
+      if (id && state) states.set(id, state);
+    }
+  }
+  return states;
+}
+
+export function reportedActivity(value: unknown): AgentTaskStep["activity"] {
+  if (!value || typeof value !== "object") return undefined;
+  const source = value as { steps?: unknown; details?: { steps?: unknown } };
+  const steps = source.steps ?? source.details?.steps;
+  if (!Array.isArray(steps)) return undefined;
+  const activity = steps.flatMap((step) => {
+    if (typeof step === "string" && step.trim()) return [{ label: step.trim() }];
+    if (!step || typeof step !== "object") return [];
+    const label = argText(step.title) ?? argText(step.label) ?? argText(step.name);
+    return label ? [{ label, status: argText(step.status) }] : [];
+  });
+  return activity.length ? activity : undefined;
+}
+
+/** Per-job final reports from `details.jobs` / `details.peers` /
+ *  `details.progress` — the same buckets `jobStatesFromResult` reads
+ *  states from, kept as a separate map so this purely-additive read never
+ *  changes the existing state fold's behavior or its cache. */
+export function jobResultsFromResult(result: unknown): ReadonlyMap<string, string> {
+  const texts = new Map<string, string>();
+  if (!result || typeof result !== "object") return texts;
+  const details = (result as Record<string, unknown>).details;
+  if (!details || typeof details !== "object") return texts;
+  const buckets = ["jobs", "peers", "progress"].map((key) => (details as Record<string, unknown>)[key]);
+  for (const bucket of buckets) {
+    if (!Array.isArray(bucket)) continue;
+    for (const entry of bucket) {
+      if (!entry || typeof entry !== "object") continue;
+      const row = entry as Record<string, unknown>;
+      const id = argText(row.id) ?? argText(row.agentId) ?? argText(row.jobId);
+      const text = resultTextFromRow(row);
+      if (id && text) texts.set(id, text);
+    }
+  }
+  return texts;
+}
+
+/** An unfiltered `hub jobs` result is the complete process-local roster. A
+ *  refresh re-reads such a result as a hidden status row: it keeps its `op`
+ *  and arguments, so absence still means "ended" there. */
+export function isCompleteJobsRoster(message: Message): boolean {
+  if (message.role !== "tool" && message.role !== AGENT_STATUS_ROLE) return false;
+  if (!message.result || typeof message.result !== "object") return false;
+  const details = (message.result as Record<string, unknown>).details;
+  if (!details || typeof details !== "object") return false;
+  const args = message.args && typeof message.args === "object"
+    ? message.args as Record<string, unknown>
+    : {};
+  const roster = details as Record<string, unknown>;
+  return args.op === "jobs" &&
+    roster.op === "jobs" &&
+    // Any filter arg (`ids`, a future `status`, …) means a partial roster,
+    // not the complete one — only a bare `op`-only call qualifies.
+    Object.keys(args).every((key) => key === "op") &&
+    Array.isArray(roster.jobs) &&
+    roster.jobs.every((entry) => {
+      if (!entry || typeof entry !== "object") return false;
+      const row = entry as Record<string, unknown>;
+      return !!(argText(row.id) ?? argText(row.agentId) ?? argText(row.jobId)) && agentState(row.status) !== undefined;
+    });
+}
+
+/** Tool name head of a tool row's label ("task · Dispatching…" → "task").
+ *  The tag a row falls back to when the harness names no agent kind: the
+ *  `task` tool writes `agent` on some dispatches (scout batches) and omits it
+ *  on others (task batches), and a row with no tag at all says nothing about
+ *  where it came from.
+ *
+ *  `hub` is excluded: it is the coordination tool, not an agent kind, so a
+ *  wait-named agent whose dispatch cannot be resolved must render untagged
+ *  rather than claim a kind it never had.
+ */
+export function toolHead(text: string): string | undefined {
+  const head = text.split("·")[0].trim().split(/[\s/\\]+/)[0];
+  if (!head || head.length > 24) return undefined;
+  return head.toLowerCase() === "hub" ? undefined : head;
+}
+
+type ClaudeTaskReport = {
+  id: string;
+  state: BackgroundTaskState;
+  toolCallId?: string;
+  type?: string;
+  description?: string;
+  summary?: string;
+  step?: string;
+  endedAtMs?: number;
+};
+
+const claudeReports = new WeakMap<Message[], Map<string, ClaudeTaskReport>>();
+export function claudeTaskReports(messages: Message[]) {
+  const cached = claudeReports.get(messages);
+  if (cached) return cached;
+  const reports = new Map<string, ClaudeTaskReport>();
+  for (const { row } of runRowsOf(messages).signals) {
+    if (row.role !== AGENT_STATUS_ROLE || !row.result || typeof row.result !== "object") continue;
+    const data = (row.result as Record<string, unknown>).claudeTask;
+    if (!data || typeof data !== "object") continue;
+    const task = data as Record<string, unknown>;
+    const id = argText(task.id);
+    if (!id) continue;
+    const previous = reports.get(id);
+    const state = task.status === "failed" ? "failed" : agentState(task.status) ?? previous?.state ?? "active";
+    reports.set(id, {
+      id, state,
+      toolCallId: argText(task.tool_use_id) ?? previous?.toolCallId,
+      type: argText(task.task_type) ?? previous?.type,
+      description: argText(task.description) ?? previous?.description,
+      summary: argText(task.summary) ?? previous?.summary,
+      step: argText(task.last_tool_name) ?? previous?.step,
+      endedAtMs: state === "active" ? undefined : parseTimestampMs(row.ts),
+    });
+  }
+  claudeReports.set(messages, reports);
+  return reports;
+}

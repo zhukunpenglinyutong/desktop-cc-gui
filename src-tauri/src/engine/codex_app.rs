@@ -115,6 +115,7 @@ struct TurnView {
     /// it would print the answer twice. Same for reasoning.
     streamed_message: Option<String>,
     streamed_reasoning: Option<String>,
+    command_output: HashMap<String, String>,
     /// Turn id from the `turn/start` reply — the handle `turn/interrupt` needs.
     turn_id: Option<String>,
     /// The thread this run drives, set once `thread/start`/`thread/resume`
@@ -443,6 +444,26 @@ fn handle_notification(
                 }
             }
         }
+        "item/commandExecution/outputDelta" => {
+            if let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str()) {
+                if let Some(output) = view.command_output.get_mut(id) {
+                    output.push_str(delta);
+                    let mut trim = output.len().saturating_sub(64 * 1024);
+                    while !output.is_char_boundary(trim) {
+                        trim += 1;
+                    }
+                    output.drain(..trim);
+                    core.dispatch_event(
+                        state,
+                        tool_result_patch_with_id(
+                            "shell",
+                            Some(&json!({"aggregatedOutput": output, "status": "running"})),
+                            Some(id),
+                        ),
+                    );
+                }
+            }
+        }
         "item/started" | "item/completed" => {
             if let Some(item) = params.get("item") {
                 let thread_id = params.get("threadId").and_then(Value::as_str);
@@ -686,14 +707,23 @@ fn handle_item(
             let command = item.get("command").and_then(Value::as_str).unwrap_or("");
             let name = row_name(command);
             if completed {
-                core.dispatch_event(
-                    state,
-                    tool_result_patch(name, Some(&pick(item, &["aggregatedOutput", "exitCode"]))),
+                let mut result = pick(
+                    item,
+                    &["aggregatedOutput", "exitCode", "status", "signal", "exitSignal", "error"],
                 );
+                if let Some(output) = item_id.and_then(|id| view.command_output.remove(id)) {
+                    if result.get("aggregatedOutput").is_none_or(Value::is_null) {
+                        result["aggregatedOutput"] = Value::String(output);
+                    }
+                }
+                core.dispatch_event(state, tool_result_patch_with_id(name, Some(&result), item_id));
             } else {
+                if let Some(id) = item_id {
+                    view.command_output.entry(id.to_string()).or_default();
+                }
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["command", "cwd"]))),
+                    tool_call_message_with_id(name, Some(&pick(item, &["command", "cwd"])), item_id),
                 );
             }
         }
@@ -3443,6 +3473,50 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             }),
         );
         assert!(matches!(handled, Handled::Ended));
+    }
+
+    #[tokio::test]
+    async fn command_output_stays_with_its_call_and_final_exit_status() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView {
+            thread_id: Some("parent".into()),
+            ..TurnView::default()
+        };
+        for id in ["search-1", "search-2"] {
+            route(&core, &mut state, &mut view, &json!({
+                "method": "item/started",
+                "params": { "threadId": "parent", "item": {
+                    "id": id, "type": "commandExecution", "command": "rg missing"
+                } },
+            }));
+        }
+        let chunk = format!("{}\u{1f9ea}", "x".repeat(64 * 1024));
+        route(&core, &mut state, &mut view, &json!({
+            "method": "item/commandExecution/outputDelta",
+            "params": { "threadId": "parent", "itemId": "search-2", "delta": chunk },
+        }));
+        route(&core, &mut state, &mut view, &json!({
+            "method": "item/completed",
+            "params": { "threadId": "parent", "item": {
+                "id": "search-2", "type": "commandExecution", "command": "rg missing",
+                "status": "failed", "exitCode": 1
+            } },
+        }));
+        let rows = tool_rows(&core, &emitter);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].0, "search-1");
+        assert_eq!(rows[1].0, "search-2");
+        assert_eq!(rows[2].0, "search-2");
+        assert_eq!(rows[2].2["status"], "running");
+        let output = rows[2].2["aggregatedOutput"].as_str().unwrap();
+        assert_eq!(output.len(), 64 * 1024);
+        assert!(output.ends_with('\u{1f9ea}'));
+        assert_eq!(rows[3].0, "search-2");
+        assert_eq!(rows[3].2["aggregatedOutput"], output);
+        assert_eq!(rows[3].2["exitCode"], 1);
+        assert_eq!(rows[3].2["status"], "failed");
+        assert!(!view.command_output.contains_key("search-2"));
     }
 
     /// Tool rows as the frontend receives them: call id, args, result.

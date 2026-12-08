@@ -493,6 +493,7 @@ pub fn run() {
             // engine
             engine::send_message,
             engine::interrupt_session,
+            engine::control_claude_task,
             engine::prewarm_omp_session,
             engine::close_omp_session,
             engine::run_activity,

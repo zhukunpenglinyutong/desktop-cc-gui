@@ -5,6 +5,8 @@ use serde::Serialize;
 use serde_json::Value;
 use super::plan_review::PlanReview;
 
+pub(crate) const AGENT_STATUS_ROLE: &str = "__agent_status__";
+
 #[derive(Debug)]
 pub enum EngineEvent {
     /// Streaming text delta (append).
@@ -95,6 +97,11 @@ pub enum EngineEvent {
         request_id: String,
         tool_use_id: Option<String>,
         input: Value,
+    },
+    /// Reply to a task control request sent over a CLI's interactive stdin.
+    TaskControlReply {
+        request_id: String,
+        result: Result<Value, String>,
     },
     /// A parked question no longer needs an answer (the CLI cancelled it or
     /// the run settled): the UI resolves the card without a choice.

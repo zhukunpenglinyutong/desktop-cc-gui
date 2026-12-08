@@ -7,3 +7,5 @@ export const TimelineVisibleContext = createContext(true);
 export function useTimelineVisible(): boolean {
   return useContext(TimelineVisibleContext);
 }
+
+export const ChatSurfaceVisibleContext = createContext(true);

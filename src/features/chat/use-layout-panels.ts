@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MOBILE_MEDIA } from "@/hooks/use-media-query";
 import { readStoredBool, readStoredNumber, writeStored } from "@/lib/storage";
+import { OPEN_SWIMLANE_PANEL_EVENT } from "@/features/subagents/store";
+import { OPEN_CHANGES_PANEL_EVENT } from "@/features/git/store";
 
 const PANEL_MIN_WIDTH = 300;
 const PANEL_MAX_WIDTH = 560;
@@ -25,7 +27,7 @@ function readStoredWidth(key: string, min: number, max: number, fallback: number
  * resize the same way: press anywhere on the strip, drag, release. Width is
  * mutated directly during the drag; committing to state once on pointerup
  * avoids a re-render per pointermove. */
-export function useLayoutPanels() {
+export function useLayoutPanels(revealNarrowPanel?: () => boolean) {
   const [panelWidth, setPanelWidth] = useState(() => readStoredWidth(PANEL_WIDTH_KEY, PANEL_MIN_WIDTH, PANEL_MAX_WIDTH, PANEL_DEFAULT_WIDTH));
   const [panelCollapsed, setPanelCollapsed] = useState(
     () => readStoredBool(PANEL_COLLAPSED_KEY, false),
@@ -57,6 +59,23 @@ export function useLayoutPanels() {
   const [dragging, setDragging] = useState<"sidebar" | "panel" | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(() => readStoredWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH));
   const [panelTab, setPanelTab] = useState("files");
+  useEffect(() => {
+    const reveal = (tab: "changes" | "swimlane") => {
+      if (!revealNarrowPanel?.()) {
+        setPanelCollapsed(false);
+        writeStored(PANEL_COLLAPSED_KEY, "0");
+      }
+      setPanelTab(tab);
+    };
+    const changes = () => reveal("changes");
+    const swimlane = () => reveal("swimlane");
+    window.addEventListener(OPEN_CHANGES_PANEL_EVENT, changes);
+    window.addEventListener(OPEN_SWIMLANE_PANEL_EVENT, swimlane);
+    return () => {
+      window.removeEventListener(OPEN_CHANGES_PANEL_EVENT, changes);
+      window.removeEventListener(OPEN_SWIMLANE_PANEL_EVENT, swimlane);
+    };
+  }, [revealNarrowPanel]);
   const widthAtDragStart = useRef(PANEL_DEFAULT_WIDTH);
   const dragStartX = useRef(0);
   const dragWidth = useRef(PANEL_DEFAULT_WIDTH);

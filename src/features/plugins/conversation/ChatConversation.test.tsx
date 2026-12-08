@@ -20,7 +20,11 @@ vi.mock("@/features/chat/components/use-engine-models", () => ({ useEngineModels
 }) }));
 vi.mock("@/features/chat/components/MessageTimeline", () => ({ MessageTimeline: () => <div data-testid="timeline">Normal history</div> }));
 vi.mock("@/features/chat/components/ConversationFooter", () => ({
-  ConversationFooter: ({ cliMenu, draft }: { cliMenu: ReactNode; draft: string }) => <div data-testid="footer">{cliMenu}<textarea data-testid="normal-composer" value={draft} readOnly /></div>,
+  ConversationFooter: ({ cliMenu, active }: { cliMenu: ReactNode; active: ActiveSession | null }) => {
+    const key = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+    const draft = useChatStore((s) => s.drafts[key] ?? "");
+    return <div data-testid="footer">{cliMenu}<textarea data-testid="normal-composer" value={draft} readOnly /></div>;
+  },
 }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

@@ -1,0 +1,317 @@
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
+import { type Message } from "@/lib/ipc";
+import { argText, factsOf, parseTimestampMs, runRowsOf, topLevelResultText } from "./history";
+import {
+  dispatchIdsFromProgress,
+  dispatchRefsByIndex,
+  extractSubagentTaskInfo,
+  isCompleteJobsRoster,
+  isSubagentToolLabel,
+  jobResultsFromResult,
+  jobStatesFromResult,
+  reportedActivity,
+  resolveDispatch,
+  toolHead,
+  waitIdsFromArgs,
+} from "./subagent-protocol";
+import type { AgentTaskStep, AgentTaskStepState, SubagentRef } from "./types";
+
+/**
+ * Fold subagent tool rows across the session into panel steps.
+ * Steps in prior turns are settled/complete; current-turn steps stay active
+ * while streaming until tool result returns or subsequent assistant response arrives.
+ *
+ * A call is counted by the subagents it names, not by the call itself: one
+ * `task` can dispatch four agents ("Spawned 4 background agents") and one
+ * `hub` wait can cover them again, so a per-call count showed 2 where four
+ * were running. Ids name the subagent, so a later wait on them adds nothing.
+ */
+export function deriveAgentTaskSteps(
+  messages: Message[],
+  streaming: boolean,
+  engine: string,
+): AgentTaskStep[] {
+  const { turnStart, tools, signals } = runRowsOf(messages);
+  const blockingSpawn = engine === "claude";
+  // A Codex sub-agent lives on the app-server of its turn, which the host
+  // tears down when the turn ends: a state still "running" after that is the
+  // last report before the teardown, not a live agent.
+  const turnScopedAgents = engine === "codex";
+
+  // Pass 1 — one state per allocated agent. Dispatch progress supplies the
+  // identity; later tool and hidden snapshots advance that identity's state.
+  // `observed` holds the ids a row explicitly reported a state for; the
+  // initial "spawned in this turn" fallback is an inference and must not
+  // outrank a later reply's completion inference.
+  const states = new Map<string, AgentTaskStepState>();
+  const activeIds = new Set<string>();
+  const observed = new Set<string>();
+  const setAgentState = (id: string, state: AgentTaskStepState) => {
+    states.set(id, state);
+    if (state === "active") activeIds.add(id);
+    else activeIds.delete(id);
+  };
+  // Per-agent final reports, populated from the same job snapshots `states`
+  // reads from — purely additive, never influences settlement.
+  const results = new Map<string, string>();
+  const reportedSteps = new Map<string, AgentTaskStep["activity"]>();
+  // Every `tasks[]` entry, by the name its dispatch asked for: the only place
+  // an agent's kind and assignment are stated.
+  const dispatched = new Map<string, SubagentRef>();
+  // Ids a `hub` call names on its own, gathered before any remap decision: a
+  // wait naming both "PluginReview" and "PluginReview-2" is two live agents
+  // (an original and its re-spawn), not one agent under two names.
+  const waitNamed = new Set<string>();
+  // Bind aliases to this dispatch entry, not its requested name: two calls
+  // can request the same name and receive different allocated agent ids.
+  const runtimeIds = new Map<SubagentRef, string>();
+  const runtimeDispatches = new Map<string, SubagentRef>();
+  const refsByMessage = new Map<Message, SubagentRef[]>();
+  const dispatchesByMessage = new Map<Message, (SubagentRef | undefined)[]>();
+  const dispatchesByCall = new Map<string, (SubagentRef | undefined)[] | null>();
+  // History rows carry no `toolCallId`; a hidden dispatch result re-read from
+  // the transcript binds by its own `tasks[]` arguments instead. Distinct
+  // dispatches pass different assignments, so only an exact argument match
+  // qualifies, and a repeated argument is ambiguous.
+  const dispatchArgs = new Map<string, number>();
+  const dispatchesByArgs = new Map<string, (SubagentRef | undefined)[] | null>();
+  const dispatchNames = new Set<string>();
+  const repeatedNames = new Set<string>();
+  let canDelegate = false;
+  for (const { row: message } of tools) {
+    const facts = factsOf(message);
+    const refs = (facts.refs ??= dispatchRefsByIndex(message.args));
+    const waitIds = (facts.waitIds ??= waitIdsFromArgs(message.args));
+    for (const id of waitIds) waitNamed.add(id);
+    const hasDispatch = refs.some((ref) => ref !== undefined);
+    if (hasDispatch || waitIds.length || isSubagentToolLabel(message.text)) canDelegate = true;
+    if (!hasDispatch) continue;
+    dispatchesByMessage.set(message, refs);
+    for (const ref of refs) {
+      if (!ref) continue;
+      if (dispatchNames.has(ref.id)) repeatedNames.add(ref.id);
+      dispatchNames.add(ref.id);
+    }
+    const callId = argText(message.toolCallId);
+    if (callId) {
+      dispatchesByCall.set(callId, dispatchesByCall.has(callId) ? null : refs);
+      continue;
+    }
+    // A transcript re-read drops the call id from both the dispatch and its
+    // result, so only such rows may bind by arguments: a live hidden row that
+    // lost its id is a different call, even when the arguments coincide.
+    const args = (facts.argsKey ??= JSON.stringify(message.args ?? null));
+    dispatchArgs.set(args, (dispatchArgs.get(args) ?? 0) + 1);
+    dispatchesByArgs.set(args, refs);
+  }
+  // A fresh dispatch of a name after its recorded terminal state starts a new
+  // run; the previous generation's step must keep its own verdict.
+  if (!canDelegate) return [];
+  const lastRestart = new Map<string, number>();
+  for (const { row: message, index: i } of signals) {
+    // A dispatch that has not run yet, appearing after a recorded terminal
+    // state for the same name, is a new run: the previous completion says
+    // nothing about it. A fetched copy of an already-ended dispatch carries
+    // its result and must not reset the state it re-reads.
+    if (message.role === "tool" && message.result == null) {
+      for (const ref of dispatchesByMessage.get(message) ?? []) {
+        if (!ref || states.get(ref.id) !== "complete" || !observed.has(ref.id)) continue;
+        states.delete(ref.id);
+        observed.delete(ref.id);
+        lastRestart.set(ref.id, i);
+        const alias = runtimeIds.get(ref);
+        if (alias) lastRestart.set(alias, i);
+      }
+    }
+    const facts = factsOf(message);
+    const snapshot = (facts.jobStates ??= jobStatesFromResult(message.result));
+    const roster = (facts.roster ??= isCompleteJobsRoster(message));
+    if (roster) {
+      for (const id of activeIds) {
+        if (!snapshot.has(id)) {
+          setAgentState(id, "complete");
+          observed.add(id);
+        }
+      }
+    }
+    for (const [id, state] of snapshot) {
+      setAgentState(id, state);
+      observed.add(id);
+    }
+    const resultSnapshot = (facts.jobResults ??= jobResultsFromResult(message.result));
+    for (const [id, text] of resultSnapshot) results.set(id, text);
+    const details = message.result && typeof message.result === "object"
+      ? (message.result as { details?: Record<string, unknown> }).details : undefined;
+    for (const bucket of [details?.jobs, details?.peers, details?.progress]) {
+      if (!Array.isArray(bucket)) continue;
+      for (const report of bucket) {
+        if (!report || typeof report !== "object") continue;
+        const id = argText(report.id) ?? argText(report.agentId) ?? argText(report.jobId);
+        const steps = reportedActivity(report);
+        if (id && steps) reportedSteps.set(id, steps);
+      }
+    }
+    if (message.role === AGENT_STATUS_ROLE) {
+      // Refreshes can carry a tool result as a hidden row with a new seq.
+      // Bind it to its own dispatch by call id, or — for history rows that
+      // have none — by the dispatch arguments it carries.
+      const callId = argText(message.toolCallId);
+      const args = (factsOf(message).argsKey ??= JSON.stringify(message.args ?? null));
+      const refs = callId
+        ? dispatchesByCall.get(callId)
+        : dispatchArgs.get(args) === 1 ? dispatchesByArgs.get(args) : undefined;
+      if (refs) {
+        for (const [ref, id] of dispatchIdsFromProgress(refs, message.result)) {
+          runtimeIds.set(ref, id);
+          if (!runtimeDispatches.has(id)) runtimeDispatches.set(id, ref);
+        }
+      }
+    }
+    if (message.role !== "tool") continue;
+    const toolFacts = facts;
+    const dispatchRefs = dispatchesByMessage.get(message) ?? [];
+    const waitIds = (toolFacts.waitIds ??= waitIdsFromArgs(message.args));
+    if (!dispatchRefs.length && !waitIds.length) continue;
+    const refs = dispatchRefs.filter((ref): ref is SubagentRef => ref !== undefined);
+    for (const [ref, id] of (toolFacts.progress ??= dispatchIdsFromProgress(dispatchRefs, message.result))) {
+      runtimeIds.set(ref, id);
+    }
+    for (const ref of refs) {
+      if (!dispatched.has(ref.id)) dispatched.set(ref.id, ref);
+      const id = runtimeIds.get(ref) ?? ref.id;
+      if (!runtimeDispatches.has(id)) runtimeDispatches.set(id, ref);
+    }
+    for (const id of waitIds) refs.push({ id });
+    refsByMessage.set(message, refs);
+    if (i >= turnStart) {
+      for (const ref of refs) {
+        const id = runtimeIds.get(ref) ?? ref.id;
+        if (!states.has(id)) setAgentState(id, "active");
+      }
+    }
+    // Old transcripts have no progress identity. Preserve their wait-based
+    // suffix inference, but never override an id confirmed by the dispatch.
+    for (const id of waitIds) {
+      if (dispatched.has(id) || runtimeDispatches.has(id)) continue;
+      const base = id.replace(/-\d+$/, "");
+      const source = dispatched.get(base);
+      if (base === id || !source || repeatedNames.has(base) || waitNamed.has(base) || runtimeIds.has(source)) continue;
+      runtimeIds.set(source, id);
+      runtimeDispatches.set(id, source);
+    }
+  }
+
+  // A runtime id allocated before the restart belongs to the previous run:
+  // carry the boundary over so its step still reads the old verdict.
+  for (const [ref, id] of runtimeIds) {
+    const at = lastRestart.get(ref.id);
+    if (at !== undefined) lastRestart.set(id, at);
+  }
+
+  // Pass 2 — display order: one step per agent, first naming wins.
+  const steps: AgentTaskStep[] = [];
+  const seen = new Set<string>();
+  // The settle checks only ever look forward. Index the next reply/boundary row
+  // once so a long session stays linear instead of O(tool rows × messages).
+  const nextSettleRow = new Int32Array(messages.length + 1).fill(-1);
+  const nextAssistantRow = new Int32Array(messages.length + 1).fill(-1);
+  let settleAt = -1;
+  let assistantAt = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    nextSettleRow[i] = settleAt;
+    nextAssistantRow[i] = assistantAt;
+    const role = messages[i].role;
+    if (role === "assistant") assistantAt = i;
+    if (role === "assistant" || role === "thinking") settleAt = i;
+  }
+
+  for (const { row: message, index: i } of tools) {
+    // Naming ids is itself proof of delegation (`hub` waits carry a generic
+    // "hub ·…" label the name heuristic cannot classify).
+    const refs = refsByMessage.get(message) ?? [];
+    const declaresTaskList =
+      !!message.args &&
+      typeof message.args === "object" &&
+      Object.prototype.hasOwnProperty.call(message.args, "tasks");
+    if (refs.length === 0 && (declaresTaskList || !isSubagentToolLabel(message.text))) continue;
+
+    const isCurrentTurn = i >= turnStart;
+    let settled = !isCurrentTurn || !streaming;
+
+    if (!settled) {
+      if (message.result !== undefined && message.result !== null) {
+        settled = true;
+      } else {
+        settled = blockingSpawn ? i + 1 < messages.length : nextSettleRow[i] !== -1;
+      }
+    }
+    const hasLaterAssistant = nextAssistantRow[i] !== -1;
+    const settledTurn = !streaming && (!isCurrentTurn || hasLaterAssistant);
+
+    const info = extractSubagentTaskInfo(message);
+    const state = settled ? "complete" : "active";
+    const startedAtMs = parseTimestampMs(message.ts);
+    const nextRowTs = nextSettleRow[i] !== -1 ? parseTimestampMs(messages[nextSettleRow[i]].ts) : undefined;
+    if (refs.length === 0) {
+      const soloState = settledTurn ? "complete" : state;
+      steps.push({
+        key: String(message.seq),
+        label: info.label,
+        state: soloState,
+        sourceSeq: message.seq,
+        activity: reportedActivity(message.result),
+        subagentType: info.subagentType,
+        detail: info.detail,
+        // 单独一次工具调用本身就是这个“子智能体”，它自己的 result 就是
+        // 最终汇报——没有批量派发那种拆不清是谁的结果的问题。
+        result: message.result !== undefined ? topLevelResultText(message.result) : undefined,
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+        ...(soloState === "complete" && nextRowTs !== undefined ? { endedAtMs: nextRowTs } : {}),
+      });
+      continue;
+    }
+    const dispatchCount = refs.length - (factsOf(message).waitIds?.length ?? 0);
+    for (const [index, ref] of refs.entries()) {
+      const runtimeId = runtimeIds.get(ref) ?? ref.id;
+      // A re-dispatch of the same name starts a second run: let its own step
+      // through, while the previous one keeps the verdict it ended with.
+      const restartAt = lastRestart.get(runtimeId) ?? lastRestart.get(ref.id);
+      if (restartAt === i) seen.delete(runtimeId);
+      if (seen.has(runtimeId)) continue;
+      seen.add(runtimeId);
+      const source = runtimeDispatches.get(runtimeId) ?? resolveDispatch(ref.id, dispatched);
+      const previousRun = restartAt !== undefined && i < restartAt;
+      const reportedState = previousRun
+        ? "complete"
+        : observed.has(runtimeId)
+          ? states.get(runtimeId)
+          // A dispatch with no later reply may still be running after its turn
+          // settles; only that fallback outranks the settle inference.
+          : !hasLaterAssistant && states.get(runtimeId) === "active" ? "active" : undefined;
+      const finalState = turnScopedAgents && (!isCurrentTurn || !streaming)
+        ? "complete"
+        : reportedState ?? state;
+      const pending = !previousRun && isCurrentTurn && !observed.has(runtimeId);
+      steps.push({
+        // The engine can allocate a new name after the chip is selected.
+        // Keep its dispatch position as the identity across that update.
+        key: index < dispatchCount ? `${message.seq}:dispatch:${index}` : `${message.seq}:wait:${ref.id}`,
+        label: ref.label && ref.label !== ref.id ? ref.label : runtimeId,
+        state: finalState,
+        sourceSeq: message.seq,
+        activity: previousRun ? undefined : reportedSteps.get(runtimeId),
+        ...(pending ? { pending } : {}),
+        subagentType: ref.agent ?? source?.agent ?? info.subagentType ?? toolHead(message.text),
+        detail: ref.detail ?? source?.detail ?? info.detail,
+        // 优先用按 job id 拆分出来的结果（hub wait/roster 场景，能精确对应
+        // 到某一个子智能体）；批量派发里拆不开时，只有只派了一个 agent 的批次
+        // 才退回用派发工具自己的 result 兜底，避免把一整批的共享结果
+        // 错挂到某一个 agent 名下。
+        result: results.get(runtimeId) ?? (refs.length === 1 ? topLevelResultText(message.result) : undefined),
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+        ...(finalState === "complete" && nextRowTs !== undefined ? { endedAtMs: nextRowTs } : {}),
+      });
+    }
+  }
+  return steps;
+}

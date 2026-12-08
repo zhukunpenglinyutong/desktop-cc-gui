@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
 import {
   deriveAgentTaskSteps,
+  deriveMainFlowSteps,
+  groupMainPhases,
   deriveTodoList,
   agentState,
   sameSummaryHistory,
@@ -62,10 +64,10 @@ describe("subagent counting", () => {
 
   it("does not promote background jobs to subagents", () => {
     const steps = deriveAgentTaskSteps([DISPATCH, WAIT_EXTRA], true, "omp");
-    expect(steps.map((s) => s.key)).toEqual([
-      "2:CoreInvokeFilterParse",
-      "2:IdolLiveDemosaic",
-      "2:IdolLiveTranslate",
+    expect(steps.map((s) => s.label)).toEqual([
+      "CoreInvokeFilterParse",
+      "IdolLiveDemosaic",
+      "IdolLiveTranslate",
     ]);
   });
 
@@ -334,15 +336,17 @@ describe("subagent counting", () => {
       };
 
       expect(deriveAgentTaskSteps([dispatch], false, "omp")).toEqual([{
-        key: "2:Worker-2",
+        key: "2:dispatch:0",
         label: "Review the relay",
+        sourceSeq: 2,
         state: "active",
         subagentType: "reviewer",
         detail: "# Target\nReview relay.rs.",
       }]);
       expect(deriveAgentTaskSteps([dispatch, delivery], false, "omp")).toEqual([{
-        key: "2:Worker-2",
+        key: "2:dispatch:0",
         label: "Review the relay",
+        sourceSeq: 2,
         state: "complete",
         subagentType: "reviewer",
         detail: "# Target\nReview relay.rs.",
@@ -482,8 +486,9 @@ describe("subagent counting", () => {
       { label: "Worker-2", state: "active" },
     ]);
     expect(deriveAgentTaskSteps([dispatch, progress, delivery], false, "omp")).toEqual([{
-      key: "2:Worker-2",
+      key: "2:dispatch:0",
       label: "Worker-2",
+      sourceSeq: 2,
       state: "complete",
       subagentType: "reviewer",
       detail: "Review relay.rs.",
@@ -823,6 +828,7 @@ describe("sameSummaryHistory", () => {
       { seq: 2, role: "thinking", text: "分析", ts: null },
       { seq: 3, role: "assistant", text: "正在写", ts: null },
     ];
+
     const grown = rows.map((row, i) =>
       i === 0 ? row : { ...row, text: `${row.text}更多` },
     );
@@ -845,4 +851,164 @@ describe("sameSummaryHistory", () => {
       ]),
     ).toBe(false);
   });
+});
+
+describe("subagent final report", () => {
+  it("独立一次工具调用（无 refs）用自己的 result 作为最终汇报", () => {
+    const solo = tool(2, "task · One-off review", undefined, "Reviewed relay.rs, no issues found.");
+    const steps = deriveAgentTaskSteps([solo], false, "omp");
+    expect(steps[0].result).toBe("Reviewed relay.rs, no issues found.");
+  });
+
+  it("独立调用的 result 是对象时，从常见字段名里取可读文本", () => {
+    const solo = tool(2, "task · One-off review", undefined, { output: "All good." });
+    expect(deriveAgentTaskSteps([solo], false, "omp")[0].result).toBe("All good.");
+  });
+
+  it("只派了一个 agent 的批次，没有按 job 拆分的结果时，退回用派发工具自己的 result", () => {
+    const dispatch = tool(2, "task", { tasks: [{ name: "Worker" }] }, "Worker finished: relay.rs is clean.");
+    const steps = deriveAgentTaskSteps([dispatch], false, "omp");
+    expect(steps[0].result).toBe("Worker finished: relay.rs is clean.");
+  });
+
+  it("按 job id 拆分出来的结果精确对应到各自的 agent（不是整批共享）", () => {
+    const dispatch = tool(2, "task", {
+      tasks: [{ name: "WorkerA" }, { name: "WorkerB" }],
+    });
+    const delivery: Message = {
+      seq: 3, role: AGENT_STATUS_ROLE, text: "", ts: null,
+      result: {
+        details: {
+          jobs: [
+            { id: "WorkerA", status: "completed", result: "A 的结论：没问题" },
+            { id: "WorkerB", status: "completed", result: "B 的结论：有一处要改" },
+          ],
+        },
+      },
+    };
+    const steps = deriveAgentTaskSteps([dispatch, delivery], false, "omp");
+    expect(steps.map((s) => ({ label: s.label, result: s.result }))).toEqual([
+      { label: "WorkerA", result: "A 的结论：没问题" },
+      { label: "WorkerB", result: "B 的结论：有一处要改" },
+    ]);
+  });
+
+  it("多个 agent 共享同一条批次结果时，不把它错挂到某一个 agent 名下", () => {
+    // 批量派发且没有 per-job 结果拆分（例如整批只返回了一条汇总文本）时，
+    // 不能把这条共享结果当成是某一个 agent 自己的汇报——拆不开就不挂。
+    const dispatch = tool(
+      2,
+      "task",
+      { tasks: [{ name: "WorkerA" }, { name: "WorkerB" }] },
+      "Both workers done.",
+    );
+    const steps = deriveAgentTaskSteps([dispatch], false, "omp");
+    expect(steps.map((s) => s.result)).toEqual([undefined, undefined]);
+  });
+});
+
+describe("main-conversation task types", () => {
+  const powershell = String.raw`"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "rg -n subagents src"`;
+
+  it.each([
+    [powershell.slice(0, 80), powershell, "searchCode"],
+    ["shell_command", { command: 'pwsh -Command "Get-Content src/main.ts"' }, "readFiles"],
+    ["exec_command", { cmd: ["cmd.exe", "/d", "/c", "pnpm run build"] }, "buildCheck"],
+    ["Bash", { command: "/bin/bash -lc 'cargo test --lib'" }, "runTests"],
+    ["sh", { command: "sh -c 'sed -i s/a/b/ file.ts'" }, "editCode"],
+    ["run_shell_command", { command: "pwsh -EncodedCommand ABC123" }, "runCommand"],
+    ["mcp__minecraft__minecraft_status", { server: "minecraft", arguments: { world: "creative" } }, "queryStatus"],
+    ["mcp__filesystem__read_file", { path: "C:/project/config.json" }, "readFiles"],
+    ["browser/screenshot", { description: "raw code should stay in the inspector" }, "callTool"],
+  ])("classifies %s", (name, args, label) => {
+    const [step] = deriveMainFlowSteps([tool(2, name, args, "output")], false);
+    expect(step).toMatchObject({ label, result: "output" });
+    expect(step.detail).toContain(name);
+    if (typeof args === "string") expect(step.detail).toContain(args);
+  });
+
+  it.each([
+    ["rg -n subagents src", { exitCode: 1, status: "failed" }, "complete"],
+    ["ripgrep pattern .", { exit_code: 1 }, "complete"],
+    [powershell, { exitCode: 1, status: "failed" }, "complete"],
+    ['bash -lc "rg \'foo|bar\' src"', { exitCode: 1 }, "complete"],
+    ["rg -n missing src", { exitCode: 2, status: "failed" }, "failed"],
+    [powershell, { exitCode: 1, aggregatedOutput: "The term 'rg' is not recognized as the name of a cmdlet" }, "failed"],
+    ["rg pattern src", { exitCode: 1, signal: "SIGTERM" }, "failed"],
+    ["rg pattern src", { exitCode: 1, error: { code: "ENOENT" } }, "failed"],
+    ["rg pattern src", { exitCode: 127 }, "failed"],
+    ["bash -lc 'rg pattern src; false'", { exitCode: 1 }, "failed"],
+    ["pnpm test", { exitCode: 1, status: "failed" }, "failed"],
+  ])("classifies the result of %s as expected", (command, result, state) => {
+    const [step] = deriveMainFlowSteps([tool(2, "shell", { command }, result)], false);
+    expect(step.state).toBe(state);
+  });
+
+  it("recognizes a direct search on legacy rows without command args", () => {
+    const [step] = deriveMainFlowSteps([tool(2, "rg -n subagents src", undefined, { exitCode: 1 })], false);
+    expect(step).toMatchObject({ kind: "read", label: "searchCode", state: "complete" });
+  });
+
+  it("keeps both details and outputs when adjacent reads share a node", () => {
+    const [phase] = groupMainPhases(deriveMainFlowSteps([
+      tool(1, "read_file", { path: "a.ts" }, "contents of a"),
+      tool(2, "Grep", { pattern: "query" }, "contents of b"),
+    ], false));
+    expect(phase.label).toBe("researchCode");
+    expect(phase.steps.map(({ tool, target, result }) => ({ tool, target, result }))).toEqual([
+      { tool: "read_file", target: "a.ts", result: "contents of a" },
+      { tool: "Grep", target: "query", result: "contents of b" },
+    ]);
+  });
+});
+
+it("preserves every operation in six stars and keeps an in-flight group active", () => {
+  const stamp = (seq: number, row: Message) => ({ ...row, ts: new Date(seq * 1000).toISOString() });
+  const rows = [
+    stamp(1, tool(1, "Read", { path: "a.ts" }, "ok")),
+    stamp(2, tool(2, "Search", { query: "handle" }, "found")),
+    ...Array.from({ length: 7 }, (_, i) => stamp(i + 3, tool(i + 3, "Bash", { command: "cargo test" }, "ok"))),
+    stamp(10, tool(10, "Edit", { path: "a.ts" }, { isError: true })),
+    stamp(11, tool(11, "ApplyPatch", { path: "b.ts" })),
+  ];
+  const phases = groupMainPhases(deriveMainFlowSteps(rows, true));
+  expect(phases).toHaveLength(6);
+  expect(phases.flatMap((phase) => phase.steps.map((step) => step.seq))).toEqual(rows.map((row) => row.seq));
+  expect(phases[0].steps.slice(0, 2).map((step) => step.kind)).toEqual(["read", "read"]);
+  expect(phases.at(-1)).toMatchObject({ kind: "edit", state: "active", startedAtMs: 10_000 });
+  expect(phases.at(-1)?.steps.map((step) => step.state)).toEqual(["failed", "active"]);
+});
+
+it("keeps a failed read in the aggregate after the next search finds no matches", () => {
+  const [phase] = groupMainPhases(deriveMainFlowSteps([
+    tool(1, "shell", { command: "rg broken src" }, { exitCode: 2 }),
+    tool(2, "shell", { command: "rg missing src" }, { exitCode: 1, status: "failed" }),
+  ], false));
+  expect(phase).toMatchObject({ label: "researchCode", state: "failed" });
+  expect(phase.steps.map((step) => step.state)).toEqual(["failed", "complete"]);
+});
+
+it.each([
+  ["failed", { exitCode: 2 }, false],
+  ["active", { status: "running" }, true],
+  ["complete", { exitCode: 0 }, false],
+] as const)("aggregates collapsed earlier phases as %s", (state, initialResult, streaming) => {
+  const rows = [
+    tool(1, "Bash", { command: "pnpm test" }, initialResult),
+    ...Array.from({ length: 6 }, (_, i) => tool(i + 2, "Bash", { command: "cargo check" }, { exitCode: 0 })),
+  ];
+  const [earlier, ...later] = groupMainPhases(deriveMainFlowSteps(rows, streaming));
+  expect(later).toHaveLength(5);
+  expect(earlier).toMatchObject({ label: "moreActions", state });
+  expect(earlier.steps.map((step) => step.seq)).toEqual([1, 2]);
+});
+
+it("does not replay a previous tool turn after consecutive new user messages", () => {
+  const messages: Message[] = [
+    { seq: 1, role: "user", text: "inspect", ts: null },
+    tool(2, "Read", { path: "/repo/a.ts" }, "done"),
+    { seq: 3, role: "user", text: "first follow-up", ts: null },
+    { seq: 4, role: "user", text: "second follow-up", ts: null },
+  ];
+  expect(deriveMainFlowSteps(messages, true)).toEqual([]);
 });

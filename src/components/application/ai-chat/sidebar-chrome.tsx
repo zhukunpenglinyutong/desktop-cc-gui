@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import Globe from "lucide-react/dist/esm/icons/globe";
 import LayoutGrid from "lucide-react/dist/esm/icons/layout-grid";
+import Bot from "lucide-react/dist/esm/icons/bot";
 import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
 import PanelLeft from "lucide-react/dist/esm/icons/panel-left";
 import ScanSearch from "lucide-react/dist/esm/icons/scan-search";
@@ -271,11 +272,13 @@ export function SidebarPrimaryNav({
   onNewBrowser,
   onOpenPlugins,
   onOpenMission,
+  onOpenSubagents,
 }: {
   onNewSession?: () => void;
   onNewBrowser?: () => void;
   onOpenPlugins?: () => void;
   onOpenMission?: () => void;
+  onOpenSubagents?: () => void;
 }) {
   const { t } = useTranslation();
   const entries = useRegistry(sidebarNavRegistry);
@@ -343,6 +346,9 @@ export function SidebarPrimaryNav({
       )}
       {onOpenMission && (
         <NavItem icon={Workflow} label={t("mission.title")} onClick={onOpenMission} />
+      )}
+      {onOpenSubagents && (
+        <NavItem icon={Bot} label={t("subagents.title")} onClick={onOpenSubagents} />
       )}
       {!collapsible && pluginEntries.length > 0 && pluginList}
     </nav>

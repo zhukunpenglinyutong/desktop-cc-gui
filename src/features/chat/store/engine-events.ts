@@ -1,3 +1,4 @@
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { ipc, type Message, type QuestionSpec, type SessionMeta } from "@/lib/ipc";
 import type { PlanReview, PlanReviewStatus } from "@/lib/ipc";
 import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
@@ -2182,6 +2183,7 @@ export function handleEngineEvents(
       ? event.data as ToolMessageInput & { role: string }
       : undefined;
     const isTool = data?.role === "tool" || data?.role === "tool_result";
+    const isAgentStatus = data?.role === AGENT_STATUS_ROLE;
     if (toolBatch && (
       !isTool ||
       event.runId !== toolBatch.event.runId ||
@@ -2219,7 +2221,8 @@ export function handleEngineEvents(
         event.kind === "plan_review_settled" ||
         isToolPermissionDecision ||
         (settled === "done" &&
-          (event.kind === "warn" ||
+          (isAgentStatus ||
+            event.kind === "warn" ||
             event.kind === "error" ||
             event.kind === "question_settled" ||
             // A next_turn review can arrive after its plan turn's done.
@@ -2282,6 +2285,22 @@ export function handleEngineEvents(
       // Esc-to-stop so a system-wide hotkey never outlives its run. Arming
       // is per computer-use send (messaging.ts); the call is idempotent.
       void ipc.computerUseSetActive?.(false)?.catch(() => {});
+    }
+    if (isAgentStatus) {
+      // Telemetry updates the lane without adopting the run or settling
+      // the assistant text that may still be streaming.
+      deps.set((s) => {
+        const session = s.bySession[key];
+        if (!session) return {};
+        const seq = (session.messages.at(-1)?.seq ?? 0) + 1;
+        const report: Message = {
+          seq, role: AGENT_STATUS_ROLE, text: "", result: data.result, ts: new Date().toISOString(),
+        };
+        return {
+          bySession: { ...s.bySession, [key]: { ...session, messages: [...session.messages, report] } },
+        };
+      });
+      continue;
     }
     if (!isPlanEvent && !isToolPermissionDecision &&
       state.bySession[key]?.settledRunIds?.includes(event.runId)) {

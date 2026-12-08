@@ -8,7 +8,8 @@ import { buildBotBlock } from "./agent-block";
 import { useChatStore } from "../store";
 import { useBotStore } from "@/features/bots/bot-store";
 import type { BotConfig, Message } from "@/lib/ipc";
-import { EMPTY_SESSION, type SessionState } from "../store/stream";
+import { applyStreamParts, EMPTY_SESSION, type SessionState } from "../store/stream";
+import { buildRows, createTimelineRowsBuilder } from "./timeline-rows";
 import { sha256Hex } from "@/lib/sha256";
 import i18n from "@/lib/i18n";
 
@@ -1252,4 +1253,32 @@ describe("scroll position preservation and modal dialog cleanup across tab switc
     await renderView(false);
     expect(container.querySelector("dialog")).toBeNull();
   });
+});
+
+it("patches only live timeline rows while preserving interleaved thinking and assistant output", () => {
+  const build = createTimelineRowsBuilder();
+  const start: Message[] = [
+    { seq: 1, role: "user", text: "Earlier", ts: null },
+    { seq: 2, role: "assistant", text: "Finished", ts: null },
+    { seq: 3, role: "user", text: "Follow-up", ts: null },
+    { seq: 4, role: "tool", text: "Read", ts: null },
+    { seq: 5, role: "thinking", text: "Reason", ts: null, live: true },
+    { seq: 6, role: "assistant", text: "\ud83d", ts: null, live: true },
+  ];
+  const initial = build(start);
+  const visible = applyStreamParts(start, [
+    { kind: "delta", text: "\ude04" },
+    { kind: "thinking", text: "🤔" },
+  ], null);
+  const first = build(visible);
+  expect(first.rows).toEqual(buildRows(visible));
+  expect(first.structure).not.toBe(initial.structure);
+  const growing = applyStreamParts(visible, [
+    { kind: "delta", text: "你好 🧪" },
+    { kind: "thinking", text: "…" },
+  ], null);
+  const next = build(growing);
+  expect(next.rows).toEqual(buildRows(growing));
+  expect(next.structure).toBe(first.structure);
+  expect(next.rows[1]).toBe(initial.rows[1]);
 });
