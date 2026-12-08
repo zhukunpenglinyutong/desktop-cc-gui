@@ -1,3 +1,5 @@
+import { sha256Hex } from "@/lib/sha256";
+import { REWIND_ATTACHMENTS_ID, REWIND_CONTEXT_ID, promptStringBytes } from "./store/rewind-context";
 import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type ForkPlan, type SessionMeta } from "@/lib/ipc";
@@ -8,7 +10,7 @@ import {
   SESSION_SELECTION_CHANGED_TOPIC,
 } from "@/features/plugins/runtime/events";
 import { setPluginSessionEffort, useChatStore } from "./store";
-import { OPEN_TABS_KEY, persistTabs } from "./store/persistence";
+import { OPEN_TABS_KEY, persistTabs, sessionKey } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
@@ -21,6 +23,11 @@ vi.mock("@/lib/ipc", () => ({
   ipc: {
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
     interruptSession: vi.fn(async () => true),
+    previewRewindFork: vi.fn(async () => {}),
+    previewTurnFiles: vi.fn(async () => ({
+      available: true, incomplete: false, otherRunning: false, files: [".env"], conflicts: [],
+    })),
+    restoreTurnFiles: vi.fn(async () => ({ reverted: [], conflicts: [] })),
     resolveEnabledBuiltInAgent: vi.fn(),
     closeIdleCodeBuddy: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
@@ -84,6 +91,10 @@ function resetStore() {
     forkingByKey: {},
     unseen: {},
     drafts: {},
+    parkedPendingChats: {},
+    pendingRevert: null,
+    revertPreview: null,
+    composerAttachments: {},
     restoredSessionKeys: {},
     createdSessionKeys: {},
     sessionContributions: {},
@@ -1689,6 +1700,506 @@ describe("forkSession", () => {
       dispose();
       resetPluginBusForTests();
     }
+  });
+});
+
+describe("revertTurn", () => {
+  const SRC = "11111111-2222-4333-8444-555555555555";
+  const TURN_ANCHOR = { userTextSha256: "turn-hash", seqHint: 5 };
+  const FORK_ANCHOR = { userTextSha256: "prev-turn-hash", seqHint: 3 };
+
+  it("原地把源标签页换成新分支（不像 forkSession 继续对话那样追加一个新标签页）", async () => {
+    useChatStore.setState({
+      openTabs: [
+        { engine: "claude", sessionId: "other", workspacePath: WS },
+        { engine: "claude", sessionId: SRC, workspacePath: WS },
+      ],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      activeEngine: "claude",
+      sessions: [
+        { engine: "claude", sessionId: SRC, workspacePath: WS, title: "甲会话" } as never,
+      ],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    // Fork 的截断点必须是「目标这一轮之前」的锚点，不是目标自己的锚点。
+    expect(ipc.forkSession).toHaveBeenCalledWith("claude", SRC, FORK_ANCHOR, true);
+    // 原地换页签：标签页数量不变，源会话的位置被新分支顶替，另一条标签页不受影响。
+    expect(s.openTabs).toHaveLength(2);
+    expect(s.openTabs.some((t) => t.sessionId === SRC)).toBe(false);
+    expect(s.openTabs.some((t) => t.sessionId === "other")).toBe(true);
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    expect(s.active?.sessionId).toBe("target-session");
+    // 文件还原按「原始会话」查找，不是刚切过去的新分支。
+    expect(ipc.restoreTurnFiles).toHaveBeenCalledWith("claude", SRC, WS, TURN_ANCHOR, [".env"]);
+    expect(result).toEqual({ reverted: [], conflicts: [] });
+    expect(s.actionError).toBeFalsy();
+  });
+
+  it("源标签页已经被关掉时退化成追加 + 激活，不丢失这次撤回", async () => {
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: "other", workspacePath: WS }],
+      active: { engine: "claude", sessionId: "other", workspacePath: WS },
+      activeEngine: "claude",
+      sessions: [],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    await useChatStore.getState().revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    expect(s.openTabs).toHaveLength(2);
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    // 跟 forkSession 一样，新分支总是被激活——用户点撤回就是要立刻看到结果。
+    expect(s.active?.sessionId).toBe("target-session");
+  });
+
+  it("Fork 本身失败时返回 null，不换页签、不碰文件", async () => {
+    vi.mocked(ipc.forkSession).mockRejectedValueOnce(new Error("boom"));
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      forkingByKey: {},
+      actionError: null,
+    });
+    vi.mocked(ipc.restoreTurnFiles).mockClear();
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    expect(result).toBeNull();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+    const s = useChatStore.getState();
+    expect(s.openTabs).toHaveLength(1);
+    expect(s.openTabs[0].sessionId).toBe(SRC);
+    expect(s.actionError).toContain("boom");
+  });
+
+  it("文件还原报冲突时写 actionError，但撤回本身（会话层面）仍算成功", async () => {
+    vi.mocked(ipc.restoreTurnFiles).mockResolvedValueOnce({
+      reverted: ["a.ts"],
+      conflicts: ["b.ts", "c.ts"],
+    });
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    // 会话已经换过去了——冲突不回滚已经成功的那部分。
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    expect(result).toEqual({ reverted: ["a.ts"], conflicts: ["b.ts", "c.ts"] });
+    expect(s.actionError).toContain("2");
+  });
+
+  it("文件还原调用本身抛错时不算整体失败，只报告，且不影响已完成的会话撤回", async () => {
+    vi.mocked(ipc.restoreTurnFiles).mockRejectedValueOnce(new Error("disk full"));
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      forkingByKey: {},
+      actionError: null,
+    });
+
+    const result = await useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+
+    const s = useChatStore.getState();
+    expect(s.openTabs.some((t) => t.sessionId === "target-session")).toBe(true);
+    expect(result).toEqual({ reverted: [], conflicts: [] });
+    expect(s.actionError).toContain("disk full");
+  });
+
+  it("跟 forkSession 共用同一把锁：同一会话的撤回和继续对话不能同时跑", async () => {
+    vi.mocked(ipc.forkSession).mockClear();
+    let releaseFork!: (plan: ForkPlan) => void;
+    vi.mocked(ipc.forkSession).mockImplementationOnce(
+      () =>
+        new Promise<ForkPlan>((resolve) => {
+          releaseFork = resolve;
+        }),
+    );
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      bySession: {},
+      forkingByKey: {},
+    });
+
+    const revertPromise = useChatStore
+      .getState()
+      .revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+    const forkPromise = useChatStore.getState().forkSession("claude", SRC, WS);
+
+    await vi.waitFor(() => expect(ipc.forkSession).toHaveBeenCalledTimes(1));
+
+    releaseFork({
+      sourceSessionId: SRC,
+      sourceEngine: "claude",
+      targetSessionId: "target-session",
+      atTip: true,
+      sourceTitle: "甲会话",
+    });
+    await Promise.all([revertPromise, forkPromise]);
+
+    expect(useChatStore.getState().forkingByKey[`claude/${SRC}`]).toBeUndefined();
+  });
+});
+
+describe("universal edit and revert", () => {
+  const prompts = [
+    { role: "user", seq: 1, text: "earlier question", ts: null },
+    { role: "assistant", seq: 2, text: "earlier answer", ts: null },
+    { role: "user", seq: 3, text: "replace this turn", ts: null },
+    { role: "assistant", seq: 4, text: "discard this answer", ts: null },
+  ];
+  function openSource(engine: string, messages = prompts) {
+    const tab = { engine, sessionId: "rewind-source", workspacePath: WS };
+    const key = sessionKey(engine, tab.sessionId, WS);
+    useChatStore.setState({
+      active: tab, activeEngine: engine, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, messages } }, sessions: [],
+    });
+    const target = messages.findLast((row) => row.role === "user")!;
+    return {
+      ...tab, mode: "edit" as const, text: target.text, images: [],
+      turnAnchor: { seqHint: target.seq, userTextSha256: sha256Hex(target.text), tailOccurrence: 0 },
+      forkAnchor: null,
+    };
+  }
+  const nativeAnchor = { userTextSha256: sha256Hex("earlier question"), tailOccurrence: 0 };
+
+  beforeEach(() => {
+    resetStore();
+    vi.mocked(ipc.forkSession).mockClear();
+    vi.mocked(ipc.previewRewindFork).mockClear();
+    vi.mocked(ipc.previewTurnFiles).mockResolvedValue({
+      available: true, incomplete: false, otherRunning: false, files: [], conflicts: [],
+    });
+    vi.mocked(ipc.restoreTurnFiles).mockClear();
+  });
+
+  it.each(["claude", "kimi", "grok", "codex", "pi", "omp", "dsh", "agy", "opencode", "qoder", "qoder-cn", "minimax", "codebuddy"])(
+    "edits the first turn on %s with empty context",
+    async (engine) => {
+      const request = openSource(engine, prompts.slice(0, 2));
+      await useChatStore.getState().requestRevert(request);
+      expect(useChatStore.getState().revertPreview).toMatchObject({ context: { kind: "fresh" } });
+      const key = await useChatStore.getState().confirmPendingRevert();
+      expect(key).toBe(sessionKey(engine, null, WS));
+      expect(useChatStore.getState().drafts[key!]).toBe("earlier question");
+      expect(useChatStore.getState().bySession[key!].messages).toEqual([]);
+      expect(useChatStore.getState().bySession[key!].continuation).toBeUndefined();
+      expect(ipc.forkSession).not.toHaveBeenCalled();
+    },
+  );
+
+  it("clears the unsent rewind and restores an ordinary displaced draft on New Chat", async () => {
+    const request = openSource("omp");
+    const key = sessionKey("omp", null, WS);
+    const original = { engine: "omp", sessionId: null, workspacePath: WS };
+    useChatStore.setState((s) => ({ openTabs: [...s.openTabs, original], drafts: { [key]: "ordinary draft" } }));
+    await useChatStore.getState().requestRevert(request);
+    await useChatStore.getState().confirmPendingRevert();
+    expect(useChatStore.getState().bySession[key].continuation).toContain("earlier answer");
+    expect(useChatStore.getState().drafts[key]).toBe("replace this turn");
+
+    useChatStore.getState().closeTab("omp", null, WS);
+    expect(useChatStore.getState().bySession[key]).toBeUndefined();
+    expect(useChatStore.getState().drafts[key]).toBeUndefined();
+    useChatStore.getState().startNewChat(WS, "omp");
+    expect(useChatStore.getState().drafts[key]).toBe("ordinary draft");
+    await useChatStore.getState().send("ordinary question", []);
+    expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    expect(vi.mocked(ipc.sendMessage).mock.calls[0][0].promptContributions).toEqual([]);
+  });
+
+  it.each(["rewind_native_context_too_large", "rewind_native_unavailable"])(
+    "previews a bounded continuation for the expected native error %s",
+    async (error) => {
+      const huge = "旧历史😀".repeat(256 * 1024);
+      const older = Array.from({ length: 50 }, (_, i) => ({
+        role: "assistant", seq: i - 50, text: huge, ts: null,
+      }));
+      const request = { ...openSource("codex", [...older, ...prompts]), forkAnchor: nativeAnchor };
+      vi.mocked(ipc.previewRewindFork).mockRejectedValueOnce(error);
+      await useChatStore.getState().requestRevert(request);
+      expect(useChatStore.getState().revertPreview).toMatchObject({ context: { kind: "summary" } });
+      const key = await useChatStore.getState().confirmPendingRevert();
+      const context = useChatStore.getState().bySession[key!].continuation!;
+      expect(promptStringBytes(context)).toBeLessThanOrEqual(24 * 1024);
+      expect(context).toContain("earlier answer");
+      expect(context).not.toContain("discard this answer");
+      expect(ipc.forkSession).not.toHaveBeenCalled();
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "summary-run", sessionId: "summary-session" });
+      await useChatStore.getState().send("edited text", []);
+      expect(vi.mocked(ipc.sendMessage).mock.calls[0][0]).toMatchObject({
+        prompt: "edited text",
+        promptContributions: [expect.objectContaining({ id: REWIND_CONTEXT_ID, content: context })],
+      });
+      const adopted = sessionKey("codex", "summary-session", WS);
+      expect(useChatStore.getState().bySession[adopted].continuation).toBeUndefined();
+      expect(useChatStore.getState().bySession[adopted].rewindAttachments).toBeUndefined();
+    },
+  );
+
+  it("keeps unexpected native errors visible and the source intact", async () => {
+    const request = { ...openSource("codex"), forkAnchor: nativeAnchor };
+    vi.mocked(ipc.previewRewindFork).mockRejectedValueOnce("unexpected disk error");
+    await useChatStore.getState().requestRevert(request);
+    expect(useChatStore.getState().revertPreview).toEqual({ error: "unexpected disk error" });
+    await useChatStore.getState().confirmPendingRevert();
+    expect(useChatStore.getState().active?.sessionId).toBe(request.sessionId);
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+  });
+
+  it("requires a second confirmation if the native budget changes after preflight", async () => {
+    const request = { ...openSource("codex"), forkAnchor: nativeAnchor };
+    vi.mocked(ipc.forkSession).mockRejectedValueOnce("rewind_native_context_too_large");
+    await useChatStore.getState().requestRevert(request);
+    expect(useChatStore.getState().revertPreview).toMatchObject({ context: { kind: "native" } });
+    await useChatStore.getState().confirmPendingRevert();
+    expect(useChatStore.getState().pendingRevert).toMatchObject(request);
+    expect(useChatStore.getState().revertPreview).toMatchObject({ context: { kind: "summary" } });
+    expect(useChatStore.getState().active?.sessionId).toBe(request.sessionId);
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+    await useChatStore.getState().confirmPendingRevert();
+    expect(useChatStore.getState().active?.sessionId).toBeNull();
+  });
+
+  it("scopes image limits to rewind sends, reports compression and keeps the original paths", async () => {
+    const request = openSource("claude", prompts.slice(0, 2));
+    const originals = Array.from({ length: 9 }, (_, i) => "image-" + i + ".png");
+    await useChatStore.getState().send("ordinary", originals);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      imagePaths: originals,
+    }));
+    expect(vi.mocked(ipc.sendMessage).mock.calls[0][0].promptContributions?.some(
+      (part) => part.id === REWIND_ATTACHMENTS_ID || part.id === REWIND_CONTEXT_ID,
+    )).toBe(false);
+    const sourceKey = sessionKey("claude", request.sessionId, WS);
+    useChatStore.setState({ streamingByKey: {}, bySession: {
+      [sourceKey]: { ...EMPTY_SESSION, messages: prompts.slice(0, 2) },
+    } });
+    await useChatStore.getState().requestRevert(request);
+    const key = (await useChatStore.getState().confirmPendingRevert())!;
+    vi.mocked(ipc.sendMessage).mockClear();
+    await useChatStore.getState().send("over limit", originals);
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().bySession[key].error).toContain("8");
+
+    const images = originals.slice(0, 2);
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "images-run", sessionId: "images-session", adjustedImages: 2 });
+    await useChatStore.getState().send("rewind", images);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      imagePaths: images,
+      promptContributions: [expect.objectContaining({ id: REWIND_ATTACHMENTS_ID })],
+    }));
+    const session = useChatStore.getState().bySession[sessionKey("claude", "images-session", WS)];
+    expect(session.adjustedImages).toBe(2);
+    expect(session.messages.findLast((row) => row.role === "user")?.images).toEqual(images);
+  });
+});
+
+describe("pendingRevert 流程（requestRevert / dismissPendingRevert / confirmPendingRevert）", () => {
+  const SRC = "11111111-2222-4333-8444-555555555555";
+  const TURN_ANCHOR = { userTextSha256: "turn-hash", seqHint: 5 };
+  const FORK_ANCHOR = { userTextSha256: "prev-turn-hash", seqHint: 3 };
+
+  it("requestRevert 只打开确认框，不碰任何会话/文件状态", () => {
+    useChatStore.setState({ pendingRevert: null });
+    vi.mocked(ipc.forkSession).mockClear();
+    const before = useChatStore.getState().openTabs;
+
+    useChatStore.getState().requestRevert({
+      engine: "claude",
+      sessionId: SRC,
+      workspacePath: WS,
+      mode: "revert",
+      text: "原始文本",
+      images: [],
+      turnAnchor: TURN_ANCHOR,
+      forkAnchor: FORK_ANCHOR,
+    });
+
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(useChatStore.getState().openTabs).toBe(before);
+    expect(useChatStore.getState().pendingRevert).toMatchObject({ mode: "revert", text: "原始文本" });
+  });
+
+  it("dismissPendingRevert 取消时不调用任何 IPC", () => {
+    useChatStore.setState({
+      pendingRevert: {
+        engine: "claude",
+        sessionId: SRC,
+        workspacePath: WS,
+        mode: "revert",
+        text: "x",
+        images: [],
+        turnAnchor: TURN_ANCHOR,
+        forkAnchor: FORK_ANCHOR,
+      },
+    });
+    vi.mocked(ipc.forkSession).mockClear();
+
+    useChatStore.getState().dismissPendingRevert();
+
+    expect(useChatStore.getState().pendingRevert).toBeNull();
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+  });
+
+  it("confirmPendingRevert 在 revert 模式下不回填草稿——新会话本来就是空的", async () => {
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      drafts: {},
+      forkingByKey: {},
+      pendingRevert: {
+        engine: "claude",
+        sessionId: SRC,
+        workspacePath: WS,
+        mode: "revert",
+        text: "原始文本",
+        images: ["img.png"],
+        turnAnchor: TURN_ANCHOR,
+        forkAnchor: FORK_ANCHOR,
+      },
+    });
+
+    await useChatStore.getState().requestRevert(useChatStore.getState().pendingRevert!);
+    await useChatStore.getState().confirmPendingRevert();
+
+    const s = useChatStore.getState();
+    // 确认框已经关闭。
+    expect(s.pendingRevert).toBeNull();
+    // Fork 的截断点是前一轮锚点，不是目标自己的锚点。
+    expect(ipc.forkSession).toHaveBeenCalledWith("claude", SRC, FORK_ANCHOR, true);
+    // 换过去的新会话没有被写入任何草稿/附件——revert 模式天然留空。
+    const newKey = sessionKey("claude", "target-session", WS);
+    expect(s.drafts[newKey]).toBeUndefined();
+    expect(s.composerAttachments[newKey]).toBeUndefined();
+  });
+
+  it("confirmPendingRevert 在 edit 模式下把原文本/图片回填到新会话的草稿框", async () => {
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      drafts: {},
+      composerAttachments: {},
+      forkingByKey: {},
+      pendingRevert: {
+        engine: "claude",
+        sessionId: SRC,
+        workspacePath: WS,
+        mode: "edit",
+        text: "改一下这句话",
+        images: ["a.png", "b.png"],
+        turnAnchor: TURN_ANCHOR,
+        forkAnchor: FORK_ANCHOR,
+      },
+    });
+
+    await useChatStore.getState().requestRevert(useChatStore.getState().pendingRevert!);
+    await useChatStore.getState().confirmPendingRevert();
+
+    const s = useChatStore.getState();
+    const newKey = sessionKey("claude", "target-session", WS);
+    expect(s.drafts[newKey]).toBe("改一下这句话");
+    expect(s.composerAttachments[newKey]?.images).toEqual(["a.png", "b.png"]);
+  });
+
+  it("edit 模式下原消息没有图片时不写入空附件", async () => {
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      sessions: [],
+      bySession: {},
+      drafts: {},
+      composerAttachments: {},
+      forkingByKey: {},
+      pendingRevert: {
+        engine: "claude",
+        sessionId: SRC,
+        workspacePath: WS,
+        mode: "edit",
+        text: "没有图片的编辑",
+        images: [],
+        turnAnchor: TURN_ANCHOR,
+        forkAnchor: FORK_ANCHOR,
+      },
+    });
+
+    await useChatStore.getState().requestRevert(useChatStore.getState().pendingRevert!);
+    await useChatStore.getState().confirmPendingRevert();
+
+    const s = useChatStore.getState();
+    const newKey = sessionKey("claude", "target-session", WS);
+    expect(s.drafts[newKey]).toBe("没有图片的编辑");
+    expect(s.composerAttachments[newKey]).toBeUndefined();
+  });
+
+  it("Fork 失败时（result === null）不回填任何草稿，即使 mode 是 edit", async () => {
+    vi.mocked(ipc.forkSession).mockRejectedValueOnce(new Error("boom"));
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      drafts: {},
+      forkingByKey: {},
+      pendingRevert: {
+        engine: "claude",
+        sessionId: SRC,
+        workspacePath: WS,
+        mode: "edit",
+        text: "不该出现在任何草稿里",
+        images: [],
+        turnAnchor: TURN_ANCHOR,
+        forkAnchor: FORK_ANCHOR,
+      },
+    });
+
+    await useChatStore.getState().requestRevert(useChatStore.getState().pendingRevert!);
+    await useChatStore.getState().confirmPendingRevert();
+
+    const s = useChatStore.getState();
+    expect(s.pendingRevert).toBeNull();
+    for (const draft of Object.values(s.drafts)) {
+      expect(draft).not.toBe("不该出现在任何草稿里");
+    }
+  });
+
+  it("没有 pendingRevert 时调用 confirmPendingRevert 是安全的空操作", async () => {
+    useChatStore.setState({ pendingRevert: null });
+    vi.mocked(ipc.forkSession).mockClear();
+
+    await useChatStore.getState().confirmPendingRevert();
+
+    expect(ipc.forkSession).not.toHaveBeenCalled();
   });
 });
 

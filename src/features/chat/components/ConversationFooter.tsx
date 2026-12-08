@@ -7,7 +7,7 @@ import {
 } from "@/components/application/ai-chat/ai-chat-composer";
 import { MessageQueue } from "@/components/application/ai-chat/message-queue";
 import type { ContextSegment } from "@/components/application/agent-limits/agent-limits-card";
-import type { BranchInfo, Workspace } from "@/lib/ipc";
+import { ipc, type BranchInfo, type Workspace } from "@/lib/ipc";
 import type { ActiveSession, QueuedMessage, QueueMoveDirection } from "../store";
 import { useChatStore } from "../store";
 import { ImageLightbox } from "@/components/base/image-lightbox";
@@ -23,6 +23,12 @@ import { ComposerSlotExtras } from "@/features/plugins/boundary/composer-slot-ex
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
 import { USAGE_PART_LABEL_KEYS, usageBreakdown } from "./usage-breakdown";
 import { useComposerFileDrop } from "./use-composer-file-drop";
+import {
+  SESSION_DROP_TO_COMPOSER_EVENT,
+  type SessionDropToComposerDetail,
+  useOptionalSplitDrag,
+} from "../split/drag";
+import { mentionToken } from "@/components/application/ai-chat/file-tags";
 import {
   hasPendingUserInput,
   setAutoCompactEnabled,
@@ -487,6 +493,7 @@ export function ConversationFooter({
   onRemoveQueued,
   onMoveQueued,
   onSendQueuedNow,
+  onEditQueued,
   onClearQueued,
   imageError,
   branchError,
@@ -525,6 +532,8 @@ export function ConversationFooter({
   onRemoveQueued: (id: string) => void;
   onMoveQueued: (id: string, direction: QueueMoveDirection) => void;
   onSendQueuedNow: (id: string) => void;
+  /** Load a queued row back into the composer for editing. Absent = no edit button. */
+  onEditQueued?: (id: string) => void;
   onClearQueued?: () => void;
   imageError: string | null;
   branchError: string | null;
@@ -589,20 +598,73 @@ export function ConversationFooter({
     onDropFiles,
   });
 
+  const composerTarget = useOptionalSplitDrag()?.composerTarget;
+  const isSessionDragOver = composerTarget != null && composerTarget === dropRef.current;
+  const composerKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  const acceptsSessionDrop = !pendingPlan && !pendingQuestion && !noEnabledEngines;
+  useEffect(() => {
+    const el = dropRef.current;
+    if (!el || !acceptsSessionDrop) return;
+    let cancelled = false;
+    const onSessionDrop = async (event: Event) => {
+      const detail = (event as CustomEvent<SessionDropToComposerDetail>).detail;
+      if (!detail?.session.sessionId) return;
+      const { engine, sessionId, workspacePath } = detail.session;
+      let path: string | undefined;
+      try {
+        const resolved = await ipc.resolveSessionReference(engine, sessionId, workspacePath, detail.label);
+        path = resolved?.filePath?.trim();
+      } catch {
+        // A newly announced native id may still have no transcript to read.
+      }
+      if (!path && !cancelled) {
+        const key = sessionKey(engine, sessionId, workspacePath);
+        const messages = useChatStore.getState().bySession[key]?.messages;
+        const liveMessages = messages?.filter((row) => row.role === "user" || row.role === "assistant")
+          .slice(-40)
+          .map(({ role, text }) => ({ role, text: text.slice(-8_192) }))
+          .filter((row) => row.text.trim());
+        if (liveMessages?.length) {
+          try {
+            const resolved = await ipc.resolveSessionReference(engine, sessionId, workspacePath, detail.label, liveMessages);
+            path = resolved?.filePath?.trim();
+          } catch {
+            // The id remains available when neither source could be exported.
+          }
+        }
+      }
+      if (cancelled) return;
+      if (!path) {
+        useChatStore.setState({ actionError: t("chat.sessionReferenceUnavailable", { engine, id: sessionId }) });
+      }
+      const composer = composerInputRef.current;
+      if (!composer) return;
+      const reference = path ? mentionToken(path) : t("chat.sessionReferenceId", { engine, id: sessionId });
+      composer.focus();
+      composer.insertText(`${reference} `);
+    };
+    el.addEventListener(SESSION_DROP_TO_COMPOSER_EVENT, onSessionDrop);
+    return () => {
+      cancelled = true;
+      el.removeEventListener(SESSION_DROP_TO_COMPOSER_EVENT, onSessionDrop);
+    };
+  }, [acceptsSessionDrop, composerKey, dropRef, composerInputRef, t]);
+
   return (
     <>
       <div
         ref={dropRef}
+        data-composer-session-drop={acceptsSessionDrop ? "" : undefined}
         className="relative flex w-full flex-col gap-2.5 bg-background-primary-default px-4 pt-2.5 pb-2"
       >
-        {isDragOver && (
+        {(isDragOver || isSessionDragOver) && (
           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-border-focus-ring bg-background-primary-default/85">
             <span className="text-body-medium text-text-secondary">
-              {t("chat.dropFilesHint")}
+              {t(isSessionDragOver ? "chat.dropSessionHint" : "chat.dropFilesHint")}
             </span>
           </div>
         )}
-        <MessageQueue queue={queue} onRemove={onRemoveQueued} onMove={onMoveQueued} onSendNow={onSendQueuedNow} onClear={onClearQueued} className={centerColumnClass(wideLayout)} />
+        <MessageQueue queue={queue} onRemove={onRemoveQueued} onMove={onMoveQueued} onSendNow={onSendQueuedNow} onEdit={onEditQueued} onClear={onClearQueued} className={centerColumnClass(wideLayout)} />
         <ErrorBanner message={imageError} onDismiss={onDismissImageError} />
         <ErrorBanner message={branchError} onDismiss={onDismissBranchError} />
         <AttachmentChips

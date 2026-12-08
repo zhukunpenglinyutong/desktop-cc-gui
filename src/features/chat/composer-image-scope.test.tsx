@@ -78,20 +78,24 @@ const footerState = vi.hoisted(() => ({
   images: [] as string[],
   draft: "",
   onPasteImages: null as null | ((files: File[]) => void),
+  onEditQueued: null as null | ((id: string) => void),
 }));
 vi.mock("@/features/chat/components/ConversationFooter", () => ({
   ConversationFooter: ({
     images,
     draft,
     onPasteImages,
+    onEditQueued,
   }: {
     images: string[];
     draft: string;
     onPasteImages: (files: File[]) => void;
+    onEditQueued: (id: string) => void;
   }) => {
     footerState.images = images;
     footerState.draft = draft;
     footerState.onPasteImages = onPasteImages;
+    footerState.onEditQueued = onEditQueued;
     return <div data-testid="footer" />;
   },
 }));
@@ -140,6 +144,41 @@ describe("composer attachments are scoped to their session", () => {
     });
     expect(footerState.images).toHaveLength(1);
   }
+
+  it("preserves typed text and pictures when a queued edit is blocked", () => {
+    const item = { id: "q", text: "queued text", images: ["queued.png"], queuedAt: 0 };
+    useChatStore.setState((s) => ({
+      bySession: { ...s.bySession, [KEY_A]: { ...EMPTY_SESSION, queue: [item] } },
+      drafts: { [KEY_A]: "already typing" },
+      composerAttachments: { [KEY_A]: { images: ["mine.png"], previews: {}, error: null } },
+    }));
+    render(A);
+    act(() => footerState.onEditQueued?.(item.id));
+    const state = useChatStore.getState();
+    expect(state.drafts[KEY_A]).toBe("already typing");
+    expect(state.composerAttachments[KEY_A].images).toEqual(["mine.png"]);
+    expect(state.bySession[KEY_A].queue).toEqual([item]);
+    expect(state.bySession[KEY_A].error).toBeTruthy();
+
+    act(() => {
+      state.setDraft(KEY_A, "");
+      state.setComposerAttachments(KEY_A, null);
+      footerState.onEditQueued?.(item.id);
+    });
+    expect(footerState.draft).toBe("queued text");
+    expect(footerState.images).toEqual(["queued.png"]);
+    expect(useChatStore.getState().bySession[KEY_A].queue).toEqual([]);
+  });
+
+  it("shows a warning on the conversation that sent reduced images", () => {
+    useChatStore.setState((s) => ({ bySession: {
+      ...s.bySession, [KEY_A]: { ...EMPTY_SESSION, adjustedImages: 2 },
+    } }));
+    render(A);
+    expect(container.querySelector('[role="status"]')?.textContent).toContain("2");
+    render(B);
+    expect(container.querySelector('[role="status"]')?.textContent ?? "").not.toContain("2");
+  });
 
   beforeEach(() => {
     vi.clearAllMocks();

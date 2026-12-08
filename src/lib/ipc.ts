@@ -484,7 +484,30 @@ export interface RunActivitySnapshot {
   nowMs: number;
 }
 
+export interface SessionReference {
+  engine: string;
+  sessionId: string;
+  title: string;
+  filePath: string;
+  exported: boolean;
+}
+
+export interface TurnAnchor {
+  userTextSha256: string;
+  seqHint?: number;
+  tailOccurrence?: number;
+}
+
+export interface TurnFilesPreview {
+  available: boolean;
+  files: string[];
+  conflicts: string[];
+  incomplete: boolean;
+  otherRunning: boolean;
+}
+
 export interface SendResult {
+  adjustedImages?: number;
   runId: string;
   sessionId: string | null;
 }
@@ -1789,6 +1812,16 @@ export const ipc = {
   /** History pages carry `ccgui-image:<sha>.<ext>` references instead of
    *  base64. `full` returns the original for the lightbox; otherwise a
    *  bounded thumbnail is generated once and cached by the backend. */
+  resolveSessionReference: (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+    title?: string,
+    liveMessages?: Pick<Message, "role" | "text">[],
+  ) => invoke<SessionReference>("resolve_session_reference", { engine, sessionId, workspacePath, title, liveMessages }),
+  /** History pages carry `ccgui-image:<sha>.<ext>` references instead of
+   *  base64. `full` returns the original for the lightbox; otherwise a
+   *  bounded thumbnail is generated once and cached by the backend. */
   loadSessionImage: (reference: string, full?: boolean) =>
     invoke<string>("load_session_image", { reference, full }),
   /** Full-text search over message bodies (⌘L palette). FTS5 trigram when
@@ -1846,11 +1879,27 @@ export const ipc = {
     engine: string,
     sessionId: string,
     anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
+    forRevert?: boolean,
   ) =>
     invoke<ForkPlan>("fork_session", {
       engine,
       sessionId,
       at: anchor ?? null,
+      forRevert,
+    }),
+  previewRewindFork: (engine: string, sessionId: string, at: TurnAnchor) =>
+    invoke<void>("preview_rewind_fork", { engine, sessionId, at }),
+  previewTurnFiles: (engine: string, sessionId: string, workspacePath: string, anchor: TurnAnchor) =>
+    invoke<TurnFilesPreview>("preview_turn_files", { engine, sessionId, workspacePath, anchor }),
+  restoreTurnFiles: (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+    anchor: TurnAnchor,
+    approvedPaths: string[],
+  ) =>
+    invoke<{ reverted: string[]; conflicts: string[] }>("restore_turn_files", {
+      engine, sessionId, workspacePath, anchor, approvedPaths,
     }),
   /** Remember the model id this session ran ("provider/model", as the picker
    * spells it) — the engine's own transcript keeps only the bare name, so

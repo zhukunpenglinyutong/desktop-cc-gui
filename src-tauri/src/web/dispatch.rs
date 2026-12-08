@@ -270,6 +270,24 @@ struct LoadSessionPageArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SessionReferenceArgs {
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    title: Option<String>,
+    live_messages: Option<Vec<crate::history::reader::ReferenceMessage>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnRestoreArgs {
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    anchor: crate::engine::fork::ForkAnchor,
+    approved_paths: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LoadSessionImageArgs {
     reference: String,
     full: Option<bool>,
@@ -318,6 +336,7 @@ struct ForkSessionArgs {
     engine: String,
     session_id: String,
     at: Option<crate::engine::fork::ForkAnchor>,
+    for_revert: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1008,6 +1027,12 @@ pub(super) async fn dispatch(
             )
             .await)
         }
+        "resolve_session_reference" => {
+            let a: SessionReferenceArgs = parse_args(&raw)?;
+            ser(crate::history::reader::resolve_session_reference(
+                app.state(), a.engine, a.session_id, a.workspace_path, a.title, a.live_messages,
+            ).await)
+        }
         "load_session_image" => {
             let a: LoadSessionImageArgs = parse_args(&raw)?;
             ser(crate::history::reader::load_session_image(a.reference, a.full).await)
@@ -1080,8 +1105,27 @@ pub(super) async fn dispatch(
                 a.engine,
                 a.session_id,
                 a.at,
+                a.for_revert,
             )
             .await)
+        }
+        "preview_rewind_fork" => {
+            let a: ForkSessionArgs = parse_args(&raw)?;
+            let at = a.at.ok_or("missing rewind anchor")?;
+            ser(crate::engine::fork::preview_rewind_fork(app.state(), a.engine, a.session_id, at).await)
+        }
+        "preview_turn_files" => {
+            let a: TurnRestoreArgs = parse_args(&raw)?;
+            ser(crate::engine::snapshot::preview_turn_files(
+                app.state(), a.engine, a.session_id, a.workspace_path, a.anchor,
+            ).await)
+        }
+        "restore_turn_files" => {
+            let a: TurnRestoreArgs = parse_args(&raw)?;
+            ser(crate::engine::snapshot::restore_turn_files(
+                app.state(), a.engine, a.session_id, a.workspace_path, a.anchor,
+                a.approved_paths.ok_or("missing approved paths")?,
+            ).await)
         }
         "remember_session_model" => {
             let a: RememberModelArgs = parse_args(&raw)?;

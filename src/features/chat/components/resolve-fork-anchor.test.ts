@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveForkAnchor, resolveForkAnchors } from "./MessageTimeline";
+import { resolveForkAnchor, resolveForkAnchors, resolvePreviousTurnAnchor, resolvePreviousTurnAnchors } from "./MessageTimeline";
 import type { Message } from "@/lib/ipc";
 
 const msg = (seq: number, role: string, text: string): Message => ({
@@ -126,5 +126,88 @@ describe("resolveForkAnchors 的 tail（从尾部数的同文本序号）", () =
     expect(anchors.get(rows[0])?.tail).toBe(1);
     expect(anchors.get(rows[1])?.tail).toBe(0);
     expect(anchors.get(rows[2])?.tail).toBe(0);
+  });
+});
+
+describe("resolvePreviousTurnAnchor（编辑/撤回用的锚点：目标这一轮之前那一轮）", () => {
+  it("返回目标消息自己那一轮之前最近一轮的锚点", () => {
+    // U1 A1 U2 A2 —— 编辑/撤回 U2（或 A2）时，分叉点要落在 U1 这一轮，
+    // 让分支排除 U2/A2 整轮。
+    expect(resolvePreviousTurnAnchor(convo, convo[2])).toEqual({
+      text: "你好，你是谁",
+      seq: 1,
+      tail: 0,
+    });
+    // 点中助手回复 A2 时，跟点中它那一轮的 U2 结果一致。
+    expect(resolvePreviousTurnAnchor(convo, convo[3])).toEqual(
+      resolvePreviousTurnAnchor(convo, convo[2]),
+    );
+  });
+
+  it("目标是会话第一轮时返回 null——没有更早的一轮可以当分叉点", () => {
+    expect(resolvePreviousTurnAnchor(convo, convo[0])).toBeNull();
+    // 第一轮的助手回复同理。
+    expect(resolvePreviousTurnAnchor(convo, convo[1])).toBeNull();
+  });
+
+  it("跳过卡片行（授权/问答/计划）往回找，不被它们挡住", () => {
+    const withCard: Message[] = [
+      msg(1, "user", "第一轮"),
+      msg(2, "assistant", "第一轮回复"),
+      msg(3, "user", "第二轮"),
+      msg(4, "grant", "授权"),
+      msg(5, "question", "问答"),
+      msg(6, "assistant", "第二轮回复"),
+    ];
+    expect(resolvePreviousTurnAnchor(withCard, withCard[5])).toEqual({
+      text: "第一轮",
+      seq: 1,
+      tail: 0,
+    });
+  });
+
+  it("目标消息不在列表里时返回 null，不瞎猜位置", () => {
+    const outside = msg(99, "user", "不在列表里");
+    expect(resolvePreviousTurnAnchor(convo, outside)).toBeNull();
+  });
+
+  it("连发多条相同文本时，前一轮的 tail 编号跟 resolveForkAnchors 一致", () => {
+    const repeats: Message[] = [
+      msg(1, "user", "继续"),
+      msg(2, "assistant", "回复1"),
+      msg(3, "user", "继续"),
+      msg(4, "assistant", "回复2"),
+      msg(5, "user", "继续"),
+      msg(6, "assistant", "回复3"),
+    ];
+    // 编辑/撤回最后一轮时，前一轮锚点应该命中"继续"的第二次出现（tail=1，
+    // 从尾部数：第三次是 0，第二次是 1，第一次是 2）。
+    expect(resolvePreviousTurnAnchor(repeats, repeats[5])).toEqual({
+      text: "继续",
+      seq: 3,
+      tail: 1,
+    });
+  });
+});
+
+describe("resolvePreviousTurnAnchors（批量版本，时间线渲染实际用这个）", () => {
+  it("跟逐条调用单条版本的结果一致（每一行都对得上）", () => {
+    const withCard: Message[] = [
+      msg(1, "user", "第一轮"),
+      msg(2, "assistant", "第一轮回复"),
+      msg(3, "user", "第二轮"),
+      msg(4, "grant", "授权"),
+      msg(5, "question", "问答"),
+      msg(6, "assistant", "第二轮回复"),
+      msg(7, "user", "第三轮"),
+    ];
+    const batch = resolvePreviousTurnAnchors(withCard);
+    for (const row of withCard) {
+      expect(batch.get(row) ?? null).toEqual(resolvePreviousTurnAnchor(withCard, row));
+    }
+  });
+
+  it("空列表返回空 map，不抛错", () => {
+    expect(resolvePreviousTurnAnchors([]).size).toBe(0);
   });
 });

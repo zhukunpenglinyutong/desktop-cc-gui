@@ -1,0 +1,686 @@
+//! Targeted undo for verified file writes. A run registers its identity at
+//! launch; only a structured mutation event reads a file. Shell commands and
+//! tools without enough evidence never turn a workspace diff into an undo.
+mod persistence;
+mod tools;
+
+use super::fork::{text_sha256_hex, ForkAnchor};
+use crate::db::Db;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, LazyLock, OnceLock},
+    time::SystemTime,
+};
+
+const FILE_LIMIT: usize = 1024 * 1024;
+const TURN_LIMIT: usize = 4 * 1024 * 1024;
+const PATH_LIMIT: usize = 64;
+
+type ActiveTurn = Arc<Mutex<Turn>>;
+static RUNS: LazyLock<Mutex<HashMap<String, ActiveTurn>>> = LazyLock::new(Mutex::default);
+
+fn active_turns() -> Vec<ActiveTurn> {
+    RUNS.lock().values().cloned().collect()
+}
+
+fn active_turn(run_id: &str) -> Option<ActiveTurn> {
+    RUNS.lock().get(run_id).cloned()
+}
+// Serializes read/check/write with this app's other restores and observations.
+static RESTORE: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Stamp {
+    hash: String,
+    modified: SystemTime,
+}
+
+struct FileState {
+    stamp: Stamp,
+    bytes: Vec<u8>,
+    mode: u32,
+}
+
+#[derive(Debug)]
+struct SavedFile {
+    before: Option<(Vec<u8>, u32)>,
+    after: Option<Stamp>,
+}
+
+struct Candidate {
+    path: String,
+    before: Option<FileState>,
+    after_hash: Option<String>,
+}
+
+struct Turn {
+    db: Arc<Db>,
+    engine: String,
+    workspace: PathBuf,
+    root: OnceLock<Option<PathBuf>>,
+    session_id: Option<String>,
+    prompt_hash: String,
+    pending: HashMap<String, Vec<Candidate>>,
+    files: BTreeMap<String, SavedFile>,
+    skipped: HashSet<String>,
+    incomplete: bool,
+    settled: bool,
+}
+
+impl Turn {
+    fn root(&self) -> Option<&Path> {
+        self.root
+            .get_or_init(|| dunce::canonicalize(&self.workspace).ok())
+            .as_deref()
+    }
+
+    fn skip(&mut self, path: String) {
+        if self.skipped.len() < PATH_LIMIT {
+            self.skipped.insert(path.clone());
+        }
+        self.files.remove(&path);
+        self.incomplete = true;
+    }
+
+    fn observing_bytes(&self) -> usize {
+        self.pending
+            .values()
+            .flatten()
+            .filter_map(|c| c.before.as_ref().map(|f| f.bytes.len()))
+            .chain(
+                self.files
+                    .values()
+                    .filter_map(|f| f.before.as_ref().map(|(b, _)| b.len())),
+            )
+            .sum()
+    }
+
+    fn prepare(&mut self, id: &str, raw: &str, mutation: tools::Mutation<'_>) {
+        let Some(root) = self.root() else {
+            self.incomplete = true;
+            return;
+        };
+        let Some(path) = relative_path(&self.workspace, root, raw) else {
+            self.incomplete = true;
+            return;
+        };
+        if self.skipped.contains(&path) {
+            return;
+        }
+        // Duplicate start/args notifications are common. A second distinct
+        // in-flight write to the same path has no unambiguous before image.
+        if self
+            .pending
+            .get(id)
+            .is_some_and(|files| files.iter().any(|f| f.path == path))
+        {
+            return;
+        }
+        if self.pending.values().flatten().any(|f| f.path == path) {
+            self.skip(path);
+            return;
+        }
+        if self.files.len() + self.pending.values().map(Vec::len).sum::<usize>() >= PATH_LIMIT {
+            self.skip(path);
+            return;
+        }
+        let candidate = read_file(root, &path).ok().and_then(|before| {
+            let (before, after_hash) = mutation.expected(before)?;
+            (self.observing_bytes() + before.as_ref().map_or(0, |file| file.bytes.len())
+                <= TURN_LIMIT)
+                .then(|| Candidate {
+                    path: path.clone(),
+                    before,
+                    after_hash,
+                })
+        });
+        if let Some(candidate) = candidate {
+            self.pending.entry(id.into()).or_default().push(candidate);
+        } else {
+            self.skip(path);
+        }
+    }
+
+    fn complete(&mut self, id: &str, success: bool) {
+        let Some(files) = self.pending.remove(id) else {
+            return;
+        };
+        for Candidate {
+            path,
+            before,
+            after_hash,
+        } in files
+        {
+            if self.skipped.contains(&path) {
+                continue;
+            }
+            let current = self.root().and_then(|root| read_file(root, &path).ok());
+            let Some(current) = current else {
+                self.skip(path);
+                continue;
+            };
+            let before_hash = before.as_ref().map(|file| &file.stamp.hash);
+            let current_hash = current.as_ref().map(|file| &file.stamp.hash);
+            if current_hash == before_hash {
+                // A tool notification can arrive after the actual write.
+                // Without a distinguishable before image the file stays put.
+                self.incomplete |= success && current_hash == after_hash.as_ref();
+                continue;
+            }
+            if !success || current_hash != after_hash.as_ref() {
+                self.skip(path);
+                continue;
+            }
+            let after = current.map(|file| file.stamp);
+            if let Some(earlier) = self.files.get_mut(&path) {
+                if earlier.after.as_ref() == before.as_ref().map(|file| &file.stamp) {
+                    earlier.after = after;
+                } else {
+                    self.skip(path);
+                }
+            } else {
+                self.files.insert(
+                    path,
+                    SavedFile {
+                        before: before.map(|file| (file.bytes, file.mode)),
+                        after,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub(super) fn start(
+    db: &Arc<Db>,
+    run_id: &str,
+    engine: &str,
+    workspace: &Path,
+    session_id: Option<&str>,
+    prompt: &str,
+) {
+    RUNS.lock().insert(
+        run_id.into(),
+        Arc::new(Mutex::new(Turn {
+            db: Arc::clone(db),
+            engine: engine.into(),
+            workspace: workspace.into(),
+            root: OnceLock::new(),
+            session_id: session_id.map(str::to_owned),
+            prompt_hash: text_sha256_hex(prompt),
+            pending: HashMap::new(),
+            files: BTreeMap::new(),
+            skipped: HashSet::new(),
+            incomplete: false,
+            settled: false,
+        })),
+    );
+}
+
+pub(super) fn identify(run_id: &str, session_id: &str) {
+    let Some(active) = active_turn(run_id) else {
+        return;
+    };
+    let mut turn = active.lock();
+    turn.session_id = Some(session_id.into());
+    if turn.settled {
+        persist_finished(run_id, &active, &mut turn);
+    }
+}
+
+pub(super) fn finish(run_id: &str, exiting: bool) {
+    let Some(active) = active_turn(run_id) else {
+        return;
+    };
+    let mut turn = active.lock();
+    turn.settled = true;
+    if turn.session_id.is_some() || exiting {
+        persist_finished(run_id, &active, &mut turn);
+    }
+}
+
+fn persist_finished(run_id: &str, active: &ActiveTurn, turn: &mut Turn) {
+    {
+        let mut runs = RUNS.lock();
+        if !runs
+            .get(run_id)
+            .is_some_and(|current| Arc::ptr_eq(current, active))
+        {
+            return;
+        }
+        runs.remove(run_id);
+    }
+    persist(turn);
+}
+
+pub(crate) fn prune_at_start(db: &Arc<Db>) {
+    let db = Arc::clone(db);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = persistence::prune(&db, &crate::paths::app_home()) {
+            eprintln!("[snapshot] could not prune old changes: {error}");
+        }
+    });
+}
+
+pub(super) fn discard(run_id: &str) {
+    RUNS.lock().remove(run_id);
+}
+
+fn persist(turn: &mut Turn) {
+    let Some(session_id) = turn.session_id.take() else {
+        return;
+    };
+    let pending: Vec<_> = turn
+        .pending
+        .drain()
+        .flat_map(|(_, files)| files.into_iter().map(|f| f.path))
+        .collect();
+    for path in pending {
+        turn.skip(path);
+    }
+    if let Err(error) = persistence::save(turn, &session_id, &crate::paths::app_home()) {
+        eprintln!("[snapshot] could not save turn changes: {error}");
+    }
+}
+
+pub(super) fn observe(run_id: &str, event: &super::EngineEvent) {
+    if !matches!(event, super::EngineEvent::Message { role, .. } if role == "tool")
+        && !matches!(event, super::EngineEvent::ToolSettled { .. })
+    {
+        return;
+    }
+    let _restore = RESTORE.lock();
+    if let Some(turn) = active_turn(run_id) {
+        tools::observe(&mut turn.lock(), event);
+    }
+}
+
+pub(super) fn codex_changes(run_id: &str, item: &serde_json::Value, completed: bool) {
+    let _restore = RESTORE.lock();
+    if let Some(turn) = active_turn(run_id) {
+        tools::codex_changes(&mut turn.lock(), item, completed);
+    }
+}
+
+/// A host-side ACP write is observed immediately before and after the actual
+/// file operation, without relying on when the CLI emits tool messages.
+pub(super) fn acp_write<T>(
+    run_id: &str,
+    path: &Path,
+    content: &str,
+    write: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _restore = RESTORE.lock();
+    let id = "host write";
+    if let Some(active) = active_turn(run_id) {
+        let mut turn = active.lock();
+        if let Some(relative) = turn
+            .root()
+            .and_then(|root| relative_path(&turn.workspace, root, &path.to_string_lossy()))
+        {
+            for files in turn.pending.values_mut() {
+                files.retain(|candidate| candidate.path != relative);
+            }
+        }
+        turn.prepare(id, &path.to_string_lossy(), tools::Mutation::Write(content));
+        let result = write();
+        turn.complete(id, result.is_ok());
+        return result;
+    }
+    write()
+}
+
+fn relative_path(workspace: &Path, root: &Path, raw: &str) -> Option<String> {
+    if raw.len() > 4096 {
+        return None;
+    }
+    let candidate = dunce::simplified(Path::new(raw));
+    let local = if candidate.is_absolute() {
+        candidate
+            .strip_prefix(dunce::simplified(workspace))
+            .or_else(|_| candidate.strip_prefix(root))
+            .ok()?
+    } else {
+        candidate
+    };
+    let mut parts = Vec::new();
+    for component in local.components() {
+        let part = match component {
+            Component::CurDir => continue,
+            Component::Normal(part) => part,
+            _ => return None,
+        };
+        let part = part.to_str()?;
+        if part.eq_ignore_ascii_case(".git") || part.contains([':', '\\']) {
+            return None;
+        }
+        #[cfg(windows)]
+        if part.ends_with(['.', ' ']) {
+            return None;
+        }
+        parts.push(part);
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn reparse_point(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
+
+fn target(root: &Path, relative: &str) -> io::Result<PathBuf> {
+    if relative_path(root, root, relative).as_deref() != Some(relative) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let root_meta = fs::symlink_metadata(root)?;
+    if !root_meta.is_dir() || reparse_point(&root_meta) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut path = root.to_path_buf();
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta)
+                if !reparse_point(&meta)
+                    && if parts.peek().is_some() {
+                        meta.is_dir()
+                    } else {
+                        meta.is_file()
+                    } => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(path)
+}
+
+fn read_file(root: &Path, relative: &str) -> io::Result<Option<FileState>> {
+    let path = target(root, relative)?;
+    let file = match File::open(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > FILE_LIMIT as u64 || reparse_point(&meta) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    file.take((FILE_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+    let after = fs::symlink_metadata(path)?;
+    if bytes.len() > FILE_LIMIT
+        || bytes.len() as u64 != meta.len()
+        || after.modified()? != meta.modified()?
+        || after.len() != meta.len()
+        || reparse_point(&after)
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    };
+    #[cfg(not(unix))]
+    let mode = u32::from(meta.permissions().readonly());
+    Ok(Some(FileState {
+        stamp: Stamp {
+            hash: hash(&bytes),
+            modified: meta.modified()?,
+        },
+        bytes,
+        mode,
+    }))
+}
+
+fn stamp_matches(root: &Path, path: &str, expected: Option<&Stamp>) -> bool {
+    read_file(root, path).is_ok_and(|file| file.as_ref().map(|file| &file.stamp) == expected)
+}
+
+fn same_path(left: &str, right: &str) -> bool {
+    left == right || cfg!(windows) && left.eq_ignore_ascii_case(right)
+}
+
+fn other_writes(root: &Path, path: &str) -> bool {
+    active_turns().into_iter().any(|active| {
+        let turn = active.lock();
+        !turn.settled
+            && (turn
+                .files
+                .keys()
+                .any(|candidate| same_path(candidate, path))
+                || turn
+                    .pending
+                    .values()
+                    .flatten()
+                    .any(|candidate| same_path(&candidate.path, path)))
+            && turn.root() == Some(root)
+    })
+}
+
+fn local_workspace(db: &Db, workspace: &str) -> Result<PathBuf, String> {
+    if super::wsl_transport::transport_for_workspace(db, workspace).is_some()
+        || !Path::new(workspace).is_absolute()
+    {
+        return Err("snapshots require a local workspace".into());
+    }
+    let root = dunce::canonicalize(workspace).map_err(|error| error.to_string())?;
+    if db
+        .workspace_paths()?
+        .iter()
+        .any(|path| dunce::canonicalize(path).is_ok_and(|registered| root.starts_with(registered)))
+    {
+        Ok(root)
+    } else {
+        Err("snapshot workspace is not registered".into())
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoPreview {
+    available: bool,
+    files: Vec<String>,
+    conflicts: Vec<String>,
+    incomplete: bool,
+    other_running: bool,
+}
+
+#[derive(Default, Serialize)]
+pub struct UndoReport {
+    reverted: Vec<String>,
+    conflicts: Vec<String>,
+}
+
+fn preview(
+    db: &Db,
+    home: &Path,
+    engine: &str,
+    session_id: &str,
+    root: &Path,
+    anchor: &ForkAnchor,
+) -> Result<UndoPreview, String> {
+    let _restore = RESTORE.lock();
+    let other_running = active_turns().into_iter().any(|active| {
+        let turn = active.lock();
+        !turn.settled
+            && (turn.engine != engine || turn.session_id.as_deref() != Some(session_id))
+            && turn.root() == Some(root)
+    });
+    let Some(saved) = persistence::load(db, home, root, engine, session_id, anchor)? else {
+        return Ok(UndoPreview {
+            other_running,
+            ..UndoPreview::default()
+        });
+    };
+    let mut result = UndoPreview {
+        available: true,
+        incomplete: saved.incomplete,
+        other_running,
+        conflicts: saved.skipped,
+        ..UndoPreview::default()
+    };
+    for (path, file) in saved.files {
+        if stamp_matches(root, &path, file.after.as_ref()) && !other_writes(root, &path) {
+            result.files.push(path);
+        } else {
+            result.conflicts.push(path);
+        }
+    }
+    Ok(result)
+}
+
+fn restore_file(
+    root: &Path,
+    relative: &str,
+    before: Option<(Vec<u8>, u32)>,
+    after: Option<&Stamp>,
+) -> io::Result<()> {
+    let path = target(root, relative)?;
+    let Some((bytes, mode)) = before else {
+        return if after.is_some() && stamp_matches(root, relative, after) {
+            fs::remove_file(path)
+        } else {
+            Err(io::ErrorKind::AlreadyExists.into())
+        };
+    };
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let temporary = parent.join(format!(".ccgui-undo-{}", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(&bytes)?;
+        #[cfg(not(unix))]
+        {
+            let mut permissions = file.metadata()?.permissions();
+            permissions.set_readonly(mode != 0);
+            file.set_permissions(permissions)?;
+        }
+        drop(file);
+        if !stamp_matches(root, relative, after) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if after.is_some() {
+            fs::rename(&temporary, path)
+        } else {
+            // Publish a deleted file only if nothing has recreated the name.
+            fs::hard_link(&temporary, path)
+        }
+    })();
+    let _ = fs::remove_file(temporary);
+    result
+}
+
+fn restore(
+    db: &Db,
+    home: &Path,
+    engine: &str,
+    session_id: &str,
+    root: &Path,
+    anchor: &ForkAnchor,
+    approved: &[String],
+) -> Result<UndoReport, String> {
+    let _restore = RESTORE.lock();
+    let Some(saved) = persistence::load(db, home, root, engine, session_id, anchor)? else {
+        return Ok(UndoReport {
+            conflicts: approved.to_vec(),
+            ..UndoReport::default()
+        });
+    };
+    let mut report = UndoReport::default();
+    let mut files = saved.files;
+    for path in approved.iter().take(PATH_LIMIT) {
+        let outcome = files
+            .remove(path)
+            .ok_or_else(|| "snapshot path missing".to_string())
+            .and_then(|file| {
+                if other_writes(root, path) || !stamp_matches(root, path, file.after.as_ref()) {
+                    return Err("file changed".into());
+                }
+                let before = persistence::read_blob(home, &saved.blob_id, file.before)?;
+                restore_file(root, path, before, file.after.as_ref())
+                    .map_err(|error| error.to_string())
+            });
+        if outcome.is_ok() {
+            report.reverted.push(path.to_owned());
+        } else {
+            report.conflicts.push(path.to_owned());
+        }
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn preview_turn_files(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    anchor: ForkAnchor,
+) -> Result<UndoPreview, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = local_workspace(&db, &workspace_path)?;
+        preview(
+            &db,
+            &crate::paths::app_home(),
+            &engine,
+            &session_id,
+            &root,
+            &anchor,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn restore_turn_files(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    anchor: ForkAnchor,
+    approved_paths: Vec<String>,
+) -> Result<UndoReport, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = local_workspace(&db, &workspace_path)?;
+        restore(
+            &db,
+            &crate::paths::app_home(),
+            &engine,
+            &session_id,
+            &root,
+            &anchor,
+            &approved_paths,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod tests;

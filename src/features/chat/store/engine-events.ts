@@ -1073,6 +1073,8 @@ function onSession(
         ...cur,
         ...prev,
         messages,
+        continuation: undefined,
+        rewindAttachments: undefined,
         usage: cur?.usage ?? prev.usage,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
         settledRunIds: [

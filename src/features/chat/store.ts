@@ -19,6 +19,7 @@ import { readPermissionPref } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
 import { createMessagingActions } from "./store/messaging";
 import { createSessionActions } from "./store/sessions";
+import { createRevertActions } from "./store/revert-actions";
 import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
@@ -197,6 +198,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
     streamingByKey: {},
     retryingByKey: {},
     forkingByKey: {},
+    pendingRevert: null,
+    revertPreview: null,
+    parkedPendingChats: {},
     unseen: {},
     drafts: {},
     composerAttachments: NO_COMPOSER_ATTACHMENTS,
@@ -210,6 +214,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     pendingRuntimeSwitch: null,
 
     ...sessionActions,
+    ...createRevertActions({ set, get, loadHistoryPage }),
     ...workspaceActions,
     ...tabActions,
     ...preferenceActions,

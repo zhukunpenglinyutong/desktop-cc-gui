@@ -23,6 +23,10 @@ export interface QueuedMessage {
 export type QueueMoveDirection = "up" | "down";
 
 export interface SessionState {
+  /** Bounded context for the first send on a synthetic rewind. */
+  continuation?: string;
+  rewindAttachments?: boolean;
+  adjustedImages?: number;
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];

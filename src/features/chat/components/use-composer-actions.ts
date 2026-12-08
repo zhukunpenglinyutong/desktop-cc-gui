@@ -12,6 +12,7 @@ import {
 } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
+import { MAX_SEND_IMAGES, promptFits } from "../store/rewind-context";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
 
 /** Composer submit/draft/attach/stop handlers plus the pending-@mention
@@ -62,6 +63,15 @@ export function useComposerActions({
   const submit = useCallback(
     (value: string) => {
       if (!active || (!value.trim() && images.length === 0)) return;
+      if (useChatStore.getState().forkingByKey[sessionKey]) return;
+      if (!promptFits(value)) {
+        setSessionError(sessionKey, t("chat.promptTooLarge"));
+        return;
+      }
+      if (useChatStore.getState().bySession[sessionKey]?.rewindAttachments && new Set(images).size > MAX_SEND_IMAGES) {
+        setSessionError(sessionKey, t("chat.sendImagesTooLarge"));
+        return;
+      }
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.

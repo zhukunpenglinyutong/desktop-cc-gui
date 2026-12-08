@@ -86,6 +86,8 @@ import {
   runBeforeSwitch,
 } from "@/features/plugins/runtime/hooks";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
+import { normalizeWindowsFileMentions } from "@/components/application/ai-chat/file-tags";
+import { MAX_SEND_IMAGES, promptFits, REWIND_ATTACHMENTS_ID, REWIND_CONTEXT_ID } from "./rewind-context";
 import { sessionSelection } from "./selection";
 import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
@@ -175,6 +177,7 @@ export function createMessagingActions(
     options?: SendOptions,
   ) {
     if (!prompt.trim() && images.length === 0) return;
+    prompt = normalizeWindowsFileMentions(prompt);
     // A pinned bot's assembled prompt rides along as a tail block the
     // transcript keeps (the bubble strips it back out for display). Slash
     // prompts ("/compact") never get it, and a re-sent committed message
@@ -233,6 +236,18 @@ export function createMessagingActions(
     }
     const engine = tab.engine;
     const key = sessionKey(engine, tab.sessionId, tab.workspacePath);
+    const session = get().bySession[key];
+    if (get().forkingByKey[key]) return;
+    const continuation = tab.sessionId === null ? session?.continuation : undefined;
+    const rewindAttachments = Boolean(session?.rewindAttachments);
+    const sizeError = !promptFits(prompt) ? "chat.promptTooLarge"
+      : rewindAttachments && new Set(images).size > MAX_SEND_IMAGES ? "chat.sendImagesTooLarge" : null;
+    if (sizeError) {
+      const error = i18n.t(sizeError);
+      patchSession(set, key, { error });
+      if (options?.onStarted) throw new Error(error);
+      return;
+    }
     if (options?.onStarted && tab.sessionId && (get().streamingByKey[key] || get().bySession[key]?.loading)) {
       throw new Error("session_busy: the session is already running or loading");
     }
@@ -338,6 +353,7 @@ export function createMessagingActions(
         turnUsage: null,
         // The check belongs to this run: the launch event reopens it.
         responseCheck: null,
+        adjustedImages: undefined,
       },
     );
     // A pending switch prepares its handoff in beforeSwitch, which must run
@@ -424,7 +440,15 @@ export function createMessagingActions(
         workspacePath: tab.workspacePath,
         sessionId: tab.sessionId,
         prompt,
-        promptContributions,
+        promptContributions: rewindAttachments
+          ? [...promptContributions, {
+            id: continuation ? REWIND_CONTEXT_ID : REWIND_ATTACHMENTS_ID,
+            content: continuation ?? "",
+            placement: "request-tail",
+            visibility: "internal",
+            persistence: "turn",
+          }]
+          : promptContributions,
         nativeCompact: options?.nativeCompact === true,
         imagePaths: images.length ? images : null,
         model,
@@ -508,7 +532,7 @@ export function createMessagingActions(
         set((s) => {
           const bySession = { ...s.bySession };
           if (bySession[key]) {
-            bySession[newKey] = bySession[key];
+            bySession[newKey] = { ...bySession[key], continuation: undefined };
             if (newKey !== key) delete bySession[key];
           }
           // Stamp only the tab that owns this run; blanketing every pending
@@ -627,6 +651,14 @@ export function createMessagingActions(
         result.sessionId && !tab.sessionId
           ? sessionKey(engine, result.sessionId, tab.workspacePath)
           : key);
+      const sentKey = liveKey;
+      if (get().bySession[sentKey] && (rewindAttachments || result.adjustedImages)) {
+        patchSession(set, sentKey, {
+          rewindAttachments: continuation && sentKey === key && tab.sessionId === null ? true : undefined,
+          adjustedImages: result.adjustedImages,
+          ...(result.sessionId ? { continuation: undefined } : {}),
+        });
+      }
       if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
         finishRunLifecycle(result.runId, "cancelled");
         patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
@@ -651,7 +683,8 @@ export function createMessagingActions(
         streamingByKey: setStreamingFlag(s.streamingByKey, failedKey, false),
       }));
       patchSession(set, failedKey, {
-        error: String(error),
+        error: errorText(error) === "send_images_too_large" ? i18n.t("chat.sendImagesTooLarge")
+          : errorText(error) === "send_prompt_too_large" ? i18n.t("chat.promptTooLarge") : String(error),
         streaming: false,
         turnStartedAt: null,
       });

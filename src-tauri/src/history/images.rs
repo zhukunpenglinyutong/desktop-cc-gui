@@ -346,13 +346,16 @@ fn cached_thumb(root: &Path, hash: &str) -> Option<(Vec<u8>, &'static str)> {
 
 /// Decode with the EXIF orientation applied. The browser rotates the original
 /// by it, so a thumbnail that ignored it would show a phone photo sideways.
-fn decode_oriented(bytes: &[u8]) -> Option<image::DynamicImage> {
+pub(crate) fn decode_oriented(bytes: &[u8], max_decoded_bytes: Option<u64>) -> Option<image::DynamicImage> {
     use image::ImageDecoder as _;
     let mut decoder = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
         .into_decoder()
         .ok()?;
+    if max_decoded_bytes.is_some_and(|limit| decoder.total_bytes() > limit) {
+        return None;
+    }
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -370,7 +373,7 @@ fn thumb_bytes(
     let (png, jpg) = thumb_paths(root, hash);
     // SVG and other formats the decoder does not understand still render at
     // their natural size; no thumbnail is better than a broken one.
-    let image = decode_oriented(full)?;
+    let image = decode_oriented(full, None)?;
     let fits = image.width() <= THUMB_EDGE && image.height() <= THUMB_EDGE;
     if fits && full.len() <= 256 * 1024 {
         return Some((full.to_vec(), mime_for_owned(mime)));
@@ -461,13 +464,10 @@ pub(crate) fn original_path(reference: &str) -> Result<PathBuf, String> {
 /// Read the original bytes of a stored image for prompt delivery. A queued or
 /// history message holds only the short reference after a restart, so resending
 /// it must resolve the reference back into the bytes every engine expects.
-pub(crate) fn load_original(reference: &str) -> Result<(String, String), String> {
+pub(crate) fn load_original(reference: &str) -> Result<(String, Vec<u8>), String> {
     let (path, ext) = resolve_path(reference)?;
     let bytes = std::fs::read(&path).map_err(|_| "session image is unavailable".to_string())?;
-    Ok((
-        extension_mime(ext).to_string(),
-        base64::engine::general_purpose::STANDARD.encode(bytes),
-    ))
+    Ok((extension_mime(ext).to_string(), bytes))
 }
 
 /// Read a stored image for the UI. `full = false` returns a bounded thumbnail

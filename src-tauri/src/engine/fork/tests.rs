@@ -1750,6 +1750,62 @@ fn tail_occurrence_pins_the_exact_duplicate_regardless_of_seq_drift() {
     assert_eq!(anchor_hit_index(&parsed, &anchor(None, Some(14))), Some(1));
 }
 
+#[test]
+fn codex_rewind_forks_only_when_the_retained_rollout_is_small() {
+    use serde_json::json;
+
+    let source_id = "01a191b1-7741-71b1-b55b-74b820b5210f";
+    let message = |text: &str| json!({"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":text}]
+    }});
+    let event = |kind: &str| json!({"type":"event_msg","payload":{"type":kind}});
+    let body: String = [
+        json!({"type":"session_meta","payload":{"id":source_id,"cwd":"C:/repo"}}),
+        event("task_started"), message("small first turn"), event("task_complete"),
+        event("task_started"), message("large second turn"),
+        json!({"type":"response_item","payload":{"type":"function_call","name":"read_file",
+            "call_id":"call_1","arguments": "tool arguments".repeat(160_000)}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output",
+            "call_id":"call_1","output": "tool output".repeat(200_000)}}),
+        event("task_complete"),
+        event("task_started"), message("edited third turn"), event("task_complete"),
+    ].iter().map(|line| format!("{line}\n")).collect();
+    let (dir, db, source_path) = fork_source_fixture("codex", source_id, "C:/repo", &body);
+    db.0.lock().execute(
+        "UPDATE sessions SET custom_title = 'Naming root (fork #2)' WHERE session_id = ?1",
+        [source_id],
+    ).unwrap();
+    let anchor = |text: &str| ForkAnchor {
+        user_text_sha256: text_sha256_hex(text),
+        seq_hint: None,
+        tail_occurrence: Some(0),
+    };
+
+    let plan = fork_session_blocking(&db, "codex", source_id, Some(&anchor("small first turn")), true)
+        .expect("large discarded turns must not block a small rewind");
+    let target = crate::history::reader::session_meta_by_id(&db, "codex", &plan.target_session_id)
+        .unwrap().unwrap();
+    assert_eq!(target.custom_title.as_deref(), Some("Naming root (fork #3)"));
+    let transcript = std::fs::read_to_string(target.file_path).unwrap();
+    assert!(transcript.contains("small first turn"));
+    assert!(!transcript.contains("large second turn"));
+    assert!(transcript.len() < 1024);
+
+    let before = std::fs::read_dir(&dir).unwrap().count();
+    let preview_error = checked_fork_plan(&db, "codex", source_id, Some(&anchor("large second turn")), true)
+        .unwrap_err();
+    assert_eq!(preview_error, "rewind_native_context_too_large");
+    let error = fork_session_blocking(&db, "codex", source_id, Some(&anchor("large second turn")), true)
+        .unwrap_err();
+    assert_eq!(error, "rewind_native_context_too_large");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
+    let sessions: i64 = db.0.lock().query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0)).unwrap();
+    assert_eq!(sessions, 2);
+    assert_eq!(std::fs::read_to_string(source_path).unwrap(), body);
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 在 `<root>/<rel>` 写一份 Codex rollout（目录按需建好），返回它的路径。
 fn write_codex_rollout(root: &Path, rel: &str, lines: &[serde_json::Value]) -> PathBuf {
     let path = root.join(rel);
@@ -1938,7 +1994,7 @@ fn concurrent_forks_of_one_source_get_distinct_numbers() {
             let (db, barrier) = (db.clone(), barrier.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                fork_session_blocking(&db, "claude", src_id, None).unwrap().target_session_id
+                fork_session_blocking(&db, "claude", src_id, None, false).unwrap().target_session_id
             })
         })
         .collect();

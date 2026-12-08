@@ -27,6 +27,9 @@ use crate::history::reader::{MAX_RECORDED_FRAMES_PER_SESSION, MAX_RECORDED_FRAME
 
 mod anchor;
 mod landing;
+mod replay;
+
+const NATIVE_UNAVAILABLE: &str = "rewind_native_unavailable";
 mod title;
 
 use anchor::*;
@@ -257,19 +260,32 @@ fn ensure_fork_source_within_limit(
     db: &crate::db::Db,
     engine: &str,
     session_id: &str,
+    for_revert: bool,
 ) -> Result<(), String> {
-    let source = crate::history::reader::session_meta_by_id(db, engine, session_id)?
-        .ok_or_else(|| format!("session not found: {engine}/{session_id}"))?;
-    let path = std::path::Path::new(&source.file_path);
+    if let Some(source) = crate::history::reader::session_meta_by_id(db, engine, session_id)?
+        .filter(|source| crate::history::stat_signature(Path::new(&source.file_path)).is_some())
+    {
+        return validate_fork_source_size(Path::new(&source.file_path), for_revert);
+    }
+    crate::history::scanner::index_discovered_session(db, engine, session_id, None, |path| {
+        validate_fork_source_size(path, for_revert)
+    })?.ok_or_else(|| {
+        if for_revert { NATIVE_UNAVAILABLE.into() } else { format!("session not found: {engine}/{session_id}") }
+    })?;
+    Ok(())
+}
+
+fn validate_fork_source_size(path: &Path, for_revert: bool) -> Result<(), String> {
     let compressed_bytes = std::fs::metadata(path)
-        .map_err(|e| format!("读取源会话大小失败({}): {e}", source.file_path))?
+        .map_err(|e| format!("读取源会话大小失败({}): {e}", path.display()))?
         .len();
-    let bytes = if source.file_path.ends_with(".zstd") {
+    let bytes = if path.extension().is_some_and(|ext| ext == "zstd") {
         decompressed_len_bounded(path).unwrap_or(compressed_bytes)
     } else {
         compressed_bytes
     };
     if bytes > MAX_FORK_SOURCE_BYTES {
+        if for_revert { return Err(replay::USE_BOUNDED_REPLAY.into()); }
         return Err(format!(
             "源会话转录本 {} MiB 超过 {} MiB 上限，已拒绝分叉",
             bytes / (1024 * 1024),
@@ -313,6 +329,7 @@ pub async fn fork_session(
     engine: String,
     session_id: String,
     at: Option<ForkAnchor>,
+    for_revert: Option<bool>,
 ) -> Result<ForkPlan, String> {
     // 整条链路都是**阻塞 IO**：最多 64 MiB 的转录本读取、整份解析、写分支文件、
     // SQLite 事务。直接跑在 async 命令里会占住运行时的工作线程（同 crate 的
@@ -320,13 +337,50 @@ pub async fn fork_session(
     // 但一次就能顶住几百毫秒到数秒。
     let db = std::sync::Arc::clone(&state.db);
     let plan = tauri::async_runtime::spawn_blocking(move || {
-        fork_session_blocking(&db, &engine, &session_id, at.as_ref())
+        fork_session_blocking(&db, &engine, &session_id, at.as_ref(), for_revert == Some(true))
     })
     .await
     .map_err(|e| format!("会话分叉任务异常结束: {e}"))??;
     // 广播留在 async 侧：它只是一次事件通知，不需要占用阻塞线程池。
     state.sink.emit_sessions_changed();
     Ok(plan)
+}
+
+/// Plan the same native replay that confirmation will execute, without writing a branch.
+#[tauri::command]
+pub async fn preview_rewind_fork(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    at: ForkAnchor,
+) -> Result<(), String> {
+    let db = std::sync::Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        checked_fork_plan(&db, &engine, &session_id, Some(&at), true).map(|_| ())
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn checked_fork_plan(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    at: Option<&ForkAnchor>,
+    for_revert: bool,
+) -> Result<(ForkPlan, usize), String> {
+    if for_revert && fork_support(engine).is_none() {
+        return Err(NATIVE_UNAVAILABLE.into());
+    }
+    ensure_fork_supported(engine)?;
+    ensure_fork_source_within_limit(db, engine, session_id, for_revert)?;
+    let plan = resolve_fork_plan(db, engine, session_id, at)?;
+    let keep = plan.keep_records.unwrap_or(usize::MAX);
+    if !for_revert {
+        return Ok((plan, keep));
+    }
+    let source = crate::history::reader::session_meta_by_id(db, engine, session_id)?
+        .ok_or(NATIVE_UNAVAILABLE)?;
+    let keep = replay::bounded_native_prefix(engine, Path::new(&source.file_path), keep)?;
+    Ok((plan, keep))
 }
 
 /// 同一进程里的分叉**逐个执行**。
@@ -344,24 +398,16 @@ pub(crate) fn fork_session_blocking(
     engine: &str,
     session_id: &str,
     at: Option<&ForkAnchor>,
+    for_revert: bool,
 ) -> Result<ForkPlan, String> {
     // 某次分叉 panic 只会让锁"中毒"，锁保护的是空元组、没有可损坏的状态，照常取用。
     let _serial = FORK_SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // 白名单**最先**查：能力表不认的引擎，连"会话是否存在"都不该答（否则用户拿到
-    // `session not found`，而会话明明就在侧栏里），更不该先去做体积检查。
-    ensure_fork_supported(engine)?;
-    // 体积护栏必须**先于任何解析**：`resolve_fork_plan` 会为了定位分叉点把源
-    // 转录本整份解析一遍，`materialize_trimmed_fork` 里再查就晚了——几百 MB 的
-    // 文件已经被读进来解析过了。放在最前面，超限直接拒绝，一个字节都不读。
-    ensure_fork_source_within_limit(db, engine, session_id)?;
-    let mut plan = resolve_fork_plan(db, engine, session_id, at)?;
-    // 标题先算（它不需要分支文件）：算不出来就别写文件，避免留下孤儿文件。
-    // 标题由后端按 `<源会话当前名> (fork #N)` 生成：编号要查现有的同级分支名，
-    // 只有后端知道它们；而后缀是语言中立的，不需要翻译。
-    let branch_title = next_fork_title(db, engine, &plan.source_title)?;
-    let keep = plan.keep_records.unwrap_or(usize::MAX);
+    let (mut plan, keep) = checked_fork_plan(db, engine, session_id, at, for_revert)?;
+    // Repeated rewinds share a flat sequence. Explicit Fork retains its ancestry.
+    let root_title = if for_revert { split_fork_suffixes(&plan.source_title).0 } else { &plan.source_title };
+    let branch_title = next_fork_title(db, engine, root_title)?;
     let written = materialize_trimmed_fork(
         db,
         engine,

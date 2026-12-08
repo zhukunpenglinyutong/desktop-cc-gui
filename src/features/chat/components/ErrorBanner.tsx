@@ -6,18 +6,23 @@ export function ErrorBanner({
   message,
   onDismiss,
   className,
+  tone = "error",
 }: {
   message: string | null;
   onDismiss: () => void;
   className?: string;
+  tone?: "error" | "warning";
 }) {
   const { t } = useTranslation();
   if (!message) return null;
   return (
     <div
-      role="alert"
+      role={tone === "warning" ? "status" : "alert"}
       className={cx(
-        "flex min-w-0 shrink-0 items-start gap-2 rounded-lg border border-border-error-default bg-background-tertiary-error px-3 py-2 text-body-regular text-text-error-primary",
+        "flex min-w-0 shrink-0 items-start gap-2 rounded-lg border px-3 py-2 text-body-regular",
+        tone === "warning"
+          ? "border-border-primary-default bg-background-secondary-default text-text-warning-primary"
+          : "border-border-error-default bg-background-tertiary-error text-text-error-primary",
         className,
       )}
     >

@@ -351,7 +351,7 @@ export default function ChatPage() {
         <AppStatusBar />
       </div>
 
-      <ChatPageDialogs dialog={dialog} onClose={() => setDialog(null)} />
+      <ChatPageDialogs dialog={dialog} onClose={() => setDialog(null)} composerInputRef={composerInputRef} />
     </div>
     </SplitDragProvider>
   );
