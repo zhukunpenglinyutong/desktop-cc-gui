@@ -373,7 +373,7 @@ async fn handle_v2_event(
         }
         "form.created" => {
             if let Some(form) = data.get("form") {
-                park_form(core, state, form, server, directory);
+                park_form(core, state, form, server, directory, session_id).await;
             }
         }
         "form.replied" | "form.cancelled" => {
@@ -590,9 +590,7 @@ async fn create_session(
             if let Some(model) = model_ref(req) {
                 body["model"] = model;
             }
-            if req.permission.as_deref() == Some("plan") {
-                body["agent"] = json!("plan");
-            }
+            body["agent"] = json!(session_agent(req.permission.as_deref()));
             ("/api/session", body)
         }
     };
@@ -612,8 +610,16 @@ async fn create_session(
         .ok_or_else(|| "opencode 创建会话未返回 id".to_string())
 }
 
-/// v2 stores model/agent on the session; switch them before resuming a turn
-/// whose UI selection changed.
+fn session_agent(permission: Option<&str>) -> &'static str {
+    if permission == Some("plan") {
+        "plan"
+    } else {
+        "build"
+    }
+}
+
+/// v2 stores model/agent on the session; set them before every resumed turn so
+/// switching out of plan mode is not ignored.
 async fn prepare_session(
     server: &ServerHandle,
     directory: &str,
@@ -632,15 +638,13 @@ async fn prepare_session(
             )
             .await?;
     }
-    if req.permission.as_deref() == Some("plan") {
-        server
-            .post(
-                &format!("/api/session/{session_id}/agent"),
-                directory,
-                Some(json!({ "agent": "plan" })),
-            )
-            .await?;
-    }
+    server
+        .post(
+            &format!("/api/session/{session_id}/agent"),
+            directory,
+            Some(json!({ "agent": session_agent(req.permission.as_deref()) })),
+        )
+        .await?;
     Ok(())
 }
 
@@ -1041,12 +1045,13 @@ fn park_question(
 
 /// Park a v2 `form.created`: render its fields as a question card and stash
 /// the original form for the answer command's keyboard/type-aware reply.
-fn park_form(
+async fn park_form(
     core: &TurnCore,
     state: &mut TurnState,
     form: &Value,
     server: &ServerHandle,
     directory: &str,
+    session_id: &str,
 ) {
     let request_id = form
         .get("id")
@@ -1054,7 +1059,16 @@ fn park_form(
         .unwrap_or("")
         .to_string();
     let questions = form_questions(form);
-    if request_id.is_empty() || questions.is_empty() {
+    if request_id.is_empty() {
+        return;
+    }
+    if questions.is_empty() {
+        let server = server.clone();
+        let directory = directory.to_string();
+        let path = format!("/api/session/{session_id}/form/{request_id}");
+        tokio::spawn(async move {
+            let _ = server.delete(&path, &directory).await;
+        });
         return;
     }
     core.dispatch_event(
@@ -1764,8 +1778,7 @@ mod tests {
         windows.insert("qf/deepseek-v4.1-flash".to_string(), 1_048_576u64);
         let info = json!({ "providerID": "qf", "modelID": "deepseek-v4.1-flash" });
 
-        let usage =
-            attach_context_window(json!({ "input": 12018, "output": 50 }), &info, &windows);
+        let usage = attach_context_window(json!({ "input": 12018, "output": 50 }), &info, &windows);
         assert_eq!(usage["model_context_window"], 1_048_576);
 
         // An engine-reported window wins; an unknown model stays untouched.
@@ -1807,5 +1820,13 @@ mod tests {
         assert_eq!(permission_reply(Some("plan")), "once");
         assert_eq!(permission_reply(Some("manual")), "once");
         assert_eq!(permission_reply(None), "once");
+    }
+
+    #[test]
+    fn v2_session_agent_returns_to_build_after_plan() {
+        assert_eq!(session_agent(Some("plan")), "plan");
+        assert_eq!(session_agent(Some("auto")), "build");
+        assert_eq!(session_agent(Some("bypass")), "build");
+        assert_eq!(session_agent(None), "build");
     }
 }

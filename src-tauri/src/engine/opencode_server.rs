@@ -59,7 +59,8 @@ impl ApiFlavor {
 pub(crate) struct ServerHandle {
     pub origin: String,
     pub api: ApiFlavor,
-    /// Basic-auth password for v2 (`None` for v1 and adopted v1 servers).
+    /// Basic-auth password. v2 always sets one; v1 uses it when the server
+    /// was started with `OPENCODE_SERVER_PASSWORD`.
     auth: Option<String>,
 }
 
@@ -261,11 +262,15 @@ impl OpencodeServerState {
 }
 
 /// OpenCode 1.x: `GET /global/health` with a JSON `{"healthy":true}` body.
-async fn healthy_v1(origin: &str) -> bool {
+async fn healthy_v1(origin: &str, auth: Option<&str>) -> bool {
     let Ok(client) = reqwest::Client::builder().timeout(HEALTH_TIMEOUT).build() else {
         return false;
     };
-    let Ok(response) = client.get(format!("{origin}/global/health")).send().await else {
+    let mut request = client.get(format!("{origin}/global/health"));
+    if let Some(auth) = auth {
+        request = request.basic_auth("opencode", Some(auth));
+    }
+    let Ok(response) = request.send().await else {
         return false;
     };
     response
@@ -293,13 +298,18 @@ async fn healthy_v2(origin: &str, auth: &str) -> bool {
         return false;
     };
     response.status().is_success()
+        && response
+            .json::<Value>()
+            .await
+            .map(|body| body.get("data").is_some_and(Value::is_array))
+            .unwrap_or(false)
 }
 
 /// Probe both generations. v1 is preferred because its route is unambiguous;
 /// v2 requires a known password (ours for a spawned server, or the user's
 /// `OPENCODE_PASSWORD` for adoption).
 async fn probe(origin: &str, auth: Option<&str>) -> Option<ApiFlavor> {
-    if healthy_v1(origin).await {
+    if healthy_v1(origin, auth).await {
         return Some(ApiFlavor::V1);
     }
     if let Some(auth) = auth {
@@ -353,11 +363,7 @@ pub(crate) async fn ensure_server(
         let handle = ServerHandle {
             origin: default_origin,
             api,
-            auth: if api == ApiFlavor::V2 {
-                adopted_password
-            } else {
-                None
-            },
+            auth: adopted_password,
         };
         *lock(&state.origin) = Some(handle.clone());
         return Ok(handle);
@@ -374,7 +380,9 @@ pub(crate) async fn ensure_server(
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string());
-    // v2 reads OPENCODE_PASSWORD (and its historical alias); v1 ignores both.
+    // v2 reads OPENCODE_PASSWORD; newer 1.x versions also honor the historical
+    // OPENCODE_SERVER_PASSWORD alias. Supplying both keeps every managed server
+    // authenticated without changing how the matching probe authenticates.
     command
         .env("OPENCODE_PASSWORD", &password)
         .env("OPENCODE_SERVER_PASSWORD", &password);
@@ -405,11 +413,7 @@ pub(crate) async fn ensure_server(
             let handle = ServerHandle {
                 origin,
                 api,
-                auth: if api == ApiFlavor::V2 {
-                    Some(password)
-                } else {
-                    None
-                },
+                auth: Some(password),
             };
             *lock(&state.origin) = Some(handle.clone());
             return Ok(handle);
@@ -456,5 +460,103 @@ mod tests {
         let value = json!({ "origin": "http://127.0.0.1:4096", "api": "v3" });
         assert!(ServerHandle::from_json(&value).is_none());
         assert!(ServerHandle::from_json(&json!({ "origin": "x" })).is_none());
+    }
+
+    async fn read_head(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 16_384 {
+            if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                break;
+            }
+            head.push(byte[0]);
+        }
+        String::from_utf8_lossy(&head).to_string()
+    }
+
+    async fn respond(
+        socket: &mut tokio::net::TcpStream,
+        status: &str,
+        content_type: &str,
+        body: &str,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+    }
+
+    #[tokio::test]
+    async fn password_protected_v1_probe_stays_v1() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::channel::<String>(2);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let head = read_head(&mut socket).await;
+                let _ = seen_tx.send(head.clone()).await;
+                if head.starts_with("GET /global/health") {
+                    if head.to_ascii_lowercase().contains("authorization: basic ") {
+                        respond(
+                            &mut socket,
+                            "200 OK",
+                            "application/json",
+                            r#"{"healthy":true}"#,
+                        )
+                        .await;
+                    } else {
+                        respond(
+                            &mut socket,
+                            "401 Unauthorized",
+                            "text/plain",
+                            "unauthorized",
+                        )
+                        .await;
+                    }
+                } else {
+                    // 1.17+ serves a v2-looking session list on /api/session.
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        "application/json",
+                        r#"{"data":[],"cursor":null}"#,
+                    )
+                    .await;
+                }
+            }
+        });
+
+        assert_eq!(probe(&origin, Some("pw")).await, Some(ApiFlavor::V1));
+        let first = seen_rx.try_recv().expect("probe request");
+        assert!(first.starts_with("GET /global/health"), "{first}");
+        assert!(
+            first.to_ascii_lowercase().contains("authorization: basic "),
+            "{first}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_probe_rejects_an_html_session_response() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut socket).await;
+            respond(&mut socket, "200 OK", "text/html", "<html></html>").await;
+        });
+
+        assert!(!healthy_v2(&origin, "pw").await);
+        server.await.unwrap();
     }
 }
