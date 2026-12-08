@@ -17,6 +17,7 @@ import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups }
 import { claudeResumeCommand } from "./claude-resume-command";
 import { dismissCenterSurfaces } from "./center-surfaces";
 import { focusComposerWhenVisible } from "./focus-composer";
+import { sessionFromThreadId } from "./split/store";
 import { relativeTime } from "./time";
 import { useWorkspaceUIHooks, workspaceLabelSuffix } from "./workspace-ui-bridge";
 import type { ChatPageDialog } from "./ChatPageDialogs";
@@ -273,17 +274,14 @@ export function useChatSidebar({
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces();
-      const session = sessionById.get(id);
-      if (session) {
+      const session = sessionById.get(id) ?? sessionFromThreadId(id);
+      if (!session) return;
+      if (session.sessionId === null) {
+        focusTab(session.engine, null, session.workspacePath);
+      } else {
         void selectSession(session.engine, session.sessionId, session.workspacePath);
-        collapseSidebarOnMobile();
-        return;
       }
-      const draft = parseDraftSessionKey(id);
-      if (draft) {
-        focusTab(draft.engine, null, draft.workspacePath);
-        collapseSidebarOnMobile();
-      }
+      collapseSidebarOnMobile();
     },
     [sessionById, selectSession, focusTab, collapseSidebarOnMobile],
   );

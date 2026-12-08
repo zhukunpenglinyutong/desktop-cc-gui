@@ -125,14 +125,15 @@ export function createTabActions(
     else {
       // A pending tab sends with its own engine, so the picker must follow it
       // — otherwise the chip shows one CLI while sends go to another.
-      const syncEngine = tab.engine !== get().activeEngine;
-      if (syncEngine) writeStored(ENGINE_PREF_KEY, tab.engine);
-      set(
-        syncEngine
-          ? { active: tab, activeEngine: tab.engine }
-          : { active: tab },
-      );
-      persistTabs(get().openTabs, tab);
+      const { activeEngine, openTabs } = get();
+      if (tab.engine !== activeEngine) writeStored(ENGINE_PREF_KEY, tab.engine);
+      // A still-running first turn can be reopened from the sidebar after
+      // its tab was closed. Restore the tab together with its selection.
+      const tabs = openTabs.some((candidate) => sameTab(candidate, tab.engine, null, tab.workspacePath))
+        ? openTabs
+        : [...openTabs, tab];
+      set({ active: tab, activeEngine: tab.engine, openTabs: tabs });
+      persistTabs(tabs, tab);
       prewarmOmpSession(tab);
       emitSessionActivated(
         tab.engine,

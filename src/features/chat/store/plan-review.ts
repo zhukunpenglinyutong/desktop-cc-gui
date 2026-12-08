@@ -50,6 +50,12 @@ export function isPlanActionable(status: PlanReviewStatus): boolean {
   return PLAN_ACTIONABLE.includes(status);
 }
 
+/** Whether the approval dock is open for this revision. */
+export function isPlanReviewPending(record: PlanReview | undefined, resume?: string | null): boolean {
+  if (!record || !isPlanActionable(record.status)) return false;
+  return record.status !== "deferred" || resume === `${record.planId}:${record.revision}`;
+}
+
 export function isPlanTerminal(status: PlanReviewStatus): boolean {
   return PLAN_TERMINAL.includes(status);
 }
