@@ -29,6 +29,7 @@ vi.mock("@/features/chat/store", () => ({
         { id: "ws-parent", path: "/repo/app", name: "app", lastOpenedAt: 1, sortOrder: null, groupId: null },
         { id: "ws-wt", path: "/repo/app-worktrees/pr-7-x", name: "pr-7-x", kind: "worktree", parentId: "ws-parent", lastOpenedAt: null, sortOrder: null, groupId: null },
       ],
+      archivedWorkspaces: [],
       refreshWorkspaces: refreshWorkspacesMock,
       removeWorkspace: removeWorkspaceMock,
     }),
