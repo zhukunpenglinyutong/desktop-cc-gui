@@ -59,7 +59,7 @@ vi.mock("@/components/application/ai-chat/permission-menu", () => ({ PermissionM
 vi.mock("@/features/chat/components/use-branch-switcher", () => ({ useBranchSwitcher: () => ({}) }));
 vi.mock("@/features/chat/components/use-engine-models", () => ({
   useEngineModels: () => ({
-    catalogs: {}, modelsByEngine: {}, channelsByEngine: {}, pendingEngines: {}, refresh: vi.fn(),
+    catalogs: {}, selectedChannels: {}, selectedModels: {}, modelResets: {}, modelsByEngine: {}, channelsByEngine: {}, pendingEngines: {}, refresh: vi.fn(),
   }),
 }));
 vi.mock("@/features/chat/components/MessageTimeline", () => ({

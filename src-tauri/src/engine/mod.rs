@@ -617,16 +617,16 @@ fn prepare_launch(
             return Err("tool-less runs cannot carry tools, computer use or memory".into());
         }
     }
-    let provider_id = provider_id.filter(|s| !s.trim().is_empty());
-    let provider = crate::config::resolve_provider(engine, provider_id.as_deref())?;
+    let (channel_id, provider) =
+        crate::config::resolve_launch_provider(engine, provider_id.as_deref())?;
     let channel_env = provider
         .as_ref()
         .map(|p| crate::provider_files::channel_env(engine, p))
         .transpose()?
         .unwrap_or_default();
     let settings = crate::settings::read_settings().unwrap_or_default();
+    // An explicit empty selection requests the channel's default.
     let model = model
-        .filter(|m| !m.trim().is_empty())
         .or_else(|| settings.default_models.get(engine).cloned())
         .filter(|m| !m.trim().is_empty());
     let model = if engine == "claude" {
@@ -634,6 +634,12 @@ fn prepare_launch(
     } else {
         model
     };
+    if let Some(id) = model
+        .as_deref()
+        .filter(|id| !crate::provider_models::is_chat_model_id(id))
+    {
+        return Err(format!("model {id} is not a chat model"));
+    }
     let effort = effort
         .filter(|e| !e.trim().is_empty())
         .or_else(|| settings.default_efforts.get(engine).cloned())
@@ -661,7 +667,11 @@ fn prepare_launch(
             .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
             .take(32)
             .collect(),
-        provider_id,
+        provider_id: if provider.is_some() || engine == "claude" {
+            Some(channel_id)
+        } else {
+            provider_id.filter(|id| !id.trim().is_empty())
+        },
         // Only honored by engines that can actually mount the driver.
         computer_use: computer_use.filter(|on| *on && engine_impl.supports_computer_use()),
         // Same rule for the memory tool: a bot id is only useful to an engine
@@ -1019,7 +1029,12 @@ async fn send_message_inner_with_sink(
     // Chat sends only: plugin and mission turns report on their own event
     // streams, and the idle process reports on the chat one. Computer-use
     // sends must launch fresh — the driver is mounted via launch flags.
-    if engine == "claude" && Arc::ptr_eq(&sink, &state.sink) && computer_use != Some(true) {
+    if engine == "claude"
+        && session_id.is_some()
+        && Arc::ptr_eq(&sink, &state.sink)
+        && computer_use != Some(true)
+    {
+        let channel_id = crate::config::selected_provider_id(&engine, provider_id.as_deref())?;
         let workspace = PathBuf::from(&workspace_path);
         let images = image_paths.clone().unwrap_or_default();
         let effective = effective_prompt(&prompt, prompt_contributions.clone());
@@ -1027,7 +1042,7 @@ async fn send_message_inner_with_sink(
             model: model.clone(),
             effort: effort.clone(),
             permission: permission.clone(),
-            provider_id: provider_id.clone(),
+            provider_id: Some(channel_id),
             memory_bot: memory_bot.clone(),
             allowed_tools: allowed_tools.clone(),
             // Only non-computer-use sends reach this branch.

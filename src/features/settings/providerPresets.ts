@@ -95,6 +95,11 @@ export function claudeTemplateJson(
   extraEnv: Record<string, string> = {},
 ): string {
   const config = buildDefaultClaudeSettings();
+  if (baseUrl !== OFFICIAL_BASE_URL) {
+    for (const { envKey } of CLAUDE_MODEL_SLOTS) delete config.env[envKey];
+    delete config.env.ANTHROPIC_SMALL_FAST_MODEL;
+    delete config.model;
+  }
   config.env.ANTHROPIC_BASE_URL = baseUrl;
   config.env.ANTHROPIC_AUTH_TOKEN = apiKey;
   for (const [key, val] of Object.entries(extraEnv)) {
@@ -139,15 +144,53 @@ export const OFFICIAL_CODEX_CONFIG_TOML = buildCodexConfigToml(
   "openai",
 );
 
-/** First `base_url = "…"` in a config.toml — display/preset-match mirror; the
- *  backend applies the TOML itself, this is only for the UI. */
+/** The selected provider's endpoint. Imported single-provider configs can
+ *  also specify a single URL without a model_provider key. */
 export function tomlBaseUrl(toml: string): string {
-  return toml.match(/^\s*base_url\s*=\s*"([^"]*)"/m)?.[1] ?? "";
+  const table = firstTomlTable(toml);
+  const root = table < 0 ? toml : toml.slice(0, table);
+  const provider = root.match(/^[\t ]*model_provider[\t ]*=[\t ]*(?:"([^"\r\n]+)"|'([^'\r\n]+)')/m);
+  if (provider) {
+    const id = provider[1] ?? provider[2];
+    const tables = toml.split(/^(?=[\t ]*\[)/m);
+    const selected = tables.find((section) => {
+      const match = section.match(/^[\t ]*\[[\t ]*model_providers[\t ]*\.[\t ]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([\w-]+))[\t ]*\]/);
+      return match && (match[1] ?? match[2] ?? match[3]) === id;
+    });
+    return selected ? tomlBaseUrls(selected)[0] ?? "" : "";
+  }
+  const urls = tomlBaseUrls(toml);
+  return urls.length === 1 ? urls[0] : "";
 }
 
-/** Top-level `model = "…"`. */
+function tomlBaseUrls(toml: string): string[] {
+  return Array.from(toml.matchAll(/^[\t ]*base_url[\t ]*=[\t ]*(?:"([^"\r\n]*)"|'([^'\r\n]*)')/gm),
+    (match) => (match[1] ?? match[2]).trim());
+}
+
+const ROOT_MODEL_LINE = /^([\t ]*model[\t ]*=[\t ]*)("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')/m;
+const firstTomlTable = (toml: string) => toml.search(/^[\t ]*\[/m);
+
+/** Top-level model, before any table fields. */
 export function tomlModel(toml: string): string {
-  return toml.match(/^\s*model\s*=\s*"([^"]+)"/m)?.[1] ?? "";
+  const table = firstTomlTable(toml);
+  const literal = (table < 0 ? toml : toml.slice(0, table)).match(ROOT_MODEL_LINE)?.[2];
+  if (!literal) return "";
+  if (literal.startsWith("'")) return literal.slice(1, -1).trim();
+  try {
+    return (JSON.parse(literal) as string).trim();
+  } catch {
+    return "";
+  }
+}
+
+export function setTomlModel(toml: string, model: string): string {
+  const table = firstTomlTable(toml);
+  const root = table < 0 ? toml : toml.slice(0, table);
+  const line = tomlString(model);
+  if (!ROOT_MODEL_LINE.test(root)) return `model = ${line}\n${toml}`;
+  return root.replace(ROOT_MODEL_LINE, (_match, prefix: string) => prefix + line) +
+    (table < 0 ? "" : toml.slice(table));
 }
 
 /** OPENAI_API_KEY out of an auth.json text; "" when unparseable/absent. */

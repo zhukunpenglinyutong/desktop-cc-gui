@@ -934,6 +934,7 @@ export function rememberProviderForRun(
   provider: string | null | undefined,
 ) {
   if (provider) pendingSessionProviders.set(key, provider);
+  else pendingSessionProviders.delete(key);
 }
 
 function onSession(

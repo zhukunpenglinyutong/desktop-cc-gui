@@ -9,7 +9,7 @@ import {
   emitSessionSelectionChanged,
   type SessionSelection,
 } from "@/features/plugins/runtime/events";
-import { PSEUDO_LOCAL } from "@/features/settings/providers";
+import { isOfficialProvider, PSEUDO_LOCAL } from "@/features/settings/providers";
 import { sameTab, sessionKey, type ActiveSession } from "./persistence";
 import {
   resolveSessionModel,
@@ -30,6 +30,31 @@ export interface SelectionState {
   /** Session rows: the only place that remembers a session's last model
    *  before its history has loaded. */
   sessions: { engine: string; sessionId: string; model?: string | null; provider?: string | null }[];
+}
+
+/** Preserve a bound id even if it is missing from the current config. The
+ *  launch path reports the failed lookup so the user can choose a channel. */
+export function sessionProvider(
+  state: Pick<SelectionState, "bySession" | "providers" | "sessions">,
+  tab: ActiveSession,
+): string | undefined {
+  const { engine, sessionId, workspacePath } = tab;
+  const session = state.bySession[sessionKey(engine, sessionId, workspacePath)];
+  const provider = resolveSessionProvider(tab, session);
+  if (provider !== undefined) return provider;
+  const meta = sessionId
+    ? state.sessions.find((item) => item.engine === engine && item.sessionId === sessionId)
+    : undefined;
+  return meta?.provider ?? state.providers[engine];
+}
+
+export function usesEngineDefaultProvider(
+  state: Pick<SelectionState, "providers">,
+  engine: string,
+  provider?: string | null,
+): boolean {
+  const normalize = (id?: string | null) => isOfficialProvider(id ?? "") ? PSEUDO_LOCAL : id;
+  return normalize(provider) === normalize(state.providers[engine]);
 }
 
 /**
@@ -56,22 +81,22 @@ export function sessionSelection(
       : state.openTabs.find((item) =>
           sameTab(item, engine, sessionId, workspacePath),
         );
-  const target = tab ?? { engine, sessionId };
+  const target = tab ?? { engine, sessionId, workspacePath };
   const session = state.bySession[sessionKey(engine, sessionId, workspacePath)];
-  const ownChannel = resolveSessionProvider(target, session);
   const ownModel = resolveSessionModel(target, session);
   // The row scan only runs when the tab and the session say nothing: the
   // watcher resolves on every stream flush of the active session.
   const meta =
-    sessionId && (ownChannel === undefined || ownModel === undefined)
+    sessionId && ownModel === undefined
       ? state.sessions.find(
           (item) => item.engine === engine && item.sessionId === sessionId,
         )
       : undefined;
-  const channel = ownChannel ?? meta?.provider ?? state.providers[engine];
-  const model = ownModel ?? meta?.model ?? state.models[engine];
+  const channel = sessionProvider(state, target);
+  const defaultModel = usesEngineDefaultProvider(state, engine, channel) ? state.models[engine] : undefined;
+  const model = ownModel ?? meta?.model ?? defaultModel;
   return {
-    provider: channel && channel !== PSEUDO_LOCAL ? channel : null,
+    provider: channel && !isOfficialProvider(channel) ? channel : null,
     model: model || null,
   };
 }

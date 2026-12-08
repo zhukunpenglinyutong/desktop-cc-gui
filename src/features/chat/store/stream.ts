@@ -117,7 +117,7 @@ export function resolveSessionModel(
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
-  if (tab.model) return tab.model;
+  if (tab.model !== undefined) return tab.model;
   if (session?.activeModel) return session.activeModel;
   const messages = session?.messages;
   if (messages) {

@@ -298,6 +298,12 @@ async fn turn_inner(
     let settings = crate::settings::read_settings().unwrap_or_default();
     let origin = crate::dsh_host::configured_origin(&settings);
     crate::dsh_host::ensure_host(host, &settings).await?;
+    let selector = match req.model.as_deref() {
+        Some(model) => Some(super::models::dsh_model_selector(
+            &origin, model, req.provider_id.as_deref(),
+        ).await?),
+        None => None,
+    };
     let cookie = crate::dsh_host::host_cookie(&origin);
 
     // Workspace: registered by path so resumed sessions keep their identity.
@@ -361,7 +367,7 @@ async fn turn_inner(
     }
 
     // Model: the picker's ids are `provider/model` selector ids (models.rs).
-    if let Some(model) = req.model.as_deref().filter(|m| m.contains('/')) {
+    if let Some(model) = selector.as_deref() {
         let (provider, model) = model.split_once('/').unwrap_or(("", model));
         if !provider.is_empty() && !model.is_empty() {
             let mut select_args = json!({ "request": { "sessionId": session_id, "provider": provider, "model": model } });
@@ -390,7 +396,7 @@ async fn turn_inner(
     let prompt_images = dsh_images::load_prompt_images(&req.images, &req.workspace)?;
     if !prompt_images.is_empty() {
         let Some((provider, model)) =
-            dsh_images::current_selection(&origin, req.model.as_deref()).await
+            dsh_images::current_selection(&origin, selector.as_deref()).await
         else {
             return Err(
                 "DSH 需要先选定模型才能发送图片：host 未报告当前 provider/model".to_string(),

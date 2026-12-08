@@ -1,5 +1,6 @@
-//! 拉取模型: probe a channel's `/v1/models`-style endpoint for the model
-//! list shown in the provider dialog's datalists.
+//! 拉取模型: probe one channel's `/v1/models`-style endpoint. The chat
+//! picker uses this for a selected legacy channel without a whitelist, the
+//! settings dialog offers an explicit fetch, and plugins opt into refresh.
 //!
 //! Ported from the reference desktop-cc-gui's `vendor_fetch_claude_models`,
 //! generalized for every channel engine: relays speak the OpenAI
@@ -62,11 +63,43 @@ fn model_list_candidates(base_url: &str) -> Vec<String> {
     candidates
 }
 
+/// Model-list APIs also advertise standalone tasks. Match names on the model
+/// portion of the id; a chat model that accepts vision input still qualifies.
+pub(crate) fn is_chat_model_id(id: &str) -> bool {
+    static NON_CHAT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let id = id.rsplit('/').next().unwrap_or_default().trim();
+    !id.is_empty()
+        && !NON_CHAT
+            .get_or_init(|| {
+                regex::Regex::new(concat!(
+                    "(?i)(?:^|[^a-z0-9])(?:embeddings?|embed|bge|rerank(?:er|ing)?|moderation|",
+                    "tts|stt|audio|speech|whisper|transcrib(?:e|er)|transcription|gpt[-_. ]image|",
+                    "image[-_. ]gen(?:eration)?|dall[-_. ]?e|imagen|stable[-_. ]diffusion|flux|",
+                    "midjourney|seedream|text[-_. ]to[-_. ](?:image|video)|sora|video[-_. ]gen(?:eration)?)",
+                    "(?:$|[^a-z0-9])"
+                ))
+                .expect("valid non-chat model pattern")
+            })
+            .is_match(id)
+}
+
 fn push_model_id(models: &mut Vec<String>, value: &Value) {
     let candidate = match value {
         Value::String(value) => Some(value.as_str()),
         Value::Object(map) => {
             if map.get("visibility").and_then(Value::as_str) == Some("hide") {
+                return;
+            }
+            if ["type", "model_type", "task"].into_iter().any(|key| {
+                map.get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| {
+                        let kind = kind.trim();
+                        kind.eq_ignore_ascii_case("image")
+                            || kind.eq_ignore_ascii_case("video")
+                            || (!kind.is_empty() && !is_chat_model_id(kind))
+                    })
+            }) {
                 return;
             }
             map.get("id")
@@ -77,7 +110,7 @@ fn push_model_id(models: &mut Vec<String>, value: &Value) {
         }
         _ => None,
     };
-    let Some(candidate) = candidate.map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(candidate) = candidate.map(str::trim).filter(|value| is_chat_model_id(value)) else {
         return;
     };
     if !models.iter().any(|model| model == candidate) {
@@ -85,34 +118,26 @@ fn push_model_id(models: &mut Vec<String>, value: &Value) {
     }
 }
 
-/// Model ids out of the OpenAI (`data`), bare-array, Anthropic (`models`), and
-/// Codex (`models[].slug`) response shapes. `data` keeps precedence when it
-/// yields usable entries; otherwise the parser falls back to `models`.
-fn extract_model_ids(value: &Value) -> Vec<String> {
-    let mut models = Vec::new();
-
-    if let Some(data) = value.get("data").and_then(Value::as_array) {
-        for item in data {
+/// A recognized empty list is still a successful probe. Other JSON shapes
+/// (such as an error envelope returned as HTTP 200) do not confirm a catalog.
+fn extract_model_ids(value: &Value) -> Option<Vec<String>> {
+    let arrays = [
+        value.as_array(),
+        value.get("data").and_then(Value::as_array),
+        value.get("models").and_then(Value::as_array),
+    ];
+    let mut recognized = false;
+    for items in arrays.into_iter().flatten() {
+        recognized = true;
+        let mut models = Vec::new();
+        for item in items {
             push_model_id(&mut models, item);
         }
-    }
-
-    if let Some(data) = value.as_array() {
-        for item in data {
-            push_model_id(&mut models, item);
-        }
-        return models;
-    }
-
-    if models.is_empty() {
-        if let Some(data) = value.get("models").and_then(Value::as_array) {
-            for item in data {
-                push_model_id(&mut models, item);
-            }
+        if !models.is_empty() {
+            return Some(models);
         }
     }
-
-    models
+    recognized.then(Vec::new)
 }
 
 /// GET the channel's model list. The key rides both auth headers — OpenAI
@@ -172,10 +197,11 @@ pub(crate) async fn fetch_provider_models_inner(
             }
         };
 
-        return Ok(ProviderModelList {
-            models: extract_model_ids(&value),
-            endpoint,
-        });
+        let Some(models) = extract_model_ids(&value) else {
+            last_error = Some(format!("{endpoint}: response did not contain a model list"));
+            continue;
+        };
+        return Ok(ProviderModelList { models, endpoint });
     }
 
     Err(format!(
@@ -239,17 +265,42 @@ mod tests {
     }
 
     #[test]
+    fn extract_filters_non_chat_models_by_id_and_explicit_type() {
+        let value = serde_json::json!({"data": [
+            {"id": "text-embedding-3-small"}, {"slug": "bge-m3"},
+            {"id": "openai/dall-e-3"}, {"id": "GPT-IMAGE-1"},
+            {"id": "tts-1"}, {"id": "gpt-4o-audio-preview"}, {"id": "whisper-1"},
+            {"id": "rerank-v3"}, {"id": "omni-moderation-latest"},
+            {"id": "opaque-id", "type": "image"},
+            {"id": "opaque-gte", "task": "embeddings"},
+            {"id": "gpt-4-vision-preview"}, {"id": "audio-relay/claude-sonnet"}
+        ]});
+        assert_eq!(
+            extract_model_ids(&value).unwrap(),
+            vec!["gpt-4-vision-preview", "audio-relay/claude-sonnet"]
+        );
+    }
+
+    #[test]
+    fn extract_distinguishes_empty_catalogs_from_unrecognized_responses() {
+        let empty = Some(Vec::<String>::new());
+        assert_eq!(extract_model_ids(&serde_json::json!({"data": []})), empty);
+        assert_eq!(extract_model_ids(&serde_json::json!({"data": [{"id": "tts-1"}]})), empty);
+        assert_eq!(extract_model_ids(&serde_json::json!({"error": {"message": "down"}})), None);
+    }
+
+    #[test]
     fn extract_openai_shape() {
         let value = serde_json::json!({"data": [{"id": "a"}, {"id": "b"}, {"id": "a"}]});
-        assert_eq!(extract_model_ids(&value), vec!["a", "b"]);
+        assert_eq!(extract_model_ids(&value).unwrap(), vec!["a", "b"]);
     }
 
     #[test]
     fn extract_bare_array_and_anthropic_models_shape() {
         let bare = serde_json::json!(["x", {"id": "y"}, {"slug": "z"}]);
-        assert_eq!(extract_model_ids(&bare), vec!["x", "y", "z"]);
+        assert_eq!(extract_model_ids(&bare).unwrap(), vec!["x", "y", "z"]);
         let anthropic = serde_json::json!({"models": [{"id": "m1"}]});
-        assert_eq!(extract_model_ids(&anthropic), vec!["m1"]);
+        assert_eq!(extract_model_ids(&anthropic).unwrap(), vec!["m1"]);
     }
 
     #[test]
@@ -278,7 +329,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            extract_model_ids(&value),
+            extract_model_ids(&value).unwrap(),
             vec![
                 "deepseek/deepseek-v4.1-flash-1017",
                 "id-wins",
@@ -293,7 +344,7 @@ mod tests {
             "data": [],
             "models": [{"slug": "fallback-model"}]
         });
-        assert_eq!(extract_model_ids(&value), vec!["fallback-model"]);
+        assert_eq!(extract_model_ids(&value).unwrap(), vec!["fallback-model"]);
     }
 
     #[test]
@@ -302,6 +353,6 @@ mod tests {
             "data": [{"id": "openai-model"}],
             "models": [{"slug": "codex-model"}]
         });
-        assert_eq!(extract_model_ids(&value), vec!["openai-model"]);
+        assert_eq!(extract_model_ids(&value).unwrap(), vec!["openai-model"]);
     }
 }

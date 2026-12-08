@@ -196,10 +196,57 @@ pub(crate) fn find_provider<'a>(
     Ok(first.map(|(k, v)| (k.as_str(), v)))
 }
 
-/// Env a spawn should inject for `provider_id` on `engine`. Official / empty
-/// / unknown-but-pseudo ids yield an empty map (the CLI's own files apply).
-/// `__disabled__` is a launch error. Claude is injected the same way as the
-/// other engines — unlike the old spawn path which skipped it.
+// Keep exact keys scoped to their engine, even if a different engine has
+// a legacy plugin key whose suffix happens to match the supplied id.
+fn find_engine_provider<'a>(
+    config: &'a CliConfig,
+    engine: &str,
+    section: &'a ProviderSection,
+    id: &str,
+) -> Result<Option<(&'a str, &'a Value)>, String> {
+    if !section.providers.contains_key(id)
+        && ENGINES.iter().any(|other| {
+            *other != engine
+                && config
+                    .section(other)
+                    .is_some_and(|section| section.providers.contains_key(id))
+        })
+    {
+        return Ok(None);
+    }
+    find_provider(section, id)
+}
+
+fn select_provider<'a>(
+    config: &'a CliConfig,
+    engine: &str,
+    requested: Option<&str>,
+) -> Result<(&'a str, Option<&'a Value>), String> {
+    let section = config
+        .section(engine)
+        .ok_or_else(|| format!("unknown engine: {engine}"))?;
+    let current = section.current.as_deref().unwrap_or("").trim();
+    let id = requested.map(str::trim).filter(|id| !id.is_empty()).unwrap_or(current);
+    if current == DISABLED_PROVIDER_ID || id == DISABLED_PROVIDER_ID {
+        return Err(format!("engine {engine} is disabled"));
+    }
+    if is_official_provider(id) {
+        return Ok((LOCAL_PROVIDER_ID, None));
+    }
+    // A nonempty current or session binding identifies an endpoint. Leaving
+    // it unresolved could send the turn through a different account.
+    find_engine_provider(config, engine, section, id)?
+        .map(|(key, provider)| (key, Some(provider)))
+        .ok_or_else(|| format!("provider {id} not found for engine {engine}"))
+}
+
+/// Canonicalize a selection for persistence or check it before reusing a run.
+pub(crate) fn selected_provider_id(engine: &str, requested: Option<&str>) -> Result<String, String> {
+    Ok(select_provider(&read_config()?, engine, requested)?.0.to_string())
+}
+
+/// Env a spawn should inject for the selected channel. Official uses the
+/// CLI's own files and disabled engines refuse launch.
 pub fn resolve_provider_env(
     engine: &str,
     provider_id: Option<&str>,
@@ -209,43 +256,24 @@ pub fn resolve_provider_env(
         .unwrap_or_else(|| Ok(HashMap::new()))
 }
 
-/// Read one channel snapshot for the whole launch (env and native overrides).
 pub(crate) fn resolve_provider(
     engine: &str,
     provider_id: Option<&str>,
 ) -> Result<Option<Value>, String> {
+    Ok(resolve_launch_provider(engine, provider_id)?.1)
+}
+
+/// Read the canonical id and config from a single launch snapshot.
+pub(crate) fn resolve_launch_provider(
+    engine: &str,
+    provider_id: Option<&str>,
+) -> Result<(String, Option<Value>), String> {
     let config = read_config()?;
-    let section = config
-        .section(engine)
-        .ok_or_else(|| format!("unknown engine: {engine}"))?;
-    crate::provider_files::migrate_legacy(engine, section)?;
-    let explicit = provider_id.map(str::trim).filter(|s| !s.is_empty());
-    let id = explicit.unwrap_or_else(|| section.current.as_deref().unwrap_or("").trim());
-    if id == DISABLED_PROVIDER_ID {
-        return Err(format!("engine {engine} is disabled"));
+    let (id, provider) = select_provider(&config, engine, provider_id)?;
+    if let Some(section) = config.section(engine) {
+        crate::provider_files::migrate_legacy(engine, section)?;
     }
-    if is_official_provider(id) {
-        return Ok(None);
-    }
-
-    if let Some((_matched_key, provider)) = find_provider(section, id)? {
-        return Ok(Some(provider.clone()));
-    }
-
-    if explicit.is_some() {
-        // An explicitly chosen channel that no longer resolves must not
-        // silently reroute the conversation to whatever channel is current:
-        // the user picked an endpoint. Fail the send so they can re-pick.
-        return Err(format!("provider {id} not found for engine {engine}"));
-    }
-
-    // Only the stored current id may be stale (the channel was deleted out
-    // from under the config): fall back to the official config rather than
-    // fail every send.
-    eprintln!(
-        "[config] current provider {id} not found for {engine}, falling back to official config"
-    );
-    Ok(None)
+    Ok((id.to_string(), provider.cloned()))
 }
 
 // ==================== Commands ====================
@@ -570,6 +598,54 @@ mod tests {
         let stale = resolve_provider_env("claude", Some("deleted_channel_123"));
         assert!(stale.is_err(), "stale explicit provider id must error");
         assert!(stale.unwrap_err().contains("deleted_channel_123"));
+    }
+
+    #[test]
+    fn deleted_provider_bindings_error_until_the_user_selects_another_channel() {
+        let _scratch = Scratch::new();
+        let deleted = "8ceb5a82-f714-42c2-868f-1fa779fe22b8";
+        seed_channel("claude", deleted, Some(deleted), json!({"baseUrl": "https://deleted.example"}));
+        let store = ConfigStore::default();
+        upsert_provider_inner(
+            &store,
+            "claude".into(),
+            "backup".into(),
+            json!({"baseUrl": "https://backup.example"}),
+        ).unwrap();
+        delete_provider_inner(&store, "claude".into(), deleted.into()).unwrap();
+        let missing = format!("provider {deleted} not found for engine claude");
+
+        // The delete action resets the default for unbound new chats only.
+        assert!(resolve_provider_env("claude", None).unwrap().is_empty());
+        assert_eq!(resolve_provider_env("claude", Some(deleted)).unwrap_err(), missing);
+
+        set_current_provider_inner(&store, "claude".into(), "backup".into()).unwrap();
+        assert_eq!(resolve_provider_env("claude", Some(deleted)).unwrap_err(), missing);
+        assert_eq!(selected_provider_id("claude", Some(deleted)).unwrap_err(), missing);
+        assert_eq!(
+            resolve_provider_env("claude", Some("backup")).unwrap()["ANTHROPIC_BASE_URL"],
+            "https://backup.example"
+        );
+        assert!(resolve_provider_env("claude", Some(LOCAL_PROVIDER_ID)).unwrap().is_empty());
+
+        // Also fail closed if a stale default survives a manual config edit.
+        let mut config = read_config().unwrap();
+        config.section_mut("claude").unwrap().current = Some(deleted.to_string());
+        write_config(&config).unwrap();
+        assert_eq!(resolve_provider_env("claude", None).unwrap_err(), missing);
+    }
+
+    #[test]
+    fn a_foreign_exact_provider_id_cannot_match_this_engines_legacy_suffix() {
+        let id = "shared-id";
+        let mut config = CliConfig::default();
+        config.section_mut("pi").unwrap().providers.insert(id.into(), json!({}));
+        config.section_mut("claude").unwrap().providers.insert(format!("plugin_{id}"), json!({}));
+        assert_eq!(
+            select_provider(&config, "claude", Some(id)).unwrap_err(),
+            "provider shared-id not found for engine claude"
+        );
+        assert_eq!(select_provider(&config, "pi", Some(id)).unwrap().0, id);
     }
 
     #[test]

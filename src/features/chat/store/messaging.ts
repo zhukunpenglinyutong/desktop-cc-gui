@@ -17,7 +17,6 @@ import {
   patchSession,
   resolveSessionModel,
   resolveSessionEffort,
-  resolveSessionProvider,
   routeRun,
   rememberSettledRun,
   runRouting,
@@ -86,7 +85,7 @@ import {
   runBeforeSwitch,
 } from "@/features/plugins/runtime/hooks";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionSelection } from "./selection";
+import { sessionProvider, sessionSelection, usesEngineDefaultProvider } from "./selection";
 import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
 import type {
@@ -252,9 +251,10 @@ export function createMessagingActions(
     // write instead of the session's history.
     // The session's own model, not the engine default: continuing a
     // conversation keeps running the model that conversation uses.
-    const model =
-      resolveSessionModel(tab, get().bySession[key], get().models[engine]) ||
-      null;
+    const state = get();
+    const provider = sessionProvider(state, tab) ?? null;
+    const defaultModel = usesEngineDefaultProvider(state, engine, provider) ? state.models[engine] : "";
+    const model = resolveSessionModel(tab, state.bySession[key], defaultModel) ?? null;
     // Remember what this session runs, spelled as the picker spells it: the
     // engine's own transcript keeps only the bare model name, so this record
     // is what a restart or another client reads back (see
@@ -282,21 +282,6 @@ export function createMessagingActions(
           ?.catch(() => {});
       } else {
         rememberEffortForRun(key, effort);
-      }
-    }
-    const provider =
-      resolveSessionProvider(
-        tab,
-        get().bySession[key],
-        get().providers[engine],
-      ) ?? null;
-    if (provider) {
-      if (tab.sessionId) {
-        void ipc
-          .rememberSessionProvider?.(engine, tab.sessionId, provider)
-          ?.catch(() => {});
-      } else {
-        rememberProviderForRun(key, provider);
       }
     }
     // Optimistic user message.
@@ -327,9 +312,8 @@ export function createMessagingActions(
         error: null,
         interrupted: false,
         turnStartedAt: Date.now(),
-        activeModel: model,
+        activeModel: model || null,
         activeEffort: effort,
-        activeProvider: provider,
         // 电脑操控 is per-send opt-in (never sticky: a later ordinary
         // message must not silently regain machine control). The record only
         // feeds resendLastUser, which repeats this very message.
@@ -418,6 +402,9 @@ export function createMessagingActions(
         workspace,
         occurredAt: new Date().toISOString(),
       });
+      // Keep this turn's binding across the hooks. If that channel was
+      // deleted in the meantime, launch reports the missing id.
+      if (!tab.sessionId) rememberProviderForRun(key, provider);
       const result = await ipc.sendMessage({
         runId: requestedRunId,
         engine,
@@ -438,6 +425,10 @@ export function createMessagingActions(
         computerUse: options?.computerUse === true,
         memoryBot: memoryToolAvailable ? pinnedBot.id : null,
       });
+      if (provider && tab.sessionId && sessionProvider(get(), tab) === provider) {
+        patchSession(set, key, { activeProvider: provider });
+        void ipc.rememberSessionProvider?.(engine, tab.sessionId, provider)?.catch(() => {});
+      }
       confirmPromptContributions(promptContributions);
       if (switchEvent) {
         set((s) => ({
@@ -525,7 +516,7 @@ export function createMessagingActions(
                 return t;
               }
               stamped = true;
-              return { ...t, sessionId: result.sessionId, effort: undefined };
+              return { ...t, sessionId: result.sessionId, effort: undefined, provider: undefined };
             }),
           );
           // Only the active tab adopts the native id on `active`; a
@@ -535,7 +526,7 @@ export function createMessagingActions(
             s.active.engine === engine &&
             s.active.sessionId === null &&
             s.active.workspacePath === tab.workspacePath
-              ? { ...s.active, sessionId: result.sessionId, effort: undefined }
+              ? { ...s.active, sessionId: result.sessionId, effort: undefined, provider: undefined }
               : s.active;
           // The draft typed while the CLI was starting follows the tab to the
           // native key: the composer reads the native key afterwards, so a

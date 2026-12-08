@@ -16,10 +16,10 @@
 //! the built-in aliases `claude --model` resolves (the /model menu's
 //! entries) in menu order; the configured default from ~/.claude/settings.json is named
 //! in the "default" row's subtitle, and each alias names the concrete model
-//! id the CLI binary's embedded registry resolves it to. No
-//! relay probe: the /model menu is built into the CLI binary. The app's
-//! provider channels never feed
-//! it. Kimi keeps its own
+//! id the CLI binary's embedded registry resolves it to. Custom channels
+//! are separate picker sources. The chat UI reads their saved whitelist or
+//! fetches the selected legacy channel's endpoint through `fetch_provider_models`.
+//! Kimi keeps its own
 //! provider registry — `kimi provider list --json` is the authoritative
 //! selector catalog (and, offline, the `[models.*]` tables in
 //! $KIMI_CODE_HOME/config.toml — `kimi -m` takes aliases, not relay ids).
@@ -478,6 +478,11 @@ where
     }
     Ok(probed.catalog)
 }
+fn chat_catalog(mut catalog: EngineCatalog) -> EngineCatalog {
+    catalog.models.retain(|model| crate::provider_models::is_chat_model_id(&model.id));
+    catalog
+}
+
 #[tauri::command]
 pub async fn list_engine_models(
     state: tauri::State<'_, crate::AppState>,
@@ -499,16 +504,16 @@ pub async fn list_engine_models(
         {
             match engine.as_str() {
                 "pi" | "omp" => {
-                    return Ok(wsl::pi_family_catalog_remote(engine.as_str(), &transport).await);
+                    return Ok(chat_catalog(wsl::pi_family_catalog_remote(engine.as_str(), &transport).await));
                 }
                 "codex" => {
-                    return Ok(wsl::codex_catalog_remote(&transport).await);
+                    return Ok(chat_catalog(wsl::codex_catalog_remote(&transport).await));
                 }
                 "kimi" => {
-                    return Ok(wsl::kimi_catalog_remote(&transport).await);
+                    return Ok(chat_catalog(wsl::kimi_catalog_remote(&transport).await));
                 }
                 "claude" => {
-                    return Ok(wsl::claude_catalog_remote(&transport).await);
+                    return Ok(chat_catalog(wsl::claude_catalog_remote(&transport).await));
                 }
                 // 其余引擎暂无远程 catalog 命令形态(grok/dsh/agy 等
                 // 是本机推导):空目录 + remote 旗标,前端不掺本机配置 ——
@@ -582,6 +587,7 @@ pub async fn list_engine_models(
         })
     })
     .await
+    .map(chat_catalog)
 }
 
 /// DSH has no CLI-side catalog: the model list lives on the running host
@@ -610,8 +616,12 @@ async fn qoder_catalog(engine: &'static str) -> Result<EngineCatalog, String> {
 async fn dsh_catalog() -> Result<EngineCatalog, String> {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let origin = crate::dsh_host::configured_origin(&settings);
+    dsh_catalog_at(&origin).await
+}
+
+async fn dsh_catalog_at(origin: &str) -> Result<EngineCatalog, String> {
     let catalog =
-        crate::dsh_host::host_call(&origin, "session/modelCatalog", serde_json::json!({}))
+        crate::dsh_host::host_call(origin, "session/modelCatalog", serde_json::json!({}))
             .await
             .map_err(|_| {
                 format!("DSH host 未运行（{origin}）。在设置 → DeepSeek Harness 里启动后再试。")
@@ -620,6 +630,38 @@ async fn dsh_catalog() -> Result<EngineCatalog, String> {
         &catalog,
         catalog.get("default"),
     )))
+}
+
+/// Resolve saved bare IDs from older sessions using the host's provider groups.
+pub(super) async fn dsh_model_selector(
+    origin: &str,
+    id: &str,
+    provider: Option<&str>,
+) -> Result<String, String> {
+    if id.contains('/') {
+        return Ok(id.to_string());
+    }
+    let catalog = chat_catalog(dsh_catalog_at(origin).await?);
+    resolve_dsh_model_selector(&catalog, id, provider)
+}
+
+fn resolve_dsh_model_selector(
+    catalog: &EngineCatalog,
+    id: &str,
+    provider: Option<&str>,
+) -> Result<String, String> {
+    let mut matches = catalog.models.iter().filter(|model| {
+        model.id.split_once('/').is_some_and(|(_, name)| name == id)
+    });
+    let first = matches.next().ok_or_else(|| format!("model {id} not found in the DSH catalog"))?;
+    if matches.clone().next().is_none() {
+        return Ok(first.id.clone());
+    }
+    std::iter::once(first)
+        .chain(matches)
+        .find(|model| Some(model.provider.as_str()) == provider)
+        .map(|model| model.id.clone())
+        .ok_or_else(|| format!("model {id} matches multiple DSH providers; choose a provider/model"))
 }
 
 /// `session/modelCatalog` value `{groups: [{id, name, models: [{id, name,
@@ -1306,6 +1348,21 @@ model = \"must-not-leak\"
             PI_FAMILY_LOCAL_CATALOG_TTL,
             std::time::Duration::from_secs(600)
         );
+    }
+
+    #[test]
+    fn dsh_bare_selector_uses_a_matching_provider_or_a_unique_model() {
+        let catalog = EngineCatalog::authoritative(flatten_llm_models(
+            &serde_json::json!({"groups": [
+                {"id": "first", "models": [{"id": "shared"}, {"id": "unique"}]},
+                {"id": "second", "models": [{"id": "shared"}]}
+            ]}),
+            None,
+        ));
+        assert_eq!(resolve_dsh_model_selector(&catalog, "unique", None).unwrap(), "first/unique");
+        assert_eq!(resolve_dsh_model_selector(&catalog, "shared", Some("second")).unwrap(), "second/shared");
+        assert!(resolve_dsh_model_selector(&catalog, "shared", None).is_err());
+        assert!(resolve_dsh_model_selector(&catalog, "missing", None).is_err());
     }
 
     #[test]

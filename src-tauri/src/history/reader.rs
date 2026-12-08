@@ -336,7 +336,8 @@ pub async fn remember_session_provider(
     let db = Arc::clone(&state.db);
     let sink = Arc::clone(&state.sink);
     tauri::async_runtime::spawn_blocking(move || {
-        db.remember_session_provider(&engine, &session_id, &provider_id, now)
+        let provider = crate::config::selected_provider_id(&engine, Some(&provider_id))?;
+        db.remember_session_provider(&engine, &session_id, &provider, now)
     })
     .await
     .map_err(|e| e.to_string())??;

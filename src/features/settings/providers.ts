@@ -1,6 +1,7 @@
 /** Shared provider model for the CLI config section. */
 
 import type { ProviderSection } from "@/lib/ipc";
+import { authJsonApiKey, tomlBaseUrl, tomlModel } from "./providerPresets";
 
 export const ENGINE_IDS = [
   "claude",
@@ -44,7 +45,23 @@ export type PseudoProviderId = (typeof PSEUDO_PROVIDER_IDS)[number];
 export const isPseudoProvider = (id: string): id is PseudoProviderId =>
   (PSEUDO_PROVIDER_IDS as readonly string[]).includes(id);
 
+export const isOfficialProvider = (id: string): boolean =>
+  !id || id === PSEUDO_LOCAL || id === "__local_config_toml__";
+
 const asString = (v: unknown): string => (typeof v === "string" ? v : "");
+
+// Match task names on the model portion of a qualified id. Vision/input
+// capable chat models still belong in the picker.
+const NON_CHAT_MODEL = /(?:^|[^a-z0-9])(?:embeddings?|embed|bge|rerank(?:er|ing)?|moderation|tts|stt|audio|speech|whisper|transcrib(?:e|er)|transcription|gpt[-_. ]image|image[-_. ]gen(?:eration)?|dall[-_. ]?e|imagen|stable[-_. ]diffusion|flux|midjourney|seedream|text[-_. ]to[-_. ](?:image|video)|sora|video[-_. ]gen(?:eration)?)(?:$|[^a-z0-9])/i;
+
+export function isChatModelId(id: string): boolean {
+  const model = id.slice(id.lastIndexOf("/") + 1).trim();
+  return Boolean(model) && !NON_CHAT_MODEL.test(model);
+}
+
+export function normalizeModelIds(models: unknown[]): string[] {
+  return [...new Set(models.map((model) => asString(model).trim()).filter(isChatModelId))];
+}
 
 /** The channel's env record; settingsConfig.env wins over the flat env —
  *  the backend lets raw env override flat fields, so the more specific shape
@@ -99,16 +116,17 @@ const ENV_MODEL_KEY: Partial<Record<EngineId, string>> = {
 };
 
 /**
- * Model id for the picker: the flat `model` field first, then the legacy
- * imported shape (`settingsConfig.env.<ENGINE_MODEL_VAR>` / `env.<…>`).
+ * Model id for the picker, including defaults from imported CLI settings.
  */
 export function providerModel(engine: EngineId, raw: unknown): string {
   const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const flat = asString(o.model).trim();
-  if (flat) return flat;
+  const settings = o.settingsConfig as Record<string, unknown> | undefined;
   const key = ENV_MODEL_KEY[engine];
-  if (!key) return "";
-  return asString(channelEnv(raw)[key]).trim();
+  const env = key ? asString(channelEnv(raw)[key]).trim() : "";
+  if (engine === "claude") return env || flat || asString(settings?.model).trim();
+  if (engine === "codex") return tomlModel(codexConfigToml(raw)) || flat;
+  return flat || env;
 }
 
 /**
@@ -201,6 +219,8 @@ export interface ProviderEntry {
   baseUrl: string;
   apiKey: string;
   model: string;
+  /** Undefined for legacy channels. An empty list keeps only configured models. */
+  models?: string[];
   /** Untouched stored record, merged back on save so unknown fields survive. */
   raw: unknown;
 }
@@ -221,9 +241,27 @@ export function providerEntries(
       baseUrl: asString(o.baseUrl),
       apiKey: asString(o.apiKey),
       model: providerModel(engine, raw),
+      models: Array.isArray(o.models) ? normalizeModelIds(o.models) : undefined,
       raw,
     };
   });
+}
+
+/** The endpoint and key used by channel model discovery, including legacy imports. */
+export function providerModelConnection(engine: EngineId, entry: ProviderEntry) {
+  const env = channelEnv(entry.raw);
+  const [urlKey, apiKeyKey] = ENV_CONVENTION_KEYS[engine] ?? [];
+  if (engine === "codex") {
+    return {
+      baseUrl: tomlBaseUrl(codexConfigToml(entry.raw)) || asString(env[urlKey]).trim() || entry.baseUrl.trim(),
+      apiKey: asString(env[apiKeyKey]).trim() || entry.apiKey.trim() || authJsonApiKey(codexAuthJson(entry.raw)),
+    };
+  }
+  return {
+    baseUrl: asString(env[urlKey]).trim() || entry.baseUrl.trim(),
+    apiKey: asString(env[apiKeyKey]).trim() || entry.apiKey.trim() ||
+      (engine === "claude" ? asString(env.ANTHROPIC_API_KEY).trim() : ""),
+  };
 }
 
 /**

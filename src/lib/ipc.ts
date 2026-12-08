@@ -1633,6 +1633,7 @@ export const ipc = {
      *  仍然作为普通提示词发给 CLI。 */
     nativeCompact?: boolean;
     imagePaths: string[] | null;
+    /** Empty opts into the selected channel's own default. */
     model: string | null;
     effort: string | null;
     permission: string | null;
