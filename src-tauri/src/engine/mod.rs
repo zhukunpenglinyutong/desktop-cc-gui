@@ -28,6 +28,7 @@ mod fork_dsh;
 pub mod grok;
 mod grok_acp;
 pub mod images;
+pub mod pasted_text;
 #[cfg(windows)]
 pub(crate) mod job;
 pub mod kimi;

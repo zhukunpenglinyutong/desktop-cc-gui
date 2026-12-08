@@ -146,6 +146,7 @@ function ActiveRunStatus({ active }: { active: ActiveSession | null }) {
 /** Composer with its slot menus, disabled state, and image-paste wiring. */
 function FooterComposer({
   active,
+  pastedTextDraftKey,
   draft,
   onDraftChange,
   onSubmit,
@@ -163,6 +164,7 @@ function FooterComposer({
   onPastePaths,
 }: {
   active: ActiveSession | null;
+  pastedTextDraftKey?: string;
   draft: string;
   onDraftChange: (value: string) => void;
   onSubmit: (value: string) => void;
@@ -211,6 +213,7 @@ function FooterComposer({
       onPasteImages={supportsImages ? onPasteImages : undefined}
       onPastePaths={onPastePaths}
       workspacePath={active?.workspacePath}
+      pastedTextDraftKey={pastedTextDraftKey}
       engine={active?.engine}
     />
   );
@@ -572,6 +575,9 @@ export function ConversationFooter({
   // A plan revision awaiting the user's decision takes the same slot; the
   // backend serializes native waiting points, so at most one is pending.
   const pendingPlan = usePendingPlanReview();
+  const pastedTextDraftKey = active?.workspacePath && !workspaces.some((w) => w.path === active.workspacePath && w.remote)
+    ? sessionKey(active.engine, active.sessionId, active.workspacePath)
+    : undefined;
 
   // The draft prop is the store's per-session value, so watching it covers
   // every change source at once: typing, submit-clear, and session switches
@@ -619,6 +625,7 @@ export function ConversationFooter({
         ) : (
           <FooterComposer
             active={active}
+            pastedTextDraftKey={pastedTextDraftKey}
             draft={draft}
             onDraftChange={onDraftChange}
             onSubmit={onSubmit}

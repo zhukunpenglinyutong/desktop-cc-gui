@@ -1648,9 +1648,10 @@ pub struct Workspace {
     /// Parent workspace id; only set when kind="worktree".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
-    /// Opaque metadata written via host-capability callers (plugin
-    /// `workspaces.add`); absent for ordinary directories. The backend never
-    /// interprets it — consumers (spawn transport, plugin panels) own the shape.
+    /// The engine runs on a different host and cannot read local attachments.
+    pub remote: bool,
+    /// Opaque metadata forwarded from host-capability callers (plugin
+    /// `workspaces.add`); transport adapters and plugins own its shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
 }
@@ -1662,6 +1663,8 @@ fn list_workspaces_from(db: &crate::db::Db) -> Result<Vec<Workspace>, String> {
          ORDER BY sort_order IS NULL, sort_order, COALESCE(last_opened_at, 0) DESC",
         |r| {
             let meta_json: Option<String> = r.get(8)?;
+            let meta = meta_json.and_then(|text| serde_json::from_str(&text).ok());
+            let remote = meta.as_ref().and_then(crate::engine::wsl_transport::from_workspace_meta).is_some();
             Ok(Workspace {
                 id: r.get(0)?,
                 path: r.get(1)?,
@@ -1672,7 +1675,8 @@ fn list_workspaces_from(db: &crate::db::Db) -> Result<Vec<Workspace>, String> {
                 group_id: r.get(5)?,
                 kind: r.get(6)?,
                 parent_id: r.get(7)?,
-                meta: meta_json.and_then(|s| serde_json::from_str(&s).ok()),
+                remote,
+                meta,
             })
         },
     )
@@ -1814,6 +1818,7 @@ pub(crate) fn add_workspace_inner(
         group_id: None,
         kind,
         parent_id,
+        remote: meta.as_ref().and_then(crate::engine::wsl_transport::from_workspace_meta).is_some(),
         meta,
     })
 }

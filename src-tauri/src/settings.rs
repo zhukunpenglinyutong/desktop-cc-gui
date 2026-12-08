@@ -619,11 +619,8 @@ pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    // An export filename can already use the filesystem's full component limit.
+    let tmp = dir.join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
     let result = write_staged(&tmp, target, content).and_then(|()| {
         std::fs::rename(&tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
     });

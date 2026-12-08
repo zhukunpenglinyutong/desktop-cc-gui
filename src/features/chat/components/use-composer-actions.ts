@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 import { mentionToken } from "@/components/application/ai-chat/file-tags";
+import { hasPendingPastedText } from "@/components/application/ai-chat/pasted-text-mention";
 import { pickFiles } from "@/lib/platform";
 import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
 import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
@@ -61,7 +62,7 @@ export function useComposerActions({
 
   const submit = useCallback(
     (value: string) => {
-      if (!active || (!value.trim() && images.length === 0)) return;
+      if (!active || hasPendingPastedText(value) || (!value.trim() && images.length === 0)) return;
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.

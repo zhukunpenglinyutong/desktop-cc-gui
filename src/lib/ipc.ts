@@ -194,6 +194,8 @@ export interface Workspace {
   kind?: "worktree";
   /** Parent workspace id; only set when kind="worktree". */
   parentId?: string;
+  /** The selected engine runs off-host and cannot read local attachments. */
+  remote?: boolean;
   /** Opaque per-workspace metadata written by host-capability callers
    *  (e.g. { wsl: { hostId, distro } } from the wsl plugin); absent for
    *  ordinary directories. */
@@ -1741,6 +1743,7 @@ export const ipc = {
    * can flow through the same path-based image pipeline as picked files. */
   savePastedImage: (dataBase64: string, extension: string) =>
     invoke<string>("save_pasted_image", { dataBase64, extension }),
+  savePastedText: (text: string) => invoke<string>("save_pasted_text", { text }),
   /** Copy explicitly user-picked files into the app sandbox and return the
    * new paths (same order). Picked paths live outside the sandbox, so the
    * engines' path-based image pipeline cannot read them in place. */
@@ -1767,6 +1770,8 @@ export const ipc = {
       }),
     ),
   // history
+  exportMarkdownFile: (path: string, content: string) =>
+    invoke<void>("export_markdown_file", { path, content }),
   listSessions: () => invoke<SessionMeta[]>("list_sessions"),
   listArchivedSessions: () => invoke<SessionMeta[]>("list_archived_sessions"),
   archiveSession: (session: SessionMeta) =>

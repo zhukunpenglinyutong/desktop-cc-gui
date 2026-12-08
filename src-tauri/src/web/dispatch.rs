@@ -255,6 +255,10 @@ struct SavePastedImageArgs {
     extension: String,
 }
 #[derive(Deserialize)]
+struct SavePastedTextArgs {
+    text: String,
+}
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PathsArgs {
     paths: Vec<String>,
@@ -955,6 +959,10 @@ pub(super) async fn dispatch(
                 a.data_base64,
                 a.extension,
             ))
+        }
+        "save_pasted_text" => {
+            let a: SavePastedTextArgs = parse_args(&raw)?;
+            ser(crate::engine::pasted_text::save_pasted_text(a.text).await)
         }
         "import_attachments" => {
             let a: PathsArgs = parse_args(&raw)?;

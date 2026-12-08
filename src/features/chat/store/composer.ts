@@ -28,7 +28,20 @@ export function createComposerActions(
 
   return {
     setDraft: (key, text) => {
-      set((s) => ({ drafts: { ...s.drafts, [key]: text } }));
+      set((s) => {
+        const drafts = { ...s.drafts, [key]: text };
+        const current = s.composerAttachments[key];
+        if (!current?.pastedTexts) return { drafts };
+        const entries = Object.entries(current.pastedTexts);
+        const retained = entries.filter(([mention]) => text.includes(mention));
+        if (entries.length === retained.length) return { drafts };
+
+        const next = { ...current, pastedTexts: retained.length ? Object.fromEntries(retained) : undefined };
+        const composerAttachments = { ...s.composerAttachments };
+        if (isEmptyAttachments(next)) delete composerAttachments[key];
+        else composerAttachments[key] = next;
+        return { drafts, composerAttachments };
+      });
     },
     setComposerAttachments: (key, next) => {
       set((s) => {
