@@ -285,6 +285,8 @@ export const ko: Messages = {
     planReviewDismiss: "확인",
     planReviewFeedbackRequired: "변경 의견을 입력해야 합니다",
     anchorNavigation: "메시지 앵커",
+    conversationToc: "대화 목차",
+    conversationTocNoText: "텍스트 없는 메시지",
     anchorUserTitle: "사용자 #{{index}}",
     backToTop: "맨 위로",
     backToBottom: "맨 아래로",

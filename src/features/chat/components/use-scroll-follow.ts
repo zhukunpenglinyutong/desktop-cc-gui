@@ -36,7 +36,7 @@ export interface ScrollFollow {
 }
 
 /** Smooth edge jumps become instant jumps for motion-sensitive users. */
-function prefersReducedMotion(): boolean {
+export function prefersReducedMotion(): boolean {
   return (
     typeof window !== "undefined"
     && typeof window.matchMedia === "function"

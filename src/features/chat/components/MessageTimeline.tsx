@@ -27,6 +27,7 @@ import { GrantCard } from "./GrantCard";
 import { QuestionRecord } from "./QuestionCard";
 import { PlanReviewCard } from "./PlanReviewCard";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
+import { ConversationToc } from "./ConversationToc";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
 import { buildRows, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
 import { forkUnavailableReason, type ForkUnavailable } from "../fork";
@@ -1094,6 +1095,8 @@ export const MessageTimeline = memo(function MessageTimeline({
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 160,
     overscan: 4,
+    // Keep the visible row by key when an earlier history page arrives.
+    anchorTo: "end",
     // Start near the estimated tail on cold mounts so the first commit avoids
     // parsing the oldest rows only for useTailPin to discard them.
     initialOffset: () => (count > 0 ? Math.max(0, count * 160 - 800) : 0),
@@ -1133,6 +1136,7 @@ export const MessageTimeline = memo(function MessageTimeline({
     anchors,
     virtualizer,
     rowCount: rows.length,
+    visible,
     atBottomRef,
     userPausedRef,
   });
@@ -1171,9 +1175,7 @@ export const MessageTimeline = memo(function MessageTimeline({
   }, [visible, isFollowing, scrollToBottom, restoreScrollTop]);
   useLoadEarlier({
     scrollRef,
-    virtualizer,
-    rows,
-    itemCount: items.length,
+    visible,
     nextBefore: session.nextBefore,
     onLoadEarlier,
   });
@@ -1220,13 +1222,7 @@ export const MessageTimeline = memo(function MessageTimeline({
 
   return (
     <TimelineVisibleContext.Provider value={visible}>
-    <div className="relative flex min-h-0 flex-1 flex-col">
-      {session.historyReloadId !== undefined && (
-        <div role="status" className="flex shrink-0 items-center justify-center gap-2 py-2 text-caption-1-regular text-text-tertiary">
-          <RefreshCw className="size-3.5 animate-refresh-spin motion-reduce:animate-none" aria-hidden />
-          {t("chat.sessionRefreshing")}
-        </div>
-      )}
+    <div className="relative flex min-h-0 flex-1">
       <MessageAnchorRail
         activeAnchorId={activeAnchorId}
         anchors={anchors}
@@ -1234,131 +1230,140 @@ export const MessageTimeline = memo(function MessageTimeline({
         getFallbackTitle={(index) => t("chat.anchorUserTitle", { index: index + 1 })}
         onScrollToAnchor={handleScrollToAnchor}
       />
+      <ConversationToc turns={anchors} activeTurnId={activeAnchorId} onJumpToTurn={handleScrollToAnchor} />
       <ScrollControl scrollRef={scrollRef} onJump={scrollToEdge} />
-      {searchOpen && (
-        <FindOnlyPanel
-          inputRef={searchInputRef}
-          placeholder={t("chat.searchPlaceholder")}
-          query={searchQuery}
-          onQueryChange={handleSearchQuery}
-          caseSensitive={searchCaseSensitive}
-          onCaseSensitiveChange={handleSearchCaseSensitive}
-          wholeWord={searchWholeWord}
-          onWholeWordChange={handleSearchWholeWord}
-          useRegex={searchUseRegex}
-          onUseRegexChange={handleSearchRegex}
-          current={matchCount > 0 ? safeCursor + 1 : 0}
-          total={matchCount}
-          onPrev={gotoPrevMatch}
-          onNext={gotoNextMatch}
-          onClose={() => setSearchOpen(false)}
-        />
-      )}
-      {/* The rail is absolutely positioned, so its band must be reserved here or
-          a narrow window slides the centered column under the dashes. Only when
-          the rail actually renders (anchors present) — otherwise the padding
-          would be lopsided for no reason. */}
-      <div
-        ref={scrollRef}
-        className={cx(
-          "min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4",
-          anchors.length > 0 && MESSAGE_ANCHOR_RAIL_BAND_CLASS,
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        {session.historyReloadId !== undefined && (
+          <div role="status" className="flex shrink-0 items-center justify-center gap-2 py-2 text-caption-1-regular text-text-tertiary">
+            <RefreshCw className="size-3.5 animate-refresh-spin motion-reduce:animate-none" aria-hidden />
+            {t("chat.sessionRefreshing")}
+          </div>
         )}
-      >
-        <div data-sentinel className="h-px" />
-        {session.nextBefore && (
-          <button
-            type="button"
-            onClick={onLoadEarlier}
-            className="mx-auto my-2 block rounded-full bg-background-tertiary-default px-3 py-1 text-caption-1-medium text-text-secondary hover:bg-background-secondary-hover"
-          >
-            {t("chat.loadEarlier")}
-          </button>
+        {searchOpen && (
+          <FindOnlyPanel
+            inputRef={searchInputRef}
+            placeholder={t("chat.searchPlaceholder")}
+            query={searchQuery}
+            onQueryChange={handleSearchQuery}
+            caseSensitive={searchCaseSensitive}
+            onCaseSensitiveChange={handleSearchCaseSensitive}
+            wholeWord={searchWholeWord}
+            onWholeWordChange={handleSearchWholeWord}
+            useRegex={searchUseRegex}
+            onUseRegexChange={handleSearchRegex}
+            current={matchCount > 0 ? safeCursor + 1 : 0}
+            total={matchCount}
+            onPrev={gotoPrevMatch}
+            onNext={gotoNextMatch}
+            onClose={() => setSearchOpen(false)}
+          />
         )}
+        {/* The rail is absolutely positioned, so its band must be reserved here or
+            a narrow window slides the centered column under the dashes. Only when
+            the rail actually renders (anchors present) — otherwise the padding
+            would be lopsided for no reason. */}
         <div
-          data-virtual-inner
-          style={{ height: virtualizer.getTotalSize(), position: "relative" }}
-          className={timelineColumnClass(wideLayout)}
+          ref={scrollRef}
+          className={cx(
+            "min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4",
+            anchors.length > 0 && MESSAGE_ANCHOR_RAIL_BAND_CLASS,
+          )}
         >
-          {virtualizer.getVirtualItems().map((item) => {
-            const isTail = item.index >= rows.length;
-            return (
-              <div
-                key={item.key}
-                data-index={item.index}
-                ref={virtualizer.measureElement}
-                style={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  width: "100%",
-                  transform: `translateY(${item.start}px)`,
-                }}
-                className="py-2"
-              >
-                {isTail ? (
-                  // A host-sent compaction already shows in place (its /compact
-                  // row became the grey line), so the tail only carries the
-                  // engine's own mid-turn compaction — a flag with no row.
-                  // That curtain stays inside the same trigger as the status
-                  // line, so an open run-activity panel survives the switch
-                  // and shows the compaction phase.
-                  session.compaction && !session.compaction.automatic ? null : (
-                    <RunActivityTrigger
-                      sessionKey={activeSessionKey}
-                      className={session.compaction ? "ml-auto" : undefined}
-                    >
-                      {session.compaction ? (
-                        <CompactionCurtain />
-                      ) : (
-                        <AgentThinking
-                          variant="wave"
-                          label={t("chat.thinking")}
-                          className="py-2"
-                          paused={!visible}
-                          startedAt={session.turnStartedAt ?? undefined}
-                          durationFormatter={(d) => t("chat.metaDuration", { duration: d })}
-                          model={activeModelFormatted}
-                          effort={activeEffortFormatted}
-                          usage={liveUsage}
-                          metaExtra={<ResponseCheckBadge check={session.responseCheck} />}
-                          retry={
-                            session.retry
-                              ? session.retry.max > 0
-                                ? t("chat.retrying", {
-                                    attempt: session.retry.attempt,
-                                    max: session.retry.max,
-                                  })
-                                : t("chat.retryingNoMax", { attempt: session.retry.attempt })
-                              : null
-                          }
-                          retryDetail={session.retry?.message || null}
-                        />
-                      )}
-                    </RunActivityTrigger>
-                  )
-                ) : (
-                  <TimelineRowView
-                    row={rows[item.index]}
-                    workspacePath={workspacePath}
-                    turnLive={turnLive}
-                    turnStartSeq={turnStartSeq}
-                    autoExpand={
-                      rowKey(rows[item.index]) === lastProcessKey ||
-                      item.index === currentSearchRow
-                    }
-                    answered={processAnswered[item.index]}
-                    thinkingAutoCollapse={thinkingAutoCollapse}
-                    seenTools={seenTools}
-                    searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
-                    forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
-                    sessionRemote={sessionRemote}
-                    forkPending={forkPending}
-                  />
-                )}
-              </div>
-            );
-          })}
+          <div data-sentinel className="h-px" />
+          {session.nextBefore && (
+            <button
+              type="button"
+              onClick={onLoadEarlier}
+              className="mx-auto my-2 block rounded-full bg-background-tertiary-default px-3 py-1 text-caption-1-medium text-text-secondary hover:bg-background-secondary-hover"
+            >
+              {t("chat.loadEarlier")}
+            </button>
+          )}
+          <div
+            data-virtual-inner
+            style={{ height: virtualizer.getTotalSize(), position: "relative" }}
+            className={timelineColumnClass(wideLayout)}
+          >
+            {virtualizer.getVirtualItems().map((item) => {
+              const isTail = item.index >= rows.length;
+              return (
+                <div
+                  key={item.key}
+                  data-index={item.index}
+                  ref={virtualizer.measureElement}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${item.start}px)`,
+                  }}
+                  className="py-2"
+                >
+                  {isTail ? (
+                    // A host-sent compaction already shows in place (its /compact
+                    // row became the grey line), so the tail only carries the
+                    // engine's own mid-turn compaction — a flag with no row.
+                    // That curtain stays inside the same trigger as the status
+                    // line, so an open run-activity panel survives the switch
+                    // and shows the compaction phase.
+                    session.compaction && !session.compaction.automatic ? null : (
+                      <RunActivityTrigger
+                        sessionKey={activeSessionKey}
+                        className={session.compaction ? "ml-auto" : undefined}
+                      >
+                        {session.compaction ? (
+                          <CompactionCurtain />
+                        ) : (
+                          <AgentThinking
+                            variant="wave"
+                            label={t("chat.thinking")}
+                            className="py-2"
+                            paused={!visible}
+                            startedAt={session.turnStartedAt ?? undefined}
+                            durationFormatter={(d) => t("chat.metaDuration", { duration: d })}
+                            model={activeModelFormatted}
+                            effort={activeEffortFormatted}
+                            usage={liveUsage}
+                            metaExtra={<ResponseCheckBadge check={session.responseCheck} />}
+                            retry={
+                              session.retry
+                                ? session.retry.max > 0
+                                  ? t("chat.retrying", {
+                                      attempt: session.retry.attempt,
+                                      max: session.retry.max,
+                                    })
+                                  : t("chat.retryingNoMax", { attempt: session.retry.attempt })
+                                : null
+                            }
+                            retryDetail={session.retry?.message || null}
+                          />
+                        )}
+                      </RunActivityTrigger>
+                    )
+                  ) : (
+                    <TimelineRowView
+                      row={rows[item.index]}
+                      workspacePath={workspacePath}
+                      turnLive={turnLive}
+                      turnStartSeq={turnStartSeq}
+                      autoExpand={
+                        rowKey(rows[item.index]) === lastProcessKey ||
+                        item.index === currentSearchRow
+                      }
+                      answered={processAnswered[item.index]}
+                      thinkingAutoCollapse={thinkingAutoCollapse}
+                      seenTools={seenTools}
+                      searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
+                      forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
+                      sessionRemote={sessionRemote}
+                      forkPending={forkPending}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       </div>
     </div>
