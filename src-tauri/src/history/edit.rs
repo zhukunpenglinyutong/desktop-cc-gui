@@ -430,7 +430,11 @@ pub(super) fn session_backup_files(engine: &str, source: &Path) -> Vec<PathBuf> 
     if engine == "opencode" {
         return opencode::backup_files(source);
     }
-    backup_path(source, BackupName::Beside).into_iter().collect()
+    let mut backups = backup_path(source, BackupName::Beside).into_iter().collect::<Vec<_>>();
+    if engine == "codex" {
+        backups.extend(super::codex_image_budget::original_backup_files(source));
+    }
+    backups
 }
 
 /// Retain one exact previous native version. Never follow an existing backup
