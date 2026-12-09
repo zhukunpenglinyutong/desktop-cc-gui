@@ -336,6 +336,8 @@ export const zh = {
     planReviewDismiss: "知道了",
     planReviewFeedbackRequired: "修改意见不能为空",
     anchorNavigation: "消息锚点",
+    conversationToc: "轮次目录",
+    conversationTocNoText: "无文本消息",
     anchorUserTitle: "用户 #{{index}}",
     backToTop: "回到顶部",
     backToBottom: "回到底部",
