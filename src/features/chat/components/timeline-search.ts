@@ -15,7 +15,7 @@ import type { TimelineRow } from "./timeline-rows";
 /** 一行时间线的可搜索文本：气泡行取消息正文；进程行把折叠的思考/工具
  *  步骤合成一段，命中后由搜索导航展开该行。 */
 export function rowSearchText(row: TimelineRow): string {
-  if (row.kind === "msg") return row.message.text;
+  if (row.kind === "msg") return row.displayText ?? row.message.text;
   if (row.kind === "curtain") return "";
   return row.items.map((item) => item.text).join("\n");
 }

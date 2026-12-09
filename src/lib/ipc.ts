@@ -101,6 +101,10 @@ export interface Message {
   seq: number;
   role: string; // "user" | "assistant" | "tool" | "thinking"
   text: string;
+  /** Codex assistant message phase, when reported by the engine. */
+  assistantPhase?: string | null;
+  /** Run-scoped identity of a streamed Codex assistant item. */
+  assistantItemKey?: string;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
   path?: string | null;
   /** Full tool-call arguments; shown in the expandable tool-call panel. */

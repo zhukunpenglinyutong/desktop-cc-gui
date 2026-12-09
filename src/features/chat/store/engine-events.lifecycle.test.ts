@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { collectBeforeTurnContributions, registerTurnHooks } from "@/features/plugins/runtime/hooks";
-import { EMPTY_SESSION, routeRun } from "./stream";
+import { buildRows } from "../components/timeline-rows";
+import { drainPending, EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./stream";
 import {
   bindRunLifecycle,
   finishRunLifecycle,
@@ -16,6 +17,7 @@ import {
 } from "./engine-events";
 
 vi.mock("@/lib/ipc", () => ({
+  AGENT_STATUS_ROLE: "__agent_status__",
   ipc: {
     recordAcceptedInternalFrames: vi.fn(async () => undefined),
     rescanSessions: vi.fn(async () => undefined),
@@ -317,6 +319,154 @@ describe("incremental internal frame routing", () => {
       record.mockReset();
       record.mockResolvedValue(undefined);
     }
+  });
+});
+
+describe("Codex internal capture across assistant items", () => {
+  const key = "codex/capture-session";
+
+  async function captureDeps(runId: string) {
+    const delivered = vi.fn();
+    const placeholder = `pending:${runId}`;
+    fixtureDisposers.push(registerTurnHooks("test.codex-item-capture", {
+      beforeTurn: () => ({
+        internalMessageCapture: { channel: "facts", nonce: "phase", maxBytes: 1024 },
+      }),
+      onInternalMessage: delivered,
+    }));
+    const collected = await collectBeforeTurnContributions({
+      runId: placeholder,
+      turnId: "turn-1",
+      engine: "codex",
+      sessionId: null,
+      workspace,
+      occurredAt: "2026-09-17T00:00:00Z",
+    });
+    const settleLaunch = registerPendingRunLifecycle(placeholder, {
+      turnId: "turn-1",
+      engine: "codex",
+      sessionId: null,
+      workspace,
+      captures: collected.internalMessageCaptures,
+    });
+    bindRunLifecycle(placeholder, runId, "capture-session");
+    settleLaunch("capture-session");
+    routeRun(runId, key);
+
+    const state = {
+      bySession: { [key]: { ...EMPTY_SESSION, streaming: true } },
+      openTabs: [{ engine: "codex", sessionId: "capture-session", workspacePath: workspace.path }],
+      active: null,
+      models: {},
+      efforts: {},
+      streamingByKey: { [key]: true },
+      retryingByKey: {},
+    };
+    const deps = {
+      set: (update: (current: typeof state) => Partial<typeof state>) => Object.assign(state, update(state)),
+      get: () => state,
+      drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(),
+      upsertSessionMeta: vi.fn(),
+    };
+    return { delivered, state, deps };
+  }
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    for (const runId of ["codex-capture-complete", "codex-capture-incomplete", "codex-capture-partial", "codex-capture-classified"]) {
+      unregisterRunLifecycle(runId);
+      untrackRun(runId);
+      runRouting.delete(runId);
+      settledRuns.delete(runId);
+    }
+    drainPending(key);
+    vi.runOnlyPendingTimers();
+    vi.useRealTimers();
+  });
+
+  it("hides and consumes a valid frame split across distinct assistant items", async () => {
+    const runId = "codex-capture-complete";
+    const { delivered, state, deps } = await captureDeps(runId);
+    const base = { runId, engine: "codex", sessionId: "capture-session" };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: '前文<CCGUI_INTERNAL_phase>{"ok":', assistantItemId: "item-a", assistantPhase: "commentary" },
+      { ...base, seq: 2, kind: "assistant_phase", data: { itemId: "item-a", phase: "commentary" } },
+      { ...base, seq: 3, kind: "delta", data: 'true}</CCGUI_INTERNAL_phase>中间', assistantItemId: "item-b", assistantPhase: "final_answer" },
+      { ...base, seq: 4, kind: "delta", data: "尾部", assistantItemId: "item-b", assistantPhase: "final_answer" },
+      { ...base, seq: 5, kind: "done", data: { usage: null } },
+    ], deps as never);
+    await Promise.resolve();
+
+    expect(state.bySession[key].messages.map((message) => message.text).join("")).toBe("前文中间尾部");
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered).toHaveBeenCalledWith(expect.objectContaining({
+      runId, nonce: "phase", payload: { ok: true },
+    }));
+    expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledWith(
+      "codex", "capture-session", ['<CCGUI_INTERNAL_phase>{"ok":true}</CCGUI_INTERNAL_phase>'], workspace.path,
+    );
+  });
+
+  it("keeps an incomplete frame visible when the turn ends", async () => {
+    const runId = "codex-capture-incomplete";
+    const { delivered, state, deps } = await captureDeps(runId);
+    const base = { runId, engine: "codex", sessionId: "capture-session" };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: '前文<CCGUI_INTERNAL_phase>{"ok":', assistantItemId: "item-a", assistantPhase: "commentary" },
+      { ...base, seq: 2, kind: "assistant_phase", data: { itemId: "item-a", phase: "commentary" } },
+      { ...base, seq: 3, kind: "delta", data: "true", assistantItemId: "item-b", assistantPhase: "final_answer" },
+      { ...base, seq: 4, kind: "done", data: { usage: null } },
+    ], deps as never);
+    await Promise.resolve();
+
+    expect(state.bySession[key].messages.map((message) => message.text).join(""))
+      .toBe('前文<CCGUI_INTERNAL_phase>{"ok":true');
+    expect(delivered).not.toHaveBeenCalled();
+    expect(ipc.recordAcceptedInternalFrames).not.toHaveBeenCalled();
+  });
+
+  it("keeps a partial answer visible before a later tool when capture is active", async () => {
+    const runId = "codex-capture-partial";
+    const { state, deps } = await captureDeps(runId);
+    const base = { runId, engine: "codex", sessionId: "capture-session" };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "阶段性答复", assistantItemId: "partial-item", assistantPhase: "partial_answer" },
+      { ...base, seq: 2, kind: "assistant_phase", data: { itemId: "partial-item", phase: "partial_answer" } },
+      { ...base, seq: 3, kind: "message", data: { role: "tool", text: "read" } },
+      { ...base, seq: 4, kind: "delta", data: "最终答复", assistantItemId: "final-item", assistantPhase: "final_answer" },
+      { ...base, seq: 5, kind: "done", data: { usage: null } },
+    ], deps as never);
+
+    expect(state.bySession[key].streaming).toBe(false);
+    expect(buildRows(state.bySession[key].messages, { engine: "codex", streaming: false })).toMatchObject([
+      { kind: "msg", message: { role: "assistant", text: "阶段性答复" } },
+      { kind: "process", items: [{ type: "tool", text: "read" }] },
+      { kind: "msg", message: { role: "assistant", text: "最终答复" } },
+    ]);
+  });
+
+  it("folds commentary and tools when a captured frame stays within one assistant item", async () => {
+    const runId = "codex-capture-classified";
+    const { delivered, state, deps } = await captureDeps(runId);
+    const base = { runId, engine: "codex", sessionId: "capture-session" };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: '开始<CCGUI_INTERNAL_phase>{"ok":', assistantItemId: "commentary-item", assistantPhase: "commentary" },
+      { ...base, seq: 2, kind: "delta", data: 'true}</CCGUI_INTERNAL_phase>检查', assistantItemId: "commentary-item", assistantPhase: "commentary" },
+      { ...base, seq: 3, kind: "assistant_phase", data: { itemId: "commentary-item", phase: "commentary" } },
+      { ...base, seq: 4, kind: "message", data: { role: "tool", text: "read" } },
+      { ...base, seq: 5, kind: "delta", data: "最终答复", assistantItemId: "final-item" },
+      { ...base, seq: 6, kind: "assistant_phase", data: { itemId: "final-item", phase: "final_answer" } },
+      { ...base, seq: 7, kind: "done", data: { usage: null } },
+    ], deps as never);
+    await Promise.resolve();
+
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered).toHaveBeenCalledWith(expect.objectContaining({ payload: { ok: true } }));
+    expect(buildRows(state.bySession[key].messages, { engine: "codex", streaming: false })).toMatchObject([
+      { kind: "process", items: [{ type: "commentary", text: "开始检查" }, { type: "tool", text: "read" }] },
+      { kind: "msg", message: { role: "assistant", text: "最终答复", assistantPhase: "final_answer" } },
+    ]);
   });
 });
 

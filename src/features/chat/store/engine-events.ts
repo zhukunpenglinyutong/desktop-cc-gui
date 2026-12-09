@@ -94,6 +94,8 @@ interface RunLifecycle {
 interface CaptureBuffer {
   lifecycle: RunLifecycle;
   text: string;
+  pendingAssistantItem?: string;
+  mixedAssistantItems?: boolean;
 }
 
 const runLifecycles = new Map<string, RunLifecycle>();
@@ -802,6 +804,31 @@ function dropStreamDisplayContext(runId: string) {
   streamDisplayContexts.delete(runId);
 }
 
+function assistantMetadata(event: ChatEngineEvent): { itemKey?: string; phase?: string } | undefined {
+  if (event.engine !== "codex") return undefined;
+  if (captureBuffers.get(event.runId)?.mixedAssistantItems) {
+    // A plugin frame can span items, so keep the resulting text visible until history restores its phase.
+    return { phase: "unclassified" };
+  }
+  return {
+    itemKey: event.assistantItemId ? JSON.stringify([event.runId, event.assistantItemId]) : undefined,
+    phase: event.assistantPhase,
+  };
+}
+
+function filterAssistantEvent(event: ChatEngineEvent, text: string): string {
+  const buffer = captureBuffers.get(event.runId);
+  const itemKey = event.engine === "codex" && event.assistantItemId
+    ? JSON.stringify([event.runId, event.assistantItemId])
+    : undefined;
+  if (buffer?.lifecycle.captures.length && buffer.text && buffer.pendingAssistantItem !== itemKey) {
+    buffer.mixedAssistantItems = true;
+  }
+  const visible = filterInternalFrameDelta(event.runId, text);
+  if (buffer) buffer.pendingAssistantItem = buffer.text ? itemKey : undefined;
+  return visible;
+}
+
 function onDelta(
   event: ChatEngineEvent,
   key: string,
@@ -811,7 +838,7 @@ function onDelta(
   // Before the frame filter: a delta that is nothing but an internal frame
   // still proves the retried request is streaming again.
   if (retryingKeys.has(key)) clearRetry(key, deps);
-  const text = filterInternalFrameDelta(event.runId, event.data as string);
+  const text = filterAssistantEvent(event, event.data as string);
   if (!text) return;
   const display = streamDisplayContext(event.runId, key, event.engine, deps);
   bufferStreamPart(
@@ -820,6 +847,7 @@ function onDelta(
     text,
     display.model,
     display.effort,
+    assistantMetadata(event),
   );
   scheduleDeltaFlush(deps.set);
 }
@@ -858,14 +886,18 @@ function onMessage(
   // capture parser as deltas, then flush any unmatched/incomplete text so it
   // remains visible instead of leaking into a later event.
   const text =
-    filterInternalFrameDelta(event.runId, data.text) +
+    filterAssistantEvent(event, data.text) +
     flushInternalFrameDelta(event.runId);
+  const pending = drainPending(key);
+  const assistant = assistantMetadata(event);
   // Full-snapshot assistant lines (kimi/codex non-delta) append as settled
   // messages; any live row above is finished growing even when the snapshot
   // contained only an accepted internal frame.
   deps.set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
-    const settled = settleLiveRows(prev.messages);
+    const settled = settleLiveRows(pending
+      ? applyStreamParts(prev.messages, pending.parts, pending.model, pending.effort)
+      : prev.messages);
     if (!text) {
       return {
         bySession: {
@@ -893,11 +925,35 @@ function onMessage(
               effort: stampedEffort(deps, event.engine, key),
               durationMs,
               seq,
+              ...(assistant?.itemKey ? { assistantItemKey: assistant.itemKey } : {}),
+              ...(assistant?.phase ? { assistantPhase: assistant.phase } : {}),
             },
           ],
         },
       },
     };
+  });
+}
+
+function onAssistantPhase(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  if (event.engine !== "codex" || captureBuffers.get(event.runId)?.mixedAssistantItems) return;
+  const data = event.data as { itemId?: unknown; phase?: unknown } | null;
+  if (typeof data?.itemId !== "string" || typeof data.phase !== "string" || !data.itemId || !data.phase) return;
+  const itemKey = JSON.stringify([event.runId, data.itemId]);
+  const phase = data.phase;
+  const pending = drainPending(key);
+  deps.set((s) => {
+    const prev = s.bySession[key] ?? EMPTY_SESSION;
+    const messages = pending ? applyStreamParts(prev.messages, pending.parts, pending.model, pending.effort) : prev.messages;
+    let updated = messages;
+    for (let index = 0; index < messages.length; index++) {
+      const message = messages[index];
+      if (message.role !== "assistant" || message.assistantItemKey !== itemKey || message.assistantPhase === phase) continue;
+      if (updated === messages) updated = messages.slice();
+      updated[index] = { ...message, assistantPhase: phase };
+    }
+    if (updated === prev.messages) return s;
+    return { bySession: { ...s.bySession, [key]: { ...prev, messages: updated } } };
   });
 }
 
@@ -2078,7 +2134,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     const finalMessages = deps.get().bySession[key]?.messages ?? [];
     // A card this turn ended on (question, plan review, trailing grant) may
     // have raised its own notice already; notifyTurnComplete skips the second.
-    void notifyTurnComplete(key, turnReplyText(finalMessages), turnAwaitsUser(finalMessages));
+    void notifyTurnComplete(key, turnReplyText(finalMessages, event.engine), turnAwaitsUser(finalMessages));
     deps.drainQueue(key);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP
@@ -2330,6 +2386,9 @@ export function handleEngineEvents(
         } else {
           onMessage(event, key, deps);
         }
+        break;
+      case "assistant_phase":
+        onAssistantPhase(event, key, deps);
         break;
       case "session":
         onSession(event, key, deps);

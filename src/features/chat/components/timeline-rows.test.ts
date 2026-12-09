@@ -110,3 +110,187 @@ describe("buildRows hidden agent status deliveries", () => {
     expect(rows[2]).toMatchObject({ kind: "process", firstSeq: 4 });
   });
 });
+
+describe("buildRows completed Codex turns", () => {
+  type AssistantPhase = "commentary" | "partial_answer" | "final_answer";
+  type PhasedMessage = Message & { assistantPhase?: AssistantPhase };
+
+  function message(seq: number, role: string, text: string, phase?: AssistantPhase): PhasedMessage {
+    return { seq, role, text, ts: null, ...(phase ? { assistantPhase: phase } : {}) };
+  }
+
+  it("groups commentary, thinking and tools in order while keeping every final answer visible", () => {
+    const rows = buildRows([
+      message(1, "user", "修改项目"),
+      message(2, "assistant", "先检查文件", "commentary"),
+      message(3, "thinking", "分析依赖"),
+      message(4, "tool", "read"),
+      message(5, "assistant", "继续修复", "commentary"),
+      message(6, "tool", "edit"),
+      message(7, "assistant", "第一段答复", "final_answer"),
+      message(8, "assistant", "第二段答复", "final_answer"),
+    ], { engine: "codex", streaming: false });
+
+    expect(rows).toMatchObject([
+      { kind: "msg", message: { seq: 1, role: "user" } },
+      { kind: "process", items: [
+        { text: "先检查文件" }, { text: "分析依赖" }, { text: "read" },
+        { text: "继续修复" }, { text: "edit" },
+      ] },
+      { kind: "msg", message: { seq: 7, text: "第一段答复" } },
+      { kind: "msg", message: { seq: 8, text: "第二段答复" } },
+    ]);
+  });
+
+  it("keeps the process key when earlier commentary joins at turn end", () => {
+    const messages = [
+      message(1, "user", "修改项目"),
+      message(2, "assistant", "先检查文件", "commentary"),
+      message(3, "thinking", "分析依赖"),
+      message(4, "tool", "read"),
+    ];
+    const liveProcess = buildRows(messages, { engine: "codex", streaming: true })
+      .find((row) => row.kind === "process");
+    const settledProcess = buildRows([
+      ...messages,
+      message(5, "assistant", "修改完成", "final_answer"),
+    ], { engine: "codex", streaming: false }).find((row) => row.kind === "process");
+
+    expect(liveProcess).toMatchObject({ kind: "process", firstSeq: 3 });
+    expect(settledProcess).toMatchObject({
+      kind: "process",
+      firstSeq: 2,
+      items: [{ text: "先检查文件" }, { text: "分析依赖" }, { text: "read" }],
+    });
+    expect(rowKey(settledProcess!)).toBe(rowKey(liveProcess!));
+  });
+
+  it("separates adjacent commentary and final answer even without tools", () => {
+    const rows = buildRows([
+      message(1, "user", "回答"),
+      message(2, "assistant", "我来查看", "commentary"),
+      message(3, "assistant", "这是答复", "final_answer"),
+    ], { engine: "codex", streaming: false });
+
+    expect(rows).toMatchObject([
+      { kind: "msg", message: { seq: 1 } },
+      { kind: "process", items: [{ text: "我来查看" }] },
+      { kind: "msg", message: { seq: 3, text: "这是答复" } },
+    ]);
+  });
+
+  it("keeps a partial answer visible even when tools and a final answer follow", () => {
+    const rows = buildRows([
+      message(1, "user", "分析"),
+      message(2, "assistant", "先读取", "commentary"),
+      message(3, "tool", "read"),
+      message(4, "assistant", "阶段性答复", "partial_answer"),
+      message(5, "assistant", "再验证", "commentary"),
+      message(6, "tool", "check"),
+      message(7, "assistant", "最终答复", "final_answer"),
+    ], { engine: "codex", streaming: false });
+
+    expect(rows).toMatchObject([
+      { kind: "msg", message: { seq: 1 } },
+      { kind: "process", items: [{ text: "先读取" }, { text: "read" }] },
+      { kind: "msg", message: { seq: 4, text: "阶段性答复" } },
+      { kind: "process", items: [{ text: "再验证" }, { text: "check" }] },
+      { kind: "msg", message: { seq: 7, text: "最终答复" } },
+    ]);
+  });
+
+  it("keeps all assistant segments after the last tool when phases are absent", () => {
+    const rows = buildRows([
+      message(1, "user", "分析"),
+      message(2, "assistant", "先检查"),
+      message(3, "thinking", "分析中"),
+      message(4, "tool", "read"),
+      message(5, "assistant", "继续修改"),
+      message(6, "tool", "edit"),
+      message(7, "assistant", "第一段答复"),
+      message(8, "assistant", "第二段答复"),
+    ], { engine: "codex", streaming: false });
+
+    expect(rows).toMatchObject([
+      { kind: "msg", message: { seq: 1 } },
+      { kind: "process", items: [
+        { text: "先检查" }, { text: "分析中" }, { text: "read" },
+        { text: "继续修改" }, { text: "edit" },
+      ] },
+      { kind: "msg", message: { seq: 7, text: "第一段答复" } },
+      { kind: "msg", message: { seq: 8, text: "第二段答复" } },
+    ]);
+  });
+
+  it("retains the last visible assistant message when the turn stops without a final answer", () => {
+    const rows = buildRows([
+      message(1, "user", "处理"),
+      message(2, "assistant", "开始检查", "commentary"),
+      message(3, "tool", "read"),
+      message(4, "assistant", "即将执行", "commentary"),
+      message(5, "tool", "edit"),
+    ], { engine: "codex", streaming: false });
+
+    expect(rows).toMatchObject([
+      { kind: "msg", message: { seq: 1 } },
+      { kind: "process", items: [{ text: "开始检查" }, { text: "read" }] },
+      { kind: "msg", message: { seq: 4, text: "即将执行" } },
+      { kind: "process", items: [{ text: "edit" }] },
+    ]);
+  });
+
+  it.each([false, true])("keeps the last commentary after a partial answer when no final answer arrives (new turn: %s)", (newTurnStarted) => {
+    const messages = [
+      message(1, "user", "处理"),
+      message(2, "assistant", "开始检查", "commentary"),
+      message(3, "tool", "read"),
+      message(4, "assistant", "阶段性答复", "partial_answer"),
+      message(5, "assistant", "继续检查", "commentary"),
+      message(6, "tool", "check"),
+      message(7, "assistant", "检查中断，稍后继续", "commentary"),
+    ];
+    if (newTurnStarted) messages.push(message(8, "user", "继续处理"));
+
+    expect(buildRows(messages, { engine: "codex", streaming: newTurnStarted })).toMatchObject([
+      { kind: "msg", message: { seq: 1 } },
+      { kind: "process", items: [{ text: "开始检查" }, { text: "read" }] },
+      { kind: "msg", message: { seq: 4, text: "阶段性答复" } },
+      { kind: "process", items: [{ text: "继续检查" }, { text: "check" }] },
+      { kind: "msg", message: { seq: 7, text: "检查中断，稍后继续" } },
+      ...(newTurnStarted ? [{ kind: "msg", message: { seq: 8 } }] : []),
+    ]);
+  });
+
+  it("groups completed history while leaving the current streaming turn unchanged", () => {
+    const rows = buildRows([
+      message(1, "user", "上一轮"),
+      message(2, "assistant", "旧说明", "commentary"),
+      message(3, "tool", "read"),
+      message(4, "assistant", "旧答复", "final_answer"),
+      message(5, "user", "当前轮"),
+      message(6, "assistant", "当前说明", "commentary"),
+      message(7, "tool", "edit"),
+    ], { engine: "codex", streaming: true });
+
+    expect(rows).toMatchObject([
+      { kind: "msg", message: { seq: 1 } },
+      { kind: "process", items: [{ text: "旧说明" }, { text: "read" }] },
+      { kind: "msg", message: { seq: 4, text: "旧答复" } },
+      { kind: "msg", message: { seq: 5 } },
+      { kind: "msg", message: { seq: 6, text: "当前说明" } },
+      { kind: "process", items: [{ text: "edit" }] },
+    ]);
+  });
+
+  it.each(["claude", "gemini", "qoder"])("leaves %s timeline grouping unchanged", (engine) => {
+    const messages = [
+      message(1, "user", "分析"),
+      message(2, "assistant", "说明", "commentary"),
+      message(3, "thinking", "思考"),
+      message(4, "tool", "read"),
+      message(5, "assistant", "答复", "final_answer"),
+    ];
+
+    expect(buildRows(messages, { engine, streaming: false })).toEqual(buildRows(messages));
+  });
+});

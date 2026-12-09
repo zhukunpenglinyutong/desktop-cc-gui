@@ -1,9 +1,12 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { useReducedMotion } from "motion/react";
 import Brain from "lucide-react/dist/esm/icons/brain";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
+import Copy from "lucide-react/dist/esm/icons/copy";
+import Check from "lucide-react/dist/esm/icons/check";
+import { useCopied } from "@/hooks/use-copied";
 import { cx } from "@/utils/cx";
 import { StepRow, type TaskListChip } from "@/components/application/task-list/task-list";
 import { getFileTreeIconSvg } from "@/features/files/fileIcons";
@@ -13,6 +16,8 @@ import { ToolPayloadViewer } from "./ToolPayloadViewer";
 import { useLiveReveal } from "./use-live-reveal";
 import { useRevealed } from "./reveal-text";
 import { createVisibleTextReader } from "./stream-reveal";
+import type { MemoryCitation } from "../codex-memory-citation";
+import { MemoryCitationDisclosure } from "./MemoryCitationDisclosure";
 
 /** Classify a tool-call label (tool name or shell command) into a type chip. */
 function toolTypeKey(text: string): string {
@@ -94,6 +99,7 @@ function fileChipFor(
 
 type ProcessSection =
   | { type: "thinking"; text: string; live?: boolean; firstIndex: number }
+  | { type: "commentary"; text: string; live?: boolean; firstIndex: number; citation?: MemoryCitation }
   | {
       type: "tools";
       calls: {
@@ -116,6 +122,8 @@ function groupProcessSections(items: ProcessItem[], offset: number): ProcessSect
     const index = offset + localIndex;
     if (item.type === "thinking") {
       sections.push({ type: "thinking", text: item.text, live: item.live, firstIndex: index });
+    } else if (item.type === "commentary") {
+      sections.push({ type: "commentary", text: item.text, live: item.live, firstIndex: index, citation: item.citation });
     } else {
       const last = sections[sections.length - 1];
       const call = {
@@ -369,7 +377,19 @@ function processSummaryLabel(
   singleThinking: boolean,
   thinkingCount: number,
   toolCount: number,
+  commentaryCount: number,
 ): string {
+  if (commentaryCount > 0) {
+    let details = "";
+    if (thinkingCount > 0 && toolCount > 0) {
+      details = t("chat.processSummary", { thinking: thinkingCount, tools: toolCount });
+    } else if (thinkingCount > 0) {
+      details = t("chat.thinkingCount", { count: thinkingCount });
+    } else if (toolCount > 0) {
+      details = t("chat.toolCalls", { count: toolCount });
+    }
+    return details ? `${t("chat.processDetails")} · ${details}` : t("chat.processDetails");
+  }
   return singleThinking
     ? t("chat.thinkingProcess")
     : thinkingCount > 0 && toolCount > 0
@@ -377,6 +397,37 @@ function processSummaryLabel(
     : thinkingCount > 0
       ? t("chat.thinkingCount", { count: thinkingCount })
       : t("chat.toolCalls", { count: toolCount });
+}
+
+const ProcessMarkdown = lazy(() => import("./Markdown"));
+
+function CommentarySection({ text, live, itemIndex, workspacePath, citation }: {
+  text: string;
+  live?: boolean;
+  itemIndex: number;
+  workspacePath: string;
+  citation?: MemoryCitation;
+}) {
+  const { t } = useTranslation();
+  const { copied, copy } = useCopied();
+  return (
+    <div data-process-item-index={itemIndex} className="ml-2 text-text-tertiary">
+      <Suspense fallback={<div className="whitespace-pre-wrap break-words">{text}</div>}>
+        <ProcessMarkdown text={text} workspacePath={workspacePath} streaming={live} />
+      </Suspense>
+      {citation && <MemoryCitationDisclosure citation={citation} />}
+      <button
+        type="button"
+        aria-label={copied ? t("chat.copied") : t("chat.copy")}
+        title={copied ? t("chat.copied") : t("chat.copy")}
+        disabled={live}
+        onClick={() => copy(text)}
+        className="message-action-btn message-copy-btn mt-1 flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors hover:bg-background-tertiary-hover hover:text-foreground-icon-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {copied ? <Check className="size-3.5 text-lime-500" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
+      </button>
+    </div>
+  );
 }
 
 /** Expanded body: thinking runs as railed sections, tool sub-runs as tree
@@ -390,6 +441,7 @@ function ProcessDisclosureBody({
   seenTools,
   searchTarget,
   fileOpener,
+  workspacePath,
 }: {
   items: ProcessItem[];
   expanded: boolean;
@@ -399,6 +451,7 @@ function ProcessDisclosureBody({
   seenTools: Set<string>;
   searchTarget?: ProcessSearchTarget;
   fileOpener?: ChatFileOpener | null;
+  workspacePath: string;
 }) {
   const { t } = useTranslation();
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -449,6 +502,8 @@ function ProcessDisclosureBody({
       {sections.map((section) =>
         section.type === "thinking" ? (
           <ThinkingSurface key={section.firstIndex} text={section.text} title={singleThinking ? undefined : t("chat.thinkingProcess")} live={section.live} itemIndex={section.firstIndex} />
+        ) : section.type === "commentary" ? (
+          <CommentarySection key={section.firstIndex} text={section.text} live={section.live} itemIndex={section.firstIndex} workspacePath={workspacePath} citation={section.citation} />
         ) : (
           <ul key={section.firstIndex} className="ml-2 flex flex-col">
             {section.calls.map((call, j) => {
@@ -548,11 +603,12 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
     markToolKeys(seenTools, processId, items);
   }, [items, processId, seenTools]);
   const thinkingCount = items.filter((item) => item.type === "thinking").length;
-  const toolCount = items.length - thinkingCount;
+  const toolCount = items.filter((item) => item.type === "tool").length;
+  const commentaryCount = items.length - thinkingCount - toolCount;
   // A lone thinking block skips the "思考 1 次" summary: the header is the
   // "思考过程" title itself, and the expanded body drops the inner repeat.
   const singleThinking = items.length === 1 && items[0].type === "thinking";
-  const label = processSummaryLabel(t, singleThinking, thinkingCount, toolCount);
+  const label = processSummaryLabel(t, singleThinking, thinkingCount, toolCount, commentaryCount);
   // A folded row does not keep live thinking mounted (or revealing) behind
   // the clipped grid: expanding is the user's explicit request, and a fresh
   // mount publishes everything already received.
@@ -610,6 +666,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
               seenTools={seenTools}
               searchTarget={searchTarget}
               fileOpener={fileOpener}
+              workspacePath={workspacePath}
             />
           ) : null}
         </div>

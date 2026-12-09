@@ -243,6 +243,8 @@ export function dropOrphanRun(runId: string): string | undefined {
 interface StreamPart {
   kind: "delta" | "thinking";
   text: string;
+  assistantItemKey?: string;
+  assistantPhase?: string;
 }
 interface PendingStream {
   model: string | null;
@@ -280,6 +282,7 @@ export function applyStreamParts(
     for (let i = out.length - 1; i >= 0; i--) {
       if (out[i].live) {
         if (out[i].role === role) {
+          if (role === "assistant" && out[i].assistantItemKey !== part.assistantItemKey) break;
           target = i;
           break;
         }
@@ -290,7 +293,7 @@ export function applyStreamParts(
     if (target >= 0) {
       if (out === messages) out = messages.slice();
       const last = out[target];
-      out[target] = { ...last, text: last.text + part.text };
+      out[target] = { ...last, text: last.text + part.text, ...(part.assistantPhase ? { assistantPhase: part.assistantPhase } : {}) };
       continue;
     }
     const seq = out.length ? out[out.length - 1].seq + 1 : 1;
@@ -302,6 +305,8 @@ export function applyStreamParts(
       ts: new Date().toISOString(),
       live: true,
       ...(role === "assistant" ? { model, effort } : {}),
+      ...(part.assistantItemKey ? { assistantItemKey: part.assistantItemKey } : {}),
+      ...(part.assistantPhase ? { assistantPhase: part.assistantPhase } : {}),
     });
   }
   return out;
@@ -320,13 +325,18 @@ export function bufferStreamPart(
   text: string,
   model: string | null,
   effort: string | null = null,
+  assistant?: { itemKey?: string; phase?: string },
 ) {
   const pending = pendingStreams.get(key) ?? { model, effort, parts: [] };
   if (!pending.model && model) pending.model = model;
   if (!pending.effort && effort) pending.effort = effort;
   const last = pending.parts[pending.parts.length - 1];
-  if (last?.kind === kind) last.text += text;
-  else pending.parts.push({ kind, text });
+  if (last?.kind === kind && last.assistantItemKey === assistant?.itemKey) {
+    last.text += text;
+    if (assistant?.phase) last.assistantPhase = assistant.phase;
+  } else {
+    pending.parts.push({ kind, text, assistantItemKey: assistant?.itemKey, assistantPhase: assistant?.phase });
+  }
   pendingStreams.set(key, pending);
 }
 

@@ -24,6 +24,7 @@ vi.mock("@/lib/ipc", () => ({
 
 describe("engine-events notifications", () => {
   const KEY = "claude:s-1:/ws";
+  const citation = "<oai-mem-citation>\n<citation_entries>\nMEMORY.md:302-302|note=[installer binary verification]\n</citation_entries>\n<rollout_ids>\n4fea259a-1b05-4aea-9f78-bbf659fa6e9e\n</rollout_ids>\n</oai-mem-citation>";
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -76,6 +77,68 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyTurnComplete).toHaveBeenCalledWith(KEY, "hello world", false);
     expect(notifications.notifyInterrupted).not.toHaveBeenCalled();
     expect(notifications.notifyTurnError).not.toHaveBeenCalled();
+  });
+
+  it("removes Codex memory-citation metadata from the completion notification", () => {
+    const { state, deps } = createDeps(false);
+    state.bySession[KEY].messages = [
+      { role: "user", text: "请修复", ts: "1", seq: 1 },
+      { role: "assistant", text: `修复完成。\n\n${citation}`, ts: "2", seq: 2 },
+    ];
+    handleEngineEvents(
+      [{ runId: "r-1", sessionId: "s-1", engine: "codex", seq: 3, kind: "done", data: { usage: null } }],
+      deps,
+    );
+
+    expect(notifications.notifyTurnComplete).toHaveBeenCalledWith(KEY, "修复完成。\n\n", false);
+  });
+
+  it("uses the preceding answer in the same Codex turn when the last item is only a citation", () => {
+    const { state, deps } = createDeps(false);
+    state.bySession[KEY].messages = [
+      { role: "user", text: "上一轮", ts: "1", seq: 1 },
+      { role: "assistant", text: "上一轮答复", ts: "2", seq: 2 },
+      { role: "user", text: "请修复", ts: "3", seq: 3 },
+      { role: "assistant", text: "本轮答复", ts: "4", seq: 4 },
+      { role: "assistant", text: citation, ts: "5", seq: 5 },
+    ];
+    handleEngineEvents(
+      [{ runId: "r-1", sessionId: "s-1", engine: "codex", seq: 6, kind: "done", data: { usage: null } }],
+      deps,
+    );
+
+    expect(notifications.notifyTurnComplete).toHaveBeenCalledWith(KEY, "本轮答复", false);
+  });
+
+  it("does not use a previous turn's answer when the Codex turn contains only a citation", () => {
+    const { state, deps } = createDeps(false);
+    state.bySession[KEY].messages = [
+      { role: "user", text: "上一轮", ts: "1", seq: 1 },
+      { role: "assistant", text: "上一轮答复", ts: "2", seq: 2 },
+      { role: "user", text: "请修复", ts: "3", seq: 3 },
+      { role: "assistant", text: citation, ts: "4", seq: 4 },
+    ];
+    handleEngineEvents(
+      [{ runId: "r-1", sessionId: "s-1", engine: "codex", seq: 5, kind: "done", data: { usage: null } }],
+      deps,
+    );
+
+    expect(notifications.notifyTurnComplete).toHaveBeenCalledWith(KEY, "", false);
+  });
+
+  it("keeps other engines' memory-citation-shaped text in completion notifications", () => {
+    const { state, deps } = createDeps(false);
+    const text = `其他引擎答复。\n\n${citation}`;
+    state.bySession[KEY].messages = [
+      { role: "user", text: "请检查", ts: "1", seq: 1 },
+      { role: "assistant", text, ts: "2", seq: 2 },
+    ];
+    handleEngineEvents(
+      [{ runId: "r-1", sessionId: "s-1", engine: "claude", seq: 3, kind: "done", data: { usage: null } }],
+      deps,
+    );
+
+    expect(notifications.notifyTurnComplete).toHaveBeenCalledWith(KEY, text, false);
   });
 
   it("does NOT trigger notifyInterrupted onDone when user manually interrupted", () => {

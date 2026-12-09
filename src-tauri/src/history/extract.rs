@@ -370,6 +370,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             role: row.role,
             text: row.text,
             ts: row.ts,
+            assistant_phase: row.assistant_phase,
             path: row.path,
             args: row.args,
             result: row.result,
@@ -690,6 +691,7 @@ struct LineRow {
     role: String,
     text: String,
     ts: Option<String>,
+    assistant_phase: Option<String>,
     path: Option<String>,
     args: Option<Value>,
     tool_call_id: Option<String>,
@@ -709,6 +711,7 @@ impl LineRow {
             role: role.to_string(),
             text,
             ts,
+            assistant_phase: None,
             path: None,
             args: None,
             tool_call_id: None,
@@ -1081,6 +1084,14 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
             } else {
                 vec![LineRow {
                     images: collected,
+                    assistant_phase: if role == "assistant" {
+                        payload
+                            .get("phase")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    },
                     ..LineRow::new(&role, text, ts)
                 }]
             }
@@ -3289,6 +3300,40 @@ mod tests {
             claude_user("你好", false),
         ];
         assert_eq!(claude_texts(&lines), ["你好"]);
+    }
+
+    #[test]
+    fn codex_assistant_phase_survives_history_serialization() {
+        let items = [
+            serde_json::json!({ "role": "user", "phase": "commentary", "text": "Request" }),
+            serde_json::json!({ "role": "assistant", "phase": "commentary", "text": "Checking" }),
+            serde_json::json!({ "role": "assistant", "phase": "final_answer", "text": "Answer" }),
+            serde_json::json!({ "role": "assistant", "text": "Legacy answer" }),
+        ];
+        let rows = items
+            .into_iter()
+            .flat_map(|item| {
+                let line = serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": item["role"],
+                        "phase": item.get("phase"),
+                        "content": [{ "type": "output_text", "text": item["text"] }]
+                    }
+                });
+                extract_codex_line(&line, ImageMode::Collect)
+            })
+            .collect();
+        let session = fold_rows(rows);
+        let serialized = serde_json::to_value(&session.messages).unwrap();
+
+        assert_eq!(serialized.as_array().unwrap().len(), 4);
+        assert!(serialized[0].get("assistantPhase").is_none());
+        assert_eq!(serialized[1]["assistantPhase"], "commentary");
+        assert_eq!(serialized[2]["assistantPhase"], "final_answer");
+        assert!(serialized[3].get("assistantPhase").is_none());
+        assert_eq!(serialized[3]["text"], "Legacy answer");
     }
 
     #[test]
