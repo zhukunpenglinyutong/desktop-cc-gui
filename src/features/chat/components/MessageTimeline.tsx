@@ -29,10 +29,13 @@ import { PlanReviewCard } from "./PlanReviewCard";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
 import { buildRows, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
+import { isResumeNudgeRow } from "../internal-rows";
+import { displayMessageText, memoryCitationOf, type MemoryCitation } from "../codex-memory-citation";
 import { forkUnavailableReason, type ForkUnavailable } from "../fork";
 import { formatDuration } from "./format-duration";
 import { modelDisplayName } from "@/features/chat/model-display-name";
 import { ProcessDisclosure, type ProcessSearchTarget } from "./ProcessDisclosure";
+import { MemoryCitationDisclosure } from "./MemoryCitationDisclosure";
 import { ResponseCheckBadge } from "./response-check-badge";
 import { CollapsibleMessage } from "./CollapsibleMessage";
 import { useScrollFollow, useTailPin } from "./use-scroll-follow";
@@ -232,7 +235,7 @@ const TimelineRowView = memo(function TimelineRowView({
         turnLive={turnLive}
         answered={answered}
         thinkingAutoCollapse={thinkingAutoCollapse}
-        processId={row.firstSeq}
+        processId={row.identitySeq ?? row.firstSeq}
         seenTools={seenTools}
         searchTarget={searchTarget}
         workspacePath={workspacePath}
@@ -242,6 +245,8 @@ const TimelineRowView = memo(function TimelineRowView({
   return (
     <MessageRow
       message={row.message}
+      displayText={row.displayText}
+      citation={row.citation}
       workspacePath={workspacePath}
       turnFinal={row.turnFinal && !turnLive}
       turnLive={turnLive}
@@ -619,6 +624,8 @@ function UserMessageRow({ message, workspacePath }: { message: Message; workspac
 
 export const MessageRow = memo(function MessageRow({
   message,
+  displayText,
+  citation,
   workspacePath,
   turnFinal,
   forkAnchor,
@@ -628,6 +635,8 @@ export const MessageRow = memo(function MessageRow({
   forkPending = false,
 }: {
   message: Message;
+  displayText?: string;
+  citation?: MemoryCitation;
   workspacePath: string;
   turnFinal: boolean;
   /** 这条消息的分叉锚点（`resolveForkAnchors` 预先算好）。`null` 表示这条消息
@@ -648,11 +657,13 @@ export const MessageRow = memo(function MessageRow({
   // main thread, so the parse is throttled — and backed off further when the
   // previous commit overran the frame budget (fast streams need the frames
   // for the reveal more than they need an extra parse).
-  const parseMs = useLiveParseInterval(message.live === true, message.text.length);
-  const text = useThrottled(message.text, parseMs);
+  const scoped = useScopedSession();
+  const visibleText = displayText ?? displayMessageText(message, scoped?.engine, turnLive && message.live === true);
+  const visibleCitation = citation ?? memoryCitationOf(message, scoped?.engine, turnLive && message.live === true);
+  const parseMs = useLiveParseInterval(message.live === true, visibleText.length);
+  const text = useThrottled(visibleText, parseMs);
   // Hooks must run before any early return below, or the hook count changes
   // between a card row and a chat row.
-  const scoped = useScopedSession();
   const forkSession = useChatStore((s) => s.forkSession);
   const requestFork = useCallback(
     (anchorText: string, seqHint: number, tailOccurrence: number) => {
@@ -712,14 +723,18 @@ export const MessageRow = memo(function MessageRow({
   if (message.role === "user") {
     return <UserMessageRow message={message} workspacePath={workspacePath} />;
   }
+  if (message.role === "assistant" && !visibleText.trim() && visibleCitation) {
+    return <MemoryCitationDisclosure citation={visibleCitation} />;
+  }
   return (
     <div className="group flex flex-col text-left">
       <Markdown text={text} workspacePath={workspacePath} streaming={message.live} />
+      {visibleCitation && <MemoryCitationDisclosure citation={visibleCitation} />}
       {/* 复制常驻、分叉悬停显形（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">
         <MessageActions
-          text={message.text}
+          text={visibleText}
           live={messageLive}
           showFork={showFork}
           forkUnavailable={forkUnavailable}
@@ -1015,7 +1030,10 @@ export const MessageTimeline = memo(function MessageTimeline({
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const items = session.messages;
-  const rows = useMemo(() => buildRows(items), [items]);
+  const rows = useMemo(
+    () => buildRows(items, { engine: scoped?.engine, streaming }),
+    [items, scoped?.engine, streaming],
+  );
   // 分叉锚点在这里一趟算好（而不是每行各算一次）：`Map` 只在消息列表变化时重建，
   // 每行拿到的是自己的 `{text, seq}`——行级 memo 因此仍然有效。详见
   // `resolveForkAnchors` 的注释。
@@ -1080,10 +1098,10 @@ export const MessageTimeline = memo(function MessageTimeline({
   const turnStartSeq = useMemo(() => {
     if (!streaming) return null;
     for (let i = items.length - 1; i >= 0; i -= 1) {
-      if (items[i].role === "user") return items[i].seq;
+      if (items[i].role === "user" && (scoped?.engine !== "codex" || !isResumeNudgeRow(items[i]))) return items[i].seq;
     }
     return null;
-  }, [items, streaming]);
+  }, [items, streaming, scoped?.engine]);
   // The tail item is the turn-status indicator (or the grey compaction line).
   // A compaction keeps it mounted even between sends, so the line does not
   // blink out in the gap between the compact turn and the resume turn.
@@ -1282,6 +1300,11 @@ export const MessageTimeline = memo(function MessageTimeline({
         >
           {virtualizer.getVirtualItems().map((item) => {
             const isTail = item.index >= rows.length;
+            const row = isTail ? undefined : rows[item.index];
+            const rowTurnLive = scoped?.engine === "codex" && row?.kind === "process"
+              ? turnLive && (turnStartSeq === null || row.firstSeq > turnStartSeq)
+              : turnLive;
+            const activeCodexProcess = scoped?.engine === "codex" && row?.kind === "process" && rowTurnLive;
             return (
               <div
                 key={item.key}
@@ -1339,15 +1362,17 @@ export const MessageTimeline = memo(function MessageTimeline({
                   )
                 ) : (
                   <TimelineRowView
-                    row={rows[item.index]}
+                    row={row!}
                     workspacePath={workspacePath}
-                    turnLive={turnLive}
+                    turnLive={rowTurnLive}
                     turnStartSeq={turnStartSeq}
                     autoExpand={
-                      rowKey(rows[item.index]) === lastProcessKey ||
+                      activeCodexProcess ||
+                      (scoped?.engine === "codex" && !thinkingAutoCollapse) ||
+                      (rowKey(row!) === lastProcessKey && (!turnLive || rowTurnLive)) ||
                       item.index === currentSearchRow
                     }
-                    answered={processAnswered[item.index]}
+                    answered={activeCodexProcess ? false : processAnswered[item.index]}
                     thinkingAutoCollapse={thinkingAutoCollapse}
                     seenTools={seenTools}
                     searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}

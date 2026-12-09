@@ -226,6 +226,7 @@ fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Mess
         role: role.to_string(),
         text,
         ts: ts_ms.map(|n| n.to_string()),
+        assistant_phase: None,
         path: None,
         args: None,
         result: None,

@@ -1,5 +1,6 @@
 import type { Message } from "@/lib/ipc";
 import { findPlanMessage } from "./plan-review";
+import { displayMessageText } from "../codex-memory-citation";
 
 /**
  * What a settled turn hands to its OS notification (src/lib/notifications.ts).
@@ -17,11 +18,12 @@ function turnStart(messages: readonly Message[]): number {
 
 /** The reply text this turn ended on, or "" when it wrote none — a tool-only
  *  turn must not resurface the previous turn's answer. */
-export function turnReplyText(messages: readonly Message[]): string {
+export function turnReplyText(messages: readonly Message[], engine?: string): string {
   const start = turnStart(messages);
   for (let i = messages.length - 1; i >= start; i--) {
     const m = messages[i];
-    if (m.role === "assistant" && m.text.trim()) return m.text;
+    const text = displayMessageText(m, engine);
+    if (m.role === "assistant" && text.trim()) return text;
   }
   return "";
 }

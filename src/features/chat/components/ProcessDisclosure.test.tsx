@@ -231,6 +231,31 @@ describe("ProcessDisclosure bounded history", () => {
   });
 });
 
+describe("ProcessDisclosure commentary", () => {
+  it("copies the original Markdown from an expanded commentary item", async () => {
+    const markdown = "先核查 **工作区**\n\n- `配置文件`\n- [文档](https://example.com/docs)";
+    const writeText = vi.fn(async () => {});
+    const previousClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+
+    try {
+      await render([{ type: "commentary", text: markdown }], { turnLive: false, answered: true });
+      expect(headerExpanded()).toBe(false);
+      await act(async () => container.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+      expect(headerExpanded()).toBe(true);
+
+      const copyButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("chat.copy")}"]`);
+      expect(copyButton).toBeTruthy();
+      await act(async () => copyButton!.click());
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText).toHaveBeenCalledWith(markdown);
+    } finally {
+      if (previousClipboard) Object.defineProperty(navigator, "clipboard", previousClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+});
+
 describe("ProcessDisclosure tool args", () => {
   it("hides args until the tool row is expanded", async () => {
     await render();

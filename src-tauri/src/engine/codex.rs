@@ -481,7 +481,11 @@ impl Engine for CodexEngine {
                     Some("agent_message") => {
                         if let Some(text) = item.get("text").and_then(Value::as_str) {
                             if !text.is_empty() {
-                                out.push(super::assistant_message(text.to_string()));
+                                out.push(EngineEvent::CodexMessage {
+                                    text: text.to_string(),
+                                    item_id: item.get("id").and_then(Value::as_str).map(str::to_string),
+                                    phase: item.get("phase").and_then(Value::as_str).map(str::to_string),
+                                });
                             }
                         }
                     }

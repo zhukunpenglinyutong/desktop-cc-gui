@@ -164,9 +164,11 @@ impl RunActivity {
     fn apply(&mut self, event: &EngineEvent, now: i64) {
         self.touched_ms = now;
         match event {
-            EngineEvent::Delta(_) => {
+            EngineEvent::Delta(_) | EngineEvent::CodexDelta { .. } => {
                 self.content("text", now);
             }
+            EngineEvent::CodexMessage { .. } => self.content("message", now),
+            EngineEvent::CodexPhase { .. } => {}
             EngineEvent::Thinking(_) => {
                 self.content("thinking", now);
             }

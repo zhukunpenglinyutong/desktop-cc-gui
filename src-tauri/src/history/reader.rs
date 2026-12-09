@@ -443,6 +443,7 @@ fn message_footprint(m: &Message) -> usize {
     m.text.len()
         + m.images.iter().map(|i| i.len()).sum::<usize>()
         + m.ts.as_deref().map(str::len).unwrap_or(0)
+        + m.assistant_phase.as_deref().map(str::len).unwrap_or(0)
         + m.path.as_deref().map(str::len).unwrap_or(0)
         + m.model.as_deref().map(str::len).unwrap_or(0)
         + m.effort.as_deref().map(str::len).unwrap_or(0)
@@ -694,6 +695,7 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
             String::new()
         },
         ts: message.ts.clone(),
+        assistant_phase: message.assistant_phase.clone(),
         path: None,
         args: if delegation {
             message.args.clone()
@@ -3572,6 +3574,7 @@ mod tests {
             role: role.into(),
             text: String::new(),
             ts: None,
+            assistant_phase: None,
             path: None,
             args: None,
             result: None,
@@ -4488,6 +4491,7 @@ mod tests {
             role: "tool".into(),
             text: "ok".into(),
             ts: None,
+            assistant_phase: None,
             path: None,
             args,
             result,

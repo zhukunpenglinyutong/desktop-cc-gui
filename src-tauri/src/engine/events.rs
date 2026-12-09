@@ -9,6 +9,20 @@ use super::plan_review::PlanReview;
 pub enum EngineEvent {
     /// Streaming text delta (append).
     Delta(String),
+    /// Codex assistant text with its native item identity and optional phase.
+    CodexDelta {
+        text: String,
+        item_id: String,
+        phase: Option<String>,
+    },
+    /// A complete Codex assistant item that did not stream deltas.
+    CodexMessage {
+        text: String,
+        item_id: Option<String>,
+        phase: Option<String>,
+    },
+    /// Phase reported after a streamed Codex assistant item completed.
+    CodexPhase { item_id: String, phase: String },
     /// Reasoning/thinking delta (append).
     Thinking(String),
     /// A completed message block (role, text). `path` carries the target

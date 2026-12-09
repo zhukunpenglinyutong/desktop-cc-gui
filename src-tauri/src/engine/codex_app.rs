@@ -61,7 +61,7 @@ use super::qoder_session::{
 };
 use super::plan_review::{self, PlanDecision, PlanReview, PlanReviewKind};
 use super::{
-    assistant_message, read_line_capped, spawn_stderr_capture, tool_call_message,
+    read_line_capped, spawn_stderr_capture, tool_call_message,
     tool_call_message_with_id, tool_result_patch, tool_result_patch_with_id, BuiltCommand,
     ChildEntry, Engine, EngineEvent, LineRead, SendRequest, TurnCore, TurnState, VirtualRunGuard,
     MAX_LINE_BYTES,
@@ -114,6 +114,10 @@ struct TurnView {
     /// a settled snapshot (the UI collapses the live row first), so replaying
     /// it would print the answer twice. Same for reasoning.
     streamed_message: Option<String>,
+    streamed_messages: HashSet<String>,
+    completed_messages: HashSet<String>,
+    message_phases: HashMap<String, String>,
+    emitted_phases: HashMap<String, String>,
     streamed_reasoning: Option<String>,
     /// Turn id from the `turn/start` reply — the handle `turn/interrupt` needs.
     turn_id: Option<String>,
@@ -428,8 +432,18 @@ fn handle_notification(
                     // settled snapshot the UI appends on top of the live one.
                     if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
                         view.streamed_message = Some(item_id.to_string());
+                        view.streamed_messages.insert(item_id.to_string());
+                        core.dispatch_event(
+                            state,
+                            EngineEvent::CodexDelta {
+                                text: delta.to_string(),
+                                item_id: item_id.to_string(),
+                                phase: view.message_phases.get(item_id).cloned(),
+                            },
+                        );
+                    } else {
+                        core.dispatch_event(state, EngineEvent::Delta(delta.to_string()));
                     }
-                    core.dispatch_event(state, EngineEvent::Delta(delta.to_string()));
                 }
             }
         }
@@ -565,13 +579,47 @@ fn handle_item(
     let item_id = item.get("id").and_then(Value::as_str);
     match kind {
         "agentMessage" => {
+            let phase = item
+                .get("phase")
+                .and_then(Value::as_str)
+                .filter(|phase| !phase.is_empty());
+            if let (Some(id), Some(phase)) = (item_id, phase) {
+                view.message_phases.insert(id.to_string(), phase.to_string());
+            }
             if !completed {
                 return;
             }
-            if view.streamed_message.as_deref() != item_id {
+            let phase = phase
+                .map(str::to_string)
+                .or_else(|| item_id.and_then(|id| view.message_phases.get(id).cloned()));
+            let streamed = item_id.is_some_and(|id| {
+                view.streamed_messages.contains(id) || view.streamed_message.as_deref() == Some(id)
+            });
+            let first_completion = item_id.is_none_or(|id| view.completed_messages.insert(id.to_string()));
+            if streamed || !first_completion {
+                if let (Some(id), Some(phase)) = (item_id, phase.clone()) {
+                    if view.emitted_phases.get(id) != Some(&phase) {
+                        view.emitted_phases.insert(id.to_string(), phase.clone());
+                        core.dispatch_event(
+                            state,
+                            EngineEvent::CodexPhase { item_id: id.to_string(), phase },
+                        );
+                    }
+                }
+            } else {
                 let text = item.get("text").and_then(Value::as_str).unwrap_or("");
                 if !text.trim().is_empty() {
-                    core.dispatch_event(state, assistant_message(text.to_string()));
+                    if let (Some(id), Some(phase)) = (item_id, phase.as_ref()) {
+                        view.emitted_phases.insert(id.to_string(), phase.clone());
+                    }
+                    core.dispatch_event(
+                        state,
+                        EngineEvent::CodexMessage {
+                            text: text.to_string(),
+                            item_id: item_id.map(str::to_string),
+                            phase,
+                        },
+                    );
                 }
             }
             let cards = async_question_cards(item);
@@ -3246,6 +3294,63 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         };
         assert_eq!(frame["id"], json!(4));
         assert_eq!(frame["result"], json!({ "decision": "decline" }));
+    }
+
+    #[tokio::test]
+    async fn codex_message_phase_follows_item_lifecycle() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        let frames = [
+            json!({ "method": "item/started", "params": { "item": { "id": "m1", "type": "agentMessage", "phase": "commentary" } } }),
+            json!({ "method": "item/agentMessage/delta", "params": { "itemId": "m1", "delta": "Checking" } }),
+            json!({ "method": "item/started", "params": { "item": { "id": "m2", "type": "agentMessage" } } }),
+            json!({ "method": "item/agentMessage/delta", "params": { "itemId": "m2", "delta": "Answer" } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m1", "type": "agentMessage", "text": "Checking", "phase": "commentary" } } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m2", "type": "agentMessage", "text": "Answer", "phase": "final_answer" } } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m1", "type": "agentMessage", "text": "Checking", "phase": "commentary" } } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m2", "type": "agentMessage", "text": "Answer", "phase": "final_answer" } } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m3", "type": "agentMessage", "text": "Snapshot", "phase": "final_answer" } } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m3", "type": "agentMessage", "text": "Snapshot", "phase": "final_answer" } } }),
+        ];
+        for frame in frames {
+            route(&core, &mut state, &mut view, &frame);
+        }
+        core.sink.flush();
+        let events: Vec<Value> = emitter
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).unwrap())
+            .collect();
+
+        assert_eq!(events.len(), 5, "{events:?}");
+        assert_eq!(events[0]["kind"], "delta");
+        assert_eq!(events[0]["data"], "Checking");
+        assert_eq!(events[0]["assistantItemId"], "m1");
+        assert_eq!(events[0]["assistantPhase"], "commentary");
+        assert_eq!(events[1]["kind"], "delta");
+        assert_eq!(events[1]["data"], "Answer");
+        assert_eq!(events[1]["assistantItemId"], "m2");
+        assert!(events[1].get("assistantPhase").is_none());
+        assert_eq!(events[2]["kind"], "assistant_phase");
+        assert_eq!(
+            events[2]["data"],
+            json!({ "itemId": "m1", "phase": "commentary" })
+        );
+        assert_eq!(events[3]["kind"], "assistant_phase");
+        assert_eq!(
+            events[3]["data"],
+            json!({ "itemId": "m2", "phase": "final_answer" })
+        );
+        assert_eq!(events[4]["kind"], "message");
+        assert_eq!(
+            events[4]["data"],
+            json!({ "role": "assistant", "text": "Snapshot" })
+        );
+        assert_eq!(events[4]["assistantItemId"], "m3");
+        assert_eq!(events[4]["assistantPhase"], "final_answer");
     }
 
     #[tokio::test]
