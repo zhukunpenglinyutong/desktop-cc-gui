@@ -2,7 +2,6 @@ use super::{
     command_for_binary, images, push_session_id, tool_call_message_with_id,
     tool_call_patch_with_id, BuiltCommand, Engine, EngineEvent, SendRequest,
 };
-use super::events::AGENT_STATUS_ROLE;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -87,25 +86,23 @@ impl ClaudeEngine {
     }
 }
 
-fn push_task_report(value: &Value, status: &str, out: &mut Vec<EngineEvent>) {
+fn push_task_report(value: &Value, status: &str, backgrounded: Option<bool>, out: &mut Vec<EngineEvent>) {
     let Some(task_id) = value.get("task_id").and_then(Value::as_str) else {
         return;
     };
-    let mut task = serde_json::json!({ "id": task_id, "status": status });
+    let mut details = serde_json::Map::new();
     for key in ["description", "summary", "task_type", "last_tool_name", "tool_use_id"] {
         if let Some(text) = value.get(key).and_then(Value::as_str) {
-            task[key] = Value::String(text.to_string());
+            details.insert(key.into(), Value::String(text.to_string()));
         }
     }
-    out.push(EngineEvent::Message {
-        role: AGENT_STATUS_ROLE.into(),
-        text: String::new(),
-        path: None,
-        todos: None,
-        args: None,
-        result: Some(serde_json::json!({ "claudeTask": task })),
-        patch: false,
-        tool_call_id: None,
+    if let Some(backgrounded) = backgrounded.or_else(|| value["is_backgrounded"].as_bool()) {
+        details.insert("is_backgrounded".into(), Value::Bool(backgrounded));
+    }
+    out.push(EngineEvent::ClaudeTask {
+        id: task_id.to_string(),
+        status: status.to_string(),
+        details,
     });
 }
 
@@ -402,7 +399,7 @@ impl Engine for ClaudeEngine {
                         out.push(EngineEvent::McpServers { servers, tools });
                     }
                 } else if matches!(subtype, Some("task_started" | "task_progress")) {
-                    push_task_report(&value, "running", out);
+                    push_task_report(&value, "running", None, out);
                 } else if subtype == Some("task_notification") {
                     if let Some(status) = value.get("status").and_then(Value::as_str) {
                         if status == "stopped" {
@@ -410,13 +407,13 @@ impl Engine for ClaudeEngine {
                                 *lock = true;
                             }
                         }
-                        push_task_report(&value, status, out);
+                        push_task_report(&value, status, None, out);
                     }
                 } else if subtype == Some("background_tasks_changed") {
                     if let Some(tasks) = value.get("tasks").and_then(Value::as_array) {
                         out.push(EngineEvent::BackgroundTasks { pending: tasks.len() });
                         for task in tasks {
-                            push_task_report(task, "running", out);
+                            push_task_report(task, "running", Some(true), out);
                         }
                     }
                 } else if subtype == Some("compact_boundary") {
@@ -1368,12 +1365,13 @@ mod tests {
     fn task_control_replies_and_lifecycle_keep_native_task_identity() {
         let engine = ClaudeEngine::new();
         let mut events = Vec::new();
-        engine.parse_line(r#"{"type":"system","subtype":"task_started","task_id":"job1","tool_use_id":"call1","task_type":"local_bash"}"#, &mut events);
+        engine.parse_line(r#"{"type":"system","subtype":"task_started","task_id":"job1","tool_use_id":"call1","task_type":"local_bash","is_backgrounded":true}"#, &mut events);
         match &events[0] {
-            EngineEvent::Message { role, result: Some(result), .. } => {
-                assert_eq!(role, "__agent_status__");
-                assert_eq!(result["claudeTask"]["id"], "job1");
-                assert_eq!(result["claudeTask"]["tool_use_id"], "call1");
+            EngineEvent::ClaudeTask { id, status, details } => {
+                assert_eq!(id, "job1");
+                assert_eq!(status, "running");
+                assert_eq!(details["tool_use_id"], "call1");
+                assert_eq!(details["is_backgrounded"], true);
             }
             event => panic!("unexpected task start: {event:?}"),
         }

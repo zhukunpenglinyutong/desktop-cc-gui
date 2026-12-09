@@ -164,7 +164,7 @@ describe("SwimlanePanel", () => {
       const messages: Message[] = [
         { seq: 1, role: "user", text: "run checks", ts: null },
         { seq: 2, role: "tool", text: "Bash", toolCallId: "call-bash", ts: null,
-          args: { command: "cargo test --lib", run_in_background: true }, result: { stderr: "compiler warning" } },
+          args: { command: "cargo test --lib" }, result: { stderr: "compiler warning" } },
         report(3, "native-bash", "call-bash", "running"),
         { seq: 4, role: "tool", text: "Agent", toolCallId: "call-agent", ts: null,
           args: { description: "Review", prompt: "Read changed files and report findings in full" } },
@@ -195,6 +195,90 @@ describe("SwimlanePanel", () => {
     } finally {
       control.mockRestore();
     }
+  });
+
+  it("shows a Claude subagent failure on both its node and its inspector", () => {
+    const active = { engine: "claude", sessionId: "failed-agent", workspacePath: "/repo" };
+    const messages: Message[] = [
+      { seq: 1, role: "tool", text: "Agent", ts: null, toolCallId: "call-agent",
+        args: { description: "Review", prompt: "Inspect the patch" } },
+      { seq: 2, role: AGENT_STATUS_ROLE, text: "", ts: null,
+        result: { claudeTask: { id: "agent", tool_use_id: "call-agent", status: "failed", summary: "Review ran out of time" } } },
+    ];
+    useChatStore.setState({ active, bySession: { "claude/failed-agent": { ...EMPTY_SESSION, messages } } });
+    renderPanel();
+
+    const node = [...container.querySelectorAll<HTMLButtonElement>("[data-swimlane-node]")]
+      .find((item) => item.textContent?.includes("Review"))!;
+    expect(node.querySelector("svg.text-text-error-primary")).not.toBeNull();
+    act(() => node.click());
+    expect(drawer().querySelector("header svg.text-text-error-primary")).not.toBeNull();
+    expect(drawer().textContent).toContain("Review ran out of time");
+  });
+
+  describe("Claude background log polling", () => {
+    function setup() {
+      const active = { engine: "claude", sessionId: "logs", workspacePath: "/repo" };
+      const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+      const messages: Message[] = [
+        { seq: 1, role: "tool", text: "Bash", toolCallId: "call-logs", ts: null, args: { command: "sleep 120" } },
+        { seq: 2, role: AGENT_STATUS_ROLE, text: "", ts: null,
+          result: { claudeTask: { id: "native-logs", tool_use_id: "call-logs", status: "running" } } },
+      ];
+      useChatStore.setState({ active, bySession: { [key]: { ...EMPTY_SESSION, messages } } });
+      renderPanel();
+      const node = container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:1"]')!;
+      return { key, messages, node };
+    }
+
+    it("retries after the first timeout and shows the recovered output", async () => {
+      vi.useFakeTimers();
+      const control = vi.spyOn(ipc, "controlClaudeTask").mockResolvedValue({ output: "recovered log" });
+      control.mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        setTimeout(() => reject(new Error("task output timed out")), 3000);
+      }));
+      try {
+        const { node } = setup();
+        await act(async () => node.click());
+        expect(control).toHaveBeenCalledTimes(1);
+        await act(async () => vi.advanceTimersByTimeAsync(12_000));
+        expect(control.mock.calls.length).toBeGreaterThan(1);
+        act(() => disclosure(drawer()).click());
+        expect(drawer().textContent).toContain("recovered log");
+        expect(drawer().textContent).not.toContain(i18n.t("subagents.liveOutputUnavailable"));
+      } finally {
+        control.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it("shows repeated failures and stops polling when the drawer closes or the task ends", async () => {
+      vi.useFakeTimers();
+      const control = vi.spyOn(ipc, "controlClaudeTask").mockRejectedValue(new Error("task output unavailable"));
+      try {
+        const { key, messages, node } = setup();
+        await act(async () => node.click());
+        await act(async () => vi.advanceTimersByTimeAsync(1000));
+        expect(drawer().querySelector('[role="status"]')?.textContent).toBe(i18n.t("subagents.liveOutputUnavailable"));
+
+        await act(async () => node.click());
+        const closedReads = control.mock.calls.length;
+        await act(async () => vi.advanceTimersByTimeAsync(12_000));
+        expect(control).toHaveBeenCalledTimes(closedReads);
+
+        await act(async () => node.click());
+        expect(control).toHaveBeenCalledTimes(closedReads + 1);
+        const settled: Message = { seq: 3, role: AGENT_STATUS_ROLE, text: "", ts: null,
+          result: { claudeTask: { id: "native-logs", status: "completed" } } };
+        await act(async () => useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, messages: [...messages, settled] } } }));
+        await act(async () => vi.advanceTimersByTimeAsync(12_000));
+        expect(control).toHaveBeenCalledTimes(closedReads + 1);
+        expect(drawer().textContent).not.toContain(i18n.t("subagents.liveOutputUnavailable"));
+      } finally {
+        control.mockRestore();
+        vi.useRealTimers();
+      }
+    });
   });
 
   it("renders 2 columns (Main + Background) for single-model run with background tasks", () => {

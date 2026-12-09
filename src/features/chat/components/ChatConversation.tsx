@@ -29,6 +29,7 @@ import { filterEngineOptions, orderEngineOptions } from "./engine-options";
 import { useCliNavOrder } from "@/lib/cli-nav-order";
 import { ErrorBanner } from "./ErrorBanner";
 import { runStatusAnchorId } from "./RunStatusStrip";
+import { GrantNavigationContext, type RevealGrant } from "./grant-navigation";
 import { useBranchSwitcher } from "./use-branch-switcher";
 import { useComposerImages } from "./use-composer-images";
 import { useEngineModels } from "./use-engine-models";
@@ -436,6 +437,7 @@ export const ChatConversation = memo(function ChatConversation({
   composerInputRef: React.RefObject<ComposerInputHandle | null>;
 }) {
   const { t, i18n } = useTranslation();
+  const grantNavigation = useRef<RevealGrant | null>(null);
   const conversationMode = useConversationMode(active);
   // 互斥:计划等待中且 run 活跃时不得切入插件会话模式(会搁置原生等待点);
   // 插件模式激活时整个普通会话区(含计划 dock)本就不挂载。
@@ -669,6 +671,7 @@ export const ChatConversation = memo(function ChatConversation({
   }
 
   return (
+    <GrantNavigationContext.Provider value={grantNavigation}>
     <SessionScope session={active}>
       <ConversationBody
         active={active}
@@ -719,5 +722,6 @@ export const ChatConversation = memo(function ChatConversation({
       />
 
     </SessionScope>
+    </GrantNavigationContext.Provider>
   );
 });

@@ -1,4 +1,4 @@
-export type AgentTaskStepState = "active" | "complete";
+export type AgentTaskStepState = "active" | "complete" | "failed";
 
 export interface AgentActivityStep {
   label: string;

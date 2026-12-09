@@ -2111,6 +2111,7 @@ export const zh = {
     commandOutput: "命令输出",
     stopRequested: "停止请求已发送",
     stopUnavailable: "此会话当前没有可停止的本地运行",
+    liveOutputUnavailable: "暂时无法读取实时日志，正在重试。",
     stdout: "标准输出",
     stderr: "标准错误",
     mainStep: {

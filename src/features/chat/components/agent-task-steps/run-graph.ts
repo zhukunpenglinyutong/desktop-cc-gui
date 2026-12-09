@@ -72,9 +72,9 @@ export function deriveSessionRunGraph(
 
   const allHistory = joinedRunHistory(messages, subagentHistory);
   let subagents = deriveAgentTaskSteps(allHistory, streaming, engine);
-  if (engine === "claude" && claudeTaskReports(allHistory).size) {
+  const reports = claudeTaskReports(allHistory).byToolCall;
+  if (engine === "claude" && reports.size) {
     const calls = new Map(runRowsOf(allHistory).tools.map(({ row }) => [row.seq, row.toolCallId]));
-    const reports = new Map([...claudeTaskReports(allHistory).values()].map((task) => [task.toolCallId, task]));
     subagents = subagents.map((agent) => {
       const call = agent.sourceSeq === undefined ? undefined : calls.get(agent.sourceSeq);
       const report = call ? reports.get(call) : undefined;
@@ -83,15 +83,16 @@ export function deriveSessionRunGraph(
         ...agent,
         nativeTaskId: report.id,
         model: report.model ?? agent.model,
-        state: report.state === "active" ? "active" : "complete",
+        state: report.state,
         activity: agent.activity ?? report.activity,
-        result: agent.result ?? (report.state === "active" ? undefined : report.summary),
-        endedAtMs: report.endedAtMs ?? agent.endedAtMs,
+        result: report.state === "failed" ? report.summary ?? agent.result
+          : agent.result ?? (report.state === "complete" ? report.summary : undefined),
+        endedAtMs: report.state === "active" ? undefined : report.endedAtMs ?? agent.endedAtMs,
       };
     });
   }
   const backgroundTasks = deriveBackgroundTasks(allHistory, streaming);
-  const mainSteps = deriveMainFlowSteps(messages, streaming);
+  const mainSteps = deriveMainFlowSteps(messages, streaming, new Set(backgroundTasks.map((task) => task.seq)));
   const phases = groupMainPhases(mainSteps);
   const persistentTasks = backgroundTasks.filter((task) => task.isPersistent && task.state === "active");
 

@@ -34,6 +34,17 @@ pub enum EngineEvent {
         /// the same tool; this is the key the frontend correlates on.
         tool_call_id: Option<String>,
     },
+    /// Latest output from a command that is still running.
+    ToolOutput {
+        tool_call_id: String,
+        output: String,
+    },
+    /// An update for a native Claude task owned by this CLI process.
+    ClaudeTask {
+        id: String,
+        status: String,
+        details: serde_json::Map<String, Value>,
+    },
     /// Native session id became known.
     SessionId(String),
     /// Token usage snapshot from the engine.

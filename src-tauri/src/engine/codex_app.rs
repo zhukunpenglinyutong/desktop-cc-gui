@@ -455,11 +455,10 @@ fn handle_notification(
                     output.drain(..trim);
                     core.dispatch_event(
                         state,
-                        tool_result_patch_with_id(
-                            "shell",
-                            Some(&json!({"aggregatedOutput": output, "status": "running"})),
-                            Some(id),
-                        ),
+                        EngineEvent::ToolOutput {
+                            tool_call_id: id.to_string(),
+                            output: output.clone(),
+                        },
                     );
                 }
             }
@@ -3500,7 +3499,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             "method": "item/completed",
             "params": { "threadId": "parent", "item": {
                 "id": "search-2", "type": "commandExecution", "command": "rg missing",
-                "status": "failed", "exitCode": 1
+                "status": "failed", "exitCode": 2
             } },
         }));
         let rows = tool_rows(&core, &emitter);
@@ -3509,12 +3508,15 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         assert_eq!(rows[1].0, "search-2");
         assert_eq!(rows[2].0, "search-2");
         assert_eq!(rows[2].2["status"], "running");
+        let wire = flushed(&core, &emitter);
+        assert_eq!(wire[2].1["partialResult"], true);
+        assert!(wire[3].1.get("partialResult").is_none());
         let output = rows[2].2["aggregatedOutput"].as_str().unwrap();
         assert_eq!(output.len(), 64 * 1024);
         assert!(output.ends_with('\u{1f9ea}'));
         assert_eq!(rows[3].0, "search-2");
         assert_eq!(rows[3].2["aggregatedOutput"], output);
-        assert_eq!(rows[3].2["exitCode"], 1);
+        assert_eq!(rows[3].2["exitCode"], 2);
         assert_eq!(rows[3].2["status"], "failed");
         assert!(!view.command_output.contains_key("search-2"));
     }

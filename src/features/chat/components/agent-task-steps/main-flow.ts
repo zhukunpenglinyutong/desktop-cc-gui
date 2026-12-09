@@ -86,13 +86,15 @@ function isTodoOrControlTool(message: Message): boolean {
 }
 
 /** Keep individual operations for the inspector. The canvas groups them into phases. */
-export function deriveMainFlowSteps(messages: Message[], streaming: boolean): MainFlowStep[] {
+export function deriveMainFlowSteps(
+  messages: Message[], streaming: boolean, backgroundSeqs?: ReadonlySet<number>,
+): MainFlowStep[] {
   const { turnStart, tools } = runRowsOf(messages);
   const steps: MainFlowStep[] = [];
   for (const { row, index } of tools) {
     if (index < turnStart) continue;
     const facts = factsOf(row);
-    if ((facts.backgroundCommand ??= isBackgroundCommandTool(row)) ||
+    if (backgroundSeqs?.has(row.seq) || (facts.backgroundCommand ??= isBackgroundCommandTool(row)) ||
         (facts.controlTool ??= isTodoOrControlTool(row))) continue;
 
     const dispatch = isSubagentToolLabel(row.text) ||

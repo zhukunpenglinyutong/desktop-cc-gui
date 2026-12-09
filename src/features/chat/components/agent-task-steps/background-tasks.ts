@@ -67,6 +67,7 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
   const tasks: BackgroundTaskItem[] = [];
   const byTaskId = new Map<string, BackgroundTaskItem>();
   const { turnStart, tools } = runRowsOf(messages);
+  const reports = claudeTaskReports(messages);
 
   for (const { row: message, index: i } of tools) {
     const args = message.args && typeof message.args === "object" ? (message.args as Record<string, unknown>) : {};
@@ -104,7 +105,10 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
       continue;
     }
 
-    if (!(factsOf(message).backgroundCommand ??= isBackgroundCommandTool(message))) continue;
+    const reportByCall = message.toolCallId ? reports.byToolCall.get(message.toolCallId) : undefined;
+    const reportedBackground = reportByCall && reportByCall.backgrounded !== false &&
+      (SHELLS.test(head) || COMMAND_TOOLS.test(head));
+    if (!(factsOf(message).backgroundCommand ??= isBackgroundCommandTool(message)) && !reportedBackground) continue;
 
     const command = commandArgument(message.args)
       ?? (SHELLS.test(commandHead(message.text).name) ? message.text : undefined);
@@ -119,6 +123,7 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
       (command && persistentCommand(command)),
     );
     const taskId = backgroundTaskIdFromMessage(message);
+    const report = (taskId ? reports.byId.get(taskId) : undefined) ?? reportByCall;
     const startedAtMs = parseTimestampMs(message.ts);
     const { output, stderr } = commandOutput(message.result);
     const isCurrentTurn = i >= turnStart;
@@ -137,7 +142,8 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
 
     const item: BackgroundTaskItem = {
       key: `bg:${message.seq}`,
-      taskId,
+      taskId: taskId ?? report?.id,
+      nativeTaskId: report?.id,
       toolCallId: message.toolCallId ?? undefined,
       label: label || undefined,
       operation,
@@ -154,17 +160,14 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
     };
     tasks.push(item);
     if (taskId) byTaskId.set(taskId, item);
+    if (report) byTaskId.set(report.id, item);
   }
 
-  if (claudeTaskReports(messages).size) {
-    const byCall = new Map(tasks.map((task) => [task.toolCallId, task]));
-    for (const report of claudeTaskReports(messages).values()) {
-      const task = byTaskId.get(report.id) ?? (report.toolCallId ? byCall.get(report.toolCallId) : undefined);
-      if (!task) continue;
-      task.nativeTaskId = report.id;
-      task.state = report.state;
-      task.endedAtMs = report.endedAtMs;
-    }
+  for (const task of tasks) {
+    const report = task.nativeTaskId ? reports.byId.get(task.nativeTaskId) : undefined;
+    if (!report) continue;
+    task.state = report.state;
+    task.endedAtMs = report.endedAtMs;
   }
   return tasks;
 }

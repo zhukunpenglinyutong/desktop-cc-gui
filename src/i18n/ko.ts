@@ -2051,6 +2051,7 @@ export const ko: Messages = {
     commandOutput: "명령 출력",
     stopRequested: "중지 요청을 보냈습니다",
     stopUnavailable: "이 세션에 중지할 로컬 실행이 없습니다",
+    liveOutputUnavailable: "실시간 로그를 읽을 수 없습니다. 다시 시도하는 중입니다.",
     stdout: "표준 출력",
     stderr: "표준 오류",
     mainStep: {

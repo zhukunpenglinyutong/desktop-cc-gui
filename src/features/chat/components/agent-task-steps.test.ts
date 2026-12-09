@@ -3,6 +3,7 @@ import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
 import {
   deriveAgentTaskSteps,
   deriveMainFlowSteps,
+  deriveSessionRunGraph,
   groupMainPhases,
   deriveTodoList,
   agentState,
@@ -13,6 +14,59 @@ import {
 function tool(seq: number, text: string, args?: unknown, result?: unknown): Message {
   return { seq, role: "tool", text, ts: null, args, result } as Message;
 }
+
+function claudeTask(seq: number, task: Record<string, unknown>): Message {
+  return { seq, role: AGENT_STATUS_ROLE, text: "", ts: new Date(seq * 1000).toISOString(), result: { claudeTask: task } };
+}
+
+describe("native Claude task reports", () => {
+  it("keeps background commands live between turns and settles only the task reported stopped", () => {
+    const messages = [
+      { ...tool(1, "Bash", { command: "sleep 120", run_in_background: true }), toolCallId: "call-first" },
+      { ...tool(2, "Bash", { command: "sleep 180", run_in_background: true }), toolCallId: "call-second" },
+      claudeTask(3, { id: "first", tool_use_id: "call-first", status: "running" }),
+      claudeTask(4, { id: "second", tool_use_id: "call-second", status: "running" }),
+    ];
+    expect(deriveSessionRunGraph(messages, [], false, "claude").activeCount).toBe(2);
+    const graph = deriveSessionRunGraph([...messages, claudeTask(5, { id: "first", status: "stopped" })], [], false, "claude");
+    expect(graph.backgroundTasks).toMatchObject([
+      { nativeTaskId: "first", state: "complete", endedAtMs: 5000 },
+      { nativeTaskId: "second", state: "active", endedAtMs: undefined },
+    ]);
+    expect(graph.activeCount).toBe(1);
+  });
+
+  it("moves a command to the background lane when its own call is reported backgrounded", () => {
+    const calls = [
+      { ...tool(1, "Bash", { command: "sleep 120" }), toolCallId: "call-promoted" },
+      { ...tool(2, "Bash", { command: "sleep 5" }), toolCallId: "call-foreground" },
+    ];
+    const foreground = claudeTask(3, { id: "foreground", tool_use_id: "call-foreground", status: "running", is_backgrounded: false });
+    const messages = [...calls, foreground];
+    expect(deriveSessionRunGraph(messages, [], true, "claude").backgroundTasks).toEqual([]);
+    const background = claudeTask(4, { id: "native-bg", tool_use_id: "call-promoted", status: "running", is_backgrounded: true });
+    const graph = deriveSessionRunGraph([...messages, background], [], false, "claude");
+    expect(graph.backgroundTasks).toMatchObject([
+      { nativeTaskId: "native-bg", toolCallId: "call-promoted", state: "active", command: "sleep 120" },
+    ]);
+    expect(graph.mainSteps.map((step) => step.seq)).toEqual([2]);
+  });
+
+  it("keeps failed subagents out of the completed count and retains their failure report", () => {
+    const graph = deriveSessionRunGraph([
+      { ...tool(1, "Agent", { description: "Audit", prompt: "Check the change" }, "Agent launched"), toolCallId: "call-audit" },
+      { ...tool(2, "Agent", { description: "Review", prompt: "Review the patch" }), toolCallId: "call-review" },
+      claudeTask(3, { id: "audit", tool_use_id: "call-audit", status: "failed", summary: "Audit failed" }),
+      claudeTask(4, { id: "review", tool_use_id: "call-review", status: "completed" }),
+    ], [], false, "claude");
+    expect(graph.subagents).toMatchObject([
+      { label: "Audit", state: "failed", result: "Audit failed", endedAtMs: 3000 },
+      { label: "Review", state: "complete" },
+    ]);
+    expect(graph.completedCount).toBe(1);
+    expect(graph.activeCount).toBe(0);
+  });
+});
 
 /** The shapes omp actually writes into the session transcript. */
 const DISPATCH = tool(2, "task · Dispatching parallel agents", {

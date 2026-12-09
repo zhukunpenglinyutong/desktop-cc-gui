@@ -2219,10 +2219,10 @@ export function handleEngineEvents(
       !(
         event.kind === "usage" ||
         event.kind === "plan_review_settled" ||
+        isAgentStatus ||
         isToolPermissionDecision ||
         (settled === "done" &&
-          (isAgentStatus ||
-            event.kind === "warn" ||
+          (event.kind === "warn" ||
             event.kind === "error" ||
             event.kind === "question_settled" ||
             // A next_turn review can arrive after its plan turn's done.

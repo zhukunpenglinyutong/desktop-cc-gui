@@ -1,6 +1,6 @@
 import { parseTextReferenceLocation } from "@/features/files/text-reference";
 import { joinPath, useFilesStore } from "@/features/files/store";
-import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from "react";
+import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from "react";
 import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import Copy from "lucide-react/dist/esm/icons/copy";
@@ -26,6 +26,8 @@ import { MessageImages } from "./MessageImages";
 import { GrantCard } from "./GrantCard";
 import { QuestionRecord } from "./QuestionCard";
 import { PlanReviewCard } from "./PlanReviewCard";
+import { runStatusAnchorId } from "./RunStatusStrip";
+import { GrantNavigationContext, type RevealGrant } from "./grant-navigation";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
 import { ConversationToc } from "./ConversationToc";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
@@ -1127,6 +1129,47 @@ export const MessageTimeline = memo(function MessageTimeline({
     atBottomRef,
     userPausedRef,
   });
+
+  const grantNavigation = useContext(GrantNavigationContext);
+  const [grantFocus, setGrantFocus] = useState<{ seq: number } | null>(null);
+  const grantRowIndex = useMemo(() => grantFocus ? structure.findIndex((row) =>
+    row.kind === "msg" && row.message.role === "grant" && row.message.seq === grantFocus.seq,
+  ) : -1, [grantFocus, structure]);
+
+  useLayoutEffect(() => {
+    if (!visible || !grantNavigation) return;
+    const revealGrant: RevealGrant = (key, seq) => {
+      if (key === activeSessionKey) setGrantFocus({ seq });
+    };
+    grantNavigation.current = revealGrant;
+    return () => {
+      if (grantNavigation.current === revealGrant) grantNavigation.current = null;
+    };
+  }, [activeSessionKey, grantNavigation, visible]);
+
+  useLayoutEffect(() => {
+    if (!visible || !grantFocus || grantRowIndex < 0) return;
+    clearTurnSelection();
+    userPausedRef.current = true;
+    atBottomRef.current = false;
+    virtualizer.scrollToIndex(grantRowIndex, { align: "center", behavior: "instant" });
+  }, [visible, grantFocus, grantRowIndex, clearTurnSelection, userPausedRef, atBottomRef, virtualizer]);
+
+  // The virtualizer commits a new range after the scroll. Transfer focus
+  // only when the target card is present inside this pane's timeline.
+  useLayoutEffect(() => {
+    if (!grantFocus) return;
+    if (!visible || !activeSessionKey || grantRowIndex < 0) {
+      setGrantFocus(null);
+      return;
+    }
+    const id = runStatusAnchorId(activeSessionKey, `grant-${grantFocus.seq}`);
+    const card = scrollRef.current?.querySelector<HTMLElement>(`[id="${id}"]`);
+    if (!card) return;
+    card.focus({ preventScroll: true });
+    setGrantFocus(null);
+  });
+
   const {
     searchOpen,
     setSearchOpen,

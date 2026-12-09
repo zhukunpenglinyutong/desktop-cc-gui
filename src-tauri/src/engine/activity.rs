@@ -13,7 +13,7 @@
 //! when the run's reader context goes away ([`end`]). A hard cap evicts the
 //! least recently touched entry, so a leaked run can never grow the map.
 
-use super::events::{EngineEvent, AGENT_STATUS_ROLE};
+use super::events::EngineEvent;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -216,19 +216,16 @@ impl RunActivity {
                         self.start_tool(tool_call_id.as_deref(), text, args.as_ref(), now);
                         self.content("tool_call", now);
                     }
-                } else if role == AGENT_STATUS_ROLE {
-                    let Some(task) = result.as_ref().and_then(|result| result.get("claudeTask")) else {
-                        return;
-                    };
-                    if let Some(id) = task["id"].as_str() {
-                        if task["status"] == "running" && self.claude_tasks.len() < 256 {
-                            self.claude_tasks.insert(id.to_string());
-                        } else if task["status"] != "running" {
-                            self.claude_tasks.remove(id);
-                        }
-                    }
                 } else {
                     self.content("message", now);
+                }
+            }
+            EngineEvent::ToolOutput { .. } => self.content("tool_output", now),
+            EngineEvent::ClaudeTask { id, status, .. } => {
+                if status == "running" && self.claude_tasks.len() < 256 {
+                    self.claude_tasks.insert(id.clone());
+                } else if status != "running" {
+                    self.claude_tasks.remove(id);
                 }
             }
             // A usage report ends the response, as it closes reader.rs's

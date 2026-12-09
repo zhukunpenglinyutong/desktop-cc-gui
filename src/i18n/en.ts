@@ -2180,6 +2180,7 @@ export const en: Messages = {
     commandOutput: "Command output",
     stopRequested: "Stop requested",
     stopUnavailable: "This session has no local run to stop",
+    liveOutputUnavailable: "Live logs are temporarily unavailable. Retrying…",
     stdout: "Standard output",
     stderr: "Standard error",
     mainStep: {

@@ -97,6 +97,7 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
 }) {
   const { t } = useTranslation();
   const [liveOutput, setLiveOutput] = useState<string>();
+  const [liveOutputUnavailable, setLiveOutputUnavailable] = useState(false);
   const present = useIsPresent();
   const nativeTaskId = node.lane === "subagent" ? node.agent.nativeTaskId
     : node.lane === "background" ? node.task.nativeTaskId : undefined;
@@ -105,16 +106,20 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
     if (!liveTask || target.engine !== "claude" || !target.sessionId) return;
     const session = target.sessionId;
     let cancelled = false;
+    let consecutiveFailures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async () => {
       try {
         const response = await ipc.controlClaudeTask(session, liveTask, false);
         if (cancelled) return;
         if (response?.output !== undefined) setLiveOutput(response.output);
-        timer = setTimeout(() => void refresh(), 1000);
+        consecutiveFailures = 0;
+        setLiveOutputUnavailable(false);
       } catch {
-        // The task may end between ticks. Keep the last output.
+        if (cancelled) return;
+        if (++consecutiveFailures >= 2) setLiveOutputUnavailable(true);
       }
+      timer = setTimeout(() => void refresh(), 1000);
     };
     void refresh();
     return () => { cancelled = true; clearTimeout(timer); };
@@ -175,6 +180,9 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
           <p role="status" className={cx("text-caption-1-regular", feedback === "failed" ? "text-text-error-primary" : "text-text-secondary")}>
             {t(feedback === "failed" ? "subagents.stopUnavailable" : "subagents.stopRequested")}
           </p>
+        )}
+        {liveTask && liveOutputUnavailable && (
+          <p role="status" className="text-caption-1-regular text-text-error-primary">{t("subagents.liveOutputUnavailable")}</p>
         )}
         {node.lane === "main" && (
           <ol className="space-y-2" data-testid="swimlane-phase-steps">

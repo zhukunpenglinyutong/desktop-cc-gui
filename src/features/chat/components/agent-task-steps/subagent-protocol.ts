@@ -389,6 +389,7 @@ type ClaudeTaskReport = {
   state: BackgroundTaskState;
   toolCallId?: string;
   type?: string;
+  backgrounded?: boolean;
   model?: string;
   description?: string;
   summary?: string;
@@ -396,11 +397,14 @@ type ClaudeTaskReport = {
   endedAtMs?: number;
 };
 
-const claudeReports = new WeakMap<Message[], Map<string, ClaudeTaskReport>>();
+const claudeReports = new WeakMap<Message[], {
+  byId: Map<string, ClaudeTaskReport>;
+  byToolCall: Map<string, ClaudeTaskReport>;
+}>();
 export function claudeTaskReports(messages: Message[]) {
   const cached = claudeReports.get(messages);
   if (cached) return cached;
-  const reports = new Map<string, ClaudeTaskReport>();
+  const byId = new Map<string, ClaudeTaskReport>();
   for (const { row } of runRowsOf(messages).signals) {
     if (row.role !== AGENT_STATUS_ROLE || !row.result || typeof row.result !== "object") continue;
     const data = (row.result as Record<string, unknown>).claudeTask;
@@ -408,7 +412,7 @@ export function claudeTaskReports(messages: Message[]) {
     const task = data as Record<string, unknown>;
     const id = argText(task.id);
     if (!id) continue;
-    const previous = reports.get(id);
+    const previous = byId.get(id);
     const state = task.status === "failed" ? "failed" : agentState(task.status) ?? previous?.state ?? "active";
     const lastTool = argText(task.last_tool_name);
     const summary = argText(task.summary);
@@ -419,10 +423,11 @@ export function claudeTaskReports(messages: Message[]) {
       if (activity.at(-1)?.label !== lastTool) activity.push({ label: lastTool, status });
       else if (status) activity[activity.length - 1] = { label: lastTool, status };
     }
-    reports.set(id, {
+    byId.set(id, {
       id, state,
       toolCallId: argText(task.tool_use_id) ?? previous?.toolCallId,
       type: argText(task.task_type) ?? previous?.type,
+      backgrounded: typeof task.is_backgrounded === "boolean" ? task.is_backgrounded : previous?.backgrounded,
       model: reportedModel(task) ?? previous?.model,
       description: argText(task.description) ?? previous?.description,
       summary: summary ?? previous?.summary,
@@ -430,6 +435,11 @@ export function claudeTaskReports(messages: Message[]) {
       endedAtMs: state === "active" ? undefined : parseTimestampMs(row.ts),
     });
   }
-  claudeReports.set(messages, reports);
-  return reports;
+  const byToolCall = new Map<string, ClaudeTaskReport>();
+  for (const report of byId.values()) {
+    if (report.toolCallId) byToolCall.set(report.toolCallId, report);
+  }
+  const indexed = { byId, byToolCall };
+  claudeReports.set(messages, indexed);
+  return indexed;
 }

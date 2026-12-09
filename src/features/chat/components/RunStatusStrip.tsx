@@ -1,5 +1,5 @@
 import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
-import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import ChevronLeft from "lucide-react/dist/esm/icons/chevron-left";
 import ChevronUp from "lucide-react/dist/esm/icons/chevron-up";
 import CircleCheck from "lucide-react/dist/esm/icons/circle-check";
@@ -31,6 +31,7 @@ import { createEditLineStatsBuilder, type EditLineStat } from "./edit-line-stats
 import { LiveElapsed } from "./LiveElapsed";
 import { RollingStat } from "./RollingStat";
 import { useRunHistory } from "./use-run-history";
+import { GrantNavigationContext } from "./grant-navigation";
 
 const CHROME_OPEN_KEY = "ccgui.chat.runStatusChromeOpen";
 
@@ -300,6 +301,7 @@ function SessionRunStatus({
   sessionKey, engine, className, integrated = false, onStop, awaiting,
 }: RunStatusStripProps) {
   const { t } = useTranslation();
+  const grantNavigation = useContext(GrantNavigationContext);
   const { messages, subagentHistory, streaming } = useRunHistory(sessionKey);
   const error = useChatStore((state) => state.bySession[sessionKey]?.error);
   const interrupted = useChatStore((state) => state.bySession[sessionKey]?.interrupted);
@@ -330,6 +332,7 @@ function SessionRunStatus({
       next.state === "complete" && next.tool === step.tool && next.label === step.label && next.detail === step.detail),
   );
   const failedTask = tasks.findLast((task) => task.state === "failed");
+  const failedAgent = agents.findLast((agent) => agent.state === "failed");
   const active = graph.activeItem;
   const persistent = graph.persistentTasks[0];
   const hasSwimlane = graph.phases.length > 0 || agents.length > 0 || tasks.length > 0;
@@ -428,19 +431,19 @@ function SessionRunStatus({
   } else if (pendingGrant) {
     tone = "warning";
     headline = t("chat.runAwaitingApproval");
-    jump = () => revealAnchor(runStatusAnchorId(sessionKey, `grant-${pendingGrant.seq}`));
+    jump = () => grantNavigation?.current?.(sessionKey, pendingGrant.seq);
   } else if (error) {
     tone = "error";
     headline = t("chat.runTurnFailed");
     jump = () => revealAnchor(runStatusAnchorId(sessionKey, "error"));
-  } else if (failed || failedTask) {
+  } else if (failed || failedTask || failedAgent) {
     tone = "error";
     const label = failed
       ? failed.title ?? t(`subagents.mainStep.${failed.label}`)
-      : failedTask?.label ?? t(`subagents.mainStep.${failedTask!.operation}`);
+      : failedAgent?.label ?? failedTask?.label ?? t(`subagents.mainStep.${failedTask!.operation}`);
     headline = t("chat.runFailedItem", { label });
     const phase = failed && graph.phases.find((group) => group.steps.includes(failed));
-    jump = () => openSwimlane(phase?.key ?? failedTask?.key);
+    jump = () => openSwimlane(phase?.key ?? failedAgent?.key ?? failedTask?.key);
   } else if (active || streaming) {
     tone = "running";
     const label = active?.kind === "main"
