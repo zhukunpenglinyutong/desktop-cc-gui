@@ -2,7 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/lib/i18n";
-import type { EngineInfo } from "@/lib/ipc";
+import type { EngineCatalog, EngineInfo } from "@/lib/ipc";
 import { resetMissionRuntime } from "../runtime";
 import { resetMissionStore, useMissionStore } from "../store";
 import type { MissionFlow } from "../types";
@@ -48,13 +48,15 @@ vi.mock("@/features/chat/store", () => {
   return { useChatStore };
 });
 
-const listEngineModels = vi.fn(async () => ({
-  models: [
-    { id: "model-a", name: "模型A", provider: "anthropic" },
-    { id: "model-b", name: "模型B", provider: "anthropic" },
-  ],
-  authoritative: true,
-}));
+const listEngineModels = vi.fn(
+  async (_engine?: string, _workspace?: string): Promise<EngineCatalog> => ({
+    models: [
+      { id: "model-a", name: "模型A", provider: "anthropic" },
+      { id: "model-b", name: "模型B", provider: "anthropic" },
+    ],
+    authoritative: true,
+  }),
+);
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -195,6 +197,55 @@ describe("ExecutionPicker", () => {
     expect(flow.execution?.engine).toBe("codex");
     expect(flow.execution?.model).toBeNull();
     expect(container.textContent).toContain("Codex CLI");
+  });
+
+  it("pins the model's channel together with a Codex model pick", async () => {
+    const SEP = "\u001f";
+    chatState.engines = [
+      CLAUDE,
+      { ...CLAUDE, id: "codex", supportsToolConstraints: false, supportsImages: false },
+    ];
+    listEngineModels.mockImplementation(async (engine?: string) =>
+      engine === "codex"
+        ? ({
+            models: [
+              { id: "native", name: "Native", provider: "codex" },
+              { id: `chan-b${SEP}flash`, name: "Flash", provider: "B" },
+            ],
+            sources: { [`chan-b${SEP}flash`]: "chan-b" },
+            authoritative: true,
+          } as EngineCatalog)
+        : ({
+            models: [
+              { id: "model-a", name: "模型A", provider: "anthropic" },
+              { id: "model-b", name: "模型B", provider: "anthropic" },
+            ],
+            authoritative: true,
+          } as EngineCatalog),
+    );
+
+    await mount();
+    await clickText("Claude Code");
+    await changeSelect("引擎", "codex");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await changeSelect("模型", `chan-b${SEP}flash`);
+    let flow = useMissionStore.getState().flows[0];
+    expect(flow.execution).toMatchObject({
+      engine: "codex",
+      model: `chan-b${SEP}flash`,
+      providerId: "chan-b",
+    });
+
+    // Picking a native row switches the pinned execution back to official.
+    await changeSelect("模型", "native");
+    flow = useMissionStore.getState().flows[0];
+    expect(flow.execution).toMatchObject({
+      engine: "codex",
+      model: "native",
+      providerId: "__local_settings_json__",
+    });
   });
 
   it("shows the pinned snapshot as read-only in the run view", async () => {

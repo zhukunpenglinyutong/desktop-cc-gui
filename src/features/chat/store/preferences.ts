@@ -34,6 +34,7 @@ export function createPreferenceActions(
   | "setEffort"
   | "setModel"
   | "setProvider"
+  | "setModelChannel"
   | "pinModels"
   | "setThreadLimit"
   | "setSendShortcut"
@@ -41,6 +42,49 @@ export function createPreferenceActions(
   | "setWideLayout"
 > {
   const { set, get, stampActiveTab } = deps;
+
+  const applyModelChoice = async (engine: string, model: string) => {
+    const active = get().active;
+    // Model choice is a property of the CONVERSATION: picking one inside a
+    // session must not rewrite the engine-wide default, or a second session
+    // of the same CLI would silently switch models with it. Only a pending
+    // "new chat" tab (no session yet) edits the default — that tab is where
+    // the next conversation's starting choice is made.
+    if (!active || active.sessionId === null) {
+      const models = { ...get().models };
+      if (model) models[engine] = model;
+      else delete models[engine];
+      set({ models });
+      await persistSettings((settings) => {
+        const defaultModels = { ...settings.defaultModels };
+        if (model) defaultModels[engine] = model;
+        else delete defaultModels[engine];
+        return { defaultModels };
+      });
+    }
+    if (active?.engine === engine) {
+      // Empty = "CLI default": clear the tab override so the session falls
+      // back to its own history/model default again.
+      stampActiveTab({ model: model || undefined });
+    }
+  };
+
+  const persistProviderChoice = async (engine: string, providerId: string) => {
+    const active = get().active;
+    if (active?.engine === engine && active.sessionId) {
+      await ipc.rememberSessionProvider(engine, active.sessionId, providerId);
+      const key = sessionKey(engine, active.sessionId, active.workspacePath);
+      patchSession(set, key, { activeProvider: providerId });
+      if (get().active === active) stampActiveTab({ provider: undefined });
+    } else {
+      await ipc.setCurrentProvider(engine, providerId);
+      set({ providers: { ...get().providers, [engine]: providerId } });
+      if (get().active === active && active?.engine === engine) {
+        stampActiveTab({ provider: providerId || undefined });
+      }
+      notifyCliConfigChanged();
+    }
+  };
 
   return {
     setPermission: (permission) => {
@@ -71,18 +115,56 @@ export function createPreferenceActions(
         defaultEfforts: { ...settings.defaultEfforts, [engine]: effort },
       }));
     },
-    setModel: async (engine, model) => {
+    setModel: applyModelChoice,
+    setProvider: async (engine, providerId) => {
+      try {
+        await persistProviderChoice(engine, providerId);
+        set({ actionError: null });
+      } catch (error) {
+        // Migration conflicts and failed writes must not leave a checkmark
+        // on a channel the backend never accepted.
+        set({ actionError: errorText(error) });
+      }
+    },
+    setModelChannel: async (engine, model, providerId) => {
       const active = get().active;
-      // Model choice is a property of the CONVERSATION: picking one inside a
-      // session must not rewrite the engine-wide default, or a second session
-      // of the same CLI would silently switch models with it. Only a pending
-      // "new chat" tab (no session yet) edits the default — that tab is where
-      // the next conversation's starting choice is made.
-      if (!active || active.sessionId === null) {
+      const sessionScoped = active?.engine === engine && Boolean(active.sessionId);
+      // Persist the channel first. If it is refused, neither half of the
+      // pick changes, so the UI keeps the previous model/channel pairing
+      // instead of showing B's model against A's endpoint.
+      try {
+        if (sessionScoped && active?.sessionId) {
+          await ipc.rememberSessionProvider(engine, active.sessionId, providerId);
+        } else {
+          await ipc.setCurrentProvider(engine, providerId);
+        }
+      } catch (error) {
+        set({ actionError: errorText(error) });
+        return;
+      }
+      // Commit both halves without an await in between: a queued send can
+      // never observe the new channel next to the old model.
+      if (sessionScoped && active?.sessionId) {
+        const key = sessionKey(engine, active.sessionId, active.workspacePath);
+        patchSession(set, key, { activeProvider: providerId });
+        if (get().active === active) {
+          stampActiveTab({ provider: undefined, model: model || undefined });
+        }
+      } else {
         const models = { ...get().models };
         if (model) models[engine] = model;
         else delete models[engine];
-        set({ models });
+        set({
+          providers: { ...get().providers, [engine]: providerId },
+          models,
+        });
+        if (get().active === active && active?.engine === engine) {
+          stampActiveTab({
+            provider: providerId || undefined,
+            model: model || undefined,
+          });
+        }
+        notifyCliConfigChanged();
         await persistSettings((settings) => {
           const defaultModels = { ...settings.defaultModels };
           if (model) defaultModels[engine] = model;
@@ -90,34 +172,7 @@ export function createPreferenceActions(
           return { defaultModels };
         });
       }
-      if (active?.engine === engine) {
-        // Empty = "CLI default": clear the tab override so the session falls
-        // back to its own history/model default again.
-        stampActiveTab({ model: model || undefined });
-      }
-    },
-    setProvider: async (engine, providerId) => {
-      const active = get().active;
-      try {
-        if (active?.engine === engine && active.sessionId) {
-          await ipc.rememberSessionProvider(engine, active.sessionId, providerId);
-          const key = sessionKey(engine, active.sessionId, active.workspacePath);
-          patchSession(set, key, { activeProvider: providerId });
-          if (get().active === active) stampActiveTab({ provider: undefined });
-        } else {
-          await ipc.setCurrentProvider(engine, providerId);
-          set({ providers: { ...get().providers, [engine]: providerId } });
-          if (get().active === active && active?.engine === engine) {
-            stampActiveTab({ provider: providerId || undefined });
-          }
-          notifyCliConfigChanged();
-        }
-        set({ actionError: null });
-      } catch (error) {
-        // Migration conflicts and failed writes must not leave a checkmark
-        // on a channel the backend never accepted.
-        set({ actionError: errorText(error) });
-      }
+      set({ actionError: null });
     },
     pinModels: async (updates, persist = true) => {
       const entries = Object.entries(updates).filter(([, model]) =>

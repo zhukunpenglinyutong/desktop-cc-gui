@@ -629,13 +629,24 @@ fn prepare_launch(
         .filter(|m| !m.trim().is_empty())
         .or_else(|| settings.default_models.get(engine).cloned())
         .filter(|m| !m.trim().is_empty());
+    let effective_channel = if engine == "codex" {
+        crate::config::effective_provider_id(engine, provider_id.as_deref())?
+    } else {
+        None
+    };
     let model = if engine == "claude" {
         claude_channel::resolve_model(model.as_deref(), provider.as_ref(), &channel_env)
     } else if engine == "codex" {
-        // Codex picker ids name their channel (`<channel id>/<slug>`) so two
-        // relays serving the same slug stay apart; the CLI flag wants the
-        // bare slug.
-        model.map(|model| models::strip_codex_channel_prefix(&model))
+        // Codex picker ids carry their channel explicitly. A request whose
+        // channel differs from the pick must fail instead of sending the
+        // conversation to the wrong endpoint.
+        match model {
+            Some(model) => Some(models::resolve_codex_launch_model(
+                &model,
+                effective_channel.as_deref(),
+            )?),
+            None => None,
+        }
     } else {
         model
     };
@@ -2475,6 +2486,77 @@ mod codebuddy_launch_tests {
         .unwrap();
         assert_eq!(overlay["model"], "channel-model");
         assert_eq!(overlay["env"]["CODEBUDDY_MODEL"], "channel-model");
+        cleanup_staged_files(&launch.built.cleanup_files);
+    }
+
+    #[test]
+    fn codex_rejects_a_model_pick_from_another_channel_and_strips_the_owner() {
+        let home = ScratchHome::new();
+        let catalog = home.dir.join("channel-models.json");
+        std::fs::write(
+            &catalog,
+            r#"{"models":[{"slug":"flash","display_name":"Flash","visibility":"list"}]}"#,
+        )
+        .unwrap();
+        let catalog_path = catalog.to_string_lossy().replace('\\', "/");
+        let channel_config = format!(
+            "model = \"flash\"\nmodel_catalog_json = '{catalog_path}'"
+        );
+        let mut config = crate::config::CliConfig::default();
+        let section = config.section_mut("codex").unwrap();
+        for (id, name) in [("chan-a", "A"), ("chan-b", "B")] {
+            section.providers.insert(
+                id.into(),
+                serde_json::json!({
+                    "name": name,
+                    "settingsConfig": {"config": channel_config.clone()},
+                }),
+            );
+        }
+        section.current = Some("chan-a".into());
+        crate::paths::ensure_dirs().unwrap();
+        crate::settings::atomic_write(
+            &crate::paths::config_path(),
+            &serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let workspace = home.dir.join("workspace");
+        let launch = |model: &str, provider: Option<&str>| {
+            prepare_launch(
+                "codex",
+                workspace.to_str().unwrap(),
+                None,
+                "hello".into(),
+                Vec::new(),
+                None,
+                None,
+                Some(model.to_string()),
+                None,
+                None,
+                Vec::new(),
+                provider.map(str::to_string),
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+        };
+        let picker_id = "chan-b\u{1f}flash".to_string();
+
+        // The model belongs to B while the request would use A: refuse before
+        // constructing any command, so the conversation never reaches A.
+        let error = match launch(&picker_id, Some("chan-a")) {
+            Ok(_) => panic!("a cross-channel model pick must be refused"),
+            Err(error) => error,
+        };
+        assert!(error.contains("chan-b"), "{error}");
+
+        // The matching channel is accepted and the CLI receives the bare slug.
+        let launch = launch(&picker_id, Some("chan-b")).unwrap();
+        assert_eq!(launch.req.provider_id.as_deref(), Some("chan-b"));
+        assert_eq!(launch.req.model.as_deref(), Some("flash"));
         cleanup_staged_files(&launch.built.cleanup_files);
     }
 }

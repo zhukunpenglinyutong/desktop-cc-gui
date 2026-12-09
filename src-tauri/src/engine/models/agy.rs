@@ -26,6 +26,7 @@ pub(super) async fn agy_catalog(bin: &str) -> super::EngineCatalog {
         models: fallback_models(),
         authoritative: false,
         remote: false,
+        sources: Default::default(),
     }
 }
 

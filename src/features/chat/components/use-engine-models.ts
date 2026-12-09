@@ -56,15 +56,69 @@ function configuredModel(
   return raw ? providerModel(engineId as EngineId, raw).trim() : "";
 }
 
+/** Codex channel rows keep their stable channel id and full model slug on
+ *  either side of this separator (a control char model names cannot hold). */
+export const CHANNEL_MODEL_SEPARATOR = "\u001f";
+
+const modelSlug = (id: string): string => {
+  const at = id.indexOf(CHANNEL_MODEL_SEPARATOR);
+  return at >= 0 ? id.slice(at + 1) : id;
+};
+
 /** Catalog ids can be `provider/model` composites (DSH's session/modelCatalog
  *  flattens to them) while the channel's configured model is stored bare —
  *  the same model then listed twice: once raw, once catalogued. Resolve a
  *  bare id to its unique composite catalog entry so the two collapse into
- *  one row. */
-function resolveCompositeId(id: string, catalogIds: string[]): string {
-  if (!id || id.includes("/")) return id;
-  const matches = catalogIds.filter((cid) => cid.endsWith(`/${id}`));
-  return matches.length === 1 ? matches[0] : id;
+ *  one row. Codex channel rows additionally use their `sources` mapping so a
+ *  channel-configured bare slug lands in that channel's row, and a selection
+ *  saved as `<channel>/<slug>` keeps pointing at the same channel. */
+function resolveCompositeId(
+  id: string,
+  catalog: EngineCatalog["models"],
+  sources: Record<string, string> = {},
+): string {
+  if (!id) return id;
+  if (catalog.some((model) => model.id === id)) return id;
+  if (id.includes("/")) {
+    const slash = id.indexOf("/");
+    const channel = id.slice(0, slash);
+    const slug = id.slice(slash + 1);
+    const legacy = catalog.find(
+      (model) => sources[model.id] === channel && modelSlug(model.id) === slug,
+    );
+    if (legacy) return legacy.id;
+  }
+  const channelMatches = catalog.filter(
+    (model) => sources[model.id] !== undefined && modelSlug(model.id) === id,
+  );
+  if (channelMatches.length === 1) return channelMatches[0].id;
+  // DSH/other engines flatten to `provider/model` without a sources map.
+  const matches = catalog.filter((model) => model.id.endsWith(`/${id}`));
+  return matches.length === 1 ? matches[0].id : id;
+}
+
+/** Live channel names keyed by stable id. Duplicate names get a short id
+ *  suffix so two same-named channels stay distinguishable in the menu. */
+function channelLabelMap(
+  engineId: string,
+  cliConfig: CliConfig | null,
+): Map<string, string> {
+  const entries = providerEntries(
+    engineId as EngineId,
+    cliConfig?.[engineId as EngineId],
+  );
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    counts.set(entry.name, (counts.get(entry.name) ?? 0) + 1);
+  }
+  return new Map(
+    entries.map((entry) => [
+      entry.id,
+      (counts.get(entry.name) ?? 0) > 1
+        ? `${entry.name} (${entry.id.slice(0, 6)})`
+        : entry.name,
+    ]),
+  );
 }
 
 export function useEngineModels(
@@ -228,17 +282,38 @@ export function useEngineModels(
     const result: Record<string, ModelOption[]> = {};
     for (const engine of engines) {
       const catalog = catalogs[engine.id]?.models ?? [];
-      const catalogIds = catalog.map((m) => m.id);
+      const sources = catalogs[engine.id]?.sources ?? {};
       const configured = resolveCompositeId(
         configuredModel(engine.id, cliConfig, providers[engine.id]),
-        catalogIds,
+        catalog,
+        sources,
       );
       const families = providerFamilyModels(
         engine.id,
         channelRaw(engine.id, cliConfig, providers[engine.id]),
       );
       const providerModels = configured ? [configured] : [];
-      const current = resolveCompositeId(models[engine.id]?.trim() ?? "", catalogIds);
+      const rawCurrent = models[engine.id]?.trim() ?? "";
+      const current = (customModels[engine.id] ?? []).includes(rawCurrent)
+        ? rawCurrent
+        : resolveCompositeId(rawCurrent, catalog, sources);
+      const sessionChannel =
+        engine.id === "codex"
+          ? providers[engine.id] && !isPseudoProvider(providers[engine.id])
+            ? providers[engine.id]
+            : PSEUDO_LOCAL
+          : undefined;
+      const channelFor = (id: string): string | undefined => {
+        if (sources[id]) return sources[id];
+        if (engine.id !== "codex") return undefined;
+        // Native CLI rows stay with the official configuration even while a
+        // relay channel is current; configured/custom rows follow the
+        // session channel they would actually run on.
+        return catalog.find((model) => model.id === id)?.provider === "codex"
+          ? PSEUDO_LOCAL
+          : sessionChannel;
+      };
+      const channelLabels = channelLabelMap(engine.id, cliConfig);
       // Remote workspace (WSL distro): local channel/custom models cannot
       // run there — the distro CLI's own list is the entire menu.
       if (catalogs[engine.id]?.remote) {
@@ -270,6 +345,11 @@ export function useEngineModels(
         // has to name it; without this the list kept showing the official
         // mapping after a channel switch.
         const mapped = families[m];
+        const channel = channelFor(m);
+        const relayLabel =
+          channel && channel !== PSEUDO_LOCAL
+            ? channelLabels.get(channel) ?? entry?.provider ?? channel
+            : undefined;
         return {
           id: m,
           label: mapped ?? (entry?.name || m),
@@ -280,9 +360,13 @@ export function useEngineModels(
                 family: m.charAt(0).toUpperCase() + m.slice(1),
               })
             : entry?.description ?? undefined,
-          // Channel/override ids keep the "provider/model" shape, so the
-          // prefix stands in when the catalog doesn't name the provider.
-          provider: entry?.provider ?? (m.includes("/") ? m.slice(0, m.indexOf("/")) : undefined),
+          // Channel rows title their section with the live channel name;
+          // other engines keep the catalog/prefix fallback.
+          provider:
+            relayLabel ??
+            entry?.provider ??
+            (m.includes("/") ? m.slice(0, m.indexOf("/")) : undefined),
+          channel,
         };
       });
     }
@@ -295,8 +379,14 @@ export function useEngineModels(
     for (const engine of engines) {
       // Pin/invalidation follows the engine default, not the session channel —
       // opening a session on another channel must not rewrite defaultModels.
-      const configured = configuredModel(engine.id, cliConfig);
-      const ids = new Set((catalogs[engine.id]?.models ?? []).map((m) => m.id));
+      const catalog = catalogs[engine.id]?.models ?? [];
+      const sources = catalogs[engine.id]?.sources ?? {};
+      const configured = resolveCompositeId(
+        configuredModel(engine.id, cliConfig),
+        catalog,
+        sources,
+      );
+      const ids = new Set(catalog.map((m) => m.id));
       // Remote workspace: only the distro CLI's list is selectable — no
       // local channel/custom ids. Custom ids stay selectable past the
       // authoritative-catalog reset on local workspaces only.
@@ -341,19 +431,36 @@ export function useEngineModels(
       // 永不触发 pin;用户在远端的模型选择走引擎端 resume,不落地。
       if (catalogs[engine.id]?.remote === true) continue;
       const stored = models[engine.id]?.trim();
-      const fallback =
+      const catalog = catalogs[engine.id];
+      const catalogModels = catalog?.models ?? [];
+      const sources = catalog?.sources ?? {};
+      const resolvedStored =
+        engine.id === "codex" &&
+        !(customModels[engine.id] ?? []).includes(stored ?? "")
+          ? resolveCompositeId(stored ?? "", catalogModels, sources)
+          : (stored ?? "");
+      const fallback = resolveCompositeId(
         configuredModel(engine.id, cliConfig) ||
-        catalogs[engine.id]?.models[0]?.id ||
-        customModels[engine.id]?.[0];
+          catalog?.models[0]?.id ||
+          customModels[engine.id]?.[0] ||
+          "",
+        catalogModels,
+        sources,
+      );
       if (!fallback) continue;
       if (!stored) {
         updates[engine.id] = fallback;
         continue;
       }
-      const catalog = catalogs[engine.id];
+      if (resolvedStored !== stored) {
+        // Migrate a saved first-iteration `<channel>/<slug>` pick to the
+        // explicit channel-scoped id instead of resetting it.
+        updates[engine.id] = resolvedStored;
+        continue;
+      }
       if (
         catalog?.authoritative &&
-        catalog.models.length > 0 &&
+        catalogModels.length > 0 &&
         !knownIdsByEngine[engine.id]?.has(stored)
       ) {
         updates[engine.id] = fallback;
