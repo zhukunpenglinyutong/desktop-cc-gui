@@ -274,7 +274,8 @@ export function useChatSidebar({
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces();
-      const session = sessionById.get(id) ?? sessionFromThreadId(id);
+      const session = sessionById.get(id) ?? sessionFromThreadId(id) ??
+        useChatStore.getState().pendingPlanReviewsByKey[id]?.[0];
       if (!session) return;
       if (session.sessionId === null) {
         focusTab(session.engine, null, session.workspacePath);

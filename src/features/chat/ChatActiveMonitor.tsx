@@ -30,6 +30,7 @@ export function ChatActiveMonitor({
   const metadata = useChatStore(useShallow((s) => ({
     sessions: s.sessions,
     openTabs: s.openTabs,
+    pendingPlanReviewsByKey: s.pendingPlanReviewsByKey,
     retryingByKey: s.retryingByKey,
   })));
   const items = useMemo(() => deriveActiveMonitorItems(metadata, statuses), [metadata, statuses]);

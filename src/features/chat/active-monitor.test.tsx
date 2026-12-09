@@ -12,8 +12,9 @@ import * as centerSurfaces from "./center-surfaces";
 import { installSplitSync, paneIdForSession, useSplitStore } from "./split/store";
 import { findPane, makeBranch, makePane } from "./split/tree";
 import { sessionKey, useChatStore } from "./store";
+import { handleEngineEvents } from "./store/engine-events";
 import type { ActiveSession } from "./store/persistence";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, runRouting } from "./store/stream";
 import { useChatSidebar } from "./use-chat-sidebar";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -26,7 +27,7 @@ const review: SessionMeta = {
   filePath: "", fileMtimeMs: 0, fileSize: 0, title: "Original title", preview: "",
   createdAt: null, updatedAt: null, messageCount: 1, pinned: false, customTitle: "Check API",
 };
-const grant: Message = { seq: 1, role: "grant", text: "", ts: null, grant: { status: "pending" } };
+const grant: Message = { seq: 1, role: "grant", text: "", ts: null, path: "/outside/file", grant: { status: "pending" } };
 const workspaces: Workspace[] = [foreground.workspacePath, review.workspacePath, pending.workspacePath].map((path, index) => ({
   id: String(index), path, name: `Workspace ${index}`, lastOpenedAt: null, sortOrder: index, groupId: null,
 }));
@@ -96,6 +97,7 @@ describe("sidebar active monitor", () => {
       streamingByKey: {},
       retryingByKey: {},
       bySession: {},
+      pendingPlanReviewsByKey: {},
     });
     container = document.createElement("div");
     document.body.append(container);
@@ -149,6 +151,49 @@ describe("sidebar active monitor", () => {
     await act(async () => useChatStore.setState({ streamingByKey: {} }));
 
     expect(monitor()).toBeNull();
+  });
+
+  it("renders OMP ACP permissions as approvals and ordinary OMP questions as answers", async () => {
+    useChatStore.setState({
+      sessions: [
+        { ...review, engine: "omp", sessionId: "omp-permission", customTitle: "OMP permission" },
+        { ...review, engine: "omp", sessionId: "omp-question", customTitle: "OMP question" },
+      ],
+    });
+    await render();
+
+    await act(async () => handleEngineEvents([
+      {
+        engine: "omp", sessionId: "omp-permission", runId: "omp-permission-run", seq: 1, kind: "question",
+        data: {
+          requestId: "omp-acp-perm-1-7",
+          toolUseId: "tool-1",
+          input: {
+            questions: [{ question: "Edit file?", header: "OMP", multiSelect: false, options: [{ label: "Allow" }, { label: "Reject" }] }],
+            ompAcpPermission: {
+              rpcId: 7, daemonId: 1,
+              options: { Allow: "allow", Reject: "reject" },
+              kinds: { Allow: "allow_once", Reject: "reject_once" },
+            },
+          },
+        },
+      },
+      {
+        engine: "omp", sessionId: "omp-question", runId: "omp-question-run", seq: 1, kind: "question",
+        data: { requestId: "ask-1", input: { questions: [{ question: "Which file?", options: [{ label: "README" }] }] } },
+      },
+    ], {
+      set: useChatStore.setState,
+      get: useChatStore.getState,
+      drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(),
+      upsertSessionMeta: vi.fn(),
+    }));
+
+    expect(row("OMP permission").textContent).toContain("Awaiting approval");
+    expect(row("OMP question").textContent).toContain("Awaiting answer");
+    runRouting.delete("omp-permission-run");
+    runRouting.delete("omp-question-run");
   });
 
   it("renders the monitor before workspaces, with a count, statuses and collapse control", async () => {

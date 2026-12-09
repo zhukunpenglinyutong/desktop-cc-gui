@@ -26,6 +26,7 @@ import { sessionSelection } from "./selection";
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
 import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
+import { movePendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -522,6 +523,7 @@ export function createTabActions(
           bySession,
           drafts,
           ...attachments,
+          pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, oldKey, newKey),
           streamingByKey: moveStreamingFlag(s.streamingByKey, oldKey, newKey),
           pendingRuntimeSwitch: {
             sourceEngine: active.engine,

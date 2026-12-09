@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Message, PlanReview, SessionMeta } from "@/lib/ipc";
 import { deriveActiveMonitorItems, selectActiveMonitorStatuses } from "./active-monitor";
+import { updatePendingPlanReviews } from "./store/plan-review";
 import { EMPTY_SESSION } from "./store/stream";
 
 function session(sessionId: string, title: string, workspacePath = "/work/app"): SessionMeta {
@@ -12,7 +13,7 @@ function session(sessionId: string, title: string, workspacePath = "/work/app"):
 }
 
 function grant(status: NonNullable<Message["grant"]>["status"]): Message {
-  return { role: "grant", text: "", seq: 1, ts: null, grant: { status } };
+  return { role: "grant", text: "", seq: 1, ts: null, path: "/work/outside", grant: { status } };
 }
 
 function question(status: NonNullable<Message["question"]>["status"]): Message {
@@ -25,19 +26,13 @@ function question(status: NonNullable<Message["question"]>["status"]): Message {
   };
 }
 
-function plan(status: PlanReview["status"]): Message {
+function plan(status: PlanReview["status"]): PlanReview {
   return {
-    role: "plan_review",
-    text: "",
-    seq: 1,
-    ts: null,
-    planReview: {
-      planId: "plan", revision: 2, status,
-      engine: "codex", sessionId: "plan", workspacePath: "/work/app", runId: null,
-      title: "", content: "", contentHash: "", complete: true, reviewKind: "next_turn",
-      nativePlanId: null, execPermission: "", execution: "not_started",
-      decisionIntentAt: null, appliedAt: null, createdAt: 1, updatedAt: 1, supersededBy: null,
-    },
+    planId: "plan", revision: 2, status,
+    engine: "codex", sessionId: "plan", workspacePath: "/work/app", runId: null,
+    title: "", content: "", contentHash: "", complete: true, reviewKind: "next_turn",
+    nativePlanId: null, execPermission: "", execution: "not_started",
+    decisionIntentAt: null, appliedAt: null, createdAt: 1, updatedAt: 1, supersededBy: null,
   };
 }
 
@@ -47,14 +42,15 @@ describe("active monitor rows", () => {
       bySession: {
         "codex/idle": {
           ...EMPTY_SESSION,
-          messages: [grant("declined"), grant("granted"), question("answered"), question("cancelled"), plan("approved")],
+          messages: [grant("declined"), grant("granted"), question("answered"), question("cancelled")],
         },
       },
+      pendingPlanReviewsByKey: updatePendingPlanReviews({}, "codex/idle", [plan("approved")], null),
       streamingByKey: {},
     });
     expect(statuses).toEqual({});
     expect(deriveActiveMonitorItems({
-      sessions: [session("idle", "Idle")], openTabs: [], retryingByKey: {},
+      sessions: [session("idle", "Idle")], openTabs: [], pendingPlanReviewsByKey: {}, retryingByKey: {},
     }, statuses)).toEqual([]);
   });
 
@@ -71,9 +67,9 @@ describe("active monitor rows", () => {
       bySession: {
         "codex/grant": { ...EMPTY_SESSION, messages: [grant("pending")] },
         "codex/ask": { ...EMPTY_SESSION, streaming: true, messages: [question("pending")] },
-        "codex/plan": { ...EMPTY_SESSION, messages: [plan("awaiting_review")] },
         "codex/streamer": { ...EMPTY_SESSION, streaming: true },
       },
+      pendingPlanReviewsByKey: { "codex/plan": [plan("awaiting_review")] },
       streamingByKey: { "codex/runner": true, "codex/grant": true },
     });
     const items = deriveActiveMonitorItems({
@@ -83,6 +79,7 @@ describe("active monitor rows", () => {
         sessionId: needingGrant.sessionId,
         workspacePath: needingGrant.workspacePath,
       }],
+      pendingPlanReviewsByKey: {},
       retryingByKey: { "codex/runner": true },
     }, statuses);
     expect(items.map(({ key, status }) => [key, status])).toEqual([
@@ -97,25 +94,19 @@ describe("active monitor rows", () => {
   });
 
   it("matches the plan dock when a deferred review is reopened or submitted", () => {
-    const state = {
-      ...EMPTY_SESSION,
-      messages: [plan("deferred")],
-    };
-    function status(planReviewResume: string | null) {
-      return selectActiveMonitorStatuses({
-        bySession: { "codex/plan": { ...state, planReviewResume } },
-        streamingByKey: {},
-      })["codex/plan"];
+    const key = "codex/plan";
+    let pendingPlanReviewsByKey = {};
+    function status(record: PlanReview, resume: string | null = null) {
+      pendingPlanReviewsByKey = updatePendingPlanReviews(pendingPlanReviewsByKey, key, [record], resume);
+      return selectActiveMonitorStatuses({ bySession: {}, pendingPlanReviewsByKey, streamingByKey: {} })[key];
     }
 
-    expect(status(null)).toBeUndefined();
-    expect(status("plan:1")).toBeUndefined();
-    expect(status("plan:2")).toBe("plan");
-    expect(status(null)).toBeUndefined();
-    expect(selectActiveMonitorStatuses({
-      bySession: { "codex/plan": { ...state, messages: [plan("submitting")] } },
-      streamingByKey: {},
-    })["codex/plan"]).toBe("plan");
+    const deferred = plan("deferred");
+    expect(status(deferred)).toBeUndefined();
+    expect(status(deferred, "plan:1")).toBeUndefined();
+    expect(status(deferred, "plan:2")).toBe("plan");
+    expect(status(plan("submitting"))).toBe("plan");
+    expect(status(deferred)).toBeUndefined();
   });
 
   it("labels interactive permission prompts as approvals and prioritizes the plan dock", () => {
@@ -125,8 +116,9 @@ describe("active monitor rows", () => {
     expect(selectActiveMonitorStatuses({
       bySession: {
         "codex/permission": { ...EMPTY_SESSION, messages },
-        "codex/plan": { ...EMPTY_SESSION, messages: [...messages, plan("awaiting_review")] },
+        "codex/plan": { ...EMPTY_SESSION, messages },
       },
+      pendingPlanReviewsByKey: { "codex/plan": [plan("awaiting_review")] },
       streamingByKey: {},
     })).toEqual({ "codex/permission": "permission", "codex/plan": "plan" });
   });
@@ -137,6 +129,7 @@ describe("active monitor rows", () => {
     const items = deriveActiveMonitorItems({
       sessions: [],
       openTabs: [{ engine: "codex", sessionId: "native", workspacePath: "/work/other" }],
+      pendingPlanReviewsByKey: {},
       retryingByKey: {},
     }, { [draftKey]: "question", "codex/native": "running" });
     expect(items).toMatchObject([

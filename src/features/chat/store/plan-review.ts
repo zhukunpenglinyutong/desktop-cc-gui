@@ -5,6 +5,8 @@ import type {
 } from "@/lib/ipc";
 import type { ChatStore } from "./types";
 
+type PendingPlanReviews = ChatStore["pendingPlanReviewsByKey"];
+
 /**
  * Plan preview & approval cards (P2 unified UI): the backend emits typed
  * plan events (plan_draft / plan_review / plan_review_settled) and owns the
@@ -224,26 +226,6 @@ export function applyPlanReview(
   ];
 }
 
-/** Apply a settled transition (plan_review_settled). Unknown identities are
- *  ignored: the card may belong to a session this window never rendered. */
-export function applyPlanSettled(
-  messages: Message[],
-  planId: string,
-  revision: number,
-  status: PlanReviewStatus,
-): Message[] | null {
-  const idx = findPlanMessage(messages, planId, revision);
-  if (idx < 0) return null;
-  const cur = messages[idx].planReview!;
-  if (cur.status === status) return null;
-  const next = messages.slice();
-  next[idx] = {
-    ...messages[idx],
-    planReview: { ...cur, status },
-  };
-  return next;
-}
-
 /** Merge persisted plan records into a restored session's message list
  *  (history first-page load). One row per planId+revision; rows a live
  *  event already rendered win by identity. Records are merged oldest
@@ -270,6 +252,55 @@ export function mergePlanReviewHistory(
   return changed ? next : null;
 }
 
+export function planReviewsIn(messages: Message[]): PlanReview[] {
+  return messages.flatMap((message) => message.planReview ? [message.planReview] : []);
+}
+
+/** Project plan transitions onto the sidebar, even when the timeline has
+ *  been evicted. Keep only the current pending revision of each plan. */
+export function updatePendingPlanReviews(
+  index: PendingPlanReviews,
+  key: string,
+  records: readonly PlanReview[],
+  resume: string | null,
+): PendingPlanReviews {
+  const previous = index[key] ?? [];
+  const pending = new Map(previous.map((record) => [record.planId, record]));
+  for (const record of records) {
+    const current = pending.get(record.planId);
+    if (current && current.revision > record.revision) continue;
+    if (isPlanReviewPending(record, resume)) pending.set(record.planId, record);
+    else pending.delete(record.planId);
+  }
+  const next = [...pending.values()];
+  if (next.length === previous.length && next.every((record, i) => record === previous[i])) return index;
+  if (next.length) return { ...index, [key]: next };
+  return withoutPendingPlanReviews(index, [key]);
+}
+
+export function withoutPendingPlanReviews(index: PendingPlanReviews, keys: Iterable<string>): PendingPlanReviews {
+  let next = index;
+  for (const key of keys) {
+    if (!next[key]) continue;
+    if (next === index) next = { ...index };
+    delete next[key];
+  }
+  return next;
+}
+
+export function movePendingPlanReviews(index: PendingPlanReviews, from: string, to: string): PendingPlanReviews {
+  if (from === to || !index[from]) return index;
+  const { [from]: moved, ...rest } = index;
+  const target = rest[to] ?? [];
+  return {
+    ...rest,
+    [to]: [
+      ...target.filter((record) => !moved.some((item) => item.planId === record.planId && item.revision > record.revision)),
+      ...moved.filter((record) => !target.some((item) => item.planId === record.planId && item.revision >= record.revision)),
+    ],
+  };
+}
+
 /** Patch one plan card by identity; shared by the settled handler and the
  *  respond action (optimistic submitting / backend-truth replacement). */
 export function patchPlanReview(
@@ -278,19 +309,32 @@ export function patchPlanReview(
   planId: string,
   revision: number,
   patch: (record: PlanReview) => PlanReview,
+  closeResume = false,
 ) {
   set((s) => {
     const cur = s.bySession[key];
-    if (!cur) return {};
-    let changed = false;
-    const messages = cur.messages.map((m) => {
-      if (m.planReview?.planId !== planId || m.planReview.revision !== revision) {
-        return m;
-      }
-      changed = true;
-      return { ...m, planReview: patch(m.planReview) };
-    });
-    if (!changed) return {};
-    return { bySession: { ...s.bySession, [key]: { ...cur, messages } } };
+    const idx = cur ? findPlanMessage(cur.messages, planId, revision) : -1;
+    const record = cur?.messages[idx]?.planReview ?? s.pendingPlanReviewsByKey[key]?.find(
+      (item) => item.planId === planId && item.revision === revision,
+    );
+    if (!record) return {};
+    const replacement = patch(record);
+    const resume = cur?.planReviewResume ?? null;
+    const planReviewResume = closeResume && resume === `${planId}:${revision}` ? null : resume;
+    if (record === replacement && resume === planReviewResume) return {};
+    const pendingPlanReviewsByKey = updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, [replacement], planReviewResume);
+    if (!cur) return { pendingPlanReviewsByKey };
+    let messages = cur.messages;
+    if (idx >= 0 && record !== replacement) {
+      messages = messages.slice();
+      messages[idx] = { ...messages[idx], planReview: replacement };
+    } else if (idx < 0) {
+      // Live decisions take precedence over a reopened tab's in-flight history read.
+      messages = applyPlanReview(messages, replacement) ?? messages;
+    }
+    return {
+      bySession: { ...s.bySession, [key]: { ...cur, messages, planReviewResume } },
+      pendingPlanReviewsByKey,
+    };
   });
 }
