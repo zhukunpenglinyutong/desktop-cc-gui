@@ -631,6 +631,11 @@ fn prepare_launch(
         .filter(|m| !m.trim().is_empty());
     let model = if engine == "claude" {
         claude_channel::resolve_model(model.as_deref(), provider.as_ref(), &channel_env)
+    } else if engine == "codex" {
+        // Codex picker ids name their channel (`<channel id>/<slug>`) so two
+        // relays serving the same slug stay apart; the CLI flag wants the
+        // bare slug.
+        model.map(|model| models::strip_codex_channel_prefix(&model))
     } else {
         model
     };

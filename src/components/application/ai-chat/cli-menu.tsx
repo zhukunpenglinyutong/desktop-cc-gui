@@ -553,6 +553,20 @@ export function CliMenu({
   // engine still switches the active CLI; the flyout stays on that engine.
   const pickModel = (engine: string, id: string) => {
     onModelChange(engine, id);
+    // Codex channel groups carry `<channel id>/<slug>` ids. Picking a model
+    // from another group must move the channel too, or the stripped slug
+    // would be sent to whichever endpoint happens to be current.
+    if (engine === "codex") {
+      const slash = id.indexOf("/");
+      const prefix = slash > 0 ? id.slice(0, slash) : "";
+      if (
+        prefix &&
+        prefix !== selectedChannels?.[engine] &&
+        channelsByEngine?.[engine]?.some((channel) => channel.id === prefix)
+      ) {
+        onChannelChange?.(engine, prefix);
+      }
+    }
     const target = options.find((o) => o.id === engine);
     if (engine !== value && target && !target.disabled) onChange(engine);
     if (!isMobile) setOpenEngine(engine);
