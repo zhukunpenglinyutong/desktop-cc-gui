@@ -1,4 +1,21 @@
+use std::collections::BTreeMap;
+
 use super::{run_probe, EngineModel};
+
+/// Separates the stable channel id from the model slug in a picker id.
+/// Control characters cannot appear in model names, so unlike a `/` prefix
+/// this never truncates a legitimate `openai/gpt-5` slug when a channel is
+/// also called `openai`.
+pub(super) const CHANNEL_ID_SEPARATOR: char = '\u{1f}';
+
+fn channel_model_id(provider_id: &str, slug: &str) -> String {
+    format!("{provider_id}{CHANNEL_ID_SEPARATOR}{slug}")
+}
+
+fn split_channel_model_id(id: &str) -> Option<(&str, &str)> {
+    id.split_once(CHANNEL_ID_SEPARATOR)
+        .filter(|(channel, slug)| !channel.is_empty() && !slug.is_empty())
+}
 
 /// One row of a Codex model catalog. Both sources share this shape:
 /// `codex debug models` output and the `model_catalog_json` files it reads.
@@ -82,13 +99,13 @@ fn parse_codex_config_model(content: &str) -> Option<EngineModel> {
 /// picker could not say which endpoint a model belongs to.
 #[derive(Debug, Default)]
 pub(super) struct ChannelCatalog {
-    /// Rows tagged with the channel name and a `<provider id>/<slug>` id.
+    /// Rows tagged with the channel name and a channel-scoped picker id.
     pub models: Vec<EngineModel>,
     /// The current channel's configured model, leading its own group.
     pub default: Option<EngineModel>,
-    /// Slugs the channels already serve, so the native catalog can skip the
-    /// bare duplicates it would otherwise add next to them.
-    pub covered: std::collections::HashSet<String>,
+    /// Picker id -> stable channel id. Every channel row keeps its channel
+    /// explicitly here; launch-time resolution never guesses from `/`.
+    pub sources: BTreeMap<String, String>,
 }
 
 pub(super) fn channel_catalogs() -> ChannelCatalog {
@@ -139,25 +156,18 @@ pub(super) fn channel_catalogs() -> ChannelCatalog {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| parse_catalog_rows(&text).ok())
             .unwrap_or_default();
-        for row in &rows {
-            result.covered.insert(row.slug.clone());
-        }
-        let models = build_channel_models(provider_id, &label, rows, configured);
+        let (models, sources) =
+            build_channel_models(provider_id, &label, rows, configured);
         if models.is_empty() {
             continue;
         }
         if section.current.as_deref() == Some(provider_id.as_str()) {
             result.default = models.first().cloned();
         }
+        result.sources.extend(sources);
         result.models.extend(models);
     }
     result
-}
-
-/// `<provider id>/<catalog slug>` selector id. The channel id prefix is what
-/// keeps two channels that serve the same slug apart in the picker.
-fn channel_model_id(provider_id: &str, slug: &str) -> String {
-    format!("{provider_id}/{slug}")
 }
 
 fn build_channel_models(
@@ -165,19 +175,24 @@ fn build_channel_models(
     label: &str,
     rows: Vec<CatalogRow>,
     configured: Option<&str>,
-) -> Vec<EngineModel> {
+) -> (Vec<EngineModel>, BTreeMap<String, String>) {
+    let mut sources = BTreeMap::new();
     let mut models: Vec<EngineModel> = rows
         .into_iter()
-        .map(|row| EngineModel {
-            id: channel_model_id(provider_id, &row.slug),
-            name: row.name,
-            description: row.description,
-            provider: label.to_string(),
-            context_window: row.context_window,
+        .map(|row| {
+            let id = channel_model_id(provider_id, &row.slug);
+            sources.insert(id.clone(), provider_id.to_string());
+            EngineModel {
+                id,
+                name: row.name,
+                description: row.description,
+                provider: label.to_string(),
+                context_window: row.context_window,
+            }
         })
         .collect();
     let Some(configured) = configured.map(str::trim).filter(|model| !model.is_empty()) else {
-        return models;
+        return (models, sources);
     };
     let target = channel_model_id(provider_id, configured);
     match models.iter().position(|model| model.id == target) {
@@ -186,46 +201,107 @@ fn build_channel_models(
             let entry = models.remove(index);
             models.insert(0, entry);
         }
-        None => models.insert(
-            0,
-            EngineModel {
-                id: target,
-                name: Some(configured.to_string()),
-                description: None,
-                provider: label.to_string(),
-                context_window: None,
-            },
-        ),
+        None => {
+            sources.insert(target.clone(), provider_id.to_string());
+            models.insert(
+                0,
+                EngineModel {
+                    id: target,
+                    name: Some(configured.to_string()),
+                    description: None,
+                    provider: label.to_string(),
+                    context_window: None,
+                },
+            );
+        }
     }
-    models
+    (models, sources)
 }
 
-/// Picker ids carry the channel id as a prefix; the CLI's model flag wants
-/// the bare slug. Only known channel ids are stripped, so an id that really
-/// contains "/" (OpenRouter-style relays) passes through untouched.
-pub(crate) fn strip_channel_prefix(model: &str) -> String {
-    let Ok(config) = crate::config::read_config() else {
-        return model.to_string();
-    };
-    let Some(section) = config.section("codex") else {
-        return model.to_string();
-    };
-    let ids: Vec<&str> = section.providers.keys().map(String::as_str).collect();
-    strip_prefix_for_ids(model, &ids)
+/// A picker id resolved back to the channel that must serve the request and
+/// the exact model slug the CLI flag needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChannelSelection {
+    pub channel: Option<String>,
+    pub model: String,
 }
 
-fn strip_prefix_for_ids(model: &str, ids: &[&str]) -> String {
-    for id in ids {
+fn resolve_selection_in(
+    catalog: &ChannelCatalog,
+    model: &str,
+    effective_provider: Option<&str>,
+) -> ChannelSelection {
+    if let Some(channel) = catalog.sources.get(model) {
+        let slug = split_channel_model_id(model)
+            .map(|(_, slug)| slug.to_string())
+            .unwrap_or_else(|| model.to_string());
+        return ChannelSelection {
+            channel: Some(channel.clone()),
+            model: slug,
+        };
+    }
+    // Selections saved before channel ids were carried separately used
+    // `<channel>/<slug>`. Honor them only for that same channel and only for
+    // a slug it actually serves, so a native `openai/gpt-5` model is not
+    // truncated merely because a channel happens to be called `openai`.
+    if let Some(provider) = effective_provider {
         if let Some(rest) = model
-            .strip_prefix(id)
+            .strip_prefix(provider)
             .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|rest| !rest.is_empty())
         {
-            if !rest.is_empty() {
-                return rest.to_string();
+            if catalog
+                .sources
+                .contains_key(&channel_model_id(provider, rest))
+            {
+                return ChannelSelection {
+                    channel: Some(provider.to_string()),
+                    model: rest.to_string(),
+                };
             }
         }
     }
-    model.to_string()
+    ChannelSelection {
+        channel: None,
+        model: model.to_string(),
+    }
+}
+
+/// The model flag value for a send, rejecting a picker id whose channel does
+/// not match the channel this launch would actually use.
+pub(crate) fn resolve_launch_model(
+    model: &str,
+    effective_provider: Option<&str>,
+) -> Result<String, String> {
+    resolve_launch_model_in(
+        &channel_catalogs(),
+        model,
+        effective_provider,
+    )
+}
+
+fn resolve_launch_model_in(
+    catalog: &ChannelCatalog,
+    model: &str,
+    effective_provider: Option<&str>,
+) -> Result<String, String> {
+    let selection = resolve_selection_in(catalog, model, effective_provider);
+    if selection.channel.is_none() {
+        if let Some((channel, _)) = split_channel_model_id(model) {
+            return Err(format!(
+                "model {model} belongs to channel {channel}, which is not configured"
+            ));
+        }
+    }
+    if let Some(channel) = selection.channel.as_deref() {
+        if effective_provider != Some(channel) {
+            let used = effective_provider.unwrap_or("official config");
+            return Err(format!(
+                "model {model} belongs to channel {channel}, but this request would use {used}"
+            ));
+        }
+    }
+    Ok(selection.model)
 }
 
 /// `codex debug models` -> {"models":[{slug,display_name,visibility,
@@ -291,13 +367,15 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let models = build_channel_models("chan-1", "DeepSeek from Lab", rows, Some("beta"));
+        let (models, sources) =
+            build_channel_models("chan-1", "DeepSeek from Lab", rows, Some("beta"));
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "chan-1/beta");
+        assert_eq!(models[0].id, channel_model_id("chan-1", "beta"));
         assert_eq!(models[0].name.as_deref(), Some("Beta"));
         assert_eq!(models[0].provider, "DeepSeek from Lab");
-        assert_eq!(models[1].id, "chan-1/alpha");
+        assert_eq!(models[1].id, channel_model_id("chan-1", "alpha"));
         assert_eq!(models[1].context_window, Some(1000));
+        assert_eq!(sources.get(&models[0].id).map(String::as_str), Some("chan-1"));
     }
 
     #[test]
@@ -306,29 +384,79 @@ mod tests {
             r#"{"models":[{"slug":"alpha","display_name":"Alpha","visibility":"list"}]}"#,
         )
         .unwrap();
-        let models = build_channel_models("chan-1", "Relay", rows, Some("gamma"));
-        assert_eq!(models[0].id, "chan-1/gamma");
+        let (models, sources) = build_channel_models("chan-1", "Relay", rows, Some("gamma"));
+        assert_eq!(models[0].id, channel_model_id("chan-1", "gamma"));
         assert_eq!(models[0].name.as_deref(), Some("gamma"));
         assert_eq!(models.len(), 2);
+        assert!(sources.contains_key(&models[0].id));
     }
 
     #[test]
-    fn strip_prefix_only_matches_known_channels() {
+    fn channel_ids_keep_slash_models_and_official_rows_intact() {
+        let rows = parse_catalog_rows(
+            r#"{"models":[{"slug":"gpt-5","display_name":"GPT-5","visibility":"list"}]}"#,
+        )
+        .unwrap();
+        let (models, sources) = build_channel_models("openai", "Relay", rows, None);
+        let mut catalog = ChannelCatalog {
+            models,
+            default: None,
+            sources,
+        };
         assert_eq!(
-            strip_prefix_for_ids("e7fc2826/deepseek-flash", &["e7fc2826"]),
-            "deepseek-flash"
+            catalog.models[0].id,
+            format!("openai{CHANNEL_ID_SEPARATOR}gpt-5")
         );
+        // The native official slug literally named `openai/gpt-5` is not a
+        // channel pick: no source entry means no strip.
         assert_eq!(
-            strip_prefix_for_ids("openai/gpt-5", &["e7fc2826"]),
-            "openai/gpt-5"
+            resolve_selection_in(&catalog, "openai/gpt-5", None),
+            ChannelSelection {
+                channel: None,
+                model: "openai/gpt-5".into()
+            }
         );
+        let picker_id = catalog.models[0].id.clone();
         assert_eq!(
-            strip_prefix_for_ids("e7fc2826/", &["e7fc2826"]),
-            "e7fc2826/"
+            resolve_selection_in(&catalog, &picker_id, Some("openai")),
+            ChannelSelection {
+                channel: Some("openai".into()),
+                model: "gpt-5".into()
+            }
         );
+        // A saved first-iteration id still resolves for the same channel.
         assert_eq!(
-            strip_prefix_for_ids("deepseek-flash", &["e7fc2826"]),
-            "deepseek-flash"
+            resolve_selection_in(&catalog, "openai/gpt-5", Some("openai")),
+            ChannelSelection {
+                channel: Some("openai".into()),
+                model: "gpt-5".into()
+            }
         );
+        catalog.default = Some(catalog.models[0].clone());
+        assert_eq!(catalog.default.as_ref().map(|m| m.id.as_str()), Some(picker_id.as_str()));
+    }
+
+    #[test]
+    fn launch_model_rejects_a_channel_mismatch() {
+        let rows = parse_catalog_rows(
+            r#"{"models":[{"slug":"flash","display_name":"Flash","visibility":"list"}]}"#,
+        )
+        .unwrap();
+        let (models, sources) = build_channel_models("chan-b", "B", rows, None);
+        let catalog = ChannelCatalog {
+            models,
+            default: None,
+            sources,
+        };
+        let picker_id = catalog.models[0].id.clone();
+        let selection = resolve_selection_in(&catalog, &picker_id, Some("chan-a"));
+        assert_eq!(selection.channel.as_deref(), Some("chan-b"));
+        assert_eq!(selection.model, "flash");
+        assert_eq!(
+            resolve_launch_model_in(&catalog, &picker_id, Some("chan-b")).unwrap(),
+            "flash"
+        );
+        assert!(resolve_launch_model_in(&catalog, &picker_id, Some("chan-a")).is_err());
+        assert!(resolve_launch_model_in(&catalog, "gone\u{1f}flash", None).is_err());
     }
 }

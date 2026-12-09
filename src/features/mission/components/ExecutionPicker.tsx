@@ -7,6 +7,7 @@ import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { cx } from "@/utils/cx";
 import { useDismissOnOutsidePress } from "@/utils/use-dismiss-on-outside-press";
 import { useChatStore } from "@/features/chat/store";
+import { PSEUDO_LOCAL } from "@/features/settings/providers";
 import { ipc, type EngineCatalog, type EngineInfo, type Workspace } from "@/lib/ipc";
 import { resolveMissionExecution, type MissionExecutionInvalidReason } from "../runtime";
 import { useMissionStore } from "../store";
@@ -311,7 +312,19 @@ function ExecutionPopover({
             className="mt-1 w-full rounded-md border border-border-button-default bg-background-primary-default px-2 py-1.5 text-body-2-regular text-text-primary outline-none focus:border-status-blue-text/60 disabled:opacity-60"
             value={effective?.model ?? ""}
             disabled={loading}
-            onChange={(event) => onApply({ model: event.target.value || null })}
+            onChange={(event) => {
+              const model = event.target.value || null;
+              if (effective?.engine === "codex" && model) {
+                // The catalogue row carries its owning channel; pin both so
+                // a later run cannot pair B's model with A's endpoint.
+                onApply({
+                  model,
+                  providerId: catalog?.sources?.[model] ?? PSEUDO_LOCAL,
+                });
+                return;
+              }
+              onApply({ model });
+            }}
           >
             <option value="">{t("mission.executionModelDefault")}</option>
             {(catalog?.models ?? []).map((model) => (

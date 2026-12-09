@@ -389,7 +389,7 @@ function ModelGroupList({
         <div key={group.key || "__flat__"} className="flex w-full flex-col">
           {group.key && (
             <span className="sticky top-0 z-10 bg-background-primary-default px-2 pt-1.5 pb-0.5 text-body-2-medium text-text-tertiary">
-              {sectionTitle(engineId, group.key, t)}
+              {sectionTitle(engineId, group.key, group.title, t)}
             </span>
           )}
           {group.rows.map((model) => (
@@ -417,10 +417,17 @@ function ModelGroupList({
   );
 }
 
-/** What a section header reads: the provider key, except CodeBuddy's
- *  enterprise section, which is titled through i18n. */
-function sectionTitle(engineId: string, key: string, t: TFunction): string {
-  return isEnterpriseGroup(engineId, key) ? t("chat.modelGroupEnterprise") : key;
+/** What a section header reads: the group's live channel/provider title,
+ *  except CodeBuddy's enterprise section, which is titled through i18n. */
+function sectionTitle(
+  engineId: string,
+  key: string,
+  title: string,
+  t: TFunction,
+): string {
+  return isEnterpriseGroup(engineId, key)
+    ? t("chat.modelGroupEnterprise")
+    : title || key;
 }
 
 /** Filters the catalog by the search query and shapes the rows for
@@ -443,7 +450,7 @@ function useOrderedModelGroups(
   const { t } = useTranslation();
   return useMemo(() => {
     const filtered = filterModels(models, query.trim().toLowerCase(), (provider) =>
-      sectionTitle(engineId, provider, t),
+      sectionTitle(engineId, provider, provider, t),
     );
     const groups = groupModelsByProvider(filtered);
     // Sectioned whenever the grouping carried keys — a single provider
@@ -458,7 +465,10 @@ function useOrderedModelGroups(
       (a, b) =>
         Number(b.id === selectedModelId) - Number(a.id === selectedModelId),
     );
-    return { groups: [{ key: "", rows: flat }], empty: flat.length === 0 };
+    return {
+      groups: [{ key: "", title: "", rows: flat }],
+      empty: flat.length === 0,
+    };
   }, [models, query, selectedModelId, engineId, t]);
 }
 
