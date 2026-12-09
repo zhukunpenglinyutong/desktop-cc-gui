@@ -1,7 +1,7 @@
 import i18n from "@/lib/i18n";
 import { errorText } from "@/lib/errors";
 import { ipc } from "@/lib/ipc";
-import { pickSavePath } from "@/lib/platform";
+import { isWeb } from "@/lib/platform";
 import {
   formatConversationMarkdown,
   markdownFilename,
@@ -16,24 +16,28 @@ const PAGE_SIZE = 100;
 const MAX_EXPORT_BYTES = 32 * 1024 * 1024;
 
 export async function exportSessionMarkdown(session: MarkdownSession): Promise<void> {
+  if (isWeb) return;
   const { t } = i18n;
+  let token: string | null = null;
   try {
     const untitled = t("chat.exportMarkdownUntitled");
-    const path = await pickSavePath(
+    const { workspacePath, engine, sessionId, remotePath } = session;
+    const remote = session.remote && remotePath ? { workspacePath, engine, sessionId, remotePath } : undefined;
+    token = await ipc.beginMarkdownExport(
       t("chat.exportMarkdown"),
       markdownFilename(markdownTitle(session, untitled), untitled),
-      [{ name: "Markdown", extensions: ["md"] }],
+      remote,
     );
-    if (!path) return;
+    if (!token) return;
 
     const encoder = new TextEncoder();
     const pages: MarkdownTurn[][] = [];
     let bodyBytes = 0;
     let before: number | null | undefined;
     for (;;) {
-      const page = await loadHistoryPage(
-        session.engine, session.sessionId, session.workspacePath, PAGE_SIZE, before, session,
-      );
+      const page = remote
+        ? await ipc.loadRemoteMarkdownPage(token, before)
+        : await loadHistoryPage(engine, sessionId, workspacePath, PAGE_SIZE, before, session);
       const turns: MarkdownTurn[] = [];
       for (const message of page.messages) {
         const turn = markdownTurn(message);
@@ -59,8 +63,13 @@ export async function exportSessionMarkdown(session: MarkdownSession): Promise<v
       images: (count) => t("chat.exportMarkdownImages", { count }),
     });
     if (encoder.encode(content).length > MAX_EXPORT_BYTES) throw new Error(t("chat.exportMarkdownTooLarge"));
-    await ipc.exportMarkdownFile(path, content);
+    await ipc.exportMarkdownFile(token, content);
+    token = null;
   } catch (error) {
     useChatStore.setState({ actionError: t("chat.exportMarkdownFailed", { error: errorText(error) }) });
+  } finally {
+    // If preparing the export failed, release its destination and snapshot.
+    // The backend also expires abandoned tokens if the window went away.
+    if (token) void ipc.discardMarkdownExport(token).catch(() => {});
   }
 }

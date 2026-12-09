@@ -184,6 +184,7 @@ async fn send(
                 "bypass"
             }
             .to_string(),
+            None,
         ),
         None,
         Some(run_id.to_string()),
@@ -439,6 +440,7 @@ async fn send_with_images(
         Some(run_id.to_string()),
         None,
         None,
+        None,
     )
     .await
     .unwrap_or_else(|error| panic!("{engine_id}: send_message failed: {error}"));
@@ -520,6 +522,7 @@ async fn kimi_explicit_k3_256k_medium_official_channel() {
         Some("auto".into()),
         Some("__local_settings_json__".into()),
         Some("run-kimi-explicit-model".into()),
+        None,
         None,
         None,
     )
@@ -626,6 +629,7 @@ async fn kimi_invalid_model_exposes_the_setup_error() {
         Some("auto".into()),
         Some("__local_settings_json__".into()),
         Some("run-kimi-invalid-model".into()),
+        None,
         None,
         None,
     )

@@ -615,13 +615,44 @@ pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), 
 }
 
 pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let owner_exec = std::fs::metadata(target)
+            .map(|meta| meta.permissions().mode() & 0o100)
+            .unwrap_or(0);
+        0o600 | owner_exec
+    };
+    atomic_replace_with_mode(target, content, #[cfg(unix)] mode)
+}
+
+pub(crate) fn atomic_replace_preserving_mode(
+    target: &std::path::Path,
+    content: &str,
+    existing: Option<&std::fs::Metadata>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        existing.map_or(0o600, |meta| meta.permissions().mode() & 0o7777)
+    };
+    #[cfg(not(unix))]
+    let _ = existing;
+    atomic_replace_with_mode(target, content, #[cfg(unix)] mode)
+}
+
+fn atomic_replace_with_mode(
+    target: &std::path::Path,
+    content: &str,
+    #[cfg(unix)] mode: u32,
+) -> Result<(), String> {
     let dir = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
     // An export filename can already use the filesystem's full component limit.
     let tmp = dir.join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = write_staged(&tmp, target, content).and_then(|()| {
+    let result = write_staged(&tmp, content, #[cfg(unix)] mode).and_then(|()| {
         std::fs::rename(&tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
     });
     if result.is_err() {
@@ -649,28 +680,29 @@ fn write_target(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
     })
 }
 
-fn write_staged(tmp: &std::path::Path, target: &std::path::Path, content: &str) -> Result<(), String> {
+fn write_staged(tmp: &std::path::Path, content: &str, #[cfg(unix)] mode: u32) -> Result<(), String> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(tmp)
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    file.write_all(content.as_bytes())
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     #[cfg(unix)]
     {
-        // Set explicitly: a mode passed to open() is narrowed by the umask.
+        // Set the final mode after writing. open() applies the umask and
+        // writing can clear special mode bits on an existing export.
         use std::os::unix::fs::PermissionsExt;
-        let owner_exec = std::fs::metadata(target)
-            .map(|meta| meta.permissions().mode() & 0o100)
-            .unwrap_or(0);
-        let mode = 0o600 | owner_exec;
         file.set_permissions(std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
     }
-    #[cfg(not(unix))]
-    let _ = target;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("write {}: {e}", tmp.display()))
+    Ok(())
 }
 
 /// One-time import of the legacy app's sidebar groups. Group definitions

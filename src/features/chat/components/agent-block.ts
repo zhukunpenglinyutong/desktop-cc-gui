@@ -15,6 +15,16 @@ const AGENT_NAME_LINE_REGEX = /^Agent Name:[ \t]*(.+)$/m;
 const AGENT_ICON_LINE_REGEX = /^Agent Icon:[ \t]*(.*)$/m;
 const BOT_ID_LINE_REGEX = /^Bot Id:[ \t]*(.*)$/m;
 
+/** The complete prefix emitted by buildBotBlock. It has its own framing even
+ * when the preceding user text ends in the middle of a Markdown fence. */
+const APPENDED_AGENT_BLOCK_PREFIX =
+  /(?:\n\n|^)## Agent Role and Instructions\n\nAgent Name: [^\n]*\n\nAgent Icon: [^\n]*\n\n/;
+
+export function stripAppendedAgentBlock(text: string): string {
+  const start = text.search(APPENDED_AGENT_BLOCK_PREFIX);
+  return start === -1 ? text : text.slice(0, start);
+}
+
 export interface StrippedAgentBlock {
   /** Message text with the agent block removed (trimmed of trailing space). */
   text: string;

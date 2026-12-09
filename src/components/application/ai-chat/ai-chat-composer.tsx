@@ -52,7 +52,7 @@ import {
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
 import { caretAfterPasteEdit, savePastedTextForDraft } from "@/features/chat/pasted-text-draft";
-import { hasPendingPastedText } from "./pasted-text-mention";
+import { hasPendingPastedText, plainPastedText } from "./pasted-text-mention";
 import { listenSettingsChanged } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
 import { ASSUMED_CONTEXT_WINDOW } from "@/features/chat/usage";
@@ -127,6 +127,7 @@ export interface ComposerProps {
   workspacePath?: string;
   /** Identifies the draft in which a long paste should settle. */
   pastedTextDraftKey?: string;
+  allowPastedTextFiles?: boolean;
   /** Active session's engine. The `/` picker only lists engine-advertised
    *  (`kind: "cli"`) rows for the engine that reported them. */
   engine?: string;
@@ -154,6 +155,7 @@ export function Composer({
   onPastePaths,
   workspacePath,
   pastedTextDraftKey,
+  allowPastedTextFiles = true,
   engine,
   placeholder,
 }: ComposerProps = {}) {
@@ -187,7 +189,7 @@ export function Composer({
       flushPasteEdits();
     };
   }, [pastedTextDraftKey, isCollapsed, flushPasteEdits]);
-  const onPasteLongText = pastedTextDraftKey
+  const onPasteLongText = pastedTextDraftKey && allowPastedTextFiles
     ? (pending: string, text: string) => {
         void savePastedTextForDraft(pastedTextDraftKey, pending, text, (apply) => {
           // A DOM rebuild during IME would discard the candidate. Let the
@@ -416,7 +418,7 @@ export function Composer({
                   const target = draft.includes(paste.inserted) ? paste.inserted : mention;
                   if (!draft.includes(target)) return;
                   el.focus();
-                  setEditableText(draft.replace(target, () => paste.original));
+                  setEditableText(draft.replace(target, () => plainPastedText(paste.original)));
                 }}
               >
                 {t("chat.longPasteUndo")}

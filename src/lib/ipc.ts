@@ -301,6 +301,8 @@ export interface PrPreview {
   dirConflict: boolean;
 }
 
+export type PastedTextAttachments = Record<string, { inserted: string; original: string }>;
+
 export interface EngineInfo {
   id: string;
   available: boolean;
@@ -308,6 +310,8 @@ export interface EngineInfo {
    * picker and history lists; running sessions are unaffected. */
   enabled: boolean;
   supportsImages: boolean;
+  /** Local modes that can read pasted text in the app data directory. */
+  pastedTextFilePermissions?: string[];
   supportsEffort?: boolean;
   /** Whether the engine can mount the app's computer-use driver (an MCP
    *  server it accepts at launch). The composer's `/ccgui-cua` refuses on
@@ -1630,6 +1634,7 @@ export const ipc = {
       visibility: "internal";
       persistence: "turn" | "session";
     }>;
+    pastedTexts?: PastedTextAttachments;
     /** ccgui 自己拦下来的 `/compact`（底部按钮或内置 app 命令）：OMP 改走
      *  原生 compact RPC 命令。用户自定义的同名目录命令不会带这个标记，
      *  仍然作为普通提示词发给 CLI。 */
@@ -1770,8 +1775,16 @@ export const ipc = {
       }),
     ),
   // history
-  exportMarkdownFile: (path: string, content: string) =>
-    invoke<void>("export_markdown_file", { path, content }),
+  beginMarkdownExport: (
+    title: string,
+    filename: string,
+    remote?: { workspacePath: string; engine: string; sessionId: string; remotePath: string },
+  ) => invoke<string | null>("begin_markdown_export", { title, filename, remote }),
+  loadRemoteMarkdownPage: (token: string, beforeSeq?: number | null) =>
+    invoke<SessionPage>("load_remote_markdown_page", { token, beforeSeq }),
+  exportMarkdownFile: (token: string, content: string) =>
+    invoke<void>("export_markdown_file", { token, content }),
+  discardMarkdownExport: (token: string) => invoke<void>("discard_markdown_export", { token }),
   listSessions: () => invoke<SessionMeta[]>("list_sessions"),
   listArchivedSessions: () => invoke<SessionMeta[]>("list_archived_sessions"),
   archiveSession: (session: SessionMeta) =>

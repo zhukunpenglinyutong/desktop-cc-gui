@@ -120,10 +120,9 @@ export async function pickFile(
 export async function pickSavePath(
   title: string,
   defaultPath: string,
-  filters?: { name: string; extensions: string[] }[],
 ): Promise<string | null> {
   if (isWeb) return null;
-  return (await saveDialog({ title, defaultPath, ...(filters ? { filters } : {}) })) ?? null;
+  return (await saveDialog({ title, defaultPath })) ?? null;
 }
 /**
  * Multi-file picker: native dialog on desktop; on web there is no filesystem

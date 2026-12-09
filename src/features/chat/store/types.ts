@@ -1,6 +1,7 @@
 import type { OmpServiceTier } from "@/lib/omp-service-tier";
 import type {
   EngineInfo,
+  PastedTextAttachments,
   PlanReview,
   PlanReviewDecision,
   SessionMeta,
@@ -28,6 +29,7 @@ export type PlanReviewRespondResult =
 
 /** Per-send options carried from the composer to the spawn request. */
 export interface SendOptions {
+  pastedTexts?: PastedTextAttachments;
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP
    *  server + virtual pointer overlay) for this turn. Engines that cannot
    *  mount it are refused before the send (see computer-use.ts). */

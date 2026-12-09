@@ -77,6 +77,12 @@ describe("Markdown conversation", () => {
       .toBe("<environment_context>incomplete example");
   });
 
+  it("keeps a user's unfinished code fence while removing the appended bot instructions", () => {
+    const text = "Can you finish this?\n\n```ts\nconst label = '示例 😀';  ";
+    const agent = buildBotBlock({ name: "Reviewer", botId: "bot-1", body: "private instructions\n```\nprivate tail" });
+    expect(markdownTurn(row("user", text + agent))?.text).toBe(text);
+  });
+
   it("shows image counts without serializing images and uses a history timestamp when needed", () => {
     const turn = markdownTurn(row("user", "", {
       images: ["data:image/png;base64,aSecretPayload", "ccgui-image:aFileRef.png"],

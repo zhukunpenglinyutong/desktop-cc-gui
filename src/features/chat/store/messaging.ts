@@ -425,6 +425,7 @@ export function createMessagingActions(
         sessionId: tab.sessionId,
         prompt,
         promptContributions,
+        ...(options?.pastedTexts ? { pastedTexts: options.pastedTexts } : {}),
         nativeCompact: options?.nativeCompact === true,
         imagePaths: images.length ? images : null,
         model,
@@ -695,6 +696,7 @@ export function createMessagingActions(
     }));
     void sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
+      pastedTexts: head.pastedTexts,
     });
   }
 
@@ -1010,6 +1012,7 @@ export function createMessagingActions(
                   images,
                   queuedAt: Date.now(),
                   computerUse: options?.computerUse === true,
+                  ...(options?.pastedTexts ? { pastedTexts: options.pastedTexts } : {}),
                 },
               ],
             },

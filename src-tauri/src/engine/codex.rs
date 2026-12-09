@@ -321,6 +321,10 @@ impl Engine for CodexEngine {
         })
     }
 
+    fn pasted_text_file_permissions(&self) -> &'static [&'static str] {
+        &["bypass"]
+    }
+
     fn supports_images(&self) -> bool {
         true // -i/--image FILE
     }

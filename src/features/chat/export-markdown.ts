@@ -1,5 +1,5 @@
 import type { Message, SessionMeta } from "@/lib/ipc";
-import { AGENT_BLOCK_HEADER, stripAgentBlock } from "./components/agent-block";
+import { AGENT_BLOCK_HEADER, stripAgentBlock, stripAppendedAgentBlock } from "./components/agent-block";
 import { isCompactCommandRow, isResumeNudgeRow } from "./internal-rows";
 
 export type MarkdownSession = Pick<SessionMeta, "engine" | "sessionId" | "workspacePath"> &
@@ -34,6 +34,7 @@ function visibleUserText(text: string): string {
   let wrapped: RegExpExecArray | null;
   while ((wrapped = LEADING_CONTEXT.exec(text))) text = text.slice(wrapped[0].length);
   text = USER_QUERY.exec(text)?.[1] ?? text;
+  text = stripAppendedAgentBlock(text);
 
   const hasAgentBlock = stripAgentBlock(text).text !== text;
   if (hasAgentBlock || text.includes("[CCGUI internal ") || text.includes("<!-- ccgui:")) {

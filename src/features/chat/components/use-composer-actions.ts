@@ -63,6 +63,9 @@ export function useComposerActions({
   const submit = useCallback(
     (value: string) => {
       if (!active || hasPendingPastedText(value) || (!value.trim() && images.length === 0)) return;
+      // Capture before clearing the draft. A queued send may run after the
+      // cached file expires, and still needs the original clipboard text.
+      const pastedTexts = useChatStore.getState().composerAttachments[sessionKey]?.pastedTexts;
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
@@ -94,10 +97,10 @@ export function useComposerActions({
         // The task rides the queue with its flag, so a drained turn still
         // drives the machine instead of silently running text-only.
         if (streaming) {
-          queueMessage(appCommand.arg, images, { computerUse: true }, active);
+          queueMessage(appCommand.arg, images, { computerUse: true, pastedTexts }, active);
           return;
         }
-        void send(appCommand.arg, images, { computerUse: true }, active);
+        void send(appCommand.arg, images, { computerUse: true, pastedTexts }, active);
         return;
       }
       if (appCommand?.command === "new") {
@@ -123,10 +126,10 @@ export function useComposerActions({
       // A turn is in flight: park the message in the session's queue; the
       // store drains it FIFO when the turn ends.
       if (streaming) {
-        queueMessage(value, images, undefined, active);
+        queueMessage(value, images, pastedTexts ? { pastedTexts } : undefined, active);
         return;
       }
-      void send(value, images, undefined, active);
+      void send(value, images, pastedTexts ? { pastedTexts } : undefined, active);
     },
     [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
   );

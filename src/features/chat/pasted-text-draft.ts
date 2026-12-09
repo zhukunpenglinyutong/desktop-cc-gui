@@ -27,15 +27,14 @@ export async function savePastedTextForDraft(
 
     const before = draft.slice(0, start);
     const after = draft.slice(start + pending.length);
-    const original = plainPastedText(text);
     const inserted = mention
       ? (/\S$/.test(before) ? " " : "") + mention + (/^\s/.test(after) ? "" : " ")
-      : original;
+      : plainPastedText(text);
     const drafts = { ...state.drafts, [key]: before + inserted + after };
     if (!mention) return { drafts };
 
     const current = state.composerAttachments[key] ?? EMPTY_ATTACHMENTS;
-    const pastedTexts = { ...current.pastedTexts, [mention]: { inserted, original } };
+    const pastedTexts = { ...current.pastedTexts, [mention]: { inserted, original: text } };
     return { drafts, composerAttachments: { ...state.composerAttachments, [key]: { ...current, pastedTexts } } };
   }));
 }

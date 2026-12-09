@@ -1,6 +1,8 @@
 use crate::paths::is_link_or_reparse_point;
 #[cfg(unix)]
 use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags};
+use serde::Deserialize;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 #[cfg(windows)]
 use std::fs::OpenOptions;
@@ -13,6 +15,14 @@ const DIRECTORY: &str = "pasted-texts";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FILES: usize = 128;
 const MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+#[derive(Deserialize)]
+pub struct PastedText {
+    inserted: String,
+    original: String,
+}
+
+pub type PastedTexts = HashMap<String, PastedText>;
 
 fn check_directory(path: &Path, metadata: &Metadata) -> io::Result<()> {
     if !metadata.is_dir() || is_link_or_reparse_point(metadata) {
@@ -147,6 +157,59 @@ impl PasteDirectory {
         }
     }
 
+    fn open_existing(&self, name: &OsStr, writable: bool) -> io::Result<File> {
+        #[cfg(unix)]
+        let file: File = {
+            let access = if writable {
+                OFlags::RDWR
+            } else {
+                OFlags::RDONLY
+            };
+            let flags = access | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+            at::openat(&self.anchor, name, flags, Mode::empty())?.into()
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            OpenOptions::new()
+                .read(true)
+                .write(writable)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(self.path.join(name))?
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || is_link_or_reparse_point(&metadata) {
+            return Err(io::Error::other("pasted text is not a regular file"));
+        }
+        Ok(file)
+    }
+
+    fn lock_retention(&self) -> io::Result<File> {
+        let lock = self.open_file(OsStr::new(".retention.lock"), false)?;
+        let metadata = lock.metadata()?;
+        if !metadata.is_file() || is_link_or_reparse_point(&metadata) {
+            return Err(io::Error::other(
+                "pasted-texts retention lock is not a regular file",
+            ));
+        }
+        fs2::FileExt::lock_exclusive(&lock)?;
+        Ok(lock)
+    }
+
+    fn write_new(&self, name: &OsStr, text: &str) -> io::Result<File> {
+        let mut file = self.open_file(name, true)?;
+        if let Err(error) = file
+            .write_all(text.as_bytes())
+            .and_then(|()| self.verify_path())
+        {
+            drop(file);
+            let _ = self.remove_file(name);
+            return Err(error);
+        }
+        Ok(file)
+    }
+
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -192,56 +255,155 @@ impl PasteDirectory {
         Ok(files)
     }
 
+    fn remove_unleased(&self, name: &OsStr) -> io::Result<bool> {
+        let file = match self.open_existing(name, true) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => self.remove_file(name).map(|()| true),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn prune(&self, now: SystemTime) -> io::Result<()> {
         let mut retained = Vec::new();
         for (modified, name) in self.owned_files()? {
-            if now.duration_since(modified).is_ok_and(|age| age > MAX_AGE) {
-                self.remove_file(&name)?;
-            } else {
-                retained.push((modified, name));
+            if now.duration_since(modified).is_ok_and(|age| age > MAX_AGE)
+                && self.remove_unleased(&name)?
+            {
+                continue;
             }
+            retained.push((modified, name));
         }
         // Make room before writing so a cleanup failure cannot increase the cap.
-        let excess = retained.len().saturating_sub(MAX_FILES - 1);
+        let mut excess = retained.len().saturating_sub(MAX_FILES - 1);
         if excess != 0 {
             retained.sort_unstable();
-            for (_, name) in retained.into_iter().take(excess) {
-                self.remove_file(&name)?;
+            for (_, name) in retained {
+                if self.remove_unleased(&name)? {
+                    excess -= 1;
+                    if excess == 0 {
+                        break;
+                    }
+                }
             }
+        }
+        if excess != 0 {
+            return Err(io::Error::other("pasted text files are in use"));
         }
         Ok(())
     }
+
+    fn lease_for_send(&self, mention: &str, original: &str, now: SystemTime) -> io::Result<File> {
+        let path = mention.strip_prefix('@').unwrap_or_default();
+        let path = Path::new(
+            path.strip_prefix('"')
+                .and_then(|p| p.strip_suffix('"'))
+                .unwrap_or(path),
+        );
+        let name = path
+            .file_name()
+            .filter(|name| owned_file(name))
+            .ok_or_else(|| io::Error::other("invalid pasted text name"))?;
+        if path != dunce::simplified(&self.path.join(name)) {
+            return Err(io::Error::other("invalid pasted text path"));
+        }
+        validate_text(original)?;
+        let file = match self.open_existing(name, false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.prune(now)?;
+                self.write_new(name, original)?
+            }
+            Err(error) => return Err(error),
+        };
+        self.verify_path()?;
+        fs2::FileExt::try_lock_shared(&file)?;
+        Ok(file)
+    }
 }
 
-fn store_text(home: &Path, text: &str, now: SystemTime) -> io::Result<PathBuf> {
+fn validate_text(text: &str) -> io::Result<()> {
     if text.is_empty() || text.len() > MAX_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "pasted text must be between 1 byte and 2 MiB",
         ));
     }
+    Ok(())
+}
+
+fn store_text(home: &Path, text: &str, now: SystemTime) -> io::Result<PathBuf> {
+    validate_text(text)?;
     let directory = PasteDirectory::open(home)?;
-    let lock = directory.open_file(OsStr::new(".retention.lock"), false)?;
-    let metadata = lock.metadata()?;
-    if !metadata.is_file() || is_link_or_reparse_point(&metadata) {
-        return Err(io::Error::other(
-            "pasted-texts retention lock is not a regular file",
-        ));
-    }
     // Serialize pruning with the write even across two app processes.
-    fs2::FileExt::lock_exclusive(&lock)?;
+    let _lock = directory.lock_retention()?;
     directory.prune(now)?;
 
     let name = format!("paste-{}.txt", uuid::Uuid::new_v4());
     let name = OsStr::new(&name);
-    let mut file = directory.open_file(name, true)?;
-    let written = file.write_all(text.as_bytes());
-    drop(file);
-    if let Err(error) = written.and_then(|()| directory.verify_path()) {
-        let _ = directory.remove_file(name);
-        return Err(error);
-    }
+    directory.write_new(name, text)?;
     Ok(directory.path.join(name))
+}
+
+pub(super) fn inline_pasted_texts(mut prompt: String, pastes: &PastedTexts) -> String {
+    for (mention, paste) in pastes {
+        prompt = inline_paste(prompt, mention, paste);
+    }
+    prompt
+}
+
+fn inline_paste(prompt: String, mention: &str, paste: &PastedText) -> String {
+    if !mention.starts_with('@') || !prompt.contains(mention) {
+        return prompt;
+    }
+    let token = if paste.inserted.trim() == mention && prompt.contains(&paste.inserted) {
+        &paste.inserted
+    } else {
+        mention
+    };
+    prompt.replace(
+        token,
+        &paste.original.replace("\r\n", "\n").replace('\r', "\n"),
+    )
+}
+
+/// A draft (including a queued one) owns the original text, so pruning while
+/// it waits cannot lose data. A sending turn holds shared file locks for the
+/// engine's lifetime; pruning skips those files, including in another app process.
+pub(super) fn prepare_prompt(
+    home: &Path,
+    mut prompt: String,
+    pastes: &PastedTexts,
+    can_read_files: bool,
+    now: SystemTime,
+) -> (String, Vec<File>) {
+    if pastes.is_empty() {
+        return (prompt, Vec::new());
+    }
+    if can_read_files {
+        if let Ok(directory) = PasteDirectory::open(home) {
+            if let Ok(_lock) = directory.lock_retention() {
+                let mut leases = Vec::new();
+                for (mention, paste) in pastes {
+                    if !prompt.contains(mention) {
+                        continue;
+                    }
+                    match directory.lease_for_send(mention, &paste.original, now) {
+                        Ok(file) => leases.push(file),
+                        Err(_) => prompt = inline_paste(prompt, mention, paste),
+                    }
+                }
+                return (prompt, leases);
+            }
+        }
+    }
+    (inline_pasted_texts(prompt, pastes), Vec::new())
 }
 
 #[tauri::command]
@@ -344,6 +506,72 @@ mod tests {
                 .len(),
             MAX_FILES
         );
+    }
+
+    #[test]
+    fn sending_a_draft_restores_its_bytes_after_another_tab_fills_retention() {
+        let home = Scratch::new();
+        let now = SystemTime::now();
+        let original = "A 标签的原文 😀\r\n\tsecond line\n".repeat(500);
+        let a = store_text(&home.0, &original, now).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(60))
+            .unwrap();
+        let mention = format!("@\"{}\"", dunce::simplified(&a).display());
+        let prompt = format!("Read {mention}");
+        let pastes = PastedTexts::from([(
+            mention.clone(),
+            PastedText {
+                inserted: mention,
+                original: original.clone(),
+            },
+        )]);
+        for i in 0..=MAX_FILES {
+            store_text(&home.0, &format!("B 标签 {i}"), now).unwrap();
+        }
+        assert!(!a.exists());
+
+        let (sent, in_use) = prepare_prompt(&home.0, prompt.clone(), &pastes, true, now);
+        assert_eq!(sent, prompt);
+        assert_eq!(in_use.len(), 1);
+        assert_eq!(fs::read(&a).unwrap(), original.as_bytes());
+
+        let later = now + MAX_AGE + Duration::from_secs(10);
+        store_text(&home.0, "B while A's engine is reading", later).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), original.as_bytes());
+        drop(in_use);
+        store_text(&home.0, "B after A's turn", later).unwrap();
+        assert!(!a.exists());
+    }
+
+    #[test]
+    fn a_local_agy_turn_in_default_mode_inlines_a_previously_saved_draft() {
+        let home = Scratch::new();
+        let engine = super::super::engine_by_id("agy").unwrap();
+        let permissions = engine.pasted_text_file_permissions();
+        let can_read_files = permissions.contains(&engine.resolve_permission(None));
+        assert!(!can_read_files);
+        let mention = "@saved.txt";
+        let pasted = PastedTexts::from([(
+            mention.to_string(),
+            PastedText {
+                inserted: format!(" {mention} "),
+                original: "示例 😀\r\n".to_string(),
+            },
+        )]);
+        let (sent, leases) = prepare_prompt(
+            &home.0,
+            format!("before {mention} after"),
+            &pasted,
+            can_read_files,
+            SystemTime::now(),
+        );
+        assert_eq!(sent, "before示例 😀\nafter");
+        assert!(leases.is_empty());
+        assert!(!home.0.join(DIRECTORY).exists());
     }
 
     #[test]

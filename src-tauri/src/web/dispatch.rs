@@ -150,6 +150,7 @@ struct SendMessageArgs {
     prompt: String,
     #[serde(default)]
     prompt_contributions: Vec<crate::engine::PromptContribution>,
+    pasted_texts: Option<crate::engine::pasted_text::PastedTexts>,
     /// ccgui 内置 `/compact`：OMP 走原生 compact RPC 命令。默认值让旧客户端保持可用。
     #[serde(default)]
     native_compact: Option<bool>,
@@ -833,6 +834,7 @@ pub(super) async fn dispatch(
                 a.run_id,
                 remote_computer_use(a.computer_use),
                 a.memory_bot,
+                a.pasted_texts,
             )
             .await)
         }

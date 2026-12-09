@@ -1,3 +1,5 @@
+import type { PastedTextAttachments } from "@/lib/ipc";
+
 /**
  * Per-session composer attachments: the images waiting to be sent with the
  * next message of one conversation, plus their chip thumbnails.
@@ -31,7 +33,7 @@ export interface AttachmentPreview {
  *  scoped the same way: a rejection in session A must not paint session B. */
 export interface ComposerAttachments {
   /** Original text for each converted mention still in the draft. */
-  pastedTexts?: Record<string, { inserted: string; original: string }>;
+  pastedTexts?: PastedTextAttachments;
   images: string[];
   previews: Record<string, AttachmentPreview>;
   error: string | null;

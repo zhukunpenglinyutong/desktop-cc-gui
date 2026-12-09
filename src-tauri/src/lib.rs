@@ -215,6 +215,7 @@ pub fn run() {
             let scan_db = Arc::clone(&state.db);
             let scan_sink = Arc::clone(&state.sink);
             app.manage(state);
+            app.manage(history::markdown_export::MarkdownExports::default());
             // Provider commands inject State<'_, ConfigStore> directly (not
             // via AppState), so the store must be managed as its own type —
             // otherwise every provider mutation panics with "state() called
@@ -540,7 +541,10 @@ pub fn run() {
             history::reader::archive_session,
             history::reader::restore_session,
             history::reader::load_session_page,
+            history::markdown_export::begin_markdown_export,
+            history::markdown_export::load_remote_markdown_page,
             history::markdown_export::export_markdown_file,
+            history::markdown_export::discard_markdown_export,
             history::reader::load_session_image,
             history::reader::load_remote_session_page,
             history::edit::read_session_file,

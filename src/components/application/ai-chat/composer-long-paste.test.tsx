@@ -1,12 +1,15 @@
-import { act } from "react";
+import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { HashRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { ipc } from "@/lib/ipc";
-import { useChatStore } from "@/features/chat/store";
+import { sessionKey, useChatStore, type ActiveSession } from "@/features/chat/store";
+import { useComposerActions } from "@/features/chat/components/use-composer-actions";
 import { NO_ATTACHMENT_MOVES, moveComposerState } from "@/features/chat/store/attachments";
-import { Composer } from "./ai-chat-composer";
+import { canAttachPastedText } from "@/features/chat/store/permissions";
+import { EMPTY_SESSION } from "@/features/chat/store/stream";
+import { Composer, type ComposerInputHandle } from "./ai-chat-composer";
 import { extractText, getCaretOffset, setCaretOffset } from "./file-tags";
 import { hasPendingPastedText, pastedTextMention } from "./pasted-text-mention";
 
@@ -20,7 +23,11 @@ const original = "你好😀\r\n<div>$&</div>\n".repeat(500);
 const plain = original.replace(/\r\n/g, "\n");
 const onSubmit = vi.fn();
 
-function DraftComposer({ draftKey, enabled = true }: { draftKey: string; enabled?: boolean }) {
+function DraftComposer({ draftKey, enabled = true, allowPastedTextFiles }: {
+  draftKey: string;
+  enabled?: boolean;
+  allowPastedTextFiles?: boolean;
+}) {
   const draft = useChatStore((s) => s.drafts[draftKey]);
   const setDraft = useChatStore((s) => s.setDraft);
   return <Composer
@@ -28,6 +35,7 @@ function DraftComposer({ draftKey, enabled = true }: { draftKey: string; enabled
     onValueChange={(value) => setDraft(draftKey, value)}
     onSubmit={onSubmit}
     pastedTextDraftKey={enabled ? draftKey : undefined}
+    allowPastedTextFiles={allowPastedTextFiles}
   />;
 }
 
@@ -35,9 +43,9 @@ let container: HTMLDivElement;
 let root: Root;
 let editable: HTMLDivElement;
 
-async function render(draftKey = key, enabled = true) {
+async function render(draftKey = key, enabled = true, allowPastedTextFiles?: boolean) {
   await act(async () => root.render(
-    <HashRouter><DraftComposer draftKey={draftKey} enabled={enabled} /></HashRouter>,
+    <HashRouter><DraftComposer draftKey={draftKey} enabled={enabled} allowPastedTextFiles={allowPastedTextFiles} /></HashRouter>,
   ));
   editable = container.querySelector(".composer-editable")!;
 }
@@ -119,6 +127,17 @@ it("pastes plain text normally without an active local draft", async () => {
   await paste(original);
   expect(ipc.savePastedText).not.toHaveBeenCalled();
   expect(extractText(editable)).toBe(plain);
+});
+
+it("keeps a local agy paste inline with default permissions and no directory grant", async () => {
+  const active = { engine: "agy", sessionId: "target", workspacePath: "C:/ws" };
+  const engine = { id: "agy", available: true, enabled: true, supportsImages: true, permissions: ["auto", "plan", "bypass"], pastedTextFilePermissions: [] };
+  const allowed = canAttachPastedText([engine], active, "auto", [{ path: active.workspacePath, remote: false }]);
+  await render(sessionKey(active.engine, active.sessionId, active.workspacePath), true, allowed);
+  await paste(original);
+  expect(ipc.savePastedText).not.toHaveBeenCalled();
+  expect(extractText(editable)).toBe(plain);
+  expect(undoButton()).toBeUndefined();
 });
 
 it("restores text at the original position if saving fails", async () => {
@@ -214,4 +233,46 @@ it.each([
   ["missing/path.txt", null],
 ])("normalizes attachment path %s into a usable mention", (path, expected) => {
   expect(pastedTextMention(path)).toBe(expected);
+});
+
+it("carries the original paste from its draft through a queued send", async () => {
+  const active: ActiveSession = { engine: "claude", sessionId: "tab-a", workspacePath: "C:/ws" };
+  const draftKey = sessionKey(active.engine, active.sessionId, active.workspacePath);
+  const send = vi.spyOn(ipc, "sendMessage").mockImplementation(async ({ runId }) => ({ runId: runId!, sessionId: active.sessionId }));
+  vi.spyOn(ipc, "loadSessionPage").mockResolvedValue({ messages: [], nextBefore: null, subagentHistory: [] });
+  useChatStore.setState({ active, openTabs: [active], bySession: { [draftKey]: EMPTY_SESSION } });
+
+  function QueuingComposer() {
+    const draft = useChatStore((s) => s.drafts[draftKey]);
+    const composerInputRef = useRef<ComposerInputHandle>(null);
+    const { submit, handleDraftChange } = useComposerActions({
+      active, sessionKey: draftKey, streaming: true, images: [], clearImages: () => {},
+      importImageFiles: () => {}, supportsImages: false, composerInputRef,
+    });
+    return <Composer
+      value={draft}
+      onValueChange={handleDraftChange}
+      onSubmit={submit}
+      pastedTextDraftKey={draftKey}
+    />;
+  }
+
+  await act(async () => root.render(<HashRouter><QueuingComposer /></HashRouter>));
+  editable = container.querySelector(".composer-editable")!;
+  await paste(original);
+  await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+
+  expect(useChatStore.getState().drafts[draftKey]).toBe("");
+  expect(useChatStore.getState().composerAttachments[draftKey]).toBeUndefined();
+  const [queued] = useChatStore.getState().bySession[draftKey].queue;
+  expect(queued.text).toContain(mention);
+  expect(send).not.toHaveBeenCalled();
+
+  await act(async () => {
+    await useChatStore.getState().sendQueuedNow(queued.id, draftKey);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      prompt: queued.text,
+      pastedTexts: { [mention]: { inserted: mention + " ", original } },
+    })));
+  });
 });
