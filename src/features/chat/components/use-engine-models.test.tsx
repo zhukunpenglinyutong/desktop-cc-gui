@@ -77,6 +77,7 @@ afterEach(async () => {
 function Harness({
   models,
   pinModels,
+  activeEngine = engines[0]?.id,
   workspacePath,
   providers = {},
   displayedModels,
@@ -84,13 +85,14 @@ function Harness({
 }: {
   models: Record<string, string>;
   pinModels: (updates: Record<string, string>, persist?: boolean) => Promise<void>;
+  activeEngine?: string;
   workspacePath?: string;
   /** Session-resolved channel per engine (what the picker refreshes on). */
   providers?: Record<string, string>;
   displayedModels?: Record<string, string>;
   defaultProviders?: Record<string, string>;
 }) {
-  latest = useEngineModels(engines, models, pinModels, providers, workspacePath, displayedModels, defaultProviders);
+  latest = useEngineModels(engines, models, pinModels, activeEngine, providers, workspacePath, displayedModels, defaultProviders);
   return null;
 }
 
@@ -248,6 +250,28 @@ describe("useEngineModels channel models", () => {
     expect(latest.selectedModels.claude).toBe("active");
     expect(latest.modelResets).toEqual({});
     expect(pinModels).not.toHaveBeenCalled();
+  });
+
+  it("只有选中中继所在的引擎后才自动请求该渠道的模型", async () => {
+    engines = [engineInfo("claude", true), engineInfo("codex", true)];
+    vi.mocked(ipc.getCliConfig).mockResolvedValue({
+      ...cliConfigWith(EMPTY_SECTION),
+      codex: {
+        current: "relay",
+        providers: { relay: { baseUrl: "https://codex.example", apiKey: "codex-key" } },
+      },
+    });
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValue({
+      models: ["relay-model"], endpoint: "https://codex.example/v1/models",
+    });
+    const props = { models: {}, pinModels: noopPin, workspacePath: "/local" };
+    await render({ ...props, activeEngine: "claude" });
+    expect(latest.selectedChannels.claude).toBe(PSEUDO_LOCAL);
+    expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
+
+    await render({ ...props, activeEngine: "codex" });
+    expect(ipc.fetchProviderModels).toHaveBeenCalledExactlyOnceWith("https://codex.example", "codex-key");
+    expect(latest.modelsByEngine.codex.map(({ id }) => id)).toEqual(["relay-model"]);
   });
 
   it("从中继、白名单和官方目录中滤掉非对话模型", async () => {
@@ -426,6 +450,36 @@ describe("useEngineModels channel models", () => {
 });
 
 describe("useEngineModels pin effect", () => {
+  it("等待工作区目录时保留远程会话模型，避免按本机白名单重置", async () => {
+    const remote = Promise.withResolvers<EngineCatalog>();
+    engines = [engineInfo("claude", true)];
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(cliConfigWith({
+      current: "local",
+      providers: { local: { model: "local-model", models: ["local-model"] } },
+    }));
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(remote.promise);
+    const pinModels = vi.fn(async () => {});
+    await render({
+      models: { claude: "saved-local-model" },
+      displayedModels: { claude: "remote-model" },
+      pinModels,
+      workspacePath: WS_REMOTE,
+    });
+    expect(ipc.listEngineModels).toHaveBeenCalledWith("claude", WS_REMOTE);
+    expect(latest.selectedModels.claude).toBe("remote-model");
+    expect(latest.modelResets).toEqual({});
+    expect(pinModels).not.toHaveBeenCalled();
+
+    await act(async () => remote.resolve({
+      models: [{ id: "remote-model", provider: "anthropic" }],
+      authoritative: true,
+      remote: true,
+    }));
+    expect(latest.selectedModels.claude).toBe("remote-model");
+    expect(latest.modelResets).toEqual({});
+    expect(pinModels).not.toHaveBeenCalled();
+  });
+
   it("远端(remote)catalog 只做展示:永不触发 pin,不污染全局 models / persisted 默认", async () => {
     vi.mocked(ipc.listEngineModels).mockResolvedValue({
       models: [{ id: "remote-m1", name: "Remote M1" }],

@@ -59,7 +59,7 @@ export function useTabModelDisplay({
     // tab pick → what the engine reported running → this session's history
     // → the engine default for a session with nothing recorded yet.
     const defaultModel = usesEngineDefaultProvider({ providers }, activeEngine, tabProvider) ? models[activeEngine] : "";
-    return active.model ?? (sessionActiveModel || sessionHistoryModel || defaultModel);
+    return active.model ?? sessionActiveModel ?? (sessionHistoryModel || defaultModel);
   }, [active, activeEngine, sessionActiveModel, sessionHistoryModel, models, providers, tabProvider]);
   const sessionActiveEffort = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.activeEffort ?? null) : null,

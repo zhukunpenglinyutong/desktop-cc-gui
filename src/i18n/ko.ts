@@ -442,6 +442,7 @@ export const ko: Messages = {
     channelPicker: "채널",
     channelUnselected: "채널 없음",
     currentChannel: "현재 채널: {{name}}",
+    channelMissing: "채널 {{id}}을(를) 사용할 수 없습니다. 모델 메뉴에서 다른 채널을 선택하세요.",
     channelFilterPlaceholder: "채널 필터링…",
     noMatchingChannels: "일치하는 채널 없음",
     modelGroupEnterprise: "엔터프라이즈 모델",

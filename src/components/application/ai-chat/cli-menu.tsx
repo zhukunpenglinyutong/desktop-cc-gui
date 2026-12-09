@@ -164,7 +164,7 @@ function CliMenuTrigger({
   engine: string;
   /** Display name of the active engine. */
   engineName: string;
-  /** Selected model of the active engine, when it has a model list. */
+  /** Catalog entry for the selected model, when available. */
   model: ModelOption | undefined;
   channelName: string | undefined;
   effort: EffortLevel;
@@ -184,7 +184,8 @@ function CliMenuTrigger({
   const lockedMinWidth = useLockedMinWidth(isOpen, triggerRef);
   const hasEffort = supportsEffort(engine);
   const channelLabel = channelName ? t("chat.currentChannel", { name: channelName }) : "";
-  const selectionLabel = `${engineName}${model ? ` / ${model.label}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[effort])}` : ""}${channelLabel ? ` · ${channelLabel}` : ""}`;
+  const modelLabel = model?.label || modelId;
+  const selectionLabel = `${engineName}${modelLabel ? ` / ${modelLabel}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[effort])}` : ""}${channelLabel ? ` · ${channelLabel}` : ""}`;
   return (
     <Tooltip isDisabled={isOpen}>
       <AriaButton
@@ -196,12 +197,12 @@ function CliMenuTrigger({
         <EngineIcon engine={engine} size={16} className="shrink-0 text-foreground-icon-secondary" />
         <span className="flex min-w-0 items-center gap-1 text-body-2-medium whitespace-nowrap text-text-secondary transition-colors duration-150 ease group-hover:text-text-primary">
           <span className="shrink-0 max-md:hidden">{engineName}</span>
-          {model && (
+          {modelLabel && (
             <>
               <span aria-hidden className="shrink-0 text-text-tertiary max-md:hidden">
                 /
               </span>
-              <span className="max-w-44 truncate max-md:max-w-28">{model.label}</span>
+              <span className="max-w-44 truncate max-md:max-w-28">{modelLabel}</span>
             </>
           )}
           {hasEffort && (
@@ -231,7 +232,7 @@ function CliMenuTrigger({
       </AriaButton>
       <TooltipContent className="[overflow-wrap:anywhere]">
         <div>{selectionLabel}</div>
-        {modelId && modelId !== model?.label && <div>{modelId}</div>}
+        {modelId && modelId !== modelLabel && <div>{modelId}</div>}
       </TooltipContent>
     </Tooltip>
   );
@@ -293,7 +294,7 @@ function EngineMenuBody({
   onOmpServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
   codexServiceTier: OmpServiceTier;
   onCodexServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
-  onRefreshModels?: () => void | Promise<void>;
+  onRefreshModels?: (engineId: string) => void | Promise<void>;
   /** Engine ids whose catalog probe has not returned yet. */
   loadingEngines?: readonly string[];
 }) {
@@ -345,7 +346,7 @@ function EngineMenuBody({
             onOmpServiceTierChange={onOmpServiceTierChange}
             codexServiceTier={codexServiceTier}
             onCodexServiceTierChange={onCodexServiceTierChange}
-            onRefresh={onRefreshModels}
+            onRefresh={onRefreshModels && (() => onRefreshModels(flyoutOption.id))}
             loading={loadingEngines?.includes(flyoutOption.id)}
           />
         )}
@@ -391,7 +392,7 @@ function EngineModelDialog({
   onOmpServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
   codexServiceTier: OmpServiceTier;
   onCodexServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
-  onRefreshModels?: () => void | Promise<void>;
+  onRefreshModels?: (engineId: string) => void | Promise<void>;
   onClose: () => void;
 }) {
   if (!option) return null;
@@ -416,7 +417,7 @@ function EngineModelDialog({
         onOmpServiceTierChange={onOmpServiceTierChange}
         codexServiceTier={codexServiceTier}
         onCodexServiceTierChange={onCodexServiceTierChange}
-        onRefresh={onRefreshModels}
+        onRefresh={onRefreshModels && (() => onRefreshModels(option.id))}
         onClose={onClose}
       />
     </ModalShell>
@@ -469,7 +470,7 @@ export function CliMenu({
   codexServiceTier: OmpServiceTier;
   onCodexServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
   /** Re-probe provider configs and model catalogs (flyout refresh button). */
-  onRefreshModels?: () => void | Promise<void>;
+  onRefreshModels?: (engineId: string) => void | Promise<void>;
   /** Engine ids whose catalog probe has not returned yet (loading hint). */
   loadingEngines?: readonly string[];
 }) {
@@ -477,9 +478,6 @@ export function CliMenu({
   const { isOpen, triggerRef, popoverRef, close, setOpen } = usePopoverState();
   const current = options.find((o) => o.id === value);
 
-  // Trigger carries the whole selection at a glance:
-  // "Claude Code / 默认 · 高" (CLI name / model / effort). The model part
-  // only drops out when the engine has no model list at all.
   const selectedModelId = models[value] ?? "";
   const selectedModel = (modelsByEngine[value] ?? []).find((m) => m.id === selectedModelId);
   const channelId = selectedChannels?.[value] ?? "";

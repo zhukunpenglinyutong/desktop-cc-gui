@@ -302,7 +302,7 @@ function useConversationMenus({
   setProvider: (engine: string, providerId: string) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
-  refreshModels: () => Promise<void>;
+  refreshModels: (engineId?: string) => Promise<void>;
   loadingEngines: readonly string[];
   /** 接管工作区(桥返回非 null):仅列允许表内引擎(null = 不过滤)。 */
   allowedEngines: string[] | null;
@@ -548,7 +548,7 @@ export const ChatConversation = memo(function ChatConversation({
     refresh: refreshModels,
     pendingEngines,
   } = useEngineModels(
-    engines, models, pinModels, displayProviders, active?.workspacePath, displayModels, providers,
+    engines, models, pinModels, active?.engine, displayProviders, active?.workspacePath, displayModels, providers,
   );
   const resetModel = modelResets[activeEngine];
   const provider = displayProviders[activeEngine];

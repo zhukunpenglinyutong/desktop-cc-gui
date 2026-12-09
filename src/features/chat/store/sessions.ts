@@ -966,7 +966,7 @@ export function createSessionActions(
           bySession[key] = {
             ...current,
             // Saved selectors drive the next send, not the model already running.
-            activeModel: current.streaming && current.activeModel
+            activeModel: current.streaming && current.activeModel != null
               ? current.activeModel
               : meta.model ?? current.activeModel,
             activeEffort: meta.effort ?? current.activeEffort,
@@ -1068,7 +1068,7 @@ export function createSessionActions(
         const curSession = s.bySession[key];
         let bySession = s.bySession;
         if (meta) {
-          const needModel = Boolean(meta.model && !curSession?.activeModel);
+          const needModel = meta.model != null && curSession?.activeModel == null;
           const needEffort = Boolean(meta.effort && !curSession?.activeEffort);
           const needProvider = Boolean(meta.provider && !curSession?.activeProvider);
           if (needModel || needEffort || needProvider) {

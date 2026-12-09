@@ -461,6 +461,7 @@ export const zh = {
     channelPicker: "渠道",
     channelUnselected: "未选择渠道",
     currentChannel: "当前渠道：{{name}}",
+    channelMissing: "渠道 {{id}} 已不可用，请在模型菜单中重新选择。",
     channelFilterPlaceholder: "筛选渠道…",
     noMatchingChannels: "无匹配渠道",
     modelGroupEnterprise: "企业模型",

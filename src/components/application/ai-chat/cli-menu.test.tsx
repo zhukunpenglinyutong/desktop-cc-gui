@@ -26,9 +26,10 @@ const CHANNELS = {
   ],
 };
 
-function Harness({ initialEngine = "claude", emptyChannel = false }: {
+function Harness({ initialEngine = "claude", emptyChannel = false, claudeModel }: {
   initialEngine?: string;
   emptyChannel?: boolean;
+  claudeModel?: string;
 }) {
   const [engine, setEngine] = useState(initialEngine);
   const [selectedChannels, setSelectedChannels] = useState({ codex: "c1" });
@@ -38,7 +39,7 @@ function Harness({ initialEngine = "claude", emptyChannel = false }: {
       value={engine}
       onChange={setEngine}
       modelsByEngine={emptyChannel ? { ...MODELS, codex: [] } : MODELS}
-      models={{}}
+      models={claudeModel ? { claude: claudeModel } : {}}
       onModelChange={() => {}}
       efforts={{}}
       onEffortChange={() => {}}
@@ -135,6 +136,14 @@ describe("CliMenu flyout switching", () => {
       (element as HTMLElement).click();
     });
   };
+
+  it("官方 Claude 目录只有别名时，按钮正文和无障碍名称仍显示当前模型 ID", () => {
+    const modelId = "claude-opus-4-5-20251101";
+    act(() => root.render(<Harness claudeModel={modelId} />));
+    const button = container.querySelector("button");
+    expect(button?.textContent).toContain(modelId);
+    expect(button?.getAttribute("aria-label")).toContain(modelId);
+  });
 
   it("底部入口提示保留完整模型名称和不同的模型 ID", async () => {
     act(() => root.render(

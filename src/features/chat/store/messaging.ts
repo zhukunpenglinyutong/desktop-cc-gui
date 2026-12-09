@@ -43,7 +43,6 @@ import {
   rememberEffortForRun,
   patchQuestionByRequestId,
   reapOrphanedRuns,
-  rememberProviderForRun,
   upsertSessionMetaInto,
 } from "./engine-events";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
@@ -312,8 +311,9 @@ export function createMessagingActions(
         error: null,
         interrupted: false,
         turnStartedAt: Date.now(),
-        activeModel: model || null,
+        activeModel: model,
         activeEffort: effort,
+        ...(!tab.sessionId ? { activeProvider: provider } : {}),
         // 电脑操控 is per-send opt-in (never sticky: a later ordinary
         // message must not silently regain machine control). The record only
         // feeds resendLastUser, which repeats this very message.
@@ -402,9 +402,6 @@ export function createMessagingActions(
         workspace,
         occurredAt: new Date().toISOString(),
       });
-      // Keep this turn's binding across the hooks. If that channel was
-      // deleted in the meantime, launch reports the missing id.
-      if (!tab.sessionId) rememberProviderForRun(key, provider);
       const result = await ipc.sendMessage({
         runId: requestedRunId,
         engine,
@@ -461,7 +458,8 @@ export function createMessagingActions(
       // done that carried the id silently): without it the tab stays pending
       // forever and no one clears its streaming flag. If onSession already
       // migrated the state, bySession[key] is gone and this stays a no-op.
-      const stillPending = get().bySession[key] !== undefined;
+      const pending = get().bySession[key];
+      const stillPending = pending !== undefined;
       if (result.sessionId && !tab.sessionId
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
         // Preassigned native id (grok): adopt immediately.
@@ -482,9 +480,9 @@ export function createMessagingActions(
             .rememberSessionEffort?.(engine, result.sessionId, effort)
             ?.catch(() => {});
         }
-        if (provider) {
+        if (pending?.activeProvider) {
           void ipc
-            .rememberSessionProvider?.(engine, result.sessionId, provider)
+            .rememberSessionProvider?.(engine, result.sessionId, pending.activeProvider)
             ?.catch(() => {});
         }
         void reapOrphanedRuns(set, routeRun(result.runId, newKey));
@@ -642,7 +640,7 @@ export function createMessagingActions(
         streamingByKey: setStreamingFlag(s.streamingByKey, failedKey, false),
       }));
       patchSession(set, failedKey, {
-        error: String(error),
+        error: errorText(error),
         streaming: false,
         turnStartedAt: null,
       });

@@ -380,6 +380,7 @@ struct RememberProviderArgs {
     engine: String,
     session_id: String,
     provider_id: String,
+    reset_model: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1128,6 +1129,7 @@ pub(super) async fn dispatch(
                 a.engine,
                 a.session_id,
                 a.provider_id,
+                a.reset_model,
             )
             .await)
         }

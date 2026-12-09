@@ -5,7 +5,6 @@ import type { ChannelOption } from "@/components/application/ai-chat/engine-mode
 import { ipc, type CliConfig, type EngineCatalog, type EngineInfo } from "@/lib/ipc";
 import {
   CLI_CONFIG_CHANGED_EVENT,
-  ENGINE_IDS,
   isChatModelId,
   isOfficialProvider,
   normalizeModelIds,
@@ -35,7 +34,7 @@ export interface EngineModelsState {
   selectedChannels: Record<string, string>;
   selectedModels: Record<string, string>;
   modelResets: Record<string, string>;
-  refresh: () => Promise<void>;
+  refresh: (engineId?: string) => Promise<void>;
   pendingEngines: Record<string, true>;
 }
 
@@ -44,16 +43,9 @@ const EMPTY_SELECTIONS: Record<string, string> = {};
 type ModelConnection = ReturnType<typeof providerModelConnection>;
 type ChannelProbe = ModelConnection & { models: string[] | null };
 
-function channelId(config: CliConfig, engine: EngineId, value?: string | null): string {
+function channelId(value?: string | null): string {
   const id = value?.trim() ?? "";
-  if (isOfficialProvider(id)) return PSEUDO_LOCAL;
-  const providers = config[engine]?.providers ?? {};
-  if (Object.hasOwn(providers, id) || id === PSEUDO_DISABLED) return id;
-  if (ENGINE_IDS.some((other) => other !== engine && Object.hasOwn(config[other]?.providers ?? {}, id))) {
-    return id;
-  }
-  const matches = Object.keys(providers).filter((key) => key.endsWith(`_${id}`) || id.endsWith(`_${key}`));
-  return matches.length === 1 ? matches[0] : id;
+  return isOfficialProvider(id) ? PSEUDO_LOCAL : id;
 }
 
 function modelOption(id: string): ModelOption {
@@ -165,6 +157,7 @@ export function useEngineModels(
   engines: EngineInfo[],
   models: Record<string, string>,
   pinModels: (updates: Record<string, string>, persist?: boolean) => Promise<void>,
+  activeEngine: string | undefined,
   /** Session-resolved channel per engine; falls back to `section.current`. */
   providers: Record<string, string> = EMPTY_SELECTIONS,
   workspacePath?: string,
@@ -334,47 +327,39 @@ export function useEngineModels(
       });
   }, [engines, catalogs, wsKey, probeCatalog]);
 
-  const probeChannels = useCallback((config: CliConfig) => {
-    const probes: Promise<void>[] = [];
-    if (context !== "local") return Promise.resolve([]);
-    for (const engine of engines) {
-      if (!engine.enabled) continue;
-      const engineId = engine.id as EngineId;
-      const section = config[engineId];
-      const id = channelId(config, engineId, providers[engineId] || defaultProviders[engineId] || section?.current);
-      if (id === PSEUDO_LOCAL || id === PSEUDO_DISABLED) continue;
-      const entry = providerEntries(engineId, section).find((provider) => provider.id === id);
-      if (!entry || entry.models !== undefined) continue;
-      const connection = providerModelConnection(engineId, entry);
-      if (!connection.baseUrl) continue;
-      const key = `${engineId}:${id}`;
-      const existing = channelRequests.current.get(key);
-      if (existing) {
-        probes.push(existing);
-        continue;
-      }
-      const request = ipc.fetchProviderModels(connection.baseUrl, connection.apiKey)
-        .then((result) => normalizeModelIds(result.models))
-        // A failed request is a settled probe with an unknown model list.
-        .catch(() => null)
-        .then((models) => {
-          if (channelRequests.current.get(key) === request) {
-            setChannelModels((prev) => {
-              const last = prev[key];
-              if (models === null && matchesConnection(last, connection)) return prev;
-              return { ...prev, [key]: { ...connection, models } };
-            });
-          }
-        });
-      channelRequests.current.set(key, request);
-      probes.push(request);
-    }
-    return Promise.all(probes);
+  const probeChannel = useCallback(async (config: CliConfig, engineId: EngineId) => {
+    if (context !== "local" || !engines.some((engine) => engine.id === engineId && engine.enabled)) return;
+    const section = config[engineId];
+    const id = channelId(providers[engineId] || defaultProviders[engineId] || section?.current);
+    if (id === PSEUDO_LOCAL || id === PSEUDO_DISABLED) return;
+    const entry = providerEntries(engineId, section).find((provider) => provider.id === id);
+    if (!entry || entry.models !== undefined) return;
+    const connection = providerModelConnection(engineId, entry);
+    if (!connection.baseUrl) return;
+    const key = `${engineId}:${id}`;
+    const existing = channelRequests.current.get(key);
+    if (existing) return existing;
+
+    const request = ipc.fetchProviderModels(connection.baseUrl, connection.apiKey)
+      .then((result) => normalizeModelIds(result.models))
+      // A failed request is a settled probe with an unknown model list.
+      .catch(() => null)
+      .then((models) => {
+        if (channelRequests.current.get(key) === request) {
+          setChannelModels((prev) => {
+            const last = prev[key];
+            if (models === null && matchesConnection(last, connection)) return prev;
+            return { ...prev, [key]: { ...connection, models } };
+          });
+        }
+      });
+    channelRequests.current.set(key, request);
+    return request;
   }, [engines, context, providers, defaultProviders]);
 
   useEffect(() => {
-    if (cliConfig) void probeChannels(cliConfig);
-  }, [cliConfig, probeChannels]);
+    if (cliConfig && activeEngine) void probeChannel(cliConfig, activeEngine as EngineId);
+  }, [cliConfig, probeChannel, activeEngine]);
 
   const { policies, defaultPolicies, channelsByEngine, selectedChannels } = useMemo(() => {
     const policies: Record<string, ModelPolicy> = {};
@@ -384,16 +369,16 @@ export function useEngineModels(
     const official = { id: PSEUDO_LOCAL, label: t("settings.cliOfficial") };
     for (const engine of engines) {
       const engineId = engine.id as EngineId;
-      const section = cliConfig?.[engineId];
+      const section = context === "local" ? cliConfig?.[engineId] : undefined;
       const entries = providerEntries(engineId, section);
       const catalog = catalogs[engineId];
-      const defaultChannel = cliConfig
-        ? channelId(cliConfig, engineId, defaultProviders[engineId] || section?.current)
+      const defaultChannel = context === "local" && cliConfig
+        ? channelId(defaultProviders[engineId] || section?.current)
         : undefined;
-      const selectedChannel = catalog?.remote
+      const selectedChannel = context === "remote"
         ? PSEUDO_LOCAL
-        : providers[engineId] && cliConfig
-          ? channelId(cliConfig, engineId, providers[engineId])
+        : defaultChannel && providers[engineId]
+          ? channelId(providers[engineId])
           : defaultChannel;
       const policyFor = (channel: string | undefined) => modelPolicy({
         engine: engineId,
@@ -412,12 +397,12 @@ export function useEngineModels(
       // deleted channel. The selected id remains the old binding until a pick.
       const hasCustomBinding = selectedChannel && !isOfficialProvider(selectedChannel) &&
         selectedChannel !== PSEUDO_DISABLED;
-      channelsByEngine[engineId] = !catalog?.remote && (entries.length || hasCustomBinding)
+      channelsByEngine[engineId] = context === "local" && (entries.length || hasCustomBinding)
         ? [official, ...entries.map((entry) => ({ id: entry.id, label: entry.name }))]
         : [];
     }
     return { policies, defaultPolicies, channelsByEngine, selectedChannels };
-  }, [engines, cliConfig, catalogs, customModels, providers, defaultProviders, channelModels, t]);
+  }, [engines, cliConfig, context, catalogs, customModels, providers, defaultProviders, channelModels, t]);
 
   const { modelsByEngine, selectedModels, modelResets, defaultPins } = useMemo(() => {
     const modelsByEngine: Record<string, ModelOption[]> = {};
@@ -443,13 +428,13 @@ export function useEngineModels(
       const fallback = defaults.options[0]?.id;
       const savedIsKnown = modelSelection(engineId, saved, defaults).known;
       const invalidDefault = Boolean(saved) && !savedIsKnown && defaults.canResetDefault;
-      if (engine.enabled && cliConfig && !defaults.remote && fallback &&
+      if (engine.enabled && context === "local" && cliConfig && fallback &&
           (!saved || !isChatModelId(saved) || invalidDefault)) {
         defaultPins[engineId] = fallback;
       }
     }
     return { modelsByEngine, selectedModels, modelResets, defaultPins };
-  }, [engines, policies, defaultPolicies, selectedChannels, displayedModels, models, cliConfig]);
+  }, [engines, policies, defaultPolicies, selectedChannels, displayedModels, models, cliConfig, context]);
 
   useEffect(() => {
     if (Object.keys(defaultPins).length > 0) void pinModels(defaultPins);
@@ -459,10 +444,13 @@ export function useEngineModels(
     const result: Record<string, true> = {};
     for (const { id, enabled } of engines) {
       if (!enabled) continue;
-      if (selectedChannels[id] === PSEUDO_LOCAL ? pending[id] : policies[id].pending) result[id] = true;
+      const loading = !selectedChannels[id] || selectedChannels[id] === PSEUDO_LOCAL
+        ? pending[id]
+        : id === activeEngine && policies[id].pending;
+      if (loading) result[id] = true;
     }
     return result;
-  }, [engines, pending, policies, selectedChannels]);
+  }, [engines, pending, policies, selectedChannels, activeEngine]);
 
   // Manual refresh from the flyout: re-read provider configs and re-probe the
   // catalogs. The probe effect skips engines already probed, so settings edits
@@ -470,7 +458,7 @@ export function useEngineModels(
   // context plus every remote context already cached: all local workspaces
   // share one catalog, so refreshing any of them covers the rest, while each
   // remote (distro) workspace keeps its own and would otherwise stay stale.
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (engineId = activeEngine) => {
     const freshCliConfig = await readConfig();
     // Local context first — probed with the active workspace when that one is
     // local, so the spinner lands in the bucket the picker reads — then every
@@ -500,9 +488,9 @@ export function useEngineModels(
         );
       }
     }
-    if (freshCliConfig) probes.push(probeChannels(freshCliConfig));
+    if (freshCliConfig && engineId) probes.push(probeChannel(freshCliConfig, engineId as EngineId));
     await Promise.all(probes);
-  }, [engines, wsKey, context, applyCatalog, markPending, contextByWs, probeChannels, readConfig]);
+  }, [engines, wsKey, context, applyCatalog, markPending, contextByWs, probeChannel, readConfig, activeEngine]);
 
   return {
     catalogs,

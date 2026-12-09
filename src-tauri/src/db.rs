@@ -305,7 +305,16 @@ impl Db {
         model: &str,
         now: i64,
     ) -> Result<(), String> {
-        let conn = self.0.lock();
+        Self::write_session_model(&self.0.lock(), engine, session_id, model, now)
+    }
+
+    fn write_session_model(
+        conn: &Connection,
+        engine: &str,
+        session_id: &str,
+        model: &str,
+        now: i64,
+    ) -> Result<(), String> {
         conn.execute(
             "INSERT INTO session_models(engine, session_id, model, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -352,9 +361,11 @@ impl Db {
         session_id: &str,
         provider_id: &str,
         now: i64,
+        reset_model: bool,
     ) -> Result<(), String> {
-        let conn = self.0.lock();
-        conn.execute(
+        let mut conn = self.0.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let written = tx.execute(
             "INSERT INTO session_providers(engine, session_id, provider_id, updated_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(engine, session_id) DO UPDATE
@@ -363,7 +374,10 @@ impl Db {
             rusqlite::params![engine, session_id, provider_id, now],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        if reset_model && written != 0 {
+            Self::write_session_model(&tx, engine, session_id, "", now)?;
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Approve (or re-approve) a device. Unknown ids are ignored: the row is
@@ -1298,11 +1312,11 @@ mod tests {
         };
         assert_eq!(read(), None, "no record yet");
 
-        db.remember_session_provider("claude", "s1", "chan-a", 10)
+        db.remember_session_provider("claude", "s1", "chan-a", 10, false)
             .unwrap();
         assert_eq!(read().as_deref(), Some("chan-a"), "the channel survives");
 
-        db.remember_session_provider("claude", "s1", "__local_settings_json__", 20)
+        db.remember_session_provider("claude", "s1", "__local_settings_json__", 20, false)
             .unwrap();
         assert_eq!(
             read().as_deref(),
@@ -1310,7 +1324,7 @@ mod tests {
             "newest wins"
         );
 
-        db.remember_session_provider("claude", "s1", "stale-chan", 12)
+        db.remember_session_provider("claude", "s1", "stale-chan", 12, false)
             .unwrap();
         assert_eq!(
             read().as_deref(),

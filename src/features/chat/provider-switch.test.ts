@@ -1,9 +1,11 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
+import i18n from "@/lib/i18n";
 import { PSEUDO_LOCAL } from "@/features/settings/providers";
 import { useChatStore } from "./store";
 import { sessionProvider, sessionSelection } from "./store/selection";
 import { EMPTY_SESSION } from "./store/stream";
+import { optimisticMeta } from "./store/engine-events";
 
 vi.mock("@/lib/ipc", () => ({ ipc: {
   setCurrentProvider: vi.fn(async () => {}),
@@ -51,13 +53,48 @@ it("uses the new channel's default on an explicit switch without taking it from 
   const state = useChatStore.getState();
   expect(state.models.codex).toBe("relay-model");
   expect(sessionSelection(state, "codex", "native", "/ws")).toEqual({ model: null, provider: null });
-  expect(state.active?.model).toBe("");
+  expect(state.bySession["codex/native"].activeModel).toBe("");
+});
+
+it("sends with the new Codex channel's default after reopening, even without a model whitelist", async () => {
+  const sessionId = "reopened";
+  const workspacePath = tab.workspacePath;
+  const key = `codex/${sessionId}`;
+  const native = { engine: "codex", sessionId, workspacePath, model: "a-model" };
+  useChatStore.setState({
+    active: native, openTabs: [native], providers: { codex: "channel-a" },
+    sessions: [{
+      ...optimisticMeta("codex", sessionId, workspacePath, "existing"),
+      provider: "channel-a", model: "a-model",
+    }],
+    bySession: {
+      [key]: {
+        ...EMPTY_SESSION,
+        activeProvider: "channel-a",
+        activeModel: "a-model",
+        messages: [{ role: "assistant", text: "previous reply", ts: "", model: "a-model", seq: 1 }],
+      },
+    },
+    refreshSessionUsage: vi.fn(async () => {}),
+  });
+  vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "reopened-run", sessionId });
+
+  await useChatStore.getState().setProvider("codex", "channel-b");
+  expect(ipc.rememberSessionProvider).toHaveBeenCalledExactlyOnceWith("codex", sessionId, "channel-b", true);
+  expect(useChatStore.getState().sessions[0]).toMatchObject({ provider: "channel-b", model: "" });
+  useChatStore.getState().closeTab("codex", sessionId, workspacePath);
+  await useChatStore.getState().selectSession("codex", sessionId, workspacePath);
+  await useChatStore.getState().send("continue", []);
+
+  expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    sessionId, providerId: "channel-b", model: "",
+  }));
 });
 
 it("does not retry a send on another account when its bound provider was deleted", async () => {
   const deleted = "8ceb5a82-f714-42c2-868f-1fa779fe22b8";
   const native = { ...tab, sessionId: "native", model: "" };
-  const error = `provider ${deleted} not found for engine codex`;
+  const error = `CCGUI_PROVIDER_NOT_FOUND: ${deleted}`;
   vi.mocked(ipc.sendMessage).mockRejectedValueOnce(error);
   useChatStore.setState({
     active: native, openTabs: [native], providers: { codex: "backup" }, models: { codex: "backup-model" },
@@ -69,7 +106,7 @@ it("does not retry a send on another account when its bound provider was deleted
   expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: deleted, model: "" }));
   expect(ipc.rememberSessionProvider).not.toHaveBeenCalled();
   const state = useChatStore.getState();
-  expect(state.bySession["codex/native"].error).toBe(error);
+  expect(state.bySession["codex/native"].error).toBe(i18n.t("chat.channelMissing", { id: deleted }));
   expect(sessionProvider(state, native)).toBe(deleted);
 });
 

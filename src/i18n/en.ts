@@ -477,6 +477,7 @@ export const en: Messages = {
     channelPicker: "Channel",
     channelUnselected: "No channel",
     currentChannel: "Current channel: {{name}}",
+    channelMissing: "Channel {{id}} is unavailable. Choose another channel in the model menu.",
     channelFilterPlaceholder: "Filter channels…",
     noMatchingChannels: "No matching channels",
     modelGroupEnterprise: "Enterprise Models",

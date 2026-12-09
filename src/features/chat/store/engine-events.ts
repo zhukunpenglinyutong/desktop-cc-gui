@@ -911,9 +911,6 @@ const pendingSessionModels = new Map<string, string>();
  *  of a new session and can only be filed under the id the `session` event
  *  carries. */
 const pendingSessionEfforts = new Map<string, string>();
-/** Same hand-off for the in-app channel: spawn injects env from this id, and
- *  a brand-new session only learns its native id from the `session` event. */
-const pendingSessionProviders = new Map<string, string>();
 
 export function rememberModelForRun(
   key: string,
@@ -927,14 +924,6 @@ export function rememberEffortForRun(
   effort: string | null | undefined,
 ) {
   if (effort) pendingSessionEfforts.set(key, effort);
-}
-
-export function rememberProviderForRun(
-  key: string,
-  provider: string | null | undefined,
-) {
-  if (provider) pendingSessionProviders.set(key, provider);
-  else pendingSessionProviders.delete(key);
 }
 
 function onSession(
@@ -1027,11 +1016,8 @@ function onSession(
       .rememberSessionEffort?.(event.engine, nativeId, sentEffort)
       ?.catch(() => {});
   }
-  const sentProvider =
-    pendingSessionProviders.get(fromKey) ?? pendingSessionProviders.get(key);
+  const sentProvider = fromKey === pendingKey ? state.bySession[fromKey]?.activeProvider : undefined;
   if (sentProvider) {
-    pendingSessionProviders.delete(fromKey);
-    pendingSessionProviders.delete(key);
     void ipc
       .rememberSessionProvider?.(event.engine, nativeId, sentProvider)
       ?.catch(() => {});

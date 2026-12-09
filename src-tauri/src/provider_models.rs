@@ -153,6 +153,8 @@ pub(crate) async fn fetch_provider_models_inner(
     }
 
     let client = reqwest::Client::builder()
+        // Relay credentials belong only to the configured endpoint.
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .build()
@@ -221,6 +223,37 @@ pub async fn fetch_provider_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn authenticated_model_probe_does_not_follow_a_cross_origin_redirect() {
+        use axum::{http::HeaderMap, response::Redirect, routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_url = format!("http://{}/models", target.local_addr().unwrap());
+        let target_server = tokio::spawn(async move {
+            let router = Router::new().route("/models", get(|| async { r#"["wrong-origin"]"# }));
+            axum::serve(target, router).await.unwrap();
+        });
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", origin.local_addr().unwrap());
+        let origin_server = tokio::spawn(async move {
+            let router = Router::new().route(
+                "/v1/models",
+                get(move |headers: HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer test-key");
+                    assert_eq!(headers["x-api-key"], "test-key");
+                    Redirect::temporary(&redirect_url)
+                }),
+            );
+            axum::serve(origin, router).await.unwrap();
+        });
+
+        let result = fetch_provider_models_inner(base_url, "test-key".into()).await;
+        origin_server.abort();
+        target_server.abort();
+        assert!(result.unwrap_err().contains("HTTP 307"));
+    }
 
     #[test]
     fn candidates_plain_base() {

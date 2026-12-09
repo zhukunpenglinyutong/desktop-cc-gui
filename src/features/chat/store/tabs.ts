@@ -49,7 +49,11 @@ export interface TabHelpers {
   activateTab: (tab: ActiveSession | null) => void;
   /** Stamp a per-tab composer override (model/effort) onto the active tab. */
   stampActiveTab: (patch: Partial<ActiveSession>) => void;
-  stampTab: (tab: ActiveSession, patch: Partial<ActiveSession>) => void;
+  stampTab: (
+    tab: ActiveSession,
+    patch: Partial<ActiveSession>,
+    sessionUpdates?: Pick<ChatStore, "bySession" | "sessions">,
+  ) => void;
   /** Remove a tab; when it was active, fall back to its nearest neighbor. */
   removeTab: (
     engine: string,
@@ -144,20 +148,20 @@ export function createTabActions(
     }
   }
 
-  function stampTab(tab: ActiveSession, patch: Partial<ActiveSession>) {
+  const stampTab: TabHelpers["stampTab"] = (tab, patch, sessionUpdates) => {
     set((state) => {
       const matches = (item: ActiveSession) =>
         sameTab(item, tab.engine, tab.sessionId, tab.workspacePath);
       const isActive = state.active !== null && matches(state.active);
       const current = isActive ? state.active : state.openTabs.find(matches);
-      if (!current) return state;
+      if (!current) return sessionUpdates ?? state;
       const updated = { ...current, ...patch };
       const openTabs = state.openTabs.map((item) => matches(item) ? updated : item);
       const active = isActive ? updated : state.active;
       persistTabs(openTabs, active);
-      return { openTabs, active };
+      return { ...sessionUpdates, openTabs, active };
     });
-  }
+  };
 
   function stampActiveTab(patch: Partial<ActiveSession>) {
     const active = get().active;

@@ -39,6 +39,10 @@ export function errorText(err: unknown): string {
     }
     const git = gitErrorText(text);
     if (git !== null) return git;
+    const missingProvider = "CCGUI_PROVIDER_NOT_FOUND:";
+    if (text.startsWith(missingProvider)) {
+      return i18n.t("chat.channelMissing", { id: text.slice(missingProvider.length).trim() }) || text;
+    }
     const prefix = "CCGUI_PROVIDER_MIGRATION_CONFLICT:";
     if (text.startsWith(prefix)) {
       try {

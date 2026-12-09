@@ -6,12 +6,13 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
-import { patchSession } from "./stream";
+import { EMPTY_SESSION, patchSession } from "./stream";
 import { isOfficialProvider, notifyCliConfigChanged, PSEUDO_LOCAL } from "@/features/settings/providers";
 import { sessionProvider, usesEngineDefaultProvider } from "./selection";
 import { persistSettings } from "./settings-persist";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
+import type { TabHelpers } from "./tabs";
 
 /**
  * Preference actions: composer permission, service tiers, per-engine
@@ -23,7 +24,7 @@ export interface PreferenceDeps {
   set: StoreSet;
   get: StoreGet;
   stampActiveTab: (patch: Partial<ActiveSession>) => void;
-  stampTab: (tab: ActiveSession, patch: Partial<ActiveSession>) => void;
+  stampTab: TabHelpers["stampTab"];
 }
 
 export function createPreferenceActions(
@@ -134,10 +135,25 @@ export function createPreferenceActions(
         !== canonicalProvider(id);
       try {
         if (active?.sessionId) {
-          await ipc.rememberSessionProvider(engine, active.sessionId, id);
-          const key = sessionKey(engine, active.sessionId, active.workspacePath);
-          patchSession(set, key, { activeProvider: id });
-          if (changed) stampTab(active, { provider: undefined, model: "" });
+          const { sessionId, workspacePath } = active;
+          await ipc.rememberSessionProvider(engine, sessionId, id, changed);
+          const key = sessionKey(engine, sessionId, workspacePath);
+          const { bySession, sessions } = get();
+          // An empty selector asks the new channel for its default. Both the
+          // cached session and the sidebar row must override the old transcript.
+          stampTab(active, { provider: undefined, ...(changed ? { model: undefined } : {}) }, {
+            bySession: {
+              ...bySession,
+              [key]: {
+                ...(bySession[key] ?? EMPTY_SESSION),
+                activeProvider: id,
+                ...(changed ? { activeModel: "" } : {}),
+              },
+            },
+            sessions: sessions.map((meta) => meta.engine === engine && meta.sessionId === sessionId
+              ? { ...meta, provider: id, ...(changed ? { model: "" } : {}) }
+              : meta),
+          });
         } else {
           await ipc.setCurrentProvider(engine, id);
           await applyDefaultProvider(engine, id);

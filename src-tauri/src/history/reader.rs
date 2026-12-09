@@ -305,12 +305,14 @@ pub async fn remember_session_effort(
 
 /// Remember the in-app channel a session ran. Spawn injects env from this id
 /// and never rewrites the CLI's own files — see [`SessionMeta::provider`].
+/// An explicit channel switch also resets the saved model in the same write.
 #[tauri::command]
 pub async fn remember_session_provider(
     state: tauri::State<'_, crate::AppState>,
     engine: String,
     session_id: String,
     provider_id: String,
+    reset_model: Option<bool>,
 ) -> Result<(), String> {
     if provider_id.trim().is_empty() {
         return Ok(());
@@ -337,7 +339,13 @@ pub async fn remember_session_provider(
     let sink = Arc::clone(&state.sink);
     tauri::async_runtime::spawn_blocking(move || {
         let provider = crate::config::selected_provider_id(&engine, Some(&provider_id))?;
-        db.remember_session_provider(&engine, &session_id, &provider, now)
+        db.remember_session_provider(
+            &engine,
+            &session_id,
+            &provider,
+            now,
+            reset_model.unwrap_or_default(),
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -3074,7 +3082,7 @@ mod tests {
         db.record_accepted_internal_frame_hash("omp", "kept", &"b".repeat(64), &workspace.to_string_lossy())
             .unwrap();
         for session_id in ["sid-1", "kept"] {
-            db.remember_session_provider("omp", session_id, "provider", 1).unwrap();
+            db.remember_session_provider("omp", session_id, "provider", 1, false).unwrap();
             let session = SessionMeta {
                 engine: "omp".into(),
                 session_id: session_id.into(),
@@ -4052,7 +4060,7 @@ mod tests {
             ).unwrap();
             db.remember_session_model(engine, "failed", "model", 1).unwrap();
             db.remember_session_effort(engine, "failed", "high", 1).unwrap();
-            db.remember_session_provider(engine, "failed", "provider", 1).unwrap();
+            db.remember_session_provider(engine, "failed", "provider", 1, false).unwrap();
             let session = SessionMeta {
                 engine: engine.into(),
                 session_id: "failed".into(),
