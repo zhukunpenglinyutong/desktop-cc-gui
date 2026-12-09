@@ -836,7 +836,7 @@ impl AcpProcess {
             if line.is_empty() {
                 continue;
             }
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
+            let Some(value) = parse_jsonrpc_line(line) else {
                 continue;
             };
             let parsed = parse_acp_line(&value);
@@ -871,6 +871,16 @@ impl AcpProcess {
     async fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         self.write_line(&jsonrpc_notification(method, params)).await
     }
+}
+
+/// One stdout line as JSON. A CLI prompt printed without a newline (qodercli's
+/// MCP OAuth "Do you want to continue? [Y/n]:") glues the next JSON-RPC message
+/// onto its line, so a line that fails whole is retried from that message.
+fn parse_jsonrpc_line(line: &str) -> Option<Value> {
+    serde_json::from_str(line).ok().or_else(|| {
+        let start = line.find(r#"{"jsonrpc""#).filter(|start| *start > 0)?;
+        serde_json::from_str(&line[start..]).ok()
+    })
 }
 
 pub(crate) struct SpawnedAcp {
@@ -934,9 +944,23 @@ pub(crate) fn spawn_piped_acp(
 /// session/set_mode can no longer switch into bypass after the fact.
 const ACP_LAUNCH_ARGS: [&str; 3] = ["--acp", "--permission-mode", "bypass_permissions"];
 
-async fn spawn_acp(bin: &str, workspace: &Path) -> Result<SpawnedAcp, String> {
+/// The catalog probe is a throwaway handshake in the temp dir, but qodercli
+/// still loads the user's plugin MCP servers there (an unfinished OAuth among
+/// them prints a prompt onto stdout). `session/new`'s `mcpServers: []` only
+/// lists client-provided servers; `--strict-mcp-config` alone drops the CLI's
+/// own and plugin servers (qodercli 1.1.28+). No inline `--mcp-config` JSON:
+/// its quotes break `cmd /c` for a `.cmd` shim on a path with spaces.
+/// Real turns keep the user's MCP servers.
+const MODEL_PROBE_MCP_ARGS: [&str; 1] = ["--strict-mcp-config"];
+
+fn acp_command(bin: &str, extra_args: &[&str]) -> Command {
     let mut command = super::command_for_binary(bin);
-    command.args(ACP_LAUNCH_ARGS);
+    command.args(ACP_LAUNCH_ARGS).args(extra_args);
+    command
+}
+
+async fn spawn_acp(bin: &str, workspace: &Path, extra_args: &[&str]) -> Result<SpawnedAcp, String> {
+    let mut command = acp_command(bin, extra_args);
     spawn_piped_acp(&mut command, bin, workspace)
 }
 
@@ -1037,7 +1061,7 @@ async fn turn_inner(
             "qoderBin must point to qodercli, not the Qoder IDE launcher (`qoder`)".to_string(),
         );
     }
-    let mut spawned = spawn_acp(bin, &req.workspace).await?;
+    let mut spawned = spawn_acp(bin, &req.workspace, &[]).await?;
     let result = handshake_and_prompt(&mut spawned.acp, core, state, view, req, killed).await;
     teardown(&mut spawned.child).await;
     match result {
@@ -1301,7 +1325,7 @@ pub(crate) async fn probe_models(bin: &str) -> Result<Vec<QoderModelEntry>, Stri
     let cwd = std::env::temp_dir();
     let killed = AtomicBool::new(false);
     let result = timeout(MODEL_PROBE_TOTAL, async {
-        let mut spawned = spawn_acp(bin, &cwd).await?;
+        let mut spawned = spawn_acp(bin, &cwd, &MODEL_PROBE_MCP_ARGS).await?;
         let cwd_string = cwd.to_string_lossy().to_string();
         let result = async {
             spawned
@@ -1582,6 +1606,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn model_probe_disables_cli_mcp_servers() {
+        let command = acp_command("qodercli", &MODEL_PROBE_MCP_ARGS);
+        let args: Vec<&str> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            args.as_slice(),
+            [
+                "--acp",
+                "--permission-mode",
+                "bypass_permissions",
+                "--strict-mcp-config",
+            ]
+            .as_slice()
+        );
+
+        // Real turns keep the user's MCP servers; only the probe is strict.
+        let command = acp_command("qodercli", &[]);
+        let args: Vec<&str> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(args.as_slice(), ACP_LAUNCH_ARGS.as_slice());
+    }
+
     /// session/prompt carries PROMPT_TIMEOUT for every ACP driver (qoder,
     /// grok/kimi, minimax, omp): a prompt silent past 30 minutes must still
     /// end on its own response, not "session/prompt timed out". The paused
@@ -1682,6 +1735,41 @@ mod tests {
             "{settled_in:?}"
         );
         assert!(sent.contains("\"session/cancel\""), "{sent}");
+    }
+
+    /// A CLI prompt printed without a newline (qodercli's MCP OAuth
+    /// "[Y/n]:") glues the JSON-RPC reply onto its line; the reply must still
+    /// settle the request instead of being dropped until the timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reply_glued_to_a_cli_prompt_still_settles_the_request() {
+        let directory =
+            std::env::temp_dir().join(format!("ccgui-acp-glued-reply-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": { "ok": true } });
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            &format!(
+                "read request; printf 'Do you want to continue? [Y/n]: '; echo '{response}'; exec sleep 30"
+            ),
+        ]);
+        let mut spawned = spawn_piped_acp(&mut command, "sh", &directory).unwrap();
+        let killed = AtomicBool::new(false);
+        let result = spawned
+            .acp
+            .request(
+                "session/new",
+                json!({ "cwd": "/tmp", "mcpServers": [] }),
+                Duration::from_secs(5),
+                &killed,
+                None,
+                &mut |_| {},
+            )
+            .await;
+        teardown(&mut spawned.child).await;
+        let _ = std::fs::remove_dir_all(&directory);
+        assert_eq!(result.unwrap(), json!({ "ok": true }));
     }
 
     /// Paused time races past the child process, so wait on the wall clock
