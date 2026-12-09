@@ -317,6 +317,8 @@ export const en: Messages = {
     planReviewDismiss: "Got it",
     planReviewFeedbackRequired: "Change feedback must not be empty",
     anchorNavigation: "Message anchors",
+    conversationToc: "Conversation TOC",
+    conversationTocNoText: "Message without text",
     anchorUserTitle: "User #{{index}}",
     backToTop: "Back to top",
     backToBottom: "Back to bottom",
