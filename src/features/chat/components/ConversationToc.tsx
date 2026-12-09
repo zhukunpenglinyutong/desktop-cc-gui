@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import List from "lucide-react/dist/esm/icons/list";
 import { cx } from "@/utils/cx";
@@ -36,10 +36,12 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
   const progressId = `${panelId}-progress`;
   const navRef = useRef<HTMLElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const listRef = useRef<HTMLOListElement>(null);
   // Mount the list on its first open and keep it mounted for the exit transition.
-  const [open, setOpen] = useState<boolean | null>(null);
-  const hasOpened = open !== null;
-  const expanded = open === true;
+  const [mode, setMode] = useState<"preview" | "activated" | "closed" | null>(null);
+  const hasOpened = mode !== null;
+  const expanded = mode === "preview" || mode === "activated";
+  const preview = () => setMode(current => current === "activated" ? current : "preview");
   const summaries = useMemo(
     () => hasOpened ? turns.map((turn) => conversationTurnSummary(turn.text)) : [],
     [hasOpened, turns],
@@ -50,7 +52,7 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
     if (focused !== triggerRef.current && navRef.current?.contains(focused)) {
       triggerRef.current?.focus({ preventScroll: true });
     }
-    setOpen(false);
+    setMode("closed");
   }, []);
 
   useEffect(() => {
@@ -75,6 +77,18 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
   const activeIndex = turns.findIndex(({ id }) => id === activeTurnId);
   const progress = activeIndex < 0 ? String(turns.length) : `${activeIndex + 1}/${turns.length}`;
 
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!expanded || !list) return;
+    const current = list.querySelector('[aria-current="location"]');
+    if (!current) return;
+    // Move only the directory's scrollbar; the chat and outer pane stay put.
+    const item = current.getBoundingClientRect();
+    const view = list.getBoundingClientRect();
+    if (item.top < view.top) list.scrollTop += item.top - view.top;
+    else if (item.bottom > view.bottom) list.scrollTop += item.bottom - view.bottom;
+  }, [expanded, activeIndex]);
+
   return (
     <nav
       ref={navRef}
@@ -83,7 +97,7 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
         if (expanded && event.pointerType === "mouse") close();
       }}
       onBlur={(event) => {
-        if (expanded && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+        if (expanded && !event.currentTarget.contains(event.relatedTarget)) setMode("closed");
       }}
     >
       <button
@@ -95,12 +109,12 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
         aria-expanded={expanded}
         aria-controls={panelId}
         onPointerEnter={(event) => {
-          if (event.pointerType === "mouse") setOpen(true);
+          if (event.pointerType === "mouse") preview();
         }}
         onFocus={(event) => {
-          if (event.currentTarget.matches(":focus-visible")) setOpen(true);
+          if (event.currentTarget.matches(":focus-visible")) preview();
         }}
-        onClick={() => expanded ? close() : setOpen(true)}
+        onClick={() => mode === "activated" ? close() : setMode("activated")}
         className="pointer-events-auto flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-separator-border/80 bg-background-primary-default/90 px-2 py-1.5 text-text-secondary shadow-xs backdrop-blur-sm hover:text-text-primary focus-visible:outline-2 focus-visible:outline-border-focus-ring"
       >
         <List className="size-3.5 shrink-0" aria-hidden />
@@ -125,7 +139,7 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
                 <span className="truncate">{label}</span>
                 <span className="shrink-0 tabular-nums">{progress}</span>
               </header>
-              <ol className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain p-1.5">
+              <ol ref={listRef} className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain p-1.5">
                 {turns.map(({ id }, index) => {
                   const summary = summaries[index] || t("chat.conversationTocNoText");
                   return (

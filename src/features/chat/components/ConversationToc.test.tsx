@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import type { Message } from "@/lib/ipc";
+import type { VirtualizerOptions } from "@tanstack/react-virtual";
 import { EMPTY_SESSION } from "../store/stream";
 import { MessageTimeline } from "./MessageTimeline";
 
@@ -15,7 +16,9 @@ const virtualList = vi.hoisted(() => ({
   scrollToOffset: vi.fn(),
 }));
 
-vi.mock("@tanstack/react-virtual", () => ({ useVirtualizer: () => virtualList }));
+type ListOptions = VirtualizerOptions<HTMLDivElement, Element>;
+const useTestVirtualizer = vi.hoisted(() => vi.fn<(_options: Partial<ListOptions>) => typeof virtualList>());
+vi.mock("@tanstack/react-virtual", () => ({ useVirtualizer: useTestVirtualizer }));
 
 class ObserverStub {
   observe() {}
@@ -71,6 +74,7 @@ describe("Conversation TOC in MessageTimeline", () => {
     vi.stubGlobal("IntersectionObserver", ObserverStub);
     vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
     await i18n.changeLanguage("en");
+    useTestVirtualizer.mockReset().mockReturnValue(virtualList);
     // Only the latest prompt has a DOM row. The preceding prompts exist
     // solely in the virtualizer's index.
     virtualList.getVirtualItems.mockReset().mockReturnValue([{ index: 5, key: 7, start: 600 }]);
@@ -134,6 +138,81 @@ describe("Conversation TOC in MessageTimeline", () => {
     ));
     expect(trigger().getAttribute("aria-expanded")).toBe("false");
     expect(document.activeElement).toBe(trigger());
+  });
+
+  it("keeps a hover preview open on the first mouse click and closes on the second", () => {
+    render();
+    act(() => pointer(trigger(), "pointerover", "mouse"));
+    act(() => {
+      pointer(trigger(), "pointerdown", "mouse");
+      trigger().focus();
+      pointer(trigger(), "pointerup", "mouse");
+      trigger().click();
+    });
+    expect(trigger().getAttribute("aria-expanded")).toBe("true");
+    act(() => trigger().click());
+    expect(trigger().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("reveals the current item on reopen without moving the conversation", () => {
+    render();
+    act(() => vi.advanceTimersByTime(16));
+    act(() => trigger().click());
+    const list = panel().querySelector("ol")!;
+    const current = turnButton(3);
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 10, 100, 80));
+    vi.spyOn(current, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 120, 100, 32));
+    act(() => { pressEscape(); });
+    act(() => trigger().click());
+    expect(list.scrollTop).toBe(62);
+    expect(virtualList.scrollToIndex).not.toHaveBeenCalled();
+  });
+
+  it("retains the selected turn at a shared bottom offset until scrolling resumes", () => {
+    render();
+    const scroller = container.querySelector("[data-virtual-inner]")!.parentElement!;
+    Object.defineProperties(scroller, { scrollHeight: { value: 500 }, clientHeight: { value: 200 } });
+    act(() => trigger().click());
+    act(() => turnButton(2).click());
+    scroller.scrollTop = 300;
+    act(() => {
+      scroller.dispatchEvent(new Event("scroll"));
+      vi.advanceTimersByTime(16);
+    });
+    expect(trigger().textContent).toBe("2/3");
+    act(() => scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: 100 })));
+    act(() => vi.advanceTimersByTime(16));
+    expect(trigger().textContent).toBe("3/3");
+  });
+
+  it("keeps the reading offset on reply growth and the same visible row on prepend", async () => {
+    const { Virtualizer } = await vi.importActual<typeof import("@tanstack/react-virtual")>("@tanstack/react-virtual");
+    render();
+    const options = useTestVirtualizer.mock.lastCall![0];
+    const viewport = document.createElement("div");
+    let top = 300;
+    const list = new Virtualizer<HTMLDivElement, Element>({
+      ...options,
+      count: 6,
+      getScrollElement: () => viewport,
+      estimateSize: () => 100,
+      getItemKey: index => index,
+      observeElementRect: (_, emit) => { emit({ height: 300, width: 500 }); },
+      observeElementOffset: (_, emit) => { emit(top, false); },
+      scrollToFn: (offset, { adjustments = 0 }) => { top = offset + adjustments; },
+    });
+    const dispose = list._didMount();
+    try {
+      list._willUpdate();
+      list.getVirtualItems();
+      list.resizeItem(5, 200);
+      expect(top).toBe(300);
+      list.setOptions({ ...list.options, count: 8, getItemKey: index => index - 2 });
+      list._willUpdate();
+      expect(top).toBe(500);
+    } finally {
+      dispose();
+    }
   });
 
   it("supports touch activation and jumps to an older virtualized user row", () => {

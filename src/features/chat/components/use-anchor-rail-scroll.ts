@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState, type MutableRefObject, 
 import type { Virtualizer } from "@tanstack/react-virtual";
 import type { AnchorRow } from "./timeline-anchors";
 
-type TurnJump = { id: string; rowIndex: number; behavior: ScrollBehavior };
+type TurnJump = { rowIndex: number; behavior: ScrollBehavior };
 
 function hasReachedTurn(
   virtualizer: Virtualizer<HTMLDivElement, Element>,
@@ -33,7 +33,14 @@ export function useAnchorRailScroll({
   userPausedRef: MutableRefObject<boolean>;
 }) {
   const [activeAnchorId, setActiveAnchorId] = useState<string | null>(null);
+  // Several turns can share the last reachable scroll offset. Keep the
+  // reader's explicit choice separate from the viewport's inferred turn.
+  const [selectedTurnId, setSelectedTurnId] = useState<string | null>(null);
   const pendingJumpRef = useRef<TurnJump | null>(null);
+  const clearTurnSelection = useCallback(() => {
+    pendingJumpRef.current = null;
+    setSelectedTurnId(null);
+  }, []);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -41,33 +48,32 @@ export function useAnchorRailScroll({
       // Stop an in-flight glide before keep-alive saves the scroll position.
       if (el && pendingJumpRef.current) {
         virtualizer.scrollToOffset(el.scrollTop, { behavior: "instant" });
+        clearTurnSelection();
       }
-      pendingJumpRef.current = null;
       return;
     }
     if (!el || anchors.length === 0) {
-      pendingJumpRef.current = null;
+      clearTurnSelection();
       setActiveAnchorId(null);
       return;
     }
     // An earlier page can arrive while a native smooth scroll is still
     // using its original index. Resolve the same prompt in the new rows.
-    const jump = pendingJumpRef.current;
-    if (jump) {
-      const row = anchors.find((anchor) => anchor.id === jump.id);
-      if (!row) pendingJumpRef.current = null;
-      else if (row.rowIndex !== jump.rowIndex) {
+    if (selectedTurnId) {
+      const row = anchors.find((anchor) => anchor.id === selectedTurnId);
+      const jump = pendingJumpRef.current;
+      if (!row) clearTurnSelection();
+      else if (jump && row.rowIndex !== jump.rowIndex) {
         jump.rowIndex = row.rowIndex;
         virtualizer.scrollToIndex(row.rowIndex, { align: "start", behavior: jump.behavior });
       }
     }
 
-    const clearJump = () => { pendingJumpRef.current = null; };
     let raf = 0;
     const update = () => {
       raf = 0;
       const pending = pendingJumpRef.current;
-      if (pending && hasReachedTurn(virtualizer, el, pending.rowIndex)) clearJump();
+      if (pending && hasReachedTurn(virtualizer, el, pending.rowIndex)) pendingJumpRef.current = null;
       if (el.scrollHeight - el.scrollTop - el.clientHeight <= 1) {
         setActiveAnchorId(anchors[anchors.length - 1].id);
         return;
@@ -90,18 +96,28 @@ export function useAnchorRailScroll({
     };
     onScroll();
     el.addEventListener("scroll", onScroll, { passive: true });
-    const wrapper = el.parentElement;
-    wrapper?.addEventListener("wheel", clearJump, { passive: true });
-    wrapper?.addEventListener("pointerdown", clearJump, { passive: true });
-    wrapper?.addEventListener("keydown", clearJump);
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY) clearTurnSelection();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target === el && event.offsetX >= el.clientWidth) clearTurnSelection();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) clearTurnSelection();
+    };
+    el.addEventListener("wheel", onWheel, { passive: true });
+    el.addEventListener("touchmove", clearTurnSelection, { passive: true });
+    el.addEventListener("pointerdown", onPointerDown);
+    el.addEventListener("keydown", onKeyDown);
     return () => {
       el.removeEventListener("scroll", onScroll);
-      wrapper?.removeEventListener("wheel", clearJump);
-      wrapper?.removeEventListener("pointerdown", clearJump);
-      wrapper?.removeEventListener("keydown", clearJump);
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchmove", clearTurnSelection);
+      el.removeEventListener("pointerdown", onPointerDown);
+      el.removeEventListener("keydown", onKeyDown);
       if (raf) cancelAnimationFrame(raf);
     };
-  }, [anchors, virtualizer, scrollRef, visible]);
+  }, [anchors, virtualizer, scrollRef, visible, selectedTurnId, clearTurnSelection]);
 
   const handleScrollToAnchor = useCallback(
     (anchorId: string, behavior?: ScrollBehavior) => {
@@ -115,13 +131,14 @@ export function useAnchorRailScroll({
       atBottomRef.current = isTail;
       const el = scrollRef.current;
       pendingJumpRef.current = el && behavior && !hasReachedTurn(virtualizer, el, anchor.rowIndex)
-        ? { id: anchorId, rowIndex: anchor.rowIndex, behavior }
+        ? { rowIndex: anchor.rowIndex, behavior }
         : null;
+      setSelectedTurnId(behavior ? anchorId : null);
       setActiveAnchorId(anchorId);
       virtualizer.scrollToIndex(anchor.rowIndex, { align: "start", behavior });
     },
     [anchors, visible, rowCount, virtualizer, scrollRef, atBottomRef, userPausedRef],
   );
 
-  return { activeAnchorId, handleScrollToAnchor };
+  return { activeAnchorId: selectedTurnId ?? activeAnchorId, handleScrollToAnchor, clearTurnSelection };
 }

@@ -740,12 +740,14 @@ function useTimelineSearch({
   virtualizer,
   atBottomRef,
   userPausedRef,
+  clearTurnSelection,
 }: {
   rows: TimelineRow[];
   scrollRef: RefObject<HTMLDivElement | null>;
   virtualizer: Virtualizer<HTMLDivElement, Element>;
   atBottomRef: MutableRefObject<boolean>;
   userPausedRef: MutableRefObject<boolean>;
+  clearTurnSelection: () => void;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -865,10 +867,11 @@ function useTimelineSearch({
   // （回到底部按钮/向下滚到底会恢复跟随）。
   useEffect(() => {
     if (currentSearchRow == null) return;
+    clearTurnSelection();
     userPausedRef.current = true;
     atBottomRef.current = false;
     virtualizer.scrollToIndex(currentSearchRow, { align: "auto" });
-  }, [currentSearchRow, processSearchTarget, virtualizer, userPausedRef, atBottomRef]);
+  }, [currentSearchRow, processSearchTarget, virtualizer, userPausedRef, atBottomRef, clearTurnSelection]);
   // 命中底色：虚拟列表挂载/卸载与流式增改都会触发重绘；rAF 合帧。
   // 仅在“跳到另一处命中”时滚动一次：流式重绘不能反复把视口拽回命中。
   const lastScrolledSearchKeyRef = useRef<string | null>(null);
@@ -1097,6 +1100,9 @@ export const MessageTimeline = memo(function MessageTimeline({
     overscan: 4,
     // Keep the visible row by key when an earlier history page arrives.
     anchorTo: "end",
+    // End anchoring also pins row resizes within this distance. A negative
+    // threshold disables that pin; useTailPin alone owns follow/pause intent.
+    scrollEndThreshold: -1,
     // Start near the estimated tail on cold mounts so the first commit avoids
     // parsing the oldest rows only for useTailPin to discard them.
     initialOffset: () => (count > 0 ? Math.max(0, count * 160 - 800) : 0),
@@ -1112,6 +1118,15 @@ export const MessageTimeline = memo(function MessageTimeline({
     restoreScrollTop,
     scrollToEdge,
   } = useScrollFollow({ scrollRef });
+  const { activeAnchorId, handleScrollToAnchor, clearTurnSelection } = useAnchorRailScroll({
+    scrollRef,
+    anchors,
+    virtualizer,
+    rowCount: rows.length,
+    visible,
+    atBottomRef,
+    userPausedRef,
+  });
   const {
     searchOpen,
     setSearchOpen,
@@ -1130,16 +1145,7 @@ export const MessageTimeline = memo(function MessageTimeline({
     gotoNextMatch,
     gotoPrevMatch,
     searchInputRef,
-  } = useTimelineSearch({ rows, scrollRef, virtualizer, atBottomRef, userPausedRef });
-  const { activeAnchorId, handleScrollToAnchor } = useAnchorRailScroll({
-    scrollRef,
-    anchors,
-    virtualizer,
-    rowCount: rows.length,
-    visible,
-    atBottomRef,
-    userPausedRef,
-  });
+  } = useTimelineSearch({ rows, scrollRef, virtualizer, atBottomRef, userPausedRef, clearTurnSelection });
   useTailPin({
     scrollRef,
     count,
@@ -1231,7 +1237,10 @@ export const MessageTimeline = memo(function MessageTimeline({
         onScrollToAnchor={handleScrollToAnchor}
       />
       <ConversationToc turns={anchors} activeTurnId={activeAnchorId} onJumpToTurn={handleScrollToAnchor} />
-      <ScrollControl scrollRef={scrollRef} onJump={scrollToEdge} />
+      <ScrollControl scrollRef={scrollRef} onJump={(edge) => {
+        clearTurnSelection();
+        scrollToEdge(edge);
+      }} />
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         {session.historyReloadId !== undefined && (
           <div role="status" className="flex shrink-0 items-center justify-center gap-2 py-2 text-caption-1-regular text-text-tertiary">
