@@ -7,7 +7,9 @@ pub(super) enum Mutation<'a> {
     Write(&'a str),
     Replace(&'a Value),
     Remove,
-    Patch { kind: &'a str, diff: &'a str },
+    Create(&'a str),
+    Delete(&'a str),
+    Patch(&'a str),
 }
 
 impl Mutation<'_> {
@@ -34,8 +36,36 @@ impl Mutation<'_> {
                 Some(hash(updated.as_bytes()))
             }
             Self::Remove => None,
-            Self::Patch { kind, diff } if diff.len() <= 2 * FILE_LIMIT => {
-                return patch_images(kind, diff, before)
+            Self::Create(content) if content.len() <= FILE_LIMIT => {
+                let bytes = content.as_bytes();
+                return before
+                    .as_ref()
+                    .is_none_or(|file| file.bytes == bytes)
+                    .then(|| (None, Some(hash(bytes))));
+            }
+            Self::Delete(content) if content.len() <= FILE_LIMIT => {
+                let bytes = content.as_bytes();
+                let original = match before {
+                    Some(file) if file.bytes == bytes => file,
+                    Some(_) => return None,
+                    // A completed delete may be reported after unlink. Codex
+                    // records the bytes but doesn't record the file mode.
+                    None => before_image(bytes.to_vec(), if cfg!(unix) { 0o600 } else { 0 }),
+                };
+                return Some((Some(original), None));
+            }
+            Self::Patch(diff) if diff.len() <= 2 * FILE_LIMIT => {
+                let observed = before?;
+                let current = std::str::from_utf8(&observed.bytes).ok()?;
+                if let Some(next) = apply_patch(current, diff, false) {
+                    return Some((Some(observed), Some(hash(next.as_bytes()))));
+                }
+                // Some App Server versions emit the item after applying it.
+                let original = apply_patch(current, diff, true)?;
+                return Some((
+                    Some(before_image(original.into_bytes(), observed.stamp.mode)),
+                    Some(observed.stamp.hash),
+                ));
             }
             _ => return None,
         };
@@ -128,6 +158,9 @@ pub(super) fn observe(turn: &mut Turn, event: &EngineEvent) {
         ),
         _ => return,
     };
+    if let Some(id) = id.filter(|_| turn.tool_call_ids.len() < super::PATH_LIMIT) {
+        turn.tool_call_ids.insert(id.to_owned());
+    }
     let name = name.to_ascii_lowercase();
     if name == "apply_patch" && turn.engine == "codex" {
         // The App Server item carries its own status and all of the paths.
@@ -194,13 +227,18 @@ pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
             let kind = change["kind"]
                 .as_str()
                 .or_else(|| change["kind"]["type"].as_str());
-            match (change["path"].as_str(), kind, change["diff"].as_str()) {
-                (Some(path), Some(kind @ ("add" | "update" | "delete")), Some(diff))
-                    if change["kind"]["movePath"].is_null() =>
-                {
-                    turn.prepare(&key, path, Mutation::Patch { kind, diff });
+            let mutation = match (kind, change["diff"].as_str()) {
+                (Some("add"), Some(content)) => Some(Mutation::Create(content)),
+                (Some("delete"), Some(content)) => Some(Mutation::Delete(content)),
+                (Some("update"), Some(diff)) if change["kind"]["movePath"].is_null() => {
+                    Some(Mutation::Patch(diff))
                 }
-                _ => turn.incomplete = true,
+                _ => None,
+            };
+            if let (Some(path), Some(mutation)) = (change["path"].as_str(), mutation) {
+                turn.prepare(&key, path, mutation);
+            } else {
+                turn.incomplete = true;
             }
         }
         turn.incomplete |= changes.len() > super::PATH_LIMIT;
@@ -210,67 +248,18 @@ pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
     }
 }
 
-fn patch_images(
-    kind: &str,
-    diff: &str,
-    observed: Option<FileState>,
-) -> Option<(Option<FileState>, Option<String>)> {
-    // Add/delete entries may be a run of +/- lines without hunk headers.
-    let forward = |input: &str| apply_patch(input, diff, kind, false);
-    let backward = |input: &str| apply_patch(input, diff, kind, true);
-    let original = observed
-        .as_ref()
-        .map(|state| std::str::from_utf8(&state.bytes))
-        .transpose()
-        .ok()?;
-    match (kind, original) {
-        ("add", None) => Some((None, Some(hash(forward("")?.as_bytes())))),
-        ("add", Some(current)) if forward("")? == current => {
-            Some((None, Some(hash(current.as_bytes()))))
-        }
-        ("delete", Some(current)) if forward(current)? == "" => Some((observed, None)),
-        ("delete", None) => {
-            let bytes = backward("")?.into_bytes();
-            let stamp = Stamp {
-                hash: hash(&bytes),
-                modified: std::time::UNIX_EPOCH,
-            };
-            Some((
-                Some(FileState {
-                    stamp,
-                    bytes,
-                    mode: 0o644,
-                }),
-                None,
-            ))
-        }
-        ("update", Some(current)) => {
-            if let Some(next) = forward(current) {
-                return Some((observed, Some(hash(next.as_bytes()))));
-            }
-            // Some App Server versions emit the item after applying it. The
-            // inverse patch itself is evidence, and preserves untouched lines.
-            let original = backward(current)?;
-            let current_hash = hash(current.as_bytes());
-            let observed = observed?;
-            let stamp = Stamp {
-                hash: hash(original.as_bytes()),
-                modified: std::time::UNIX_EPOCH,
-            };
-            Some((
-                Some(FileState {
-                    stamp,
-                    bytes: original.into_bytes(),
-                    mode: observed.mode,
-                }),
-                Some(current_hash),
-            ))
-        }
-        _ => None,
+fn before_image(bytes: Vec<u8>, mode: u32) -> FileState {
+    FileState {
+        stamp: Stamp {
+            hash: hash(&bytes),
+            modified: std::time::UNIX_EPOCH,
+            mode,
+        },
+        bytes,
     }
 }
 
-fn apply_patch(input: &str, diff: &str, kind: &str, reverse: bool) -> Option<String> {
+fn apply_patch(input: &str, diff: &str, reverse: bool) -> Option<String> {
     static HUNK: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").unwrap()
     });
@@ -288,22 +277,14 @@ fn apply_patch(input: &str, diff: &str, kind: &str, reverse: bool) -> Option<Str
             lines.next();
             continue;
         }
-        let (at, expected) = if let Some(captures) = HUNK.captures(line) {
-            lines.next();
-            let (position, length) = if reverse { (3, 4) } else { (1, 2) };
-            let length = captures
-                .get(length)
-                .map_or(Some(1), |value| value.as_str().parse::<usize>().ok())?;
-            let position = captures[position].parse::<usize>().ok()?;
-            (
-                position.saturating_sub(usize::from(length > 0)),
-                Some(length),
-            )
-        } else if !had_hunk && matches!(kind, "add" | "delete") {
-            (0, Some(original.len()))
-        } else {
-            return None;
-        };
+        let captures = HUNK.captures(line)?;
+        lines.next();
+        let (position, length) = if reverse { (3, 4) } else { (1, 2) };
+        let expected = captures
+            .get(length)
+            .map_or(Some(1), |value| value.as_str().parse::<usize>().ok())?;
+        let position = captures[position].parse::<usize>().ok()?;
+        let at = position.saturating_sub(usize::from(expected > 0));
         if at < cursor || at > original.len() {
             return None;
         }
@@ -342,7 +323,7 @@ fn apply_patch(input: &str, diff: &str, kind: &str, reverse: bool) -> Option<Str
                 result.push_str(body);
             }
         }
-        if expected != Some(cursor - at) {
+        if expected != cursor - at {
             return None;
         }
         had_hunk = true;

@@ -1975,6 +1975,27 @@ describe("universal edit and revert", () => {
     expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
   });
 
+  it("keeps the previous user's instructions when tool rows fill the preview", async () => {
+    const instruction = { role: "user", seq: 1, text: "所有日期用 UTC", ts: null };
+    const tools = Array.from({ length: 500 }, (_, i) => ({
+      role: "tool", seq: i + 2, text: "Read", ts: null,
+    }));
+    const request = openSource("omp", [
+      instruction,
+      ...tools,
+      { role: "user", seq: 502, text: "edit this", ts: null },
+    ]);
+    await useChatStore.getState().requestRevert(request);
+    expect(useChatStore.getState().revertPreview).toMatchObject({
+      context: { kind: "summary", continuation: expect.stringContaining(instruction.text) },
+    });
+    const key = (await useChatStore.getState().confirmPendingRevert())!;
+    const session = useChatStore.getState().bySession[key];
+    expect(session.continuation).toContain(instruction.text);
+    expect(session.messages[0]).toEqual(instruction);
+    expect(session.messages).toHaveLength(501); // 500 history rows plus the revert notice.
+  });
+
   it("requires a second confirmation if the native budget changes after preflight", async () => {
     const request = { ...openSource("codex"), forkAnchor: nativeAnchor };
     vi.mocked(ipc.forkSession).mockRejectedValueOnce("rewind_native_context_too_large");

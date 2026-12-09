@@ -1,7 +1,9 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import "@/lib/i18n";
+import i18n from "@/lib/i18n";
+import { ipc } from "@/lib/ipc";
+import { clearSelectedBot, freezeSelectedBotBlock, selectSelectedBot } from "@/features/bots/selected-bot";
 import { ChatConversation } from "./components/ChatConversation";
 import { useChatStore } from "./store";
 import { NO_ATTACHMENT_MOVES } from "./store/attachments";
@@ -77,6 +79,7 @@ vi.mock("@/features/chat/components/MessageTimeline", () => ({
 const footerState = vi.hoisted(() => ({
   images: [] as string[],
   draft: "",
+  onSubmit: null as null | ((draft: string) => void),
   onPasteImages: null as null | ((files: File[]) => void),
   onEditQueued: null as null | ((id: string) => void),
 }));
@@ -84,16 +87,19 @@ vi.mock("@/features/chat/components/ConversationFooter", () => ({
   ConversationFooter: ({
     images,
     draft,
+    onSubmit,
     onPasteImages,
     onEditQueued,
   }: {
     images: string[];
     draft: string;
+    onSubmit: (draft: string) => void;
     onPasteImages: (files: File[]) => void;
     onEditQueued: (id: string) => void;
   }) => {
     footerState.images = images;
     footerState.draft = draft;
+    footerState.onSubmit = onSubmit;
     footerState.onPasteImages = onPasteImages;
     footerState.onEditQueued = onEditQueued;
     return <div data-testid="footer" />;
@@ -180,6 +186,28 @@ describe("composer attachments are scoped to their session", () => {
     expect(container.querySelector('[role="status"]')?.textContent ?? "").not.toContain("2");
   });
 
+  it("keeps a draft and its images when the assistant preset makes the send too large", async () => {
+    const draft = "x".repeat(61 * 1024);
+    const images = ["draft.png"];
+    selectSelectedBot(WS, A.sessionId, {
+      id: "large-preset",
+      name: "Preset",
+      avatar: { type: "emoji", value: "🎨" },
+      source: "builtIn",
+    });
+    freezeSelectedBotBlock(WS, A.sessionId, "y".repeat(4 * 1024));
+    useChatStore.setState({
+      drafts: { [KEY_A]: draft },
+      composerAttachments: { [KEY_A]: { images, previews: {}, error: null } },
+    });
+    render(A);
+    await act(async () => footerState.onSubmit?.(draft));
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().bySession[KEY_A].error).toBe(i18n.t("chat.promptTooLarge"));
+    expect(footerState.draft).toBe(draft);
+    expect(footerState.images).toEqual(images);
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
@@ -204,6 +232,7 @@ describe("composer attachments are scoped to their session", () => {
 
   afterEach(() => {
     act(() => root.unmount());
+    clearSelectedBot(WS, A.sessionId);
     container.remove();
     useChatStore.setState({
       active: null,

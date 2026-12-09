@@ -214,6 +214,8 @@ export function UserActions({
         userTextSha256: sha256Hex(ownTurnAnchor.text),
         seqHint: ownTurnAnchor.seq,
         tailOccurrence: ownTurnAnchor.tail,
+        ...(ownTurnAnchor.liveTurnId ? { liveTurnId: ownTurnAnchor.liveTurnId } : {}),
+        ...(ownTurnAnchor.transcriptTimestamp ? { transcriptTimestamp: ownTurnAnchor.transcriptTimestamp } : {}),
       },
       forkAnchor: engineSupportsFork(engine) && previousTurnAnchor?.text.trim() ? {
         userTextSha256: sha256Hex(previousTurnAnchor.text),

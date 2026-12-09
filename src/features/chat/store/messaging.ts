@@ -262,6 +262,7 @@ export function createMessagingActions(
       patchSession(set, key, { error: i18n.t(cuaRefusal) });
       return;
     }
+    options?.onAccepted?.();
     // Resolve BEFORE the optimistic rows land: the patch below writes
     // activeModel, and a resolver reading it afterwards would see its own
     // write instead of the session's history.
@@ -334,6 +335,7 @@ export function createMessagingActions(
           role: "user",
           text: prompt,
           ts: new Date().toISOString(),
+          liveTurnId: hookRunId,
           images: images.length ? [...images] : undefined,
         },
       ],

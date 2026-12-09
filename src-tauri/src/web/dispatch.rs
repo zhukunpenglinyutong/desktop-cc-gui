@@ -283,7 +283,7 @@ struct TurnRestoreArgs {
     engine: String,
     session_id: String,
     workspace_path: String,
-    anchor: crate::engine::fork::ForkAnchor,
+    anchor: crate::engine::snapshot::SnapshotAnchor,
     approved_paths: Option<Vec<String>>,
 }
 #[derive(Deserialize)]

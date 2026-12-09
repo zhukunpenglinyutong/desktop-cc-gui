@@ -1038,7 +1038,8 @@ async fn send_message_inner_with_sink(
             |idle_run| {
                 let line = images::claude_stdin_message(&effective, &images, &workspace)?;
                 if wsl_transport::transport_for_workspace(&state.db, &workspace_path).is_none() {
-                    snapshot::start(&state.db, idle_run, &engine, &workspace, session_id.as_deref(), &prompt);
+                    snapshot::start(&state.db, idle_run, &engine, &workspace, session_id.as_deref(),
+                        &prompt, run_id.as_deref().unwrap_or(idle_run));
                 }
                 Ok(line)
             },
@@ -1361,7 +1362,7 @@ async fn send_reserved(
     }
     if wsl_tp.is_none() && Arc::ptr_eq(&sink, &state.sink) && !no_tools {
         snapshot::start(&state.db, &run_id, &engine, &launch.req.workspace,
-            launch.req.session_id.as_deref(), &snapshot_prompt);
+            launch.req.session_id.as_deref(), &snapshot_prompt, &run_id);
     }
     // Eligible local OMP turns run on the shared long-lived `omp --mode acp`
     // daemon: single process across sessions & workspaces, zero cold start on

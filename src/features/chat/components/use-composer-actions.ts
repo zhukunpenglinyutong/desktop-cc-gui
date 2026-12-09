@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -13,6 +13,7 @@ import {
 import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
 import { MAX_SEND_IMAGES, promptFits } from "../store/rewind-context";
+import type { SendOptions } from "../store/types";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
 
 /** Composer submit/draft/attach/stop handlers plus the pending-@mention
@@ -36,6 +37,7 @@ export function useComposerActions({
   composerInputRef: React.RefObject<ComposerInputHandle | null>;
 }) {
   const { t } = useTranslation();
+  const submitting = useRef(new Set<string>());
   const pendingMention = useChatStore((s) => s.pendingMention);
   const engines = useChatStore((s) => s.engines);
   const {
@@ -72,6 +74,33 @@ export function useComposerActions({
         setSessionError(sessionKey, t("chat.sendImagesTooLarge"));
         return;
       }
+      const consume = () => {
+        recordPrompt(value);
+        setDraft(sessionKey, "");
+        clearImages();
+      };
+      const dispatch = (prompt: string, options?: SendOptions) => {
+        if (streaming) {
+          queueMessage(prompt, images, options, active);
+          consume();
+          return;
+        }
+        if (submitting.current.has(sessionKey)) return;
+        submitting.current.add(sessionKey);
+        const { drafts, composerAttachments } = useChatStore.getState();
+        const draft = drafts[sessionKey];
+        const paths = composerAttachments[sessionKey]?.images;
+        void send(prompt, images, {
+          ...options,
+          onAccepted: () => {
+            // Preset resolution can await IPC. Keep any edits made since submit.
+            const state = useChatStore.getState();
+            recordPrompt(value);
+            if (state.drafts[sessionKey] === draft) setDraft(sessionKey, "");
+            if (state.composerAttachments[sessionKey]?.images === paths) clearImages();
+          },
+        }, active).finally(() => submitting.current.delete(sessionKey));
+      };
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
@@ -97,45 +126,27 @@ export function useComposerActions({
           setSessionError(sessionKey, t(refusal));
           return;
         }
-        recordPrompt(value);
-        setDraft(sessionKey, "");
-        clearImages();
         // The task rides the queue with its flag, so a drained turn still
         // drives the machine instead of silently running text-only.
-        if (streaming) {
-          queueMessage(appCommand.arg, images, { computerUse: true }, active);
-          return;
-        }
-        void send(appCommand.arg, images, { computerUse: true }, active);
+        dispatch(appCommand.arg, { computerUse: true });
         return;
       }
       if (appCommand?.command === "new") {
-        startNewChat(active.workspacePath, undefined, () => {
-          recordPrompt(value);
-          setDraft(sessionKey, "");
-          clearImages();
-        });
+        startNewChat(active.workspacePath, undefined, consume);
         return;
       }
-      recordPrompt(value);
-      setDraft(sessionKey, "");
-      clearImages();
       // App commands are handled locally; catalog commands take precedence.
       if (appCommand?.command === "compact" && active.sessionId && !streaming) {
+        consume();
         void compactContext(sessionKey);
         return;
       }
       if (appCommand?.command === "mcp") {
+        consume();
         useMcpPanel.getState().openPanel();
         return;
       }
-      // A turn is in flight: park the message in the session's queue; the
-      // store drains it FIFO when the turn ends.
-      if (streaming) {
-        queueMessage(value, images, undefined, active);
-        return;
-      }
-      void send(value, images, undefined, active);
+      dispatch(value);
     },
     [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
   );

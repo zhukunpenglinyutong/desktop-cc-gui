@@ -4,8 +4,9 @@
 mod persistence;
 mod tools;
 
-use super::fork::{text_sha256_hex, ForkAnchor};
+use super::fork::text_sha256_hex;
 use crate::db::Db;
+use crate::history::{self, TranscriptTurn};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,12 +40,12 @@ static RESTORE: Mutex<()> = Mutex::new(());
 struct Stamp {
     hash: String,
     modified: SystemTime,
+    mode: u32,
 }
 
 struct FileState {
     stamp: Stamp,
     bytes: Vec<u8>,
-    mode: u32,
 }
 
 #[derive(Debug)]
@@ -65,6 +66,10 @@ struct Turn {
     workspace: PathBuf,
     root: OnceLock<Option<PathBuf>>,
     session_id: Option<String>,
+    live_turn_id: String,
+    codex_turn_id: Option<String>,
+    tool_call_ids: HashSet<String>,
+    started_at_ms: i64,
     prompt_hash: String,
     pending: HashMap<String, Vec<Candidate>>,
     files: BTreeMap<String, SavedFile>,
@@ -74,10 +79,46 @@ struct Turn {
 }
 
 impl Turn {
+    fn new(
+        db: &Arc<Db>,
+        engine: &str,
+        workspace: &Path,
+        session_id: Option<&str>,
+        prompt: &str,
+        live_turn_id: &str,
+    ) -> Self {
+        Self {
+            db: Arc::clone(db),
+            engine: engine.into(),
+            workspace: workspace.into(),
+            root: OnceLock::new(),
+            session_id: session_id.map(str::to_owned),
+            live_turn_id: live_turn_id.into(),
+            codex_turn_id: None,
+            tool_call_ids: HashSet::new(),
+            started_at_ms: persistence::now(),
+            prompt_hash: text_sha256_hex(prompt),
+            pending: HashMap::new(),
+            files: BTreeMap::new(),
+            skipped: HashSet::new(),
+            incomplete: false,
+            settled: false,
+        }
+    }
+
     fn root(&self) -> Option<&Path> {
         self.root
             .get_or_init(|| dunce::canonicalize(&self.workspace).ok())
             .as_deref()
+    }
+
+    fn is_in_workspace(&self, root: &Path) -> bool {
+        // A preview's workspace warning must not initialize another turn's
+        // snapshot state before that turn observes a write.
+        match self.root.get() {
+            Some(resolved) => resolved.as_deref() == Some(root),
+            None => dunce::canonicalize(&self.workspace).is_ok_and(|path| path == root),
+        }
     }
 
     fn skip(&mut self, path: String) {
@@ -188,7 +229,7 @@ impl Turn {
                 self.files.insert(
                     path,
                     SavedFile {
-                        before: before.map(|file| (file.bytes, file.mode)),
+                        before: before.map(|file| (file.bytes, file.stamp.mode)),
                         after,
                     },
                 );
@@ -208,23 +249,10 @@ pub(super) fn start(
     workspace: &Path,
     session_id: Option<&str>,
     prompt: &str,
+    live_turn_id: &str,
 ) {
-    RUNS.lock().insert(
-        run_id.into(),
-        Arc::new(Mutex::new(Turn {
-            db: Arc::clone(db),
-            engine: engine.into(),
-            workspace: workspace.into(),
-            root: OnceLock::new(),
-            session_id: session_id.map(str::to_owned),
-            prompt_hash: text_sha256_hex(prompt),
-            pending: HashMap::new(),
-            files: BTreeMap::new(),
-            skipped: HashSet::new(),
-            incomplete: false,
-            settled: false,
-        })),
-    );
+    let turn = Turn::new(db, engine, workspace, session_id, prompt, live_turn_id);
+    RUNS.lock().insert(run_id.into(), Arc::new(Mutex::new(turn)));
 }
 
 pub(super) fn identify(run_id: &str, session_id: &str) {
@@ -302,6 +330,12 @@ pub(super) fn observe(run_id: &str, event: &super::EngineEvent) {
     let _restore = RESTORE.lock();
     if let Some(turn) = active_turn(run_id) {
         tools::observe(&mut turn.lock(), event);
+    }
+}
+
+pub(super) fn identify_codex_turn(run_id: &str, turn_id: &str) {
+    if let Some(turn) = active_turn(run_id) {
+        turn.lock().codex_turn_id = Some(turn_id.into());
     }
 }
 
@@ -411,6 +445,18 @@ fn target(root: &Path, relative: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+fn permission_mode(meta: &Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        u32::from(meta.permissions().readonly())
+    }
+}
+
 fn read_file(root: &Path, relative: &str) -> io::Result<Option<FileState>> {
     let path = target(root, relative)?;
     let file = match File::open(&path) {
@@ -428,24 +474,18 @@ fn read_file(root: &Path, relative: &str) -> io::Result<Option<FileState>> {
         || bytes.len() as u64 != meta.len()
         || after.modified()? != meta.modified()?
         || after.len() != meta.len()
+        || permission_mode(&after) != permission_mode(&meta)
         || reparse_point(&after)
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o777
-    };
-    #[cfg(not(unix))]
-    let mode = u32::from(meta.permissions().readonly());
     Ok(Some(FileState {
         stamp: Stamp {
             hash: hash(&bytes),
             modified: meta.modified()?,
+            mode: permission_mode(&meta),
         },
         bytes,
-        mode,
     }))
 }
 
@@ -492,6 +532,96 @@ fn local_workspace(db: &Db, workspace: &str) -> Result<PathBuf, String> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotAnchor {
+    user_text_sha256: String,
+    transcript_timestamp: Option<String>,
+    live_turn_id: Option<String>,
+}
+
+fn transcript_turns(
+    db: &Db,
+    engine: &str,
+    session_id: &str,
+    codex_turn_id: Option<&str>,
+    tool_call_ids: &HashSet<String>,
+) -> Result<Vec<TranscriptTurn>, String> {
+    let source = history::reader::session_file_path(db, engine, session_id)?;
+    let (accepted_frames, _) = db.accepted_internal_frames(engine, session_id)?;
+    history::transcript_turns(
+        engine,
+        &source,
+        &accepted_frames,
+        codex_turn_id,
+        tool_call_ids,
+    )
+}
+
+fn transcript_key(timestamp: &str, prompt_hash: &str) -> String {
+    text_sha256_hex(&format!("{timestamp}\n{prompt_hash}"))
+}
+
+fn matching_transcript_turn(turns: &[TranscriptTurn], key: &str, prompt_hash: &str) -> bool {
+    turns
+        .iter()
+        .filter(|turn| {
+            turn.prompt_hash == prompt_hash
+                && turn
+                    .timestamp
+                    .as_ref()
+                    .is_some_and(|timestamp| transcript_key(timestamp, prompt_hash) == key)
+        })
+        .count()
+        == 1
+}
+
+fn captured_turn_key(turn: &Turn, session_id: &str) -> Option<String> {
+    if turn.codex_turn_id.is_none() && turn.tool_call_ids.is_empty() {
+        return None;
+    }
+    let finished_at_ms = persistence::now();
+    let turns = transcript_turns(
+        &turn.db,
+        &turn.engine,
+        session_id,
+        turn.codex_turn_id.as_deref(),
+        &turn.tool_call_ids,
+    )
+    .ok()?;
+    let mut observed = turns.iter().filter(|candidate| candidate.observed);
+    let candidate = observed.next()?;
+    if candidate.prompt_hash != turn.prompt_hash || observed.next().is_some() {
+        return None;
+    }
+    let timestamp = candidate.timestamp.as_deref()?;
+    if turn.codex_turn_id.is_none() {
+        // A tool ID locates its transcript entry. With concurrent native
+        // sends, it may be interleaved after another user's entry.
+        let during_run = |ts: &str| {
+            history::parse_ts_ms_str(ts).is_some_and(|ms| {
+                let start = if ms % 1_000 == 0 {
+                    turn.started_at_ms.div_euclid(1_000) * 1_000
+                } else {
+                    turn.started_at_ms
+                };
+                (start..=finished_at_ms).contains(&ms)
+            })
+        };
+        if !during_run(timestamp)
+            || turns
+                .iter()
+                .filter(|row| row.timestamp.as_deref().is_some_and(during_run))
+                .count()
+                != 1
+        {
+            return None;
+        }
+    }
+    let key = transcript_key(timestamp, &turn.prompt_hash);
+    matching_transcript_turn(&turns, &key, &turn.prompt_hash).then_some(key)
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UndoPreview {
@@ -514,14 +644,14 @@ fn preview(
     engine: &str,
     session_id: &str,
     root: &Path,
-    anchor: &ForkAnchor,
+    anchor: &SnapshotAnchor,
 ) -> Result<UndoPreview, String> {
     let _restore = RESTORE.lock();
     let other_running = active_turns().into_iter().any(|active| {
         let turn = active.lock();
         !turn.settled
             && (turn.engine != engine || turn.session_id.as_deref() != Some(session_id))
-            && turn.root() == Some(root)
+            && turn.is_in_workspace(root)
     });
     let Some(saved) = persistence::load(db, home, root, engine, session_id, anchor)? else {
         return Ok(UndoPreview {
@@ -568,10 +698,15 @@ fn restore_file(
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode);
+            options.mode(0o600);
         }
         let mut file = options.open(&temporary)?;
         file.write_all(&bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
         #[cfg(not(unix))]
         {
             let mut permissions = file.metadata()?.permissions();
@@ -599,7 +734,7 @@ fn restore(
     engine: &str,
     session_id: &str,
     root: &Path,
-    anchor: &ForkAnchor,
+    anchor: &SnapshotAnchor,
     approved: &[String],
 ) -> Result<UndoReport, String> {
     let _restore = RESTORE.lock();
@@ -638,7 +773,7 @@ pub async fn preview_turn_files(
     engine: String,
     session_id: String,
     workspace_path: String,
-    anchor: ForkAnchor,
+    anchor: SnapshotAnchor,
 ) -> Result<UndoPreview, String> {
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
@@ -662,7 +797,7 @@ pub async fn restore_turn_files(
     engine: String,
     session_id: String,
     workspace_path: String,
-    anchor: ForkAnchor,
+    anchor: SnapshotAnchor,
     approved_paths: Vec<String>,
 ) -> Result<UndoReport, String> {
     let db = Arc::clone(&state.db);

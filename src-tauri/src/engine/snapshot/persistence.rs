@@ -1,6 +1,6 @@
-use super::{hash, Db, ForkAnchor, Stamp, Turn, FILE_LIMIT, TURN_LIMIT};
+use super::{hash, Db, SnapshotAnchor, Stamp, Turn, FILE_LIMIT, TURN_LIMIT};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -10,7 +10,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const PHASE: &str = "tool-writes-v1";
+const PHASE: &str = "transcript-tool-writes-v2";
+const LEGACY_TOOL_PHASE: &str = "tool-writes-v1";
 const RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 const MAX_ROWS: usize = 512;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -18,6 +19,7 @@ static STORAGE: Mutex<()> = Mutex::new(());
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct StoredTurn {
+    live_turn_id: String,
     pub(super) blob_id: Option<String>,
     pub(super) files: BTreeMap<String, StoredFile>,
     pub(super) incomplete: bool,
@@ -38,7 +40,7 @@ pub(super) struct BlobSlice {
     hash: String,
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     UNIX_EPOCH.elapsed().map_or(0, |age| age.as_millis() as i64)
 }
 
@@ -108,28 +110,28 @@ pub(super) fn read_blob(
 }
 
 pub(super) fn save(turn: &Turn, session_id: &str, home: &Path) -> Result<(), String> {
+    if turn.files.is_empty() && !turn.incomplete {
+        return Ok(());
+    }
+    let Some(turn_key) = super::captured_turn_key(turn, session_id) else {
+        return Ok(());
+    };
     let root = turn.root().ok_or("snapshot workspace is missing")?;
     let key = scope(root, session_id);
     let _storage = STORAGE.lock();
     let mut conn = turn.db.0.lock();
     migrate(&conn).map_err(|error| error.to_string())?;
-    if turn.files.is_empty() && !turn.incomplete {
-        // An empty turn only needs a row to keep duplicate prompt offsets
-        // aligned with an older undo.
-        let exists = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM turn_snapshots WHERE engine=?1 AND session_id=?2 AND anchor_hash=?3 AND phase=?4)",
-            params![turn.engine, key, turn.prompt_hash, PHASE],
-            |row| row.get::<_, bool>(0),
-        ).map_err(|error| error.to_string())?;
-        if !exists {
-            return Ok(());
-        }
-    }
     let mut before_bytes = Vec::new();
     let mut files = BTreeMap::new();
     for (path, file) in &turn.files {
-        if file.before.as_ref().map(|(bytes, _)| hash(bytes))
-            == file.after.as_ref().map(|stamp| stamp.hash.clone())
+        if file
+            .before
+            .as_ref()
+            .map(|(bytes, mode)| (hash(bytes), *mode))
+            == file
+                .after
+                .as_ref()
+                .map(|stamp| (stamp.hash.clone(), stamp.mode))
         {
             continue;
         }
@@ -176,6 +178,7 @@ pub(super) fn save(turn: &Turn, session_id: &str, home: &Path) -> Result<(), Str
         blob_path = Some(path);
     }
     let data = StoredTurn {
+        live_turn_id: turn.live_turn_id.clone(),
         blob_id,
         files,
         skipped,
@@ -183,13 +186,12 @@ pub(super) fn save(turn: &Turn, session_id: &str, home: &Path) -> Result<(), Str
     };
     let result = (|| {
         let manifest = serde_json::to_string(&data).map_err(|error| error.to_string())?;
+        // anchor_tail is retained for the old table layout. The native turn
+        // key is independent of how many older snapshots are still retained.
         conn.execute(
             "INSERT INTO turn_snapshots(engine, session_id, anchor_hash, anchor_tail, phase, manifest_json, created_at)
-             VALUES (?1, ?2, ?3,
-                (SELECT COALESCE(MAX(anchor_tail), -1) + 1 FROM turn_snapshots
-                 WHERE engine=?1 AND session_id=?2 AND anchor_hash=?3 AND phase=?4),
-                ?4, ?5, ?6)",
-            params![turn.engine, key, turn.prompt_hash, PHASE, manifest, now()],
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
+            params![turn.engine, key, turn_key, PHASE, manifest, now()],
         ).map_err(|error| error.to_string())?;
         Ok(())
     })();
@@ -209,32 +211,52 @@ pub(super) fn load(
     root: &Path,
     engine: &str,
     session_id: &str,
-    anchor: &ForkAnchor,
+    anchor: &SnapshotAnchor,
 ) -> Result<Option<StoredTurn>, String> {
-    let _storage = STORAGE.lock();
-    let conn = db.0.lock();
-    migrate(&conn).map_err(|error| error.to_string())?;
-    let row = conn
-        .query_row(
-            "SELECT manifest_json, created_at FROM turn_snapshots
-         WHERE engine=?1 AND session_id=?2 AND anchor_hash=?3 AND phase=?4
-         ORDER BY anchor_tail DESC LIMIT 1 OFFSET ?5",
-            params![
+    let prompt_hash = anchor.user_text_sha256.to_ascii_lowercase();
+    let native_key = match (&anchor.live_turn_id, &anchor.transcript_timestamp) {
+        (Some(_), None) => None,
+        (None, Some(timestamp)) => Some(super::transcript_key(timestamp, &prompt_hash)),
+        _ => return Ok(None),
+    };
+    let (turn_key, json): (String, String) = {
+        let _storage = STORAGE.lock();
+        let conn = db.0.lock();
+        migrate(&conn).map_err(|error| error.to_string())?;
+        let mut statement = conn
+            .prepare(
+                "SELECT anchor_hash, manifest_json FROM turn_snapshots
+             WHERE engine=?1 AND session_id=?2 AND phase=?3 AND created_at>=?4
+             AND (anchor_hash=?5 OR json_extract(manifest_json, '$.live_turn_id')=?6)
+             LIMIT 2",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut rows = statement
+            .query(params![
                 engine,
                 scope(root, session_id),
-                anchor.user_text_sha256.to_ascii_lowercase(),
                 PHASE,
-                anchor.tail_occurrence.unwrap_or(0)
-            ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    let Some((json, _)) =
-        row.filter(|(_, created)| *created >= now() - RETENTION.as_millis() as i64)
-    else {
-        return Ok(None);
+                now() - RETENTION.as_millis() as i64,
+                native_key,
+                anchor.live_turn_id
+            ])
+            .map_err(|error| error.to_string())?;
+        let Some(row) = rows.next().map_err(|error| error.to_string())? else {
+            return Ok(None);
+        };
+        let result = (
+            row.get(0).map_err(|error| error.to_string())?,
+            row.get(1).map_err(|error| error.to_string())?,
+        );
+        if rows.next().map_err(|error| error.to_string())?.is_some() {
+            return Ok(None);
+        }
+        result
     };
+    let turns = super::transcript_turns(db, engine, session_id, None, &HashSet::new())?;
+    if !super::matching_transcript_turn(&turns, &turn_key, &prompt_hash) {
+        return Ok(None);
+    }
     let data: StoredTurn = serde_json::from_str(&json).map_err(|error| error.to_string())?;
     if let Some(id) = &data.blob_id {
         if !blob_file(home, id, false).is_ok_and(|path| path.is_file()) {
@@ -256,19 +278,19 @@ pub(super) fn prune(db: &Db, home: &Path) -> Result<(), String> {
 
 fn prune_locked(conn: &mut Connection, home: &Path, time: i64) -> Result<(), String> {
     let cutoff = time - RETENTION.as_millis() as i64;
-    // Legacy workspace-wide snapshots are ineligible for restore. Retain the
-    // previous format only until its existing entries age out.
+    // Legacy snapshots are ineligible for restore. Keep their existing
+    // retention, including blob cleanup for the older tool-based phase.
     conn.execute(
-        "DELETE FROM turn_snapshots WHERE phase != ?1 AND created_at < ?2",
-        params![PHASE, cutoff],
+        "DELETE FROM turn_snapshots WHERE phase NOT IN (?1, ?2) AND created_at < ?3",
+        params![PHASE, LEGACY_TOOL_PHASE, cutoff],
     )
     .map_err(|error| error.to_string())?;
     let rows = {
         let mut stmt = conn.prepare(
-            "SELECT rowid, manifest_json, created_at FROM turn_snapshots WHERE phase=?1 ORDER BY rowid DESC"
+            "SELECT rowid, manifest_json, created_at FROM turn_snapshots WHERE phase IN (?1, ?2) ORDER BY rowid DESC"
         ).map_err(|error| error.to_string())?;
         let rows = stmt
-            .query_map([PHASE], |row| {
+            .query_map([PHASE, LEGACY_TOOL_PHASE], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -285,9 +307,9 @@ fn prune_locked(conn: &mut Connection, home: &Path, time: i64) -> Result<(), Str
     let mut bytes = 0u64;
     let mut over_budget = false;
     for (index, (rowid, json, created)) in rows.into_iter().enumerate() {
-        let id = serde_json::from_str::<StoredTurn>(&json)
+        let id = serde_json::from_str::<serde_json::Value>(&json)
             .ok()
-            .and_then(|row| row.blob_id);
+            .and_then(|row| row["blob_id"].as_str().map(str::to_owned));
         let length = id
             .as_deref()
             .and_then(|id| blob_file(home, id, false).ok())

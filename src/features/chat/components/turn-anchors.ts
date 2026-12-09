@@ -42,7 +42,13 @@ export function resolveForkAnchor(
 }
 
 /** 一条消息的分叉锚点：该轮用户消息的原始文本、seq，以及**从尾部数**的同文本序号。 */
-export type ForkAnchorTarget = { text: string; seq: number; tail: number };
+export type ForkAnchorTarget = {
+  text: string;
+  seq: number;
+  tail: number;
+  transcriptTimestamp?: string;
+  liveTurnId?: string;
+};
 
 /**
  * 一次性算出**每条消息**的锚点（用户行取自己，之后的行取最近的前一条用户行）。
@@ -73,7 +79,12 @@ export function anchorOfUserRow(row: Message, tail: number): ForkAnchorTarget {
   if (cached && cached.text === row.text && cached.seq === row.seq && cached.tail === tail) {
     return cached;
   }
-  const next: ForkAnchorTarget = { text: row.text, seq: row.seq, tail };
+  const next: ForkAnchorTarget = {
+    text: row.text,
+    seq: row.seq,
+    tail,
+    ...(row.liveTurnId ? { liveTurnId: row.liveTurnId } : row.ts ? { transcriptTimestamp: row.ts } : {}),
+  };
   forkAnchorCache.set(row, next);
   return next;
 }

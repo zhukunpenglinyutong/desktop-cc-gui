@@ -32,6 +32,7 @@ async function readPrefix(source: SessionState, anchor: TurnAnchor, load: (befor
   let { messages, nextBefore } = source;
   let remaining = anchor.tailOccurrence;
   let prefix: Message[] | undefined;
+  let previous: Message | undefined;
   let newer: Message[] = [];
   let pages = 0;
   if (!messages.length) ({ messages, nextBefore } = await load(null));
@@ -45,24 +46,25 @@ async function readPrefix(source: SessionState, anchor: TurnAnchor, load: (befor
           remaining--;
           continue;
         }
-        prefix = messages.slice(0, i).slice(-MAX_PREVIEW_ROWS);
+        prefix = messages.slice(0, i);
         newer = [...messages.slice(i), ...newer];
         break;
       }
       if (prefix === undefined) newer = [...messages, ...newer];
     } else {
-      prefix = [...messages, ...prefix].slice(-MAX_PREVIEW_ROWS);
+      prefix = [...messages, ...prefix];
     }
-    if (nextBefore === null || prefix?.length === MAX_PREVIEW_ROWS || pages === MAX_HISTORY_PAGES) break;
+    previous ??= prefix?.findLast((row) => row.role === "user");
+    if (nextBefore === null || (previous && prefix && prefix.length >= MAX_PREVIEW_ROWS) || pages === MAX_HISTORY_PAGES) break;
     const page = await load(nextBefore);
     if (page.nextBefore !== null && page.nextBefore >= nextBefore) throw new Error("history pagination did not advance");
     ({ messages, nextBefore } = page);
     pages++;
   }
-  if (!prefix || (!prefix.some((row) => row.role === "user") && nextBefore !== null)) {
+  if (!prefix || (!previous && nextBefore !== null)) {
     throw new Error("rewind target or preceding turn was not located");
   }
-  return { prefix, newer };
+  return { prefix, previous, newer };
 }
 
 function unavailable(get: StoreGet, args: PendingRevert) {
@@ -102,8 +104,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     } catch {
       throw new Error(i18n.t("chat.revertHistoryFailed"));
     }
-    const { prefix, newer } = history;
-    const previous = prefix.findLast((row) => row.role === "user");
+    const { prefix, previous, newer } = history;
     if (!previous) return { kind: "fresh" };
     if (native && !forkAnchor && previous.text.trim()) {
       const result = await check({
@@ -113,7 +114,9 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
       });
       if (result) return result;
     }
-    return { kind: "summary", messages: prefix, continuation: buildRewindContext(prefix) };
+    const messages = prefix.slice(-MAX_PREVIEW_ROWS);
+    if (!messages.includes(previous)) messages.splice(0, 1, previous);
+    return { kind: "summary", messages, continuation: buildRewindContext(prefix) };
   }
 
   async function prepare(args: PendingRevert, requireSummary = false): Promise<ReadyPreview> {

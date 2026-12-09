@@ -278,6 +278,64 @@ pub(crate) fn user_row_lines(
     lines
 }
 
+pub(crate) struct TranscriptTurn {
+    pub timestamp: Option<String>,
+    pub prompt_hash: String,
+    pub observed: bool,
+}
+
+/// Use the visible user rows that the history reader serves. A live tool call
+/// ID (or Codex's native turn ID) can attest which of those rows produced it.
+pub(crate) fn transcript_turns(
+    engine: &str,
+    path: &Path,
+    accepted_frames: &HashSet<String>,
+    codex_turn_id: Option<&str>,
+    tool_call_ids: &HashSet<String>,
+) -> Result<Vec<TranscriptTurn>, String> {
+    let observed_codex_turn = std::cell::Cell::new(false);
+    let mut turns = Vec::<TranscriptTurn>::new();
+    let mut accept = |row: LineRow| {
+        if row.role == "user" && user_row_is_visible(&row.text, !row.images.is_empty()) {
+            turns.push(TranscriptTurn {
+                timestamp: row.ts,
+                prompt_hash: crate::engine::fork::text_sha256_hex(&row.text),
+                observed: observed_codex_turn.get(),
+            });
+        } else if row.role == "tool"
+            && row.tool_call_id.as_ref().is_some_and(|id| tool_call_ids.contains(id))
+        {
+            if let Some(turn) = turns.last_mut() {
+                turn.observed = true;
+            }
+        }
+    };
+    if engine == "opencode" {
+        opencode_rows(path, ImageMode::Collect, None, accepted_frames)
+            .into_iter().for_each(accept);
+    } else {
+        let reader = open_line_reader(engine, path)?;
+        let extract = extractor_for(engine, ImageMode::Collect);
+        let observe: LineExtractor<'_> = Box::new(|record| {
+            if let Some(id) = codex_turn_id.filter(|_| record["type"] == "event_msg") {
+                let event = &record["payload"];
+                match event["type"].as_str() {
+                    Some("task_started" | "turn_started") => {
+                        observed_codex_turn.set(event["turn_id"].as_str() == Some(id));
+                    }
+                    Some("task_complete" | "turn_complete" | "turn_aborted") => {
+                        observed_codex_turn.set(false);
+                    }
+                    _ => {}
+                }
+            }
+            extract(record)
+        });
+        walk_lines(reader, &observe, accepted_frames, |_, row| accept(row));
+    }
+    Ok(turns)
+}
+
 fn collect_session(
     reader: impl BufRead,
     extract: &LineExtractor<'_>,

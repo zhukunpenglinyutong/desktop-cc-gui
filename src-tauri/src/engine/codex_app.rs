@@ -420,6 +420,11 @@ fn handle_notification(
         return Handled::Ignore;
     }
     match method {
+        "turn/started" => {
+            if let Some(id) = params.pointer("/turn/id").and_then(Value::as_str) {
+                super::snapshot::identify_codex_turn(&core.run_id, id);
+            }
+        }
         "item/agentMessage/delta" => {
             if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
@@ -2063,6 +2068,9 @@ async fn pump_turn_to_end(
     // The turn id is needed to interrupt a cancelled turn, so it must be known
     // before the turn pump starts.
     view.turn_id = started.turn_id.clone();
+    if let Some(id) = view.turn_id.as_deref() {
+        super::snapshot::identify_codex_turn(&core.run_id, id);
+    }
     let interrupt = started
         .turn_id
         .clone()

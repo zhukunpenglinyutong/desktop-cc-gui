@@ -17,6 +17,7 @@ pub use extract::{
 // `user_row_lines` 只服务于分叉切点（`engine::fork`），不该出现在对外面上，
 // 所以按 crate 可见性单独再导出，而不是并进上面的 `pub use`。
 pub(crate) use extract::user_row_lines;
+pub(crate) use extract::{transcript_turns, TranscriptTurn};
 
 // `open_line_reader` 同样只给 crate 内部用：分叉复制 dsh 转录本前缀时必须走
 // **同一条**解码路径（多帧 zstd），不能自己再包一层。
@@ -162,7 +163,7 @@ pub fn parse_ts_ms_str(text: &str) -> Option<i64> {
         return None;
     }
     if let Ok(n) = trimmed.parse::<i64>() {
-        return Some(if n.abs() < 10_000_000_000 {
+        return Some(if n.unsigned_abs() < 10_000_000_000 {
             n * 1000
         } else {
             n
