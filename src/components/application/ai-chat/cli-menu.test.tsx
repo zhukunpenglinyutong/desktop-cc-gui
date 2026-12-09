@@ -15,7 +15,10 @@ const OPTIONS = [
 
 const MODELS = {
   claude: [{ id: "default", label: "Default" }],
-  codex: [{ id: "gpt-6-astra", label: "gpt-6-astra" }],
+  codex: [
+    { id: "gpt-6-astra", label: "gpt-6-astra" },
+    { id: "c2/deepseek-flash", label: "deepseek-flash" },
+  ],
   omp: [{ id: "openai/gpt-5", label: "gpt-5" }],
 };
 
@@ -254,5 +257,20 @@ describe("CliMenu flyout switching", () => {
 
     await click(engineRow("Claude")!);
     expect(flyoutTitle()).toBe("Claude Code 引擎");
+  });
+
+  it("选择其他渠道的 Codex 模型会同时切换渠道", async () => {
+    render("codex");
+    await openMenu();
+    await click(engineRow("Codex")!);
+    const modelRow = [...document.querySelectorAll<HTMLButtonElement>(
+      '[data-engine-flyout] [role="radio"]',
+    )].find((button) => button.textContent?.includes("deepseek-flash"))!;
+    await click(modelRow);
+
+    const trigger = document.querySelector<HTMLButtonElement>(
+      "[data-engine-flyout] button[aria-expanded]",
+    )!;
+    expect(trigger.textContent).toContain("codex-two");
   });
 });

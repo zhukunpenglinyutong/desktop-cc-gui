@@ -56,6 +56,12 @@ pub(crate) fn resolve_claude_launch_model(selector: &str) -> String {
     claude::resolve_launch_model(selector)
 }
 
+/// Codex picker ids are `<channel id>/<slug>` so two channels serving the
+/// same slug stay apart; the CLI's model flag wants the bare slug.
+pub(crate) fn strip_codex_channel_prefix(model: &str) -> String {
+    codex::strip_channel_prefix(model)
+}
+
 pub(crate) fn claude_comparison_model(
     selector: &str,
     bin: &str,
@@ -703,26 +709,41 @@ fn flatten_llm_models(
 async fn codex_catalog() -> (EngineCatalog, bool) {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = super::engine_bin(&settings, "codex");
-    if let Ok(mut models) = codex::run_codex_debug_models(&bin).await {
-        if !models.is_empty() {
-            let configured = codex::codex_config_model();
+    let configured = codex::codex_config_model();
+    let channels = codex::channel_catalogs();
+    let channel_default = channels.default;
+    let covered = channels.covered;
+    let mut models = channels.models;
+    let probed = match codex::run_codex_debug_models(&bin).await {
+        Ok(mut native) if !native.is_empty() => {
             // The explicit CLI setting overrides its catalog default (e.g.
             // a configured 1M window). max_context_window alone is capability,
             // not the window this request actually uses.
             if let Some(window) = configured.as_ref().and_then(|model| model.context_window) {
-                for model in &mut models {
+                for model in &mut native {
                     model.context_window = Some(window);
                 }
             }
-            return (
-                EngineCatalog::authoritative(with_default_first(models, configured)),
-                true,
-            );
+            // A bare native row that a channel already serves would duplicate
+            // that channel's entry without saying which endpoint it runs on.
+            models.extend(native.into_iter().filter(|model| !covered.contains(&model.id)));
+            true
         }
+        _ => false,
+    };
+    // The active channel is the endpoint a prompt without a model pick would
+    // use, so its configured model leads the list; otherwise the CLI's own
+    // default keeps that spot.
+    let default = channel_default.or(configured);
+    if models.is_empty() {
+        return (
+            EngineCatalog::authoritative(default.into_iter().collect()),
+            false,
+        );
     }
     (
-        EngineCatalog::authoritative(codex::codex_config_model().into_iter().collect()),
-        false,
+        EngineCatalog::authoritative(with_default_first(models, default)),
+        probed,
     )
 }
 
