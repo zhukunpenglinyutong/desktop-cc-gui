@@ -264,6 +264,56 @@ async function rightClick(row: HTMLElement) {
   });
 }
 
+it("limits the thread hover and selected fill to the selectable button", async () => {
+  const onSelect = vi.fn();
+  const onThreadAction = vi.fn();
+  const repos = [{
+    id: "a",
+    label: "a",
+    defaultOpen: true,
+    threads: [{ id: "codex/target", label: "目标会话", time: "刚刚" }],
+  }];
+
+  await act(async () => root.render(
+    <AiChatSidebar repos={repos} onThreadSelect={onSelect} onThreadAction={onThreadAction} />,
+  ));
+  let row = threadRow("目标会话");
+  let sessionButton = [...row.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("目标会话"),
+  );
+  expect(sessionButton).toBeDefined();
+  expect(row.className).toContain("group");
+  expect(row.className).not.toMatch(/cursor-pointer|bg-background-secondary-hover/);
+  expect(sessionButton!.className).toContain("hover:bg-background-secondary-hover");
+  expect(sessionButton!.className).toContain("py-[5px]");
+  expect(row.querySelector('[aria-label="chat.pin"]')?.parentElement?.className)
+    .toContain("group-hover:inline-flex");
+  expect([...row.querySelectorAll("span")].some((span) =>
+    span.className.includes("group-hover:hidden"),
+  )).toBe(true);
+
+  await act(async () => row.click());
+  expect(onSelect).not.toHaveBeenCalled();
+  await act(async () => sessionButton!.click());
+  expect(onSelect).toHaveBeenCalledWith("codex/target");
+
+  await act(async () => root.render(
+    <AiChatSidebar
+      repos={repos}
+      activeThreadId="codex/target"
+      onThreadSelect={onSelect}
+      onThreadAction={onThreadAction}
+    />,
+  ));
+  row = threadRow("目标会话");
+  sessionButton = [...row.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("目标会话"),
+  );
+  expect(sessionButton?.getAttribute("aria-current")).toBe("page");
+  expect(sessionButton?.className).toContain("bg-background-secondary-hover");
+  expect(row.className).not.toContain("bg-background-secondary-hover");
+});
+
 it("renders a retrying streaming thread with a static status dot", async () => {
   await act(async () => {
     root.render(

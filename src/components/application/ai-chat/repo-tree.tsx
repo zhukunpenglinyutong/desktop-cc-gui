@@ -198,8 +198,7 @@ function ThreadItem({
         id && onContextMenu ? (event) => onContextMenu(event, id) : undefined
       }
       className={cx(
-        "group flex w-full cursor-pointer items-center gap-2.5 rounded-2lg py-[5px] pr-2 pl-9 transition-colors duration-150 ease",
-        isSelected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
+        "group flex w-full items-center gap-2.5 pr-2 pl-9",
         filteredOut && "opacity-50",
       )}
     >
@@ -211,7 +210,10 @@ function ThreadItem({
         aria-current={isSelected ? "page" : undefined}
         onPointerDown={startDrag}
         onClick={() => id && onSelect?.(id)}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
+        className={cx(
+          "flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg py-[5px] text-left transition-colors duration-150 ease",
+          isSelected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
+        )}
       >
         {engine && (
           <EngineIcon
