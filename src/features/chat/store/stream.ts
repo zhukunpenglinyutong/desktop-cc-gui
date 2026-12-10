@@ -36,6 +36,17 @@ export interface SessionState {
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */
   turnStartedAt: number | null;
   activeModel?: string | null;
+  /** The model id this app last SENT for the session — the request side.
+   *  `activeModel` also takes what the engine reported RUNNING, and a gateway
+   *  may rename that id (e.g. a `-code` SKU suffix); the launch model is
+   *  resolved from this record so a served name never becomes a request
+   *  (see resolveLaunchModel, #1554). */
+  requestedModel?: string | null;
+  /** The model id the ENGINE last reported RUNNING. That is response-side
+   *  evidence — a gateway may rename it — so the launch resolver refuses to
+   *  start a turn with it even when it is the only name a session has left
+   *  (see resolveLaunchModel, #1554). */
+  reportedModel?: string | null;
   activeEffort?: string | null;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
@@ -87,6 +98,8 @@ export const EMPTY_SESSION: SessionState = {
   streaming: false,
   turnStartedAt: null,
   activeModel: null,
+  requestedModel: null,
+  reportedModel: null,
   activeEffort: null,
   activeProvider: null,
   responseCheck: null,
@@ -124,6 +137,45 @@ export function resolveSessionModel(
     for (let i = messages.length - 1; i >= 0; i--) {
       const model = messages[i].model;
       if (model) return model;
+    }
+  }
+  return engineDefault;
+}
+
+/** The model id a send launches with: the tab's explicit pick, else the id
+ *  this session actually sent last time, else the engine default.
+ *
+ *  Deliberately not `resolveSessionModel`: that chain falls back to what the
+ *  engine REPORTED running and to the model a history row was stamped with,
+ *  and both are response-side evidence. A gateway that renames the model
+ *  (the `-code` suffix in #1554) would otherwise be fed back as the next
+ *  `--model`, so every turn after the rename asks the relay for an id its
+ *  model list does not have, and the CLI retries until the turn fails.
+ *  Continuing a conversation still keeps that conversation's model — from
+ *  the request-side record, which is spelled the way the picker spells it. */
+export function resolveLaunchModel(
+  tab: { engine: string; model?: string } | null | undefined,
+  session:
+    | Pick<SessionState, "requestedModel" | "activeModel" | "reportedModel" | "messages">
+    | undefined,
+  engineDefault?: string,
+): string | undefined {
+  if (!tab) return engineDefault;
+  if (tab.model) return tab.model;
+  if (session?.requestedModel) return session.requestedModel;
+  // State from before this record existed (or a session the app never sent
+  // to): the session's own name is still the best available answer, except
+  // for a name the engine reported — that is what a gateway rename looked
+  // like, and launching with it is the bug this resolver exists to prevent.
+  const reported = session?.reportedModel;
+  if (session?.activeModel && session.activeModel !== reported) {
+    return session.activeModel;
+  }
+  const messages = session?.messages;
+  if (messages) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const model = messages[i].model;
+      if (model && model !== reported) return model;
     }
   }
   return engineDefault;

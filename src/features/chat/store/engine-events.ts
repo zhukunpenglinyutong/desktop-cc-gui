@@ -641,6 +641,10 @@ function applyModelDisplay(
         [key]: {
           ...cur,
           activeModel: model,
+          // What the engine says it runs is response-side evidence; the launch
+          // resolver must never start a turn with the name recorded here
+          // (#1554). `model` is the value the rows were just stamped with.
+          reportedModel: model,
           messages,
         },
       },

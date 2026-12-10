@@ -14,7 +14,7 @@ import {
   persistTabs,
   sessionKey,
 } from "./store/persistence";
-import { patchSession, resolveSessionModel } from "./store/stream";
+import { patchSession, resolveLaunchModel } from "./store/stream";
 import { readPermissionPref } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
 import { createMessagingActions } from "./store/messaging";
@@ -108,7 +108,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
       botId: bot.id,
       engine,
       providerId: session.activeProvider ?? s.providers[engine] ?? null,
-      model: resolveSessionModel(tab ?? { engine }, session, s.models[engine]) ?? null,
+      // A background review is a send like any other: launch from the request
+      // side, never from the name the engine reported running (#1554).
+      model: resolveLaunchModel(tab ?? { engine }, session, s.models[engine]) ?? null,
       everyNTurns: schedule.everyNTurns,
       transcript,
     };
