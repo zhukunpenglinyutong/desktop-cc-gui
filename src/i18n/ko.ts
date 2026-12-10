@@ -471,6 +471,7 @@ export const ko: Messages = {
     compactContextTooltip: "/compact를 보내 대화 컨텍스트 압축",
     compacting: "압축 중…",
     compactingContext: "컨텍스트 압축 중",
+    compactedContext: "컨텍스트 압축 완료",
     slashGroupApp: "내장",
     slashKindApp: "앱",
     removeTag: "{{name}} 제거",

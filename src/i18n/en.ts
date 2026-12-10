@@ -506,6 +506,7 @@ export const en: Messages = {
     compactContextTooltip: "Send /compact to compress conversation context",
     compacting: "Compacting…",
     compactingContext: "Compacting context",
+    compactedContext: "Conversation compacted",
     slashGroupApp: "Built-in",
     slashKindApp: "App",
     removeTag: "Remove {{name}}",
