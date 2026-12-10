@@ -1,6 +1,7 @@
 import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type ForkPlan, type SessionMeta } from "@/lib/ipc";
+import i18n from "@/lib/i18n";
 import {
   pluginBus,
   resetPluginBusForTests,
@@ -9,7 +10,7 @@ import {
 } from "@/features/plugins/runtime/events";
 import { setPluginSessionEffort, useChatStore } from "./store";
 import { OPEN_TABS_KEY, persistTabs } from "./store/persistence";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, routeRun, runRouting } from "./store/stream";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { startPluginChatRun, interruptPluginChatRun } from "@/features/plugins/runtime/session-run-bridge";
@@ -30,6 +31,7 @@ vi.mock("@/lib/ipc", () => ({
     listSessions: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
     listPlanReviews: vi.fn(async () => []),
+    liveRuns: vi.fn(async () => []),
     archiveSession: vi.fn(async () => {}),
     restoreSession: vi.fn(async () => {}),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
@@ -1141,6 +1143,113 @@ describe("reloadSession renders the edited native history", () => {
     vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({ messages: [], nextBefore: null, subagentHistory: [] });
     await useChatStore.getState().reloadSession(target);
     expect(useChatStore.getState().bySession[key]).toMatchObject({ messages: [], usage: null, turnUsage: null, nextBefore: null, loading: false });
+  });
+});
+
+describe("reloadSession on a session that still shows as running", () => {
+  const target: SessionMeta = {
+    engine: "claude", sessionId: "stuck", workspacePath: WS,
+    filePath: "/home/me/.claude/projects/ws/stuck.jsonl",
+    fileSize: 10, fileMtimeMs: 1, title: "Stuck session", preview: "",
+    createdAt: 1, updatedAt: 1, messageCount: 2, pinned: false, customTitle: null,
+  };
+  const key = "claude/stuck";
+  const row = (seq: number, text: string, live = false) => ({ seq, role: "assistant", text, ts: null, ...(live ? { live } : {}) });
+
+  beforeEach(() => {
+    resetStore();
+    runRouting.clear();
+    vi.mocked(ipc.liveRuns).mockReset();
+    vi.mocked(ipc.loadSessionPage).mockReset();
+    vi.mocked(ipc.listPlanReviews).mockResolvedValue([]);
+    useChatStore.setState({
+      sessions: [target],
+      actionError: null,
+      bySession: { [key]: { ...EMPTY_SESSION, messages: [row(1, "Half an answer", true)], streaming: true } },
+      streamingByKey: { [key]: true },
+    });
+  });
+
+  afterEach(() => {
+    runRouting.clear();
+    useChatStore.setState({ actionError: null, bySession: {}, streamingByKey: {} });
+  });
+
+  it("settles a run the host no longer runs and shows the turns written after it", async () => {
+    routeRun("run-dead", key);
+    vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+      messages: [row(1, "Full answer"), row(2, "Follow-up after a background task")],
+      nextBefore: null,
+      subagentHistory: [],
+    });
+
+    await useChatStore.getState().reloadSession(target);
+
+    const state = useChatStore.getState();
+    expect(ipc.liveRuns).toHaveBeenCalledWith(["run-dead"]);
+    expect(runRouting.has("run-dead")).toBe(false);
+    expect(state.streamingByKey[key]).toBeFalsy();
+    expect(state.bySession[key]).toMatchObject({ streaming: false, loading: false });
+    expect(state.bySession[key].messages.map((message) => message.text)).toEqual([
+      "Full answer",
+      "Follow-up after a background task",
+    ]);
+    expect(state.actionError).toBeNull();
+  });
+
+  it("refuses while the host still runs the session's turn", async () => {
+    routeRun("run-live", key);
+    vi.mocked(ipc.liveRuns).mockResolvedValueOnce(["run-live"]);
+    const before = useChatStore.getState().bySession[key];
+
+    await useChatStore.getState().reloadSession(target);
+
+    const state = useChatStore.getState();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(runRouting.get("run-live")).toBe(key);
+    expect(state.streamingByKey[key]).toBe(true);
+    expect(state.bySession[key]).toBe(before);
+    expect(state.actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+  });
+
+  it("keeps the session running when the host cannot answer", async () => {
+    routeRun("run-unknown", key);
+    vi.mocked(ipc.liveRuns).mockRejectedValueOnce(new Error("host unreachable"));
+
+    await useChatStore.getState().reloadSession(target);
+
+    const state = useChatStore.getState();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(runRouting.get("run-unknown")).toBe(key);
+    expect(state.streamingByKey[key]).toBe(true);
+    expect(state.actionError).toContain("host unreachable");
+  });
+
+  it("leaves a turn that starts during the host check running", async () => {
+    routeRun("run-dead", key);
+    const answer = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+
+    const refresh = useChatStore.getState().reloadSession(target);
+    routeRun("run-new", key);
+    answer.resolve([]);
+    await refresh;
+
+    const state = useChatStore.getState();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(runRouting.get("run-new")).toBe(key);
+    expect(state.streamingByKey[key]).toBe(true);
+    expect(state.bySession[key].streaming).toBe(true);
+    expect(state.actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+  });
+
+  it("does not ask the host while a send still waits for its run id", async () => {
+    await useChatStore.getState().reloadSession(target);
+
+    expect(ipc.liveRuns).not.toHaveBeenCalled();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
   });
 });
 

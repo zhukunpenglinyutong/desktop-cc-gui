@@ -323,12 +323,8 @@ export function useChatSidebar({
           }
           void useFilesStore.getState().openSessionFile(session);
         } else if (action === "refresh") {
-          const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
-          const state = useChatStore.getState();
-          if (state.streamingByKey[key] || state.bySession[key]?.streaming) {
-            useChatStore.setState({ actionError: t("chat.sessionRefreshRunning") });
-            return;
-          }
+          // reloadSession refuses a session the host still runs, and settles
+          // one whose run is already gone before it re-reads the history.
           dismissCenterSurfaces();
           void reloadSession(session);
           void selectSession(session.engine, session.sessionId, session.workspacePath);

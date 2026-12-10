@@ -210,6 +210,7 @@ export const ko: Messages = {
     sessionEditRunning: "실행 중인 세션을 중지한 뒤 세션 파일을 편집하세요.",
     sessionRefreshRunning: "실행 중인 세션을 중지한 뒤 렌더링을 새로고침하세요.",
     sessionRefreshFailed: "세션 렌더링 새로고침 실패: {{error}}",
+    sessionRefreshCheckFailed: "세션이 아직 실행 중인지 확인할 수 없어 렌더링을 새로고침하지 않았습니다: {{error}}",
     sessionRevealRemote: "원격 세션 파일은 이 컴퓨터에 없어 폴더를 열 수 없습니다. \"파일 경로 복사\"로 해당 환경에서 확인하세요.",
     sessionRevealFailed: "세션 파일 위치 열기 실패: {{error}}",
     loadEarlier: "이전 메시지 불러오기",
