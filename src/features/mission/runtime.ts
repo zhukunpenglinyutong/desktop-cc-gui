@@ -179,7 +179,7 @@ export function resolveMissionExecution(flow?: MissionFlow | null): MissionExecu
       chat.active.sessionId,
       chat.active.workspacePath,
     );
-    const session = chat.bySession[key];
+    const session = chat.bySession?.[key];
     return {
       execution: {
         engine: chat.active.engine,
@@ -188,19 +188,19 @@ export function resolveMissionExecution(flow?: MissionFlow | null): MissionExecu
           resolveSessionModel(
             chat.active,
             session,
-            chat.models[chat.active.engine],
+            chat.models?.[chat.active.engine],
           ) ?? null,
         providerId:
           resolveSessionProvider(
             chat.active,
             session,
-            chat.providers[chat.active.engine],
+            chat.providers?.[chat.active.engine],
           ) ?? null,
         effort:
           resolveSessionEffort(
             chat.active,
             session,
-            chat.efforts[chat.active.engine],
+            chat.efforts?.[chat.active.engine],
           ) ?? null,
       },
       source: "session",
