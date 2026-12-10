@@ -50,16 +50,16 @@ describe("engine-events notifications", () => {
       retryingByKey: {},
       models: {},
       efforts: {},
-    };
+    } as unknown as ChatStore;
     const deps: EngineEventDeps = {
       set: (fn) => {
-        const patch = typeof fn === "function" ? fn(state as unknown as ChatStore) : fn;
+        const patch = typeof fn === "function" ? fn(state) : fn;
         Object.assign(state, patch);
-        if (patch.bySession?.[KEY]) {
-          state.bySession[KEY] = { ...state.bySession[KEY], ...patch.bySession[KEY] };
+        for (const [key, update] of Object.entries(patch.bySession ?? {})) {
+          state.bySession[key] = { ...state.bySession[key], ...update };
         }
       },
-      get: () => state as unknown as ChatStore,
+      get: () => state,
       drainQueue: vi.fn(),
       markUnseenIfBackground: vi.fn(),
       upsertSessionMeta: vi.fn(),
@@ -101,6 +101,60 @@ describe("engine-events notifications", () => {
       output_tokens: 300,
       cache_read_input_tokens: 600,
     });
+  });
+
+  it("keeps interleaved CLI usage and generation metrics bound to each session", () => {
+    const { state, deps } = createDeps(false, "claude-run");
+    const otherKey = "codex:s-2:/other";
+    runRouting.set("codex-run", otherKey);
+    state.bySession[otherKey] = {
+      ...EMPTY_SESSION,
+      streaming: true,
+      activeModel: "gpt-6.2-codex",
+      activeProvider: "codex-channel",
+      messages: [
+        { role: "user", text: "second", ts: "3", seq: 1 },
+        { role: "assistant", text: "codex reply", ts: "4", seq: 2 },
+      ],
+    };
+    state.bySession[KEY] = {
+      ...state.bySession[KEY],
+      activeModel: "claude-sonnet",
+      activeProvider: "claude-channel",
+    };
+
+    handleEngineEvents([
+      {
+        runId: "claude-run", sessionId: "s-1", engine: "claude", seq: 3, kind: "usage",
+        genMs: 900,
+        data: { input_tokens: 100, output_tokens: 90, cache_read_input_tokens: 400 },
+      },
+      {
+        runId: "codex-run", sessionId: "s-2", engine: "codex", seq: 3, kind: "usage",
+        genMs: 2400,
+        data: { input_tokens: 300, output_tokens: 120, cached_input_tokens: 700 },
+      },
+      { runId: "codex-run", sessionId: "s-2", engine: "codex", seq: 4, kind: "done", data: { usage: null } },
+      { runId: "claude-run", sessionId: "s-1", engine: "claude", seq: 4, kind: "done", data: { usage: null } },
+    ], deps);
+
+    const claudeReply = state.bySession[KEY].messages.find((message) => message.role === "assistant");
+    const codexReply = state.bySession[otherKey].messages.find((message) => message.role === "assistant");
+    expect(claudeReply).toMatchObject({
+      generationMs: 900,
+      cacheReadReported: true,
+      model: "claude-sonnet",
+      usage: { output_tokens: 90, cache_read_input_tokens: 400 },
+    });
+    expect(codexReply).toMatchObject({
+      generationMs: 2400,
+      cacheReadReported: true,
+      model: "gpt-6.2-codex",
+      usage: { output_tokens: 120, cache_read_input_tokens: 700 },
+    });
+    expect(claudeReply?.generationMs).not.toBe(codexReply?.generationMs);
+    expect(state.bySession[KEY].activeProvider).toBe("claude-channel");
+    expect(state.bySession[otherKey].activeProvider).toBe("codex-channel");
   });
 
   it("does NOT trigger notifyInterrupted onDone when user manually interrupted", () => {
