@@ -4,7 +4,9 @@ import type { ModelOption } from "@/components/application/ai-chat/cli-menu";
 import type { ChannelOption } from "@/components/application/ai-chat/engine-model-panel";
 import { ipc, type CliConfig, type EngineCatalog, type EngineInfo } from "@/lib/ipc";
 import {
+  canonicalProviderId,
   CLI_CONFIG_CHANGED_EVENT,
+  disambiguateChannelNames,
   isPseudoProvider,
   providerEntries,
   providerFamilyModels,
@@ -97,6 +99,44 @@ function resolveCompositeId(
   return matches.length === 1 ? matches[0].id : id;
 }
 
+/** The channel a catalogue row belongs to. Relay rows carry an explicit
+ *  source; native Codex rows are the official configuration. Unknown ids
+ *  (custom models) have no owner and may run on whichever channel is active. */
+function channelOfModel(
+  id: string,
+  catalog: EngineCatalog["models"],
+  sources: Record<string, string>,
+): string | undefined {
+  if (sources[id]) return sources[id];
+  const entry = catalog.find((model) => model.id === id);
+  return entry?.provider === "codex" ? PSEUDO_LOCAL : undefined;
+}
+
+/** A channel's configured model as a picker id. Unlike a saved selection this
+ *  is a raw model name, so a slash in it must not be read as an old
+ *  `<channel>/<slug>` pick (a relay called `openai` may legitimately serve
+ *  `openai/gpt-5`). */
+function resolveConfiguredId(
+  engineId: string,
+  cliConfig: CliConfig | null,
+  channel: string,
+  catalog: EngineCatalog["models"],
+  sources: Record<string, string>,
+): string {
+  const raw = configuredModel(engineId, cliConfig, channel).trim();
+  if (!raw) return "";
+  if (catalog.some((model) => model.id === raw)) return raw;
+  if (engineId === "codex") {
+    const owned = catalog.find(
+      (model) =>
+        channelOfModel(model.id, catalog, sources) === channel &&
+        modelSlug(model.id) === raw,
+    );
+    return owned?.id ?? raw;
+  }
+  return resolveCompositeId(raw, catalog, sources);
+}
+
 /** Live channel names keyed by stable id. Duplicate names get a short id
  *  suffix so two same-named channels stay distinguishable in the menu. */
 function channelLabelMap(
@@ -107,18 +147,7 @@ function channelLabelMap(
     engineId as EngineId,
     cliConfig?.[engineId as EngineId],
   );
-  const counts = new Map<string, number>();
-  for (const entry of entries) {
-    counts.set(entry.name, (counts.get(entry.name) ?? 0) + 1);
-  }
-  return new Map(
-    entries.map((entry) => [
-      entry.id,
-      (counts.get(entry.name) ?? 0) > 1
-        ? `${entry.name} (${entry.id.slice(0, 6)})`
-        : entry.name,
-    ]),
-  );
+  return disambiguateChannelNames(entries);
 }
 
 export function useEngineModels(
@@ -283,8 +312,20 @@ export function useEngineModels(
     for (const engine of engines) {
       const catalog = catalogs[engine.id]?.models ?? [];
       const sources = catalogs[engine.id]?.sources ?? {};
-      const configured = resolveCompositeId(
-        configuredModel(engine.id, cliConfig, providers[engine.id]),
+      const providerSection = cliConfig?.[engine.id as EngineId];
+      const sessionProvider = providers[engine.id]
+        ? canonicalProviderId(providerSection, providers[engine.id])
+        : "";
+      const sessionChannel =
+        engine.id === "codex" && sessionProvider
+          ? isPseudoProvider(sessionProvider)
+            ? PSEUDO_LOCAL
+            : sessionProvider
+          : undefined;
+      const configured = resolveConfiguredId(
+        engine.id,
+        cliConfig,
+        sessionChannel ?? "",
         catalog,
         sources,
       );
@@ -297,21 +338,14 @@ export function useEngineModels(
       const current = (customModels[engine.id] ?? []).includes(rawCurrent)
         ? rawCurrent
         : resolveCompositeId(rawCurrent, catalog, sources);
-      const sessionChannel =
-        engine.id === "codex"
-          ? providers[engine.id] && !isPseudoProvider(providers[engine.id])
-            ? providers[engine.id]
-            : PSEUDO_LOCAL
-          : undefined;
       const channelFor = (id: string): string | undefined => {
-        if (sources[id]) return sources[id];
+        const owned = channelOfModel(id, catalog, sources);
+        if (owned) return owned;
         if (engine.id !== "codex") return undefined;
         // Native CLI rows stay with the official configuration even while a
         // relay channel is current; configured/custom rows follow the
         // session channel they would actually run on.
-        return catalog.find((model) => model.id === id)?.provider === "codex"
-          ? PSEUDO_LOCAL
-          : sessionChannel;
+        return sessionChannel;
       };
       const channelLabels = channelLabelMap(engine.id, cliConfig);
       // Remote workspace (WSL distro): local channel/custom models cannot
@@ -381,8 +415,10 @@ export function useEngineModels(
       // opening a session on another channel must not rewrite defaultModels.
       const catalog = catalogs[engine.id]?.models ?? [];
       const sources = catalogs[engine.id]?.sources ?? {};
-      const configured = resolveCompositeId(
-        configuredModel(engine.id, cliConfig),
+      const configured = resolveConfiguredId(
+        engine.id,
+        cliConfig,
+        "",
         catalog,
         sources,
       );
@@ -434,22 +470,59 @@ export function useEngineModels(
       const catalog = catalogs[engine.id];
       const catalogModels = catalog?.models ?? [];
       const sources = catalog?.sources ?? {};
-      const resolvedStored =
-        engine.id === "codex" &&
-        !(customModels[engine.id] ?? []).includes(stored ?? "")
-          ? resolveCompositeId(stored ?? "", catalogModels, sources)
-          : (stored ?? "");
-      const fallback = resolveCompositeId(
-        configuredModel(engine.id, cliConfig) ||
-          catalog?.models[0]?.id ||
-          customModels[engine.id]?.[0] ||
-          "",
-        catalogModels,
-        sources,
+      const sectionCurrent = cliConfig?.[engine.id as EngineId]?.current?.trim() ?? "";
+      const canonicalCurrent = canonicalProviderId(
+        cliConfig?.[engine.id as EngineId],
+        sectionCurrent,
       );
-      if (!fallback) continue;
+      const defaultChannel =
+        canonicalCurrent && !isPseudoProvider(canonicalCurrent)
+          ? canonicalCurrent
+          : PSEUDO_LOCAL;
+      // The pin follows the engine's default channel. A config edit that
+      // switches channels must not leave the previous channel's model saved:
+      // the next new-chat send would pair A's model with B's endpoint.
+      const fallback =
+        engine.id === "codex"
+          ? resolveConfiguredId(
+              engine.id,
+              cliConfig,
+              defaultChannel,
+              catalogModels,
+              sources,
+            ) ||
+            catalogModels.find(
+              (model) =>
+                channelOfModel(model.id, catalogModels, sources) === defaultChannel,
+            )?.id ||
+            ""
+          : resolveCompositeId(
+              configuredModel(engine.id, cliConfig) ||
+                catalogModels[0]?.id ||
+                customModels[engine.id]?.[0] ||
+                "",
+              catalogModels,
+              sources,
+            );
       if (!stored) {
-        updates[engine.id] = fallback;
+        if (fallback) updates[engine.id] = fallback;
+        continue;
+      }
+      const isCustom = (customModels[engine.id] ?? []).includes(stored);
+      const resolvedStored =
+        engine.id === "codex" && !isCustom
+          ? resolveCompositeId(stored, catalogModels, sources)
+          : stored;
+      const owner =
+        engine.id === "codex" && !isCustom
+          ? channelOfModel(resolvedStored, catalogModels, sources)
+          : undefined;
+      if (owner && owner !== defaultChannel) {
+        // The saved pick belongs to a channel that is no longer the default.
+        // Replace it with one the default actually serves. If the official
+        // catalogue is unavailable and nothing native is known, clear it so
+        // the CLI keeps deciding the model itself.
+        if (fallback !== stored) updates[engine.id] = fallback;
         continue;
       }
       if (resolvedStored !== stored) {
@@ -463,7 +536,7 @@ export function useEngineModels(
         catalogModels.length > 0 &&
         !knownIdsByEngine[engine.id]?.has(stored)
       ) {
-        updates[engine.id] = fallback;
+        if (fallback !== stored) updates[engine.id] = fallback;
       }
     }
     if (Object.keys(updates).length > 0) void pinModels(updates);

@@ -226,6 +226,60 @@ export function providerEntries(
   });
 }
 
+/** Resolve a plugin-style short id to the provider key it was imported from.
+ *  Mirrors the backend's unambiguous `find_provider` match; an id that matches
+ *  several keys stays unchanged. */
+export function canonicalProviderId(
+  section: ProviderSection | undefined,
+  id: string | undefined,
+): string {
+  const trimmed = (id ?? "").trim();
+  if (!trimmed || !section) return trimmed;
+  if (section.providers[trimmed] !== undefined) return trimmed;
+  const matches = Object.keys(section.providers).filter(
+    (key) => key.endsWith(`_${trimmed}`) || trimmed.endsWith(`_${key}`),
+  );
+  return matches.length === 1 ? matches[0] : trimmed;
+}
+
+/** Live channel labels keyed by stable id. Duplicate display names keep the
+ *  part of each id after the group's common prefix, so two imported channels
+ *  such as `custom_101` / `custom_202` never collapse to the same text. */
+export function disambiguateChannelNames(
+  entries: Array<{ id: string; name: string }>,
+): Map<string, string> {
+  const byName = new Map<string, Array<{ id: string; name: string }>>();
+  for (const entry of entries) {
+    const group = byName.get(entry.name) ?? [];
+    group.push(entry);
+    byName.set(entry.name, group);
+  }
+  const labels = new Map<string, string>();
+  for (const group of byName.values()) {
+    if (group.length === 1) {
+      labels.set(group[0].id, group[0].name);
+      continue;
+    }
+    let prefix = group[0].id;
+    for (const entry of group.slice(1)) {
+      let index = 0;
+      while (
+        index < prefix.length &&
+        index < entry.id.length &&
+        prefix[index] === entry.id[index]
+      ) {
+        index += 1;
+      }
+      prefix = prefix.slice(0, index);
+    }
+    for (const entry of group) {
+      const tail = entry.id.slice(prefix.length).replace(/^_+/, "") || entry.id;
+      labels.set(entry.id, `${entry.name} (${tail})`);
+    }
+  }
+  return labels;
+}
+
 /**
  * Window event fired after any CLI config mutation so the chat tree
  * (ChatConversation's model picker) refetches — it caches getCliConfig on

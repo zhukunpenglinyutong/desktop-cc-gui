@@ -23,3 +23,13 @@ export function persistSettings(
   pending = result.then(() => undefined);
   return result;
 }
+
+/** Same write, but the caller needs the failure: a two-part selection save
+ * must not report success when its persistent half was rejected. Shares the
+ * queue above so it cannot race another full-snapshot settings write. */
+export async function persistSettingsStrict(
+  patch: (settings: AppSettings) => Partial<AppSettings>,
+) {
+  const result = await persistSettings(patch);
+  if (!result.ok) throw result.error;
+}

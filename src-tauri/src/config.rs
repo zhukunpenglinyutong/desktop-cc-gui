@@ -214,6 +214,23 @@ pub(crate) fn resolve_provider(
     engine: &str,
     provider_id: Option<&str>,
 ) -> Result<Option<Value>, String> {
+    Ok(resolve_provider_selection(engine, provider_id)?.config)
+}
+
+/// A channel resolved once for a launch: the canonical stored key (after the
+/// plugin short/full-id match) and its config snapshot. Both come from one
+/// read so the endpoint and the ownership check can never see two different
+/// default channels when the setting changes mid-launch.
+pub(crate) struct ProviderSelection {
+    /// Canonical provider key; `None` means the engine's official config.
+    pub id: Option<String>,
+    pub config: Option<Value>,
+}
+
+pub(crate) fn resolve_provider_selection(
+    engine: &str,
+    provider_id: Option<&str>,
+) -> Result<ProviderSelection, String> {
     let config = read_config()?;
     let section = config
         .section(engine)
@@ -225,11 +242,14 @@ pub(crate) fn resolve_provider(
         return Err(format!("engine {engine} is disabled"));
     }
     if is_official_provider(id) {
-        return Ok(None);
+        return Ok(ProviderSelection { id: None, config: None });
     }
 
-    if let Some((_matched_key, provider)) = find_provider(section, id)? {
-        return Ok(Some(provider.clone()));
+    if let Some((matched_key, provider)) = find_provider(section, id)? {
+        return Ok(ProviderSelection {
+            id: Some(matched_key.to_string()),
+            config: Some(provider.clone()),
+        });
     }
 
     if explicit.is_some() {
@@ -245,38 +265,7 @@ pub(crate) fn resolve_provider(
     eprintln!(
         "[config] current provider {id} not found for {engine}, falling back to official config"
     );
-    Ok(None)
-}
-
-/// The channel a launch will actually use, normalized: `None` means the
-/// engine's official config. An explicit pick wins over the stored current
-/// channel; a stale stored id falls back to official exactly like
-/// `resolve_provider`.
-pub(crate) fn effective_provider_id(
-    engine: &str,
-    provider_id: Option<&str>,
-) -> Result<Option<String>, String> {
-    if let Some(id) = provider_id.map(str::trim).filter(|id| !id.is_empty()) {
-        if id == DISABLED_PROVIDER_ID {
-            return Err(format!("engine {engine} is disabled"));
-        }
-        return Ok((!is_official_provider(id)).then(|| id.to_string()));
-    }
-    let config = read_config()?;
-    let section = config
-        .section(engine)
-        .ok_or_else(|| format!("unknown engine: {engine}"))?;
-    let id = section.current.as_deref().unwrap_or("").trim();
-    if id == DISABLED_PROVIDER_ID {
-        return Err(format!("engine {engine} is disabled"));
-    }
-    if is_official_provider(id) || id.is_empty() {
-        return Ok(None);
-    }
-    if find_provider(section, id)?.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(id.to_string()))
+    Ok(ProviderSelection { id: None, config: None })
 }
 
 // ==================== Commands ====================

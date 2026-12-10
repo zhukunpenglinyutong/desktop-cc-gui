@@ -63,8 +63,9 @@ pub(crate) fn resolve_claude_launch_model(selector: &str) -> String {
 pub(crate) fn resolve_codex_launch_model(
     model: &str,
     effective_provider: Option<&str>,
+    custom_models: &[String],
 ) -> Result<String, String> {
-    codex::resolve_launch_model(model, effective_provider)
+    codex::resolve_launch_model(model, effective_provider, custom_models)
 }
 
 pub(crate) fn claude_comparison_model(
