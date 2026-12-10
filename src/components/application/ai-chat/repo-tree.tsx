@@ -767,7 +767,8 @@ export function SidebarDisclosure({
         expanded ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
       )}
     >
-      <div className="min-h-0 overflow-hidden">{mounted ? children : null}</div>
+      {/* overflow-clip preserves clipping without becoming the sticky arrow's scroll container. */}
+      <div className="min-h-0 overflow-clip">{mounted ? children : null}</div>
     </div>
   );
 }
@@ -849,7 +850,7 @@ function EngineThreadGroups({
               type="button"
               aria-expanded={open}
               onClick={() => toggle(engine)}
-              className="flex w-full cursor-pointer items-center gap-1.5 rounded-2lg py-[5px] pr-2 pl-4 text-left transition-colors duration-150 ease hover:bg-background-secondary-hover"
+              className="ml-7 flex w-[calc(100%-1.75rem)] cursor-pointer items-center gap-1.5 rounded-2lg py-[5px] pr-2 pl-2 text-left transition-colors duration-150 ease hover:bg-background-secondary-hover"
             >
               <ChevronRight
                 aria-hidden
@@ -967,8 +968,10 @@ function PagedThreadList({
         hiddenCount: groups.reduce((sum, group) => sum + group.hiddenCount, 0),
       }
     : paginateThreads(shownThreads, threadLimit, page);
+  // The full-height collapse rail owns the left 28px. Pagination and engine
+  // headers start after it, so their padded edges remain independently clickable.
   const pageButtonClasses =
-    "flex w-full cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-4 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
+    "ml-7 flex w-[calc(100%-1.75rem)] cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
   const renderThread = (thread: AiChatThread, inGroup = false) => (
     <ThreadItem
       key={thread.id ?? thread.label}
@@ -990,7 +993,7 @@ function PagedThreadList({
           aria-label={t("chat.collapseLoadedSessions")}
           title={t("chat.collapseLoadedSessions")}
           onClick={collapseLoaded}
-          className="absolute inset-y-0 left-0 z-10 w-7 cursor-pointer rounded-md text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
+          className="absolute inset-y-0 left-0 z-10 flex w-7 cursor-pointer items-start rounded-md text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
         >
           <span className="sticky top-1 flex h-7 w-full items-center justify-center">
             <ChevronUp className="size-3" aria-hidden />

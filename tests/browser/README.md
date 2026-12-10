@@ -3,8 +3,11 @@
 Open `/tests/browser/sidebar-loaded-sessions.html` for the session list's
 left-rail collapse control. Load another page of synthetic conversations,
 collapse them from the gutter button, confirm the workspace stays expanded
-and the list returns to its initial page, then load more again. No saved
-conversation or engine process is used.
+and the list returns to its initial page, then load more again. The fixture
+checks `elementFromPoint` over the left edge of both pagination controls and
+the rail itself, and confirms the arrow stays at the visible top while the
+outer sidebar scrolls; open `?grouped=true` to also check the engine-group chevron.
+No saved conversation or engine process is used.
 
 Open `/tests/browser/file-tree-features.html?reset=1` for the real file tree
 against a synthetic directory listing. Expand `a` once to reach

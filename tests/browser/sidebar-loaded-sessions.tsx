@@ -5,14 +5,18 @@ import "../../src/lib/i18n";
 import { AiChatSidebar } from "../../src/components/application/ai-chat/ai-chat-sidebar";
 import type { AiChatRepo } from "../../src/components/application/ai-chat/sidebar-types";
 
+const grouped = new URLSearchParams(location.search).get("grouped") === "true";
+const initialCount = grouped ? 10 : 5;
+const loadedCount = grouped ? 110 : 55;
 const repos: AiChatRepo[] = [{
   id: "synthetic",
   label: "合成会话工作区",
   defaultOpen: true,
   threadLimit: 5,
-  threads: Array.from({ length: 60 }, (_, index) => ({
-    id: `codex/synthetic-${index}`,
+  threads: Array.from({ length: 120 }, (_, index) => ({
+    id: `${index % 2 === 0 ? "codex" : "claude"}/synthetic-${index}`,
     label: `合成会话 ${index + 1}`,
+    engine: index % 2 === 0 ? "codex" : "claude",
     time: "1m",
   })),
 }];
@@ -33,25 +37,73 @@ function Harness() {
       .find((item) => item.getAttribute("aria-label") === label || item.textContent?.trim() === label);
     const countRows = () => [...document.querySelectorAll("button")]
       .filter((item) => /^合成会话 \d+$/.test(item.textContent?.trim() ?? "")).length;
+    const hitButton = (button: HTMLElement, xOffset: number) => {
+      button.scrollIntoView({ block: "center", behavior: "instant" });
+      const rect = button.getBoundingClientRect();
+      const x = rect.left + xOffset;
+      const y = (Math.max(rect.top, 80) + Math.min(rect.bottom, innerHeight - 80)) / 2;
+      return document.elementFromPoint(x, y)?.closest("button") ?? null;
+    };
+    const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     const run = async () => {
       try {
-        await waitFor(() => countRows() === 5);
+        await waitFor(() => countRows() === initialCount);
         const more = findButton("加载更多");
         if (!more) throw new Error("未显示加载更多");
-        (more as HTMLButtonElement).click();
-        await waitFor(() => countRows() === 55);
+        if (hitButton(more, 5) !== more) throw new Error("加载更多左侧命中区被收束栏遮挡");
+        (hitButton(more, 5) as HTMLButtonElement).click();
+        await waitFor(() => countRows() === loadedCount);
+        const loadedMore = findButton("加载更多");
+        if (!loadedMore || hitButton(loadedMore, 5) !== loadedMore) {
+          throw new Error("加载后的分页按钮左侧被收束栏遮挡");
+        }
+        (hitButton(loadedMore, 5) as HTMLButtonElement).click();
+        await waitFor(() => countRows() === 120);
         const collapse = findButton("收起已加载的会话，恢复初始列表");
         if (!collapse) throw new Error("未显示树线旁的收束按钮");
-        (collapse as HTMLButtonElement).click();
-        await waitFor(() => countRows() === 5);
+        const arrow = collapse.querySelector<HTMLElement>("span");
+        const scroller = [...document.querySelectorAll<HTMLElement>("*")].find((element) =>
+          getComputedStyle(element).overflowY === "auto" && element.scrollHeight > element.clientHeight,
+        );
+        if (!arrow || !scroller) throw new Error("未找到吸附箭头或侧栏滚动区");
+        const scrollStart = scroller.scrollTop;
+        scroller.scrollTop = Math.min(scrollStart + 320, scroller.scrollHeight - scroller.clientHeight);
+        await nextFrame();
+        const stickyOffset = arrow.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+        if (Math.abs(stickyOffset - 4) > 2) throw new Error(`滚动时收束箭头未吸附在顶部（${stickyOffset}px）`);
+        scroller.scrollTop = scrollStart;
+        await nextFrame();
+        if (hitButton(collapse, 14) !== collapse) throw new Error("收束栏自身无法命中");
+        (hitButton(collapse, 14) as HTMLButtonElement).click();
+        await waitFor(() => countRows() === initialCount);
         const workspace = findButton("合成会话工作区");
         if (workspace?.getAttribute("aria-expanded") !== "true") {
           throw new Error("收起加载项时意外折叠了工作区");
         }
         const nextMore = findButton("加载更多");
         if (!nextMore) throw new Error("收束后加载更多入口未恢复");
-        (nextMore as HTMLButtonElement).click();
-        await waitFor(() => countRows() === 55);
+        if (hitButton(nextMore, 5) !== nextMore) throw new Error("重新加载入口左侧仍被遮挡");
+        (hitButton(nextMore, 5) as HTMLButtonElement).click();
+        await waitFor(() => countRows() === loadedCount);
+        const fewer = findButton("收起");
+        if (!fewer || hitButton(fewer, 5) !== fewer) throw new Error("底部收起按钮左侧被收束栏遮挡");
+        (hitButton(fewer, 5) as HTMLButtonElement).click();
+        await waitFor(() => countRows() === initialCount);
+        const finalMore = findButton("加载更多");
+        if (!finalMore) throw new Error("底部收起后未恢复加载更多");
+        finalMore.click();
+        await waitFor(() => countRows() === loadedCount);
+        if (grouped) {
+          const engineGroup = [...document.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+            .find((button) => button.textContent?.includes("Codex"));
+          if (!engineGroup) throw new Error("未显示 Codex 引擎分组");
+          if (hitButton(engineGroup, 8) !== engineGroup) throw new Error("引擎分组箭头命中区被收束栏遮挡");
+          (hitButton(engineGroup, 8) as HTMLButtonElement).click();
+          await waitFor(() => engineGroup.getAttribute("aria-expanded") === "false");
+          if (!findButton("收起已加载的会话，恢复初始列表")) throw new Error("折叠引擎分组误收束了整个分页");
+          engineGroup.click();
+          await waitFor(() => engineGroup.getAttribute("aria-expanded") === "true");
+        }
         setResult("PASS");
       } catch (error) {
         setResult(`FAIL: ${error instanceof Error ? error.message : String(error)}`);
@@ -67,4 +119,7 @@ function Harness() {
   );
 }
 
+// This isolated fixture owns its origin; seed both modes independently of prior runs.
+localStorage.setItem("ccgui-next.sidebarExpandedWorkspaces:v1", JSON.stringify(["synthetic"]));
+localStorage.setItem("ccgui-next.sidebarEngineFilter:v2", JSON.stringify({ hidden: [], grouped }));
 createRoot(document.getElementById("fixture")!).render(<Harness />);
