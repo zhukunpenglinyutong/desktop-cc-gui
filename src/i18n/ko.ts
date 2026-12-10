@@ -227,6 +227,7 @@ export const ko: Messages = {
     grantDismiss: "확인",
     questionTitle: "입력이 필요합니다",
     questionSubmit: "제출",
+    questionOptional: "선택 사항",
     questionConfirmAndContinue: "확인 후 계속",
     toolPermissionPending: "승인 대기 {{count}}건",
     toolPermissionAllowOnce: "이번만 허용",
