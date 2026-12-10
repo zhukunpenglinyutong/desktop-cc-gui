@@ -1,7 +1,7 @@
 // Open /tests/browser/sidebar-collapse.html with the Vite dev server running.
 // Drives the real AiChatSidebar and samples the「WORKTREES」group region frame
 // by frame: collapsing the group, re-expanding it, and expanding one worktree
-// child row must each move through intermediate heights (the grid-rows
+// child row must each move through intermediate heights (the intrinsic-height
 // transition), not jump between two values in a single frame. Content must
 // stay in the DOM while the region clips shut, so the shrink is visible.
 // Static props, no app backend, no saved conversation.
@@ -17,7 +17,12 @@ const repos: AiChatRepo[] = [
     id: "ws-parent",
     label: "parent-repo",
     defaultOpen: true,
-    threads: [{ id: "t-parent", label: "parent thread", time: "1m" }],
+    threadLimit: 400,
+    threads: Array.from({ length: 400 }, (_, index) => ({
+      id: `t-parent-${index}`,
+      label: `合成会话 ${index + 1}`,
+      time: "1m",
+    })),
     worktrees: [
       {
         id: "ws-wt-1",
@@ -72,8 +77,18 @@ function groupRoot(): HTMLElement {
 function childRegion(label: string): HTMLElement {
   const button = buttonWithText(label);
   const wrapper = button.parentElement?.parentElement;
-  const region = wrapper?.querySelector<HTMLElement>('div[class*="grid-rows-"]');
+  const region = wrapper?.querySelector<HTMLElement>("[data-sidebar-disclosure]");
   if (!wrapper || !region) throw new Error(`no collapse region beside ${label}`);
+  return region;
+}
+
+function repoThreadRegion(label: string): HTMLElement {
+  const button = [...document.querySelectorAll("button[aria-expanded]")].find((item) =>
+    item.textContent?.includes(label),
+  );
+  const wrapper = button?.parentElement?.parentElement;
+  const region = wrapper?.querySelector<HTMLElement>("[data-sidebar-disclosure]");
+  if (!wrapper || !region) throw new Error(`no conversation disclosure for ${label}`);
   return region;
 }
 
@@ -87,7 +102,10 @@ async function sampleHeights(
 ): Promise<Sample[]> {
   const samples: Sample[] = [];
   const start = performance.now();
-  const hasContent = () => (region.textContent ?? "").includes(contentMarker);
+  const markerNode = [...region.querySelectorAll<HTMLElement>("button")].find((button) =>
+    button.textContent?.includes(contentMarker),
+  );
+  const hasContent = () => markerNode?.isConnected === true;
   const record = () => {
     samples.push({
       t: Math.round(performance.now() - start),
@@ -136,6 +154,39 @@ function Harness() {
       const failures: string[] = [];
       const lines: string[] = [];
       await sleep(500);
+
+      // Stress the actual folder icon with a large synthetic session list.
+      const threads = repoThreadRegion("parent-repo");
+      const threadOpenHeight = threads.getBoundingClientRect().height;
+      if (!threads.textContent?.includes("合成会话 400")) {
+        failures.push("synthetic conversation rows were not mounted");
+      }
+      const threadCollapse = await sampleHeights(
+        threads,
+        400,
+        () => buttonWithText("parent-repo").click(),
+        "合成会话 400",
+      );
+      lines.push(`400-session collapse: ${describe(threadCollapse)}`);
+      if (intermediateCount(threadCollapse) < 3) {
+        failures.push(`400-session collapse jumped: ${describe(threadCollapse)}`);
+      }
+      const threadMidClose = threadCollapse.find((sample) => sample.t >= 80);
+      if (!threadMidClose?.content) failures.push("400-session content unmounted before the close motion finished");
+      if (threadCollapse[threadCollapse.length - 1]?.content !== false) {
+        failures.push("400-session content remained mounted after close");
+      }
+      const threadExpand = await sampleHeights(
+        threads,
+        400,
+        () => buttonWithText("parent-repo").click(),
+        "合成会话 400",
+      );
+      lines.push(`400-session expand: ${describe(threadExpand)}`);
+      if (intermediateCount(threadExpand) < 3) failures.push(`400-session expand jumped: ${describe(threadExpand)}`);
+      if (Math.abs((threadExpand.at(-1)?.h ?? 0) - threadOpenHeight) > 2) {
+        failures.push("400-session list did not return to its open height");
+      }
 
       const root = groupRoot();
       const groupOpenHeight = root.getBoundingClientRect().height;
@@ -234,4 +285,7 @@ function Harness() {
   );
 }
 
+// The fixture owns this browser origin. Keep its default-open row independent
+// of a previous manual run; the desktop app's saved workspace state is untouched.
+localStorage.removeItem("ccgui-next.sidebarExpandedWorkspaces:v1");
 createRoot(document.getElementById("fixture")!).render(<Harness />);

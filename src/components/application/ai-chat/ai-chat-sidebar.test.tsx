@@ -174,18 +174,49 @@ it("收起会话列表时裁切高度而不做透明度淡出", async () => {
   });
   expect(namedThreadCount()).toBe(3);
 
-  await act(async () => rowFor("a").click());
-
-  const panel = [...node.querySelectorAll<HTMLElement>("[aria-hidden]")].find((el) =>
-    (el.getAttribute("class") ?? "").includes("grid-rows-"),
+  const panel = [...node.querySelectorAll<HTMLElement>("[data-sidebar-disclosure]")].find(
+    (el) => el.textContent?.includes("对话0"),
   );
   if (!panel) throw new Error("no collapse panel");
-  expect(panel.className).toContain("grid-rows-[0fr]");
+  const bounds = vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 240, 120));
+  await act(async () => rowFor("a").click());
+  expect(panel.style.height).toBe("0px");
+  expect(panel.style.transition).toContain("height 180ms");
   expect(panel.className).not.toMatch(/opacity-0/);
   expect(panel.querySelector(".min-h-0.overflow-hidden")).toBeTruthy();
   // Still in the DOM so the height can clip shut; the next workspace must
   // not see a faded copy of these rows.
   expect(namedThreadCount()).toBe(3);
+  bounds.mockRestore();
+});
+
+it("系统开启减少动态效果时立即收起并卸载普通会话列表", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(window, "matchMedia");
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    value: () => ({ matches: true, media: "(prefers-reduced-motion: reduce)" }),
+  });
+  vi.useFakeTimers();
+  try {
+    await render([{
+      id: "reduce-motion-workspace",
+      label: "reduce motion workspace",
+      defaultOpen: true,
+      threads: [{ id: "codex/s-1", label: "减少动态效果线程", time: "1m" }],
+    }]);
+    expect(window.matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(true);
+    expect(node.textContent).toContain("减少动态效果线程");
+    await act(async () => rowFor("reduce motion workspace").click());
+    expect(rowFor("reduce motion workspace").getAttribute("aria-expanded")).toBe("false");
+    const panel = node.querySelector<HTMLElement>("[data-sidebar-disclosure][aria-hidden='true']");
+    expect(panel).toBeTruthy();
+    expect(panel?.querySelector("button")).toBeNull();
+    expect(panel?.style.transition).toBe("none");
+  } finally {
+    if (descriptor) Object.defineProperty(window, "matchMedia", descriptor);
+    else Reflect.deleteProperty(window, "matchMedia");
+    vi.useRealTimers();
+  }
 });
 /** The session row whose label is inside it (the hover-action div wrapping
  *  the row button). */
@@ -525,9 +556,7 @@ it("collapsed workspace groups keep their rows mounted for instant re-expand", a
   expect(groupHeader.getAttribute("aria-expanded")).toBe("false");
   // Rows stay mounted under a clipped + inert region: remounting them would
   // recreate the row avatar <img> and flash the folder fallback on re-expand.
-  const region = [...node.querySelectorAll<HTMLElement>("[aria-hidden='true']")].find(
-    (el) => (el.getAttribute("class") ?? "").includes("grid-rows-[0fr]"),
-  );
+  const region = node.querySelector<HTMLElement>("[data-sidebar-disclosure][aria-hidden='true']");
   if (!region) throw new Error("no collapsed group region");
   expect(region.hasAttribute("inert")).toBe(true);
   expect(rowFor("a")).toBe(repoRow);
@@ -720,29 +749,44 @@ it("WORKTREES 分组折叠走高度动画：内容随收起动画卸载后才离
   });
 
   const region = worktreeDisclosure();
-  expect(region.className).toContain("grid-rows-[1fr]");
+  const regionBounds = vi.spyOn(region, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, 220, 120),
+  );
+  const content = region.firstElementChild as HTMLElement;
+  Object.defineProperty(content, "scrollHeight", { configurable: true, value: 120 });
 
   vi.useFakeTimers();
   try {
     await act(async () => rowFor("worktree.groupLabel").click());
 
     // Collapsed now, but the rows stay mounted so the height can clip shut.
-    expect(region.className).toContain("grid-rows-[0fr]");
-    expect(region.className).toContain("transition-[grid-template-rows]");
+    expect(region.style.height).toBe("0px");
+    expect(region.style.transition).toContain("height 180ms");
     expect(region.getAttribute("aria-hidden")).toBe("true");
     expect(region.hasAttribute("inert")).toBe(true);
     expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
 
+    // Reverse an in-flight close. The old timeout must not unmount the rows
+    // after the group has already reopened.
+    await act(async () => { vi.advanceTimersByTime(80); });
+    await act(async () => rowFor("worktree.groupLabel").click());
+    expect(region.getAttribute("aria-hidden")).toBe("false");
+    expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+    await act(async () => { vi.advanceTimersByTime(180); });
+    expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+
+    await act(async () => rowFor("worktree.groupLabel").click());
     await act(async () => {
-      vi.advanceTimersByTime(350);
+      vi.advanceTimersByTime(180);
     });
     expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeNull();
 
     await act(async () => rowFor("worktree.groupLabel").click());
-    expect(region.className).toContain("grid-rows-[1fr]");
+    expect(region.style.height).toBe("auto");
     expect(region.getAttribute("aria-hidden")).toBe("false");
     expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
   } finally {
+    regionBounds.mockRestore();
     vi.useRealTimers();
   }
 });
@@ -854,7 +898,7 @@ it("工作区头行透传名下所有会话的运行状态（worktree 子级也�
 
 /** The innermost disclosure region holding the worktree child rows. */
 function worktreeDisclosure(): HTMLElement {
-  const regions = [...node.querySelectorAll<HTMLElement>('div[class*="grid-rows-"]')]
+  const regions = [...node.querySelectorAll<HTMLElement>("[data-sidebar-disclosure]")]
     .filter((el) => el.textContent?.includes("pr-1865-fix"));
   const region = regions[regions.length - 1];
   if (!region) throw new Error("no worktree group disclosure");

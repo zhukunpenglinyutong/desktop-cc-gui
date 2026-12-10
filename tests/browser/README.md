@@ -221,14 +221,12 @@ mid-drag and accept a drop there, and a plain in-section drag still commits
 `onReorderWorkspaces` without also firing a section drop. Static props, no
 app, no backend.
 
-Open `/tests/browser/sidebar-collapse.html` to check the sidebar's worktree
-disclosures frame by frame: collapsing the「WORKTREES · n」group, re-expanding
-it and expanding one worktree child row must each pass through intermediate
-region heights (a real grid-template-rows transition) instead of jumping
-between two values, and the rows must still be in the DOM while the region
-clips shut. The fixture drives the real AiChatSidebar and reports PASS with
-the sampled start/end heights and intermediate frame count; a broken version
-reads `0 intermediate frames`. Static props, no app, no backend.
+Open `/tests/browser/sidebar-collapse.html` to check the workspace's 400-session
+list plus its worktree disclosures frame by frame. Each close and expand must
+pass through intermediate heights instead of jumping; collapsed content stays
+mounted during the 180ms close transition. The fixture drives the real
+AiChatSidebar and reports sampled start/end heights and intermediate frame
+counts; no app DB, real workspace, or engine process is used.
 
 Open `/tests/browser/agent-prompt-menus.html` to check the composer's `#`
 agent picker and `!` prompt picker against seeded stores: the agent menu

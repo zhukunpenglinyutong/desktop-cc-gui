@@ -707,7 +707,7 @@ function WorktreeGroup({
 
 /** Sidebar disclosure close animation length. Content unmounts when it ends,
  *  so the next expand remounts thread pagination at page 0. */
-const SIDEBAR_COLLAPSE_MS = 300;
+const SIDEBAR_COLLAPSE_MS = 180;
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined"
@@ -716,9 +716,10 @@ function prefersReducedMotion(): boolean {
 }
 
 /** Height disclosure shared by the sidebar's expandable regions (repo thread
- *  lists, the WORKTREES group, workspace groups): the grid track goes
- *  1fr ⇄ 0fr so the region's real box grows and shrinks and the rows below
- *  are pushed smoothly. Content stays mounted until the close animation ends
+ *  lists, the WORKTREES group, workspace groups): measure the content once
+ *  and animate only the clipping container. Layout containment keeps the
+ *  session rows at their natural size as the container closes. Content stays
+ *  mounted until the close animation ends
  *  (instant unmount pops; unmount + opacity fade leaves a compositor ghost),
  *  then drops out of the DOM and the a11y tree. Reduced motion cuts straight
  *  to the end.
@@ -739,32 +740,57 @@ export function SidebarDisclosure({
   children: ReactNode;
 }) {
   const [mounted, setMounted] = useState(expanded);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const previousExpanded = useRef(expanded);
+  const initialHeight = useRef(expanded ? "auto" : "0px");
   useLayoutEffect(() => {
-    if (expanded) {
+    const panel = panelRef.current;
+    const content = contentRef.current;
+    if (!panel || !content || previousExpanded.current === expanded) return;
+
+    // A disclosure loaded collapsed has no children yet. Mount first; the
+    // following layout effect can then measure the intrinsic list height.
+    if (expanded && !mounted) {
       setMounted(true);
       return;
     }
-    // keepMounted only protects rows that have already been shown; it never
-    // force-mounts a group the user has not expanded yet.
-    if (keepMounted) return;
-    if (prefersReducedMotion()) {
-      setMounted(false);
+
+    previousExpanded.current = expanded;
+    const from = panel.getBoundingClientRect().height;
+    const to = expanded ? content.scrollHeight : 0;
+    const finish = () => {
+      panel.style.transition = "none";
+      panel.style.height = expanded ? "auto" : "0px";
+      if (!expanded && !keepMounted) setMounted(false);
+    };
+    if (prefersReducedMotion() || from === to) {
+      finish();
       return;
     }
-    const timeout = window.setTimeout(() => setMounted(false), SIDEBAR_COLLAPSE_MS);
+
+    panel.style.transition = "none";
+    panel.style.height = `${from}px`;
+    // Force one start-size commit; there are no per-frame JS measurements.
+    void panel.offsetHeight;
+    panel.style.transition = `height ${SIDEBAR_COLLAPSE_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+    panel.style.height = `${to}px`;
+    const timeout = window.setTimeout(finish, SIDEBAR_COLLAPSE_MS);
     return () => window.clearTimeout(timeout);
-  }, [expanded, keepMounted]);
+  }, [expanded, keepMounted, mounted]);
 
   return (
     <div
+      ref={panelRef}
+      data-sidebar-disclosure
+      style={{ height: initialHeight.current }}
       aria-hidden={!expanded}
       {...(!expanded ? { inert: "" } : {})}
-      className={cx(
-        "grid transition-[grid-template-rows] duration-300 ease-in-out motion-reduce:transition-none",
-        expanded ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
-      )}
+      className="overflow-hidden"
     >
-      <div className="min-h-0 overflow-hidden">{mounted ? children : null}</div>
+      <div ref={contentRef} className="min-h-0 overflow-hidden [contain:layout]">
+        {mounted ? children : null}
+      </div>
     </div>
   );
 }
