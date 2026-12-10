@@ -136,6 +136,10 @@ export interface Message {
   } | null;
   /** Turn duration in milliseconds (measured from prompt send to turn completion) */
   durationMs?: number | null;
+  /** Host-measured model generation span for this turn; absent from CLI history. */
+  generationMs?: number | null;
+  /** False when the active engine explicitly did not report cache-read counters. */
+  cacheReadReported?: boolean;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
   /** Permission-denial card state (role "grant"): the CLI denied a tool call

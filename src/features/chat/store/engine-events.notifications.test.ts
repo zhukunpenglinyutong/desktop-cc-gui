@@ -78,6 +78,31 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyTurnError).not.toHaveBeenCalled();
   });
 
+  it("stamps host generation time and cache availability onto the completed turn", () => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([
+      {
+        runId: "r-1", sessionId: "s-1", engine: "claude", seq: 3, kind: "usage",
+        genMs: 1200,
+        data: { input_tokens: 400, output_tokens: 300, cache_read_input_tokens: 600 },
+      },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "done",
+        genMs: 300,
+        data: { usage: null },
+      },
+    ], deps);
+
+    const reply = state.bySession[KEY].messages.find((message) => message.role === "assistant");
+    expect(reply?.generationMs).toBe(1500);
+    expect(reply?.cacheReadReported).toBe(true);
+    expect(reply?.usage).toMatchObject({
+      input_tokens: 400,
+      output_tokens: 300,
+      cache_read_input_tokens: 600,
+    });
+  });
+
   it("does NOT trigger notifyInterrupted onDone when user manually interrupted", () => {
     const { deps } = createDeps(true);
     handleEngineEvents(
