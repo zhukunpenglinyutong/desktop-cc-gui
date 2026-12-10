@@ -31,6 +31,7 @@ import {
   applyPendingStream,
   bufferStreamPart,
   drainPending,
+  dropDeadRun,
   staleRunKey,
   migratePendingStream,
   moveSessionFlag,
@@ -39,6 +40,7 @@ import {
   resolveSessionModel,
   rememberSettledRun,
   routeRun,
+  routedRunsFor,
   runRouting,
   settledRuns,
   scheduleDeltaFlush,
@@ -1291,6 +1293,45 @@ export function settleOrphanedRuns(
     }
     return { bySession, streamingByKey, retryingByKey };
   });
+}
+
+/** Refresh rendering on a session that still shows as running. A run whose
+ * done/error never reached this window keeps the session "running" until the
+ * silent-TTL sweep, so the refresh would be refused for up to 30 minutes.
+ * Ask the host now instead: when it runs none of the session's routed runs,
+ * settle them the same way the sweep does and report the session idle.
+ * Returns false while the host still runs one of them, or when no run is
+ * routed to the session (a send can still be waiting for its run id).
+ * Throws when the host cannot answer; the caller keeps the session running. */
+export async function settleDeadRunsForSession(
+  set: (fn: (s: ChatStore) => Partial<ChatStore>) => void,
+  key: string,
+): Promise<boolean> {
+  const runIds = routedRunsFor(key);
+  if (runIds.length === 0) return false;
+  const alive = new Set(await ipc.liveRuns(runIds));
+  if (runIds.some((runId) => alive.has(runId))) return false;
+  // A turn sent while the host was asked is not in its answer. Settling now
+  // would clear the running flag that this new turn owns.
+  if (routedRunsFor(key).some((runId) => !runIds.includes(runId))) return false;
+  const dead: Array<[string, string]> = [];
+  for (const runId of runIds) {
+    // A run that settled while the host was asked is no longer routed.
+    if (runRouting.get(runId) !== key) continue;
+    dropDeadRun(runId);
+    dead.push([runId, key]);
+  }
+  settleOrphanedRuns(set, dead);
+  // Fold the dead run's unflushed text in now. A later frame flush would
+  // change `messages` under the refresh and make it drop its result.
+  const pending = drainPending(key);
+  set((s) => {
+    const cur = s.bySession[key];
+    if (!cur) return {};
+    const messages = settleLiveRows(applyPendingStream(cur, pending, cur.activeModel, cur.activeEffort));
+    return messages === cur.messages ? {} : { bySession: { ...s.bySession, [key]: { ...cur, messages } } };
+  });
+  return true;
 }
 
 function onUsage(
