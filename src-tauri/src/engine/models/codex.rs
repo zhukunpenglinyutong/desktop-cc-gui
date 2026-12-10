@@ -272,11 +272,13 @@ fn resolve_selection_in(
 pub(crate) fn resolve_launch_model(
     model: &str,
     effective_provider: Option<&str>,
+    custom_models: &[String],
 ) -> Result<String, String> {
     resolve_launch_model_in(
         &channel_catalogs(),
         model,
         effective_provider,
+        custom_models,
     )
 }
 
@@ -284,9 +286,21 @@ fn resolve_launch_model_in(
     catalog: &ChannelCatalog,
     model: &str,
     effective_provider: Option<&str>,
+    custom_models: &[String],
 ) -> Result<String, String> {
-    let selection = resolve_selection_in(catalog, model, effective_provider);
-    if selection.channel.is_none() {
+    // A hand-entered custom model is opaque: `openai/gpt-5` is the model's
+    // name, not an old `<channel>/<slug>` pick. Only values that are not
+    // registered custom models may take the legacy migration path.
+    let custom = custom_models.iter().any(|item| item == model);
+    let selection = if custom {
+        ChannelSelection {
+            channel: None,
+            model: model.to_string(),
+        }
+    } else {
+        resolve_selection_in(catalog, model, effective_provider)
+    };
+    if !custom && selection.channel.is_none() {
         if let Some((channel, _)) = split_channel_model_id(model) {
             return Err(format!(
                 "model {model} belongs to channel {channel}, which is not configured"
@@ -434,6 +448,19 @@ mod tests {
         );
         catalog.default = Some(catalog.models[0].clone());
         assert_eq!(catalog.default.as_ref().map(|m| m.id.as_str()), Some(picker_id.as_str()));
+
+        // A hand-entered custom model keeps its full name. Only a value that
+        // is not registered as custom may be read as the legacy
+        // `<channel>/<slug>` spelling.
+        let custom = vec!["openai/gpt-5".to_string()];
+        assert_eq!(
+            resolve_launch_model_in(&catalog, "openai/gpt-5", Some("openai"), &custom).unwrap(),
+            "openai/gpt-5"
+        );
+        assert_eq!(
+            resolve_launch_model_in(&catalog, "openai/gpt-5", Some("openai"), &[]).unwrap(),
+            "gpt-5"
+        );
     }
 
     #[test]
@@ -453,10 +480,10 @@ mod tests {
         assert_eq!(selection.channel.as_deref(), Some("chan-b"));
         assert_eq!(selection.model, "flash");
         assert_eq!(
-            resolve_launch_model_in(&catalog, &picker_id, Some("chan-b")).unwrap(),
+            resolve_launch_model_in(&catalog, &picker_id, Some("chan-b"), &[]).unwrap(),
             "flash"
         );
-        assert!(resolve_launch_model_in(&catalog, &picker_id, Some("chan-a")).is_err());
-        assert!(resolve_launch_model_in(&catalog, "gone\u{1f}flash", None).is_err());
+        assert!(resolve_launch_model_in(&catalog, &picker_id, Some("chan-a"), &[]).is_err());
+        assert!(resolve_launch_model_in(&catalog, "gone\u{1f}flash", None, &[]).is_err());
     }
 }

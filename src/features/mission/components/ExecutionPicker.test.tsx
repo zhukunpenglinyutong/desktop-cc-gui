@@ -38,6 +38,10 @@ const chatState = {
   },
   engines: [CLAUDE],
   workspaces: [{ path: "/w1", name: "项目A" }],
+  models: {} as Record<string, string>,
+  providers: {} as Record<string, string>,
+  efforts: {} as Record<string, string>,
+  bySession: {} as Record<string, unknown>,
 };
 
 vi.mock("@/features/chat/store", () => {
@@ -246,6 +250,39 @@ describe("ExecutionPicker", () => {
       model: "native",
       providerId: "__local_settings_json__",
     });
+  });
+
+  it("shows the owning channel when two Codex models share a name", async () => {
+    const SEP = "\u001f";
+    chatState.engines = [
+      CLAUDE,
+      { ...CLAUDE, id: "codex", supportsToolConstraints: false, supportsImages: false },
+    ];
+    listEngineModels.mockImplementation(async (engine?: string) =>
+      engine === "codex"
+        ? ({
+            models: [
+              { id: "flash", name: "Flash", provider: "codex" },
+              { id: `chan-b${SEP}flash`, name: "Flash", provider: "B" },
+            ],
+            sources: { [`chan-b${SEP}flash`]: "chan-b" },
+            authoritative: true,
+          } as EngineCatalog)
+        : ({ models: [], authoritative: true } as EngineCatalog),
+    );
+
+    await mount();
+    await clickText("Claude Code");
+    await changeSelect("引擎", "codex");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const options = Array.from(container.querySelectorAll("select")).flatMap(
+      (select) => Array.from(select.querySelectorAll("option")),
+    ).map((option) => option.textContent);
+    expect(options).toEqual(
+      expect.arrayContaining(["Flash · 官方配置", "Flash · B"]),
+    );
   });
 
   it("shows the pinned snapshot as read-only in the run view", async () => {

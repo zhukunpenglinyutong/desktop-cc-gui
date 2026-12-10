@@ -8,7 +8,7 @@ import {
 } from "./persistence";
 import { patchSession } from "./stream";
 import { notifyCliConfigChanged } from "@/features/settings/providers";
-import { persistSettings } from "./settings-persist";
+import { persistSettings, persistSettingsStrict } from "./settings-persist";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -22,6 +22,12 @@ export interface PreferenceDeps {
   set: StoreSet;
   get: StoreGet;
   stampActiveTab: (patch: Partial<ActiveSession>) => void;
+  patchTab: (
+    engine: string,
+    sessionId: string | null,
+    workspacePath: string,
+    patch: Partial<ActiveSession>,
+  ) => void;
 }
 
 export function createPreferenceActions(
@@ -41,7 +47,7 @@ export function createPreferenceActions(
   | "setThinkingAutoCollapse"
   | "setWideLayout"
 > {
-  const { set, get, stampActiveTab } = deps;
+  const { set, get, stampActiveTab, patchTab } = deps;
 
   const applyModelChoice = async (engine: string, model: string) => {
     const active = get().active;
@@ -146,10 +152,16 @@ export function createPreferenceActions(
       // never observe the new channel next to the old model.
       if (sessionScoped && active?.sessionId) {
         const key = sessionKey(engine, active.sessionId, active.workspacePath);
-        patchSession(set, key, { activeProvider: providerId });
-        if (get().active === active) {
-          stampActiveTab({ provider: undefined, model: model || undefined });
-        }
+        // Land the pick on the session that initiated it, not on whichever
+        // tab happens to be active when the write resolves.
+        patchSession(set, key, {
+          activeProvider: providerId,
+          activeModel: model || null,
+        });
+        patchTab(engine, active.sessionId, active.workspacePath, {
+          provider: undefined,
+          model: model || undefined,
+        });
       } else {
         const models = { ...get().models };
         if (model) models[engine] = model;
@@ -165,30 +177,41 @@ export function createPreferenceActions(
           });
         }
         notifyCliConfigChanged();
-        await persistSettings((settings) => {
-          const defaultModels = { ...settings.defaultModels };
-          if (model) defaultModels[engine] = model;
-          else delete defaultModels[engine];
-          return { defaultModels };
-        });
+        try {
+          await persistSettingsStrict((settings) => {
+            const defaultModels = { ...settings.defaultModels };
+            if (model) defaultModels[engine] = model;
+            else delete defaultModels[engine];
+            return { defaultModels };
+          });
+        } catch (error) {
+          // The channel write already succeeded and the in-memory pair is
+          // consistent, but the default model did not persist. Surface it
+          // instead of clearing actionError as if both halves were saved.
+          set({ actionError: errorText(error) });
+          return;
+        }
       }
       set({ actionError: null });
     },
     pinModels: async (updates, persist = true) => {
-      const entries = Object.entries(updates).filter(([, model]) =>
-        model.trim(),
-      );
+      const entries = Object.entries(updates);
       if (entries.length === 0) return;
       const models = { ...get().models };
-      for (const [engine, model] of entries) models[engine] = model;
+      for (const [engine, model] of entries) {
+        if (model.trim()) models[engine] = model;
+        else delete models[engine];
+      }
       set({ models });
       if (!persist) return;
-      await persistSettings((settings) => ({
-        defaultModels: {
-          ...settings.defaultModels,
-          ...Object.fromEntries(entries),
-        },
-      }));
+      await persistSettings((settings) => {
+        const defaultModels = { ...settings.defaultModels };
+        for (const [engine, model] of entries) {
+          if (model.trim()) defaultModels[engine] = model;
+          else delete defaultModels[engine];
+        }
+        return { defaultModels };
+      });
     },
 
     setThreadLimit: (limit) => {

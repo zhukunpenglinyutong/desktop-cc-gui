@@ -132,6 +132,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
   const {
     activateTab,
     stampActiveTab,
+    patchTab,
     removeTab,
     forgetClosedTab,
     forgetClosedTabs,
@@ -166,6 +167,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     set,
     get,
     stampActiveTab,
+    patchTab,
   });
   const composerActions = createComposerActions({ set });
 

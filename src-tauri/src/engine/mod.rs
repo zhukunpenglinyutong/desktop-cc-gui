@@ -618,7 +618,12 @@ fn prepare_launch(
         }
     }
     let provider_id = provider_id.filter(|s| !s.trim().is_empty());
-    let provider = crate::config::resolve_provider(engine, provider_id.as_deref())?;
+    // One read returns both the canonical channel key and its config: the
+    // env/endpoint and the model-ownership check must describe the same
+    // channel even if the default changes while the launch is being built.
+    let selection = crate::config::resolve_provider_selection(engine, provider_id.as_deref())?;
+    let canonical_channel = selection.id;
+    let provider = selection.config;
     let channel_env = provider
         .as_ref()
         .map(|p| crate::provider_files::channel_env(engine, p))
@@ -629,11 +634,11 @@ fn prepare_launch(
         .filter(|m| !m.trim().is_empty())
         .or_else(|| settings.default_models.get(engine).cloned())
         .filter(|m| !m.trim().is_empty());
-    let effective_channel = if engine == "codex" {
-        crate::config::effective_provider_id(engine, provider_id.as_deref())?
-    } else {
-        None
-    };
+    let custom_models = settings
+        .custom_models
+        .get(engine)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let model = if engine == "claude" {
         claude_channel::resolve_model(model.as_deref(), provider.as_ref(), &channel_env)
     } else if engine == "codex" {
@@ -643,7 +648,8 @@ fn prepare_launch(
         match model {
             Some(model) => Some(models::resolve_codex_launch_model(
                 &model,
-                effective_channel.as_deref(),
+                canonical_channel.as_deref(),
+                custom_models,
             )?),
             None => None,
         }
@@ -654,6 +660,10 @@ fn prepare_launch(
         .filter(|e| !e.trim().is_empty())
         .or_else(|| settings.default_efforts.get(engine).cloned())
         .filter(|e| !e.trim().is_empty());
+    // Keep the official pseudo id in the session record: `None` would make a
+    // later send fall back to the stored default channel. A canonical key
+    // replaces a plugin short id when one was matched.
+    let provider_id = canonical_channel.or(provider_id);
     let req = SendRequest {
         session_id: session_id.filter(|s| !s.trim().is_empty()),
         workspace: PathBuf::from(workspace_path),
@@ -2557,6 +2567,191 @@ mod codebuddy_launch_tests {
         let launch = launch(&picker_id, Some("chan-b")).unwrap();
         assert_eq!(launch.req.provider_id.as_deref(), Some("chan-b"));
         assert_eq!(launch.req.model.as_deref(), Some("flash"));
+        cleanup_staged_files(&launch.built.cleanup_files);
+    }
+
+    #[test]
+    fn codex_official_pick_does_not_inherit_the_default_relay_address() {
+        let home = ScratchHome::new();
+        let mut config = crate::config::CliConfig::default();
+        let section = config.section_mut("codex").unwrap();
+        section.providers.insert(
+            "chan-a".into(),
+            serde_json::json!({
+                "name": "A",
+                "baseUrl": "https://a.example/v1",
+            }),
+        );
+        section.current = Some("chan-a".into());
+        crate::paths::ensure_dirs().unwrap();
+        crate::settings::atomic_write(
+            &crate::paths::config_path(),
+            &serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let workspace = home.dir.join("workspace");
+        let launch = |provider: &str| {
+            prepare_launch(
+                "codex",
+                workspace.to_str().unwrap(),
+                None,
+                "hello".into(),
+                Vec::new(),
+                None,
+                None,
+                Some("gpt-5".to_string()),
+                None,
+                None,
+                Vec::new(),
+                Some(provider.to_string()),
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+        };
+        let args = |launch: &Launch| {
+            launch
+                .built
+                .command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        // A mission that follows a chat switched to 官方配置 records the
+        // official pseudo id. It must not inherit the stored default relay.
+        let official = launch(crate::config::LOCAL_PROVIDER_ID).unwrap();
+        assert!(!args(&official).contains("a.example"), "{}", args(&official));
+        cleanup_staged_files(&official.built.cleanup_files);
+
+        let relay = launch("chan-a").unwrap();
+        assert!(args(&relay).contains("a.example"), "{}", args(&relay));
+        cleanup_staged_files(&relay.built.cleanup_files);
+    }
+
+    #[test]
+    fn codex_imported_short_id_resolves_to_the_matched_channel() {
+        let home = ScratchHome::new();
+        let catalog = home.dir.join("channel-models.json");
+        std::fs::write(
+            &catalog,
+            r#"{"models":[{"slug":"flash","display_name":"Flash","visibility":"list"}]}"#,
+        )
+        .unwrap();
+        let catalog_path = catalog.to_string_lossy().replace('\\', "/");
+        let channel_config = format!(
+            "model = \"flash\"\nmodel_catalog_json = '{catalog_path}'"
+        );
+        let full_id = "plugin_model-switcher_custom_101";
+        let mut config = crate::config::CliConfig::default();
+        let section = config.section_mut("codex").unwrap();
+        section.providers.insert(
+            full_id.into(),
+            serde_json::json!({
+                "name": "Relay",
+                "settingsConfig": {"config": channel_config},
+            }),
+        );
+        section.current = Some(full_id.into());
+        crate::paths::ensure_dirs().unwrap();
+        crate::settings::atomic_write(
+            &crate::paths::config_path(),
+            &serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let workspace = home.dir.join("workspace");
+        let picker_id = format!("{full_id}\u{1f}flash");
+        let launch = prepare_launch(
+            "codex",
+            workspace.to_str().unwrap(),
+            None,
+            "hello".into(),
+            Vec::new(),
+            None,
+            None,
+            Some(picker_id),
+            None,
+            None,
+            Vec::new(),
+            Some("custom_101".into()),
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        // The short import id and the stored key are one channel: the launch
+        // keeps the canonical key and the bare model slug.
+        assert_eq!(launch.req.provider_id.as_deref(), Some(full_id));
+        assert_eq!(launch.req.model.as_deref(), Some("flash"));
+        cleanup_staged_files(&launch.built.cleanup_files);
+    }
+
+    #[test]
+    fn codex_custom_model_with_a_slash_reaches_the_cli_verbatim() {
+        let home = ScratchHome::new();
+        let catalog = home.dir.join("channel-models.json");
+        std::fs::write(
+            &catalog,
+            r#"{"models":[{"slug":"gpt-5","display_name":"GPT-5","visibility":"list"}]}"#,
+        )
+        .unwrap();
+        let catalog_path = catalog.to_string_lossy().replace('\\', "/");
+        let channel_config = format!(
+            "model = \"flash\"\nmodel_catalog_json = '{catalog_path}'"
+        );
+        let mut config = crate::config::CliConfig::default();
+        let section = config.section_mut("codex").unwrap();
+        section.providers.insert(
+            "openai".into(),
+            serde_json::json!({
+                "name": "Relay",
+                "settingsConfig": {"config": channel_config},
+            }),
+        );
+        section.current = Some("openai".into());
+        crate::paths::ensure_dirs().unwrap();
+        crate::settings::atomic_write(
+            &crate::paths::config_path(),
+            &serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let mut settings = crate::settings::AppSettings::default();
+        settings.custom_models.insert(
+            "codex".into(),
+            vec!["openai/gpt-5".to_string()],
+        );
+        crate::settings::persist_settings(&mut settings).unwrap();
+
+        let workspace = home.dir.join("workspace");
+        let launch = prepare_launch(
+            "codex",
+            workspace.to_str().unwrap(),
+            None,
+            "hello".into(),
+            Vec::new(),
+            None,
+            None,
+            Some("openai/gpt-5".into()),
+            None,
+            None,
+            Vec::new(),
+            Some("openai".into()),
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(launch.req.model.as_deref(), Some("openai/gpt-5"));
         cleanup_staged_files(&launch.built.cleanup_files);
     }
 }

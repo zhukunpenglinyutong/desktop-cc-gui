@@ -18,9 +18,29 @@ interface MockChatState {
   } | null;
   engines: EngineInfo[];
   workspaces: Array<{ path: string; name: string }>;
+  models: Record<string, string>;
+  providers: Record<string, string>;
+  efforts: Record<string, string>;
+  bySession: Record<
+    string,
+    {
+      activeProvider?: string | null;
+      activeModel?: string | null;
+      activeEffort?: string | null;
+      messages: Array<{ model?: string | null }>;
+    }
+  >;
 }
 
-const chatState: MockChatState = { active: null, engines: [], workspaces: [] };
+const chatState: MockChatState = {
+  active: null,
+  engines: [],
+  workspaces: [],
+  models: {},
+  providers: {},
+  efforts: {},
+  bySession: {},
+};
 
 vi.mock("@/features/chat/store", () => {
   const useChatStore = Object.assign(
@@ -131,6 +151,10 @@ beforeEach(() => {
   chatState.active = null;
   chatState.engines = [CLAUDE];
   chatState.workspaces = [{ path: "/w1", name: "项目A" }];
+  chatState.models = {};
+  chatState.providers = {};
+  chatState.efforts = {};
+  chatState.bySession = {};
   setMissionPromptRunnerForTest(() => ({
     promise: Promise.resolve({ text: "risk=low" }),
     interrupt: () => {},
@@ -148,8 +172,14 @@ describe("resolveMissionExecution", () => {
       sessionId: "s1",
       workspacePath: "/w1",
       model: "anthropic/opus",
-      provider: "channel-1",
-      effort: "high",
+    };
+    chatState.bySession = {
+      "claude/s1": {
+        activeProvider: "channel-1",
+        activeModel: "anthropic/opus",
+        activeEffort: "high",
+        messages: [],
+      },
     };
     const resolution = resolveMissionExecution();
     expect(resolution.source).toBe("session");
@@ -160,6 +190,31 @@ describe("resolveMissionExecution", () => {
       providerId: "channel-1",
       effort: "high",
     });
+  });
+
+  it("follows a session that switched back to 官方配置 despite a relay default", () => {
+    chatState.engines = [CODEX];
+    chatState.active = {
+      engine: "codex",
+      sessionId: "s1",
+      workspacePath: "/w1",
+    };
+    chatState.providers = { codex: "chan-a" };
+    chatState.models = { codex: "chan-a\u{1f}flash" };
+    chatState.bySession = {
+      "codex/s1": {
+        activeProvider: "__local_settings_json__",
+        activeModel: "gpt-5",
+        activeEffort: null,
+        messages: [],
+      },
+    };
+    const resolution = resolveMissionExecution();
+    expect(resolution.source).toBe("session");
+    // The official pseudo id must reach prepare_launch; null would let the
+    // stored default relay A win and send the task to A's endpoint.
+    expect(resolution.execution?.providerId).toBe("__local_settings_json__");
+    expect(resolution.execution?.model).toBe("gpt-5");
   });
 
   it("prefers a pinned flow execution over the session", () => {
