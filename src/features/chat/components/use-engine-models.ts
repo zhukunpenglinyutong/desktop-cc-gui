@@ -183,6 +183,11 @@ export function useEngineModels(
   // Engine-level custom models (设置 → CLI → 自定义模型): user-added ids
   // merged into the picker next to the CLI's catalog.
   const [customModels, setCustomModels] = useState<Record<string, string[]>>({});
+  // A slash-containing saved pick may either be an old `<channel>/<slug>`
+  // value or a hand-entered custom model with the same spelling. Pin only
+  // after the custom list is known, or the migration would rewrite the
+  // custom name to a channel row before we can tell them apart.
+  const [customModelsLoaded, setCustomModelsLoaded] = useState(false);
   // Engines whose catalog probe is still in flight: the picker shows whatever
   // it already knows (usually just the configured model) until it lands, so
   // the panel needs to say "still loading" instead of looking truncated.
@@ -202,7 +207,8 @@ export function useEngineModels(
       ipc
         .getAppSettings()
         .then((s) => setCustomModels(s.customModels ?? {}))
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => setCustomModelsLoaded(true));
     };
     reload();
     window.addEventListener(CLI_CONFIG_CHANGED_EVENT, reload);
@@ -446,8 +452,13 @@ export function useEngineModels(
       const customs = providerEntries(
         engine.id as EngineId,
         cliConfig?.[engine.id as EngineId],
-      ).map((entry) => ({ id: entry.id, label: entry.name }));
-      result[engine.id] = customs.length > 0 ? [official, ...customs] : [];
+      );
+      const labels = disambiguateChannelNames(customs);
+      const entries = customs.map((entry) => ({
+        id: entry.id,
+        label: labels.get(entry.id) ?? entry.name,
+      }));
+      result[engine.id] = entries.length > 0 ? [official, ...entries] : [];
     }
     return result;
   }, [engines, cliConfig, t]);
@@ -466,6 +477,10 @@ export function useEngineModels(
       // and persist that id over the user's saved default. 远端 catalog
       // 永不触发 pin;用户在远端的模型选择走引擎端 resume,不落地。
       if (catalogs[engine.id]?.remote === true) continue;
+      // Without the config snapshot the default channel is unknown; treating
+      // "unknown" as 官方配置 here would clear a perfectly valid relay pick
+      // before getCliConfig resolves. Wait for the next effect run.
+      if (engine.id === "codex" && (!cliConfig || !customModelsLoaded)) continue;
       const stored = models[engine.id]?.trim();
       const catalog = catalogs[engine.id];
       const catalogModels = catalog?.models ?? [];
@@ -540,7 +555,17 @@ export function useEngineModels(
       }
     }
     if (Object.keys(updates).length > 0) void pinModels(updates);
-  }, [engines, models, cliConfig, catalogs, wsKey, customModels, knownIdsByEngine, pinModels]);
+  }, [
+    engines,
+    models,
+    cliConfig,
+    catalogs,
+    wsKey,
+    customModels,
+    customModelsLoaded,
+    knownIdsByEngine,
+    pinModels,
+  ]);
 
   // Manual refresh from the flyout: re-read provider configs and re-probe the
   // catalogs. The probe effect skips engines already probed, so settings edits

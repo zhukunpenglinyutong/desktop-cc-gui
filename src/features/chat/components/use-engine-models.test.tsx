@@ -1,7 +1,13 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CliConfig, EngineCatalog, EngineInfo, ProviderSection } from "@/lib/ipc";
+import type {
+  AppSettings,
+  CliConfig,
+  EngineCatalog,
+  EngineInfo,
+  ProviderSection,
+} from "@/lib/ipc";
 import { ipc } from "@/lib/ipc";
 import "@/lib/i18n";
 import i18n from "@/lib/i18n";
@@ -369,6 +375,24 @@ describe("useEngineModels pin effect", () => {
     expect(pin).toHaveBeenCalledWith({ codex: `chan-b${SEP}flash-b` });
   });
 
+  it("配置尚未加载时不把已存的渠道模型当成官方选择清掉", async () => {
+    vi.mocked(ipc.getCliConfig).mockImplementation(
+      () => new Promise<CliConfig>(() => {}),
+    );
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `chan-a${SEP}flash`, name: "Flash", provider: "A" },
+      ],
+      sources: { [`chan-a${SEP}flash`]: "chan-a" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({ models: { codex: `chan-a${SEP}flash` }, pinModels: pin });
+    await settle();
+    expect(pin).not.toHaveBeenCalled();
+  });
+
   it("官方配置没有模型且原生目录不可用时，不把备用中转首项钉成默认", async () => {
     vi.mocked(ipc.listEngineModels).mockResolvedValue({
       models: [
@@ -433,6 +457,42 @@ describe("useEngineModels pin effect", () => {
     ).toBe(true);
   });
 
+  it("自定义模型列表尚未加载时不迁移带斜杠的手填模型", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `openai${SEP}gpt-5`, name: "GPT-5", provider: "Relay" },
+      ],
+      sources: { [`openai${SEP}gpt-5`]: "openai" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig("openai", { openai: { name: "Relay", model: "gpt-5" } }),
+    );
+    let resolveSettings!: (settings: AppSettings) => void;
+    vi.mocked(ipc.getAppSettings).mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveSettings = resolve;
+      }),
+    );
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({ models: { codex: "openai/gpt-5" }, pinModels: pin });
+    await settle();
+    expect(pin).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSettings({
+        customModels: { codex: ["openai/gpt-5"] },
+      } as unknown as AppSettings);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(pin).not.toHaveBeenCalled();
+    expect(
+      latest.modelsByEngine.codex?.some((row) => row.id === "openai/gpt-5"),
+    ).toBe(true);
+  });
+
   it("同名渠道按稳定 id 的共同前缀之后的部分区分", async () => {
     vi.mocked(ipc.listEngineModels).mockResolvedValue({
       models: [
@@ -457,6 +517,11 @@ describe("useEngineModels pin effect", () => {
     const labels = latest.modelsByEngine.codex?.map((row) => row.provider);
     expect(labels?.[0]).toBe("Relay (101)");
     expect(labels?.[1]).toBe("Relay (202)");
+    expect(latest.channelsByEngine.codex?.map((row) => row.label)).toEqual([
+      i18n.t("settings.cliOfficial"),
+      "Relay (101)",
+      "Relay (202)",
+    ]);
   });
 
   it("远端(remote)catalog 只做展示:永不触发 pin,不污染全局 models / persisted 默认", async () => {
