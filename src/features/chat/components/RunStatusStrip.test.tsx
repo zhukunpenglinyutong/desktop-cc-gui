@@ -200,7 +200,9 @@ describe("RunStatusStrip", () => {
 
     await renderStrip(true);
     expect(container.querySelector('[role="status"]')?.textContent).toBe("cargo test 失败");
-    await click(container.querySelector('[role="status"] button')!);
+    const jumpButton = container.querySelector<HTMLButtonElement>('[role="status"] button')!;
+    expect(jumpButton.className).toContain("flex-1");
+    await click(jumpButton);
     expect(useSubagentWorkbenchStore.getState().selectedKey).toBe(laneStepId(KEY, "main:2"));
   });
 

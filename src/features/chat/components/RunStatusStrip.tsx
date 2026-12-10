@@ -516,7 +516,7 @@ function SessionRunStatus({
       <div className="flex min-h-6 min-w-0 items-center gap-1.5">
         <div className={cx("flex min-w-0 flex-1 items-center gap-1.5 text-caption-1-medium", statusTone)}>
           <div role="status" title={headline} className="flex min-w-0 items-center gap-1.5">
-            {jump ? <button type="button" onClick={jump} className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded text-left hover:underline focus-visible:outline-2 focus-visible:outline-border-focus-ring">{lead}</button> : lead}
+            {jump ? <button type="button" onClick={jump} className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded text-left hover:underline focus-visible:outline-2 focus-visible:outline-border-focus-ring">{lead}</button> : lead}
             {startedAt !== undefined && (
               <span aria-hidden className="shrink-0 font-mono text-caption-2-regular text-text-tertiary">
                 · <LiveElapsed startedAtMs={startedAt} endedAtMs={endedAt} active={tone === "running" || tone === "service"} />
