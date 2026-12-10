@@ -89,6 +89,10 @@ export interface TodosPayload {
 /** One AskUserQuestion question as the CLI emits it (control protocol). */
 export interface QuestionSpec {
   question: string;
+  /** Stable protocol field key; older cards use the displayed question. */
+  answerKey?: string;
+  /** Omitted on legacy cards, where every question requires an answer. */
+  required?: boolean;
   header: string;
   multiSelect?: boolean;
   allowOther?: boolean;
