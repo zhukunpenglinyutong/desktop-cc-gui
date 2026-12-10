@@ -254,6 +254,7 @@ export const en: Messages = {
     grantDismiss: "Got it",
     questionTitle: "Your input is needed",
     questionSubmit: "Submit",
+    questionOptional: "Optional",
     questionConfirmAndContinue: "Confirm and continue",
     toolPermissionPending: "Pending approvals: {{count}}",
     toolPermissionAllowOnce: "Allow once",

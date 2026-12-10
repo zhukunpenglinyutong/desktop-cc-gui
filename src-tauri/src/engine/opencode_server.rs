@@ -36,6 +36,14 @@ pub(crate) enum ApiFlavor {
     V2,
 }
 
+/// All endpoints are loopback services. Keep requests (including Basic auth)
+/// on that connection even if a proxy is configured or a peer redirects.
+fn local_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 impl ApiFlavor {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -89,7 +97,7 @@ impl ServerHandle {
         path: &str,
         timeout: Duration,
     ) -> Result<reqwest::RequestBuilder, String> {
-        let client = reqwest::Client::builder()
+        let client = local_client()
             .timeout(timeout)
             .build()
             .map_err(|e| e.to_string())?;
@@ -105,9 +113,7 @@ impl ServerHandle {
     /// Request builder for a long-lived stream: no overall timeout, because
     /// an SSE turn legitimately idles between events.
     pub(crate) fn stream_request(&self, path: &str) -> Result<reqwest::RequestBuilder, String> {
-        let client = reqwest::Client::builder()
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = local_client().build().map_err(|e| e.to_string())?;
         let mut request = client.get(format!("{}{path}", self.origin));
         if let Some(auth) = self.auth.as_deref() {
             request = request.basic_auth("opencode", Some(auth));
@@ -263,7 +269,7 @@ impl OpencodeServerState {
 
 /// OpenCode 1.x: `GET /global/health` with a JSON `{"healthy":true}` body.
 async fn healthy_v1(origin: &str, auth: Option<&str>) -> bool {
-    let Ok(client) = reqwest::Client::builder().timeout(HEALTH_TIMEOUT).build() else {
+    let Ok(client) = local_client().timeout(HEALTH_TIMEOUT).build() else {
         return false;
     };
     let mut request = client.get(format!("{origin}/global/health"));
@@ -273,11 +279,12 @@ async fn healthy_v1(origin: &str, auth: Option<&str>) -> bool {
     let Ok(response) = request.send().await else {
         return false;
     };
-    response
-        .json::<Value>()
-        .await
-        .map(|body| body.get("healthy").and_then(Value::as_bool) == Some(true))
-        .unwrap_or(false)
+    response.status().is_success()
+        && response
+            .json::<Value>()
+            .await
+            .map(|body| body.get("healthy").and_then(Value::as_bool) == Some(true))
+            .unwrap_or(false)
 }
 
 /// OpenCode 2.x: the v2 health route is gone; the authenticated session list
@@ -285,7 +292,7 @@ async fn healthy_v1(origin: &str, auth: Option<&str>) -> bool {
 /// A 401 means the server is alive but we cannot talk to it, so it is not a
 /// server we may adopt.
 async fn healthy_v2(origin: &str, auth: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder().timeout(HEALTH_TIMEOUT).build() else {
+    let Ok(client) = local_client().timeout(HEALTH_TIMEOUT).build() else {
         return false;
     };
     let Ok(response) = client
@@ -305,25 +312,16 @@ async fn healthy_v2(origin: &str, auth: &str) -> bool {
             .unwrap_or(false)
 }
 
-/// Probe both generations. v1 is preferred because its route is unambiguous;
-/// v2 requires a known password (ours for a spawned server, or the user's
-/// `OPENCODE_PASSWORD` for adoption).
-async fn probe(origin: &str, auth: Option<&str>) -> Option<ApiFlavor> {
-    if healthy_v1(origin, auth).await {
+/// Probe the managed server with its per-process password. Prefer v1 since
+/// some 1.x releases also implement the v2 session list.
+async fn probe(origin: &str, password: &str) -> Option<ApiFlavor> {
+    if healthy_v1(origin, Some(password)).await {
         return Some(ApiFlavor::V1);
     }
-    if let Some(auth) = auth {
-        if healthy_v2(origin, auth).await {
-            return Some(ApiFlavor::V2);
-        }
+    if healthy_v2(origin, password).await {
+        return Some(ApiFlavor::V2);
     }
     None
-}
-
-fn env_password() -> Option<String> {
-    ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))
 }
 
 fn new_password() -> String {
@@ -358,12 +356,13 @@ pub(crate) async fn ensure_server(
     }
 
     let default_origin = format!("http://127.0.0.1:{probe_port}");
-    let adopted_password = env_password();
-    if let Some(api) = probe(&default_origin, adopted_password.as_deref()).await {
+    // Discovery cannot establish who owns this port. Only adopt an already
+    // anonymous v1 endpoint; credentials belong to our own child below.
+    if healthy_v1(&default_origin, None).await {
         let handle = ServerHandle {
             origin: default_origin,
-            api,
-            auth: adopted_password,
+            api: ApiFlavor::V1,
+            auth: None,
         };
         *lock(&state.origin) = Some(handle.clone());
         return Ok(handle);
@@ -384,6 +383,7 @@ pub(crate) async fn ensure_server(
     // OPENCODE_SERVER_PASSWORD alias. Supplying both keeps every managed server
     // authenticated without changing how the matching probe authenticates.
     command
+        .env("OPENCODE_SERVER_USERNAME", "opencode")
         .env("OPENCODE_PASSWORD", &password)
         .env("OPENCODE_SERVER_PASSWORD", &password);
     command
@@ -402,7 +402,7 @@ pub(crate) async fn ensure_server(
 
     let deadline = Instant::now() + SPAWN_READY_TIMEOUT;
     loop {
-        if let Some(api) = probe(&origin, Some(&password)).await {
+        if let Some(api) = probe(&origin, &password).await {
             *lock(&state.spawned) = Some(child);
             // Hand the job guard to the server state: it must outlive this
             // function. Dropping it here would sweep the tree immediately.
@@ -534,7 +534,7 @@ mod tests {
             }
         });
 
-        assert_eq!(probe(&origin, Some("pw")).await, Some(ApiFlavor::V1));
+        assert_eq!(probe(&origin, "pw").await, Some(ApiFlavor::V1));
         let first = seen_rx.try_recv().expect("probe request");
         assert!(first.starts_with("GET /global/health"), "{first}");
         assert!(
@@ -542,6 +542,36 @@ mod tests {
             "{first}"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn discovery_adopts_an_anonymous_v1_without_sending_auth() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut socket).await;
+            respond(
+                &mut socket,
+                "200 OK",
+                "application/json",
+                r#"{"healthy":true}"#,
+            )
+            .await;
+            head
+        });
+        let handle = ensure_server(&OpencodeServerState::default(), "unused", port)
+            .await
+            .unwrap();
+        assert_eq!(handle.api, ApiFlavor::V1);
+        assert!(handle.auth.is_none());
+        assert!(!server
+            .await
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("authorization:"));
     }
 
     #[tokio::test]

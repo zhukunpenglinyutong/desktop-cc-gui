@@ -182,10 +182,7 @@ async fn turn_inner(
 
     let mut kill_poll = tokio::time::interval(KILL_POLL);
     kill_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Wire value for answering permission asks this turn: bypass remembers
-    // approvals session-wide ("always"), every other mode approves each ask
-    // individually ("once").
-    let permission_reply = permission_reply(req.permission.as_deref());
+    let permission_reply = permission_reply(server.api, req.permission.as_deref());
     loop {
         tokio::select! {
             frame = events.recv() => match frame {
@@ -362,18 +359,35 @@ async fn handle_v2_event(
         "permission.asked" => {
             if let Some(request_id) = data.get("id").and_then(Value::as_str) {
                 let path = format!("/api/session/{session_id}/permission/{request_id}/reply");
-                let _ = server
+                if let Err(error) = server
                     .post(
                         &path,
                         directory,
                         Some(json!({ "decision": permission_reply })),
                     )
-                    .await;
+                    .await
+                {
+                    core.dispatch_event(state, EngineEvent::Warn(error));
+                }
             }
         }
         "form.created" => {
             if let Some(form) = data.get("form") {
-                park_form(core, state, form, server, directory, session_id).await;
+                if let Err(error) = park_form(core, state, form, server, directory).await {
+                    // There is no card to retry. Interrupt the waiting execution
+                    // and settle the local turn even if the server is unreachable.
+                    let mut message = error;
+                    if let Some(id) = &state.native_session_id {
+                        if let Err(interrupt) = server
+                            .post(&format!("/api/session/{id}/interrupt"), directory, None)
+                            .await
+                        {
+                            message = format!("{message}; {interrupt}");
+                        }
+                    }
+                    view.turn_ended = true;
+                    core.dispatch_event(state, EngineEvent::Error(message));
+                }
             }
         }
         "form.replied" | "form.cancelled" => {
@@ -795,12 +809,10 @@ fn event_session_id(value: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// Reply sent to `permission.asked`: bypass pre-approves matching asks for
-/// the rest of the session ("always"), every other mode approves each ask
-/// individually ("once"). Explicit `deny` rules never produce an ask, so
-/// they hold under either reply.
-fn permission_reply(permission: Option<&str>) -> &'static str {
-    if permission == Some("bypass") {
+/// On v1, bypass remembers approvals within the session. On v2, even bypass
+/// must approve individual asks to avoid leaving a project-wide permission.
+fn permission_reply(api: ApiFlavor, permission: Option<&str>) -> &'static str {
+    if api == ApiFlavor::V1 && permission == Some("bypass") {
         "always"
     } else {
         "once"
@@ -1051,8 +1063,11 @@ async fn park_form(
     form: &Value,
     server: &ServerHandle,
     directory: &str,
-    session_id: &str,
-) {
+) -> Result<(), String> {
+    let session_id = form
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "opencode form is missing its session ID".to_string())?;
     let request_id = form
         .get("id")
         .and_then(Value::as_str)
@@ -1060,16 +1075,11 @@ async fn park_form(
         .to_string();
     let questions = form_questions(form);
     if request_id.is_empty() {
-        return;
+        return Err("opencode form is missing its request ID".to_string());
     }
     if questions.is_empty() {
-        let server = server.clone();
-        let directory = directory.to_string();
         let path = format!("/api/session/{session_id}/form/{request_id}");
-        tokio::spawn(async move {
-            let _ = server.delete(&path, &directory).await;
-        });
-        return;
+        return server.delete(&path, directory).await;
     }
     core.dispatch_event(
         state,
@@ -1084,11 +1094,12 @@ async fn park_form(
             let mut context = server.to_json();
             context["directory"] = json!(directory);
             context["formId"] = json!(request_id);
-            context["sessionID"] = form.get("sessionID").cloned().unwrap_or(Value::Null);
+            context["sessionID"] = json!(session_id);
             context["form"] = form.clone();
             parked.insert(request_id, json!({ "opencode": context }));
         }
     }
+    Ok(())
 }
 
 fn form_question(field: &Value) -> String {
@@ -1141,6 +1152,9 @@ fn form_questions(form: &Value) -> Vec<Value> {
             }
             json!({
                 "question": form_question(field),
+                "answerKey": field.get("key"),
+                "required": field.get("required").and_then(Value::as_bool).unwrap_or(false),
+                "allowOther": field_type != "boolean",
                 "header": if title.is_empty() { form_title } else { title },
                 "multiSelect": field_type == "multiselect",
                 "options": options,
@@ -1149,8 +1163,8 @@ fn form_questions(form: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// Build the v2 `Form.Reply` body from the UI's answer map (rendered question
-/// text → label(s) or free-form text), converting to the field's declared type.
+/// Build the v2 `Form.Reply` body from the UI's answer map (protocol
+/// field key → label(s) or free-form text), converting to the field's declared type.
 pub(crate) fn form_reply_body(form: &Value, answers: &Value) -> Option<Value> {
     let fields = form.get("fields").and_then(Value::as_array)?;
     let map = answers.as_object()?;
@@ -1162,7 +1176,7 @@ pub(crate) fn form_reply_body(form: &Value, answers: &Value) -> Option<Value> {
         let Some(key) = field.get("key").and_then(Value::as_str) else {
             continue;
         };
-        let Some(raw) = map.get(&form_question(field)) else {
+        let Some(raw) = map.get(key) else {
             continue;
         };
         let field_type = field
@@ -1181,22 +1195,11 @@ pub(crate) fn form_reply_body(form: &Value, answers: &Value) -> Option<Value> {
                 };
                 Value::Array(values)
             }
-            "boolean" => {
-                let text = match raw {
-                    Value::Bool(value) => value.to_string(),
-                    Value::String(text) => text.clone(),
-                    Value::Array(items) => items
-                        .first()
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    _ => String::new(),
-                };
-                json!(matches!(
-                    text.trim().to_ascii_lowercase().as_str(),
-                    "true" | "yes" | "1" | "on"
-                ))
-            }
+            "boolean" => match raw {
+                Value::Bool(value) => json!(value),
+                Value::String(text) => json!(text.parse::<bool>().ok()?),
+                _ => return None,
+            },
             "integer" => {
                 let text = answer_text(raw);
                 json!(text.trim().parse::<i64>().ok()?)
@@ -1716,10 +1719,10 @@ mod tests {
     #[test]
     fn form_reply_maps_labels_to_values_and_converts_types() {
         let answers = json!({
-            "目标": "生产",
-            "组件": ["API", "Web"],
-            "演练": "false",
-            "副本数": "3",
+            "target": "生产",
+            "components": ["API", "Web"],
+            "dry": "false",
+            "replicas": "3",
         });
         let body = form_reply_body(&v2_form(), &answers).expect("reply body");
         assert_eq!(body["answer"]["target"], "prod");
@@ -1727,8 +1730,34 @@ mod tests {
         assert_eq!(body["answer"]["dry"], json!(false));
         assert_eq!(body["answer"]["replicas"], json!(3));
         // Free-form text with no matching option passes through.
-        let free = form_reply_body(&v2_form(), &json!({ "目标": "canary" })).expect("reply");
+        let free = form_reply_body(&v2_form(), &json!({ "target": "canary" })).expect("reply");
         assert_eq!(free["answer"]["target"], "canary");
+    }
+
+    #[test]
+    fn v2_forms_keep_field_identity_and_reject_ambiguous_booleans() {
+        let form = json!({"fields":[
+            {"key":"start","type":"string","description":"City","required":true},
+            {"key":"end","type":"string","description":"City","required":true},
+            {"key":"note","type":"string","required":false},
+            {"key":"ok","type":"boolean"}
+        ]});
+        let questions = form_questions(&form);
+        assert_eq!(questions[0]["answerKey"], "start");
+        assert_eq!(questions[1]["answerKey"], "end");
+        assert_eq!(questions[0]["required"], true);
+        assert_eq!(questions[2]["required"], false);
+        assert_eq!(questions[3]["allowOther"], false);
+        let answers = json!({"start":"Paris","end":"London","ok":"true"});
+        assert_eq!(
+            form_reply_body(&form, &answers),
+            Some(json!({"answer":{
+                "start":"Paris","end":"London","ok":true
+            }}))
+        );
+        assert!(
+            form_reply_body(&form, &json!({"start":"Paris","end":"London","ok":"是"})).is_none()
+        );
     }
 
     #[test]
@@ -1736,6 +1765,69 @@ mod tests {
         assert_eq!(next_sse_delimiter("a\n\nb"), Some((1, 2)));
         assert_eq!(next_sse_delimiter("data: x\r\n\r\n"), Some((7, 4)));
         assert_eq!(next_sse_delimiter("partial"), None);
+    }
+
+    #[tokio::test]
+    async fn hidden_only_form_cancels_the_nested_session_and_surfaces_failure() {
+        use crate::event_sink::{Emit, EventSink};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct Sink;
+        impl Emit for Sink {
+            fn emit_json(&self, _: &str, _: &str) {}
+        }
+        let core = TurnCore {
+            sink: EventSink::new(Arc::new(Sink)),
+            registry: Arc::default(),
+            engine_id: "opencode".into(),
+            run_id: "test".into(),
+            db: None,
+            followup: None,
+        };
+        let event = json!({"type":"form.created","data":{"form":{
+            "id":"frm_1","sessionID":"ses_1","fields":[{"key":"a","type":"string","hidden":true}]
+        }}});
+        for fail in [false, true] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let handle = ServerHandle::from_json(&json!({
+                "origin":format!("http://{}",listener.local_addr().unwrap()),"api":"v2"
+            }))
+            .unwrap();
+            let responses = tokio::spawn(async move {
+                let mut paths = Vec::new();
+                for index in 0..if fail { 2 } else { 1 } {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&mut socket)
+                        .read_line(&mut line)
+                        .await
+                        .unwrap();
+                    paths.push(line.trim().to_string());
+                    let status = if fail && index == 0 {
+                        "500 Error"
+                    } else {
+                        "204 No Content"
+                    };
+                    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                }
+                paths
+            });
+            let mut state = TurnState::new(Some("ses_1".into()));
+            let mut view = TurnView::default();
+            handle_server_event(&core, &mut state, &mut view, &event, &handle, "", "once").await;
+            let paths = tokio::time::timeout(Duration::from_secs(3), responses)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(paths[0], "DELETE /api/session/ses_1/form/frm_1 HTTP/1.1");
+            assert_eq!(state.saw_error, fail);
+            assert_eq!(view.turn_ended, fail);
+            if fail {
+                assert_eq!(paths[1], "POST /api/session/ses_1/interrupt HTTP/1.1");
+            }
+        }
     }
 
     #[test]
@@ -1812,14 +1904,16 @@ mod tests {
     }
 
     #[test]
-    fn bypass_answers_permission_asks_always() {
-        assert_eq!(permission_reply(Some("bypass")), "always");
+    fn bypass_approval_is_scoped_to_the_session_or_the_individual_ask() {
+        assert_eq!(permission_reply(ApiFlavor::V1, Some("bypass")), "always");
+        assert_eq!(permission_reply(ApiFlavor::V2, Some("bypass")), "once");
         // Every other mode (and unresolved/unknown values) approves each
         // ask individually; the engine trait already falls back to "auto".
-        assert_eq!(permission_reply(Some("auto")), "once");
-        assert_eq!(permission_reply(Some("plan")), "once");
-        assert_eq!(permission_reply(Some("manual")), "once");
-        assert_eq!(permission_reply(None), "once");
+        for api in [ApiFlavor::V1, ApiFlavor::V2] {
+            for permission in [Some("auto"), Some("plan"), Some("manual"), None] {
+                assert_eq!(permission_reply(api, permission), "once");
+            }
+        }
     }
 
     #[test]

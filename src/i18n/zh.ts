@@ -248,6 +248,7 @@ export const zh = {
     grantDismiss: "知道了",
     questionTitle: "需要你的选择",
     questionSubmit: "提交",
+    questionOptional: "选填",
     questionConfirmAndContinue: "确认本题并继续",
     toolPermissionPending: "待审批 {{count}} 项",
     toolPermissionAllowOnce: "仅允许本次",
