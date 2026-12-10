@@ -183,7 +183,7 @@ it("收起会话列表时裁切高度而不做透明度淡出", async () => {
   expect(panel.style.height).toBe("0px");
   expect(panel.style.transition).toContain("height 180ms");
   expect(panel.className).not.toMatch(/opacity-0/);
-  expect(panel.querySelector(".min-h-0.overflow-hidden")).toBeTruthy();
+  expect(panel.querySelector(".min-h-0.overflow-clip")).toBeTruthy();
   // Still in the DOM so the height can clip shut; the next workspace must
   // not see a faded copy of these rows.
   expect(namedThreadCount()).toBe(3);

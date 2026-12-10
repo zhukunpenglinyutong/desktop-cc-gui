@@ -786,9 +786,10 @@ export function SidebarDisclosure({
       style={{ height: initialHeight.current }}
       aria-hidden={!expanded}
       {...(!expanded ? { inert: "" } : {})}
-      className="overflow-hidden"
+      className="overflow-clip"
     >
-      <div ref={contentRef} className="min-h-0 overflow-hidden [contain:layout]">
+      {/* overflow-clip preserves clipping without trapping sticky sidebar controls. */}
+      <div ref={contentRef} className="min-h-0 overflow-clip [contain:layout]">
         {mounted ? children : null}
       </div>
     </div>
