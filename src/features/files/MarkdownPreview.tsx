@@ -7,8 +7,17 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { Streamdown, type Components, type StreamdownTranslations } from "streamdown";
-import type { ImgHTMLAttributes, AnchorHTMLAttributes } from "react";
+import {
+  Streamdown,
+  defaultRehypePlugins,
+  type Components,
+  type StreamdownTranslations,
+} from "streamdown";
+import type {
+  ImgHTMLAttributes,
+  AnchorHTMLAttributes,
+  ComponentProps,
+} from "react";
 import { code } from "@streamdown/code";
 import { math } from "@streamdown/math";
 import { mermaid } from "@streamdown/mermaid";
@@ -17,7 +26,8 @@ import "katex/dist/katex.min.css";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
 import { FindOnlyPanel } from "@/components/base/find-panel/find-only-panel";
 import { useFilesStore } from "@/features/files/store";
-import { fileUrl, openExternal } from "@/lib/platform";
+import { openExternal } from "@/lib/platform";
+import { markdownImageRehypePlugin, normalizePathSegments } from "./markdown-image-src";
 import {
   clearMarkdownSearchHighlights,
   findMarkdownMatches,
@@ -32,62 +42,42 @@ const PLUGINS = { code, math, mermaid, cjk };
 // Streamdown's link-safety modal would be a second, redundant gate.
 const LINK_SAFETY = { enabled: false };
 
-const BROWSER_LOADABLE_SRC_RE = /^(?:https?:|data:|blob:|asset:)/i;
-
 /** 预览正文内的链接样式（index.css 的 .md-preview-link）：沿用聊天
  *  Markdown 的绿色点状下划线，深浅色随语义 token 翻转。Streamdown 只在
  *  自己的 link 组件上写类名，组件被替换后会丢——这里显式带上。 */
 const LINK_CLASS = "md-preview-link";
 
-function normalizePathSegments(path: string): string {
-  const isAbsolute = /^([a-zA-Z]:[\\/]|\/|\\\\)/.test(path);
-  const segments = path.split(/[\\/]+/);
-  const out: string[] = [];
-  for (const seg of segments) {
-    if (!seg || seg === ".") continue;
-    if (seg === "..") {
-      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
-      else if (!isAbsolute) out.push("..");
-      continue;
-    }
-    out.push(seg);
-  }
-  const joined = out.join("/");
-  if (isAbsolute) {
-    const prefix = /^[a-zA-Z]:/.test(path) ? "" : "/";
-    return prefix + joined;
-  }
-  return joined;
+type StreamdownRehypePlugins = NonNullable<
+  ComponentProps<typeof Streamdown>["rehypePlugins"]
+>;
+
+/** Streamdown 默认 rehype 链里的 sanitize 条目（`[plugin, schema]`）。只克隆
+ *  它的 schema、在 `protocols.src` 上补 `asset`，其余（clobberPrefix、href
+ *  协议、tel/streamdown）沿用上游，不另行复刻。 */
+function streamdownSanitizeEntry(): [unknown, { protocols?: Record<string, string[]> }] {
+  return defaultRehypePlugins.sanitize as unknown as [
+    unknown,
+    { protocols?: Record<string, string[]> },
+  ];
 }
 
-/** Local relative image src → absolute path next to the markdown file. */
-function resolveMarkdownImageSrc(src: string, sourceFilePath: string): string {
-  let cleaned: string;
-  try {
-    cleaned = decodeURIComponent(src);
-  } catch {
-    cleaned = src;
-  }
-  if (BROWSER_LOADABLE_SRC_RE.test(cleaned)) return cleaned;
-  if (!/\.(?:apng|avif|bmp|gif|jpe?g|png|svg|webp)(?:[?#].*)?$/i.test(cleaned)) {
-    return cleaned;
-  }
-  const pathOnly = cleaned.replace(/[?#].*$/, "");
-  if (/^([a-zA-Z]:[\\/]|\/|\\\\)/.test(pathOnly)) {
-    return fileUrl(normalizePathSegments(pathOnly));
-  }
-  const sepIdx = Math.max(
-    sourceFilePath.lastIndexOf("/"),
-    sourceFilePath.lastIndexOf("\\"),
-  );
-  if (sepIdx <= 0) return cleaned;
-  try {
-    return fileUrl(
-      normalizePathSegments(`${sourceFilePath.slice(0, sepIdx)}/${pathOnly}`),
-    );
-  } catch {
-    return cleaned;
-  }
+/**
+ * 预览自己的 rehype 链：raw → 图片解析 → sanitize。
+ *
+ * 不能用 Streamdown 的默认链：它末尾的 `rehype-harden`（空 defaultOrigin +
+ * 通配前缀）会在 `img` 组件覆写之前把 `./pic.png` 归一成盘根 `/pic.png`、
+ * 把裸相对/绝对路径的 src 整个换成 "[Image blocked: …]" 文本，本地图片因此
+ * 永远不显示（#1502）。harden 的通配配置实质只做协议过滤和相对路径归一，
+ * 协议过滤由 sanitize 负责，链接/图片 scheme 则由下面两个组件覆写把关。
+ */
+function previewRehypePlugins(path: string): StreamdownRehypePlugins {
+  const [sanitize, schema] = streamdownSanitizeEntry();
+  const protocols = schema.protocols ?? {};
+  return [
+    defaultRehypePlugins.raw,
+    markdownImageRehypePlugin(path),
+    [sanitize, { ...schema, protocols: { ...protocols, src: [...(protocols.src ?? []), "asset"] } }],
+  ] as StreamdownRehypePlugins;
 }
 
 /** Relative link target (`./docs/x.md`, `../a.png`) → absolute path next to
@@ -133,16 +123,19 @@ const MarkdownDocument = memo(function MarkdownDocument({
   draft,
   components,
   translations,
+  rehypePlugins,
 }: {
   draft: string;
   components: Components;
   translations: Partial<StreamdownTranslations>;
+  rehypePlugins: StreamdownRehypePlugins;
 }) {
   return (
     <Streamdown
       mode="static"
       plugins={PLUGINS}
       components={components}
+      rehypePlugins={rehypePlugins}
       translations={translations}
       linkSafety={LINK_SAFETY}
     >
@@ -193,14 +186,10 @@ export function MarkdownPreview({
 
   const components = useMemo<Components>(
     () => ({
-      // Local relative image paths must resolve next to the markdown file;
-      // Streamdown's default <img> would pass the raw relative src through.
+      // srcs are already resolved to loadable URLs by the rehype plugin above;
+      // re-running the resolver here would decode those URLs a second time.
       img: (props: ImgHTMLAttributes<HTMLImageElement>) => (
-        <img
-          {...props}
-          src={props.src ? resolveMarkdownImageSrc(String(props.src), path) : props.src}
-          className="max-w-full"
-        />
+        <img {...props} className="max-w-full" />
       ),
       a: ({
         node: _node,
@@ -254,6 +243,9 @@ export function MarkdownPreview({
     }),
     [path],
   );
+  // Stable per file: Streamdown keys its parse cache on plugin identity, and a
+  // fresh resolver closure per render would throw that cache away.
+  const rehypePlugins = useMemo(() => previewRehypePlugins(path), [path]);
   const translations = useMemo<Partial<StreamdownTranslations>>(
     () => ({
       close: t("files.markdown.close"),
@@ -407,6 +399,7 @@ export function MarkdownPreview({
             draft={deferredDraft}
             components={components}
             translations={translations}
+            rehypePlugins={rehypePlugins}
           />
         </div>
       </div>
