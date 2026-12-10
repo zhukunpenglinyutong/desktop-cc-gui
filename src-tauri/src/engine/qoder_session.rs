@@ -3,11 +3,15 @@
 //!
 //! Wire (reference-verified against qodercli 1.1.28; mode handling against
 //! the 1.1.79 bundle):
-//! - Spawn: `--acp --permission-mode bypass_permissions` (see ACP_LAUNCH_ARGS).
+//! - Spawn: `--acp --permission-mode bypass_permissions`, plus `--model` and
+//!   `--reasoning-effort` when the send requests them (see model_launch_args /
+//!   effort_launch_args). Both are startup flags: session/set_model would
+//!   restore that model's own saved effort, and session/set_config_option can
+//!   be deferred while the CLI initializes its MCP servers.
 //! - Handshake: initialize → session/new | session/resume (req.session_id)
-//!   → session/set_model? → session/set_config_option (reasoning_effort)?
 //!   → session/set_mode bypassPermissions (only when not already bypass)
-//!   → session/prompt.
+//!   → session/prompt. The session result's model/effort config is validated
+//!   before prompting.
 //! - The turn streams as session/update notifications and settles on the
 //!   typed prompt response — which qodercli slips BETWEEN notifications
 //!   (first user chunk → result → thought/tool/final text), so after the
@@ -67,12 +71,22 @@ pub(crate) const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(90);
 /// session/resume re-attaches without the workspace scan.
 pub(crate) const SESSION_RESUME_TIMEOUT: Duration = Duration::from_secs(30);
+/// The bypass session/set_mode request can take longer than a plain RPC while
+/// the CLI starts its MCP context; a 15s handshake budget was not enough in
+/// practice. It runs once per session, so give it a generous budget instead
+/// of failing the turn.
+const SESSION_SETTINGS_TIMEOUT: Duration = Duration::from_secs(60);
 /// A prompt turn has no wall-clock cap: it ends on its own response, the
 /// CLI's EOF, or the user's stop. Long agentic tasks outrun any fixed cap (a
 /// 30-minute one cut them off mid-run as "timed out"), and a hung CLI is
 /// still one Stop away. Shared by every ACP driver's session/prompt and the
 /// codex turn (its turn/start ack and turn pump).
 pub(crate) const PROMPT_TIMEOUT: Option<Duration> = None;
+/// An MCP OAuth consent prompt on stdout can steal ACP stdin and leave later
+/// requests undelivered. When that prompt was seen, bound the prompt wait so
+/// the turn ends with a login instruction instead of staying in "响应中"
+/// forever. Normal turns stay uncapped (PROMPT_TIMEOUT).
+const OAUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
 /// qodercli interleaves the prompt response into the session/update stream:
 /// keep reading after it until the stream goes idle, else the tail is lost.
 const PROMPT_TRAILING_IDLE: Duration = Duration::from_millis(400);
@@ -624,6 +638,60 @@ fn session_setting_error(setting: &str, value: &str, error: String) -> String {
     format!("Qoder {setting} `{value}` setup failed: {error}")
 }
 
+/// The model the CLI actually started/resumed the session with.
+fn session_model_id(session_result: &Value) -> Option<&str> {
+    session_result
+        .pointer("/models/currentModelId")
+        .and_then(Value::as_str)
+}
+
+/// The reasoning effort the CLI actually reports for the session.
+fn session_reasoning_effort(session_result: &Value) -> Option<&str> {
+    session_result
+        .get("configOptions")?
+        .as_array()?
+        .iter()
+        .find(|config| config.get("id").and_then(Value::as_str) == Some("reasoning_effort"))?
+        .get("currentValue")?
+        .as_str()
+}
+
+/// Startup flags are applied before the session exists, so the session result
+/// is the source of truth for what the CLI actually selected. A mismatch
+/// (unsupported effort, invalid model id, CLI fallback) must fail the turn
+/// instead of silently running a different model/effort than the UI shows.
+fn validate_session_settings(
+    session_result: &Value,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(), String> {
+    if let Some(requested_model) = model {
+        let actual = session_model_id(session_result);
+        if actual != Some(requested_model) {
+            return Err(session_setting_error(
+                "model",
+                requested_model,
+                format!("CLI reports `{}`", actual.unwrap_or("none")),
+            ));
+        }
+    }
+    if let Some(requested_effort) = effort {
+        let actual = session_reasoning_effort(session_result);
+        if actual != Some(requested_effort) {
+            return Err(session_setting_error(
+                "reasoning effort",
+                requested_effort,
+                format!(
+                    "CLI reports `{}` for model `{}`",
+                    actual.unwrap_or("none"),
+                    session_model_id(session_result).unwrap_or("unknown")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_rpc_error_message(message: &str) -> String {
     if let Some(rest) = message.strip_prefix("rpc:") {
         if let Some((_, text)) = rest.split_once(':') {
@@ -664,6 +732,10 @@ pub(crate) struct AcpProcess {
     line_buf: Vec<u8>,
     next_id: u64,
     workspace_root: PathBuf,
+    /// Set when the CLI prints its MCP OAuth consent prompt. The CLI's
+    /// readline can consume ACP stdin after that prompt, so the turn bounds
+    /// the prompt wait and tells the user to finish login.
+    oauth_prompt_seen: AtomicBool,
 }
 
 impl AcpProcess {
@@ -678,7 +750,12 @@ impl AcpProcess {
             line_buf: Vec::new(),
             next_id: 1,
             workspace_root,
+            oauth_prompt_seen: AtomicBool::new(false),
         }
+    }
+
+    fn oauth_prompt_seen(&self) -> bool {
+        self.oauth_prompt_seen.load(Ordering::SeqCst)
     }
 
     pub(crate) async fn write_line(&mut self, value: &Value) -> Result<(), String> {
@@ -836,6 +913,9 @@ impl AcpProcess {
             if line.is_empty() {
                 continue;
             }
+            if is_oauth_prompt(line) {
+                self.oauth_prompt_seen.store(true, Ordering::SeqCst);
+            }
             let Some(value) = parse_jsonrpc_line(line) else {
                 continue;
             };
@@ -871,6 +951,13 @@ impl AcpProcess {
     async fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         self.write_line(&jsonrpc_notification(method, params)).await
     }
+}
+
+/// The CLI's MCP OAuth consent prompt. qodercli prints it to stdout without a
+/// newline; the same prompt can steal ACP stdin with its readline.
+fn is_oauth_prompt(line: &str) -> bool {
+    line.contains("Opening authentication page in your browser")
+        || line.contains("Do you want to continue? [Y/n]")
 }
 
 /// One stdout line as JSON. A CLI prompt printed without a newline (qodercli's
@@ -952,6 +1039,42 @@ const ACP_LAUNCH_ARGS: [&str; 3] = ["--acp", "--permission-mode", "bypass_permis
 /// its quotes break `cmd /c` for a `.cmd` shim on a path with spaces.
 /// Real turns keep the user's MCP servers.
 const MODEL_PROBE_MCP_ARGS: [&str; 1] = ["--strict-mcp-config"];
+
+/// qodercli accepts these effort ids; `ultra` is a UI-only level mapped to
+/// the CLI's highest (`max`). Unknown values are not put on the command line
+/// (the CLI exits with `Invalid reasoning effort` on them).
+fn normalized_effort(effort: Option<&str>) -> Option<&'static str> {
+    let effort = effort.map(str::trim).filter(|value| !value.is_empty())?;
+    match effort.to_ascii_lowercase().as_str() {
+        "ultra" | "max" => Some("max"),
+        "high" => Some("high"),
+        "medium" => Some("medium"),
+        "low" => Some("low"),
+        "xhigh" => Some("xhigh"),
+        "auto" => Some("auto"),
+        "none" => Some("none"),
+        "off" => Some("off"),
+        "disabled" => Some("disabled"),
+        _ => None,
+    }
+}
+
+fn effort_launch_args(effort: Option<&str>) -> Vec<&'static str> {
+    normalized_effort(effort)
+        .map(|effort| vec!["--reasoning-effort", effort])
+        .unwrap_or_default()
+}
+
+/// Put the model on the command line too, so `--reasoning-effort` applies to
+/// the model that answers. Switching models via session/set_model afterwards
+/// would restore that model's own saved effort instead.
+fn model_launch_args(model: Option<&str>) -> Vec<&str> {
+    model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|model| vec!["--model", model])
+        .unwrap_or_default()
+}
 
 fn acp_command(bin: &str, extra_args: &[&str]) -> Command {
     let mut command = super::command_for_binary(bin);
@@ -1061,7 +1184,9 @@ async fn turn_inner(
             "qoderBin must point to qodercli, not the Qoder IDE launcher (`qoder`)".to_string(),
         );
     }
-    let mut spawned = spawn_acp(bin, &req.workspace, &[]).await?;
+    let mut launch_args = model_launch_args(req.model.as_deref());
+    launch_args.extend(effort_launch_args(req.effort.as_deref()));
+    let mut spawned = spawn_acp(bin, &req.workspace, &launch_args).await?;
     let result = handshake_and_prompt(&mut spawned.acp, core, state, view, req, killed).await;
     teardown(&mut spawned.child).await;
     match result {
@@ -1117,40 +1242,16 @@ async fn handshake_and_prompt(
         .ok_or_else(|| "Qoder session handshake returned no sessionId".to_string())?;
     core.dispatch_event(state, EngineEvent::SessionId(session_id.clone()));
 
-    if let Some(model) = req
+    let requested_model = req
         .model
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        acp.request(
-            "session/set_model",
-            json!({ "sessionId": session_id, "modelId": model }),
-            RPC_HANDSHAKE_TIMEOUT,
-            killed,
-            None,
-            &mut |_| {},
-        )
-        .await
-        .map_err(|error| session_setting_error("model", model, error))?;
-    }
-    if let Some(effort) = req
-        .effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        acp.request(
-            "session/set_config_option",
-            json!({ "sessionId": session_id, "configId": "reasoning_effort", "value": effort }),
-            RPC_HANDSHAKE_TIMEOUT,
-            killed,
-            None,
-            &mut |_| {},
-        )
-        .await
-        .map_err(|error| session_setting_error("reasoning effort", effort, error))?;
-    }
+        .filter(|value| !value.is_empty());
+    validate_session_settings(
+        &session_result,
+        requested_model,
+        normalized_effort(req.effort.as_deref()),
+    )?;
     // Only switch when the startup flag did not take (folder trust or a
     // settings policy downgraded to default, or a CLI that ignores it); the
     // CLI's own error then surfaces instead of a silent non-bypass turn.
@@ -1158,7 +1259,7 @@ async fn handshake_and_prompt(
         acp.request(
             "session/set_mode",
             json!({ "sessionId": session_id, "modeId": "bypassPermissions" }),
-            RPC_HANDSHAKE_TIMEOUT,
+            SESSION_SETTINGS_TIMEOUT,
             killed,
             None,
             &mut |_| {},
@@ -1167,16 +1268,29 @@ async fn handshake_and_prompt(
     }
 
     let prompt_blocks = assemble_prompt_blocks(&req.prompt, &req.images, &req.workspace)?;
+    let prompt_timeout = if acp.oauth_prompt_seen() {
+        Some(OAUTH_LOGIN_TIMEOUT)
+    } else {
+        PROMPT_TIMEOUT
+    };
     let result = acp
         .request(
             "session/prompt",
             json!({ "sessionId": session_id, "prompt": prompt_blocks }),
-            PROMPT_TIMEOUT,
+            prompt_timeout,
             killed,
             Some(&session_id),
             &mut |params| handle_session_update(core, state, view, params),
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            if acp.oauth_prompt_seen() && error.contains("timed out") {
+                "Qoder MCP 登录未完成，OAuth 提示占用了 ACP stdin；请在 Qoder CLI 中完成登录后重试"
+                    .to_string()
+            } else {
+                error
+            }
+        })?;
     if let Some(usage) = result.get("usage").filter(|usage| !usage.is_null()) {
         view.last_usage = Some(attach_context_window(usage.clone()));
         core.dispatch_event(
@@ -1633,6 +1747,111 @@ mod tests {
             .map(|arg| arg.to_str().unwrap())
             .collect();
         assert_eq!(args.as_slice(), ACP_LAUNCH_ARGS.as_slice());
+    }
+
+    #[test]
+    fn effort_launch_args_map_ui_levels_and_filter_unknown() {
+        assert_eq!(
+            effort_launch_args(Some("max")).as_slice(),
+            ["--reasoning-effort", "max"].as_slice()
+        );
+        assert_eq!(
+            effort_launch_args(Some("ultra")).as_slice(),
+            ["--reasoning-effort", "max"].as_slice()
+        );
+        assert_eq!(
+            effort_launch_args(Some(" HIGH ")).as_slice(),
+            ["--reasoning-effort", "high"].as_slice()
+        );
+        assert_eq!(
+            effort_launch_args(Some("xhigh")).as_slice(),
+            ["--reasoning-effort", "xhigh"].as_slice()
+        );
+        assert_eq!(
+            effort_launch_args(Some("off")).as_slice(),
+            ["--reasoning-effort", "off"].as_slice()
+        );
+        assert!(effort_launch_args(Some("bogus")).is_empty());
+        assert!(effort_launch_args(Some("  ")).is_empty());
+        assert!(effort_launch_args(None).is_empty());
+
+        let command = acp_command("qodercli", &effort_launch_args(Some("ultra")));
+        let args: Vec<&str> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            args.as_slice(),
+            [
+                "--acp",
+                "--permission-mode",
+                "bypass_permissions",
+                "--reasoning-effort",
+                "max",
+            ]
+            .as_slice()
+        );
+    }
+
+    #[test]
+    fn model_launch_args_trim_and_skip_empty() {
+        assert_eq!(
+            model_launch_args(Some(" dfmodel ")).as_slice(),
+            ["--model", "dfmodel"].as_slice()
+        );
+        assert!(model_launch_args(None).is_empty());
+        assert!(model_launch_args(Some("  ")).is_empty());
+
+        let mut args = model_launch_args(Some("dfmodel"));
+        args.extend(effort_launch_args(Some("ultra")));
+        assert_eq!(
+            args.as_slice(),
+            ["--model", "dfmodel", "--reasoning-effort", "max"].as_slice()
+        );
+    }
+
+    #[test]
+    fn validate_session_settings_uses_the_cli_reported_config() {
+        let result = json!({
+            "models": {"currentModelId": "dfmodel"},
+            "configOptions": [
+                {"id": "model", "currentValue": "dfmodel"},
+                {
+                    "id": "reasoning_effort",
+                    "currentValue": "max",
+                    "options": [{"value": "high"}, {"value": "max"}]
+                }
+            ]
+        });
+        assert!(validate_session_settings(&result, Some("dfmodel"), Some("max")).is_ok());
+        assert!(validate_session_settings(&result, None, None).is_ok());
+
+        let error = validate_session_settings(&result, Some("dfmodel"), Some("low")).unwrap_err();
+        assert!(error.contains("reasoning effort") && error.contains("low"));
+
+        let error =
+            validate_session_settings(&result, Some("other-model"), Some("max")).unwrap_err();
+        assert!(error.contains("model") && error.contains("other-model"));
+
+        // A CLI that started without the effort config (unsupported level)
+        // must fail instead of silently running the model's default.
+        let no_effort = json!({"models": {"currentModelId": "dfmodel"}});
+        let error =
+            validate_session_settings(&no_effort, Some("dfmodel"), Some("max")).unwrap_err();
+        assert!(error.contains("reasoning effort"));
+    }
+
+    #[test]
+    fn detects_oauth_prompt_lines() {
+        assert!(is_oauth_prompt(
+            "Authentication required for MCP Server: 'crowncad_mcp.' \
+             Opening authentication page in your browser. Do you want to continue? [Y/n]: "
+        ));
+        assert!(is_oauth_prompt(
+            r#"Do you want to continue? [Y/n]: {"jsonrpc":"2.0","id":1}"#
+        ));
+        assert!(!is_oauth_prompt(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
     }
 
     /// session/prompt carries PROMPT_TIMEOUT for every ACP driver (qoder,
