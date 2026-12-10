@@ -86,6 +86,26 @@ impl ClaudeEngine {
     }
 }
 
+fn push_task_report(value: &Value, status: &str, backgrounded: Option<bool>, out: &mut Vec<EngineEvent>) {
+    let Some(task_id) = value.get("task_id").and_then(Value::as_str) else {
+        return;
+    };
+    let mut details = serde_json::Map::new();
+    for key in ["description", "summary", "task_type", "last_tool_name", "tool_use_id"] {
+        if let Some(text) = value.get(key).and_then(Value::as_str) {
+            details.insert(key.into(), Value::String(text.to_string()));
+        }
+    }
+    if let Some(backgrounded) = backgrounded.or_else(|| value["is_backgrounded"].as_bool()) {
+        details.insert("is_backgrounded".into(), Value::Bool(backgrounded));
+    }
+    out.push(EngineEvent::ClaudeTask {
+        id: task_id.to_string(),
+        status: status.to_string(),
+        details,
+    });
+}
+
 impl Engine for ClaudeEngine {
     fn id(&self) -> &'static str {
         "claude"
@@ -378,18 +398,24 @@ impl Engine for ClaudeEngine {
                             .unwrap_or_default();
                         out.push(EngineEvent::McpServers { servers, tools });
                     }
+                } else if matches!(subtype, Some("task_started" | "task_progress")) {
+                    push_task_report(&value, "running", None, out);
                 } else if subtype == Some("task_notification") {
-                    if value.get("status").and_then(Value::as_str) == Some("stopped") {
-                        if let Ok(mut lock) = self.stopped_task_result_pending.lock() {
-                            *lock = true;
+                    if let Some(status) = value.get("status").and_then(Value::as_str) {
+                        if status == "stopped" {
+                            if let Ok(mut lock) = self.stopped_task_result_pending.lock() {
+                                *lock = true;
+                            }
                         }
+                        push_task_report(&value, status, None, out);
                     }
                 } else if subtype == Some("background_tasks_changed") {
-                    let pending = value
-                        .get("tasks")
-                        .and_then(Value::as_array)
-                        .map_or(0, Vec::len);
-                    out.push(EngineEvent::BackgroundTasks { pending });
+                    if let Some(tasks) = value.get("tasks").and_then(Value::as_array) {
+                        out.push(EngineEvent::BackgroundTasks { pending: tasks.len() });
+                        for task in tasks {
+                            push_task_report(task, "running", Some(true), out);
+                        }
+                    }
                 } else if subtype == Some("compact_boundary") {
                     if let Some(post_tokens) = value
                         .get("compactMetadata")
@@ -414,6 +440,23 @@ impl Engine for ClaudeEngine {
                 &value,
                 out,
             ),
+            "control_response" => {
+                let response = &value["response"];
+                if let Some(id) = response["request_id"]
+                    .as_str()
+                    .filter(|id| id.starts_with("ccgui-task-"))
+                {
+                    let result = if response["subtype"] == "success" {
+                        Ok(response["response"].clone())
+                    } else {
+                        Err(response["error"].as_str().unwrap_or("Task control failed").to_string())
+                    };
+                    out.push(EngineEvent::TaskControlReply {
+                        request_id: id.to_string(),
+                        result,
+                    });
+                }
+            }
             "assistant" => {
                 // Full message snapshot; used as session-id and actual model source.
                 push_session_id(&value, "session_id", out);
@@ -1316,6 +1359,30 @@ mod tests {
             !out.iter().any(|event| matches!(event, EngineEvent::Effort(_))),
             "missing stream effort must not be inferred: {out:?}"
         );
+    }
+
+    #[test]
+    fn task_control_replies_and_lifecycle_keep_native_task_identity() {
+        let engine = ClaudeEngine::new();
+        let mut events = Vec::new();
+        engine.parse_line(r#"{"type":"system","subtype":"task_started","task_id":"job1","tool_use_id":"call1","task_type":"local_bash","is_backgrounded":true}"#, &mut events);
+        match &events[0] {
+            EngineEvent::ClaudeTask { id, status, details } => {
+                assert_eq!(id, "job1");
+                assert_eq!(status, "running");
+                assert_eq!(details["tool_use_id"], "call1");
+                assert_eq!(details["is_backgrounded"], true);
+            }
+            event => panic!("unexpected task start: {event:?}"),
+        }
+        engine.parse_line(r#"{"type":"control_response","response":{"request_id":"ccgui-task-1","subtype":"success","response":{"output":"log"}}}"#, &mut events);
+        match &events[1] {
+            EngineEvent::TaskControlReply { request_id, result: Ok(result) } => {
+                assert_eq!(request_id, "ccgui-task-1");
+                assert_eq!(result["output"], "log");
+            }
+            event => panic!("unexpected task reply: {event:?}"),
+        }
     }
 
     #[test]

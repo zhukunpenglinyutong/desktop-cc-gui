@@ -1,3 +1,4 @@
+import { ChatSurfaceVisibleContext } from "./components/timeline-visibility";
 import { lazy, Suspense, useCallback, type ReactNode } from "react";
 import { centerTabRegistry, pluginIdFromRegistryKey, useRegistry } from "@ccgui/plugin-sdk";
 import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
@@ -21,6 +22,11 @@ const EditorPane = lazy(() => import("@/features/files/EditorPane"));
 const MissionWorkbench = lazy(() =>
   import("@/features/mission/components/Workbench").then((m) => ({
     default: m.MissionWorkbench,
+  })),
+);
+const SubagentWorkbench = lazy(() =>
+  import("@/features/subagents/components/SubagentWorkbench").then((m) => ({
+    default: m.SubagentWorkbench,
   })),
 );
 // 插件 hub 也在打开时才加载（插件商店/管理不是启动路径）。
@@ -74,13 +80,14 @@ function PluginCenterTab({ tabId, active }: { tabId: string; active: boolean }) 
  * native tabs race only when handlers set both flags in one commit — the
  * priority order below keeps the previous last-resort tie-breaker (mission
  * workbench wins over the plugin hub) and never stacks surfaces. */
-function centerSurfaces(input: {
+export function centerSurfaces(input: {
   activeFilePath: string | null;
   activeBrowserId: string | null;
   activePluginTabId: string | null;
   pluginHubActive: boolean;
   missionActive: boolean;
   notesActive: boolean;
+  subagentsActive: boolean;
   diffOpen: boolean;
 }): {
   chat: boolean;
@@ -90,6 +97,7 @@ function centerSurfaces(input: {
   hub: boolean;
   mission: boolean;
   notes: boolean;
+  subagents: boolean;
 } {
   if (input.diffOpen) {
     return {
@@ -100,16 +108,24 @@ function centerSurfaces(input: {
       hub: false,
       mission: false,
       notes: false,
+      subagents: false,
     };
   }
   const browserInView = input.activeBrowserId !== null;
   const pluginInView = input.activePluginTabId !== null;
   const hubInView = input.pluginHubActive && !input.missionActive;
   const missionInView = input.missionActive;
+  // 子智能体工作台同级：用户主动打开，但任务工作台/插件中心仍优先在视。
+  // 顺序必须跟 use-chat-tabs 的 activeCenterTabKey 对齐（子智能体 >
+  // 版本更新说明）：先算子智能体，再让版本更新说明排除它——否则自动弹出的
+  // 更新说明会抢在用户正打开的子智能体工作台前面，但页签高亮却落在子智能体
+  // 自己的页签上，画面与高亮不一致（issue 3 回归）。
+  const subagentsInView =
+    input.subagentsActive && !missionInView && !hubInView;
   // 版本更新说明是最弱的单实例面：它由更新检查自动弹出，不该抢用户正在看的
-  // 插件中心 / 任务工作台（自动弹出时若前两者在视，页签高亮先落到自己的页签，
-  // 用户点一下即可切回来）。
-  const notesInView = input.notesActive && !missionInView && !hubInView;
+  // 插件中心 / 任务工作台 / 子智能体工作台（自动弹出时若前三者在视，页签
+  // 高亮先落到自己的页签，用户点一下即可切回来）。
+  const notesInView = input.notesActive && !missionInView && !hubInView && !subagentsInView;
   return {
     chat: !(
       input.activeFilePath ||
@@ -117,7 +133,8 @@ function centerSurfaces(input: {
       pluginInView ||
       hubInView ||
       missionInView ||
-      notesInView
+      notesInView ||
+      subagentsInView
     ),
     editor:
       input.activeFilePath !== null &&
@@ -125,12 +142,14 @@ function centerSurfaces(input: {
       !pluginInView &&
       !hubInView &&
       !missionInView &&
-      !notesInView,
-    browser: browserInView && !missionInView && !hubInView && !notesInView,
-    plugin: pluginInView && !missionInView && !hubInView && !notesInView,
+      !notesInView &&
+      !subagentsInView,
+    browser: browserInView && !missionInView && !hubInView && !notesInView && !subagentsInView,
+    plugin: pluginInView && !missionInView && !hubInView && !notesInView && !subagentsInView,
     hub: hubInView,
     mission: missionInView,
     notes: notesInView,
+    subagents: subagentsInView,
   };
 }
 
@@ -154,6 +173,8 @@ export function ChatCenterPane({
   missionActive,
   notesOpen,
   notesActive,
+  subagentsOpen,
+  subagentsActive,
   diffView,
   diffStatus,
   closeDiff,
@@ -181,6 +202,9 @@ export function ChatCenterPane({
   /** 版本更新说明中心页签（更新检查发现新版本时自动打开）：是否打开 / 是否在视。 */
   notesOpen: boolean;
   notesActive: boolean;
+  /** 子智能体工作台中心页签：是否打开 / 是否在视。 */
+  subagentsOpen: boolean;
+  subagentsActive: boolean;
   diffView: { workspacePath: string; target: DiffTarget } | null;
   diffStatus: GitStatus | undefined;
   closeDiff: () => void;
@@ -205,17 +229,20 @@ export function ChatCenterPane({
     pluginHubActive,
     missionActive,
     notesActive,
+    subagentsActive,
     diffOpen: diffView !== null,
   });
   return (
     <>
       <Surface visible={surfaces.chat}>
-        <SplitLayout
-          active={active}
-          engines={engines}
-          workspaces={workspaces}
-          startNewChat={startNewChat}
-        />
+        <ChatSurfaceVisibleContext.Provider value={surfaces.chat}>
+          <SplitLayout
+            active={active}
+            engines={engines}
+            workspaces={workspaces}
+            startNewChat={startNewChat}
+          />
+        </ChatSurfaceVisibleContext.Provider>
       </Surface>
 
       {openFiles.length > 0 && (
@@ -226,6 +253,15 @@ export function ChatCenterPane({
                 <EditorPane path={path} />
               </SurfaceItem>
             ))}
+          </Suspense>
+        </Surface>
+      )}
+
+      {/* 工作台隐藏时保留筛选和滚动位置，暂停实时泳道。 */}
+      {subagentsOpen && (
+        <Surface visible={surfaces.subagents}>
+          <Suspense fallback={<CenteredSpinner />}>
+            <SubagentWorkbench visible={surfaces.subagents} />
           </Suspense>
         </Surface>
       )}

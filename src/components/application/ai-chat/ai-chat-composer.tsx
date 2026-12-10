@@ -123,6 +123,8 @@ export interface ComposerProps {
   /** Active session's engine. The `/` picker only lists engine-advertised
    *  (`kind: "cli"`) rows for the engine that reported them. */
   engine?: string;
+  /** Optional integrated header strip rendered inside the top of the composer card. */
+  headerSlot?: ReactNode;
   /** Overrides the input's placeholder. Set when the send gesture is blocked by
    *  a missing prerequisite, so the field stops advertising an Enter that is
    *  swallowed in that state. */
@@ -147,6 +149,7 @@ export function Composer({
   onPastePaths,
   workspacePath,
   engine,
+  headerSlot,
   placeholder,
 }: ComposerProps = {}) {
   const editableRef = useRef<HTMLDivElement>(null);
@@ -307,6 +310,8 @@ export function Composer({
         engine={engine}
         pickers={pickers}
       />
+
+      {!isCollapsed && headerSlot}
 
       {/* Pinned-bot chip above the input, styled after the attachment
           chips (ConversationFooter); × clears the selection. */}

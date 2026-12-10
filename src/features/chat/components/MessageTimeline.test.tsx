@@ -6,9 +6,14 @@ import { formatDuration } from "./format-duration";
 import { MessageRow, MessageTimeline, resolveForkAnchors } from "./MessageTimeline";
 import { buildBotBlock } from "./agent-block";
 import { useChatStore } from "../store";
+import { SessionScope } from "../split/session-scope";
+import { sessionKey } from "../store/persistence";
+import { GrantNavigationContext, type RevealGrant } from "./grant-navigation";
+import { RunStatusStrip, runStatusAnchorId } from "./RunStatusStrip";
 import { useBotStore } from "@/features/bots/bot-store";
 import type { BotConfig, Message } from "@/lib/ipc";
-import { EMPTY_SESSION, type SessionState } from "../store/stream";
+import { applyStreamParts, EMPTY_SESSION, type SessionState } from "../store/stream";
+import { buildRows, createTimelineRowsBuilder } from "./timeline-rows";
 import { sha256Hex } from "@/lib/sha256";
 import i18n from "@/lib/i18n";
 
@@ -16,6 +21,7 @@ const searchHarness = vi.hoisted(() => ({
   handlers: new Map<string, () => void>(),
   scrollToIndex: vi.fn(),
   scrollMatchIntoView: vi.fn(),
+  virtualRange: null as [number, number] | null,
 }));
 
 // Word-level scrolling is a no-op in jsdom (no layout); count the calls.
@@ -37,7 +43,13 @@ vi.mock("@/features/shortcuts/runtime", () => ({
 
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: (options: { count: number }) => ({
-    getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ index, key: index, start: index * 72 })),
+    getVirtualItems: () => {
+      const [start, end] = searchHarness.virtualRange ?? [0, options.count];
+      return Array.from({ length: Math.min(end, options.count) - start }, (_, offset) => {
+        const index = start + offset;
+        return { index, key: index, start: index * 72 };
+      });
+    },
     getTotalSize: () => options.count * 72,
     measureElement: () => {},
     scrollToIndex: searchHarness.scrollToIndex,
@@ -57,6 +69,57 @@ class ResizeObserverStub {
 }
 vi.stubGlobal("ResizeObserver", ResizeObserverStub);
 vi.stubGlobal("IntersectionObserver", ResizeObserverStub);
+
+it("jumps from the status strip to an unmounted grant and focuses it after the range renders", async () => {
+  await i18n.changeLanguage("zh");
+  const active = { engine: "claude", sessionId: "virtual-grant", workspacePath: "/ws" };
+  const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+  const messages: Message[] = [
+    { seq: 1, role: "user", text: "Inspect files", ts: null },
+    { seq: 2, role: "grant", text: "Needs permission", ts: null, grant: { status: "pending" } },
+    ...Array.from({ length: 120 }, (_, index) => ({ seq: index + 3, role: "assistant", text: `Update ${index}`, ts: null })),
+  ];
+  const previousSessions = useChatStore.getState().bySession;
+  const session = { ...EMPTY_SESSION, messages };
+  const navigation: { current: RevealGrant | null } = { current: null };
+  const card = () => document.getElementById(runStatusAnchorId(key, "grant-2"));
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const render = () => act(async () => root.render(
+    <GrantNavigationContext.Provider value={navigation}>
+      <SessionScope session={active}>
+        <MessageTimeline session={{ ...session }} streaming={false} onLoadEarlier={() => {}} workspacePath={active.workspacePath} />
+        <RunStatusStrip sessionKey={key} engine={active.engine} workspacePath={active.workspacePath} />
+      </SessionScope>
+    </GrantNavigationContext.Provider>,
+  ));
+  try {
+    useChatStore.setState({ bySession: { [key]: session } });
+    searchHarness.virtualRange = [116, 122];
+    searchHarness.scrollToIndex.mockClear();
+    await render();
+    expect(card()).toBeNull();
+
+    const button = container.querySelector<HTMLButtonElement>("[role=status] button")!;
+    expect(button.textContent).toBe(i18n.t("chat.runAwaitingApproval"));
+    button.focus();
+    await act(async () => button.click());
+    expect(searchHarness.scrollToIndex).toHaveBeenCalledWith(1, { align: "center", behavior: "instant" });
+    expect(document.activeElement).toBe(button);
+    expect(card()).toBeNull();
+
+    searchHarness.virtualRange = [0, 6];
+    await render();
+    expect(card()).not.toBeNull();
+    expect(document.activeElement).toBe(card());
+  } finally {
+    searchHarness.virtualRange = null;
+    await act(async () => root.unmount());
+    container.remove();
+    useChatStore.setState({ bySession: previousSessions });
+  }
+});
 
 describe("timeline search within bounded process history", () => {
   let container: HTMLDivElement;
@@ -1252,4 +1315,32 @@ describe("scroll position preservation and modal dialog cleanup across tab switc
     await renderView(false);
     expect(container.querySelector("dialog")).toBeNull();
   });
+});
+
+it("patches only live timeline rows while preserving interleaved thinking and assistant output", () => {
+  const build = createTimelineRowsBuilder();
+  const start: Message[] = [
+    { seq: 1, role: "user", text: "Earlier", ts: null },
+    { seq: 2, role: "assistant", text: "Finished", ts: null },
+    { seq: 3, role: "user", text: "Follow-up", ts: null },
+    { seq: 4, role: "tool", text: "Read", ts: null },
+    { seq: 5, role: "thinking", text: "Reason", ts: null, live: true },
+    { seq: 6, role: "assistant", text: "\ud83d", ts: null, live: true },
+  ];
+  const initial = build(start);
+  const visible = applyStreamParts(start, [
+    { kind: "delta", text: "\ude04" },
+    { kind: "thinking", text: "🤔" },
+  ], null);
+  const first = build(visible);
+  expect(first.rows).toEqual(buildRows(visible));
+  expect(first.structure).not.toBe(initial.structure);
+  const growing = applyStreamParts(visible, [
+    { kind: "delta", text: "你好 🧪" },
+    { kind: "thinking", text: "…" },
+  ], null);
+  const next = build(growing);
+  expect(next.rows).toEqual(buildRows(growing));
+  expect(next.structure).toBe(first.structure);
+  expect(next.rows[1]).toBe(initial.rows[1]);
 });

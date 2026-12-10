@@ -20,6 +20,24 @@ function event(kind: EngineEventPayload["kind"], data: unknown): EngineEventPayl
   };
 }
 
+it("publishes just the start and exit for a Codex command with streamed output", () => {
+  const command = "rg broken src";
+  const tool = { role: "tool", text: "shell", toolCallId: "codex-command-2" };
+  const payloads = [
+    { ...tool, args: { command } },
+    { ...tool, patch: true, partialResult: true, result: { aggregatedOutput: "error\n", status: "running" } },
+    { ...tool, patch: true, result: { aggregatedOutput: "error\n", status: "failed", exitCode: 2 } },
+  ];
+  const events = payloads.map((data, index) => normalizeEngineEvent({
+    ...event("message", data), engine: "codex", seq: index + 1,
+  }, {
+    ...context, occurredAt: new Date(Date.parse(context.occurredAt) + index * 1000).toISOString(),
+  }));
+  expect(events[0]).toMatchObject({ kind: "command-started", command, startedAt: context.occurredAt });
+  expect(events[1]).toBeNull();
+  expect(events[2]).toMatchObject({ kind: "command-finished", command, exitCode: 2, startedAt: context.occurredAt });
+});
+
 describe("normalizeEngineEvent permission projection", () => {
   it("reports structured permission requests without exposing the user-facing message", () => {
     const normalized = normalizeEngineEvent(

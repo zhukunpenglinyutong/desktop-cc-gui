@@ -321,6 +321,13 @@ struct ForkSessionArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ClaudeTaskArgs {
+    session_id: String,
+    task_id: String,
+    stop: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EngineSessionArgs {
     engine: String,
     session_id: String,
@@ -857,6 +864,10 @@ pub(super) async fn dispatch(
         "interrupt_session" => {
             let a: SessionIdArgs = parse_args(&raw)?;
             ser(crate::engine::interrupt_session(app.clone(), app.state(), a.session_id).await)
+        }
+        "control_claude_task" => {
+            let a: ClaudeTaskArgs = parse_args(&raw)?;
+            ser(crate::engine::control_claude_task(app.state(), a.session_id, a.task_id, a.stop).await)
         }
         // The remote UI runs the same orphan sweep over the runs it observes;
         // without this case every silent run there would stay "running".

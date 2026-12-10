@@ -1,3 +1,4 @@
+import { ChatSurfaceVisibleContext } from "./components/timeline-visibility";
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -99,16 +100,18 @@ describe("SessionTimeline keep-alive across tab switches", () => {
   let root: Root;
   const composerRef = { current: null };
 
-  function render(active: ActiveSession | null) {
+  function render(active: ActiveSession | null, chatVisible = true) {
     act(() =>
       root.render(
-        <ChatConversation
-          active={active}
-          engines={[]}
-          workspaces={[]}
-          startNewChat={vi.fn()}
-          composerInputRef={composerRef as never}
-        />,
+        <ChatSurfaceVisibleContext.Provider value={chatVisible}>
+          <ChatConversation
+            active={active}
+            engines={[]}
+            workspaces={[]}
+            startNewChat={vi.fn()}
+            composerInputRef={composerRef as never}
+          />
+        </ChatSurfaceVisibleContext.Provider>,
       ),
     );
   }
@@ -216,6 +219,30 @@ describe("SessionTimeline keep-alive across tab switches", () => {
       }));
     });
     expect(timelineLifecycle.unmounts).toEqual(["s-2", "s-3"]);
+  });
+
+  it("freezes the active timeline under another center surface without remounting", () => {
+    const [tab] = useChatStore.getState().openTabs;
+    const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    render(tab);
+    render(tab, false);
+    const renders = timelineLifecycle.renders["s-1"];
+
+    act(() => useChatStore.setState((s) => ({
+      bySession: {
+        ...s.bySession,
+        [key]: {
+          ...s.bySession[key],
+          messages: [...s.bySession[key].messages, { seq: 2, role: "assistant", text: "finished", ts: null }],
+        },
+      },
+    })));
+
+    expect(timelineLifecycle.renders["s-1"]).toBe(renders);
+    render(tab);
+    expect(container.querySelector('[data-testid="timeline-s-1"]')?.textContent).toBe("finished");
+    expect(timelineLifecycle.mounts).toEqual(["s-1"]);
+    expect(timelineLifecycle.unmounts).toEqual([]);
   });
 
   it("freezes hidden kept timelines during background streaming and catches up on reveal", () => {

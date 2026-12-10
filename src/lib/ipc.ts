@@ -99,7 +99,7 @@ export interface QuestionSpec {
   options: { label: string; description?: string; preview?: string }[];
 }
 
-export const AGENT_STATUS_ROLE = "__agent_status__";
+export { AGENT_STATUS_ROLE } from "./message-roles";
 
 export interface Message {
   seq: number;
@@ -1665,6 +1665,8 @@ export const ipc = {
     invoke<void>("close_idle_codebuddy", { sessionId }),
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
+  controlClaudeTask: (sessionId: string, taskId: string, stop: boolean) =>
+    invoke<{ output?: string } | null>("control_claude_task", { sessionId, taskId, stop }),
   /** Which of these run ids the host still runs: the orphan sweep asks
    *  before settling a run that has gone silent. */
   liveRuns: (runIds: string[]) => invoke<string[]>("live_runs", { runIds }),

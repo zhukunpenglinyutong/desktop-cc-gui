@@ -3,7 +3,7 @@
 
 use super::claude::ToolDenial;
 use super::codex_usage;
-use super::events::EngineEvent;
+use super::events::{EngineEvent, AGENT_STATUS_ROLE};
 #[cfg(test)]
 use super::grok;
 #[cfg(windows)]
@@ -216,6 +216,8 @@ pub(crate) struct TurnState {
     gen_ms: u64,
     /// Background tasks the CLI reported as still running.
     pending_background_tasks: usize,
+    /// Native tasks still active in this process, including across parked turns.
+    running_claude_tasks: HashSet<String>,
     /// `done` went out while a background task was still running and the CLI
     /// is kept alive: its self-started follow-up turn is still to come.
     awaiting_followup: bool,
@@ -237,6 +239,7 @@ impl TurnState {
             gen_explicit: false,
             gen_ms: 0,
             pending_background_tasks: 0,
+            running_claude_tasks: HashSet::new(),
             awaiting_followup: false,
         }
     }
@@ -488,10 +491,19 @@ impl TurnCore {
     fn dispatch(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
         // Terminal state is monotonic, even if a CLI or its usage tail emits
         // more data before exiting: no late retry/content/warn event may
-        // revive a settled run. The one exception is SessionId — a done that
+        // revive a settled run. Control replies and native task updates can
+        // outlive the visible turn without starting another one.
+        // SessionId is still allowed: a done that
         // raced the CLI's session announcement must still rekey/announce, or
         // the conversation strands under its provisional key.
-        if (state.saw_done || state.saw_error) && !matches!(event, EngineEvent::SessionId(_)) {
+        if (state.saw_done || state.saw_error)
+            && !matches!(
+                event,
+                EngineEvent::SessionId(_)
+                    | EngineEvent::TaskControlReply { .. }
+                    | EngineEvent::ClaudeTask { .. }
+            )
+        {
             return;
         }
         if matches!(event, EngineEvent::Done { .. } | EngineEvent::Error(_)) {
@@ -520,14 +532,10 @@ impl TurnCore {
         // Side record for the run-activity panel (pulled on demand, never
         // streamed): when the CLI last spoke and what the run is doing.
         super::activity::observe(&self.run_id, &self.engine_id, &event);
-        // The CLI's follow-up turn (after a background task) streams under a
-        // run the UI already settled: tell it to reopen the run first.
-        if state.awaiting_followup
-            && matches!(
-                event,
-                EngineEvent::Delta(_) | EngineEvent::Thinking(_) | EngineEvent::Message { .. }
-            )
-        {
+        // A parked CLI can report background status both before and after its
+        // visible turn settles. Reopen only when conversational output starts.
+        let starts_followup = matches!(event, EngineEvent::Delta(_) | EngineEvent::Thinking(_) | EngineEvent::Message { .. });
+        if state.awaiting_followup && starts_followup {
             state.awaiting_followup = false;
             self.registry.clear_awaiting_followup(&self.run_id);
             state.push(
@@ -633,6 +641,40 @@ impl TurnCore {
                     "message",
                     payload,
                 )
+            }
+            EngineEvent::ToolOutput { tool_call_id, output } => {
+                state.push(
+                    &self.sink,
+                    &self.run_id,
+                    &self.engine_id,
+                    "message",
+                    serde_json::json!({
+                        "role": "tool",
+                        "text": "shell",
+                        "toolCallId": tool_call_id,
+                        "patch": true,
+                        "partialResult": true,
+                        "result": { "aggregatedOutput": output, "status": "running" },
+                    }),
+                );
+            }
+            EngineEvent::ClaudeTask { id, status, mut details } => {
+                if status == "running" {
+                    state.running_claude_tasks.insert(id.clone());
+                } else {
+                    state.running_claude_tasks.remove(&id);
+                }
+                details.insert("id".into(), Value::String(id));
+                details.insert("status".into(), Value::String(status));
+                state.push(
+                    &self.sink,
+                    &self.run_id,
+                    &self.engine_id,
+                    "message",
+                    serde_json::json!({
+                        "role": AGENT_STATUS_ROLE, "text": "", "result": { "claudeTask": details },
+                    }),
+                );
             }
             EngineEvent::AttemptEnd { error } => state.attempt_error = error,
             EngineEvent::SessionId(id) => self.adopt_session_id(state, &id, true),
@@ -1064,6 +1106,10 @@ impl TurnCore {
                 // workspace-scoped snapshot on its next fetch.
                 crate::slash_commands::record_advertised(&self.run_id, commands);
             }
+            EngineEvent::TaskControlReply { request_id, result } => {
+                self.registry
+                    .resolve_pending_rpc_reply(&self.run_id, &request_id, result);
+            }
             EngineEvent::BackgroundTasks { pending } => {
                 state.pending_background_tasks = pending;
             }
@@ -1142,6 +1188,9 @@ impl Drop for RunContext {
     fn drop(&mut self) {
         // Also runs when the reader is aborted during interrupt or shutdown.
         super::activity::end(&self.core.run_id);
+        if self.core.engine_id == "claude" {
+            self.core.registry.settle_pending_rpc_replies(&self.core.run_id);
+        }
         if self.core.engine_id == "claude" && self.core.sink.is_chat() {
             if let Ok(mut senders) = self.core.registry.5.lock() {
                 senders.remove(&self.core.run_id);
@@ -1693,6 +1742,18 @@ pub(crate) async fn run_process_reader(
     if idle_exit.is_some() {
         drop(ctx);
         return;
+    }
+
+    // The visible turn may have settled while the CLI was still resident.
+    // Only confirmed exit ends tasks that never sent a terminal report.
+    if status.is_some() {
+        for id in std::mem::take(&mut state.running_claude_tasks) {
+            ctx.dispatch_event(&mut state, EngineEvent::ClaudeTask {
+                id,
+                status: "stopped".into(),
+                details: Default::default(),
+            });
+        }
     }
 
     for path in &ctx.cleanup_files {

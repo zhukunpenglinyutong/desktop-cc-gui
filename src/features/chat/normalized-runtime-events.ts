@@ -26,6 +26,7 @@ interface ToolMessageData {
   args?: unknown;
   result?: unknown;
   toolCallId?: unknown;
+  partialResult?: unknown;
 }
 
 interface ToolMessage {
@@ -342,6 +343,7 @@ function asToolMessage(value: unknown): ToolMessage | null {
   const data = value as ToolMessageData;
   if (
     data.role !== "tool" ||
+    data.partialResult === true ||
     typeof data.text !== "string" ||
     !data.text.trim()
   ) {

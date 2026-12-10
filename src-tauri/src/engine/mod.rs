@@ -1822,6 +1822,48 @@ pub async fn interrupt_session(
     crate::mcp_server::note_interrupted(&app, &session_id);
     interrupt_run(state, session_id).await
 }
+/// Send a typed request to the exact Claude process that reported this task.
+#[tauri::command]
+pub async fn control_claude_task(
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+    task_id: String,
+    stop: bool,
+) -> Result<Value, String> {
+    control_claude_task_in_registry(&state.processes, &session_id, &task_id, stop).await
+}
+
+async fn control_claude_task_in_registry(
+    registry: &ProcessRegistry,
+    session_id: &str,
+    task_id: &str,
+    stop: bool,
+) -> Result<Value, String> {
+    let entry = registry
+        .get(session_id)
+        .filter(|entry| activity::owns_claude_task(&entry.run_id, task_id))
+        .ok_or("The CLI task has ended")?;
+    let id = format!("ccgui-task-{}", uuid::Uuid::new_v4());
+    let response = registry.register_pending_rpc_reply(&entry.run_id, &id)?;
+    let subtype = if stop { "stop_task" } else { "get_task_output" };
+    let line = serde_json::json!({
+        "type": "control_request",
+        "request_id": id,
+        "request": { "subtype": subtype, "task_id": task_id },
+    })
+    .to_string();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        registry.write_line(&entry.run_id, line).await?;
+        response
+            .await
+            .map_err(|_| "The CLI stopped accepting task requests".to_string())?
+    })
+    .await
+    .unwrap_or_else(|_| Err("The CLI task did not respond".into()));
+    registry.remove_pending_rpc_reply(&entry.run_id, &id);
+    result
+}
+
 /// Which of `run_ids` the host still runs. The frontend's orphan sweep asks
 /// before settling a run that went silent: a long command or a question
 /// waiting on the user emits nothing, and silence alone is not a dead run.
@@ -3540,10 +3582,88 @@ mod retry_lifecycle_tests {
             .collect();
         assert_eq!(
             kinds,
-            ["delta", "done", "turn_resumed", "delta", "done"],
+            ["message", "message", "delta", "done", "message", "turn_resumed", "delta", "done"],
             "{events:?}"
         );
-        assert_eq!(events[3]["data"], "background task finished");
+        assert_eq!(events[4]["data"]["result"]["claudeTask"]["status"], "completed");
+        assert_eq!(events[6]["data"], "background task finished");
+    }
+
+    #[tokio::test]
+    async fn claude_stopped_resident_task_settles_without_a_turn_result() {
+        let events = replay_engine_output(
+            "claude",
+            Box::new(claude::ClaudeEngine::new()),
+            &[
+                claude_tasks_changed(&["bg1"]),
+                claude_text_delta("started"),
+                claude_result(),
+                serde_json::json!({"type":"system","subtype":"task_progress","task_id":"bg1","last_tool_name":"Bash"}),
+                serde_json::json!({"type":"control_response","response":{"request_id":"ccgui-task-stop","subtype":"success"}}),
+                serde_json::json!({"type":"system","subtype":"task_notification","task_id":"bg1","status":"stopped"}),
+                claude_tasks_changed(&[]),
+            ],
+        )
+        .await;
+        let kinds: Vec<_> = events.iter().map(|event| event["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["message", "delta", "done", "message", "message"], "{events:?}");
+        assert_eq!(events[3]["data"]["result"]["claudeTask"]["status"], "running");
+        assert_eq!(events[4]["data"]["result"]["claudeTask"], serde_json::json!({
+            "id": "bg1", "status": "stopped",
+        }));
+    }
+
+    #[tokio::test]
+    async fn claude_stop_reply_keeps_the_resident_process_eligible_for_followup() {
+        let emitter = Arc::new(CollectingEmitter::default());
+        let registry = Arc::new(ProcessRegistry::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(emitter.clone()),
+            registry: Arc::clone(&registry),
+            engine_id: "claude".into(),
+            run_id: "claude-task-control".into(),
+            db: None,
+            followup: Some(test_followup_prefs()),
+        };
+        let engine = claude::ClaudeEngine::new();
+        let mut state = TurnState::new(Some("claude-task-session".into()));
+        let mut feed = |frame: Value| {
+            let mut events = Vec::new();
+            engine.parse_line(&frame.to_string(), &mut events);
+            for event in events {
+                core.dispatch_event(&mut state, event);
+            }
+        };
+        feed(claude_tasks_changed(&["bg1", "bg2"]));
+        feed(claude_result());
+        assert!(activity::owns_claude_task(&core.run_id, "bg1"));
+        let mut reply = registry
+            .register_pending_rpc_reply(&core.run_id, "ccgui-task-stop")
+            .unwrap();
+        feed(serde_json::json!({"type":"control_response","response":{
+            "request_id":"ccgui-task-stop","subtype":"success","response":{}
+        }}));
+        feed(serde_json::json!({"type":"system","subtype":"task_notification","task_id":"bg1","status":"stopped"}));
+        feed(claude_tasks_changed(&["bg2"]));
+        assert!(reply.try_recv().expect("stop request was acknowledged").is_ok());
+        assert!(!activity::owns_claude_task(&core.run_id, "bg1"));
+        assert!(activity::owns_claude_task(&core.run_id, "bg2"));
+        let idle = registry.take_awaiting_followup("claude-task-session").unwrap();
+        assert_eq!(idle.run_id, core.run_id);
+
+        feed(serde_json::json!({"type":"system","subtype":"task_notification","task_id":"bg2","status":"completed"}));
+        feed(claude_tasks_changed(&[]));
+        feed(claude_text_delta("sibling finished"));
+        feed(claude_result());
+        core.sink.flush();
+        let events = emitter.0.lock().unwrap();
+        let resumed: Vec<_> = events.iter().enumerate()
+            .filter(|(_, event)| event["kind"] == "turn_resumed")
+            .map(|(index, _)| index).collect();
+        assert_eq!(resumed, [events.len() - 3], "{events:?}");
+        assert_eq!(events[resumed[0] + 1]["data"], "sibling finished");
+        assert_eq!(events.last().unwrap()["kind"], "done");
+        activity::end(&core.run_id);
     }
 
     /// Raw stream captured from the real CLI (`run_in_background` Bash,
@@ -3846,15 +3966,16 @@ mod retry_lifecycle_tests {
         panic!("parked computer-use run was not killed");
     }
 
-    /// The first turn settles at its own result even with a task pending, so
-    /// the UI is idle; a CLI that then dies without a follow-up adds nothing.
+    /// The first turn settles at its result while the task stays live. EOF
+    /// then stops only still-running native tasks without starting a turn.
     #[tokio::test]
     async fn claude_pending_background_task_still_settles_on_eof() {
         let events = replay_engine_output(
             "claude",
             Box::new(claude::ClaudeEngine::new()),
             &[
-                claude_tasks_changed(&["bg1"]),
+                claude_tasks_changed(&["bg1", "bg2"]),
+                serde_json::json!({"type":"system","subtype":"task_notification","task_id":"bg2","status":"completed"}),
                 claude_text_delta("started"),
                 claude_result(),
             ],
@@ -3864,7 +3985,12 @@ mod retry_lifecycle_tests {
             .iter()
             .map(|event| event["kind"].as_str().unwrap())
             .collect();
-        assert_eq!(kinds, ["delta", "done"], "{events:?}");
+        assert_eq!(kinds, ["message", "message", "message", "delta", "done", "message"], "{events:?}");
+        assert_eq!(events[0]["data"]["result"]["claudeTask"]["status"], "running");
+        assert_eq!(events[2]["data"]["result"]["claudeTask"]["status"], "completed");
+        assert_eq!(events[5]["data"]["result"]["claudeTask"], serde_json::json!({
+            "id": "bg1", "status": "stopped",
+        }));
     }
 
     /// No background task: the first result is the end of the turn, exactly

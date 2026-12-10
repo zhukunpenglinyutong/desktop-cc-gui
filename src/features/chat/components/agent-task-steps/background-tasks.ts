@@ -1,0 +1,173 @@
+import type { Message } from "@/lib/ipc";
+import { argText, factsOf, parseTimestampMs, runRowsOf, topLevelResultText } from "./history";
+import { agentState, claudeTaskReports, dispatchRefsFromArgs, isSubagentToolLabel, toolHead } from "./subagent-protocol";
+import {
+  commandArgument,
+  commandHead,
+  commandOutput,
+  commandTaskLabel,
+  commandTitle,
+  persistentCommand,
+  resultIndicatesFailure,
+  shortTaskTitle,
+  COMMAND_TOOLS,
+  SHELLS,
+} from "./shell-commands";
+import type { BackgroundTaskItem, BackgroundTaskState } from "./types";
+
+export function isBackgroundCommandTool(message: Message): boolean {
+  if (message.role !== "tool") return false;
+  if (isSubagentToolLabel(message.text) || dispatchRefsFromArgs(message.args).length > 0) return false;
+  const args = message.args && typeof message.args === "object" ? (message.args as Record<string, unknown>) : null;
+  if (args && (args.run_in_background === true || args.background === true || args.is_background === true || args.isDaemon === true || args.persistent === true)) {
+    return true;
+  }
+  const title = message.text.split("·")[0].trim();
+  const head = title.toLowerCase().replace(/-/g, "_");
+  const command = commandArgument(message.args) ?? (SHELLS.test(commandHead(title).name) ? title : undefined);
+  const executable = commandHead(title).name;
+  if (command && (SHELLS.test(executable) || COMMAND_TOOLS.test(head)) && persistentCommand(command)) return true;
+  return head === "background_task" || head === "bg_task" || head === "bash_background" || head === "start_background";
+}
+
+function backgroundTaskIdFromMessage(message: Message): string | undefined {
+  const args = message.args && typeof message.args === "object" ? (message.args as Record<string, unknown>) : null;
+  const fromArgs = args ? (argText(args.task_id) ?? argText(args.taskId) ?? argText(args.background_task_id)) : undefined;
+  if (fromArgs) return fromArgs;
+  if (message.result && typeof message.result === "object") {
+    const res = message.result as Record<string, unknown>;
+    const fromRes = argText(res.task_id) ?? argText(res.taskId) ?? argText(res.backgroundTaskId);
+    if (fromRes) return fromRes;
+    const details = res.details && typeof res.details === "object" ? (res.details as Record<string, unknown>) : null;
+    if (details) return argText(details.task_id) ?? argText(details.taskId) ?? argText(details.id);
+  }
+  if (typeof message.result === "string") {
+    const match = message.result.match(/(?:task[_\s-]?id|background[_\s-]?id|\bid)[:\s]+([a-z0-9_-]+)/i);
+    if (match?.[1]) return match[1];
+  }
+  return undefined;
+}
+
+function resultIndicatesBackgroundRunning(result: unknown): boolean {
+  const text = topLevelResultText(result)?.toLowerCase() ?? "";
+  if (!text) return false;
+  return (
+    text.includes("running in background") ||
+    text.includes("started in background") ||
+    text.includes("background task") ||
+    text.includes("command running")
+  );
+}
+
+/**
+ * Derive background tasks (e.g. `run_in_background` shell commands, daemons)
+ * across the loaded session, tracking lifecycle updates from TaskOutput / TaskStop.
+ */
+export function deriveBackgroundTasks(messages: Message[], streaming: boolean): BackgroundTaskItem[] {
+  const tasks: BackgroundTaskItem[] = [];
+  const byTaskId = new Map<string, BackgroundTaskItem>();
+  const { turnStart, tools } = runRowsOf(messages);
+  const reports = claudeTaskReports(messages);
+
+  for (const { row: message, index: i } of tools) {
+    const args = message.args && typeof message.args === "object" ? (message.args as Record<string, unknown>) : {};
+    const head = message.text.split("·")[0].trim().toLowerCase().replace(/-/g, "_");
+
+    // TaskStop / kill_shell settles a tracked background task.
+    if (head === "taskstop" || head === "task_stop" || head === "kill_shell" || head === "stop_background") {
+      const targetId = argText(args.task_id) ?? argText(args.taskId) ?? argText(args.shell_id) ?? argText(args.id);
+      if (targetId && byTaskId.has(targetId) && message.result != null && !resultIndicatesFailure(message.result)) {
+        const target = byTaskId.get(targetId)!;
+        target.state = "complete";
+        target.endedAtMs = parseTimestampMs(message.ts) ?? target.endedAtMs;
+      }
+      continue;
+    }
+
+    // TaskOutput can update state/output of a tracked background task.
+    if (head === "taskoutput" || head === "task_output" || head === "bash_output") {
+      const targetId = argText(args.task_id) ?? argText(args.taskId) ?? argText(args.bash_id) ?? argText(args.id);
+      if (targetId && byTaskId.has(targetId)) {
+        const target = byTaskId.get(targetId)!;
+        const { output, stderr } = commandOutput(message.result);
+        if (output !== undefined) target.output = output;
+        if (stderr !== undefined) target.stderr = stderr;
+        const resObj = message.result && typeof message.result === "object" ? (message.result as Record<string, unknown>) : null;
+        const explicitState = resObj ? agentState(resObj.status) : undefined;
+        if (resultIndicatesFailure(message.result, target.command)) {
+          target.state = "failed";
+          target.endedAtMs = parseTimestampMs(message.ts) ?? target.endedAtMs;
+        } else if (explicitState === "complete" || (!explicitState && message.result !== undefined && !resultIndicatesBackgroundRunning(message.result) && args.block !== false)) {
+          target.state = "complete";
+          target.endedAtMs = parseTimestampMs(message.ts) ?? target.endedAtMs;
+        }
+      }
+      continue;
+    }
+
+    const reportByCall = message.toolCallId ? reports.byToolCall.get(message.toolCallId) : undefined;
+    const reportedBackground = reportByCall && reportByCall.backgrounded !== false &&
+      (SHELLS.test(head) || COMMAND_TOOLS.test(head));
+    if (!(factsOf(message).backgroundCommand ??= isBackgroundCommandTool(message)) && !reportedBackground) continue;
+
+    const command = commandArgument(message.args)
+      ?? (SHELLS.test(commandHead(message.text).name) ? message.text : undefined);
+    const description = argText(args.description) ?? argText(args.title) ?? argText(args.toolSummary);
+    const title = command && commandTitle(command);
+    const label = title || (!command && description && shortTaskTitle(description));
+    const operation = command ? commandTaskLabel(command) : "runCommand";
+    const taskType = argText(args.task_type) ?? toolHead(message.text) ?? "background";
+    const isPersistent = Boolean(
+      args.isDaemon === true ||
+      args.persistent === true ||
+      (command && persistentCommand(command)),
+    );
+    const taskId = backgroundTaskIdFromMessage(message);
+    const report = (taskId ? reports.byId.get(taskId) : undefined) ?? reportByCall;
+    const startedAtMs = parseTimestampMs(message.ts);
+    const { output, stderr } = commandOutput(message.result);
+    const isCurrentTurn = i >= turnStart;
+
+    let state: BackgroundTaskState = "active";
+    if (resultIndicatesFailure(message.result, command)) {
+      state = "failed";
+    } else if (message.result != null) {
+      const result = typeof message.result === "object" ? message.result as Record<string, unknown> : {};
+      const reported = agentState(result.status);
+      state = reported ?? (resultIndicatesBackgroundRunning(message.result) ? "active" : "complete");
+    } else if (!isCurrentTurn || !streaming) {
+      state = "complete";
+    }
+    const endedAtMs = state === "active" ? undefined : parseTimestampMs(messages[i + 1]?.ts) ?? startedAtMs;
+
+    const item: BackgroundTaskItem = {
+      key: `bg:${message.seq}`,
+      taskId: taskId ?? report?.id,
+      nativeTaskId: report?.id,
+      toolCallId: message.toolCallId ?? undefined,
+      label: label || undefined,
+      operation,
+      ...(command ? { command } : {}),
+      taskType,
+      args: message.args,
+      state,
+      isPersistent,
+      ...(output ? { output } : {}),
+      ...(stderr ? { stderr } : {}),
+      startedAtMs,
+      endedAtMs,
+      seq: message.seq,
+    };
+    tasks.push(item);
+    if (taskId) byTaskId.set(taskId, item);
+    if (report) byTaskId.set(report.id, item);
+  }
+
+  for (const task of tasks) {
+    const report = task.nativeTaskId ? reports.byId.get(task.nativeTaskId) : undefined;
+    if (!report) continue;
+    task.state = report.state;
+    task.endedAtMs = report.endedAtMs;
+  }
+  return tasks;
+}
