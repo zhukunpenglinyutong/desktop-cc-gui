@@ -1,5 +1,11 @@
 # Chat streaming regression
 
+Open `/tests/browser/sidebar-loaded-sessions.html` for the session list's
+left-rail collapse control. Load another page of synthetic conversations,
+collapse them from the gutter button, confirm the workspace stays expanded
+and the list returns to its initial page, then load more again. No saved
+conversation or engine process is used.
+
 Open `/tests/browser/file-tree-features.html?reset=1` for the real file tree
 against a synthetic directory listing. Expand `a` once to reach
 `a/b/c` and show its file. The readout shows every

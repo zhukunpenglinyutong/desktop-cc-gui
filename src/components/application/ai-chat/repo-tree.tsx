@@ -4,6 +4,7 @@ import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
+import ChevronUp from "lucide-react/dist/esm/icons/chevron-up";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
 import GitBranch from "lucide-react/dist/esm/icons/git-branch";
@@ -909,6 +910,21 @@ function PagedThreadList({
   // 挂载，重开后重新挂载即从 page 0 开始；动画期间快速重开时在 render 中直接
   // 调整（React 推荐的 adjust-state-during-render 模式，effect 会先闪一帧旧页）。
   const [page, setPage] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
+  const collapseLoaded = () => {
+    restoreFocus.current = true;
+    setPage(0);
+  };
+  useLayoutEffect(() => {
+    if (page !== 0 || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    // The rail disappears with the extra rows. Keep keyboard users on the
+    // same list and bring its compact version back into the scroll viewport.
+    moreRef.current?.focus({ preventScroll: true });
+    listRef.current?.scrollIntoView({ block: "nearest", behavior: "instant" });
+  }, [page]);
   const [prevExpanded, setPrevExpanded] = useState(expanded);
   if (prevExpanded !== expanded) {
     setPrevExpanded(expanded);
@@ -965,7 +981,20 @@ function PagedThreadList({
     />
   );
   return (
-    <div className="relative flex w-full flex-col gap-0.5 pt-0.5">
+    <div ref={listRef} className="relative flex w-full flex-col gap-0.5 pt-0.5">
+      {page > 0 && (
+        <button
+          type="button"
+          aria-label={t("chat.collapseLoadedSessions")}
+          title={t("chat.collapseLoadedSessions")}
+          onClick={collapseLoaded}
+          className="absolute inset-y-0 left-0 z-10 w-7 cursor-pointer rounded-md text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
+        >
+          <span className="sticky top-1 flex h-7 w-full items-center justify-center">
+            <ChevronUp className="size-3" aria-hidden />
+          </span>
+        </button>
+      )}
       {filtering && shownThreads.length === 0 && threads.length > 0 ? (
         <span className="py-[5px] pr-2 pl-9 text-caption-1-medium text-text-tertiary">
           {t("chat.engineFilterNoMatch")}
@@ -980,6 +1009,7 @@ function PagedThreadList({
       )}
       {hiddenCount > 0 ? (
         <button
+          ref={moreRef}
           type="button"
           onClick={() => setPage((value) => value + 1)}
           className={pageButtonClasses}
@@ -990,7 +1020,7 @@ function PagedThreadList({
       {page > 0 ? (
         <button
           type="button"
-          onClick={() => setPage(0)}
+          onClick={collapseLoaded}
           className={pageButtonClasses}
         >
           {t("chat.showFewerSessions")}

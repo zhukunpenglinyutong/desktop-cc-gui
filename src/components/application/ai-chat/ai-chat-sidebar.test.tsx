@@ -187,6 +187,51 @@ it("收起会话列表时裁切高度而不做透明度淡出", async () => {
   // not see a faded copy of these rows.
   expect(namedThreadCount()).toBe(3);
 });
+
+it("left rail restores only its own initial page and Load more still works", async () => {
+  const onSelect = vi.fn();
+  const scrollIntoView = vi.fn();
+  const scrollDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+  Element.prototype.scrollIntoView = scrollIntoView;
+  const threads = (prefix: string) => Array.from({ length: 120 }, (_, index) => ({
+    id: `codex/${prefix}-${index}`, label: `${prefix}-${index}`, time: "1m",
+  }));
+  try {
+    await act(async () => root.render(<AiChatSidebar
+      repos={[
+        { id: "a", label: "a", defaultOpen: true, threadLimit: 5, threads: threads("A") },
+        { id: "b", label: "b", defaultOpen: true, threadLimit: 5, threads: threads("B") },
+      ]}
+      onThreadSelect={onSelect}
+    />));
+    const list = (label: string) => rowFor(label).parentElement!.parentElement!;
+    const more = (label: string) => [...list(label).querySelectorAll("button")]
+      .find((button) => button.textContent === "chat.showMoreSessions")!;
+    const rowCount = (label: string, prefix: string) => [...list(label).querySelectorAll("button")]
+      .filter((button) => new RegExp(`^${prefix}-\\d+$`).test(button.textContent ?? "")).length;
+    expect(node.querySelector('[aria-label="chat.collapseLoadedSessions"]')).toBeNull();
+    await act(async () => more("a").click());
+    await act(async () => more("b").click());
+    expect(rowCount("a", "A")).toBe(55);
+    expect(rowCount("b", "B")).toBe(55);
+    await act(async () => more("a").click());
+    expect(rowCount("a", "A")).toBe(120);
+    const rail = list("a").querySelector<HTMLButtonElement>('[aria-label="chat.collapseLoadedSessions"]')!;
+    rail.focus();
+    await act(async () => rail.click());
+    expect(rowCount("a", "A")).toBe(5);
+    expect(rowCount("b", "B")).toBe(55);
+    expect(rowFor("a").getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(more("a"));
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest", behavior: "instant" });
+    expect(onSelect).not.toHaveBeenCalled();
+    await act(async () => more("a").click());
+    expect(rowCount("a", "A")).toBe(55);
+  } finally {
+    if (scrollDescriptor) Object.defineProperty(Element.prototype, "scrollIntoView", scrollDescriptor);
+    else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  }
+});
 /** The session row whose label is inside it (the hover-action div wrapping
  *  the row button). */
 function threadRow(label: string): HTMLElement {

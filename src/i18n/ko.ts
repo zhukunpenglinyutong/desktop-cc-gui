@@ -492,6 +492,7 @@ export const ko: Messages = {
     refreshing: "새로고침 중…",
     showMoreSessions: "더 불러오기",
     showFewerSessions: "간략히 보기",
+    collapseLoadedSessions: "불러온 대화를 접고 처음 목록으로 돌아가기",
     metaDuration: "소요 시간 {{duration}}",
     metaModel: "모델 {{model}}",
     metaEffort: "추론 강도 {{effort}}",
