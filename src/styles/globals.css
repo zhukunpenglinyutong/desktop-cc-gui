@@ -141,6 +141,57 @@
 .composer-file-tag-close:hover {
   color: var(--color-text-primary);
 }
+.composer-image-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: min(240px, 100%);
+  padding: 2px 5px 2px 3px;
+  margin: 0 3px;
+  border: 1px solid var(--color-separator-border);
+  border-radius: 4px;
+  background: var(--color-background-tertiary-default);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  vertical-align: middle;
+  user-select: none;
+}
+.composer-image-tag-preview,
+.composer-image-tag-placeholder {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 24px;
+  border-radius: 2px;
+  object-fit: cover;
+}
+.composer-image-tag-placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--color-background-secondary-default);
+  color: var(--color-text-tertiary);
+  font-size: 9px;
+}
+.composer-image-tag-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-image-tag-close {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 2px;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+}
+.composer-image-tag-close:hover {
+  color: var(--color-text-primary);
+}
 
 /* Reset + base */
 html,

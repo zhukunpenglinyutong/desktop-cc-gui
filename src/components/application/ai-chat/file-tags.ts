@@ -44,6 +44,25 @@ export function findMentionTrigger(text: string, caret: number): MentionTrigger 
  */
 
 export const FILE_TAG_CLASS = "composer-file-tag";
+export const IMAGE_TAG_CLASS = "composer-image-tag";
+const IMAGE_TOKEN_RE = /\[\[ccgui-image:([^\]]+)\]\]/g;
+
+export function imageReferenceToken(path: string): string {
+  return `[[ccgui-image:${encodeURIComponent(path)}]]`;
+}
+
+export function imageReferences(text: string): string[] {
+  return [...text.matchAll(IMAGE_TOKEN_RE)].flatMap((match) => {
+    try { return [decodeURIComponent(match[1])]; } catch { return []; }
+  });
+}
+
+export function serializeImageReferences(text: string): string {
+  return text.replace(IMAGE_TOKEN_RE, (_token, encoded: string) => {
+    try { return `[Image: ${baseName(decodeURIComponent(encoded))}]`; }
+    catch { return "[Image]"; }
+  });
+}
 
 /**
  * Set on the editable while `insertTextAtCaret` is applying an editing
@@ -109,6 +128,10 @@ function flatten(root: Node): string {
       // Round-trip the original token so quoted (spaced) paths survive
       // chip → text → chip cycles intact.
       out += element.getAttribute("data-mention") ?? "";
+      return;
+    }
+    if (element.classList.contains(IMAGE_TAG_CLASS)) {
+      out += element.getAttribute("data-image-token") ?? "";
       return;
     }
     if (element.tagName === "BR") {
@@ -196,6 +219,10 @@ export function setCaretOffset(el: HTMLElement, target: number) {
       offset += (element.getAttribute("data-mention") ?? "").length;
       return;
     }
+    if (element.classList.contains(IMAGE_TAG_CLASS)) {
+      offset += (element.getAttribute("data-image-token") ?? "").length;
+      return;
+    }
     if (element.tagName === "BR") {
       offset += 1;
       return;
@@ -239,20 +266,79 @@ function chipHtml(path: string): string {
   );
 }
 
+function imageChipHtml(path: string, previewUrl?: string): string {
+  const name = baseName(path);
+  const token = escapeHtmlText(imageReferenceToken(path));
+  const preview = previewUrl
+    ? `<img class="composer-image-tag-preview" src="${escapeHtmlText(previewUrl)}" alt="${escapeHtmlText(name)}" draggable="false">`
+    : `<span class="composer-image-tag-placeholder" aria-hidden="true">IMG</span>`;
+  return `<span class="${IMAGE_TAG_CLASS}" contenteditable="false" data-image-path="${escapeHtmlText(path)}" data-image-token="${token}" title="${escapeHtmlText(name)}">${preview}<span class="composer-image-tag-name">${escapeHtmlText(name)}</span><span class="composer-image-tag-close" role="button" aria-label="${escapeHtmlText(i18n.t("common.close"))}">&times;</span></span>`;
+}
+
 /** Build the editable's innerHTML from plain text (mentions → chips). */
-export function htmlFromText(text: string): string {
+export function htmlFromText(text: string, imagePreviews: Record<string, { url: string }> = {}): string {
   const parts: string[] = [];
   let lastIndex = 0;
+  IMAGE_TOKEN_RE.lastIndex = 0;
   MENTION_RE.lastIndex = 0;
+  const tokens: Array<{ index: number; value: string; kind: "image" | "file"; path: string }> = [];
   let match: RegExpExecArray | null;
+  while ((match = IMAGE_TOKEN_RE.exec(text)) !== null) {
+    try { tokens.push({ index: match.index, value: match[0], kind: "image", path: decodeURIComponent(match[1]) }); }
+    catch { /* malformed internal markers remain plain text */ }
+  }
   while ((match = MENTION_RE.exec(text)) !== null) {
-    const before = text.slice(lastIndex, match.index);
-    parts.push(escapeHtmlText(before).replace(/\n/g, "<br>"));
-    parts.push(chipHtml(match[1] ?? match[2]));
-    lastIndex = match.index + match[0].length;
+    tokens.push({ index: match.index, value: match[0], kind: "file", path: match[1] ?? match[2] });
+  }
+  tokens.sort((a, b) => a.index - b.index);
+  for (const token of tokens) {
+    if (token.index < lastIndex) continue;
+    parts.push(escapeHtmlText(text.slice(lastIndex, token.index)).replace(/\n/g, "<br>"));
+    parts.push(token.kind === "image"
+      ? imageChipHtml(token.path, imagePreviews[token.path]?.url)
+      : chipHtml(token.path));
+    lastIndex = token.index + token.value.length;
   }
   parts.push(escapeHtmlText(text.slice(lastIndex)).replace(/\n/g, "<br>"));
   return parts.join("");
+}
+
+export function refreshImageTagPreviews(el: HTMLElement, imagePreviews: Record<string, { url: string }>) {
+  el.querySelectorAll<HTMLElement>(`.${IMAGE_TAG_CLASS}`).forEach((tag) => {
+    const path = tag.dataset.imagePath;
+    const preview = path ? imagePreviews[path] : undefined;
+    if (!preview || tag.querySelector("img")?.src === preview.url) return;
+    const img = document.createElement("img");
+    img.className = "composer-image-tag-preview";
+    img.src = preview.url;
+    img.alt = tag.title;
+    img.draggable = false;
+    const placeholder = tag.querySelector(".composer-image-tag-placeholder");
+    if (placeholder) placeholder.replaceWith(img);
+    else tag.querySelector("img")?.replaceWith(img);
+  });
+}
+
+export function insertImageTagsAtRange(el: HTMLElement, range: Range, paths: string[], imagePreviews: Record<string, { url: string }> = {}): boolean {
+  if (!paths.length || !el.contains(range.startContainer)) return false;
+  const selection = window.getSelection();
+  const fragment = document.createDocumentFragment();
+  for (const path of paths) {
+    const template = document.createElement("template");
+    template.innerHTML = sanitizeEditableHtml(imageChipHtml(path, imagePreviews[path]?.url));
+    fragment.appendChild(template.content);
+  }
+  range.deleteContents();
+  const last = fragment.lastChild;
+  range.insertNode(fragment);
+  if (last) {
+    const after = document.createRange();
+    after.setStartAfter(last);
+    after.collapse(true);
+    selection?.removeAllRanges();
+    selection?.addRange(after);
+  }
+  return true;
 }
 
 /**
@@ -271,7 +357,7 @@ export function sanitizeEditableHtml(html: string): string {
  * the caret. No-op when no text node contains a full mention token (so
  * typing `@` or a partial path never rebuilds the DOM).
  */
-export function renderFileTags(el: HTMLElement): void {
+export function renderFileTags(el: HTMLElement, imagePreviews: Record<string, { url: string }> = {}): void {
   let hasUnrendered = false;
   const walk = (node: Node) => {
     if (hasUnrendered) return;
@@ -292,7 +378,7 @@ export function renderFileTags(el: HTMLElement): void {
 
   const caret = getCaretOffset(el);
   const text = extractText(el);
-  el.innerHTML = sanitizeEditableHtml(htmlFromText(text));
+  el.innerHTML = sanitizeEditableHtml(htmlFromText(text, imagePreviews));
   if (caret >= 0) setCaretOffset(el, caret);
 }
 

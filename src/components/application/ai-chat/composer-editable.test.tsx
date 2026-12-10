@@ -283,6 +283,35 @@ describe("ComposerEditable 粘贴文件", () => {
     expect(clipboardFileSnapshot).not.toHaveBeenCalled();
   });
 
+  it("异步粘贴后在原光标处插入可移除的图片标签", async () => {
+    const path = "/tmp/shot.png";
+    props.onPasteImages = vi.fn(async () => [path]);
+    props.onRemoveImage = vi.fn();
+    await act(async () => root.render(<ComposerEditable {...props} />));
+    const text = editable.firstChild!;
+    const range = document.createRange();
+    range.setStart(text, 2);
+    range.collapse(true);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    const png = new File(["x"], "shot.png", { type: "image/png" });
+    await paste({ items: [{ kind: "file", type: "image/png", file: png }] });
+
+    expect(props.onPasteImages).toHaveBeenCalledWith([png]);
+    const tag = editable.querySelector<HTMLElement>(".composer-image-tag")!;
+    expect(tag.dataset.imagePath).toBe(path);
+    expect(editable.textContent).toContain("中文");
+    expect(props.emitChange).toHaveBeenCalled();
+    const close = tag.querySelector(".composer-image-tag-close")!;
+    await act(async () => {
+      close.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(props.onRemoveImage).toHaveBeenCalledWith(path);
+    expect(editable.querySelector(".composer-image-tag")).toBeNull();
+  });
+
   it("普通文本仍作为纯文本插入", async () => {
     await paste({ text: "hello" });
     expect(editable.textContent).toBe("中文😀hello");

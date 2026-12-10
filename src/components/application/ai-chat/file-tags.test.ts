@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import {
   COMPOSER_INSERTING_ATTR,
   FILE_TAG_CLASS,
+  extractText,
+  getCaretOffset,
+  imageReferenceToken,
+  insertImageTagsAtRange,
   insertTextAtCaret,
+  serializeImageReferences,
   mentionToken,
   renderFileTags,
 } from "./file-tags";
@@ -37,6 +42,27 @@ describe("renderFileTags", () => {
     expect(chip?.getAttribute("data-file-path")).toBe(
       "/S:/AIWorker/desktop-cc-gui/tests",
     );
+  });
+});
+
+describe("inline image tags", () => {
+  it("inserts at the saved caret, round-trips through draft text, and leaves the caret after the image", () => {
+    const el = document.createElement("div");
+    el.contentEditable = "true";
+    document.body.appendChild(el);
+    const text = document.createTextNode("hello world");
+    el.append(text);
+    const range = document.createRange();
+    range.setStart(text, 5);
+    range.collapse(true);
+    const path = "/tmp/photo one.png";
+
+    expect(insertImageTagsAtRange(el, range, [path])).toBe(true);
+    expect(el.querySelector(".composer-image-tag-preview")).toBeNull();
+    expect(extractText(el)).toBe(`hello${imageReferenceToken(path)} world`);
+    expect(getCaretOffset(el)).toBe(5 + imageReferenceToken(path).length);
+    expect(serializeImageReferences(extractText(el))).toBe("hello[Image: photo one.png] world");
+    el.remove();
   });
 });
 

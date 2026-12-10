@@ -12,6 +12,7 @@ import type { ActiveSession, QueuedMessage, QueueMoveDirection } from "../store"
 import { useChatStore } from "../store";
 import { ImageLightbox } from "@/components/base/image-lightbox";
 import { imageMetaText } from "@/utils/image-meta";
+import { imageReferences } from "@/components/application/ai-chat/file-tags";
 import type { AttachmentPreview } from "./use-composer-images";
 import { RunStatusStrip } from "./RunStatusStrip";
 import { QuestionDock, usePendingQuestion } from "./QuestionDock";
@@ -160,6 +161,9 @@ function FooterComposer({
   permissionMenu,
   supportsImages,
   onPasteImages,
+  imagePreviews,
+  onRemoveImage,
+  imageScopeKey,
   onPastePaths,
 }: {
   active: ActiveSession | null;
@@ -176,7 +180,10 @@ function FooterComposer({
   cliMenu: ReactNode;
   permissionMenu: ReactNode;
   supportsImages: boolean;
-  onPasteImages: (files: File[]) => void;
+  onPasteImages: (files: File[]) => Promise<string[]> | string[] | void;
+  imagePreviews: Record<string, AttachmentPreview>;
+  onRemoveImage: (path: string) => void;
+  imageScopeKey: string;
   onPastePaths?: (paths: string[]) => void;
 }) {
   const wide = useChatStore((s) => s.wideLayout);
@@ -209,6 +216,9 @@ function FooterComposer({
       cliMenu={<>{cliMenu}<ComposerSlotExtras slot="cliMenu" /></>}
       permissionMenu={<>{permissionMenu}<ComposerSlotExtras slot="permissionMenu" /></>}
       onPasteImages={supportsImages ? onPasteImages : undefined}
+      imagePreviews={imagePreviews}
+      imageScopeKey={imageScopeKey}
+      onRemoveImage={onRemoveImage}
       onPastePaths={onPastePaths}
       workspacePath={active?.workspacePath}
       engine={active?.engine}
@@ -545,7 +555,7 @@ export function ConversationFooter({
   cliMenu: ReactNode;
   permissionMenu: ReactNode;
   supportsImages: boolean;
-  onPasteImages: (files: File[]) => void;
+  onPasteImages: (files: File[]) => Promise<string[]> | string[] | void;
   /** Files pasted from the OS clipboard, resolved to absolute paths by the
    *  native clipboard read; absent = no active session, pasted files ignored. */
   onPastePaths?: (paths: string[]) => void;
@@ -606,7 +616,7 @@ export function ConversationFooter({
         <ErrorBanner message={imageError} onDismiss={onDismissImageError} />
         <ErrorBanner message={branchError} onDismiss={onDismissBranchError} />
         <AttachmentChips
-          images={images}
+          images={images.filter((path) => !imageReferences(draft).includes(path))}
           previews={previews}
           onRemoveImage={onRemoveImage}
           onZoomImage={setZoomImage}
@@ -633,6 +643,9 @@ export function ConversationFooter({
             permissionMenu={permissionMenu}
             supportsImages={supportsImages}
             onPasteImages={onPasteImages}
+            imagePreviews={previews}
+            onRemoveImage={onRemoveImage}
+            imageScopeKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : ""}
             onPastePaths={onPastePaths}
           />
         )}

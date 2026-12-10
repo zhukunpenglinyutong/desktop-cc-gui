@@ -8,6 +8,8 @@ import { useTranslation } from "react-i18next";
 import {
   COMPOSER_INSERTING_ATTR,
   extractText,
+  IMAGE_TAG_CLASS,
+  insertImageTagsAtRange,
   insertTextAtCaret,
 } from "@/components/application/ai-chat/file-tags";
 import { readClipboardFiles } from "@/components/application/ai-chat/clipboard-files";
@@ -52,6 +54,10 @@ export function ComposerEditable({
   disabled,
   onSubmit,
   onPasteImages,
+  imagePreviews,
+  imageScopeKey,
+  isImageScopeCurrent,
+  onRemoveImage,
   onPastePaths,
   manualHeightPx,
   placeholder,
@@ -86,7 +92,11 @@ export function ComposerEditable({
   updateTriggers: () => void;
   disabled: boolean;
   onSubmit?: (value: string) => void;
-  onPasteImages?: (files: File[]) => void;
+  onPasteImages?: (files: File[]) => Promise<string[]> | string[] | void;
+  imagePreviews?: Record<string, { url: string }>;
+  imageScopeKey?: string;
+  isImageScopeCurrent?: (scopeKey?: string) => boolean;
+  onRemoveImage?: (path: string) => void;
   /** Clipboard files with a resolvable path: routed exactly like a drop
    *  (images become attachments, other files `@path` mentions at the caret).
    *  Absent = no active session: pasted files stay ignored. */
@@ -160,6 +170,18 @@ export function ComposerEditable({
         syncTags();
         updateTriggers();
       }}
+      onClick={(event) => {
+        const close = (event.target as HTMLElement).closest(`.${IMAGE_TAG_CLASS}-close`);
+        const tag = close?.closest(`.${IMAGE_TAG_CLASS}`) as HTMLElement | null;
+        const path = tag?.dataset.imagePath;
+        if (!tag || !path || !onRemoveImage) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onRemoveImage(path);
+        tag.remove();
+        emitChange();
+        syncTags();
+      }}
       onKeyDown={(event) => {
         // Leave active composition to the IME. WebKit can report the final
         // candidate-confirming Enter after compositionend; keyCode 229 still
@@ -213,6 +235,30 @@ export function ComposerEditable({
           event.clipboardData,
         );
         const text = event.clipboardData?.getData("text/plain") ?? "";
+        const el = editableRef.current;
+        const selection = window.getSelection();
+        const insertionRange = el && selection?.rangeCount && el.contains(selection.getRangeAt(0).startContainer)
+          ? selection.getRangeAt(0).cloneRange()
+          : null;
+        const insertPastedImages = (files: File[]) => {
+          if (!files.length || !onPasteImages) return;
+          let result: Promise<string[]> | string[] | void;
+          try {
+            result = onPasteImages(files);
+          } catch {
+            return;
+          }
+          void Promise.resolve(result).then((paths) => {
+            const current = editableRef.current;
+            if (!current || !insertionRange || !paths?.length) return;
+            if (isImageScopeCurrent && !isImageScopeCurrent(imageScopeKey)) return;
+            if (insertImageTagsAtRange(current, insertionRange, paths, imagePreviews)) {
+              emitChange();
+              syncTags();
+              updateTriggers();
+            }
+          });
+        };
         // Files copied in the OS: image bytes keep the data-URL pipeline (a
         // screenshot has no path), every other file resolves to a path and is
         // routed like a drop — attachment for images, `@path` otherwise.
@@ -220,10 +266,10 @@ export function ComposerEditable({
           event.preventDefault();
           if (otherFiles.length > 0 || uriPaths.length > 0) {
             routePastedFiles(uriPaths, () => {
-              if (imageFiles.length > 0) onPasteImages?.(imageFiles);
+              insertPastedImages(imageFiles);
             });
           } else {
-            onPasteImages?.(imageFiles);
+            insertPastedImages(imageFiles);
           }
           return;
         }
@@ -237,7 +283,6 @@ export function ComposerEditable({
         // Plain text only: clipboard HTML must not leak markup (spans,
         // styles) into the editable — chips are the only allowed markup.
         event.preventDefault();
-        const el = editableRef.current;
         if (!el) return;
         insertTextAtCaret(el, text);
         emitChange();

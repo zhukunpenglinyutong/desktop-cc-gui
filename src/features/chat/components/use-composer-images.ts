@@ -44,7 +44,7 @@ export interface ComposerImages {
   imageError: string | null;
   removeImage: (path: string) => void;
   clearImages: () => void;
-  pasteImages: (files: File[]) => void;
+  pasteImages: (files: File[]) => Promise<string[]>;
   importImageFiles: (paths: string[], supported: boolean) => void;
   dismissImageError: () => void;
 }
@@ -160,36 +160,55 @@ export function useComposerImages(sessionKey: string): ComposerImages {
   }, [update]);
 
   const pasteImages = useCallback(
-    (files: File[]) => {
+    async (files: File[]) => {
       const since = keySeq;
       update((current) => (current.error === null ? current : { ...current, error: null }));
-      for (const file of files) {
+      const saved = await Promise.all(files.map((file) => new Promise<string | null>((resolve) => {
         const ext = file.type.split("/")[1]?.toLowerCase() ?? "png";
-        if (!IMAGE_EXTENSIONS.includes(ext)) continue;
+        if (!IMAGE_EXTENSIONS.includes(ext)) {
+          resolve(null);
+          return;
+        }
         const name = file.name || `pasted-image.${ext}`;
         const reader = new FileReader();
         reader.onload = () => {
           const dataUrl = typeof reader.result === "string" ? reader.result : "";
           const base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
-          if (!base64) return;
+          if (!base64) {
+            resolve(null);
+            return;
+          }
           ipc
             .savePastedImage(base64, ext)
             .then((path) => {
               update((current) => withImages(current, [path]), since);
               loadPreview(path, name, since);
+              resolve(path);
             })
-            .catch((err) =>
+            .catch((err) => {
               update(
                 (current) => ({
                   ...current,
                   error: t("chat.imagePasteFailed", { message: String(err) }),
                 }),
                 since,
-              ),
-            );
+              );
+              resolve(null);
+            });
+        };
+        reader.onerror = () => {
+          update(
+            (current) => ({
+              ...current,
+              error: t("chat.imagePasteFailed", { message: String(reader.error ?? "read failed") }),
+            }),
+            since,
+          );
+          resolve(null);
         };
         reader.readAsDataURL(file);
-      }
+      })));
+      return saved.filter((path): path is string => path !== null);
     },
     [keySeq, t, update, loadPreview],
   );

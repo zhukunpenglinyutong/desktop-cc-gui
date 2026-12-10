@@ -44,6 +44,7 @@ import {
   extractText,
   htmlFromText,
   renderFileTags,
+  refreshImageTagPreviews,
   sanitizeEditableHtml,
   setCaretOffset,
 } from "@/components/application/ai-chat/file-tags";
@@ -114,7 +115,11 @@ export interface ComposerProps {
   /** The field itself, for focus management and mention insertion. */
   inputRef?: MutableRefObject<ComposerInputHandle | null>;
   /** Clipboard images pasted into the field; absent = paste stays text-only. */
-  onPasteImages?: (files: File[]) => void;
+  onPasteImages?: (files: File[]) => Promise<string[]> | string[] | void;
+  imagePreviews?: Record<string, { url: string }>;
+  imageScopeKey?: string;
+  isImageScopeCurrent?: (scopeKey?: string) => boolean;
+  onRemoveImage?: (path: string) => void;
   /** Clipboard files resolved to paths (native clipboard read): routed like
    *  a drop. Absent = pasted files stay ignored. */
   onPastePaths?: (paths: string[]) => void;
@@ -144,12 +149,22 @@ export function Composer({
   permissionMenu,
   inputRef,
   onPasteImages,
+  imagePreviews,
+  imageScopeKey,
+  isImageScopeCurrent,
+  onRemoveImage,
   onPastePaths,
   workspacePath,
   engine,
   placeholder,
 }: ComposerProps = {}) {
   const editableRef = useRef<HTMLDivElement>(null);
+  const imageScopeRef = useRef(imageScopeKey);
+  imageScopeRef.current = imageScopeKey;
+  const checkImageScope = useCallback(
+    (scopeKey?: string) => imageScopeRef.current === scopeKey,
+    [],
+  );
   // Track active IME composition synchronously; ComposerEditable also checks
   // keyCode 229 for WebKit's candidate-confirming Enter after compositionend.
   const isComposingRef = useRef(false);
@@ -178,8 +193,8 @@ export function Composer({
 
   const syncTags = useCallback(() => {
     const el = editableRef.current;
-    if (el && !isComposingRef.current) renderFileTags(el);
-  }, []);
+    if (el && !isComposingRef.current) renderFileTags(el, imagePreviews);
+  }, [imagePreviews]);
 
   // `@` mention / `/` slash / `#` bot / `!` prompt pickers: trigger
   // tracking, priority arbitration, and select actions live in
@@ -220,9 +235,9 @@ export function Composer({
   const replaceEditableText = useCallback((text: string) => {
     const el = editableRef.current;
     if (!el) return;
-    el.innerHTML = sanitizeEditableHtml(htmlFromText(text));
+    el.innerHTML = sanitizeEditableHtml(htmlFromText(text, imagePreviews));
     setCaretOffset(el, text.length);
-  }, []);
+  }, [imagePreviews]);
 
   // Replace the field's content and emit upward (history recall, Tab accept).
   const setEditableText = useCallback(
@@ -258,6 +273,11 @@ export function Composer({
     lastEmittedRef.current = v;
     replaceEditableText(v);
   }, [value, replaceEditableText]);
+
+  useEffect(() => {
+    const el = editableRef.current;
+    if (el && imagePreviews) refreshImageTagPreviews(el, imagePreviews);
+  }, [imagePreviews]);
 
   // Expose the field handle (focus + mention insertion from the file tree).
   useComposerInputHandle({
@@ -339,6 +359,10 @@ export function Composer({
           disabled={disabled}
           onSubmit={onSubmit}
           onPasteImages={onPasteImages}
+          imagePreviews={imagePreviews}
+          imageScopeKey={imageScopeKey}
+          isImageScopeCurrent={isImageScopeCurrent ?? checkImageScope}
+          onRemoveImage={onRemoveImage}
           onPastePaths={onPastePaths}
           manualHeightPx={manualHeightPx}
           placeholder={placeholder}

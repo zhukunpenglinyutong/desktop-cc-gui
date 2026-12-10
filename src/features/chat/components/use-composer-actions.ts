@@ -2,7 +2,7 @@ import { useCallback, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
-import { mentionToken } from "@/components/application/ai-chat/file-tags";
+import { imageReferences, mentionToken, serializeImageReferences } from "@/components/application/ai-chat/file-tags";
 import { pickFiles } from "@/lib/platform";
 import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
 import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
@@ -62,12 +62,15 @@ export function useComposerActions({
   const submit = useCallback(
     (value: string) => {
       if (!active || (!value.trim() && images.length === 0)) return;
+      const refs = imageReferences(value).filter((path) => images.includes(path));
+      const orderedImages = [...new Set([...refs, ...images.filter((path) => !refs.includes(path))])];
+      const prompt = serializeImageReferences(value);
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
       const appCommand =
-        images.length === 0
-          ? parseAppCommand(value, active.workspacePath)
+        orderedImages.length === 0
+          ? parseAppCommand(prompt, active.workspacePath)
           : null;
       if (appCommand?.command === "cua") {
         // A web-access client cannot drive this machine at all; say so even
@@ -87,27 +90,27 @@ export function useComposerActions({
           setSessionError(sessionKey, t(refusal));
           return;
         }
-        recordPrompt(value);
+        recordPrompt(prompt);
         setDraft(sessionKey, "");
         clearImages();
         // The task rides the queue with its flag, so a drained turn still
         // drives the machine instead of silently running text-only.
         if (streaming) {
-          queueMessage(appCommand.arg, images, { computerUse: true }, active);
+          queueMessage(appCommand.arg, orderedImages, { computerUse: true }, active);
           return;
         }
-        void send(appCommand.arg, images, { computerUse: true }, active);
+        void send(appCommand.arg, orderedImages, { computerUse: true }, active);
         return;
       }
       if (appCommand?.command === "new") {
         startNewChat(active.workspacePath, undefined, () => {
-          recordPrompt(value);
+          recordPrompt(prompt);
           setDraft(sessionKey, "");
           clearImages();
         });
         return;
       }
-      recordPrompt(value);
+      recordPrompt(prompt);
       setDraft(sessionKey, "");
       clearImages();
       // App commands are handled locally; catalog commands take precedence.
@@ -122,10 +125,10 @@ export function useComposerActions({
       // A turn is in flight: park the message in the session's queue; the
       // store drains it FIFO when the turn ends.
       if (streaming) {
-        queueMessage(value, images, undefined, active);
+        queueMessage(prompt, orderedImages, undefined, active);
         return;
       }
-      void send(value, images, undefined, active);
+      void send(prompt, orderedImages, undefined, active);
     },
     [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
   );
