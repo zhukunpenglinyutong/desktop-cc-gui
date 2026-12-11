@@ -1304,17 +1304,6 @@ async fn send_reserved(
             } else {
                 db.granted_roots().unwrap_or_default()
             };
-            // Codex persists every `view_image` result as an inline data URL,
-            // and its token estimate charges a fixed 7 KB per image instead of
-            // the megabytes actually uploaded. Long image-edit sessions
-            // therefore hit provider request-body limits long before Codex
-            // considers compaction. This call is already on a blocking worker
-            // and never fails the send when the rollout cannot be rewritten.
-            if engine_for_launch == "codex" {
-                crate::history::codex_image_budget::limit_rollout_blocking(
-                    session_id.as_deref(),
-                );
-            }
             let launch = prepare_launch(
                 &engine_for_launch,
                 &workspace_for_launch,
@@ -1338,6 +1327,20 @@ async fn send_reserved(
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
+    // Only touch the rollout after launch validation has accepted this send:
+    // a disabled engine, WSL run, or filtered/unknown session id must leave
+    // Codex history untouched.
+    if let Some(session_id) = rollout_budget_session(
+        &engine,
+        wsl_tp.is_none(),
+        launch.req.session_id.as_deref(),
+    ) {
+        let session_id = session_id.to_string();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            crate::history::codex_image_budget::limit_rollout_blocking(Some(&session_id));
+        })
+        .await;
+    }
     if wsl_tp.is_none() && matches!(engine.as_str(), "pi" | "omp") {
         // 只向登录 shell 查询当前引擎配置中的变量：PI 用 $VAR，OMP 用裸名字。
         // 只注入这次子进程；WSL 不带本机 env，跳过。
@@ -1690,6 +1693,17 @@ async fn send_reserved(
         run_id,
         session_id: launch.built.preassigned_session_id,
     })
+}
+
+fn rollout_budget_session<'a>(
+    engine: &str,
+    local: bool,
+    session_id: Option<&'a str>,
+) -> Option<&'a str> {
+    (engine == "codex" && local)
+        .then_some(session_id)
+        .flatten()
+        .filter(|id| !id.trim().is_empty())
 }
 
 /// Virtual run path for engines that drive their own transport
@@ -3307,6 +3321,16 @@ mod retry_lifecycle_tests {
             allowed_tools: None,
             computer_use: false,
         }
+    }
+
+    #[test]
+    fn rollout_budget_targets_only_a_local_codex_session() {
+        let id = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        assert_eq!(rollout_budget_session("codex", true, Some(id)), Some(id));
+        assert_eq!(rollout_budget_session("codex", false, Some(id)), None);
+        assert_eq!(rollout_budget_session("claude", true, Some(id)), None);
+        assert_eq!(rollout_budget_session("codex", true, None), None);
+        assert_eq!(rollout_budget_session("codex", true, Some("  ")), None);
     }
 
     /// Done with a background task pending settles the turn but parks the run

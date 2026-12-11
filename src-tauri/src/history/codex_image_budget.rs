@@ -20,19 +20,22 @@
 
 use base64::Engine as _;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
-const MAX_REQUEST_IMAGE_CHARS: usize = 20 * 1024 * 1024;
+// Leave headroom for prompt text, tool metadata and JSON framing inside a
+// provider's request-body limit; 20 MiB of image payload alone can still 413.
+const MAX_REQUEST_IMAGE_CHARS: usize = 16 * 1024 * 1024;
 const RETAINED_IMAGE_CHARS: usize = 8 * 1024 * 1024;
 const RETAINED_IMAGE_COUNT: usize = 6;
 const STALE_MAX_EDGE: u32 = 896;
 const STALE_JPEG_QUALITY: u8 = 80;
 const STALE_JPEG_TARGET_BYTES: usize = 256 * 1024;
+const MAX_PENDING_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ScanStamp {
@@ -190,15 +193,19 @@ fn scan_rollout(path: &Path) -> Result<RolloutScan, String> {
         if read == 0 {
             break;
         }
+        let line_start = offset;
         offset = offset.saturating_add(read as u64);
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
         if text.contains("compacted") {
-            if let Ok(value) = serde_json::from_str::<Value>(text) {
+            if let Ok(mut value) = serde_json::from_str::<Value>(text) {
                 if is_compaction(&value) {
                     sizes.clear();
-                    active_start = offset;
+                    // The summary's replacement_history is replayed by Codex;
+                    // count and rewrite images in the compaction line too.
+                    active_start = line_start;
+                    visit_image_urls(&mut value, &mut |url| sizes.push(url.len()));
                     continue;
                 }
             }
@@ -279,8 +286,9 @@ fn compress_data_url(raw: &str, budget: ImageBudget) -> Option<String> {
     // Already one of our bounded JPEGs: re-encoding it can only lose quality
     // and may even grow the file. Leave it byte-for-byte alone.
     if mime.eq_ignore_ascii_case("image/jpeg")
-        && image.width() <= STALE_MAX_EDGE
-        && image.height() <= STALE_MAX_EDGE
+        && image.width() <= budget.max_edge
+        && image.height() <= budget.max_edge
+        && decoded.len() <= STALE_JPEG_TARGET_BYTES
     {
         return None;
     }
@@ -333,14 +341,103 @@ struct OriginalImage {
 }
 
 struct RewriteOutcome {
-    modifications: Vec<LineChange>,
-    originals: Vec<OriginalImage>,
+    compressed: usize,
+    backup_path: Option<PathBuf>,
+}
+
+struct OriginalBackupWriter {
+    source: PathBuf,
+    file: Option<File>,
+    path: Option<PathBuf>,
+}
+
+impl OriginalBackupWriter {
+    fn new(source: &Path) -> Self {
+        Self {
+            source: source.to_path_buf(),
+            file: None,
+            path: None,
+        }
+    }
+
+    fn append(&mut self, originals: &[OriginalImage]) -> Result<(), String> {
+        if originals.is_empty() {
+            return Ok(());
+        }
+        if self.file.is_none() {
+            let path = originals_backup_path(&self.source)?;
+            let file = super::edit::create_private_backup_file(&path)?;
+            self.file = Some(file);
+            self.path = Some(path);
+        }
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| "image backup file is unavailable".to_string())?;
+        for original in originals {
+            serde_json::to_writer(
+                &mut *file,
+                &serde_json::json!({
+                    "source": self.source.file_name().map(|name| name.to_string_lossy()).unwrap_or_default(),
+                    "line": original.line,
+                    "url": original.url,
+                }),
+            )
+            .map_err(|error| format!("encode image original backup: {error}"))?;
+            file.write_all(b"\n")
+                .map_err(|error| format!("write image original backup: {error}"))?;
+        }
+        file.sync_all()
+            .map_err(|error| format!("flush image original backup: {error}"))
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+fn originals_backup_path(source: &Path) -> Result<PathBuf, String> {
+    let name = source
+        .file_name()
+        .ok_or_else(|| "Codex rollout has no filename".to_string())?
+        .to_string_lossy();
+    Ok(source.with_file_name(format!(
+        "{name}.ccgui-originals-{}",
+        uuid::Uuid::new_v4().simple()
+    )))
+}
+
+fn flush_rewrite_batch(
+    path: &Path,
+    writer: &mut OriginalBackupWriter,
+    modifications: &mut Vec<LineChange>,
+    originals: &mut Vec<OriginalImage>,
+    compressed: &mut usize,
+) -> Result<(), String> {
+    if modifications.is_empty() {
+        return Ok(());
+    }
+    writer.append(originals)?;
+    apply_line_changes(path, modifications)?;
+    *compressed = compressed.saturating_add(originals.len());
+    modifications.clear();
+    originals.clear();
+    Ok(())
 }
 
 fn rewrite_pass(
     path: &Path,
     scan: &RolloutScan,
     budget: ImageBudget,
+) -> Result<Option<RewriteOutcome>, String> {
+    rewrite_pass_with_limit(path, scan, budget, MAX_PENDING_REWRITE_BYTES)
+}
+
+fn rewrite_pass_with_limit(
+    path: &Path,
+    scan: &RolloutScan,
+    budget: ImageBudget,
+    pending_limit: usize,
 ) -> Result<Option<RewriteOutcome>, String> {
     let before_chars = scan.sizes.iter().copied().sum::<usize>();
     if before_chars <= budget.max_chars || scan.sizes.len() <= 1 {
@@ -351,6 +448,7 @@ fn rewrite_pass(
     if compress_before == 0 {
         return Ok(None);
     }
+    let target_savings = before_chars.saturating_sub(budget.max_chars);
 
     let file = File::open(path)
         .map_err(|error| format!("open Codex rollout {}: {error}", path.display()))?;
@@ -362,8 +460,11 @@ fn rewrite_pass(
     let mut line_number = 0u64;
     let mut image_index = 0usize;
     let mut saved_chars = 0usize;
+    let mut compressed = 0usize;
     let mut modifications = Vec::new();
     let mut originals = Vec::new();
+    let mut pending_bytes = 0usize;
+    let mut writer = OriginalBackupWriter::new(path);
     let mut line = Vec::new();
 
     while offset < scan.snapshot_len {
@@ -397,13 +498,16 @@ fn rewrite_pass(
         visit_image_urls(&mut value, &mut |url| {
             let current = image_index;
             image_index += 1;
-            if current >= compress_before {
+            if current >= compress_before
+                || saved_chars.saturating_add(line_saved) >= target_savings
+            {
                 return;
             }
             let Some(smaller) = compress_data_url(url, budget) else {
                 return;
             };
-            line_saved = line_saved.saturating_add(url.len().saturating_sub(smaller.len()));
+            let saved = url.len().saturating_sub(smaller.len());
+            line_saved = line_saved.saturating_add(saved);
             line_originals.push(url.clone());
             *url = smaller;
         });
@@ -425,6 +529,12 @@ fn rewrite_pass(
         replacement.resize(body.len(), b' ');
         replacement.extend_from_slice(newline);
         debug_assert_eq!(replacement.len(), line.len());
+
+        pending_bytes = pending_bytes
+            .saturating_add(line.len())
+            .saturating_add(replacement.len())
+            .saturating_add(line_originals.iter().map(String::len).sum::<usize>());
+        saved_chars = saved_chars.saturating_add(line_saved);
         modifications.push(LineChange {
             offset: line_start,
             original: line.clone(),
@@ -434,15 +544,31 @@ fn rewrite_pass(
             line: line_number,
             url,
         }));
-        saved_chars = saved_chars.saturating_add(line_saved);
+        if pending_bytes >= pending_limit.max(1) {
+            flush_rewrite_batch(
+                path,
+                &mut writer,
+                &mut modifications,
+                &mut originals,
+                &mut compressed,
+            )?;
+            pending_bytes = 0;
+        }
     }
+    flush_rewrite_batch(
+        path,
+        &mut writer,
+        &mut modifications,
+        &mut originals,
+        &mut compressed,
+    )?;
 
-    if modifications.is_empty() {
+    if compressed == 0 {
         return Ok(None);
     }
     Ok(Some(RewriteOutcome {
-        modifications,
-        originals,
+        compressed,
+        backup_path: writer.path().map(Path::to_path_buf),
     }))
 }
 
@@ -475,73 +601,6 @@ fn validate_rewrite_target(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn originals_backup_dir_is_safe(source: &Path) -> Result<(), String> {
-    let parent = source
-        .parent()
-        .ok_or_else(|| "Codex rollout has no parent directory".to_string())?;
-    for ancestor in parent
-        .ancestors()
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        let metadata = std::fs::symlink_metadata(ancestor)
-            .map_err(|error| format!("inspect image backup directory: {error}"))?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err("image backup directory must not be a symlink".to_string());
-        }
-    }
-    Ok(())
-}
-
-fn write_originals_backup(source: &Path, originals: &[OriginalImage]) -> Result<PathBuf, String> {
-    originals_backup_dir_is_safe(source)?;
-    let name = source
-        .file_name()
-        .ok_or_else(|| "Codex rollout has no filename".to_string())?
-        .to_string_lossy();
-    let backup = source.with_file_name(format!(
-        "{name}.ccgui-originals-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&backup)
-        .map_err(|error| format!("create image original backup {}: {error}", backup.display()))?;
-    let result = (|| {
-        for original in originals {
-            serde_json::to_writer(
-                &mut file,
-                &serde_json::json!({
-                    "source": source.file_name().map(|name| name.to_string_lossy()).unwrap_or_default(),
-                    "line": original.line,
-                    "url": original.url,
-                }),
-            )
-            .map_err(|error| format!("encode image original backup: {error}"))?;
-            file.write_all(b"\n")
-                .map_err(|error| format!("write image original backup: {error}"))?;
-        }
-        file.sync_all()
-            .map_err(|error| format!("flush image original backup: {error}"))?;
-        #[cfg(unix)]
-        if let Some(parent) = backup.parent() {
-            File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|error| format!("flush image backup directory: {error}"))?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&backup);
-    }
-    result.map(|()| backup)
 }
 
 fn apply_line_changes(path: &Path, changes: &[LineChange]) -> Result<(), String> {
@@ -594,14 +653,14 @@ fn shrink_file(path: &Path, budget: ImageBudget) -> Result<(), String> {
             break;
         }
         if let Some(outcome) = rewrite_pass(path, &scan, current)? {
-            let backup = write_originals_backup(path, &outcome.originals)?;
-            apply_line_changes(path, &outcome.modifications)?;
-            compressed += outcome.originals.len();
-            eprintln!(
-                "[codex-image-budget] saved {} originals to {}",
-                outcome.originals.len(),
-                backup.display(),
-            );
+            compressed += outcome.compressed;
+            if let Some(backup) = outcome.backup_path {
+                eprintln!(
+                    "[codex-image-budget] saved {} originals to {}",
+                    outcome.compressed,
+                    backup.display(),
+                );
+            }
         }
         if phase == 0 {
             current = ImageBudget {
@@ -638,19 +697,45 @@ pub(super) fn original_backup_files(source: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     let prefix = format!("{}.ccgui-originals-", name.to_string_lossy());
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&prefix)
-                .then(|| entry.path())
-        })
-        .collect()
+    let mut found = HashSet::new();
+    collect_original_backups(parent, &prefix, &mut found);
+    // Codex's native archive moves only the rollout. Search both trees by the
+    // stable rollout filename so the sidecar remains discoverable after that.
+    if let Some(home) = source.ancestors().skip(1).find_map(|ancestor| {
+        matches!(
+            ancestor.file_name().and_then(|name| name.to_str()),
+            Some("sessions" | "archived_sessions")
+        )
+        .then(|| ancestor.parent().map(Path::to_path_buf))
+        .flatten()
+    }) {
+        for root in [home.join("sessions"), home.join("archived_sessions")] {
+            collect_original_backups(&root, &prefix, &mut found);
+        }
+    }
+    let mut paths = found.into_iter().collect::<Vec<_>>();
+    paths.sort();
+    paths
+}
+
+fn collect_original_backups(root: &Path, prefix: &str, found: &mut HashSet<PathBuf>) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() && !file_type.is_symlink() {
+                stack.push(entry.path());
+            } else if file_type.is_file() && entry.file_name().to_string_lossy().starts_with(prefix)
+            {
+                found.insert(entry.path());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -795,6 +880,79 @@ mod tests {
                 .map(|seed| noise_png(seed, 640, 480))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    fn jpeg_noise(seed: u32, width: u32, height: u32, quality: u8) -> Vec<u8> {
+        let image = RgbImage::from_fn(width, height, |x, y| {
+            let n = (x.wrapping_mul(2_654_435_761)
+                ^ y.wrapping_mul(40_503)
+                ^ seed.wrapping_mul(2_246_822_519))
+            .wrapping_mul(2_246_822_519);
+            Rgb([(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), quality)
+            .encode_image(&image)
+            .unwrap();
+        jpeg
+    }
+
+    fn jpeg_rollout(images: &[Vec<u8>]) -> String {
+        images
+            .iter()
+            .enumerate()
+            .map(|(index, jpeg)| {
+                serde_json::json!({
+                    "timestamp": "2026-11-24T13:21:15.605Z",
+                    "ordinal": index,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "id": format!("fco_{index}"),
+                        "call_id": format!("call_{index}"),
+                        "title": "本地截图",
+                        "output": [{
+                            "type": "input_image",
+                            "image_url": format!(
+                                "data:image/jpeg;base64,{}",
+                                base64::engine::general_purpose::STANDARD.encode(jpeg)
+                            ),
+                            "detail": "high"
+                        }]
+                    }
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    fn compaction_with_images(images: &[Vec<u8>]) -> String {
+        let replacement_history = images
+            .iter()
+            .enumerate()
+            .map(|(index, png)| {
+                serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_image",
+                        "image_url": data_url(png),
+                    }],
+                    "ordinal": index,
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "type": "compacted",
+            "payload": {
+                "message": "summary",
+                "replacement_history": replacement_history,
+            }
+        })
+        .to_string()
+            + "\n"
     }
 
     const ONE_RETAINED: ImageBudget = ImageBudget {
@@ -1160,6 +1318,145 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .contains(".ccgui-originals-"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn default_budget_recompresses_896px_jpegs_and_stays_idempotent() {
+        let dir = scratch("jpeg-896");
+        let path = dir.join("sessions/2026/11/24/rollout-2026-11-24T13-21-15-jpeg.jsonl");
+        let original = jpeg_rollout(
+            &(0..24)
+                .map(|seed| jpeg_noise(seed, 896, 800, 95))
+                .collect::<Vec<_>>(),
+        );
+        std::fs::write(&path, &original).unwrap();
+        let original_urls = image_urls(&original);
+        let before_chars = original_urls.iter().map(String::len).sum::<usize>();
+        assert!(before_chars > DEFAULT_BUDGET.max_chars);
+
+        shrink_file(&path, DEFAULT_BUDGET).unwrap();
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        let rewritten_urls = image_urls(&rewritten);
+        let after_chars = rewritten_urls.iter().map(String::len).sum::<usize>();
+        eprintln!(
+            "[codex-image-budget-test] 896px JPEG payload: {:.2} MiB -> {:.2} MiB",
+            before_chars as f64 / (1024.0 * 1024.0),
+            after_chars as f64 / (1024.0 * 1024.0),
+        );
+        assert!(after_chars <= DEFAULT_BUDGET.max_chars);
+        assert!(after_chars < before_chars);
+        assert_eq!(&rewritten_urls[22..], &original_urls[22..]);
+        assert_eq!(rewritten.len(), original.len());
+        assert_eq!(line_ends(&rewritten), line_ends(&original));
+
+        let first = std::fs::read(&path).unwrap();
+        let backups = original_backup_files(&path);
+        shrink_file(&path, DEFAULT_BUDGET).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert_eq!(original_backup_files(&path), backups);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn images_inside_the_last_compaction_are_rewritten() {
+        let dir = scratch("compaction-images");
+        let path = dir.join("sessions/2026/11/24/rollout-2026-11-24T13-21-15-compaction.jsonl");
+        let before = four_images(0);
+        let summary_images = (10..14)
+            .map(|seed| noise_png(seed, 640, 480))
+            .collect::<Vec<_>>();
+        let summary = compaction_with_images(&summary_images);
+        let original = format!("{before}{summary}");
+        std::fs::write(&path, &original).unwrap();
+        let original_urls = image_urls(&original);
+
+        shrink_file(&path, ONE_RETAINED).unwrap();
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        let rewritten_urls = image_urls(&rewritten);
+        eprintln!(
+            "[codex-image-budget-test] compaction payload: {:.2} MiB -> {:.2} MiB",
+            original_urls[4..].iter().map(String::len).sum::<usize>() as f64 / (1024.0 * 1024.0),
+            rewritten_urls[4..].iter().map(String::len).sum::<usize>() as f64 / (1024.0 * 1024.0),
+        );
+        assert_eq!(&rewritten_urls[..4], &original_urls[..4]);
+        assert!(rewritten_urls[4..7]
+            .iter()
+            .all(|url| url.starts_with("data:image/jpeg;base64,")));
+        assert_eq!(rewritten_urls[7], original_urls[7]);
+        assert_eq!(rewritten.len(), original.len());
+        assert_eq!(line_ends(&rewritten), line_ends(&original));
+        let saved = backup_text(&path);
+        for url in &original_urls[4..7] {
+            assert!(saved.contains(url), "summary original was not backed up");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn tiny_batch_limit_preserves_every_change() {
+        let dir = scratch("batched");
+        let path = dir.join("sessions/2026/11/24/rollout-2026-11-24T13-21-15-batched.jsonl");
+        let original = four_images(0);
+        std::fs::write(&path, &original).unwrap();
+        let scan = scan_rollout(&path).unwrap();
+
+        let outcome = rewrite_pass_with_limit(&path, &scan, ONE_RETAINED, 1)
+            .unwrap()
+            .expect("rewrite");
+        assert!(outcome.compressed > 1);
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(rewritten.len(), original.len());
+        assert_eq!(line_ends(&rewritten), line_ends(&original));
+        assert!(outcome.backup_path.is_some());
+        let saved = backup_text(&path);
+        for url in &image_urls(&original)[..3] {
+            assert!(saved.contains(url));
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn archived_rollout_sidecar_is_found_from_the_archive_location() {
+        let dir = scratch("archived-lookup");
+        let path = dir.join("sessions/2026/11/24/rollout-2026-11-24T13-21-15-archive.jsonl");
+        std::fs::write(&path, four_images(0)).unwrap();
+        shrink_file(&path, ONE_RETAINED).unwrap();
+        let sidecar = original_backup_files(&path).pop().expect("sidecar");
+
+        let archived_dir = dir.join("archived_sessions");
+        std::fs::create_dir_all(&archived_dir).unwrap();
+        let archived = archived_dir.join(path.file_name().unwrap());
+        std::fs::rename(&path, &archived).unwrap();
+
+        let backups = super::super::edit::session_backup_files("codex", &archived);
+        assert!(backups.contains(&sidecar), "{backups:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_original_backup_is_private_in_a_shared_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("private-backup");
+        let path = dir.join("sessions/2026/11/24/rollout-2026-11-24T13-21-15-private.jsonl");
+        std::fs::write(&path, four_images(0)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+
+        shrink_file(&path, ONE_RETAINED).unwrap();
+
+        let backup = original_backup_files(&path).pop().expect("sidecar");
+        let mode = std::fs::metadata(backup).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         std::fs::remove_dir_all(dir).ok();
     }
 

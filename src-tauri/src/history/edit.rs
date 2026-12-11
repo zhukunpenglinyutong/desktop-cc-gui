@@ -461,6 +461,44 @@ pub(super) fn preserve_private_backup(source: &Path, bytes: &[u8], naming: Backu
     stage_backup(&backup_path(source, naming)?, bytes, secure_private_backup)
 }
 
+/// Create a new private file for callers that stream a backup in batches.
+/// Permissions are restricted while the file is still empty, before any
+/// transcript bytes are written.
+pub(super) fn create_private_backup_file(path: &Path) -> Result<File, String> {
+    let parent = path.parent().ok_or_else(|| "backup source has no parent".to_string())?;
+    for ancestor in parent.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        let metadata = std::fs::symlink_metadata(ancestor).map_err(|e| format!("inspect backup directory: {e}"))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err("backup directory must not be a symlink".into());
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err("native backup must not already exist".into()),
+        Err(error) => return Err(format!("inspect native backup: {error}")),
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x4000_0000 | 0x0002_0000 | 0x0004_0000);
+        options.share_mode(0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|e| format!("stage native backup: {e}"))?;
+    if let Err(error) = secure_private_backup(&file) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
+}
+
 fn stage_backup(backup: &Path, bytes: &[u8], secure: impl FnOnce(&File) -> Result<(), String>) -> Result<(), String> {
     let parent = backup.parent().ok_or_else(|| "backup source has no parent".to_string())?;
     for ancestor in parent.ancestors().filter(|p| !p.as_os_str().is_empty()) {

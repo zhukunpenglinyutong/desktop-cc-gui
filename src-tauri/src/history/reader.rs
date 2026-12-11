@@ -4365,6 +4365,29 @@ mod tests {
         std::fs::write(&kept_backup, "previous").unwrap();
         delete_session_backups("omp", &kept).unwrap();
         assert!(kept_backup.exists());
+
+        // Codex's native archive moves only the rollout. Image-original
+        // sidecars stay in the original sessions tree and must still be found
+        // by the rollout's stable filename when CCGUI deletes the archived row.
+        let codex_home = scratch.0.join("codex-home");
+        let active_dir = codex_home.join("sessions/2026/11/24");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let rollout = active_dir.join(
+            "rollout-2026-11-24T13-21-15-01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b.jsonl",
+        );
+        let sidecar = active_dir.join(format!(
+            "{}.ccgui-originals-test",
+            rollout.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&rollout, "{}\n").unwrap();
+        std::fs::write(&sidecar, "original image").unwrap();
+        let archived_dir = codex_home.join("archived_sessions");
+        std::fs::create_dir_all(&archived_dir).unwrap();
+        let archived = archived_dir.join(rollout.file_name().unwrap());
+        std::fs::rename(&rollout, &archived).unwrap();
+        delete_session_disk("codex", &archived).unwrap();
+        delete_session_backups("codex", &archived).unwrap();
+        assert!(!sidecar.exists());
     }
 
     /// Unknown engines fail loudly instead of silently skipping the disk

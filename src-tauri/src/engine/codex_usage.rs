@@ -131,7 +131,11 @@ impl UsageTail {
 /// the archived tree (`codex exec resume` keeps the original file where it
 /// was written, whatever day that was).
 pub(crate) fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
-    let suffix = format!("{thread_id}.jsonl");
+    // Codex thread ids are UUIDs. Requiring the complete id, including the
+    // separator before it, prevents a truncated id from matching another
+    // rollout whose filename merely ends with the same characters.
+    uuid::Uuid::parse_str(thread_id).ok()?;
+    let suffix = format!("-{thread_id}.jsonl");
     for root in [home.join("sessions"), home.join("archived_sessions")] {
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {
@@ -326,10 +330,12 @@ mod tests {
         let dir = scratch("lookup");
         let day = dir.join("sessions").join("2026").join("01").join("02");
         std::fs::create_dir_all(&day).unwrap();
-        let wanted = day.join("rollout-2026-01-02T03-04-05-thread-abc.jsonl");
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let wanted = day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
         std::fs::write(&wanted, "").unwrap();
         std::fs::write(day.join("rollout-2026-01-02T03-04-05-other.jsonl"), "").unwrap();
-        assert_eq!(rollout_path(&dir, "thread-abc"), Some(wanted));
+        assert_eq!(rollout_path(&dir, thread), Some(wanted));
+        assert_eq!(rollout_path(&dir, &thread[..8]), None);
         assert_eq!(rollout_path(&dir, "missing"), None);
         std::fs::remove_dir_all(&dir).ok();
     }
