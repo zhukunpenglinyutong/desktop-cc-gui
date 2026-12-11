@@ -815,6 +815,15 @@ pub(super) fn load_session_page_blocking(
     Ok(page_from_cached(&cached, limit, before_seq))
 }
 
+/// Force one fresh parse and retain it for every page of a local export.
+pub(super) fn local_markdown_snapshot(
+    db: &crate::db::Db, engine: &str, session_id: &str,
+) -> Result<Arc<CachedSession>, String> {
+    let path = session_file_path(db, engine, session_id)?;
+    let (frames, signature) = db.accepted_internal_frames(engine, session_id)?;
+    cached_session(engine, &path, &frames, &signature, true)
+}
+
 /// Sync body of `load_remote_session_page`, once the remote transcript is
 /// cached on this machine. A remote page must consult the same accepted-frame
 /// table as a local one: `record_accepted_internal_frame` scopes an identity by
@@ -2914,6 +2923,12 @@ mod tests {
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
+        let export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
+        std::fs::write(&part, json!({"type":"text","text":"later!"}).to_string()).unwrap();
+        let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&next_export, None, None)), "later!");
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
     }
 
     #[test]
@@ -2951,6 +2966,12 @@ mod tests {
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
+        let export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
+        std::fs::write(&part, json!({"type":"text","text":"later!"}).to_string()).unwrap();
+        let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&next_export, None, None)), "later!");
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
         assert!(Arc::ptr_eq(&unrelated, &cached_session(
             "opencode", &other, &HashSet::new(), "", false,
         ).unwrap()));

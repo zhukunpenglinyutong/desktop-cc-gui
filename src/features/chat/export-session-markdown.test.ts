@@ -34,7 +34,8 @@ describe("exportSessionMarkdown", () => {
     await i18n.changeLanguage("en");
     useChatStore.setState({ actionError: null });
     vi.spyOn(ipc, "beginMarkdownExport").mockResolvedValue(token);
-    vi.spyOn(ipc, "loadSessionPage").mockResolvedValue(earliest);
+    vi.spyOn(ipc, "loadSessionPage");
+    vi.spyOn(ipc, "loadMarkdownPage").mockResolvedValue(earliest);
     vi.spyOn(ipc, "exportMarkdownFile").mockResolvedValue(undefined);
     vi.spyOn(ipc, "discardMarkdownExport").mockResolvedValue(undefined);
   });
@@ -42,13 +43,13 @@ describe("exportSessionMarkdown", () => {
   afterEach(() => vi.restoreAllMocks());
 
   it("opens the Markdown save dialog and exports all pages to the selected location", async () => {
-    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(latest);
+    vi.mocked(ipc.loadMarkdownPage).mockResolvedValueOnce(latest);
 
     await exportSessionMarkdown(session);
 
-    expect(ipc.beginMarkdownExport).toHaveBeenCalledExactlyOnceWith("Export as Markdown", "Draft plans.md", undefined);
-    expect(ipc.loadSessionPage).toHaveBeenNthCalledWith(1, "claude", "right-clicked", 100);
-    expect(ipc.loadSessionPage).toHaveBeenNthCalledWith(2, "claude", "right-clicked", 100, 10);
+    expect(ipc.beginMarkdownExport).toHaveBeenCalledExactlyOnceWith("Export as Markdown", "Draft plans.md", { workspacePath: session.workspacePath, engine: session.engine, sessionId: session.sessionId });
+    expect(ipc.loadMarkdownPage).toHaveBeenNthCalledWith(1, token, undefined);
+    expect(ipc.loadMarkdownPage).toHaveBeenNthCalledWith(2, token, 10);
     expect(ipc.exportMarkdownFile).toHaveBeenCalledExactlyOnceWith(token, expect.stringMatching(
       /# Draft: plans\?[\s\S]*## User\n\nEarlier question\n\n## Assistant\n\nRecent answer/,
     ));
@@ -66,7 +67,7 @@ describe("exportSessionMarkdown", () => {
 
   it("exports remote pages in order from a single export token", async () => {
     const liveReader = vi.spyOn(ipc, "loadRemoteSessionPage");
-    const load = vi.spyOn(ipc, "loadRemoteMarkdownPage").mockResolvedValueOnce(latest).mockResolvedValueOnce(earliest);
+    const load = vi.mocked(ipc.loadMarkdownPage).mockResolvedValueOnce(latest).mockResolvedValueOnce(earliest);
     const remotePath = "/home/u/projects/session.jsonl";
     await exportSessionMarkdown({ ...session, remote: true, remotePath });
     expect(ipc.beginMarkdownExport).toHaveBeenCalledExactlyOnceWith("Export as Markdown", "Draft plans.md", {
@@ -90,7 +91,7 @@ describe("exportSessionMarkdown", () => {
   });
 
   it("surfaces a page read failure without writing a partial transcript", async () => {
-    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(latest).mockRejectedValueOnce(new Error("Read failed"));
+    vi.mocked(ipc.loadMarkdownPage).mockResolvedValueOnce(latest).mockRejectedValueOnce(new Error("Read failed"));
     await exportSessionMarkdown(session);
     expect(ipc.exportMarkdownFile).not.toHaveBeenCalled();
     expect(ipc.discardMarkdownExport).toHaveBeenCalledExactlyOnceWith(token);
@@ -98,9 +99,9 @@ describe("exportSessionMarkdown", () => {
   });
 
   it("fails when the history cursor stops making progress", async () => {
-    vi.mocked(ipc.loadSessionPage).mockResolvedValue(latest);
+    vi.mocked(ipc.loadMarkdownPage).mockResolvedValue(latest);
     await exportSessionMarkdown(session);
-    expect(ipc.loadSessionPage).toHaveBeenCalledTimes(2);
+    expect(ipc.loadMarkdownPage).toHaveBeenCalledTimes(2);
     expect(ipc.exportMarkdownFile).not.toHaveBeenCalled();
     expect(useChatStore.getState().actionError).toContain("complete conversation history");
   });

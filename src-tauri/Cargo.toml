@@ -91,7 +91,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 
 [target.'cfg(unix)'.dependencies]
 # Handle-relative filesystem operations for pasted-text storage.
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 # Live User/Machine PATH for CLI discovery: a GUI process inherits the PATH

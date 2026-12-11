@@ -15,14 +15,26 @@ const AGENT_NAME_LINE_REGEX = /^Agent Name:[ \t]*(.+)$/m;
 const AGENT_ICON_LINE_REGEX = /^Agent Icon:[ \t]*(.*)$/m;
 const BOT_ID_LINE_REGEX = /^Bot Id:[ \t]*(.*)$/m;
 
-/** The complete prefix emitted by buildBotBlock. It has its own framing even
- * when the preceding user text ends in the middle of a Markdown fence. */
-const APPENDED_AGENT_BLOCK_PREFIX =
-  /(?:\n\n|^)## Agent Role and Instructions\n\nAgent Name: [^\n]*\n\nAgent Icon: [^\n]*\n\n/;
+/** A generated block is framed with a unique matching identity and its exact
+ * UTF-16 length. Only a complete frame at the end of the prompt is hidden;
+ * quoted templates and any question following them remain ordinary user text. */
+function appendedFrame(text: string): { start: number; block: string } | null {
+  const end = /\n<!-- ccgui:agent-end:([0-9a-f-]{36}):(\d+) -->$/.exec(text);
+  if (!end) return null;
+  const length = Number(end[2]);
+  let start = end.index - length;
+  const prefix = `\n\n<!-- ccgui:agent-start:${end[1]} -->\n`;
+  let prefixLength = prefix.length;
+  if (start === -2 && text.startsWith(prefix.slice(2))) { start = 0; prefixLength -= 2; }
+  if (start < 0 || !text.slice(start).startsWith(prefix.slice(prefix.length - prefixLength))) return null;
+  const block = text.slice(start + prefixLength, end.index);
+  if (!block.startsWith(AGENT_BLOCK_HEADER + "\n\nAgent Name: ")) return null;
+  return { start, block };
+}
 
 export function stripAppendedAgentBlock(text: string): string {
-  const start = text.search(APPENDED_AGENT_BLOCK_PREFIX);
-  return start === -1 ? text : text.slice(0, start);
+  const frame = appendedFrame(text);
+  return frame ? text.slice(0, frame.start) : text;
 }
 
 export interface StrippedAgentBlock {
@@ -37,7 +49,7 @@ export interface StrippedAgentBlock {
 /** True when the prompt already ends with an injected agent block, so a
  *  re-send of a committed user message (grant retry) never double-injects. */
 export function hasAgentBlock(text: string): boolean {
-  return AGENT_BLOCK_TAIL_REGEX.test(text);
+  return appendedFrame(text) !== null || AGENT_BLOCK_TAIL_REGEX.test(text);
 }
 
 /** Build the block sendPrompt appends after the user's prompt. `body` is the
@@ -51,11 +63,14 @@ export function buildBotBlock(input: {
   body: string;
 }): string {
   const idLine = input.botId ? `Bot Id: ${input.botId}\n\n` : "";
-  return `\n\n${AGENT_BLOCK_HEADER}\n\nAgent Name: ${input.name}\n\nAgent Icon: ${input.icon ?? ""}\n\n${idLine}${input.body}`;
+  const identity = crypto.randomUUID();
+  const frame = `\n\n<!-- ccgui:agent-start:${identity} -->\n${AGENT_BLOCK_HEADER}\n\nAgent Name: ${input.name}\n\nAgent Icon: ${input.icon ?? ""}\n\n${idLine}${input.body}`.replace(/\r\n?/g, "\n");
+  return `${frame}\n<!-- ccgui:agent-end:${identity}:${frame.length} -->`;
 }
 
 export function stripAgentBlock(text: string): StrippedAgentBlock {
-  const match = AGENT_BLOCK_TAIL_REGEX.exec(text);
+  const frame = appendedFrame(text);
+  const match = AGENT_BLOCK_TAIL_REGEX.exec(frame ? frame.block : text);
   if (!match || match.index < 0) return { text };
   const block = match[1] ?? "";
   const name = AGENT_NAME_LINE_REGEX.exec(block)?.[1]?.trim();
@@ -64,7 +79,7 @@ export function stripAgentBlock(text: string): StrippedAgentBlock {
   return {
     // A message that opens with the block and has nothing before it
     // displays an empty body; the badge still carries the agent identity.
-    text: text.slice(0, match.index).replace(/\s+$/, ""),
+    text: text.slice(0, frame ? frame.start : match.index).replace(/\s+$/, ""),
     agentName: name || undefined,
     agentIcon: icon || undefined,
     botId: botId || undefined,

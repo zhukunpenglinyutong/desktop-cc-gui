@@ -186,7 +186,20 @@ impl PasteDirectory {
     }
 
     fn lock_retention(&self) -> io::Result<File> {
-        let lock = self.open_file(OsStr::new(".retention.lock"), false)?;
+        let name = OsStr::new(".retention.lock");
+        // Keep one permanent inode. Normal opens must not request creation;
+        // only the missing-file branch races to create it exclusively.
+        let lock = match self.open_existing(name, true) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match self.open_file(name, true) {
+                    Ok(lock) => lock,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => self.open_existing(name, true)?,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
         let metadata = lock.metadata()?;
         if !metadata.is_file() || is_link_or_reparse_point(&metadata) {
             return Err(io::Error::other(
@@ -609,10 +622,14 @@ mod tests {
         for _ in 0..MAX_FILES {
             old_file(&dir, SystemTime::now() - Duration::from_secs(30));
         }
+        let barrier = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..4)
                 .map(|_| {
-                    scope.spawn(|| store_text(&home.0, "parallel", SystemTime::now()).unwrap())
+                    scope.spawn(|| {
+                        barrier.wait();
+                        store_text(&home.0, "parallel", SystemTime::now()).unwrap()
+                    })
                 })
                 .collect();
             for handle in handles {

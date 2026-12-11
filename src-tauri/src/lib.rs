@@ -543,7 +543,7 @@ pub fn run() {
             history::reader::restore_session,
             history::reader::load_session_page,
             history::markdown_export::begin_markdown_export,
-            history::markdown_export::load_remote_markdown_page,
+            history::markdown_export::load_markdown_page,
             history::markdown_export::export_markdown_file,
             history::markdown_export::discard_markdown_export,
             history::reader::load_session_image,

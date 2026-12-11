@@ -248,6 +248,16 @@ describe("incremental internal frame routing", () => {
     expect(owned).toHaveBeenCalledWith(expect.objectContaining({ payload: { ok: true } }));
   });
 
+  it("retains host provenance registered before the session id arrives", async () => {
+    const frame = '<CCGUI_INTERNAL_agentpromptv1>{"ccguiAgentPromptHash":"' + "a".repeat(64) + '"}</CCGUI_INTERNAL_agentpromptv1>';
+    const settle = registerPendingRunLifecycle("host-pending", {
+      turnId: "host", engine: "claude", sessionId: null, workspace, captures: [], acceptedFrames: [frame],
+    });
+    expect(ipc.recordAcceptedInternalFrames).not.toHaveBeenCalled();
+    settle("host-session");
+    await vi.waitFor(() => expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledWith("claude", "host-session", [frame], workspace.path));
+  });
+
   it("persists only a validator-accepted frame after the native session is known", async () => {
     const accepted = '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>';
     const acceptedAlso = '<CCGUI_INTERNAL_abc123>{"ok":true,"n":2}</CCGUI_INTERNAL_abc123>';

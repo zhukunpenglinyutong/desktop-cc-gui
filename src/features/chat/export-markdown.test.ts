@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { Message } from "@/lib/ipc";
 import { buildBotBlock } from "./components/agent-block";
 import { formatConversationMarkdown, markdownFilename, markdownTurn, type MarkdownLabels } from "./export-markdown";
+import ReactMarkdown from "react-markdown";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { en } from "@/i18n/en";
 
 const labels: MarkdownLabels = {
@@ -55,14 +58,14 @@ describe("Markdown conversation", () => {
       "<user_query>Show me the result.</user_query>";
     expect(markdownTurn(row("user", wrapped))?.text).toBe("Show me the result.");
     const agent = buildBotBlock({ name: "agent", body: "hidden" });
-    expect(markdownTurn(row("user", "Save this." + agent))?.text).toBe("Save this.");
+    expect(markdownTurn(row("user", "Save this." + agent))?.text).toBe("Save this." + agent);
     expect(markdownTurn(row("user", "Photos\n\n<!-- ccgui:kimi-image-attachments -->\nprivate paths"))?.text).toBe("Photos");
     expect(markdownTurn(row("user", "Question\n\n[CCGUI internal request-tail]\nprivate instructions"))?.text).toBe("Question");
     for (const role of ["__agent_status__", "revert_notice", "thinking", "system", "tool", "grant"]) {
       expect(markdownTurn(row(role, "hidden"))).toBeNull();
     }
     expect(markdownTurn(row("user", "/compact"))).toBeNull();
-    expect(markdownTurn(row("user", en.chat.autoCompactResume + agent))).toBeNull();
+    expect(markdownTurn(row("user", en.chat.autoCompactResume))).toBeNull();
     expect(markdownTurn(row("user", "<system-reminder>hidden</system-reminder>"))).toBeNull();
   });
 
@@ -77,10 +80,29 @@ describe("Markdown conversation", () => {
       .toBe("<environment_context>incomplete example");
   });
 
-  it("keeps a user's unfinished code fence while removing the appended bot instructions", () => {
+  it("preserves unregistered bot-shaped text without guessing its origin", () => {
     const text = "Can you finish this?\n\n```ts\nconst label = '示例 😀';  ";
     const agent = buildBotBlock({ name: "Reviewer", botId: "bot-1", body: "private instructions\n```\nprivate tail" });
-    expect(markdownTurn(row("user", text + agent))?.text).toBe(text);
+    expect(markdownTurn(row("user", text + agent))?.text).toBe(text + agent);
+  });
+
+  it("preserves a quoted complete bot template and the real question after it", () => {
+    const template = buildBotBlock({ name: "Example", body: "example instructions" });
+    const text = "Here is a template:\n```md" + template + "\n```\n\nCan you explain this?";
+    expect(markdownTurn(row("user", text))?.text).toBe(text);
+    const legacy = "```md\n\n## Agent Role and Instructions\n\nAgent Name: Example\n\nAgent Icon: x\n\nexample\n```\n\nReal question";
+    expect(markdownTurn(row("user", legacy))?.text).toBe(legacy);
+  });
+
+  it.each(["```ts", "~~~~js", "    indented code\n\n```python", "> ```ts", "- ```ts", "1. ~~~~js"])("contains an unfinished fence %s before the next speaker", (opening) => {
+    const snippet = opening + "\nconst text = '你好';";
+    const turns = [row("user", snippet), row("assistant", "Visible answer")].map((message) => markdownTurn(message)!);
+    const markdown = formatConversationMarkdown(session, turns, labels);
+    const html = renderToStaticMarkup(createElement(ReactMarkdown, null, markdown));
+    expect(markdown).toContain(snippet);
+    expect(html).toContain("<h2>Assistant</h2>");
+    expect(html).toContain("<p>Visible answer</p>");
+    expect(html).not.toContain("hidden");
   });
 
   it("shows image counts without serializing images and uses a history timestamp when needed", () => {

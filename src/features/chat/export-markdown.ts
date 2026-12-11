@@ -1,5 +1,4 @@
 import type { Message, SessionMeta } from "@/lib/ipc";
-import { AGENT_BLOCK_HEADER, stripAgentBlock, stripAppendedAgentBlock } from "./components/agent-block";
 import { isCompactCommandRow, isResumeNudgeRow } from "./internal-rows";
 
 export type MarkdownSession = Pick<SessionMeta, "engine" | "sessionId" | "workspacePath"> &
@@ -34,10 +33,8 @@ function visibleUserText(text: string): string {
   let wrapped: RegExpExecArray | null;
   while ((wrapped = LEADING_CONTEXT.exec(text))) text = text.slice(wrapped[0].length);
   text = USER_QUERY.exec(text)?.[1] ?? text;
-  text = stripAppendedAgentBlock(text);
 
-  const hasAgentBlock = stripAgentBlock(text).text !== text;
-  if (hasAgentBlock || text.includes("[CCGUI internal ") || text.includes("<!-- ccgui:")) {
+  if (text.includes("[CCGUI internal ") || text.includes("<!-- ccgui:")) {
     const lines = text.split("\n");
     let fence = "";
     for (const [index, line] of lines.entries()) {
@@ -48,7 +45,7 @@ function visibleUserText(text: string): string {
         continue;
       }
       if (fence || (index > 0 && lines[index - 1].trim())) continue;
-      if (INTERNAL_TAIL.test(line) || (line === AGENT_BLOCK_HEADER && hasAgentBlock)) {
+      if (INTERNAL_TAIL.test(line)) {
         return lines.slice(0, index).join("\n");
       }
     }
@@ -107,6 +104,19 @@ function isoTimestamp(session: MarkdownSession, turns: readonly MarkdownTurn[]):
   return "—";
 }
 
+/** Close only an unfinished top-level CommonMark fence at the turn boundary.
+ * The user's snippet is preserved byte for byte before the added terminator. */
+function containFence(text: string): string {
+  let fence = "";
+  for (const line of text.split("\n")) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!marker) continue;
+    if (!fence && !(marker[1][0] === "`" && marker[2].includes("`"))) fence = marker[1];
+    else if (fence && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = "";
+  }
+  return fence ? text + "\n" + fence : text;
+}
+
 export function formatConversationMarkdown(
   session: MarkdownSession,
   turns: readonly MarkdownTurn[],
@@ -122,7 +132,7 @@ export function formatConversationMarkdown(
   let lastRole: MarkdownTurn["role"] | undefined;
   for (const turn of turns) {
     if (turn.role === "user" || turn.role !== lastRole) sections.push("## " + labels[turn.role]);
-    if (turn.text.trim()) sections.push(turn.text);
+    if (turn.text.trim()) sections.push(containFence(turn.text));
     if (turn.imageCount) sections.push("_" + labels.images(turn.imageCount) + "_");
     lastRole = turn.role;
   }

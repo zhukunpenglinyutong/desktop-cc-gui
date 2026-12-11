@@ -1787,10 +1787,10 @@ export const ipc = {
   beginMarkdownExport: (
     title: string,
     filename: string,
-    remote?: { workspacePath: string; engine: string; sessionId: string; remotePath: string },
+    remote?: { workspacePath: string; engine: string; sessionId: string; remotePath?: string },
   ) => invoke<string | null>("begin_markdown_export", { title, filename, remote }),
-  loadRemoteMarkdownPage: (token: string, beforeSeq?: number | null) =>
-    invoke<SessionPage>("load_remote_markdown_page", { token, beforeSeq }),
+  loadMarkdownPage: (token: string, beforeSeq?: number | null) =>
+    invoke<SessionPage>("load_markdown_page", { token, beforeSeq }),
   exportMarkdownFile: (token: string, content: string) =>
     invoke<void>("export_markdown_file", { token, content }),
   discardMarkdownExport: (token: string) => invoke<void>("discard_markdown_export", { token }),

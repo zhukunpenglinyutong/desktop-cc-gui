@@ -194,9 +194,11 @@ export function createMessagingActions(
     // Built-in resolve failures are re-flagged after the optimistic-turn
     // patch below (which resets `error` for the new turn).
     let agentResolveError: string | null = null;
+    let hostAppendedBot = false;
     if (selectedBot && !prompt.startsWith("/") && !hasAgentBlock(prompt)) {
       if (selectedBot.block) {
         prompt += `\n\n${selectedBot.block}`;
+        hostAppendedBot = true;
       } else if (selectedBot.source === "builtIn") {
         // Built-in picks store no prompt: resolve the current catalog prompt
         // at send time. A since-disabled catalog entry fails the resolve —
@@ -213,6 +215,7 @@ export function createMessagingActions(
           });
           freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
           prompt += `\n\n${block}`;
+          hostAppendedBot = true;
         } catch {
           clearSelectedBot(tab.workspacePath, tab.sessionId);
           agentResolveError = i18n.t("chat.agentUnavailable");
@@ -223,6 +226,7 @@ export function createMessagingActions(
           const block = await buildBotPromptBlock(bot, { memoryToolAvailable });
           freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
           prompt += `\n\n${block}`;
+          hostAppendedBot = true;
         } else {
           // The bot was deleted between picking and sending. Say so instead
           // of silently sending a bare prompt the user did not ask for.
@@ -388,12 +392,17 @@ export function createMessagingActions(
     // Register the run lifecycle BEFORE the send: a fast engine's
     // session/delta/done events may outrun the send result, and unregistered
     // events would lose their runtime and afterTurn delivery.
+    const agentPromptHash = hostAppendedBot
+      ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(prompt.replace(/\r\n?/g, "\n"))))).map((byte) => byte.toString(16).padStart(2, "0")).join("")
+      : null;
+    if (pendingSend.cancelled) return;
     const settleLaunch = registerPendingRunLifecycle(hookRunId, {
       turnId: hookRunId,
       engine,
       sessionId: tab.sessionId,
       workspace,
       captures: beforeTurn.internalMessageCaptures.filter(isInternalMessageCaptureActive),
+      acceptedFrames: hostAppendedBot ? [`<CCGUI_INTERNAL_agentpromptv1>${JSON.stringify({ ccguiAgentPromptHash: agentPromptHash })}</CCGUI_INTERNAL_agentpromptv1>`] : [],
     });
     // Refresh independently: a slow history read must not delay sending or Stop.
     void get().refreshSessionUsage(key);

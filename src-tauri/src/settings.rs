@@ -623,7 +623,7 @@ pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<
             .unwrap_or(0);
         0o600 | owner_exec
     };
-    atomic_replace_with_mode(target, content, #[cfg(unix)] mode)
+    atomic_replace_with_mode(target, content, #[cfg(unix)] mode, None)
 }
 
 pub(crate) fn atomic_replace_preserving_mode(
@@ -638,13 +638,14 @@ pub(crate) fn atomic_replace_preserving_mode(
     };
     #[cfg(not(unix))]
     let _ = existing;
-    atomic_replace_with_mode(target, content, #[cfg(unix)] mode)
+    atomic_replace_with_mode(target, content, #[cfg(unix)] mode, existing)
 }
 
 fn atomic_replace_with_mode(
     target: &std::path::Path,
     content: &str,
     #[cfg(unix)] mode: u32,
+    existing: Option<&std::fs::Metadata>,
 ) -> Result<(), String> {
     let dir = target
         .parent()
@@ -652,7 +653,7 @@ fn atomic_replace_with_mode(
         .unwrap_or(std::path::Path::new("."));
     // An export filename can already use the filesystem's full component limit.
     let tmp = dir.join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = write_staged(&tmp, content, #[cfg(unix)] mode).and_then(|()| {
+    let result = write_staged(&tmp, content, #[cfg(unix)] mode, existing).and_then(|()| {
         std::fs::rename(&tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
     });
     if result.is_err() {
@@ -680,7 +681,7 @@ fn write_target(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
     })
 }
 
-fn write_staged(tmp: &std::path::Path, content: &str, #[cfg(unix)] mode: u32) -> Result<(), String> {
+fn write_staged(tmp: &std::path::Path, content: &str, #[cfg(unix)] mode: u32, existing: Option<&std::fs::Metadata>) -> Result<(), String> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -694,8 +695,18 @@ fn write_staged(tmp: &std::path::Path, content: &str, #[cfg(unix)] mode: u32) ->
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     file.write_all(content.as_bytes())
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    #[cfg(not(unix))]
+    let _ = existing;
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(existing) = existing {
+            // Ownership must precede mode: chown can clear set-id bits.
+            rustix::fs::fchown(&file,
+                Some(rustix::fs::Uid::from_raw(existing.uid())),
+                Some(rustix::fs::Gid::from_raw(existing.gid())),
+            ).map_err(|e| format!("preserve export ownership {}: {e}", tmp.display()))?;
+        }
         // Set the final mode after writing. open() applies the umask and
         // writing can clear special mode bits on an existing export.
         use std::os::unix::fs::PermissionsExt;

@@ -178,7 +178,7 @@ export function registerPendingRunLifecycle(
   placeholderId: string,
   lifecycle: RunLifecycle,
 ): (sessionId?: string | null) => void {
-  lifecycle.acceptedFrames = [];
+  lifecycle.acceptedFrames ??= [];
   lifecycle.launchSettled = false;
   runLifecycles.set(placeholderId, lifecycle);
   captureBuffers.set(placeholderId, { lifecycle, text: "" });

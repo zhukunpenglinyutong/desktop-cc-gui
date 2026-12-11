@@ -10,9 +10,8 @@ import {
   type MarkdownSession,
   type MarkdownTurn,
 } from "./export-markdown";
-import { loadHistoryPage, useChatStore } from "./store";
+import { useChatStore } from "./store";
 
-const PAGE_SIZE = 100;
 const MAX_EXPORT_BYTES = 32 * 1024 * 1024;
 
 export async function exportSessionMarkdown(session: MarkdownSession): Promise<void> {
@@ -22,11 +21,11 @@ export async function exportSessionMarkdown(session: MarkdownSession): Promise<v
   try {
     const untitled = t("chat.exportMarkdownUntitled");
     const { workspacePath, engine, sessionId, remotePath } = session;
-    const remote = session.remote && remotePath ? { workspacePath, engine, sessionId, remotePath } : undefined;
+    const source = { workspacePath, engine, sessionId, ...(session.remote && remotePath ? { remotePath } : {}) };
     token = await ipc.beginMarkdownExport(
       t("chat.exportMarkdown"),
       markdownFilename(markdownTitle(session, untitled), untitled),
-      remote,
+      source,
     );
     if (!token) return;
 
@@ -35,9 +34,7 @@ export async function exportSessionMarkdown(session: MarkdownSession): Promise<v
     let bodyBytes = 0;
     let before: number | null | undefined;
     for (;;) {
-      const page = remote
-        ? await ipc.loadRemoteMarkdownPage(token, before)
-        : await loadHistoryPage(engine, sessionId, workspacePath, PAGE_SIZE, before, session);
+      const page = await ipc.loadMarkdownPage(token, before);
       const turns: MarkdownTurn[] = [];
       for (const message of page.messages) {
         const turn = markdownTurn(message);

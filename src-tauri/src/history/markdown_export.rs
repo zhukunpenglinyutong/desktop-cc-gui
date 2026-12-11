@@ -48,22 +48,22 @@ fn export_target(path: &Path) -> Result<(PathBuf, Option<fs::Metadata>), String>
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RemoteExportSource {
+pub struct ExportSource {
     workspace_path: String,
     engine: String,
     session_id: String,
-    remote_path: String,
+    remote_path: Option<String>,
 }
 
 struct PendingExport {
     target: PathBuf,
     expires_at: Instant,
-    remote: Option<RemoteExportSource>,
+    remote: Option<ExportSource>,
     snapshot: OnceCell<Arc<CachedSession>>,
 }
 
 impl PendingExport {
-    async fn remote_page(
+    async fn snapshot_page(
         &self,
         before_seq: Option<i64>,
         load: impl Future<Output = Result<Arc<CachedSession>, String>>,
@@ -95,7 +95,7 @@ impl MarkdownExports {
     fn authorize(
         &self,
         selection: Option<PathBuf>,
-        remote: Option<RemoteExportSource>,
+        remote: Option<ExportSource>,
     ) -> Result<Option<String>, String> {
         let Some(path) = selection else {
             return Ok(None);
@@ -145,7 +145,7 @@ pub async fn begin_markdown_export(
     exports: tauri::State<'_, MarkdownExports>,
     title: String,
     filename: String,
-    remote: Option<RemoteExportSource>,
+    remote: Option<ExportSource>,
 ) -> Result<Option<String>, String> {
     let (send, receive) = oneshot::channel();
     let dialog = app
@@ -171,26 +171,27 @@ pub async fn begin_markdown_export(
 }
 
 #[tauri::command]
-pub async fn load_remote_markdown_page(
+pub async fn load_markdown_page(
     state: tauri::State<'_, crate::AppState>,
     exports: tauri::State<'_, MarkdownExports>,
     token: String,
     before_seq: Option<i64>,
 ) -> Result<SessionPage, String> {
     let export = exports.snapshot_export(&token)?;
-    let source = export.remote.as_ref().ok_or("Expected a remote export")?;
-    export
-        .remote_page(
-            before_seq,
-            reader::remote_markdown_snapshot(
-                &state.db,
-                &source.workspace_path,
-                &source.engine,
-                &source.session_id,
-                &source.remote_path,
-            ),
-        )
-        .await
+    let source = export.remote.as_ref().ok_or("Missing export source")?;
+    export.snapshot_page(before_seq, async {
+        if let Some(remote_path) = &source.remote_path {
+            reader::remote_markdown_snapshot(&state.db, &source.workspace_path,
+                &source.engine, &source.session_id, remote_path).await
+        } else {
+            let db = Arc::clone(&state.db);
+            let engine = source.engine.clone();
+            let session_id = source.session_id.clone();
+            tauri::async_runtime::spawn_blocking(move ||
+                reader::local_markdown_snapshot(&db, &engine, &session_id)
+            ).await.map_err(|e| e.to_string())?
+        }
+    }).await
 }
 
 #[tauri::command]
@@ -280,11 +281,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn replacing_an_export_preserves_its_mode_and_new_exports_are_private() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let scratch = crate::plugins::test_support::Scratch::new();
         let existing = scratch.path("existing.md");
         fs::write(&existing, "old").unwrap();
         fs::set_permissions(&existing, fs::Permissions::from_mode(0o640)).unwrap();
+        let default_gid = fs::metadata(&existing).unwrap().gid();
+        let alternate = rustix::process::getgroups().unwrap().into_iter()
+            .find(|gid| gid.as_raw() != default_gid);
+        if let Some(gid) = alternate {
+            std::os::unix::fs::chown(&existing, None, Some(gid.as_raw())).unwrap();
+        }
+        let original = fs::metadata(&existing).unwrap();
         let exports = MarkdownExports::default();
         for (path, mode) in [(existing, 0o640), (scratch.path("new.md"), 0o600)] {
             let token = exports
@@ -294,10 +302,46 @@ mod tests {
             exports.take(&token).unwrap().write("updated").unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
             assert_eq!(
-                fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+                fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
                 mode
             );
+            if mode == 0o640 {
+                let updated = fs::metadata(&path).unwrap();
+                assert_eq!(updated.uid(), original.uid());
+                assert_eq!(updated.gid(), original.gid());
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn local_export_reads_one_fresh_snapshot_and_keeps_all_pages_stable() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let transcript = scratch.path("session.jsonl");
+        let lines = (0..215).map(|i| serde_json::json!({
+            "type":"assistant", "message":{"role":"assistant", "content":[{"type":"text", "text":format!("turn {i}")}]}
+        }).to_string()).collect::<Vec<_>>().join("\n");
+        fs::write(&transcript, lines).unwrap();
+        // A single OnceCell owns this immutable local parse even if live history
+        // is refreshed between pages. The reader test covers stale OpenCode parts.
+        let exports = MarkdownExports::default();
+        let token = exports.authorize(Some(scratch.path("local.md")), None).unwrap().unwrap();
+        let export = exports.snapshot_export(&token).unwrap();
+        let reads = std::cell::Cell::new(0);
+        let mut before = None;
+        let mut pages = Vec::new();
+        loop {
+            let page = export.snapshot_page(before, async {
+                reads.set(reads.get() + 1);
+                reader::markdown_snapshot_from_bytes(&scratch.0, "claude", &Default::default(), &fs::read(&transcript).unwrap())
+            }).await.unwrap();
+            fs::write(&transcript, "changed after first page").unwrap();
+            pages.push(page.messages.into_iter().map(|m| m.text).collect::<Vec<_>>());
+            before = page.next_before;
+            if before.is_none() { break; }
+        }
+        assert_eq!(reads.get(), 1);
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages.into_iter().rev().flatten().collect::<Vec<_>>(), (0..215).map(|i| format!("turn {i}")).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -320,7 +364,7 @@ mod tests {
         let mut before = None;
         loop {
             let page = export
-                .remote_page(before, async {
+                .snapshot_page(before, async {
                     transfers.set(transfers.get() + 1);
                     reader::markdown_snapshot_from_bytes(
                         &scratch.0,
