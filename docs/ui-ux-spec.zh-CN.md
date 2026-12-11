@@ -64,12 +64,14 @@
 
 ### 2.4 展开 / 收起动效
 
-- **把下面内容推开的展开/收起一律做高度过渡，不允许条件渲染直接闪现**（`{open && …}` 少了过渡就是瞬间抽走 / 塞回）。侧栏树/列表统一使用 `src/components/application/ai-chat/repo-tree.tsx` 的 `SidebarDisclosure`：一次读取列表高度与自然内容高度，再用数值高度过渡裁切容器（`180ms cubic-bezier(0.22, 1, 0.36, 1)`），避免 `grid-template-rows` 逐帧重新布局列表行；容器用 `contain: layout` 隔离内容，并用 `overflow: clip` 裁切而不建立滚动容器，让列表内的 sticky 控件仍相对侧栏滚动。无 `max-height` 猜值，也无 JS 逐帧测量。消息/面板级折叠继续用 `src/components/application/collapsible/collapsible.tsx` 的 `Collapsible`（额外 `opacity` + `visibility` 收尾，时长由调用点给）。**展开时不要强制 `visibility: visible`**：让内容继承祖先的 visibility，否则藏在隐藏页签/幕布（`visibility: hidden`）里的折叠内容仍会绘制——编辑器查找的替换行曾因此在切到下一个文件页签后残留。折叠行箭头沿用 `transition-transform duration-150` + 展开时 `rotate-90`，并同步 `aria-expanded`。
+- **把下面内容推开的展开/收起一律做高度过渡，不允许条件渲染直接闪现**（`{open && …}` 少了过渡就是瞬间抽走 / 塞回）。侧栏树/列表统一使用 `src/components/application/ai-chat/repo-tree.tsx` 的 `SidebarDisclosure`：一次读取列表高度与自然内容高度，再用数值高度过渡裁切容器（`180ms cubic-bezier(0.22, 1, 0.36, 1)`），避免 `grid-template-rows` 逐帧重新布局列表行；动画容器用 `contain: layout` 隔离内容，并用 `overflow: clip` 裁切而不增加滚动容器；与会话收束栏组合时，内层裁切也须使用 `overflow: clip`，让 sticky 箭头相对侧栏滚动。无 `max-height` 猜值，也无 JS 逐帧测量。消息/面板级折叠继续用 `src/components/application/collapsible/collapsible.tsx` 的 `Collapsible`（额外 `opacity` + `visibility` 收尾，时长由调用点给）。**展开时不要强制 `visibility: visible`**：让内容继承祖先的 visibility，否则藏在隐藏页签/幕布（`visibility: hidden`）里的折叠内容仍会绘制——编辑器查找的替换行曾因此在切到下一个文件页签后残留。折叠行箭头沿用 `transition-transform duration-150` + 展开时 `rotate-90`，并同步 `aria-expanded`。
 - **收起过程中内容保持挂载，动画结束才卸载**：内容要在关闭动画期间留在 DOM 里（`SIDEBAR_COLLAPSE_MS` = 180ms 后卸载，顺带回收分页等组件内状态，下次展开回到第一页），否则收起读起来是「啪」地消失。**例外：工作区分组**（`workspace-sections.tsx`）用 `SidebarDisclosure` 的 `keepMounted`，收起结束后行仍留在 DOM（`inert` + `aria-hidden`，不可点不可聚焦）——行首头像一旦卸载，重新展开时新的 `<img>` 会先闪回文件夹图标；行内线程列表仍照常收起卸载（分组收起时 `RepoItem` 收到折叠的 `open`，分页状态照常回收）。
 - **不用 `opacity` 淡出列表行**：列表淡出会在下方内容上留一帧合成残影（`repo-tree.tsx` 的注释记录了这次事故）；只裁切高度。收起期间给区域 `aria-hidden="true"` + `inert`，键盘与读屏不进入被裁掉的内容。长消息的「展开全文」（`CollapsibleMessage`，`max-height` + 渐变遮罩）是把气泡裁短而不是推动兄弟行，属于另一类视觉，不在这条规则内。
-- **回归**：`tests/browser/sidebar-collapse.html` 用 400 条合成会话逐帧采样工作区图标控制的完整列表收放，再验证 WORKTREES 分组与 worktree 子行；每个方向必须经过 ≥3 个中间帧、收起期间内容仍在 DOM（只有首尾两个值＝直接跳变）。`ai-chat-sidebar.test.tsx` 覆盖关闭时延迟卸载。
+- **回归**：`tests/browser/sidebar-collapse.html` 用 400 条合成会话逐帧采样工作区图标控制的完整列表收放，再验证 WORKTREES 分组与 worktree 子行；普通动态偏好下，每个方向必须经过 ≥3 个中间帧且收起期间内容仍在 DOM；系统开启减少动态效果时应立即收敛。`ai-chat-sidebar.test.tsx` 覆盖关闭时延迟卸载。
 
 ## 3. 状态与可用性
+
+- **侧栏已加载会话就地收束**：工作区 / worktree 的会话列表点击「加载更多」后，左侧树线外侧显示向上收束按钮；按钮占据列表最左侧独立的 28px 栏，覆盖当前列表高度；分页按钮和引擎分组标题从栏右侧开始，二者的左侧内边距与分组箭头均不能被收束栏遮挡。折叠区域使用不建立滚动容器的裁切，让箭头从栏顶部开始并随侧栏内容滚动吸附在可视顶部。点击只把该列表分页恢复到初始页，不折叠工作区、不切换当前对话、不影响其他工作区；随后仍可正常「加载更多」。按引擎分组时同样恢复各引擎的初始条数，保留引擎分组的展开状态。底部「收起」保留；两处收起都会将焦点移至本列表「加载更多」，并将恢复后的短列表滚入可视区。会话的 hover / 选中底色与点击命中区保持一致，仅铺在会话按钮上；左侧收束按钮与会话按钮的点击区域分离，整行仍保留右键菜单与组内悬停操作。按钮沿用语义配色与 `lucide` 向上箭头，提供中英韩提示与键盘焦点环；初始页不显示。
 
 - **聊天轮次目录**：已加载的时间线有至少 3 条可见用户消息时，在聊天视口右上角预留空间显示轮次目录胶囊按钮，列表图标旁显示当前轮次与已加载总数。悬停或键盘聚焦可预览；第一次点击保持展开，再点按钮收起。卡片标题栏固定，打开时仅滚动目录列表，让高亮的当前轮次可见。列表按已加载历史顺序显示轮次编号和单行摘要，摘要略去内部上下文与 Bot 指令。点击某轮会暂停尾部跟随，回复继续变长时保持阅读位置；跳转期间加载更早历史仍按原消息定位。即使末尾多轮同屏，仍显示选中的轮次，直到手动滚动或发起其他跳转。Esc、移开指针或选择轮次会收起浮层，系统开启减少动态效果时直接跳转。切走页签时卸载目录并停止锚点跟踪。
 

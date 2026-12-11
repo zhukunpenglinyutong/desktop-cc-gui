@@ -51,6 +51,8 @@ interface Sample {
   h: number;
   /** Whether the region's rows were still in the DOM at this sample. */
   content: boolean;
+  /** Computed transition so reduced-motion checks distinguish layout from motion. */
+  transition: string;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -111,6 +113,7 @@ async function sampleHeights(
       t: Math.round(performance.now() - start),
       h: Math.round(region.getBoundingClientRect().height * 10) / 10,
       content: hasContent(),
+      transition: getComputedStyle(region).transition,
     });
   };
   record();
@@ -153,6 +156,18 @@ function Harness() {
     async function run() {
       const failures: string[] = [];
       const lines: string[] = [];
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const expectMotion = (samples: Sample[], description: string) => {
+        const intermediates = intermediateCount(samples);
+        const valid = reducedMotion
+          ? samples.every((sample) => sample.transition === "none")
+          : intermediates >= 3;
+        if (!valid) {
+          failures.push(
+            `${description}: expected ${reducedMotion ? "transitions disabled" : "intermediate frames"}, got ${describe(samples)}`,
+          );
+        }
+      };
       await sleep(500);
 
       // Stress the actual folder icon with a large synthetic session list.
@@ -168,11 +183,11 @@ function Harness() {
         "合成会话 400",
       );
       lines.push(`400-session collapse: ${describe(threadCollapse)}`);
-      if (intermediateCount(threadCollapse) < 3) {
-        failures.push(`400-session collapse jumped: ${describe(threadCollapse)}`);
-      }
+      expectMotion(threadCollapse, "400-session collapse");
       const threadMidClose = threadCollapse.find((sample) => sample.t >= 80);
-      if (!threadMidClose?.content) failures.push("400-session content unmounted before the close motion finished");
+      if (!reducedMotion && !threadMidClose?.content) {
+        failures.push("400-session content unmounted before the close motion finished");
+      }
       if (threadCollapse[threadCollapse.length - 1]?.content !== false) {
         failures.push("400-session content remained mounted after close");
       }
@@ -183,7 +198,7 @@ function Harness() {
         "合成会话 400",
       );
       lines.push(`400-session expand: ${describe(threadExpand)}`);
-      if (intermediateCount(threadExpand) < 3) failures.push(`400-session expand jumped: ${describe(threadExpand)}`);
+      expectMotion(threadExpand, "400-session expand");
       if (Math.abs((threadExpand.at(-1)?.h ?? 0) - threadOpenHeight) > 2) {
         failures.push("400-session list did not return to its open height");
       }
@@ -201,15 +216,15 @@ function Harness() {
         "pr-201-fix",
       );
       lines.push(`collapse group: ${describe(collapse)}`);
-      if (intermediateCount(collapse) < 3) {
-        failures.push(`group collapse jumped instead of animating: ${describe(collapse)}`);
-      }
+      expectMotion(collapse, "worktree group collapse");
       if ((collapse[collapse.length - 1]?.h ?? Infinity) > groupOpenHeight - 40) {
         failures.push(`group did not collapse: ${describe(collapse)}`);
       }
-      const midClose = (collapse.find((s) => s.t >= 80) ?? collapse[collapse.length - 1])!;
+      const midClose = reducedMotion
+        ? collapse[collapse.length - 1]!
+        : (collapse.find((s) => s.t >= 80) ?? collapse[collapse.length - 1])!;
       lines.push(`at ${midClose.t}ms after collapse click → ${midClose.h}px, rows mounted: ${midClose.content}`);
-      if (!midClose.content) {
+      if (!reducedMotion && !midClose.content) {
         failures.push("rows unmounted before the close animation could show them");
       }
       if (collapse[collapse.length - 1]?.content !== false) {
@@ -224,9 +239,7 @@ function Harness() {
         "pr-201-fix",
       );
       lines.push(`expand group: ${describe(expand)}`);
-      if (intermediateCount(expand) < 3) {
-        failures.push(`group expand jumped instead of animating: ${describe(expand)}`);
-      }
+      expectMotion(expand, "worktree group expand");
       if (Math.abs((expand[expand.length - 1]?.h ?? 0) - groupOpenHeight) > 2) {
         failures.push(`group did not return to its open height: ${describe(expand)}`);
       }
@@ -241,9 +254,7 @@ function Harness() {
         "worktree thread A",
       );
       lines.push(`expand worktree child: ${describe(child)}`);
-      if (intermediateCount(child) < 3) {
-        failures.push(`worktree child expand jumped instead of animating: ${describe(child)}`);
-      }
+      expectMotion(child, "worktree child expand");
       if ((child[child.length - 1]?.h ?? 0) <= closedHeight + 10) {
         failures.push(`worktree child threads did not appear: ${describe(child)}`);
       }

@@ -159,7 +159,7 @@ it("展开只显示 threadLimit 条,收起再展开不会保留加载更多", as
   expect(namedThreadCount()).toBe(5);
 });
 
-it("收起会话列表时裁切高度而不做透明度淡出", async () => {
+it("会话列表按行错峰展开、反序收回", async () => {
   const threads = Array.from({ length: 3 }, (_, index) => ({
     id: `codex/s-${index}`,
     label: `对话${index}`,
@@ -174,20 +174,14 @@ it("收起会话列表时裁切高度而不做透明度淡出", async () => {
   });
   expect(namedThreadCount()).toBe(3);
 
-  const panel = [...node.querySelectorAll<HTMLElement>("[data-sidebar-disclosure]")].find(
-    (el) => el.textContent?.includes("对话0"),
-  );
-  if (!panel) throw new Error("no collapse panel");
-  const bounds = vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 240, 120));
+  const rows = [...node.querySelectorAll<HTMLElement>("[data-sidebar-cascade-row]")];
+  expect(rows.length).toBeGreaterThanOrEqual(3);
+  expect(rows.slice(0, 3).map((row) => row.style.transitionDelay)).toEqual(["0ms", "22ms", "44ms"]);
+  expect(rows.every((row) => row.style.transitionDuration === "140ms")).toBe(true);
   await act(async () => rowFor("a").click());
-  expect(panel.style.height).toBe("0px");
-  expect(panel.style.transition).toContain("height 180ms");
-  expect(panel.className).not.toMatch(/opacity-0/);
-  expect(panel.querySelector(".min-h-0.overflow-clip")).toBeTruthy();
-  // Still in the DOM so the height can clip shut; the next workspace must
-  // not see a faded copy of these rows.
+  expect(rows.slice(0, 3).map((row) => row.style.transitionDelay)).toEqual(["44ms", "22ms", "0ms"]);
+  expect(rows.slice(0, 3).map((row) => row.style.gridTemplateRows)).toEqual(["0fr", "0fr", "0fr"]);
   expect(namedThreadCount()).toBe(3);
-  bounds.mockRestore();
 });
 
 it("系统开启减少动态效果时立即收起并卸载普通会话列表", async () => {
@@ -211,7 +205,7 @@ it("系统开启减少动态效果时立即收起并卸载普通会话列表", a
     const panel = node.querySelector<HTMLElement>("[data-sidebar-disclosure][aria-hidden='true']");
     expect(panel).toBeTruthy();
     expect(panel?.querySelector("button")).toBeNull();
-    expect(panel?.style.transition).toBe("none");
+    expect(panel?.querySelector("[data-sidebar-cascade-row]")).toBeNull();
   } finally {
     if (descriptor) Object.defineProperty(window, "matchMedia", descriptor);
     else Reflect.deleteProperty(window, "matchMedia");

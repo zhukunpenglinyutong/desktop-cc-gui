@@ -708,6 +708,14 @@ function WorktreeGroup({
 /** Sidebar disclosure close animation length. Content unmounts when it ends,
  *  so the next expand remounts thread pagination at page 0. */
 const SIDEBAR_COLLAPSE_MS = 180;
+const SIDEBAR_ROW_CASCADE_STEP_MS = 22;
+const SIDEBAR_ROW_CASCADE_DURATION_MS = 140;
+
+function sidebarCascadeDuration(rowCount: number): number {
+  return prefersReducedMotion()
+    ? 0
+    : Math.max(0, rowCount) * SIDEBAR_ROW_CASCADE_STEP_MS + SIDEBAR_ROW_CASCADE_DURATION_MS;
+}
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined"
@@ -733,20 +741,36 @@ function prefersReducedMotion(): boolean {
 export function SidebarDisclosure({
   expanded,
   keepMounted = false,
+  cascadeRows = false,
+  cascadeCount = 0,
   children,
 }: {
   expanded: boolean;
   keepMounted?: boolean;
+  cascadeRows?: boolean;
+  cascadeCount?: number;
   children: ReactNode;
 }) {
   const [mounted, setMounted] = useState(expanded);
   const panelRef = useRef<HTMLDivElement>(null);
-  const contentRef = useRef<HTMLDivElement>(null);
   const previousExpanded = useRef(expanded);
   const initialHeight = useRef(expanded ? "auto" : "0px");
   useLayoutEffect(() => {
+    if (cascadeRows) {
+      if (expanded) {
+        setMounted(true);
+        return;
+      }
+      if (keepMounted || !mounted) return;
+      if (prefersReducedMotion()) {
+        setMounted(false);
+        return;
+      }
+      const timeout = window.setTimeout(() => setMounted(false), sidebarCascadeDuration(cascadeCount));
+      return () => window.clearTimeout(timeout);
+    }
     const panel = panelRef.current;
-    const content = contentRef.current;
+    const content = panel?.firstElementChild;
     if (!panel || !content || previousExpanded.current === expanded) return;
 
     // A disclosure loaded collapsed has no children yet. Mount first; the
@@ -777,20 +801,72 @@ export function SidebarDisclosure({
     panel.style.height = `${to}px`;
     const timeout = window.setTimeout(finish, SIDEBAR_COLLAPSE_MS);
     return () => window.clearTimeout(timeout);
-  }, [expanded, keepMounted, mounted]);
+  }, [expanded, keepMounted, mounted, cascadeRows, cascadeCount]);
 
   return (
     <div
       ref={panelRef}
       data-sidebar-disclosure
-      style={{ height: initialHeight.current }}
+      style={cascadeRows ? undefined : { height: initialHeight.current }}
       aria-hidden={!expanded}
       {...(!expanded ? { inert: "" } : {})}
-      className="overflow-clip"
+      className={cx("overflow-clip", !cascadeRows && "[contain:layout]")}
     >
-      {/* overflow-clip preserves clipping without trapping sticky sidebar controls. */}
-      <div ref={contentRef} className="min-h-0 overflow-clip [contain:layout]">
+      <div className={cx("min-h-0", cascadeRows ? "overflow-clip" : "overflow-hidden")}>
         {mounted ? children : null}
+      </div>
+    </div>
+  );
+}
+
+/** A conversation row unfolds from the folder edge and is consumed in reverse
+ *  order. Grid-track clipping changes each row's layout height without fading
+ *  the list or measuring it on every frame. */
+function SidebarCascadeRow({
+  expanded,
+  index,
+  count,
+  children,
+}: {
+  expanded: boolean;
+  index: number;
+  count: number;
+  children: ReactNode;
+}) {
+  const reducedMotion = prefersReducedMotion();
+  const delay = reducedMotion
+    ? 0
+    : (expanded ? index : Math.max(0, count - 1 - index)) * SIDEBAR_ROW_CASCADE_STEP_MS;
+  const duration = reducedMotion ? 0 : SIDEBAR_ROW_CASCADE_DURATION_MS;
+  return (
+    <div
+      data-sidebar-cascade-row
+      data-sequence-index={index}
+      aria-hidden={!expanded}
+      {...(!expanded ? { inert: "" } : {})}
+      style={{
+        transitionProperty: "grid-template-rows",
+        transitionDuration: `${duration}ms`,
+        transitionDelay: `${delay}ms`,
+        transitionTimingFunction: "cubic-bezier(0.2, 0.7, 0.2, 1)",
+        gridTemplateRows: expanded ? "1fr" : "0fr",
+      }}
+      className="grid min-h-0 overflow-clip"
+    >
+      <div className="min-h-0 overflow-clip">
+        <div
+          style={{
+            transform: expanded ? "translateX(0) scaleY(1)" : "translateX(-3px) scaleY(0.94)",
+            transformOrigin: expanded ? "top" : "bottom",
+            transitionProperty: "transform",
+            transitionDuration: `${duration}ms`,
+            transitionDelay: `${delay}ms`,
+            transitionTimingFunction: "cubic-bezier(0.2, 0.7, 0.2, 1)",
+          }}
+          className="pb-0.5"
+        >
+          {children}
+        </div>
       </div>
     </div>
   );
@@ -802,6 +878,7 @@ function RepoThreadList({
   expanded,
   threads,
   threadLimit,
+  cascadeRows = false,
   activeThreadId,
   onThreadSelect,
   onThreadAction,
@@ -811,6 +888,7 @@ function RepoThreadList({
   expanded: boolean;
   threads: AiChatThread[];
   threadLimit?: number;
+  cascadeRows?: boolean;
   activeThreadId?: string;
   onThreadSelect?: (id: string) => void;
   onThreadAction?: (id: string, action: ThreadAction) => void;
@@ -819,18 +897,36 @@ function RepoThreadList({
    *  parent repo's WORKTREES group), so it folds away with the threads. */
   trailing?: ReactNode;
 }) {
-  return (
-    <SidebarDisclosure expanded={expanded}>
+  const [cascadeCount, setCascadeCount] = useState(
+    Math.min(threads.length, threadLimit ?? threads.length) + (trailing ? 1 : 0),
+  );
+  const updateCascadeCount = useCallback(
+    (count: number) => setCascadeCount(count + (trailing ? 1 : 0)),
+    [trailing],
+  );
+  const contents = (
+    <>
       <PagedThreadList
         expanded={expanded}
         threads={threads}
         threadLimit={threadLimit}
+        cascadeRows={cascadeRows}
+        onCascadeCountChange={updateCascadeCount}
         activeThreadId={activeThreadId}
         onThreadSelect={onThreadSelect}
         onThreadAction={onThreadAction}
         onThreadContextMenu={onThreadContextMenu}
       />
-      {trailing}
+      {cascadeRows && trailing ? (
+        <SidebarCascadeRow expanded={expanded} index={cascadeCount - 1} count={cascadeCount}>
+          {trailing}
+        </SidebarCascadeRow>
+      ) : trailing}
+    </>
+  );
+  return (
+    <SidebarDisclosure expanded={expanded} cascadeRows={cascadeRows} cascadeCount={cascadeCount}>
+      {contents}
     </SidebarDisclosure>
   );
 }
@@ -853,7 +949,7 @@ function EngineThreadGroups({
   renderThread,
 }: {
   groups: PagedEngineGroup[];
-  renderThread: (thread: AiChatThread, inGroup: boolean) => ReactNode;
+  renderThread: (thread: AiChatThread, index: number, inGroup?: boolean) => ReactNode;
 }) {
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const toggle = (engine: string) =>
@@ -899,7 +995,7 @@ function EngineThreadGroups({
             <SidebarDisclosure expanded={open}>
               <div className="relative ml-4 flex flex-col gap-0.5 pt-0.5">
                 <TreeConnector count={items.length} />
-                {items.map((thread) => renderThread(thread, true))}
+                {items.map((thread, index) => renderThread(thread, index, true))}
               </div>
             </SidebarDisclosure>
           </div>
@@ -917,6 +1013,8 @@ function PagedThreadList({
   expanded,
   threads,
   threadLimit,
+  cascadeRows = false,
+  onCascadeCountChange,
   activeThreadId,
   onThreadSelect,
   onThreadAction,
@@ -925,6 +1023,8 @@ function PagedThreadList({
   expanded: boolean;
   threads: AiChatThread[];
   threadLimit?: number;
+  cascadeRows?: boolean;
+  onCascadeCountChange?: (count: number) => void;
   activeThreadId?: string;
   onThreadSelect?: (id: string) => void;
   onThreadAction?: (id: string, action: ThreadAction) => void;
@@ -936,6 +1036,12 @@ function PagedThreadList({
   // 挂载，重开后重新挂载即从 page 0 开始；动画期间快速重开时在 render 中直接
   // 调整（React 推荐的 adjust-state-during-render 模式，effect 会先闪一帧旧页）。
   const [page, setPage] = useState(0);
+  const [pageCollapseTarget, setPageCollapseTarget] = useState<number | null>(null);
+  const [cascadeOpen, setCascadeOpen] = useState(false);
+  const pageCollapseTimer = useRef<number | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const [prevExpanded, setPrevExpanded] = useState(expanded);
   if (prevExpanded !== expanded) {
     setPrevExpanded(expanded);
@@ -976,23 +1082,113 @@ function PagedThreadList({
         hiddenCount: groups.reduce((sum, group) => sum + group.hiddenCount, 0),
       }
     : paginateThreads(shownThreads, threadLimit, page);
+  const initialVisibleCount = paginateThreads(shownThreads, threadLimit, 0).visibleThreads.length;
   const pageButtonClasses =
     "flex w-full cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-4 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
-  const renderThread = (thread: AiChatThread, inGroup = false) => (
-    <ThreadItem
-      key={thread.id ?? thread.label}
-      {...thread}
-      // 分组标题已带引擎图标，组内行不再重复。
-      engine={inGroup ? undefined : thread.engine}
-      filteredOut={filtering && !threadMatchesEngines(thread, hidden)}
-      isSelected={thread.id ? thread.id === activeThreadId : thread.isSelected}
-      onSelect={onThreadSelect}
-      onAction={onThreadAction}
-      onContextMenu={onThreadContextMenu}
-    />
-  );
-  return (
-    <div className="relative flex w-full flex-col gap-0.5 pt-0.5">
+  const pageButtonCount = Number(hiddenCount > 0) + Number(page > 0);
+  const totalRows = grouped
+    ? groups.reduce((count, group) => count + group.visibleThreads.length + 1, 0) + pageButtonCount
+    : visibleThreads.length + pageButtonCount;
+  const rowsForCollapse = Math.max(0, visibleThreads.length - initialVisibleCount) + Number(page > 0);
+  const collapseLoaded = () => {
+    if (cascadeRows && page > 0 && !prefersReducedMotion()) {
+      if (pageCollapseTimer.current !== null) window.clearTimeout(pageCollapseTimer.current);
+      restoreFocus.current = true;
+      setPageCollapseTarget(initialVisibleCount);
+      pageCollapseTimer.current = window.setTimeout(() => {
+        pageCollapseTimer.current = null;
+        setPage(0);
+        setPageCollapseTarget(null);
+      }, sidebarCascadeDuration(rowsForCollapse));
+      return;
+    }
+    restoreFocus.current = true;
+    setPageCollapseTarget(null);
+    setPage(0);
+  };
+
+  useLayoutEffect(() => {
+    if (!cascadeRows || expanded) return;
+    restoreFocus.current = false;
+    if (pageCollapseTimer.current !== null) window.clearTimeout(pageCollapseTimer.current);
+    pageCollapseTimer.current = null;
+    setPageCollapseTarget(null);
+  }, [cascadeRows, expanded]);
+
+  useLayoutEffect(() => {
+    if (!cascadeRows) return;
+    // Commit every row at 0fr before the first open target is assigned. One
+    // list-level flush avoids per-row forced layouts.
+    if (listRef.current) void listRef.current.offsetHeight;
+    setCascadeOpen(expanded);
+  }, [cascadeRows, expanded]);
+
+  useLayoutEffect(() => {
+    onCascadeCountChange?.(totalRows);
+  }, [onCascadeCountChange, totalRows]);
+
+  useEffect(() => () => {
+    if (pageCollapseTimer.current !== null) window.clearTimeout(pageCollapseTimer.current);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (page !== 0 || !restoreFocus.current || !expanded) return;
+    restoreFocus.current = false;
+    // The rail disappears with the extra rows. Keep keyboard users on the
+    // same list and bring its compact version back into the scroll viewport.
+    moreRef.current?.focus({ preventScroll: true });
+    listRef.current?.scrollIntoView({ block: "nearest", behavior: "instant" });
+  }, [page, expanded]);
+
+  const renderThread = (thread: AiChatThread, index: number, inGroup = false) => {
+    const item = (
+      <ThreadItem
+        {...thread}
+        // 分组标题已带引擎图标，组内行不再重复。
+        engine={inGroup ? undefined : thread.engine}
+        filteredOut={filtering && !threadMatchesEngines(thread, hidden)}
+        isSelected={thread.id ? thread.id === activeThreadId : thread.isSelected}
+        onSelect={onThreadSelect}
+        onAction={onThreadAction}
+        onContextMenu={onThreadContextMenu}
+      />
+    );
+    if (!cascadeRows) return item;
+    const addedStart = page === 0 ? 0 : Math.min(initialVisibleCount + (page - 1) * 50, visibleThreads.length);
+    const isPageAddedRow = page > 0 && index >= addedStart;
+    const pageAdditionOpening = cascadeOpen && isPageAddedRow && pageCollapseTarget === null;
+    const sequenceIndex = pageAdditionOpening ? index - addedStart : index;
+    const sequenceCount = pageAdditionOpening ? visibleThreads.length - addedStart : totalRows;
+    const rowExpanded = cascadeOpen && (pageCollapseTarget === null || index < pageCollapseTarget);
+    return (
+      <SidebarCascadeRow key={thread.id ?? thread.label} expanded={rowExpanded} index={sequenceIndex} count={sequenceCount}>
+        {item}
+      </SidebarCascadeRow>
+    );
+  };
+  const showMoreButton = hiddenCount > 0 ? (
+    <button
+      ref={moreRef}
+      type="button"
+      disabled={pageCollapseTarget !== null}
+      onClick={() => setPage((value) => value + 1)}
+      className={cx(pageButtonClasses, pageCollapseTarget !== null && "cursor-default")}
+    >
+      <span className="truncate">{t("chat.showMoreSessions")}</span>
+    </button>
+  ) : null;
+  const showFewerButton = page > 0 ? (
+    <button
+      type="button"
+      disabled={pageCollapseTarget !== null}
+      onClick={collapseLoaded}
+      className={cx(pageButtonClasses, pageCollapseTarget !== null && "cursor-default")}
+    >
+      {t("chat.showFewerSessions")}
+    </button>
+  ) : null;
+  const listContent = (
+    <>
       {filtering && shownThreads.length === 0 && threads.length > 0 ? (
         <span className="py-[5px] pr-2 pl-9 text-caption-1-medium text-text-tertiary">
           {t("chat.engineFilterNoMatch")}
@@ -1002,27 +1198,31 @@ function PagedThreadList({
       ) : (
         <>
           <TreeConnector count={visibleThreads.length} />
-          {visibleThreads.map((thread) => renderThread(thread))}
+          {visibleThreads.map((thread, index) => renderThread(thread, index))}
         </>
       )}
-      {hiddenCount > 0 ? (
-        <button
-          type="button"
-          onClick={() => setPage((value) => value + 1)}
-          className={pageButtonClasses}
+      {showMoreButton && (cascadeRows ? (
+        <SidebarCascadeRow expanded={cascadeOpen} index={visibleThreads.length} count={totalRows}>
+          {showMoreButton}
+        </SidebarCascadeRow>
+      ) : showMoreButton)}
+      {showFewerButton && (cascadeRows ? (
+        <SidebarCascadeRow
+          expanded={cascadeOpen && pageCollapseTarget === null}
+          index={visibleThreads.length + Number(hiddenCount > 0)}
+          count={totalRows}
         >
-          <span className="truncate">{t("chat.showMoreSessions")}</span>
-        </button>
-      ) : null}
-      {page > 0 ? (
-        <button
-          type="button"
-          onClick={() => setPage(0)}
-          className={pageButtonClasses}
-        >
-          {t("chat.showFewerSessions")}
-        </button>
-      ) : null}
+          {showFewerButton}
+        </SidebarCascadeRow>
+      ) : showFewerButton)}
+    </>
+  );
+  return (
+    <div
+      ref={listRef}
+      className={cx("relative flex w-full flex-col pt-0.5", cascadeRows ? "gap-0" : "gap-0.5")}
+    >
+      {listContent}
     </div>
   );
 }
@@ -1099,6 +1299,7 @@ export function RepoItem({
         expanded={expanded}
         threads={repo.threads}
         threadLimit={repo.threadLimit}
+        cascadeRows
         activeThreadId={activeThreadId}
         onThreadSelect={onThreadSelect}
         onThreadAction={onThreadAction}

@@ -1,5 +1,14 @@
 # Chat streaming regression
 
+Open `/tests/browser/sidebar-loaded-sessions.html` for the session list's
+left-rail collapse control. Load another page of synthetic conversations,
+collapse them from the gutter button, confirm the workspace stays expanded
+and the list returns to its initial page, then load more again. The fixture
+checks `elementFromPoint` over the left edge of both pagination controls and
+the rail itself, and confirms the arrow stays at the visible top while the
+outer sidebar scrolls; open `?grouped=true` to also check the engine-group chevron.
+No saved conversation or engine process is used.
+
 Open `/tests/browser/file-tree-features.html?reset=1` for the real file tree
 against a synthetic directory listing. Expand `a` once to reach
 `a/b/c` and show its file. The readout shows every
@@ -223,10 +232,11 @@ app, no backend.
 
 Open `/tests/browser/sidebar-collapse.html` to check the workspace's 400-session
 list plus its worktree disclosures frame by frame. Each close and expand must
-pass through intermediate heights instead of jumping; collapsed content stays
-mounted during the 180ms close transition. The fixture drives the real
-AiChatSidebar and reports sampled start/end heights and intermediate frame
-counts; no app DB, real workspace, or engine process is used.
+pass through intermediate heights when reduced motion is off; with reduced
+motion on, each change must finish immediately. Collapsed content stays
+mounted during the 180ms close transition when motion is enabled. The fixture
+drives the real AiChatSidebar and reports sampled start/end heights and
+intermediate frame counts; no app DB, real workspace, or engine process is used.
 
 Open `/tests/browser/agent-prompt-menus.html` to check the composer's `#`
 agent picker and `!` prompt picker against seeded stores: the agent menu
