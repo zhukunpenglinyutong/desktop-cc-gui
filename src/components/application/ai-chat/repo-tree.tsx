@@ -333,6 +333,7 @@ function RepoHeaderRow({
   return (
     <div
       onContextMenu={onContextMenu}
+      data-sidebar-workspace-header
       className="group relative z-20 flex w-full cursor-pointer items-center gap-2 rounded-2lg bg-background-primary-default p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
     >
       <button
@@ -765,9 +766,13 @@ export function SidebarDisclosure({
   const [visualOpen, setVisualOpen] = useState(expanded);
   const [instant, setInstant] = useState(true);
   const [moving, setMoving] = useState(false);
-  const panelRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const previousExpanded = useRef(expanded);
   const initialHeight = useRef(expanded ? "auto" : "0px");
+  const attachPanel = useCallback((panel: HTMLDivElement | null) => {
+    panelRef.current = panel;
+    if (panel) panel.style.height = initialHeight.current;
+  }, []);
   // Pagination can change the count while open without starting a disclosure.
   const countRef = useRef(cascadeCount);
   useLayoutEffect(() => { countRef.current = cascadeCount; }, [cascadeCount]);
@@ -828,11 +833,10 @@ export function SidebarDisclosure({
 
   return (
     <div
-      ref={panelRef}
+      ref={attachPanel}
       data-sidebar-disclosure
       style={{
-        height: initialHeight.current,
-        clipPath: cascadeRows ? (expanded || moving ? "inset(0px -8px -96px -8px)" : "inset(0px)") : undefined,
+        clipPath: cascadeRows ? (expanded || moving ? "inset(0px -8px 0px -8px)" : "inset(0px)") : undefined,
       }}
       aria-hidden={!expanded}
       {...(!expanded ? { inert: "" } : {})}

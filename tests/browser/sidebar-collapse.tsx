@@ -55,6 +55,20 @@ interface Sample {
   transition: string;
 }
 
+interface HeaderSample {
+  t: number;
+  height: number;
+  top: number;
+  transform: string;
+  ancestorTransforms: string[];
+}
+
+interface BranchSample {
+  t: number;
+  trunkScale: number;
+  cardOpacity: number[];
+}
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function buttonWithText(text: string): HTMLButtonElement {
@@ -94,6 +108,82 @@ function repoThreadRegion(label: string): HTMLElement {
   return region;
 }
 
+function workspaceHeader(label: string): HTMLElement {
+  const button = [...document.querySelectorAll("button[aria-expanded]")].find((item) =>
+    item.textContent?.includes(label),
+  );
+  const header = button?.closest<HTMLElement>("[data-sidebar-workspace-header]");
+  if (!header) throw new Error(`no workspace header for ${label}`);
+  return header;
+}
+
+function headerRecorder(header: HTMLElement): { samples: HeaderSample[]; record: () => void } {
+  const samples: HeaderSample[] = [];
+  const start = performance.now();
+  const record = () => {
+    const rect = header.getBoundingClientRect();
+    const ancestorTransforms: string[] = [];
+    for (let node = header.parentElement; node; node = node.parentElement) {
+      ancestorTransforms.push(getComputedStyle(node).transform);
+    }
+    samples.push({
+      t: Math.round(performance.now() - start),
+      height: rect.height,
+      top: rect.top,
+      transform: getComputedStyle(header).transform,
+      ancestorTransforms,
+    });
+  };
+  return { samples, record };
+}
+
+function assertHeaderInvariant(samples: HeaderSample[], failures: string[], label: string) {
+  const first = samples[0];
+  if (!first) {
+    failures.push(`${label}: no header samples`);
+    return;
+  }
+  const changed = samples.find((sample) =>
+    Math.abs(sample.height - first.height) > 0.05 ||
+    Math.abs(sample.top - first.top) > 0.05 ||
+    sample.transform !== first.transform ||
+    sample.ancestorTransforms.some((transform, index) => transform !== first.ancestorTransforms[index]),
+  );
+  if (changed) {
+    failures.push(`${label}: header changed at ${changed.t}ms (height ${first.height}→${changed.height}, transform ${first.transform}→${changed.transform})`);
+  }
+}
+
+function branchRecorder(region: HTMLElement): { samples: BranchSample[]; record: () => void } {
+  const samples: BranchSample[] = [];
+  const started = performance.now();
+  const record = () => {
+    const trunk = region.querySelector<HTMLElement>("[data-sidebar-branch-trunk]");
+    const trunkTransform = trunk ? new DOMMatrixReadOnly(getComputedStyle(trunk).transform) : null;
+    const cards = [...region.querySelectorAll<HTMLElement>("[data-sidebar-branch-card]")].slice(0, 8);
+    samples.push({
+      t: performance.now() - started,
+      trunkScale: trunkTransform?.m22 ?? 0,
+      cardOpacity: cards.map((card) => Number.parseFloat(getComputedStyle(card).opacity)),
+    });
+  };
+  return { samples, record };
+}
+
+function assertBranchMotion(samples: BranchSample[], failures: string[], label: string, opening: boolean) {
+  const trunkValues = samples.map((sample) => sample.trunkScale);
+  const trunkMoved = trunkValues.some((value) => value > 0.05) && trunkValues.some((value) => value < 0.95);
+  const cardValues = samples.flatMap((sample) => sample.cardOpacity);
+  const cardMoved = cardValues.some((value) => value > 0.05) && cardValues.some((value) => value < 0.95);
+  if (!trunkMoved) failures.push(`${label}: trunk did not show intermediate scaleY frames`);
+  if (!cardMoved) failures.push(`${label}: branch cards did not fade independently through intermediate frames`);
+  // The stagger should make adjacent visible cards reach their endpoint at
+  // different frames; long-tail rows are capped after the first eight.
+  const endpointFrames = samples.map((sample) => sample.cardOpacity.filter((opacity) => opening ? opacity >= 0.99 : opacity <= 0.01).length);
+  const distinct = new Set(endpointFrames).size;
+  if (distinct < 3) failures.push(`${label}: fewer than three distinct card stagger states were sampled`);
+}
+
 /** Record the region height before the click, right after it, and once per
  *  animation frame for `ms`. */
 async function sampleHeights(
@@ -101,6 +191,7 @@ async function sampleHeights(
   ms: number,
   click: () => void,
   contentMarker: string,
+  recordExtra?: () => void,
 ): Promise<Sample[]> {
   const samples: Sample[] = [];
   const start = performance.now();
@@ -115,6 +206,7 @@ async function sampleHeights(
       content: hasContent(),
       transition: getComputedStyle(region).transition,
     });
+    recordExtra?.();
   };
   record();
   click();
@@ -172,16 +264,22 @@ function Harness() {
 
       // Stress the actual folder icon with a large synthetic session list.
       const threads = repoThreadRegion("parent-repo");
+      const header = workspaceHeader("parent-repo");
       const threadOpenHeight = threads.getBoundingClientRect().height;
       if (!threads.textContent?.includes("合成会话 400")) {
         failures.push("synthetic conversation rows were not mounted");
       }
+      const collapseHeaderRecorder = headerRecorder(header);
+      const collapseBranchRecorder = branchRecorder(threads);
       const threadCollapse = await sampleHeights(
         threads,
-        400,
+        550,
         () => buttonWithText("parent-repo").click(),
         "合成会话 400",
+        () => { collapseHeaderRecorder.record(); collapseBranchRecorder.record(); },
       );
+      assertHeaderInvariant(collapseHeaderRecorder.samples, failures, "400-session collapse header");
+      assertBranchMotion(collapseBranchRecorder.samples, failures, "400-session collapse", false);
       lines.push(`400-session collapse: ${describe(threadCollapse)}`);
       expectMotion(threadCollapse, "400-session collapse");
       const threadMidClose = threadCollapse.find((sample) => sample.t >= 80);
@@ -191,12 +289,17 @@ function Harness() {
       if (threadCollapse[threadCollapse.length - 1]?.content !== false) {
         failures.push("400-session content remained mounted after close");
       }
+      const expandHeaderRecorder = headerRecorder(header);
+      const expandBranchRecorder = branchRecorder(threads);
       const threadExpand = await sampleHeights(
         threads,
-        400,
+        550,
         () => buttonWithText("parent-repo").click(),
         "合成会话 400",
+        () => { expandHeaderRecorder.record(); expandBranchRecorder.record(); },
       );
+      assertHeaderInvariant(expandHeaderRecorder.samples, failures, "400-session expand header");
+      assertBranchMotion(expandBranchRecorder.samples, failures, "400-session expand", true);
       lines.push(`400-session expand: ${describe(threadExpand)}`);
       expectMotion(threadExpand, "400-session expand");
       if (Math.abs((threadExpand.at(-1)?.h ?? 0) - threadOpenHeight) > 2) {

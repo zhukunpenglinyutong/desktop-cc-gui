@@ -61,6 +61,7 @@ interface SortableRowProps<T extends { id?: string }> {
   /** Drop resolved to another section container (null target = ungrouped);
    *  null prop = cross-section drops disabled. */
   onGroupDrop: ((targetSectionId: string | null) => void) | null;
+  layoutActive: boolean;
 }
 
 function SortableRow<T extends { id?: string }>({
@@ -72,6 +73,7 @@ function SortableRow<T extends { id?: string }>({
   onCommit,
   onAbort,
   onGroupDrop,
+  layoutActive,
 }: SortableRowProps<T>) {
   const controls: DragControls = useDragControls();
   const draggingRef = useRef(false);
@@ -223,6 +225,11 @@ function SortableRow<T extends { id?: string }>({
   return (
     <Reorder.Item
       as="div"
+      // Framer Motion's default Reorder.Item layout projection applies a
+      // scale correction while a sibling changes height. That correction
+      // stretches the repo header during disclosure animations. Position-only
+      // projection is enabled only for an armed, real reorder gesture.
+      layout={layoutActive ? "position" : (false as unknown as "position")}
       value={item.id}
       data-workspace-id={item.id}
       dragListener={false}
@@ -289,6 +296,7 @@ export function WorkspaceSortableList<T extends { id?: string }>({
   const [order, setOrder] = useState(baseIds);
   const orderRef = useRef(order);
   const draggingRef = useRef(false);
+  const [layoutActive, setLayoutActive] = useState(false);
 
   // Follow external list changes (add / remove / backend refresh), but never
   // fight an in-flight drag.
@@ -314,11 +322,13 @@ export function WorkspaceSortableList<T extends { id?: string }>({
 
   const handleArm = useCallback(() => {
     draggingRef.current = true;
+    setLayoutActive(true);
     onDragActiveChange?.(true);
   }, [onDragActiveChange]);
 
   const handleCommit = useCallback(() => {
     draggingRef.current = false;
+    setLayoutActive(false);
     onDragActiveChange?.(false);
     const next = orderRef.current;
     const changed =
@@ -328,6 +338,7 @@ export function WorkspaceSortableList<T extends { id?: string }>({
 
   const handleAbort = useCallback(() => {
     draggingRef.current = false;
+    setLayoutActive(false);
     onDragActiveChange?.(false);
     // Roll the preview order back (a group drop may have moved over
     // siblings before resolving to a section container).
@@ -357,6 +368,7 @@ export function WorkspaceSortableList<T extends { id?: string }>({
             onArm={handleArm}
             onCommit={handleCommit}
             onAbort={handleAbort}
+            layoutActive={layoutActive}
             onGroupDrop={
               onDropToSection ? (target) => onDropToSection(id, target) : null
             }
