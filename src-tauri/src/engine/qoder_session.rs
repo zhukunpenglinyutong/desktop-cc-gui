@@ -87,6 +87,8 @@ pub(crate) const PROMPT_TIMEOUT: Option<Duration> = None;
 /// the turn ends with a login instruction instead of staying in "响应中"
 /// forever. Normal turns stay uncapped (PROMPT_TIMEOUT).
 const OAUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
+const OAUTH_LOGIN_TIMEOUT_MESSAGE: &str = "CCGUI_QODER_MCP_LOGIN_INCOMPLETE";
+const UNSUPPORTED_MODEL_ID: &str = "CCGUI_QODER_MODEL_ID_UNSUPPORTED";
 /// qodercli interleaves the prompt response into the session/update stream:
 /// keep reading after it until the stream goes idle, else the tail is lost.
 const PROMPT_TRAILING_IDLE: Duration = Duration::from_millis(400);
@@ -675,7 +677,7 @@ fn validate_session_settings(
             ));
         }
     }
-    if let Some(requested_effort) = effort {
+    if let Some(requested_effort) = effort.filter(|effort| *effort != "auto") {
         let actual = session_reasoning_effort(session_result);
         if actual != Some(requested_effort) {
             return Err(session_setting_error(
@@ -732,10 +734,29 @@ pub(crate) struct AcpProcess {
     line_buf: Vec<u8>,
     next_id: u64,
     workspace_root: PathBuf,
-    /// Set when the CLI prints its MCP OAuth consent prompt. The CLI's
-    /// readline can consume ACP stdin after that prompt, so the turn bounds
-    /// the prompt wait and tells the user to finish login.
-    oauth_prompt_seen: AtomicBool,
+    qoder_login: QoderLoginWatch,
+    #[cfg(test)]
+    oauth_login_timeout: Duration,
+}
+
+#[derive(PartialEq)]
+enum QoderLoginWatch {
+    Inactive,
+    Watching,
+    NoticeSeen,
+}
+
+impl QoderLoginWatch {
+    fn observe_stdout(&mut self, bytes: &[u8]) {
+        if *self != Self::Watching {
+            return;
+        }
+        // Only terminal text preceding an ACP frame can be a login notice.
+        let prefix = bytes.split(|&b| b == b'{').next().unwrap_or_default();
+        if is_oauth_prompt(&String::from_utf8_lossy(prefix)) {
+            *self = Self::NoticeSeen;
+        }
+    }
 }
 
 impl AcpProcess {
@@ -750,12 +771,21 @@ impl AcpProcess {
             line_buf: Vec::new(),
             next_id: 1,
             workspace_root,
-            oauth_prompt_seen: AtomicBool::new(false),
+            qoder_login: QoderLoginWatch::Inactive,
+            #[cfg(test)]
+            oauth_login_timeout: OAUTH_LOGIN_TIMEOUT,
         }
     }
 
-    fn oauth_prompt_seen(&self) -> bool {
-        self.oauth_prompt_seen.load(Ordering::SeqCst)
+    fn oauth_login_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.oauth_login_timeout
+        }
+        #[cfg(not(test))]
+        {
+            OAUTH_LOGIN_TIMEOUT
+        }
     }
 
     pub(crate) async fn write_line(&mut self, value: &Value) -> Result<(), String> {
@@ -834,6 +864,7 @@ impl AcpProcess {
         self.write_line(&jsonrpc_request(id, method, params))
             .await?;
         let deadline = timeout_dur.into().map(|limit| Instant::now() + limit);
+        let mut oauth_deadline = None;
         let drain_trailing = method == "session/prompt";
         let mut settled: Option<Value> = None;
         let mut drain_deadline: Option<Instant> = None;
@@ -863,14 +894,23 @@ impl AcpProcess {
                 }
                 PROMPT_TRAILING_IDLE.min(cap_remaining)
             } else {
-                let remaining =
-                    deadline.map(|until| until.saturating_duration_since(Instant::now()));
+                let now = Instant::now();
+                if drain_trailing
+                    && cancel_sent_at.is_none()
+                    && self.qoder_login == QoderLoginWatch::NoticeSeen
+                    && *oauth_deadline.get_or_insert_with(|| now + self.oauth_login_timeout())
+                        <= now
+                {
+                    return Err(OAUTH_LOGIN_TIMEOUT_MESSAGE.to_string());
+                }
+                let remaining = deadline.map(|until| until.saturating_duration_since(now));
                 if remaining == Some(Duration::ZERO) {
                     return Err(format!("{method} timed out"));
                 }
                 remaining.map_or(KILL_POLL, |remaining| remaining.min(KILL_POLL))
             };
 
+            let previous_len = self.line_buf.len();
             let read = timeout(
                 wait,
                 super::read_line_capped(&mut self.reader, &mut self.line_buf),
@@ -900,21 +940,19 @@ impl AcpProcess {
                     if let Some(result) = settled.take() {
                         return Ok(result);
                     }
-                    // An idle read tick: re-check the deadline and the
-                    // killed flag on the next loop pass.
-                    if deadline.is_some_and(|until| until <= Instant::now()) {
-                        return Err(format!("{method} timed out"));
+                    // readline prints its question without a newline and can
+                    // remain silent indefinitely. Partial bytes survive this tick.
+                    if self.line_buf.len() != previous_len {
+                        self.qoder_login.observe_stdout(&self.line_buf);
                     }
                     continue;
                 }
             };
+            self.qoder_login.observe_stdout(&bytes);
             let text = String::from_utf8_lossy(&bytes);
             let line = text.trim();
             if line.is_empty() {
                 continue;
-            }
-            if is_oauth_prompt(line) {
-                self.oauth_prompt_seen.store(true, Ordering::SeqCst);
             }
             let Some(value) = parse_jsonrpc_line(line) else {
                 continue;
@@ -940,6 +978,13 @@ impl AcpProcess {
                     drain_deadline = Some(Instant::now() + PROMPT_TRAILING_CAP);
                 }
                 other => {
+                    if drain_trailing
+                        && self.qoder_login != QoderLoginWatch::Inactive
+                        && cancel_session_id.is_some_and(|id| is_session_progress(&other, id))
+                    {
+                        // The CLI accepted this turn, even if another login banner follows.
+                        self.qoder_login = QoderLoginWatch::Inactive;
+                    }
                     if let Some(response) = router(&other) {
                         self.write_line(&response).await?;
                     }
@@ -958,6 +1003,33 @@ impl AcpProcess {
 fn is_oauth_prompt(line: &str) -> bool {
     line.contains("Opening authentication page in your browser")
         || line.contains("Do you want to continue? [Y/n]")
+}
+
+fn is_session_progress(line: &AcpLine, session_id: &str) -> bool {
+    if let AcpLine::AgentRequest { method, params, .. } = line {
+        return matches!(
+            method.as_str(),
+            "session/request_permission" | "fs/read_text_file" | "fs/write_text_file"
+        ) && params["sessionId"].as_str() == Some(session_id);
+    }
+    let AcpLine::Notification { method, params } = line else {
+        return false;
+    };
+    if method != "session/update" || params["sessionId"].as_str() != Some(session_id) {
+        return false;
+    }
+    let update = params.get("update").unwrap_or(params);
+    matches!(
+        update.get("sessionUpdate").and_then(Value::as_str),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+        )
+    )
 }
 
 /// One stdout line as JSON. A CLI prompt printed without a newline (qodercli's
@@ -1052,9 +1124,7 @@ fn normalized_effort(effort: Option<&str>) -> Option<&'static str> {
         "low" => Some("low"),
         "xhigh" => Some("xhigh"),
         "auto" => Some("auto"),
-        "none" => Some("none"),
-        "off" => Some("off"),
-        "disabled" => Some("disabled"),
+        "none" | "off" | "disabled" => Some("none"),
         _ => None,
     }
 }
@@ -1074,6 +1144,14 @@ fn model_launch_args(model: Option<&str>) -> Vec<&str> {
         .filter(|value| !value.is_empty())
         .map(|model| vec!["--model", model])
         .unwrap_or_default()
+}
+
+/// Model ids are passed through `cmd /c` when the Windows CLI is a batch
+/// wrapper. Reject shell syntax and controls before they become command text.
+fn is_batch_model_id(model: &str) -> bool {
+    model
+        .chars()
+        .all(|c| c.is_alphanumeric() || "._-/:@+".contains(c))
 }
 
 fn acp_command(bin: &str, extra_args: &[&str]) -> Command {
@@ -1184,9 +1262,19 @@ async fn turn_inner(
             "qoderBin must point to qodercli, not the Qoder IDE launcher (`qoder`)".to_string(),
         );
     }
-    let mut launch_args = model_launch_args(req.model.as_deref());
-    launch_args.extend(effort_launch_args(req.effort.as_deref()));
-    let mut spawned = spawn_acp(bin, &req.workspace, &launch_args).await?;
+    let mut command = acp_command(bin, &[]);
+    let requested_model = req.model.as_deref().map(str::trim);
+    if cfg!(windows)
+        && command.as_std().get_program() == "cmd"
+        && requested_model.is_some_and(|model| !is_batch_model_id(model))
+    {
+        return Err(UNSUPPORTED_MODEL_ID.to_string());
+    }
+    command
+        .args(model_launch_args(requested_model))
+        .args(effort_launch_args(req.effort.as_deref()));
+    let mut spawned = spawn_piped_acp(&mut command, bin, &req.workspace)?;
+    spawned.acp.qoder_login = QoderLoginWatch::Watching;
     let result = handshake_and_prompt(&mut spawned.acp, core, state, view, req, killed).await;
     teardown(&mut spawned.child).await;
     match result {
@@ -1268,29 +1356,16 @@ async fn handshake_and_prompt(
     }
 
     let prompt_blocks = assemble_prompt_blocks(&req.prompt, &req.images, &req.workspace)?;
-    let prompt_timeout = if acp.oauth_prompt_seen() {
-        Some(OAUTH_LOGIN_TIMEOUT)
-    } else {
-        PROMPT_TIMEOUT
-    };
     let result = acp
         .request(
             "session/prompt",
             json!({ "sessionId": session_id, "prompt": prompt_blocks }),
-            prompt_timeout,
+            PROMPT_TIMEOUT,
             killed,
             Some(&session_id),
             &mut |params| handle_session_update(core, state, view, params),
         )
-        .await
-        .map_err(|error| {
-            if acp.oauth_prompt_seen() && error.contains("timed out") {
-                "Qoder MCP 登录未完成，OAuth 提示占用了 ACP stdin；请在 Qoder CLI 中完成登录后重试"
-                    .to_string()
-            } else {
-                error
-            }
-        })?;
+        .await?;
     if let Some(usage) = result.get("usage").filter(|usage| !usage.is_null()) {
         view.last_usage = Some(attach_context_window(usage.clone()));
         core.dispatch_event(
@@ -1769,7 +1844,11 @@ mod tests {
         );
         assert_eq!(
             effort_launch_args(Some("off")).as_slice(),
-            ["--reasoning-effort", "off"].as_slice()
+            ["--reasoning-effort", "none"].as_slice()
+        );
+        assert_eq!(
+            effort_launch_args(Some("disabled")).as_slice(),
+            ["--reasoning-effort", "none"].as_slice()
         );
         assert!(effort_launch_args(Some("bogus")).is_empty());
         assert!(effort_launch_args(Some("  ")).is_empty());
@@ -1809,6 +1888,18 @@ mod tests {
             args.as_slice(),
             ["--model", "dfmodel", "--reasoning-effort", "max"].as_slice()
         );
+
+        assert!(is_batch_model_id("cc-switch-deep-seek/deepseek-flash"));
+        assert!(is_batch_model_id("6fb2d1df-fe3f-4b0c-ba36-0801eb301771"));
+        for unsafe_id in [
+            "provider/model&name",
+            "%PATH%",
+            "model!var",
+            "bad\nmodel",
+            "\"quoted\"",
+        ] {
+            assert!(!is_batch_model_id(unsafe_id), "{unsafe_id:?}");
+        }
     }
 
     #[test]
@@ -1825,6 +1916,8 @@ mod tests {
             ]
         });
         assert!(validate_session_settings(&result, Some("dfmodel"), Some("max")).is_ok());
+        // auto lets the CLI choose a supported concrete level.
+        assert!(validate_session_settings(&result, Some("dfmodel"), Some("auto")).is_ok());
         assert!(validate_session_settings(&result, None, None).is_ok());
 
         let error = validate_session_settings(&result, Some("dfmodel"), Some("low")).unwrap_err();
@@ -1840,6 +1933,17 @@ mod tests {
         let error =
             validate_session_settings(&no_effort, Some("dfmodel"), Some("max")).unwrap_err();
         assert!(error.contains("reasoning effort"));
+
+        let disabled = json!({
+            "models": {"currentModelId": "dfmodel"},
+            "configOptions": [{"id": "reasoning_effort", "currentValue": "none"}]
+        });
+        assert_eq!(normalized_effort(Some("disabled")), Some("none"));
+        assert_eq!(normalized_effort(Some("off")), Some("none"));
+        assert!(
+            validate_session_settings(&disabled, None, normalized_effort(Some("disabled"))).is_ok()
+        );
+        assert!(validate_session_settings(&disabled, None, Some("none")).is_ok());
     }
 
     #[test]
@@ -1852,6 +1956,27 @@ mod tests {
             r#"Do you want to continue? [Y/n]: {"jsonrpc":"2.0","id":1}"#
         ));
         assert!(!is_oauth_prompt(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
+    }
+
+    #[test]
+    fn session_progress_is_limited_to_the_prompt_session() {
+        let progress = AcpLine::Notification {
+            method: "session/update".into(),
+            params: json!({
+                "sessionId": "s-1",
+                "update": {"sessionUpdate": "user_message_chunk"}
+            }),
+        };
+        assert!(is_session_progress(&progress, "s-1"));
+        assert!(!is_session_progress(&progress, "s-2"));
+        let unrelated = AcpLine::Notification {
+            method: "session/update".into(),
+            params: json!({
+                "sessionId": "s-1",
+                "update": {"sessionUpdate": "config_option_update"}
+            }),
+        };
+        assert!(!is_session_progress(&unrelated, "s-1"));
     }
 
     /// session/prompt carries PROMPT_TIMEOUT for every ACP driver (qoder,
@@ -1989,6 +2114,129 @@ mod tests {
         teardown(&mut spawned.child).await;
         let _ = std::fs::remove_dir_all(&directory);
         assert_eq!(result.unwrap(), json!({ "ok": true }));
+    }
+
+    #[cfg(unix)]
+    fn fake_acp(script: &str) -> SpawnedAcp {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let mut spawned = spawn_piped_acp(&mut command, "sh", &std::env::temp_dir()).unwrap();
+        spawned.acp.oauth_login_timeout = Duration::from_millis(50);
+        spawned
+    }
+
+    #[cfg(unix)]
+    async fn fake_prompt(spawned: &mut SpawnedAcp) -> Result<Value, String> {
+        let result = timeout(
+            Duration::from_secs(5),
+            spawned.acp.request(
+                "session/prompt",
+                json!({ "sessionId": "s-1", "prompt": [] }),
+                PROMPT_TIMEOUT,
+                &AtomicBool::new(false),
+                Some("s-1"),
+                &mut |_| {},
+            ),
+        )
+        .await;
+        teardown(&mut spawned.child).await;
+        result.expect("the fake CLI should finish or reach the login deadline")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oauth_prompt_without_progress_ends_with_login_guidance() {
+        let mut spawned =
+            fake_acp("read request; printf 'Do you want to continue? [Y/n]: '; exec sleep 30");
+        spawned.acp.qoder_login = QoderLoginWatch::Watching;
+        assert_eq!(
+            fake_prompt(&mut spawned).await.unwrap_err(),
+            OAUTH_LOGIN_TIMEOUT_MESSAGE
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oauth_prompt_seen_during_session_setup_bounds_the_first_prompt() {
+        let session = json!({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "s-1"}});
+        let mut spawned = fake_acp(&format!(
+            "read request; printf 'Do you want to continue? [Y/n]: '; echo '{session}'; exec sleep 30"
+        ));
+        spawned.acp.qoder_login = QoderLoginWatch::Watching;
+        let setup = spawned
+            .acp
+            .request(
+                "session/new",
+                json!({ "cwd": "/tmp", "mcpServers": [] }),
+                SESSION_NEW_TIMEOUT,
+                &AtomicBool::new(false),
+                None,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup["sessionId"], "s-1");
+        assert_eq!(
+            fake_prompt(&mut spawned).await.unwrap_err(),
+            OAUTH_LOGIN_TIMEOUT_MESSAGE
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oauth_prompt_after_progress_does_not_end_a_long_turn() {
+        let progress = json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {
+                "sessionId": "s-1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "started"}}
+            }
+        });
+        let done = json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}});
+        let mut spawned = fake_acp(&format!(
+            "read request; printf 'Do you want to continue? [Y/n]: '; echo '{progress}'; \
+             echo 'Do you want to continue? [Y/n]'; sleep 0.5; echo '{done}'"
+        ));
+        spawned.acp.qoder_login = QoderLoginWatch::Watching;
+        assert_eq!(
+            fake_prompt(&mut spawned).await.unwrap()["stopReason"],
+            "end_turn"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_acp_engines_ignore_qoder_login_banners() {
+        let done = json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}});
+        let mut spawned = fake_acp(&format!(
+            "read request; echo 'Do you want to continue? [Y/n]'; sleep 0.5; echo '{done}'"
+        ));
+        assert_eq!(
+            fake_prompt(&mut spawned).await.unwrap()["stopReason"],
+            "end_turn"
+        );
+    }
+
+    #[test]
+    fn oauth_prompt_quoted_in_protocol_data_is_not_a_login_banner() {
+        let mut watch = QoderLoginWatch::Watching;
+        watch.observe_stdout(br#"{"text":"Do you want to continue? [Y/n]"}"#);
+        assert!(watch == QoderLoginWatch::Watching);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oauth_prompt_does_not_relabel_an_upstream_timeout() {
+        let response = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": {"code": -32603, "message": "upstream connection timed out"}
+        });
+        let mut spawned = fake_acp(&format!(
+            "read request; printf 'Do you want to continue? [Y/n]: '; echo '{response}'"
+        ));
+        spawned.acp.qoder_login = QoderLoginWatch::Watching;
+        let error = fake_prompt(&mut spawned).await.unwrap_err();
+        assert!(error.contains("upstream connection timed out"), "{error}");
     }
 
     /// Paused time races past the child process, so wait on the wall clock

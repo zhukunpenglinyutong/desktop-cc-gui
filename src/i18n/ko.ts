@@ -513,6 +513,8 @@ export const ko: Messages = {
     notifyInterruptedTitle: "세션이 중단되었습니다",
     notifyInterruptedBody: "API 연결 또는 응답이 중단되었습니다",
     notifyErrorTitle: "대화 오류",
+    qoderMcpLoginIncomplete: "Qoder MCP 로그인이 완료되지 않았습니다. Qoder CLI에서 로그인한 후 다시 시도하세요.",
+    qoderModelIdUnsupported: "Qoder 모델 ID에 CLI로 안전하게 전달할 수 없는 문자가 포함되어 있습니다.",
     notifyErrorBodyFallback: "대화 중 오류가 발생했습니다. 클릭하여 자세히 확인하세요",
     notifyQuestionTitle: "입력이 필요합니다",
     notifyPlanReviewTitle: "계획 검토 대기 중",

@@ -65,6 +65,8 @@ export const zh = {
     notifyInterruptedTitle: "会话已中断",
     notifyInterruptedBody: "API 连接或响应异常中断",
     notifyErrorTitle: "对话异常",
+    qoderMcpLoginIncomplete: "Qoder 的 MCP 登录尚未完成。请在 Qoder CLI 中完成登录后重试。",
+    qoderModelIdUnsupported: "Qoder 模型标识含有无法安全传给命令行的字符。",
     notifyErrorBodyFallback: "对话执行遇到错误，请查看详情",
     notifyQuestionTitle: "需要你的回复",
     notifyPlanReviewTitle: "计划待审批",
