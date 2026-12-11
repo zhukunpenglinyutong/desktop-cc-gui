@@ -881,7 +881,7 @@ pub(super) fn strip_recorded_internal_frames(
 /// Agent provenance is the exact host-sent prompt, not a generated-looking marker.
 /// Old transcripts without a recorded identity are preserved, including templates.
 pub(super) fn strip_recorded_agent_prompt(text: &str, accepted: &HashSet<String>) -> String {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = strip_internal_prompt_tail(text).replace("\r\n", "\n").replace('\r', "\n");
     if !accepted.contains(&format!("agent:{}", internal_frame_hash(&normalized))) {
         return text.to_string();
     }
@@ -916,6 +916,7 @@ mod agent_provenance_tests {
         assert!(record.len() < 256);
         let long_accepted = HashSet::from([recordable_internal_frame_hash(&record).unwrap()]);
         assert!(strip_recorded_agent_prompt(&long_prompt, &long_accepted).ends_with("Question\n```ts\n你好"));
+        assert_eq!(strip_recorded_agent_prompt(&format!("{prompt}\n\n[CCGUI internal request-tail]\nplugin"), &accepted), "Question\n```ts\n你好");
         let after = format!("{prompt}\nReal question");
         assert_eq!(strip_recorded_agent_prompt(&after, &accepted), after);
     }

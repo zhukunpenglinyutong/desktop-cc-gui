@@ -2968,7 +2968,7 @@ mod tests {
         ).unwrap()), "after!");
         let export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
         assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
-        std::fs::write(&part, json!({"type":"text","text":"later!"}).to_string()).unwrap();
+        conn.execute("UPDATE part SET data=?1 WHERE id='prt_a'", [json!({"type":"text","text":"later!"}).to_string()]).unwrap();
         let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
         assert_eq!(assistant_text(&page_from_cached(&next_export, None, None)), "later!");
         assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
