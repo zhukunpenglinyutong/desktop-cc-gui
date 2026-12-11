@@ -1,7 +1,7 @@
 "use client";
 
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
@@ -708,14 +708,24 @@ function WorktreeGroup({
 /** Sidebar disclosure close animation length. Content unmounts when it ends,
  *  so the next expand remounts thread pagination at page 0. */
 const SIDEBAR_COLLAPSE_MS = 180;
-const SIDEBAR_ROW_CASCADE_STEP_MS = 22;
-const SIDEBAR_ROW_CASCADE_DURATION_MS = 140;
+const ANIMATED_BRANCH_CAP = 8;
+const BRANCH_OPEN_MS = 220;
+const BRANCH_OPEN_STEP_MS = 35;
+const BRANCH_CLOSE_STEP_MS = 28;
+const BRANCH_SETTLE_MS = 30;
+const OPEN_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
+const CLOSE_EASE = "cubic-bezier(0.4, 0, 0.2, 1)";
 
-function sidebarCascadeDuration(rowCount: number): number {
-  return prefersReducedMotion()
-    ? 0
-    : Math.max(0, rowCount) * SIDEBAR_ROW_CASCADE_STEP_MS + SIDEBAR_ROW_CASCADE_DURATION_MS;
+function branchTiming(itemCount: number) {
+  const cap = Math.max(1, Math.min(itemCount, ANIMATED_BRANCH_CAP));
+  return {
+    cap,
+    openTotalMs: BRANCH_OPEN_MS + (cap - 1) * BRANCH_OPEN_STEP_MS,
+    closeTotalMs: SIDEBAR_COLLAPSE_MS + (cap - 1) * BRANCH_CLOSE_STEP_MS,
+  };
 }
+
+const BranchMotionContext = createContext({ visualOpen: true, instant: true, itemCount: 0 });
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined"
@@ -752,23 +762,16 @@ export function SidebarDisclosure({
   children: ReactNode;
 }) {
   const [mounted, setMounted] = useState(expanded);
+  const [visualOpen, setVisualOpen] = useState(expanded);
+  const [instant, setInstant] = useState(true);
+  const [moving, setMoving] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const previousExpanded = useRef(expanded);
   const initialHeight = useRef(expanded ? "auto" : "0px");
+  // Pagination can change the count while open without starting a disclosure.
+  const countRef = useRef(cascadeCount);
+  useLayoutEffect(() => { countRef.current = cascadeCount; }, [cascadeCount]);
   useLayoutEffect(() => {
-    if (cascadeRows) {
-      if (expanded) {
-        setMounted(true);
-        return;
-      }
-      if (keepMounted || !mounted) return;
-      if (prefersReducedMotion()) {
-        setMounted(false);
-        return;
-      }
-      const timeout = window.setTimeout(() => setMounted(false), sidebarCascadeDuration(cascadeCount));
-      return () => window.clearTimeout(timeout);
-    }
     const panel = panelRef.current;
     const content = panel?.firstElementChild;
     if (!panel || !content || previousExpanded.current === expanded) return;
@@ -776,6 +779,8 @@ export function SidebarDisclosure({
     // A disclosure loaded collapsed has no children yet. Mount first; the
     // following layout effect can then measure the intrinsic list height.
     if (expanded && !mounted) {
+      setVisualOpen(false);
+      setInstant(true);
       setMounted(true);
       return;
     }
@@ -786,9 +791,12 @@ export function SidebarDisclosure({
     const finish = () => {
       panel.style.transition = "none";
       panel.style.height = expanded ? "auto" : "0px";
+      setMoving(false);
       if (!expanded && !keepMounted) setMounted(false);
     };
-    if (prefersReducedMotion() || from === to) {
+    if (prefersReducedMotion() || (!cascadeRows && from === to)) {
+      setInstant(true);
+      setVisualOpen(expanded);
       finish();
       return;
     }
@@ -797,23 +805,41 @@ export function SidebarDisclosure({
     panel.style.height = `${from}px`;
     // Force one start-size commit; there are no per-frame JS measurements.
     void panel.offsetHeight;
-    panel.style.transition = `height ${SIDEBAR_COLLAPSE_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`;
-    panel.style.height = `${to}px`;
-    const timeout = window.setTimeout(finish, SIDEBAR_COLLAPSE_MS);
-    return () => window.clearTimeout(timeout);
-  }, [expanded, keepMounted, mounted, cascadeRows, cascadeCount]);
+    const { openTotalMs, closeTotalMs } = branchTiming(countRef.current);
+    const duration = cascadeRows ? (expanded ? openTotalMs : closeTotalMs) : SIDEBAR_COLLAPSE_MS;
+    let timeout: number | undefined;
+    const start = () => {
+      setInstant(false);
+      setVisualOpen(expanded);
+      panel.style.transition = `height ${duration}ms ${cascadeRows && !expanded ? CLOSE_EASE : OPEN_EASE}`;
+      panel.style.height = `${to}px`;
+      timeout = window.setTimeout(finish, duration + (cascadeRows ? BRANCH_SETTLE_MS : 0));
+    };
+    setMoving(true);
+    const frame = cascadeRows && expanded ? window.requestAnimationFrame(start) : undefined;
+    if (frame === undefined) start();
+    return () => {
+      if (frame !== undefined) window.cancelAnimationFrame(frame);
+      if (timeout !== undefined) window.clearTimeout(timeout);
+    };
+  }, [expanded, keepMounted, mounted, cascadeRows]);
+
+  const motion = useMemo(() => ({ visualOpen, instant, itemCount: cascadeCount }), [visualOpen, instant, cascadeCount]);
 
   return (
     <div
       ref={panelRef}
       data-sidebar-disclosure
-      style={cascadeRows ? { clipPath: "inset(0px -8px -96px -8px)" } : { height: initialHeight.current }}
+      style={{
+        height: initialHeight.current,
+        clipPath: cascadeRows ? (expanded || moving ? "inset(0px -8px -96px -8px)" : "inset(0px)") : undefined,
+      }}
       aria-hidden={!expanded}
       {...(!expanded ? { inert: "" } : {})}
       className={cx("relative z-10", !cascadeRows && "overflow-clip [contain:layout]")}
     >
       <div className="min-h-0">
-        {mounted ? children : null}
+        {mounted && (cascadeRows ? <BranchMotionContext.Provider value={motion}>{children}</BranchMotionContext.Provider> : children)}
       </div>
     </div>
   );
@@ -821,30 +847,49 @@ export function SidebarDisclosure({
 
 /** Independent conversation branch: the row itself moves and fades while its
  *  parent only keeps enough lifetime for reversal; no row-height animation. */
-function SidebarCascadeRow({ expanded, index, count, children }: { expanded: boolean; index: number; count: number; children: ReactNode }) {
-  const reducedMotion = prefersReducedMotion();
-  const cap = Math.min(count, 8);
-  const i = Math.min(index, 7);
-  const openDelay = index < 8 ? i * 35 : 0;
-  const closeDelay = index < 8 ? Math.max(0, cap - 1 - i) * 28 : 0;
-  const delay = reducedMotion ? 0 : (expanded ? openDelay : closeDelay);
-  const duration = reducedMotion ? 0 : (expanded ? 220 : 180);
+function SidebarCascadeRow({ available = true, index, count, children }: { available?: boolean; index: number; count?: number; children: ReactNode }) {
+  const { visualOpen, instant, itemCount } = useContext(BranchMotionContext);
+  const open = visualOpen && available;
+  const { cap } = branchTiming(count ?? itemCount);
+  const animate = !instant && index < ANIMATED_BRANCH_CAP;
+  const delay = open ? index * BRANCH_OPEN_STEP_MS : Math.max(0, cap - 1 - index) * BRANCH_CLOSE_STEP_MS;
+  const duration = open ? BRANCH_OPEN_MS : SIDEBAR_COLLAPSE_MS;
+  const twigDelay = open ? Math.max(0, delay - 12) : delay + 45;
   const cardStyle = {
-    transform: expanded ? "translate3d(0, 0, 0) scale(1)" : "translate3d(-10px, -14px, 0) scale(0.96)",
-    opacity: expanded ? 1 : 0,
-    transition: reducedMotion ? "none" : `transform ${duration}ms cubic-bezier(0.22, 1, 0.36, 1) ${delay}ms, opacity ${Math.round(duration * 0.72)}ms ease ${delay}ms`,
+    transform: open ? "none" : "translate3d(-10px, -14px, 0) scale(0.96)",
+    opacity: open ? 1 : 0,
+    transition: animate ? `transform ${duration}ms ${open ? OPEN_EASE : CLOSE_EASE} ${delay}ms, opacity ${Math.round(duration * (open ? 0.72 : 0.6))}ms ease ${delay}ms` : "none",
   };
   const twigStyle = {
     transformOrigin: "left center",
-    transform: expanded ? "scaleX(1)" : "scaleX(0)",
-    opacity: expanded ? 0.55 : 0,
-    transition: reducedMotion ? "none" : `transform 120ms ease ${Math.max(0, delay - 12)}ms, opacity 90ms ease ${Math.max(0, delay - 12)}ms`,
+    transform: open ? "scaleX(1)" : "scaleX(0)",
+    opacity: open ? 0.55 : 0,
+    transition: animate ? `transform ${open ? 120 : 90}ms ease ${twigDelay}ms, opacity ${open ? 90 : 72}ms ease ${twigDelay}ms` : "none",
   };
   return (
-    <div data-sidebar-cascade-row data-sequence-index={index} aria-hidden={!expanded} {...(!expanded ? { inert: "" } : {})} className="relative flex items-center gap-1.5">
+    <div data-sidebar-cascade-row data-sequence-index={index} aria-hidden={!open} {...(!open ? { inert: "" } : {})} className="relative flex items-center" style={{ zIndex: Math.max(1, 20 - Math.min(index, 7)) }}>
       <span aria-hidden="true" style={twigStyle} className="pointer-events-none absolute -left-2.5 top-1/2 h-px w-2.5 -translate-y-1/2 rounded-full bg-border" />
-      <div style={cardStyle} className="min-w-0 flex-1 rounded-lg border border-border/60 bg-background-secondary shadow-sm will-change-[transform,opacity]">{children}</div>
+      <div data-sidebar-branch-card style={cardStyle} className="min-w-0 flex-1 rounded-lg border border-border/60 bg-background-secondary shadow-sm">{children}</div>
     </div>
+  );
+}
+
+function SidebarBranchTrunk() {
+  const { visualOpen, instant, itemCount } = useContext(BranchMotionContext);
+  const { openTotalMs, closeTotalMs } = branchTiming(itemCount);
+  const duration = Math.round(visualOpen ? openTotalMs * 0.85 : closeTotalMs * 0.9);
+  return (
+    <span
+      aria-hidden="true"
+      data-sidebar-branch-trunk
+      className="pointer-events-none absolute left-3.5 top-0 bottom-[22px] w-px rounded-full bg-border will-change-[transform,opacity]"
+      style={{
+        transformOrigin: "top center",
+        transform: visualOpen ? "scaleY(1)" : "scaleY(0)",
+        opacity: visualOpen ? 0.55 : 0,
+        transition: instant ? "none" : `transform ${duration}ms ${visualOpen ? OPEN_EASE : CLOSE_EASE}, opacity ${duration}ms ease`,
+      }}
+    />
   );
 }
 /** The collapsible thread area under a repo row, animated by
@@ -880,7 +925,6 @@ function RepoThreadList({
     [trailing],
   );
   const contents = (
-    <>
       <PagedThreadList
         expanded={expanded}
         threads={threads}
@@ -891,13 +935,8 @@ function RepoThreadList({
         onThreadSelect={onThreadSelect}
         onThreadAction={onThreadAction}
         onThreadContextMenu={onThreadContextMenu}
+        trailing={trailing}
       />
-      {cascadeRows && trailing ? (
-        <SidebarCascadeRow expanded={expanded} index={cascadeCount - 1} count={cascadeCount}>
-          {trailing}
-        </SidebarCascadeRow>
-      ) : trailing}
-    </>
   );
   return (
     <SidebarDisclosure expanded={expanded} cascadeRows={cascadeRows} cascadeCount={cascadeCount}>
@@ -994,6 +1033,7 @@ function PagedThreadList({
   onThreadSelect,
   onThreadAction,
   onThreadContextMenu,
+  trailing,
 }: {
   expanded: boolean;
   threads: AiChatThread[];
@@ -1004,6 +1044,7 @@ function PagedThreadList({
   onThreadSelect?: (id: string) => void;
   onThreadAction?: (id: string, action: ThreadAction) => void;
   onThreadContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string) => void;
+  trailing?: ReactNode;
 }) {
 
   const { t } = useTranslation();
@@ -1012,7 +1053,6 @@ function PagedThreadList({
   // 调整（React 推荐的 adjust-state-during-render 模式，effect 会先闪一帧旧页）。
   const [page, setPage] = useState(0);
   const [pageCollapseTarget, setPageCollapseTarget] = useState<number | null>(null);
-  const [cascadeOpen, setCascadeOpen] = useState(false);
   const pageCollapseTimer = useRef<number | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
@@ -1066,7 +1106,7 @@ function PagedThreadList({
     : visibleThreads.length + pageButtonCount;
   const rowsForCollapse = Math.max(0, visibleThreads.length - initialVisibleCount) + Number(page > 0);
   const collapseLoaded = () => {
-    if (cascadeRows && page > 0 && !prefersReducedMotion()) {
+    if (cascadeRows && !grouped && page > 0 && !prefersReducedMotion()) {
       if (pageCollapseTimer.current !== null) window.clearTimeout(pageCollapseTimer.current);
       restoreFocus.current = true;
       setPageCollapseTarget(initialVisibleCount);
@@ -1074,7 +1114,7 @@ function PagedThreadList({
         pageCollapseTimer.current = null;
         setPage(0);
         setPageCollapseTarget(null);
-      }, sidebarCascadeDuration(rowsForCollapse));
+      }, branchTiming(rowsForCollapse).closeTotalMs + BRANCH_SETTLE_MS);
       return;
     }
     restoreFocus.current = true;
@@ -1088,14 +1128,6 @@ function PagedThreadList({
     if (pageCollapseTimer.current !== null) window.clearTimeout(pageCollapseTimer.current);
     pageCollapseTimer.current = null;
     setPageCollapseTarget(null);
-  }, [cascadeRows, expanded]);
-
-  useLayoutEffect(() => {
-    if (!cascadeRows) return;
-    // Commit every row at 0fr before the first open target is assigned. One
-    // list-level flush avoids per-row forced layouts.
-    if (listRef.current) void listRef.current.offsetHeight;
-    setCascadeOpen(expanded);
   }, [cascadeRows, expanded]);
 
   useLayoutEffect(() => {
@@ -1130,14 +1162,9 @@ function PagedThreadList({
       />
     );
     if (!cascadeRows) return item;
-    const addedStart = page === 0 ? 0 : Math.min(initialVisibleCount + (page - 1) * 50, visibleThreads.length);
-    const isPageAddedRow = page > 0 && index >= addedStart;
-    const pageAdditionOpening = cascadeOpen && isPageAddedRow && pageCollapseTarget === null;
-    const sequenceIndex = pageAdditionOpening ? index - addedStart : index;
-    const sequenceCount = pageAdditionOpening ? visibleThreads.length - addedStart : totalRows;
-    const rowExpanded = cascadeOpen && (pageCollapseTarget === null || index < pageCollapseTarget);
+    const removing = pageCollapseTarget !== null && index >= pageCollapseTarget;
     return (
-      <SidebarCascadeRow key={thread.id ?? thread.label} expanded={rowExpanded} index={sequenceIndex} count={sequenceCount}>
+      <SidebarCascadeRow key={thread.id ?? thread.label} available={!removing} index={removing ? index - initialVisibleCount : index} count={removing ? rowsForCollapse : undefined}>
         {item}
       </SidebarCascadeRow>
     );
@@ -1173,31 +1200,33 @@ function PagedThreadList({
         <EngineThreadGroups groups={groups} renderThread={renderThread} />
       ) : (
         <>
-          <TreeConnector count={visibleThreads.length} />
+          {!cascadeRows && <TreeConnector count={visibleThreads.length} />}
           {visibleThreads.map((thread, index) => renderThread(thread, index))}
         </>
       )}
       {showMoreButton && (cascadeRows ? (
-        <SidebarCascadeRow expanded={cascadeOpen} index={visibleThreads.length} count={totalRows}>
+        <SidebarCascadeRow index={totalRows - pageButtonCount}>
           {showMoreButton}
         </SidebarCascadeRow>
       ) : showMoreButton)}
       {showFewerButton && (cascadeRows ? (
         <SidebarCascadeRow
-          expanded={cascadeOpen && pageCollapseTarget === null}
-          index={visibleThreads.length + Number(hiddenCount > 0)}
-          count={totalRows}
+          available={pageCollapseTarget === null}
+          index={pageCollapseTarget === null ? totalRows - 1 : rowsForCollapse - 1}
+          count={pageCollapseTarget === null ? undefined : rowsForCollapse}
         >
           {showFewerButton}
         </SidebarCascadeRow>
       ) : showFewerButton)}
+      {cascadeRows && trailing ? <SidebarCascadeRow index={totalRows}>{trailing}</SidebarCascadeRow> : trailing}
     </>
   );
   return (
     <div
       ref={listRef}
-      className={cx("relative flex w-full flex-col pt-0.5", cascadeRows ? "gap-0" : "gap-0.5")}
+      className={cx("relative flex w-full flex-col", cascadeRows ? "gap-1.5 pt-2 pb-1 pl-6" : "gap-0.5 pt-0.5")}
     >
+      {cascadeRows && totalRows > 0 && <SidebarBranchTrunk />}
       {listContent}
     </div>
   );
