@@ -532,6 +532,7 @@ export const en: Messages = {
     refreshing: "Refreshing…",
     showMoreSessions: "Load more",
     showFewerSessions: "Show fewer",
+    collapseLoadedSessions: "Collapse loaded conversations to the initial list",
     metaDuration: "Duration {{duration}}",
     metaModel: "Model {{model}}",
     metaEffort: "Effort {{effort}}",

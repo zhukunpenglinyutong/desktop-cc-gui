@@ -513,6 +513,7 @@ export const zh = {
     autoCompactResume: "自动压缩已完成，请继续之前的任务；若已无待办，简要说明即可。",
     showMoreSessions: "加载更多",
     showFewerSessions: "收起",
+    collapseLoadedSessions: "收起已加载的会话，恢复初始列表",
     sessionRunning: "进行中",
     sessionUnseen: "未读更新",
     metaDuration: "耗时 {{duration}}",
