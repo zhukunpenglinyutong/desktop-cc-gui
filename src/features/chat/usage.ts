@@ -29,7 +29,7 @@ export function hasReportedCacheRead(usage: unknown): boolean {
   const raw = asRecord(usage);
   const info = asRecord(raw?.info) ?? raw;
   const counters = asRecord(info?.last_token_usage) ?? info;
-  return ["cache_read_input_tokens", "cacheRead", "cached_input_tokens", "cacheReadTokens"]
+  return ["cache_read_input_tokens", "cache_read", "cacheRead", "cached_input_tokens", "cacheReadTokens"]
     .some((key) => typeof counters?.[key] === "number");
 }
 
@@ -88,6 +88,7 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
   // in the ledger as zero.
   const cacheRead =
     num(u, "cache_read_input_tokens") ||
+    num(u, "cache_read") ||
     num(u, "cacheRead") ||
     num(u, "cached_input_tokens") ||
     num(u, "cacheReadTokens");

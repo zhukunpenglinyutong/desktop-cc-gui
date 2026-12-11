@@ -330,7 +330,12 @@ function formatUsage(usage: unknown): string | null {
 function MessageMeta({ message }: { message: Message }) {
   const { t } = useTranslation();
   const performance = message.role === "assistant"
-    ? turnPerformance(message.usage, message.generationMs, message.cacheReadReported)
+    ? turnPerformance(
+        message.usage,
+        message.generationMs,
+        message.cacheReadReported,
+        message.generationOutputTokens,
+      )
     : null;
   const effortText = useMemo(() => {
     if (!message.effort) return null;

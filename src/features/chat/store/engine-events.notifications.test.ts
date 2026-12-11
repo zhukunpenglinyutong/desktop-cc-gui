@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-events";
+import { dropRunUsage, handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-events";
 import type { Message } from "@/lib/ipc";
 import type { ChatStore } from "./types";
 import { EMPTY_SESSION, runRouting } from "./stream";
@@ -29,13 +29,16 @@ describe("engine-events notifications", () => {
     vi.clearAllMocks();
     settledRuns.clear();
     runRouting.clear();
+    dropRunUsage("r-1");
+    dropRunUsage("claude-run");
+    dropRunUsage("codex-run");
   });
 
   function createDeps(initialInterrupted = false, runId = "r-1") {
     runRouting.set(runId, KEY);
     const messages: Message[] = [
       { role: "user", text: "hi", ts: "1", seq: 1 },
-      { role: "assistant", text: "hello world", ts: "2", seq: 2 },
+      { role: "assistant", text: "hello world", ts: "2", seq: 2, live: true },
     ];
     const session = {
       ...EMPTY_SESSION,
@@ -89,18 +92,241 @@ describe("engine-events notifications", () => {
       {
         runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "done",
         genMs: 300,
-        data: { usage: null },
+        data: { usage: { input_tokens: 400, output_tokens: 300, cache_read_input_tokens: 600 } },
       },
     ], deps);
 
     const reply = state.bySession[KEY].messages.find((message) => message.role === "assistant");
     expect(reply?.generationMs).toBe(1500);
+    expect(reply?.generationOutputTokens).toBe(300);
     expect(reply?.cacheReadReported).toBe(true);
     expect(reply?.usage).toMatchObject({
       input_tokens: 400,
       output_tokens: 300,
       cache_read_input_tokens: 600,
     });
+  });
+
+  it("preserves a cache counter reported mid-turn when done omits the field", () => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([
+      {
+        runId: "r-1", sessionId: "s-1", engine: "claude", seq: 3, kind: "usage",
+        data: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 60 },
+      },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "done",
+        data: { usage: { input_tokens: 100, output_tokens: 20 } },
+      },
+    ], deps);
+
+    const reply = state.bySession[KEY].messages.find((message) => message.role === "assistant");
+    expect(reply).toMatchObject({
+      cacheReadReported: true,
+      usage: { output_tokens: 20, cache_read_input_tokens: 60 },
+    });
+  });
+
+  it("keeps an explicit terminal cache zero instead of a prior nonzero report", () => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([
+      {
+        runId: "r-1", sessionId: "s-1", engine: "claude", seq: 3, kind: "usage",
+        data: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 60 },
+      },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "done",
+        data: { usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 0 } },
+      },
+    ], deps);
+
+    const reply = state.bySession[KEY].messages.find((message) => message.role === "assistant");
+    expect(reply).toMatchObject({
+      cacheReadReported: true,
+      usage: { cache_read_input_tokens: 0 },
+    });
+  });
+
+  it("does not carry previous-turn usage into a new turn without a usage report", () => {
+    const { state, deps } = createDeps();
+    const previousReply: Message = {
+      role: "assistant", text: "previous reply", ts: "2", seq: 2,
+      usage: { input_tokens: 400, output_tokens: 300 }, generationMs: 500,
+      generationOutputTokens: 300, cacheReadReported: true,
+    };
+    state.bySession[KEY] = {
+      ...state.bySession[KEY],
+      messages: [
+        { role: "user", text: "previous", ts: "1", seq: 1 },
+        previousReply,
+        { role: "user", text: "current", ts: "3", seq: 3 },
+      ],
+      usage: { input_tokens: 400, output_tokens: 300 },
+    };
+
+    handleEngineEvents([
+      { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "delta", data: "current reply" },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "claude", seq: 5, kind: "done",
+        genMs: 500, data: { usage: null },
+      },
+    ], deps);
+
+    expect(state.bySession[KEY].messages[1]).toEqual(previousReply);
+    expect(state.bySession[KEY].messages[2]).toMatchObject({ role: "user", text: "current" });
+    const currentReply = state.bySession[KEY].messages.at(-1);
+    expect(currentReply).toMatchObject({ role: "assistant", text: "current reply" });
+    expect(currentReply).not.toHaveProperty("usage");
+    expect(currentReply).not.toHaveProperty("generationMs");
+  });
+
+  it("does not stamp the previous assistant row when the current turn is tool-only", () => {
+    const { state, deps } = createDeps();
+    const previousReply: Message = {
+      role: "assistant", text: "previous reply", ts: "2", seq: 2,
+      usage: { input_tokens: 400, output_tokens: 300 }, generationMs: 500,
+      generationOutputTokens: 300, cacheReadReported: true,
+    };
+    state.bySession[KEY] = {
+      ...state.bySession[KEY],
+      messages: [
+        { role: "user", text: "previous", ts: "1", seq: 1 }, previousReply,
+        { role: "user", text: "current", ts: "3", seq: 3 },
+        { role: "tool", text: "tool", ts: "4", seq: 4 },
+      ],
+    };
+
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "claude", seq: 5, kind: "done",
+      genMs: 100, data: { usage: { input_tokens: 100, output_tokens: 10 } },
+    }], deps);
+
+    expect(state.bySession[KEY].messages[1]).toEqual(previousReply);
+  });
+
+  it.each(["done", "error"] as const)("keeps the same-user reply intact when a resumed tool-only run ends with %s", (kind) => {
+    const { state, deps } = createDeps();
+    const previousReply: Message = {
+      role: "assistant", text: "earlier reply", ts: "2", seq: 2,
+      usage: { output_tokens: 90 }, durationMs: 700, generationMs: 500,
+      generationOutputTokens: 90, cacheReadReported: true,
+    };
+    state.bySession[KEY] = {
+      ...state.bySession[KEY],
+      streaming: false,
+      settledRunIds: ["r-1"],
+      messages: [
+        { role: "user", text: "start background task", ts: "1", seq: 1 },
+        previousReply,
+      ],
+    };
+    settledRuns.set("r-1", "done");
+    handleEngineEvents([
+      { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 3, kind: "turn_resumed", data: null },
+      { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "message", data: { role: "tool", text: "search" } },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "claude", seq: 5, kind, genMs: 100,
+        data: kind === "done" ? { usage: { output_tokens: 10 } } : "interrupted",
+      },
+    ], deps);
+
+    expect(state.bySession[KEY].messages[1]).toEqual(previousReply);
+  });
+
+  it("sums generation spans only with output from their own reports", () => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([
+      {
+        runId: "r-1", sessionId: "s-1", engine: "claude", seq: 3, kind: "usage",
+        genMs: 300, data: { input_tokens: 20, output_tokens: 60 },
+      },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "message",
+        data: { role: "tool", text: "search" },
+      },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "claude", seq: 5, kind: "usage",
+        genMs: 200, data: { input_tokens: 30, output_tokens: 40 },
+      },
+      { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 6, kind: "done", data: { usage: null } },
+    ], deps);
+
+    const reply = state.bySession[KEY].messages.find((message) => message.role === "assistant");
+    expect(reply).toMatchObject({ generationMs: 500, generationOutputTokens: 100 });
+  });
+
+  it("pairs ACP turn-total usage with all disjoint generation spans around tools", () => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([
+      {
+        runId: "r-1", sessionId: "s-1", engine: "omp", seq: 3, kind: "usage",
+        genMs: 100, data: { input_tokens: 10 },
+      },
+      { runId: "r-1", sessionId: "s-1", engine: "omp", seq: 4, kind: "message", data: { role: "tool", text: "search" } },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "omp", seq: 5, kind: "usage",
+        genMs: 200, data: { input_tokens: 20 },
+      },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "omp", seq: 6, kind: "done",
+        genMs: 300,
+        data: { usage: { input_tokens: 50, output_tokens: 120, context_usage: { input_tokens: 20 } } },
+      },
+    ], deps);
+
+    const reply = state.bySession[KEY].messages.find((message) => message.role === "assistant");
+    expect(reply).toMatchObject({ generationMs: 600, generationOutputTokens: 120 });
+  });
+
+  it("sums Codex app-server response reports instead of pairing its last snapshot with run time", () => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([
+      {
+        runId: "r-1", sessionId: "s-1", engine: "codex", seq: 3, kind: "usage",
+        genMs: 300, data: { input_tokens: 20, output_tokens: 60 },
+      },
+      { runId: "r-1", sessionId: "s-1", engine: "codex", seq: 4, kind: "message", data: { role: "tool", text: "search" } },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "codex", seq: 5, kind: "usage",
+        genMs: 200, data: { input_tokens: 30, output_tokens: 40 },
+      },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "codex", seq: 6, kind: "done",
+        data: { usage: { input_tokens: 30, output_tokens: 40 } },
+      },
+    ], deps);
+
+    const reply = state.bySession[KEY].messages.find((message) => message.role === "assistant");
+    expect(reply).toMatchObject({ generationMs: 500, generationOutputTokens: 100 });
+  });
+
+  it("pairs a terminal-only Codex CLI report with its own turn window", () => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "codex", seq: 3, kind: "done",
+      genMs: 2400, data: { usage: { input_tokens: 300, output_tokens: 120 } },
+    }], deps);
+
+    const reply = state.bySession[KEY].messages.find((message) => message.role === "assistant");
+    expect(reply).toMatchObject({ generationMs: 2400, generationOutputTokens: 120 });
+  });
+
+  it("omits speed when the terminal event adds an unreported response span", () => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([
+      {
+        runId: "r-1", sessionId: "s-1", engine: "opencode", seq: 3, kind: "usage",
+        genMs: 300, data: { input_tokens: 20, output_tokens: 60 },
+      },
+      {
+        runId: "r-1", sessionId: "s-1", engine: "opencode", seq: 4, kind: "done",
+        genMs: 200, data: { usage: { input_tokens: 30, output_tokens: 40 } },
+      },
+    ], deps);
+
+    const reply = state.bySession[KEY].messages.find((message) => message.role === "assistant");
+    expect(reply).not.toHaveProperty("generationMs");
+    expect(reply).not.toHaveProperty("generationOutputTokens");
   });
 
   it("keeps interleaved CLI usage and generation metrics bound to each session", () => {
@@ -114,7 +340,7 @@ describe("engine-events notifications", () => {
       activeProvider: "codex-channel",
       messages: [
         { role: "user", text: "second", ts: "3", seq: 1 },
-        { role: "assistant", text: "codex reply", ts: "4", seq: 2 },
+        { role: "assistant", text: "codex reply", ts: "4", seq: 2, live: true },
       ],
     };
     state.bySession[KEY] = {

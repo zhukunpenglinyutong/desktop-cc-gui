@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mergeUsage, parseUsage, reportedContextWindow } from "./usage";
+import { hasReportedCacheRead, mergeUsage, parseUsage, reportedContextWindow } from "./usage";
 import { usageBreakdown } from "./components/usage-breakdown";
 
 describe("parseUsage", () => {
@@ -61,6 +61,13 @@ describe("parseUsage", () => {
       cacheWrite: 1500,
       total: 8200,
     });
+  });
+
+  it("recognizes MiniMax historical cache_read while preserving absent versus zero", () => {
+    expect(parseUsage({ input_tokens: 100, output_tokens: 20, cache_read: 60 })?.cacheRead).toBe(60);
+    expect(parseUsage({ input_tokens: 100, output_tokens: 20, cache_read: 0 })?.cacheRead).toBe(0);
+    expect(hasReportedCacheRead({ input_tokens: 100, cache_read: 0 })).toBe(true);
+    expect(hasReportedCacheRead({ input_tokens: 100 })).toBe(false);
   });
 
   it("reads DSH's camelCase counters as disjoint buckets", () => {

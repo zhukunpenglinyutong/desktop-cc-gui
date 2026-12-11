@@ -30,6 +30,14 @@ describe("turnPerformance", () => {
     });
   });
 
+  it("uses only output tokens paired with the measured generation spans", () => {
+    expect(turnPerformance({ output_tokens: 300 }, 500, false, 100)).toEqual({
+      tokensPerSecond: 200,
+      cacheHitPercent: null,
+      cacheReadTokens: null,
+    });
+  });
+
   it("rejects invalid generation windows and empty prompt denominators", () => {
     expect(turnPerformance({ output_tokens: 50, cacheRead: 0 }, -10)).toEqual({
       tokensPerSecond: null,

@@ -1020,12 +1020,14 @@ fn minimax_usage(usage: Option<&Value>) -> Option<Value> {
     let input = get("input")?;
     let output = get("output")?;
     let total = usage.get("totalTokens").and_then(Value::as_u64)?;
-    Some(serde_json::json!({
-        "input_tokens": input,
-        "output_tokens": output,
-        "total_tokens": total,
-        "cache_read": get("cacheRead"),
-    }))
+    let mut normalized = serde_json::Map::new();
+    normalized.insert("input_tokens".into(), serde_json::json!(input));
+    normalized.insert("output_tokens".into(), serde_json::json!(output));
+    normalized.insert("total_tokens".into(), serde_json::json!(total));
+    if let Some(cache_read) = get("cacheRead") {
+        normalized.insert("cache_read".into(), serde_json::json!(cache_read));
+    }
+    Some(Value::Object(normalized))
 }
 
 // ==================== OpenCode ====================
@@ -2076,20 +2078,25 @@ fn opencode_usage(part: &Value) -> Option<Value> {
     let cache_read = tokens
         .get("cache")
         .and_then(|c| c.get("read"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+        .and_then(Value::as_i64);
     let cache_write = tokens
         .get("cache")
         .and_then(|c| c.get("write"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    Some(serde_json::json!({
-        "input_tokens": input,
-        "output_tokens": output,
-        "cache_read_input_tokens": cache_read,
-        "cache_creation_input_tokens": cache_write,
-        "total_tokens": input + output + reasoning,
-    }))
+        .and_then(Value::as_i64);
+    let mut usage = serde_json::Map::new();
+    usage.insert("input_tokens".into(), serde_json::json!(input));
+    usage.insert("output_tokens".into(), serde_json::json!(output));
+    if let Some(cache_read) = cache_read {
+        usage.insert("cache_read_input_tokens".into(), serde_json::json!(cache_read));
+    }
+    if let Some(cache_write) = cache_write {
+        usage.insert("cache_creation_input_tokens".into(), serde_json::json!(cache_write));
+    }
+    usage.insert(
+        "total_tokens".into(),
+        serde_json::json!(input + output + reasoning + cache_read.unwrap_or(0) + cache_write.unwrap_or(0)),
+    );
+    Some(Value::Object(usage))
 }
 
 /// Walk one OpenCode session into extracted rows. `part_byte_cap` bounds
@@ -2389,6 +2396,28 @@ fn scan_opencode_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_cache_normalizers_preserve_missing_and_explicit_zero() {
+        let minimax_missing = minimax_usage(Some(&serde_json::json!(
+            { "input": 10, "output": 5, "totalTokens": 15 }
+        ))).unwrap();
+        assert!(minimax_missing.get("cache_read").is_none());
+        let minimax_zero = minimax_usage(Some(&serde_json::json!(
+            { "input": 10, "output": 5, "totalTokens": 15, "cacheRead": 0 }
+        ))).unwrap();
+        assert_eq!(minimax_zero["cache_read"], 0);
+
+        let opencode_missing = opencode_usage(&serde_json::json!({
+            "tokens": { "input": 10, "output": 5 }
+        })).unwrap();
+        assert!(opencode_missing.get("cache_read_input_tokens").is_none());
+        let opencode_zero = opencode_usage(&serde_json::json!({
+            "tokens": { "input": 10, "output": 5, "cache": { "read": 0, "write": 0 } }
+        })).unwrap();
+        assert_eq!(opencode_zero["cache_read_input_tokens"], 0);
+        assert_eq!(opencode_zero["cache_creation_input_tokens"], 0);
+    }
 
     #[test]
     fn normalization_hides_internal_prompt_contributions_from_user_history() {

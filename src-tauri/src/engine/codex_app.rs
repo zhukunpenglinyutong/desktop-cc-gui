@@ -127,6 +127,9 @@ struct TurnView {
     /// Last `thread/tokenUsage/updated` payload, folded into this turn's Done:
     /// the terminal notification itself carries no usage.
     last_usage: Option<Value>,
+    /// The session cumulative counter identifies duplicate notifications,
+    /// even when two distinct responses have identical `last` token counts.
+    last_usage_report: Option<Value>,
     exit_unconfirmed: bool,
     isolated_home: Option<std::path::PathBuf>,
     /// This run is a human-approved planning turn (`permission == "plan"`):
@@ -478,7 +481,11 @@ fn handle_notification(
         "thread/tokenUsage/updated" => {
             if let Some(usage) = params.get("tokenUsage") {
                 if let Some(payload) = usage_payload(usage, params.get("modelContextWindow")) {
-                    view.last_usage = Some(payload);
+                    if view.last_usage_report.as_ref() != Some(usage) {
+                        view.last_usage_report = Some(usage.clone());
+                        view.last_usage = Some(payload.clone());
+                        core.dispatch_event(state, EngineEvent::Usage(payload));
+                    }
                 }
             }
         }
@@ -3304,7 +3311,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     }
 
     #[tokio::test]
-    async fn a_token_usage_notification_is_held_for_the_turn_end() {
+    async fn token_usage_notifications_are_reported_with_their_response_scope() {
         let (core, _registry, emitter) = test_core();
         let mut state = TurnState::new(None);
         let mut view = TurnView::default();
@@ -3326,9 +3333,34 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             view.last_usage,
             Some(json!({ "total_tokens": 42, "model_context_window": 1000 }))
         );
-        // The run reports usage once, with its Done: a mid-turn frame would
-        // make the UI's context meter jump between turns.
-        assert!(flushed(&core, &emitter).is_empty());
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "usage");
+        assert_eq!(events[0].1["total_tokens"], 42);
+    }
+
+    #[tokio::test]
+    async fn token_usage_reports_deduplicate_notifications_using_session_totals() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for total in [42, 42, 84] {
+            route(
+                &core, &mut state, &mut view,
+                &json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "tokenUsage": {
+                            "last": { "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 },
+                            "total": { "totalTokens": total }
+                        }
+                    }
+                }),
+            );
+        }
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events.iter().all(|(kind, usage)| kind == "usage" && usage["output_tokens"] == 12));
     }
 
     #[tokio::test]

@@ -138,6 +138,8 @@ export interface Message {
   durationMs?: number | null;
   /** Host-measured model generation span for this turn; absent from CLI history. */
   generationMs?: number | null;
+  /** Output tokens measured in the same usage report(s) as generationMs. */
+  generationOutputTokens?: number | null;
   /** False when the active engine explicitly did not report cache-read counters. */
   cacheReadReported?: boolean;
   /** True while the row belongs to the in-flight stream and may still grow. */
