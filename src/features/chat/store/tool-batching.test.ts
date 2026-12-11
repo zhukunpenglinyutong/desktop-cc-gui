@@ -13,6 +13,7 @@ const OTHER = "codex/second";
 
 function setup(messages: Message[] = []) {
   const store = createStore<ChatStore>(() => ({
+    pendingPlanReviewsByKey: {},
     bySession: {
       [KEY]: { ...EMPTY_SESSION, streaming: true, messages },
       [OTHER]: { ...EMPTY_SESSION, streaming: true },

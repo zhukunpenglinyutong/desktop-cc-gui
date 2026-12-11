@@ -353,11 +353,41 @@ pub async fn preview_rewind_fork(
     engine: String,
     session_id: String,
     at: ForkAnchor,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let db = std::sync::Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        checked_fork_plan(&db, &engine, &session_id, Some(&at), true).map(|_| ())
+        preview_rewind_revision(&db, &engine, &session_id, &at)
     }).await.map_err(|error| error.to_string())?
+}
+
+fn source_revision(db: &crate::db::Db, engine: &str, session_id: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let source = crate::history::reader::session_meta_by_id(db, engine, session_id)?
+        .ok_or(NATIVE_UNAVAILABLE)?;
+    use std::io::Read;
+    let file = std::fs::File::open(&source.file_path).map_err(|e| e.to_string())?;
+    let mut reader = file.take(MAX_FORK_SOURCE_BYTES + 1);
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0;
+    loop {
+        let count = reader.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 { break; }
+        total += count as u64;
+        if total > MAX_FORK_SOURCE_BYTES { return Err(replay::USE_BOUNDED_REPLAY.into()); }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn preview_rewind_revision(db: &crate::db::Db, engine: &str, session_id: &str, at: &ForkAnchor) -> Result<String, String> {
+    ensure_fork_source_within_limit(db, engine, session_id, true)?;
+    let revision = source_revision(db, engine, session_id)?;
+    checked_fork_plan(db, engine, session_id, Some(at), true)?;
+    if source_revision(db, engine, session_id)? != revision {
+        return Err("rewind_source_changed: preview again".into());
+    }
+    Ok(revision)
 }
 
 fn checked_fork_plan(
@@ -372,6 +402,12 @@ fn checked_fork_plan(
     }
     ensure_fork_supported(engine)?;
     ensure_fork_source_within_limit(db, engine, session_id, for_revert)?;
+    let expected_revision = at.and_then(|at| at.source_revision.as_deref());
+    if let Some(expected) = expected_revision {
+        if source_revision(db, engine, session_id)? != expected {
+            return Err("rewind_source_changed: preview again".into());
+        }
+    }
     let plan = resolve_fork_plan(db, engine, session_id, at)?;
     let keep = plan.keep_records.unwrap_or(usize::MAX);
     if !for_revert {
@@ -380,6 +416,11 @@ fn checked_fork_plan(
     let source = crate::history::reader::session_meta_by_id(db, engine, session_id)?
         .ok_or(NATIVE_UNAVAILABLE)?;
     let keep = replay::bounded_native_prefix(engine, Path::new(&source.file_path), keep)?;
+    if let Some(expected) = expected_revision {
+        if source_revision(db, engine, session_id)? != expected {
+            return Err("rewind_source_changed: preview again".into());
+        }
+    }
     Ok((plan, keep))
 }
 
@@ -421,6 +462,13 @@ pub(crate) fn fork_session_blocking(
     // 补一行没有分支标题的记录。正常返回与 `Err` 仍由登记函数自己回滚，
     // 这个守卫**只在 unwinding 时**兜底，所以不会与它重复删除。
     let _written_guard = WrittenGuard::new(engine, &written);
+    if let Some(expected) = at.and_then(|at| at.source_revision.as_deref()) {
+        let current = source_revision(db, engine, session_id);
+        if current.as_deref() != Ok(expected) {
+            cleanup_fork_artifact(engine, &written);
+            return Err(current.err().unwrap_or_else(|| "rewind_source_changed: preview again".into()));
+        }
+    }
     // 登记进应用自己的表：侧栏要能看到这条分支，`load_session_page` 也要求
     // 先有 `sessions` 行，否则分支页签打开时会报 "session not found"。
     //

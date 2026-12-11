@@ -126,6 +126,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("先看一眼仓库结构"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        source_revision: None,
     };
     let cut0 = fork_keep_count(&path, &anchor0, &parsed.messages, &frames).unwrap();
     assert_eq!(cut0, 5, "0 号轮的结束位置 = 1 号轮（skill 信封）所在行");
@@ -144,6 +145,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("/aimax:code-review 审查1772"),
         seq_hint: Some(3),
         tail_occurrence: None,
+        source_revision: None,
     };
     let cut1 = fork_keep_count(&path, &anchor1, &parsed.messages, &frames).unwrap();
     assert_eq!(cut1, 7, "1 号轮的结束位置 = 2 号轮（纯图片轮）所在行");
@@ -167,6 +169,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex(""),
         seq_hint: Some(5),
         tail_occurrence: None,
+        source_revision: None,
     };
     let cut2 = fork_keep_count(&path, &anchor2, &parsed.messages, &frames).unwrap();
     assert_eq!(cut2, 8, "2 号轮的结束位置 = 3 号轮（你能干啥）所在行");
@@ -190,6 +193,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("你能干啥"),
         seq_hint: Some(6),
         tail_occurrence: None,
+        source_revision: None,
     };
     let cut = fork_keep_count(&path, &anchor, &parsed.messages, &frames)
         .expect("锚点必须命中：文本与转录本逐字一致");
@@ -221,6 +225,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("转录本里没有这句话"),
         seq_hint: None,
         tail_occurrence: None,
+        source_revision: None,
     };
     assert_eq!(
         fork_keep_count(&path, &missing, &parsed.messages, &frames),
@@ -276,6 +281,7 @@ fn claude_fork_cut_keeps_the_whole_file_at_the_last_turn() {
         user_text_sha256: text_sha256_hex("你好"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        source_revision: None,
     };
     let cut = fork_keep_count(&path, &anchor, &parsed.messages, &frames)
         .expect("锚点必须命中：文本与转录本逐字一致");
@@ -393,6 +399,7 @@ fn codex_anchoring_the_second_user_message_of_a_turn_still_cuts_that_turn() {
         user_text_sha256: text_sha256_hex("第一轮追问"),
         seq_hint: Some(2),
         tail_occurrence: None,
+        source_revision: None,
     };
     // 轮 1 的 `task_complete` 在第 4 行（含端点）⇒ 切点 5。
     // 把消息序号当轮号会算成"轮 2"，落到第 7 行的 `task_complete` ⇒ 8（多带一轮）。
@@ -469,6 +476,7 @@ fn codex_cut_lands_between_complete_turns() {
         user_text_sha256: text_sha256_hex("第二轮提问"),
         seq_hint: Some(2),
         tail_occurrence: None,
+        source_revision: None,
     };
     assert_eq!(fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()), Some(usize::MAX), "锚点是最后一轮 ⇒ 整份搬走（与 Claude 的哨兵对齐）");
 
@@ -477,6 +485,7 @@ fn codex_cut_lands_between_complete_turns() {
         user_text_sha256: text_sha256_hex("第一轮提问"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        source_revision: None,
     };
     assert_eq!(fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()), Some(6));
 
@@ -485,6 +494,7 @@ fn codex_cut_lands_between_complete_turns() {
         user_text_sha256: text_sha256_hex("不存在的提问"),
         seq_hint: None,
         tail_occurrence: None,
+        source_revision: None,
     };
     assert_eq!(fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()), None);
 
@@ -1255,6 +1265,7 @@ fn codex_cut_never_lands_inside_a_turn() {
         user_text_sha256: text_sha256_hex("唯一一轮"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        source_revision: None,
     };
     assert_eq!(fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()), None);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1345,6 +1356,7 @@ fn anchor_locating_survives_extreme_seq_hints() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: hint,
         tail_occurrence: None,
+        source_revision: None,
     };
 
     // 极值不 panic，且按真实距离选：最近的那条。
@@ -1359,6 +1371,7 @@ fn anchor_locating_survives_extreme_seq_hints() {
         user_text_sha256: text_sha256_hex(text).to_ascii_uppercase(),
         seq_hint: Some(3),
         tail_occurrence: None,
+        source_revision: None,
     };
     assert_eq!(anchor_hit_index(&parsed, &upper), Some(1));
     // 文本对不上：None（调用方据此明确报错，绝不退化成"从末尾分叉"）。
@@ -1366,6 +1379,7 @@ fn anchor_locating_survives_extreme_seq_hints() {
         user_text_sha256: text_sha256_hex("转录本里没有这句话"),
         seq_hint: Some(i64::MIN),
         tail_occurrence: None,
+        source_revision: None,
     };
     assert_eq!(anchor_hit_index(&parsed, &missing), None);
 }
@@ -1396,6 +1410,7 @@ fn seq_hint_drift_is_what_decides_whether_the_earlier_duplicate_wins() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: Some(hint),
         tail_occurrence: None,
+        source_revision: None,
     };
 
     // —— 点较晚那条（P2=30）——
@@ -1437,6 +1452,7 @@ fn resolve_fork_plan_carries_the_source_workspace_and_honest_tip_flag() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: hint,
         tail_occurrence: None,
+        source_revision: None,
     };
 
     // tip 分叉：整份文件都搬，工作区必须来自**源会话行**而不是调用方当前所在
@@ -1736,6 +1752,7 @@ fn tail_occurrence_pins_the_exact_duplicate_regardless_of_seq_drift() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: hint,
         tail_occurrence: tail,
+        source_revision: None,
     };
 
     // 从尾部数：0=最后、1=中间、2=第一条。**即使 hint 已经被漂移推到后一条附近**，
@@ -1779,6 +1796,7 @@ fn codex_rewind_forks_only_when_the_retained_rollout_is_small() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: None,
         tail_occurrence: Some(0),
+        source_revision: None,
     };
 
     let plan = fork_session_blocking(&db, "codex", source_id, Some(&anchor("small first turn")), true)
@@ -2016,4 +2034,25 @@ fn concurrent_forks_of_one_source_get_distinct_numbers() {
     let expected: Vec<String> = (1..=FORKS).map(|n| format!("并发分叉 (fork #{n})")).collect();
     assert_eq!(titles, expected, "并发分叉不能撞号");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rewind_confirmation_rejects_a_duplicate_appended_after_preview() {
+    use serde_json::json;
+    let id = "01a191b1-7741-71b1-b55b-74b820b5210f";
+    let msg = |text: &str| json!({"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+    let end = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+    let body = format!("{}\n{}\n{end}\n{}\n{end}\n",
+        json!({"type":"session_meta","payload":{"id":id,"cwd":"C:/repo"}}), msg("continue"), msg("edit me"));
+    let (dir, db, path) = fork_source_fixture("codex", id, "C:/repo", &body);
+    let mut anchor = ForkAnchor { user_text_sha256: text_sha256_hex("continue"), seq_hint: None,
+        tail_occurrence: Some(0), source_revision: None };
+    anchor.source_revision = Some(preview_rewind_revision(&db, "codex", id, &anchor).unwrap());
+    use std::io::Write;
+    writeln!(std::fs::OpenOptions::new().append(true).open(path).unwrap(), "{}\n{end}", msg("continue")).unwrap();
+    let error = fork_session_blocking(&db, "codex", id, Some(&anchor), true).unwrap_err();
+    assert!(error.contains("rewind_source_changed"), "{error}");
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

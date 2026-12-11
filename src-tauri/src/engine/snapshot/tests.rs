@@ -459,3 +459,22 @@ fn expired_rows_and_their_blobs_are_pruned() {
             .available
     );
 }
+
+#[test]
+fn codex_add_of_identical_existing_file_conflicts_and_preserves_bytes() {
+    let ws = Workspace::new();
+    fs::write(ws.0.join("note.txt"), b"hello\n").unwrap();
+    let mut turn = ws.turn();
+    turn.engine = "codex".into();
+    turn.codex_turn_id = Some("native-turn-1".into());
+    let item = json!({"id":"existing-add", "status":"completed",
+        "changes":[{"path":"note.txt","kind":{"type":"add"},"diff":"hello\n"}]});
+    tools::codex_changes(&mut turn, &item, true);
+    ws.save(&mut turn, "session", FIRST);
+    let plan = preview(&turn.db, &ws.0, "codex", "session", &ws.0, &anchor(FIRST)).unwrap();
+    assert!(plan.files.is_empty());
+    assert!(plan.conflicts.contains(&"note.txt".to_owned()));
+    let report = restore(&turn.db, &ws.0, "codex", "session", &ws.0, &anchor(FIRST), &["note.txt".into()]).unwrap();
+    assert!(report.reverted.is_empty());
+    assert_eq!(fs::read(ws.0.join("note.txt")).unwrap(), b"hello\n");
+}

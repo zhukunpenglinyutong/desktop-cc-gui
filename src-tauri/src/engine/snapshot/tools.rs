@@ -38,10 +38,8 @@ impl Mutation<'_> {
             Self::Remove => None,
             Self::Create(content) if content.len() <= FILE_LIMIT => {
                 let bytes = content.as_bytes();
-                return before
-                    .as_ref()
-                    .is_none_or(|file| file.bytes == bytes)
-                    .then(|| (None, Some(hash(bytes))));
+                // An add notification is not evidence that an observed file was absent.
+                return before.is_none().then(|| (None, Some(hash(bytes))));
             }
             Self::Delete(content) if content.len() <= FILE_LIMIT => {
                 let bytes = content.as_bytes();

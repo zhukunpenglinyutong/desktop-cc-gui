@@ -87,8 +87,8 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     const native = !requireSummary && engineSupportsFork(engine);
     async function check(anchor: TurnAnchor): Promise<ContextPlan | undefined> {
       try {
-        await ipc.previewRewindFork(engine, sessionId, anchor);
-        return { kind: "native", anchor };
+        const sourceRevision = await ipc.previewRewindFork(engine, sessionId, anchor);
+        return { kind: "native", anchor: { ...anchor, sourceRevision } };
       } catch (error) {
         if (!canUseSummary(error)) throw error;
       }

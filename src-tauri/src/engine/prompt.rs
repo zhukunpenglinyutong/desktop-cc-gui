@@ -195,6 +195,19 @@ mod tests {
     }
 
     #[test]
+    fn visible_prompt_limit_does_not_include_bounded_plugin_contributions() {
+        let visible = "u".repeat(60 * 1024);
+        let plugin = "p".repeat(10 * 1024);
+
+        validate_visible_prompt(&visible).unwrap();
+        let contributions = bound_contributions(vec![contribution("plugin", plugin.clone())]);
+        let effective = effective_prompt(&visible, contributions);
+
+        assert!(effective.len() > MAX_PROMPT_BYTES);
+        assert!(effective.contains(&plugin));
+    }
+
+    #[test]
     fn stale_renderers_cannot_replay_raw_tools_or_escape_the_context_budget() {
         let raw = r#"{"role":"tool","args":{"command":"sensitive"},"result":"original output"}"#;
         for body in [

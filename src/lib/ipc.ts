@@ -89,6 +89,10 @@ export interface TodosPayload {
 /** One AskUserQuestion question as the CLI emits it (control protocol). */
 export interface QuestionSpec {
   question: string;
+  /** Stable protocol field key; older cards use the displayed question. */
+  answerKey?: string;
+  /** Omitted on legacy cards, where every question requires an answer. */
+  required?: boolean;
   header: string;
   multiSelect?: boolean;
   allowOther?: boolean;
@@ -99,7 +103,7 @@ export const AGENT_STATUS_ROLE = "__agent_status__";
 
 export interface Message {
   seq: number;
-  role: string; // "user" | "assistant" | "tool" | "thinking"
+  role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
   text: string;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
   path?: string | null;
@@ -136,6 +140,8 @@ export interface Message {
   durationMs?: number | null;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
+  /** Stable callback identity if a live question or grant moved after history was loaded. */
+  actionSeq?: number;
   /** Permission-denial card state (role "grant"): the CLI denied a tool call
    * targeting `path`; pending until the user answers the card. `dir` is the
    * directory a grant would cover (grant_scope preview). `toolUseId` is the
@@ -156,6 +162,8 @@ export interface Message {
     runId: string;
     toolUseId?: string | null;
     questions: QuestionSpec[];
+    /** Approval choices presented through the regular question controls. */
+    kind?: "permission";
     permission?: { toolName: string; input?: Record<string, unknown> };
     status: "pending" | "answered" | "dismissed" | "cancelled";
     answers?: Record<string, string | string[]>;
@@ -498,6 +506,7 @@ export interface TurnAnchor {
   userTextSha256: string;
   seqHint?: number;
   tailOccurrence?: number;
+  sourceRevision?: string;
   transcriptTimestamp?: string;
   liveTurnId?: string;
 }
@@ -1636,8 +1645,9 @@ export const ipc = {
     // setPetScale above); invalidate this window's shared read cache too.
     settingsPromise = null;
   },
-  setWindowTheme: (dark: boolean) =>
-    invoke<void>("set_window_theme", { dark }),
+  /** "system" clears the native override so the window follows the OS. */
+  setWindowTheme: (theme: "system" | "light" | "dark") =>
+    invoke<void>("set_window_theme", { theme }),
   /** 立即重启应用（标题栏样式等需重启生效的设置项用）。 */
   restartApp: () => invoke<void>("restart_app"),
   // engine
@@ -1882,7 +1892,7 @@ export const ipc = {
   forkSession: (
     engine: string,
     sessionId: string,
-    anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
+    anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number; sourceRevision?: string } | null,
     forRevert?: boolean,
   ) =>
     invoke<ForkPlan>("fork_session", {
@@ -1892,7 +1902,7 @@ export const ipc = {
       forRevert,
     }),
   previewRewindFork: (engine: string, sessionId: string, at: TurnAnchor) =>
-    invoke<void>("preview_rewind_fork", { engine, sessionId, at }),
+    invoke<string>("preview_rewind_fork", { engine, sessionId, at }),
   previewTurnFiles: (engine: string, sessionId: string, workspacePath: string, anchor: TurnAnchor) =>
     invoke<TurnFilesPreview>("preview_turn_files", { engine, sessionId, workspacePath, anchor }),
   restoreTurnFiles: (
@@ -2121,6 +2131,8 @@ export const ipc = {
       decision,
       feedback: feedback ?? null,
     }),
+  /** 启动时恢复仍在等待用户处理的计划。 */
+  listPendingPlanReviews: () => invoke<PlanReview[]>("list_pending_plan_reviews"),
   /** 会话的计划审批历史（重启后历史页加载；按 planId/revision 去重）。 */
   listPlanReviews: (engine: string, sessionId: string) =>
     invoke<PlanReview[]>("list_plan_reviews", { engine, sessionId }),

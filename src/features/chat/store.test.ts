@@ -2,7 +2,7 @@ import { sha256Hex } from "@/lib/sha256";
 import { REWIND_ATTACHMENTS_ID, REWIND_CONTEXT_ID, promptStringBytes } from "./store/rewind-context";
 import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc, type ForkPlan, type SessionMeta } from "@/lib/ipc";
+import { ipc, type PlanReview, type SessionPage, type ForkPlan, type SessionMeta } from "@/lib/ipc";
 import {
   pluginBus,
   resetPluginBusForTests,
@@ -11,7 +11,9 @@ import {
 } from "@/features/plugins/runtime/events";
 import { setPluginSessionEffort, useChatStore } from "./store";
 import { OPEN_TABS_KEY, persistTabs, sessionKey } from "./store/persistence";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, runRouting } from "./store/stream";
+import { selectActiveMonitorStatuses } from "./active-monitor";
+import { listenEngineEvents } from "@/lib/events";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { startPluginChatRun, interruptPluginChatRun } from "@/features/plugins/runtime/session-run-bridge";
@@ -22,6 +24,8 @@ import { getConversationModeState } from "@/features/plugins/conversation/state"
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
+    answerQuestion: vi.fn(async () => {}),
+    grantRoot: vi.fn(async () => {}),
     interruptSession: vi.fn(async () => true),
     previewRewindFork: vi.fn(async () => {}),
     previewTurnFiles: vi.fn(async () => ({
@@ -34,6 +38,7 @@ vi.mock("@/lib/ipc", () => ({
     rememberSessionEffort: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
+    listPendingPlanReviews: vi.fn(async () => []),
     listSessions: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
     listPlanReviews: vi.fn(async () => []),
@@ -85,6 +90,7 @@ function resetStore() {
     providers: {},
     efforts: {},
     archivedSessionKeys: {},
+    pendingPlanReviewsByKey: {},
     bySession: {},
     streamingByKey: {},
     retryingByKey: {},
@@ -740,7 +746,7 @@ describe("model selection is per session", () => {
     expect(useChatStore.getState().active?.model).toBe("glm-5.3-flash");
   });
 
-  it("continues a session on the model that session actually ran", async () => {
+  it("continues a session on the model that session last requested", async () => {
     const a = sess("s-a");
     useChatStore.setState({
       activeEngine: "omp",
@@ -750,6 +756,7 @@ describe("model selection is per session", () => {
       bySession: {
         "omp/s-a": {
           ...EMPTY_SESSION,
+          requestedModel: "glm-5.3-flash",
           messages: [
             { seq: 1, role: "assistant", text: "hi", ts: null, model: "glm-5.3-flash" },
           ],
@@ -776,6 +783,7 @@ describe("model selection is per session", () => {
         "omp/s-a": {
           ...EMPTY_SESSION,
           activeModel: "gpt-5.6-luna",
+          requestedModel: "gpt-5.6-luna",
           messages: [
             { seq: 1, role: "assistant", text: "hi", ts: null, model: "glm-5.3-flash" },
           ],
@@ -797,7 +805,7 @@ describe("model selection is per session", () => {
       active: { ...a, model: "claude-opus-5" },
       models: { omp: "kimi-k3" },
       bySession: {
-        "omp/s-a": { ...EMPTY_SESSION, activeModel: "gpt-5.6-luna" },
+        "omp/s-a": { ...EMPTY_SESSION, activeModel: "gpt-5.6-luna", requestedModel: "gpt-5.6-luna" },
       },
     });
 
@@ -872,6 +880,88 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     messageCount: 1,
     pinned: false,
     customTitle: null,
+  });
+
+  it("keeps a live answer control bound to its request while history is loading", async () => {
+    const key = "claude/history-race";
+    const page = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
+    const loading = useChatStore.getState().selectSession("claude", "history-race", WS);
+    runRouting.set("history-run", key);
+    handleEngineEvents([{
+      engine: "claude", sessionId: "history-race", runId: "history-run", seq: 1, kind: "question",
+      data: { requestId: "live-q", input: { questions: [{ question: "Which?", options: [{ label: "A" }] }] } },
+    }], engineDeps());
+    const controlId = useChatStore.getState().bySession[key].messages[0].seq;
+    page.resolve({ messages: [{ seq: controlId, role: "user", text: "past", ts: null }], nextBefore: null, subagentHistory: [] });
+    await loading;
+    expect(selectActiveMonitorStatuses(useChatStore.getState())[key]).toBe("question");
+    await useChatStore.getState().respondToQuestion(key, controlId, { "Which?": "A" });
+    expect(ipc.answerQuestion).toHaveBeenCalledWith("history-run", "live-q", { "Which?": "A" });
+    expect(useChatStore.getState().bySession[key].messages.at(-1)?.question?.status).toBe("answered");
+  });
+
+  it.each(["success", "failure"])("ignores a late page %s after archiving", async (outcome) => {
+    const item = { ...meta("archived-load"), engine: "claude" };
+    const key = "claude/archived-load";
+    const page = Promise.withResolvers<SessionPage>();
+    useChatStore.setState({ sessions: [item] });
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
+    const reading = useChatStore.getState().selectSession(item.engine, item.sessionId, WS);
+    await useChatStore.getState().archiveSession(item);
+    if (outcome === "success") page.resolve({ messages: [], nextBefore: null, subagentHistory: [] });
+    else page.reject(new Error("read failed"));
+    await reading;
+    expect(useChatStore.getState().bySession[key]).toBeUndefined();
+    expect(selectActiveMonitorStatuses(useChatStore.getState())[key]).toBeUndefined();
+  });
+
+  it("evicts a large closed history, then reopens it and grants the original directory", async () => {
+    const tab = { sessionId: "large-grant", engine: "claude", workspacePath: WS };
+    const key = "claude/large-grant";
+    useChatStore.setState({ sessions: [{ ...meta(tab.sessionId), ...tab }], active: tab, openTabs: [tab], bySession: {
+      [key]: { ...EMPTY_SESSION, messages: [
+        { role: "tool", text: "", result: "x".repeat(8_000_000), ts: null, seq: 1 },
+        { role: "grant", text: "", path: "/test/grant", grant: { status: "pending" }, ts: null, seq: 2 },
+      ] },
+    } });
+    useChatStore.getState().closeTab(tab.engine, tab.sessionId, WS);
+    expect(useChatStore.getState().bySession[key].messages.map((m) => m.role)).toEqual(["grant"]);
+    expect(selectActiveMonitorStatuses(useChatStore.getState())[key]).toBe("permission");
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+      messages: [{ role: "user", seq: 8, text: "restored", ts: null }], nextBefore: null, subagentHistory: [],
+    });
+    await useChatStore.getState().selectSession(tab.engine, tab.sessionId, WS);
+    expect(useChatStore.getState().bySession[key].messages.map((m) => m.role)).toEqual(["user", "grant"]);
+    await useChatStore.getState().respondToGrant(key, 2, true);
+    expect(ipc.grantRoot).toHaveBeenCalledWith("/test/grant");
+    expect(selectActiveMonitorStatuses(useChatStore.getState())[key]).toBeUndefined();
+  });
+
+  it("restores only still-pending plans at startup, before opening any tab", async () => {
+    const item = { ...meta("unopened"), engine: "codex" };
+    const key = "codex/unopened";
+    const pending: PlanReview = {
+      planId: "open", revision: 1, engine: item.engine, sessionId: item.sessionId,
+      workspacePath: WS, runId: "startup-run", title: "Plan", content: "Plan", contentHash: "hash",
+      complete: true, reviewKind: "next_turn", nativePlanId: null, execPermission: "auto",
+      status: "awaiting_review", execution: "not_started", decisionIntentAt: null, appliedAt: null,
+      createdAt: 1, updatedAt: 1, supersededBy: null,
+    };
+    const snapshot = Promise.withResolvers<PlanReview[]>();
+    vi.mocked(ipc.listPendingPlanReviews).mockReturnValueOnce(snapshot.promise);
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([item]);
+    vi.mocked(ipc.listEngines).mockResolvedValueOnce([]);
+    vi.mocked(ipc.listPlanReviews).mockClear();
+    const init = useChatStore.getState().init();
+    const listener = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    listener([{ engine: "codex", sessionId: item.sessionId, runId: "startup-run", seq: 1,
+      kind: "plan_review_settled", data: { planId: "already-settled", revision: 1, status: "approved" } }]);
+    snapshot.resolve([pending, { ...pending, planId: "already-settled" }, { ...pending, planId: "absent", sessionId: "gone" }]);
+    await init;
+    expect(useChatStore.getState().openTabs).toEqual([]);
+    expect(useChatStore.getState().pendingPlanReviewsByKey).toEqual({ [key]: [pending] });
+    expect(ipc.listPlanReviews).not.toHaveBeenCalled();
   });
 
   it("reconciles a reattributed Windows Antigravity tab before reopening and sending", async () => {
@@ -2111,6 +2201,7 @@ describe("pendingRevert 流程（requestRevert / dismissPendingRevert / confirmP
       },
     });
 
+    vi.mocked(ipc.previewRewindFork).mockResolvedValueOnce("verified-source-revision");
     await useChatStore.getState().requestRevert(useChatStore.getState().pendingRevert!);
     await useChatStore.getState().confirmPendingRevert();
 
@@ -2118,7 +2209,7 @@ describe("pendingRevert 流程（requestRevert / dismissPendingRevert / confirmP
     // 确认框已经关闭。
     expect(s.pendingRevert).toBeNull();
     // Fork 的截断点是前一轮锚点，不是目标自己的锚点。
-    expect(ipc.forkSession).toHaveBeenCalledWith("claude", SRC, FORK_ANCHOR, true);
+    expect(ipc.forkSession).toHaveBeenCalledWith("claude", SRC, { ...FORK_ANCHOR, sourceRevision: "verified-source-revision" }, true);
     // 换过去的新会话没有被写入任何草稿/附件——revert 模式天然留空。
     const newKey = sessionKey("claude", "target-session", WS);
     expect(s.drafts[newKey]).toBeUndefined();

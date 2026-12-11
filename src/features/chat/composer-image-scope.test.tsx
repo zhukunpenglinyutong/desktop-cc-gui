@@ -4,10 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { ipc } from "@/lib/ipc";
 import { clearSelectedBot, freezeSelectedBotBlock, selectSelectedBot } from "@/features/bots/selected-bot";
+import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { ChatConversation } from "./components/ChatConversation";
 import { useChatStore } from "./store";
 import { NO_ATTACHMENT_MOVES } from "./store/attachments";
 import { sessionKey, type ActiveSession } from "./store/persistence";
+import { promptFits } from "./store/rewind-context";
 import { EMPTY_SESSION } from "./store/stream";
 
 vi.mock("@/lib/ipc", () => ({
@@ -188,14 +190,17 @@ describe("composer attachments are scoped to their session", () => {
 
   it("keeps a draft and its images when the assistant preset makes the send too large", async () => {
     const draft = "x".repeat(61 * 1024);
+    const botBlock = "y".repeat(4 * 1024);
     const images = ["draft.png"];
+    expect(promptFits(draft)).toBe(true);
+    expect(promptFits(`${draft}\n\n${botBlock}`)).toBe(false);
     selectSelectedBot(WS, A.sessionId, {
       id: "large-preset",
       name: "Preset",
       avatar: { type: "emoji", value: "🎨" },
       source: "builtIn",
     });
-    freezeSelectedBotBlock(WS, A.sessionId, "y".repeat(4 * 1024));
+    freezeSelectedBotBlock(WS, A.sessionId, botBlock);
     useChatStore.setState({
       drafts: { [KEY_A]: draft },
       composerAttachments: { [KEY_A]: { images, previews: {}, error: null } },
@@ -206,6 +211,74 @@ describe("composer attachments are scoped to their session", () => {
     expect(useChatStore.getState().bySession[KEY_A].error).toBe(i18n.t("chat.promptTooLarge"));
     expect(footerState.draft).toBe(draft);
     expect(footerState.images).toEqual(images);
+  });
+
+  it("keeps accepted text and images in the failed timeline row and retries that row", async () => {
+    const draft = "正文需要能从失败消息重试";
+    const images = ["/sandbox/failed-send.png"];
+    useChatStore.setState({
+      drafts: { [KEY_A]: draft },
+      composerAttachments: { [KEY_A]: { images, previews: {}, error: null } },
+    });
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("IPC launch rejected"));
+    render(A);
+
+    await act(async () => {
+      footerState.onSubmit?.(draft);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(useChatStore.getState().bySession[KEY_A]?.error).toBe("Error: IPC launch rejected"));
+    });
+
+    const failedState = useChatStore.getState();
+    const failedMessage = failedState.bySession[KEY_A].messages.findLast((row) => row.role === "user");
+    expect(failedState.drafts[KEY_A]).toBe("");
+    expect(failedState.composerAttachments[KEY_A]?.images ?? []).toEqual([]);
+    expect(failedMessage).toMatchObject({ role: "user", text: draft, images });
+
+    await act(async () => {
+      await useChatStore.getState().resendLastUser(KEY_A);
+    });
+
+    expect(ipc.sendMessage).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      prompt: failedMessage!.text,
+      imagePaths: images,
+    }));
+    expect(useChatStore.getState().bySession[KEY_A].messages.filter((row) => row.role === "user")).toHaveLength(2);
+  });
+
+  it("sends a valid visible prompt with a separately budgeted plugin contribution", async () => {
+    const draft = "u".repeat(60 * 1024);
+    const contribution = "p".repeat(10 * 1024);
+    expect(promptFits(draft)).toBe(true);
+    expect(draft.length + contribution.length).toBeGreaterThan(64 * 1024);
+
+    const dispose = registerTurnHooks("test.send-size-contribution", {
+      beforeTurn: () => ({
+        promptContributions: [{
+          id: "test:large-contribution",
+          content: contribution,
+          placement: "request-tail",
+          visibility: "internal",
+          persistence: "turn",
+        }],
+      }),
+    });
+    try {
+      render(A);
+      await act(async () => {
+        footerState.onSubmit?.(draft);
+        await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      });
+
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+        prompt: draft,
+        promptContributions: expect.arrayContaining([
+          expect.objectContaining({ id: "test:large-contribution", content: contribution }),
+        ]),
+      }));
+    } finally {
+      dispose();
+    }
   });
 
   beforeEach(() => {
