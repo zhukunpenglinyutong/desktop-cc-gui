@@ -127,8 +127,8 @@ struct TurnView {
     /// Last `thread/tokenUsage/updated` payload, folded into this turn's Done:
     /// the terminal notification itself carries no usage.
     last_usage: Option<Value>,
-    /// The session cumulative counter identifies duplicate notifications,
-    /// even when two distinct responses have identical `last` token counts.
+    /// The cumulative report identifies duplicate token notifications. Window
+    /// metadata is refreshed separately without billing the same tokens twice.
     last_usage_report: Option<Value>,
     exit_unconfirmed: bool,
     isolated_home: Option<std::path::PathBuf>,
@@ -481,9 +481,9 @@ fn handle_notification(
         "thread/tokenUsage/updated" => {
             if let Some(usage) = params.get("tokenUsage") {
                 if let Some(payload) = usage_payload(usage, params.get("modelContextWindow")) {
+                    view.last_usage = Some(payload.clone());
                     if view.last_usage_report.as_ref() != Some(usage) {
                         view.last_usage_report = Some(usage.clone());
-                        view.last_usage = Some(payload.clone());
                         core.dispatch_event(state, EngineEvent::Usage(payload));
                     }
                 }
@@ -3361,6 +3361,32 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         let events = flushed(&core, &emitter);
         assert_eq!(events.len(), 2, "{events:?}");
         assert!(events.iter().all(|(kind, usage)| kind == "usage" && usage["output_tokens"] == 12));
+    }
+
+    #[tokio::test]
+    async fn context_window_changes_refresh_metadata_without_rebilling_tokens() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for window in [1000, 128_000] {
+            route(
+                &core, &mut state, &mut view,
+                &json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "tokenUsage": {
+                            "last": { "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 },
+                            "total": { "totalTokens": 42 }
+                        },
+                        "modelContextWindow": window
+                    }
+                }),
+            );
+        }
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].1["model_context_window"], 1000);
+        assert_eq!(view.last_usage.as_ref().unwrap()["model_context_window"], 128_000);
     }
 
     #[tokio::test]
