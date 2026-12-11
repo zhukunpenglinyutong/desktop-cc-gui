@@ -366,11 +366,7 @@ fn handle_session_update(
             let name = tool_name
                 .or_else(|| view.tool_names.get(&tool_id).cloned())
                 .unwrap_or_else(|| "tool".to_string());
-            let result = match (output, error) {
-                (Some(output), _) => output,
-                (None, Some(error)) => json!({ "text": error, "isError": true }),
-                (None, None) => Value::Null,
-            };
+            let result = super::qoder_session::tool_completed_result(output, error);
             core.dispatch_event(state, super::tool_result_patch(name, Some(&result)));
         }
         QoderSessionUpdate::Ignore => {}
@@ -863,5 +859,47 @@ mod tests {
             Some("s-loaded".to_string())
         );
         assert_eq!(extract_session_id(&json!({ "session_id": " " })), None);
+    }
+
+    #[tokio::test]
+    async fn failed_tool_completion_keeps_the_failure_flag_on_raw_output() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+
+        // failed 状态仍带 rawOutput，失败标记只在 status 与 details 里。
+        handle_session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "sessionId": "s-acp",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-1",
+                    "name": "edit",
+                    "status": "failed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "Validation failed" } }],
+                    "rawOutput": {
+                        "content": [{ "type": "text", "text": "Validation failed" }],
+                        "details": { "isError": true, "error": "Validation failed" }
+                    }
+                }
+            }),
+        );
+        core.sink.flush();
+
+        let events: Vec<Value> = emitter
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw).expect("event json"))
+            .collect();
+        let settled = events
+            .iter()
+            .find(|event| event["kind"] == "message" && event["data"]["result"].is_object())
+            .expect("tool result event");
+        assert_eq!(settled["data"]["result"]["isError"], json!(true));
     }
 }

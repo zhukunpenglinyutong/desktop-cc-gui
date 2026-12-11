@@ -922,7 +922,7 @@ pub(crate) fn handle_session_update(
             let name = tool_name
                 .or_else(|| view.tool_names.get(&tool_id).cloned())
                 .unwrap_or_else(|| "tool".to_string());
-            let result = tool_completed_result(output, error);
+            let result = crate::engine::qoder_session::tool_completed_result(output, error);
             core.dispatch_event(
                 state,
                 crate::engine::tool_result_patch_with_id(name, Some(&result), Some(&tool_id)),
@@ -930,24 +930,6 @@ pub(crate) fn handle_session_update(
         }
         QoderSessionUpdate::Ignore => {}
     }
-}
-
-/// `tool_call_update` 落定的结果值。failed 状态带 rawOutput 时不能只取
-/// output：失败标记必须落在 `result.isError`（前端只认这一处），漏了会把
-/// 失败调用参数里的路径误报成 file-changed。
-fn tool_completed_result(output: Option<Value>, error: Option<String>) -> Value {
-    let failed = error.is_some();
-    let mut result = match (output, error) {
-        (Some(output), _) => output,
-        (None, Some(error)) => json!({ "text": error, "isError": true }),
-        (None, None) => Value::Null,
-    };
-    if failed {
-        if let Value::Object(fields) = &mut result {
-            fields.entry("isError").or_insert(Value::Bool(true));
-        }
-    }
-    result
 }
 
 /// prompt 应答的 usage（acp-agent.ts:2187-2206 buildTurnUsage：

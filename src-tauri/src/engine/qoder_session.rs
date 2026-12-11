@@ -461,6 +461,24 @@ pub(crate) fn session_update_from_notification(params: &Value) -> QoderSessionUp
     map_session_update(update)
 }
 
+/// `tool_call` / `tool_call_update` 落定的结果值。failed 状态带 rawOutput 时不能
+/// 只取 output：失败标记必须落在 `result.isError`（前端只认这一处），漏了会把
+/// 失败调用参数里的路径误报成 file-changed。omp / grok / minimax / qoder 共用。
+pub(crate) fn tool_completed_result(output: Option<Value>, error: Option<String>) -> Value {
+    let failed = error.is_some();
+    let mut result = match (output, error) {
+        (Some(output), _) => output,
+        (None, Some(error)) => json!({ "text": error, "isError": true }),
+        (None, None) => Value::Null,
+    };
+    if failed {
+        if let Value::Object(fields) = &mut result {
+            fields.entry("isError").or_insert(Value::Bool(true));
+        }
+    }
+    result
+}
+
 // ==================== agent-initiated requests ====================
 
 /// Headless permission policy: pick the first allow* option (bypassPermissions
@@ -1414,11 +1432,7 @@ fn handle_session_update(
             let name = tool_name
                 .or_else(|| view.tool_names.get(&tool_id).cloned())
                 .unwrap_or_else(|| "tool".to_string());
-            let result = match (output, error) {
-                (Some(output), _) => output,
-                (None, Some(error)) => json!({ "text": error, "isError": true }),
-                (None, None) => Value::Null,
-            };
+            let result = tool_completed_result(output, error);
             core.dispatch_event(
                 state,
                 super::tool_result_patch_with_id(name, Some(&result), Some(&tool_id)),
@@ -2251,5 +2265,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn tool_completed_result_keeps_the_failure_flag_on_raw_output() {
+        // failed + rawOutput（失败标记只在 details 里）→ 顶层补 isError，rawOutput 原样保留
+        let raw = json!({
+            "content": [{ "type": "text", "text": "boom" }],
+            "details": { "isError": true, "error": "boom" }
+        });
+        let settled = tool_completed_result(Some(raw.clone()), Some("boom".to_string()));
+        assert_eq!(settled["isError"], json!(true));
+        assert_eq!(settled["details"], raw["details"]);
+        // 只有 error → { text, isError }
+        assert_eq!(
+            tool_completed_result(None, Some("boom".to_string())),
+            json!({ "text": "boom", "isError": true })
+        );
+        // 成功 → 原样，不加标记
+        assert_eq!(tool_completed_result(Some(raw.clone()), None), raw);
+        // 两者都无 → null
+        assert_eq!(tool_completed_result(None, None), Value::Null);
     }
 }

@@ -563,6 +563,8 @@ fn handle_item(
         return;
     };
     let item_id = item.get("id").and_then(Value::as_str);
+    // 完成态工具结果统一过一遍失败标记（见 [`settled_item_result`]）。
+    let settled = |keys: &[&str]| settled_item_result(item, pick(item, keys));
     match kind {
         "agentMessage" => {
             if !completed {
@@ -688,7 +690,7 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["aggregatedOutput", "exitCode"]))),
+                    tool_result_patch(name, Some(&settled(&["aggregatedOutput", "exitCode"]))),
                 );
             } else {
                 core.dispatch_event(
@@ -703,7 +705,7 @@ fn handle_item(
                 // carries the item's own status.
                 core.dispatch_event(
                     state,
-                    tool_result_patch("apply_patch", Some(&pick(item, &["status"]))),
+                    tool_result_patch("apply_patch", Some(&settled(&["status"]))),
                 );
             } else if let Some(changes) = item.get("changes").and_then(Value::as_array) {
                 // One row per file: the UI resolves `path` out of the args for
@@ -728,7 +730,7 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["result", "error", "status"]))),
+                    tool_result_patch(name, Some(&settled(&["result", "error", "status"]))),
                 );
             } else {
                 core.dispatch_event(
@@ -746,7 +748,7 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["success", "contentItems"]))),
+                    tool_result_patch(name, Some(&settled(&["success", "contentItems"]))),
                 );
             } else {
                 core.dispatch_event(
@@ -759,7 +761,7 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch("web_search", Some(&pick(item, &["results"]))),
+                    tool_result_patch("web_search", Some(&settled(&["results"]))),
                 );
             } else {
                 core.dispatch_event(
@@ -774,7 +776,7 @@ fn handle_item(
                     state,
                     tool_result_patch(
                         "image_generation",
-                        Some(&pick(item, &["status", "savedPath", "failure"])),
+                        Some(&settled(&["status", "savedPath", "failure"])),
                     ),
                 );
             } else {
@@ -1314,6 +1316,22 @@ fn pick(value: &Value, keys: &[&str]) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// 完成态 item 的工具结果。codex 用 `status: "failed"` / `error` / `success: false`
+/// 表示失败，失败标记必须落到 `result.isError`（前端只认这一处），否则失败的
+/// 工具调用会被当成成功。
+fn settled_item_result(item: &Value, picked: Value) -> Value {
+    let failed = item.get("status").and_then(Value::as_str) == Some("failed")
+        || item.get("success").and_then(Value::as_bool) == Some(false)
+        || item.get("error").filter(|error| !error.is_null()).is_some();
+    let mut result = picked;
+    if failed {
+        if let Value::Object(fields) = &mut result {
+            fields.entry("isError").or_insert(Value::Bool(true));
+        }
+    }
+    result
 }
 
 // ==================== plan review (next_turn) ====================
@@ -4155,5 +4173,29 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             std::thread::sleep(Duration::from_millis(10));
         }
         std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn settled_item_result_marks_failed_items() {
+        let failed = json!({ "status": "failed" });
+        assert_eq!(
+            settled_item_result(&failed, pick(&failed, &["status"])),
+            json!({ "status": "failed", "isError": true })
+        );
+
+        let ok = json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0 });
+        assert_eq!(
+            settled_item_result(&ok, pick(&ok, &["aggregatedOutput", "exitCode"])),
+            json!({ "aggregatedOutput": "hi", "exitCode": 0 })
+        );
+
+        let mcp_error = json!({ "error": { "message": "boom" } });
+        let settled =
+            settled_item_result(&mcp_error, pick(&mcp_error, &["result", "error", "status"]));
+        assert_eq!(settled["isError"], json!(true));
+
+        let denied = json!({ "success": false, "contentItems": [] });
+        let settled = settled_item_result(&denied, pick(&denied, &["success", "contentItems"]));
+        assert_eq!(settled["isError"], json!(true));
     }
 }
