@@ -714,11 +714,11 @@ function WorktreeGroup({
 /** Sidebar disclosure close animation length. Content unmounts when it ends,
  *  so the next expand remounts thread pagination at page 0. */
 const SIDEBAR_COLLAPSE_MS = 180;
-const BRANCH_OPEN_MS = 460;
-const BRANCH_OPEN_STEP_MS = 72;
-const BRANCH_CLOSE_MS = 340;
-const BRANCH_CLOSE_STEP_MS = 56;
-const BRANCH_SETTLE_MS = 45;
+const BRANCH_OPEN_MS = 627;
+const BRANCH_OPEN_STEP_MS = 100;
+const BRANCH_CLOSE_MS = 514;
+const BRANCH_CLOSE_STEP_MS = 80;
+const BRANCH_SETTLE_MS = 30;
 /** 每个文件夹视口最多同时展示 5 个会话，超出部分藏在履带图层下方，滚轮独立滚动。 */
 const CONVEYOR_VISIBLE_ROWS = 5;
 const ANIMATED_BRANCH_CAP = CONVEYOR_VISIBLE_ROWS;
@@ -727,9 +727,9 @@ const APPROX_ROW_PITCH_PX = 42;
 const CONVEYOR_MAX_HEIGHT_PX = 218;
 const VIEWPORT_ANIM_CAP_PX = CONVEYOR_MAX_HEIGHT_PX;
 
-const TRUNK_OPEN_EASE = "cubic-bezier(0.22, 0.88, 0.32, 1)";
-const CARD_OPEN_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
-const CLOSE_EASE = "cubic-bezier(0.32, 0, 0.2, 1)";
+const TRUNK_OPEN_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
+const CARD_OPEN_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
+const CLOSE_EASE = "cubic-bezier(0.4, 0, 0.2, 1)";
 
 function branchTiming(itemCount: number) {
   const cap = Math.max(1, Math.min(itemCount, ANIMATED_BRANCH_CAP));
@@ -946,7 +946,7 @@ function SidebarCascadeRow({
   const openDelay = inWindow ? clampedIdx * BRANCH_OPEN_STEP_MS : (cap - 1) * BRANCH_OPEN_STEP_MS;
   const closeDelay = inWindow ? Math.max(0, cap - 1 - clampedIdx) * BRANCH_CLOSE_STEP_MS : 0;
   const delay = open ? openDelay : closeDelay;
-  const twigDelay = open ? Math.max(0, delay - 24) : delay + 45;
+  const twigDelay = open ? Math.max(0, delay - 35) : delay + 129;
 
   const twigStyle: CSSProperties = {
     color: "color-mix(in srgb, currentColor 28%, transparent)",
@@ -956,8 +956,8 @@ function SidebarCascadeRow({
     transition: instant
       ? "none"
       : open
-        ? `transform 260ms ${CARD_OPEN_EASE} ${twigDelay}ms, opacity 180ms ease-out ${twigDelay}ms`
-        : `transform 180ms ${CLOSE_EASE} ${twigDelay}ms, opacity 130ms ease-in ${twigDelay}ms`,
+        ? `transform 345ms ${CARD_OPEN_EASE} ${twigDelay}ms, opacity 251ms ease-out ${twigDelay}ms`
+        : `transform 257ms ease-in ${twigDelay}ms, opacity 206ms ease-in ${twigDelay}ms`,
   };
 
   const cardStyle: CSSProperties = {
@@ -1013,7 +1013,7 @@ function SidebarCascadeRow({
 function SidebarBranchTrunk() {
   const { visualOpen, instant, moving, itemCount } = useContext(BranchMotionContext);
   const { cap, openTotalMs, closeTotalMs } = branchTiming(itemCount);
-  const duration = Math.round(visualOpen ? openTotalMs * 0.88 : closeTotalMs * 0.92);
+  const duration = Math.round(visualOpen ? openTotalMs * 0.85 : closeTotalMs * 0.9);
 
   // A long list's trunk normally spans `bottom-[22px]`, i.e. the whole list.
   // Scaling 16,000px from the top puts the tail far below the fold, so the
@@ -1032,8 +1032,8 @@ function SidebarBranchTrunk() {
     transition: instant
       ? "none"
       : visualOpen
-        ? `transform ${duration}ms ${TRUNK_OPEN_EASE}, opacity 160ms ease-out`
-        : `transform ${duration}ms ${CLOSE_EASE}, opacity 140ms ease-in ${Math.round(duration * 0.45)}ms`,
+        ? `transform ${duration}ms ${TRUNK_OPEN_EASE}, opacity 314ms ease-out`
+        : `transform ${duration}ms ${CLOSE_EASE}, opacity 257ms ease-in ${Math.round(closeTotalMs * 0.45)}ms`,
   };
 
   return (
