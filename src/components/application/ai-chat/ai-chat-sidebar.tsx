@@ -178,18 +178,24 @@ export const AiChatSidebar = memo(function AiChatSidebar({
     >
       {!flat && <SidebarDragStrip onClose={onClose} onOpenSearch={openSearch} />}
       <div className="flex min-h-0 w-full flex-1 flex-col gap-3 p-3">
-        {flat && <SidebarBrandRow onOpenSearch={openSearch} />}
-
+        {/* 顶部不动产区域：与下方工作区列表严格割开，滚轮滚动不跟随移动 */}
         <div
-          className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto overscroll-contain scrollbar-none"
-          onContextMenu={onCreateGroup ? openBlankMenu : undefined}
+          data-sidebar-fixed-header
+          className="flex shrink-0 flex-col gap-3 border-b border-border/50 pb-3"
         >
+          {flat && <SidebarBrandRow onOpenSearch={openSearch} />}
           <SidebarPrimaryNav
             onNewSession={onNewSession}
             onNewBrowser={onNewBrowser}
             onOpenPlugins={onOpenPlugins}
             onOpenMission={onOpenMission}
           />
+        </div>
+
+        <div
+          className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden"
+          onContextMenu={onCreateGroup ? openBlankMenu : undefined}
+        >
 
           <SessionEngineFilterContext.Provider value={engineFilter}>
             <WorkspaceSection

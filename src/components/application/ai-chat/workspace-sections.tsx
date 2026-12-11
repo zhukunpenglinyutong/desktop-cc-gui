@@ -304,10 +304,10 @@ export function WorkspaceSection({
   };
 
   return (
-    <div className="flex w-full flex-col gap-2.5">
+    <div className="flex min-h-0 w-full flex-1 flex-col gap-2.5">
       <div
         {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }}
-        className="flex w-full items-center justify-between rounded-2lg transition-colors duration-150 data-[drop-hover=true]:bg-background-secondary-hover data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active"
+        className="flex w-full shrink-0 items-center justify-between rounded-2lg transition-colors duration-150 data-[drop-hover=true]:bg-background-secondary-hover data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active"
       >
         <span className="text-body-2-medium text-text-secondary">
           {t("chat.workspaces")}
@@ -327,6 +327,7 @@ export function WorkspaceSection({
           )}
         </div>
       </div>
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain scrollbar-none [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       {!hasGroups && renderRepoList(repos, null)}
       {hasGroups &&
         sections!.map((section) =>
@@ -368,6 +369,7 @@ export function WorkspaceSection({
           onCancel={onCreateGroupCancel ?? (() => {})}
         />
       )}
+      </div>
     </div>
   );
 }

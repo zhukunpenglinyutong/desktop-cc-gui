@@ -339,7 +339,7 @@ function RepoHeaderRow({
     <div
       onContextMenu={onContextMenu}
       data-sidebar-workspace-header
-      className="group relative z-20 flex w-full cursor-pointer items-center gap-2 rounded-2lg bg-background-primary-default p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
+      className="group sticky top-0 z-20 flex w-full shrink-0 cursor-pointer items-center gap-2 rounded-2lg bg-background-primary-default p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
     >
       <button
         type="button"
@@ -714,24 +714,22 @@ function WorktreeGroup({
 /** Sidebar disclosure close animation length. Content unmounts when it ends,
  *  so the next expand remounts thread pagination at page 0. */
 const SIDEBAR_COLLAPSE_MS = 180;
-const BRANCH_OPEN_MS = 340;
-const BRANCH_OPEN_STEP_MS = 48;
-const BRANCH_CLOSE_MS = 260;
-const BRANCH_CLOSE_STEP_MS = 36;
-const BRANCH_SETTLE_MS = 40;
-const ANIMATED_BRANCH_CAP = 10;
-/** Card height plus the cascade list's `gap-1.5`: the trunk's animated form is
- *  graded against this pitch and then stops 14px inside the last card. */
+const BRANCH_OPEN_MS = 460;
+const BRANCH_OPEN_STEP_MS = 72;
+const BRANCH_CLOSE_MS = 340;
+const BRANCH_CLOSE_STEP_MS = 56;
+const BRANCH_SETTLE_MS = 45;
+/** 每个文件夹视口最多同时展示 5 个会话，超出部分藏在履带图层下方，滚轮独立滚动。 */
+const CONVEYOR_VISIBLE_ROWS = 5;
+const ANIMATED_BRANCH_CAP = CONVEYOR_VISIBLE_ROWS;
 const APPROX_ROW_PITCH_PX = 42;
-/** The disclosure only ever animates over the slice of content that fits the
- *  sidebar viewport (≈ the first `ANIMATED_BRANCH_CAP` cards). A 400-session
- *  list is ~16,000px tall: animating that scale would leave the viewport on
- *  the first frame and spend 95% of the collapse off-screen. */
-const VIEWPORT_ANIM_CAP_PX = 460;
+/** 5 张卡片 + 4 个 6px 间隙 + 上下微距 ≈ 218px */
+const CONVEYOR_MAX_HEIGHT_PX = 218;
+const VIEWPORT_ANIM_CAP_PX = CONVEYOR_MAX_HEIGHT_PX;
 
-const TRUNK_OPEN_EASE = "cubic-bezier(0.25, 0.85, 0.35, 1)";
-const CARD_OPEN_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
-const CLOSE_EASE = "cubic-bezier(0.4, 0, 0.2, 1)";
+const TRUNK_OPEN_EASE = "cubic-bezier(0.22, 0.88, 0.32, 1)";
+const CARD_OPEN_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
+const CLOSE_EASE = "cubic-bezier(0.32, 0, 0.2, 1)";
 
 function branchTiming(itemCount: number) {
   const cap = Math.max(1, Math.min(itemCount, ANIMATED_BRANCH_CAP));
@@ -951,26 +949,26 @@ function SidebarCascadeRow({
   const twigDelay = open ? Math.max(0, delay - 24) : delay + 45;
 
   const twigStyle: CSSProperties = {
-    backgroundColor: "color-mix(in srgb, currentColor 24%, transparent)",
-    transformOrigin: "left center",
-    transform: open ? "scaleX(1)" : "scaleX(0)",
+    color: "color-mix(in srgb, currentColor 28%, transparent)",
+    transformOrigin: "left top",
+    transform: open ? "scale(1, 1)" : "scale(0.25, 0.35)",
     opacity: open ? 1 : 0,
     transition: instant
       ? "none"
       : open
-        ? `transform 180ms ${CARD_OPEN_EASE} ${twigDelay}ms, opacity 140ms ease-out ${twigDelay}ms`
-        : `transform 130ms ${CLOSE_EASE} ${twigDelay}ms, opacity 110ms ease-in ${twigDelay}ms`,
+        ? `transform 260ms ${CARD_OPEN_EASE} ${twigDelay}ms, opacity 180ms ease-out ${twigDelay}ms`
+        : `transform 180ms ${CLOSE_EASE} ${twigDelay}ms, opacity 130ms ease-in ${twigDelay}ms`,
   };
 
   const cardStyle: CSSProperties = {
     transformOrigin: "left center",
-    transform: open ? "none" : "translate3d(-14px, -16px, 0) scale(0.95)",
+    transform: open ? "none" : "translate3d(-16px, -18px, 0) scale(0.94)",
     opacity: open ? 1 : 0,
     transition: instant
       ? "none"
       : open
         ? `transform ${BRANCH_OPEN_MS}ms ${CARD_OPEN_EASE} ${delay}ms, opacity ${Math.round(BRANCH_OPEN_MS * 0.72)}ms ease-out ${delay}ms`
-        : `transform ${BRANCH_CLOSE_MS}ms ${CLOSE_EASE} ${delay}ms, opacity ${Math.round(BRANCH_CLOSE_MS * 0.6)}ms ease-in ${delay}ms`,
+        : `transform ${BRANCH_CLOSE_MS}ms ${CLOSE_EASE} ${delay}ms, opacity ${Math.round(BRANCH_CLOSE_MS * 0.62)}ms ease-in ${delay}ms`,
   };
 
   return (
@@ -982,11 +980,24 @@ function SidebarCascadeRow({
       style={{ zIndex: Math.max(1, 20 - clampedIdx) }}
       className="relative flex items-center"
     >
-      <span
+      {/* 微曲圆弧枝桠：从主干柔和弯入卡片左侧，告别生硬 90° 直角 */}
+      <svg
         aria-hidden="true"
+        width="13"
+        height="22"
+        viewBox="0 0 13 22"
+        fill="none"
         style={twigStyle}
-        className="pointer-events-none absolute -left-2.5 top-1/2 h-[1.5px] w-2.5 -translate-y-1/2 rounded-full will-change-[transform,opacity] motion-reduce:transition-none"
-      />
+        className="pointer-events-none absolute -left-[11px] top-1/2 -mt-[19px] overflow-visible will-change-[transform,opacity] motion-reduce:transition-none"
+      >
+        <path
+          d="M 1 0 L 1 11 Q 1 19 9 19 L 13 19"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
       <div
         data-sidebar-branch-card
         style={cardStyle}
@@ -1032,7 +1043,7 @@ function SidebarBranchTrunk() {
       style={style}
       className={cx(
         "pointer-events-none absolute left-3.5 top-0 w-[1.5px] rounded-full will-change-[transform,opacity] motion-reduce:transition-none",
-        !useCappedHeight && "bottom-[22px]",
+        !useCappedHeight && "bottom-[26px]",
       )}
     />
   );
@@ -1366,13 +1377,42 @@ function PagedThreadList({
       {cascadeRows && trailing ? <SidebarCascadeRow index={totalRows}>{trailing}</SidebarCascadeRow> : trailing}
     </>
   );
-  return (
+  const isConveyor = cascadeRows && !grouped && totalRows > CONVEYOR_VISIBLE_ROWS;
+  const innerList = (
     <div
       ref={listRef}
-      className={cx("relative flex w-full flex-col", cascadeRows ? "gap-1.5 pt-2 pb-1 pl-6" : "gap-0.5 pt-0.5")}
+      className={cx("relative flex w-full flex-col", cascadeRows ? "gap-1.5 pt-2 pb-1.5 pl-6" : "gap-0.5 pt-0.5")}
     >
       {cascadeRows && totalRows > 0 && <SidebarBranchTrunk />}
       {listContent}
+    </div>
+  );
+
+  if (!cascadeRows) return innerList;
+
+  // 超过 5 条会话时启用“履带式”独立视口：隐藏原生滚动条，滚轮单独滚动当前文件夹内会话，
+  // 滚出顶部的条目藏到上方蓝框文件夹（z-20）图层下面，超出第 5 条的藏在下方遮罩后面。
+  return (
+    <div
+      data-sidebar-conveyor={isConveyor ? "true" : "false"}
+      style={
+        isConveyor
+          ? {
+              maxHeight: `${CONVEYOR_MAX_HEIGHT_PX}px`,
+              scrollbarWidth: "none",
+              maskImage:
+                "linear-gradient(to bottom, transparent 0px, black 10px, black calc(100% - 14px), transparent 100%)",
+              WebkitMaskImage:
+                "linear-gradient(to bottom, transparent 0px, black 10px, black calc(100% - 14px), transparent 100%)",
+            }
+          : undefined
+      }
+      className={cx(
+        "relative w-full",
+        isConveyor && "overflow-y-auto overscroll-contain scrollbar-none [&::-webkit-scrollbar]:hidden",
+      )}
+    >
+      {innerList}
     </div>
   );
 }
@@ -1432,7 +1472,7 @@ export function RepoItem({
   );
 
   return (
-    <div className="flex w-full flex-col">
+    <div className="relative flex w-full flex-col">
       <RepoHeaderRow
         repo={repo}
         expanded={expanded}
