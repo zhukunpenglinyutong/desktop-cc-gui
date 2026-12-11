@@ -1,6 +1,11 @@
 "use client";
 
-import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import type {
+  CSSProperties,
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+  ReactNode,
+} from "react";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
@@ -709,24 +714,45 @@ function WorktreeGroup({
 /** Sidebar disclosure close animation length. Content unmounts when it ends,
  *  so the next expand remounts thread pagination at page 0. */
 const SIDEBAR_COLLAPSE_MS = 180;
-const ANIMATED_BRANCH_CAP = 8;
-const BRANCH_OPEN_MS = 220;
-const BRANCH_OPEN_STEP_MS = 35;
-const BRANCH_CLOSE_STEP_MS = 28;
-const BRANCH_SETTLE_MS = 30;
-const OPEN_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
+const BRANCH_OPEN_MS = 340;
+const BRANCH_OPEN_STEP_MS = 48;
+const BRANCH_CLOSE_MS = 260;
+const BRANCH_CLOSE_STEP_MS = 36;
+const BRANCH_SETTLE_MS = 40;
+const ANIMATED_BRANCH_CAP = 10;
+/** Card height plus the cascade list's `gap-1.5`: the trunk's animated form is
+ *  graded against this pitch and then stops 14px inside the last card. */
+const APPROX_ROW_PITCH_PX = 42;
+/** The disclosure only ever animates over the slice of content that fits the
+ *  sidebar viewport (≈ the first `ANIMATED_BRANCH_CAP` cards). A 400-session
+ *  list is ~16,000px tall: animating that scale would leave the viewport on
+ *  the first frame and spend 95% of the collapse off-screen. */
+const VIEWPORT_ANIM_CAP_PX = 460;
+
+const TRUNK_OPEN_EASE = "cubic-bezier(0.25, 0.85, 0.35, 1)";
+const CARD_OPEN_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
 const CLOSE_EASE = "cubic-bezier(0.4, 0, 0.2, 1)";
 
 function branchTiming(itemCount: number) {
   const cap = Math.max(1, Math.min(itemCount, ANIMATED_BRANCH_CAP));
-  return {
-    cap,
-    openTotalMs: BRANCH_OPEN_MS + (cap - 1) * BRANCH_OPEN_STEP_MS,
-    closeTotalMs: SIDEBAR_COLLAPSE_MS + (cap - 1) * BRANCH_CLOSE_STEP_MS,
-  };
+  const openTotalMs = BRANCH_OPEN_MS + (cap - 1) * BRANCH_OPEN_STEP_MS;
+  const closeTotalMs = BRANCH_CLOSE_MS + (cap - 1) * BRANCH_CLOSE_STEP_MS;
+  return { cap, openTotalMs, closeTotalMs };
 }
 
-const BranchMotionContext = createContext({ visualOpen: true, instant: true, itemCount: 0 });
+interface BranchMotionContextValue {
+  visualOpen: boolean;
+  instant: boolean;
+  moving: boolean;
+  itemCount: number;
+}
+
+const BranchMotionContext = createContext<BranchMotionContextValue>({
+  visualOpen: true,
+  instant: true,
+  moving: false,
+  itemCount: 0,
+});
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined"
@@ -762,6 +788,8 @@ export function SidebarDisclosure({
   cascadeCount?: number;
   children: ReactNode;
 }) {
+  // `keepMounted` must not force a first mount: a group persisted as collapsed
+  // keeps costing nothing until its first expand (see the doc comment above).
   const [mounted, setMounted] = useState(expanded);
   const [visualOpen, setVisualOpen] = useState(expanded);
   const [instant, setInstant] = useState(true);
@@ -769,67 +797,114 @@ export function SidebarDisclosure({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const previousExpanded = useRef(expanded);
   const initialHeight = useRef(expanded ? "auto" : "0px");
+  // A disclosure writes `panel.style.height` imperatively (start frame, end
+  // frame, `auto` on settle). The ref callback can fire again on a later
+  // render, and re-applying the mount-time height would stomp the in-flight
+  // transition — so the initial write happens exactly once per panel.
+  const panelInitialized = useRef(false);
   const attachPanel = useCallback((panel: HTMLDivElement | null) => {
     panelRef.current = panel;
-    if (panel) panel.style.height = initialHeight.current;
+    if (panel && !panelInitialized.current) {
+      panelInitialized.current = true;
+      panel.style.height = initialHeight.current;
+    }
   }, []);
   // Pagination can change the count while open without starting a disclosure.
   const countRef = useRef(cascadeCount);
   useLayoutEffect(() => { countRef.current = cascadeCount; }, [cascadeCount]);
   useLayoutEffect(() => {
     const panel = panelRef.current;
-    const content = panel?.firstElementChild;
+    const content = panel?.firstElementChild as HTMLElement | null;
     if (!panel || !content || previousExpanded.current === expanded) return;
 
-    // A disclosure loaded collapsed has no children yet. Mount first; the
-    // following layout effect can then measure the intrinsic list height.
+    // A disclosure loaded collapsed has no children yet. Mount first with the
+    // closed look, then start on the next layout pass so the first frame can
+    // never swallow the transition.
     if (expanded && !mounted) {
-      setVisualOpen(false);
       setInstant(true);
+      setVisualOpen(false);
       setMounted(true);
       return;
     }
 
     previousExpanded.current = expanded;
-    const from = panel.getBoundingClientRect().height;
-    const to = expanded ? content.scrollHeight : 0;
+
     const finish = () => {
       panel.style.transition = "none";
       panel.style.height = expanded ? "auto" : "0px";
       setMoving(false);
       if (!expanded && !keepMounted) setMounted(false);
     };
-    if (prefersReducedMotion() || (!cascadeRows && from === to)) {
+
+    if (prefersReducedMotion()) {
       setInstant(true);
       setVisualOpen(expanded);
       finish();
       return;
     }
 
+    const rawFrom = panel.getBoundingClientRect().height;
+    const rawTo = expanded ? content.scrollHeight : 0;
+
+    if (!cascadeRows && rawFrom === rawTo) {
+      setInstant(true);
+      setVisualOpen(expanded);
+      finish();
+      return;
+    }
+
+    // Grade the animation over the visible window, not the intrinsic height:
+    // a 400-row list settles back to `auto` in `finish()`, so the region shows
+    // the same first slice throughout and only off-screen rows stop travelling.
+    const from = cascadeRows && !expanded ? Math.min(rawFrom, VIEWPORT_ANIM_CAP_PX) : rawFrom;
+    const to = cascadeRows && expanded ? Math.min(rawTo, VIEWPORT_ANIM_CAP_PX) : rawTo;
+
     panel.style.transition = "none";
     panel.style.height = `${from}px`;
     // Force one start-size commit; there are no per-frame JS measurements.
     void panel.offsetHeight;
+
     const { openTotalMs, closeTotalMs } = branchTiming(countRef.current);
     const duration = cascadeRows ? (expanded ? openTotalMs : closeTotalMs) : SIDEBAR_COLLAPSE_MS;
+
+    let raf1: number | undefined;
+    let raf2: number | undefined;
     let timeout: number | undefined;
-    const start = () => {
-      setInstant(false);
+
+    setMoving(true);
+    // Drop `instant` one frame before the target state so the CSS transition is
+    // already armed: arming it in the same frame as the height change is what
+    // used to make tall lists jump.
+    setInstant(false);
+
+    const launch = () => {
       setVisualOpen(expanded);
-      panel.style.transition = `height ${duration}ms ${cascadeRows && !expanded ? CLOSE_EASE : OPEN_EASE}`;
+      panel.style.transition = `height ${duration}ms ${expanded ? TRUNK_OPEN_EASE : CLOSE_EASE}`;
       panel.style.height = `${to}px`;
       timeout = window.setTimeout(finish, duration + (cascadeRows ? BRANCH_SETTLE_MS : 0));
     };
-    setMoving(true);
-    const frame = cascadeRows && expanded ? window.requestAnimationFrame(start) : undefined;
-    if (frame === undefined) start();
+
+    if (cascadeRows) {
+      // Double rAF: the first frame paints the closed start state, the second
+      // trips the transition. A single frame gets coalesced away on mount.
+      raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(launch);
+      });
+    } else {
+      launch();
+    }
+
     return () => {
-      if (frame !== undefined) window.cancelAnimationFrame(frame);
+      if (raf1 !== undefined) window.cancelAnimationFrame(raf1);
+      if (raf2 !== undefined) window.cancelAnimationFrame(raf2);
       if (timeout !== undefined) window.clearTimeout(timeout);
     };
   }, [expanded, keepMounted, mounted, cascadeRows]);
 
-  const motion = useMemo(() => ({ visualOpen, instant, itemCount: cascadeCount }), [visualOpen, instant, cascadeCount]);
+  const motion = useMemo<BranchMotionContextValue>(
+    () => ({ visualOpen, instant, moving, itemCount: cascadeCount }),
+    [visualOpen, instant, moving, cascadeCount],
+  );
 
   return (
     <div
@@ -849,50 +924,116 @@ export function SidebarDisclosure({
   );
 }
 
-/** Independent conversation branch: the row itself moves and fades while its
+/** Independent conversation branch: the card itself moves and fades while its
  *  parent only keeps enough lifetime for reversal; no row-height animation. */
-function SidebarCascadeRow({ available = true, index, count, children }: { available?: boolean; index: number; count?: number; children: ReactNode }) {
+function SidebarCascadeRow({
+  index,
+  available = true,
+  count,
+  children,
+}: {
+  index: number;
+  available?: boolean;
+  /** Pagination collapse re-indexes a short tail; default to the list count. */
+  count?: number;
+  children: ReactNode;
+}) {
   const { visualOpen, instant, itemCount } = useContext(BranchMotionContext);
-  const open = visualOpen && available;
   const { cap } = branchTiming(count ?? itemCount);
-  const animate = !instant && index < ANIMATED_BRANCH_CAP;
-  const delay = open ? index * BRANCH_OPEN_STEP_MS : Math.max(0, cap - 1 - index) * BRANCH_CLOSE_STEP_MS;
-  const duration = open ? BRANCH_OPEN_MS : SIDEBAR_COLLAPSE_MS;
-  const twigDelay = open ? Math.max(0, delay - 12) : delay + 45;
-  const cardStyle = {
-    transform: open ? "none" : "translate3d(-10px, -14px, 0) scale(0.96)",
-    opacity: open ? 1 : 0,
-    transition: animate ? `transform ${duration}ms ${open ? OPEN_EASE : CLOSE_EASE} ${delay}ms, opacity ${Math.round(duration * (open ? 0.72 : 0.6))}ms ease ${delay}ms` : "none",
-  };
-  const twigStyle = {
+
+  const open = visualOpen && available;
+  const inWindow = index < ANIMATED_BRANCH_CAP;
+  const clampedIdx = Math.min(index, ANIMATED_BRANCH_CAP - 1);
+
+  const openDelay = inWindow ? clampedIdx * BRANCH_OPEN_STEP_MS : (cap - 1) * BRANCH_OPEN_STEP_MS;
+  const closeDelay = inWindow ? Math.max(0, cap - 1 - clampedIdx) * BRANCH_CLOSE_STEP_MS : 0;
+  const delay = open ? openDelay : closeDelay;
+  const twigDelay = open ? Math.max(0, delay - 24) : delay + 45;
+
+  const twigStyle: CSSProperties = {
+    backgroundColor: "color-mix(in srgb, currentColor 24%, transparent)",
     transformOrigin: "left center",
     transform: open ? "scaleX(1)" : "scaleX(0)",
-    opacity: open ? 0.55 : 0,
-    transition: animate ? `transform ${open ? 120 : 90}ms ease ${twigDelay}ms, opacity ${open ? 90 : 72}ms ease ${twigDelay}ms` : "none",
+    opacity: open ? 1 : 0,
+    transition: instant
+      ? "none"
+      : open
+        ? `transform 180ms ${CARD_OPEN_EASE} ${twigDelay}ms, opacity 140ms ease-out ${twigDelay}ms`
+        : `transform 130ms ${CLOSE_EASE} ${twigDelay}ms, opacity 110ms ease-in ${twigDelay}ms`,
   };
+
+  const cardStyle: CSSProperties = {
+    transformOrigin: "left center",
+    transform: open ? "none" : "translate3d(-14px, -16px, 0) scale(0.95)",
+    opacity: open ? 1 : 0,
+    transition: instant
+      ? "none"
+      : open
+        ? `transform ${BRANCH_OPEN_MS}ms ${CARD_OPEN_EASE} ${delay}ms, opacity ${Math.round(BRANCH_OPEN_MS * 0.72)}ms ease-out ${delay}ms`
+        : `transform ${BRANCH_CLOSE_MS}ms ${CLOSE_EASE} ${delay}ms, opacity ${Math.round(BRANCH_CLOSE_MS * 0.6)}ms ease-in ${delay}ms`,
+  };
+
   return (
-    <div data-sidebar-cascade-row data-sequence-index={index} aria-hidden={!open} {...(!open ? { inert: "" } : {})} className="relative flex items-center" style={{ zIndex: Math.max(1, 20 - Math.min(index, 7)) }}>
-      <span aria-hidden="true" style={twigStyle} className="pointer-events-none absolute -left-2.5 top-1/2 h-px w-2.5 -translate-y-1/2 rounded-full bg-border" />
-      <div data-sidebar-branch-card style={cardStyle} className="min-w-0 flex-1 rounded-lg border border-border/60 bg-background-secondary shadow-sm">{children}</div>
+    <div
+      data-sidebar-cascade-row
+      data-sequence-index={index}
+      aria-hidden={!open}
+      {...(!open ? { inert: "" } : {})}
+      style={{ zIndex: Math.max(1, 20 - clampedIdx) }}
+      className="relative flex items-center"
+    >
+      <span
+        aria-hidden="true"
+        style={twigStyle}
+        className="pointer-events-none absolute -left-2.5 top-1/2 h-[1.5px] w-2.5 -translate-y-1/2 rounded-full will-change-[transform,opacity] motion-reduce:transition-none"
+      />
+      <div
+        data-sidebar-branch-card
+        style={cardStyle}
+        className="min-w-0 flex-1 rounded-lg border border-border/70 bg-background-secondary shadow-2xs motion-reduce:transition-none"
+      >
+        {children}
+      </div>
     </div>
   );
 }
 
+/** The vertical branch trunk that the cards hang off. */
 function SidebarBranchTrunk() {
-  const { visualOpen, instant, itemCount } = useContext(BranchMotionContext);
-  const { openTotalMs, closeTotalMs } = branchTiming(itemCount);
-  const duration = Math.round(visualOpen ? openTotalMs * 0.85 : closeTotalMs * 0.9);
+  const { visualOpen, instant, moving, itemCount } = useContext(BranchMotionContext);
+  const { cap, openTotalMs, closeTotalMs } = branchTiming(itemCount);
+  const duration = Math.round(visualOpen ? openTotalMs * 0.88 : closeTotalMs * 0.92);
+
+  // A long list's trunk normally spans `bottom-[22px]`, i.e. the whole list.
+  // Scaling 16,000px from the top puts the tail far below the fold, so the
+  // growth reads as one frame. While the disclosure moves — and while it is
+  // shut, so the first painted frame is already graded — size it to the
+  // animated window, then hand the full-length guide back once it is at rest.
+  const useCappedHeight = itemCount > ANIMATED_BRANCH_CAP && (moving || !visualOpen);
+  const cappedHeightPx = Math.max(24, cap * APPROX_ROW_PITCH_PX - 14);
+
+  const style: CSSProperties = {
+    backgroundColor: "color-mix(in srgb, currentColor 24%, transparent)",
+    transformOrigin: "top center",
+    transform: visualOpen ? "scaleY(1)" : "scaleY(0)",
+    opacity: visualOpen ? 1 : 0,
+    ...(useCappedHeight ? { height: `${cappedHeightPx}px` } : {}),
+    transition: instant
+      ? "none"
+      : visualOpen
+        ? `transform ${duration}ms ${TRUNK_OPEN_EASE}, opacity 160ms ease-out`
+        : `transform ${duration}ms ${CLOSE_EASE}, opacity 140ms ease-in ${Math.round(duration * 0.45)}ms`,
+  };
+
   return (
     <span
       aria-hidden="true"
       data-sidebar-branch-trunk
-      className="pointer-events-none absolute left-3.5 top-0 bottom-[22px] w-px rounded-full bg-border will-change-[transform,opacity]"
-      style={{
-        transformOrigin: "top center",
-        transform: visualOpen ? "scaleY(1)" : "scaleY(0)",
-        opacity: visualOpen ? 0.55 : 0,
-        transition: instant ? "none" : `transform ${duration}ms ${visualOpen ? OPEN_EASE : CLOSE_EASE}, opacity ${duration}ms ease`,
-      }}
+      style={style}
+      className={cx(
+        "pointer-events-none absolute left-3.5 top-0 w-[1.5px] rounded-full will-change-[transform,opacity] motion-reduce:transition-none",
+        !useCappedHeight && "bottom-[22px]",
+      )}
     />
   );
 }

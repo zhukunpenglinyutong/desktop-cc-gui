@@ -273,7 +273,9 @@ function Harness() {
       const collapseBranchRecorder = branchRecorder(threads);
       const threadCollapse = await sampleHeights(
         threads,
-        550,
+        // Ten staggered cards at 260ms + 36ms, plus the 40ms settle: the close
+        // has to finish inside the window for the unmount assertion below.
+        900,
         () => buttonWithText("parent-repo").click(),
         "合成会话 400",
         () => { collapseHeaderRecorder.record(); collapseBranchRecorder.record(); },
@@ -293,7 +295,9 @@ function Harness() {
       const expandBranchRecorder = branchRecorder(threads);
       const threadExpand = await sampleHeights(
         threads,
-        550,
+        // Ten cards at 340ms + 48ms, plus the settle and the remount of 400
+        // rows: the list must be back at its open height by the last sample.
+        1200,
         () => buttonWithText("parent-repo").click(),
         "合成会话 400",
         () => { expandHeaderRecorder.record(); expandBranchRecorder.record(); },
