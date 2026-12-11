@@ -10,6 +10,7 @@ import {
   type ActiveSession,
 } from "./persistence";
 import {
+  EMPTY_SESSION,
   moveRetryingFlag,
   moveStreamingFlag,
   resolveSessionEffort,
@@ -227,7 +228,18 @@ export function createTabActions(
     }
     set((s) => {
       const bySession = { ...s.bySession };
-      for (const cached of evict) delete bySession[cached];
+      for (const cached of evict) {
+        const current = bySession[cached];
+        const cards = current?.messages.filter((m) =>
+          m.question?.status === "pending" || (m.grant?.status === "pending" && m.path),
+        );
+        if (cards?.length) {
+          bySession[cached] = {
+            ...EMPTY_SESSION, messages: cards, historyEvicted: true,
+            settledRunIds: current.settledRunIds,
+          };
+        } else delete bySession[cached];
+      }
       return { bySession };
     });
   }

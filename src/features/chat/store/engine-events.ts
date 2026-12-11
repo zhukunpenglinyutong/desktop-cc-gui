@@ -1440,7 +1440,7 @@ export function patchGrantBySeq(
     if (!cur) return {};
     let changed = false;
     const messages = cur.messages.map((m) => {
-      if (m.seq !== seq || m.role !== "grant" || !m.grant) return m;
+      if ((m.actionSeq ?? m.seq) !== seq || m.role !== "grant" || !m.grant) return m;
       changed = true;
       return { ...m, grant: patch(m.grant) };
     });
@@ -1487,7 +1487,7 @@ export function patchQuestionBySeq(
     if (!cur) return {};
     let changed = false;
     const messages = cur.messages.map((m) => {
-      if (m.seq !== seq || m.role !== "question" || !m.question) return m;
+      if ((m.actionSeq ?? m.seq) !== seq || m.role !== "question" || !m.question) return m;
       changed = true;
       return { ...m, question: patch(m.question) };
     });
@@ -1885,7 +1885,7 @@ function onQuestionSettled(
   key: string,
   deps: EngineEventDeps,
 ) {
-  const data = event.data as { requestId?: string; decision?: "allow" | "deny" } | null;
+  const data = event.data as { requestId?: string; decision?: "allow" | "deny"; status?: "answered" | "dismissed" } | null;
   const requestId = data?.requestId?.trim();
   if (!requestId) return;
   patchQuestionByRequestId(deps.set, key, event.runId, requestId, (question) => {
@@ -1897,6 +1897,9 @@ function onQuestionSettled(
           data?.decision === "deny" ? "dismissed" : "cancelled",
         permission: { toolName: question.permission.toolName },
       };
+    }
+    if (event.engine === "omp" && (data?.status === "answered" || data?.status === "dismissed")) {
+      return { ...question, status: data.status };
     }
     return data?.decision ? question : { ...question, status: "cancelled" };
   });

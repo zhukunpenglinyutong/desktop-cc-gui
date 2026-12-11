@@ -844,7 +844,7 @@ export function createMessagingActions(
     },
 
     respondToGrant: async (key, seq, accept) => {
-      const message = get().bySession[key]?.messages.find((m) => m.seq === seq);
+      const message = get().bySession[key]?.messages.find((m) => m.grant && (m.actionSeq ?? m.seq) === seq);
       if (!message || message.role !== "grant" || message.grant?.status !== "pending") {
         return;
       }
@@ -929,7 +929,7 @@ export function createMessagingActions(
     },
 
     respondToQuestion: async (key, seq, answers) => {
-      const message = get().bySession[key]?.messages.find((m) => m.seq === seq);
+      const message = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq);
       const question = message?.question;
       if (
         !message ||
@@ -943,7 +943,7 @@ export function createMessagingActions(
         try {
           await ipc.answerQuestion(question.runId, question.requestId, answers);
         } catch (error) {
-          const current = get().bySession[key]?.messages.find((m) => m.seq === seq)?.question;
+          const current = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq)?.question;
           if (current?.status === "pending") patchSession(set, key, { error: errorText(error) });
         }
         return;

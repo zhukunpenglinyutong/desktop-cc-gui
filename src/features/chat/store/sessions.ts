@@ -30,7 +30,12 @@ import {
 } from "./persistence";
 import { EMPTY_SESSION, patchSession } from "./stream";
 import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
-import { mergePlanReviewHistory, planReviewsIn, updatePendingPlanReviews, withoutPendingPlanReviews } from "./plan-review";
+import {
+  mergePlanReviewHistory,
+  planReviewsIn,
+  updatePendingPlanReviews,
+  withoutPendingPlanReviews,
+} from "./plan-review";
 import { withoutComposerAttachments } from "./attachments";
 import i18n from "@/lib/i18n";
 import {
@@ -152,6 +157,19 @@ const transcriptRows = new WeakSet<Message>();
 
 function markTranscriptRows(rows: Message[]): void {
   for (const row of rows) transcriptRows.add(row);
+}
+
+/** Preserve actionable controls and their original callback identity across transcript reads. */
+function mergeInteractionCards(history: Message[], live: readonly Message[]): Message[] {
+  const cards = live.filter((m) =>
+    (m.question?.status === "pending") || (m.grant?.status === "pending" && m.path),
+  );
+  if (!cards.length) return history;
+  let tail = history.at(-1)?.seq ?? 0;
+  return [...history, ...cards.map((card) => {
+    tail = Math.max(tail + 1, card.seq);
+    return tail === card.seq ? card : { ...card, seq: tail, actionSeq: card.actionSeq ?? card.seq };
+  })];
 }
 
 type StatusRefreshTask = {
@@ -491,6 +509,9 @@ export function createSessionActions(
   } = deps;
   let historyReloadId = 0;
 
+  const ownsRead = (key: string, id: number) =>
+    get().bySession[key]?.historyReadId === id && !get().archivedSessionKeys[key];
+
   const statusRefreshes = new Map<string, StatusRefreshTask>();
 
   const cancelStatusRefresh = (key: string) => {
@@ -791,9 +812,19 @@ export function createSessionActions(
     init: async () => {
       if (get().initialized) return;
       set({ initialized: true });
+      // Remember revisions changed live until the startup database snapshot is applied.
+      let changedPlans: Set<string> | null = new Set();
       eventTeardowns.push(
         subscribeTauriEvent(() =>
-          listenEngineEvents((events) =>
+          listenEngineEvents((events) => {
+            if (changedPlans) {
+              for (const event of events) {
+                if (event.kind === "plan_review" || event.kind === "plan_review_settled") {
+                  const id = (event.data as { planId?: string } | null)?.planId;
+                  if (id) changedPlans.add(id);
+                }
+              }
+            }
             handleEngineEvents(events, {
               set,
               get,
@@ -804,8 +835,8 @@ export function createSessionActions(
               refreshSubagentStatus: (k) => void refreshSubagentStatus(k),
               cancelSubagentStatusRefresh: cancelStatusRefresh,
               turnSettled,
-            }),
-          ),
+            });
+          }),
         ),
         subscribeTauriEvent(() =>
           listenSessionsChanged(() => void get().refreshSessions()),
@@ -824,12 +855,13 @@ export function createSessionActions(
       eventTeardowns.push(() =>
         window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, onCliConfigChanged),
       );
-      const [workspaces, sessions, archivedSessions, engines, settings] = await Promise.all([
+      const [workspaces, sessions, archivedSessions, engines, settings, pendingPlans] = await Promise.all([
         ipc.listWorkspaces().catch(() => [] as Workspace[]),
         ipc.listSessions().catch(() => [] as SessionMeta[]),
         ipc.listArchivedSessions().catch(() => [] as SessionMeta[]),
         ipc.listEngines().catch(() => [] as EngineInfo[]),
         ipc.getAppSettings().catch(() => null),
+        ipc.listPendingPlanReviews().catch(() => []),
       ]);
       // Plugin session sources (remote/容器内 CLI) merge under the local
       // scan so WSL 等远端会话进侧栏,且重启时已开标签不至于因“会话表无
@@ -848,6 +880,18 @@ export function createSessionActions(
         archivedSessionKeys,
         engines,
       });
+      const available = new Set(get().sessions.map((s) => sessionKey(s.engine, s.sessionId, s.workspacePath)));
+      set((s) => {
+        let index = s.pendingPlanReviewsByKey;
+        for (const plan of pendingPlans) {
+          const key = sessionKey(plan.engine, plan.sessionId, plan.workspacePath);
+          if (available.has(key) && !s.archivedSessionKeys[key] && !changedPlans?.has(plan.planId)) {
+            index = updatePendingPlanReviews(index, key, [plan], null);
+          }
+        }
+        return { pendingPlanReviewsByKey: index };
+      });
+      changedPlans = null;
       ensureUsableEngine(engines);
       // Restore persisted tabs; drop ones whose workspace/session is gone.
       const savedTabs = readPersistedTabs();
@@ -1146,13 +1190,15 @@ export function createSessionActions(
       );
       const existing = get().bySession[key];
       if (existing?.loading) return;
-      if (existing && existing.messages.length > 0) {
+      if (existing && !existing.historyEvicted && existing.messages.length > 0) {
         void refreshSubagentStatus(key);
         return;
       }
       const reopened = get().pendingPlanReviewsByKey[key]?.find((review) => review.status === "deferred");
+      const readId = ++historyReloadId;
       patchSession(set, key, {
         loading: true,
+        historyReadId: readId,
         ...(reopened && { planReviewResume: `${reopened.planId}:${reopened.revision}` }),
       });
       // 并行取计划审批历史:失败静默降级为无历史计划,绝不阻塞会话加载。
@@ -1161,11 +1207,15 @@ export function createSessionActions(
         .catch(() => null);
       try {
         const page = await loadHistoryPage(engine, sessionId, workspacePath, 100);
+        if (!ownsRead(key, readId)) return;
         markTranscriptRows(page.messages);
         markTranscriptRows(page.subagentHistory);
-        const liveReviews = planReviewsIn(get().bySession[key]?.messages ?? []);
+        const liveMessages = get().bySession[key]?.messages ?? [];
+        const liveReviews = planReviewsIn(liveMessages);
+        const mergedHistory = mergePlanReviewHistory(page.messages, liveReviews) ?? page.messages;
         patchSession(set, key, {
-          messages: mergePlanReviewHistory(page.messages, liveReviews) ?? page.messages,
+          messages: mergeInteractionCards(mergedHistory, liveMessages),
+          historyEvicted: false,
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
           loading: false,
@@ -1179,6 +1229,7 @@ export function createSessionActions(
         // 历史页应用后再并入计划卡片(按 planId+revision 去重;活跃等待点
         // 可否恢复由后端状态保证,前端只按 record.status 渲染)。
         const plans = await plansPromise;
+        if (!ownsRead(key, readId)) return;
         set((s) => {
           const cur = s.bySession[key];
           if (!cur) return {};
@@ -1191,7 +1242,7 @@ export function createSessionActions(
           };
         });
       } catch (error) {
-        patchSession(set, key, { loading: false, error: String(error) });
+        if (ownsRead(key, readId)) patchSession(set, key, { loading: false, error: String(error) });
       }
     },
 
@@ -1207,7 +1258,7 @@ export function createSessionActions(
       // A status append replaces `messages`, which would make every `unchanged`
       // check below fail and drop this refresh without any feedback.
       cancelStatusRefresh(key);
-      patchSession(set, key, { loading: true, error: null, historyReloadId: ++historyReloadId });
+      patchSession(set, key, { loading: true, error: null, historyReadId: undefined, historyReloadId: ++historyReloadId });
       set({ actionError: null });
       const snapshot = get().bySession[key];
       const plansPromise = ipc.listPlanReviews(engine, sessionId).catch(() => null);
@@ -1241,7 +1292,7 @@ export function createSessionActions(
         const plans = await plansPromise;
         if (!unchanged()) return;
         const reviews = plans ?? [...planReviewsIn(snapshot.messages), ...(get().pendingPlanReviewsByKey[key] ?? [])];
-        messages = mergePlanReviewHistory(messages, reviews) ?? messages;
+        messages = mergeInteractionCards(mergePlanReviewHistory(messages, reviews) ?? messages, snapshot.messages);
         let usage: unknown = latestUsage;
         for (let index = messages.length - 1; index >= 0; index--) {
           if (messages[index].usage) {
@@ -1371,7 +1422,8 @@ export function createSessionActions(
       if (!tab?.sessionId) return;
       const state = bySession[targetKey];
       if (!state?.nextBefore || state.loading) return;
-      patchSession(set, targetKey, { loading: true });
+      const readId = state.historyReadId ?? ++historyReloadId;
+      patchSession(set, targetKey, { loading: true, historyReadId: readId });
       try {
         const page = await loadHistoryPage(
           tab.engine,
@@ -1380,6 +1432,7 @@ export function createSessionActions(
           100,
           state.nextBefore,
         );
+        if (!ownsRead(targetKey, readId)) return;
         markTranscriptRows(page.messages);
         markTranscriptRows(page.subagentHistory);
         patchSession(set, targetKey, {
@@ -1392,7 +1445,7 @@ export function createSessionActions(
           loading: false,
         });
       } catch {
-        patchSession(set, targetKey, { loading: false });
+        if (ownsRead(targetKey, readId)) patchSession(set, targetKey, { loading: false });
       }
     },
 

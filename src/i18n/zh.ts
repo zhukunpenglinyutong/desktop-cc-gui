@@ -267,6 +267,7 @@ export const zh = {
     questionPrev: "上一题",
     questionNext: "下一题",
     questionRemaining: "还有 {{count}} 题未作答",
+    questionAnswered: "已回答",
     questionWaiting: "等待你的回答…",
     questionSkipped: "已跳过（未作答）",
     questionCancelled: "问题已失效",

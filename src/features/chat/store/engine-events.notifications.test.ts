@@ -80,6 +80,18 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyTurnError).not.toHaveBeenCalled();
   });
 
+  it.each(["answered", "dismissed"] as const)("clears an observer's OMP permission with the reported status %s", (status) => {
+    const { state, deps } = createDeps(false);
+    const event = { runId: "r-1", sessionId: "s-1", engine: "omp" };
+    handleEngineEvents([{ ...event, seq: 1, kind: "question", data: {
+      requestId: "permission", input: { ompAcpPermission: {}, questions: [{ question: "Proceed?", options: [{ label: "Allow" }] }] },
+    } }], deps);
+    expect(selectActiveMonitorStatuses(state)[KEY]).toBe("permission");
+    handleEngineEvents([{ ...event, seq: 2, kind: "question_settled", data: { requestId: "permission", status } }], deps);
+    expect(state.bySession[KEY].messages.at(-1)?.question?.status).toBe(status);
+    expect(selectActiveMonitorStatuses(state)[KEY]).toBe("running");
+  });
+
   it("settles a late question by run and request after error without touching a newer run", () => {
     const { state, deps } = createDeps(false);
     const event = { sessionId: "s-1", engine: "claude" };

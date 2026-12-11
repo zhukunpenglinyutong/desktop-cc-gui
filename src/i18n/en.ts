@@ -273,6 +273,7 @@ export const en: Messages = {
     questionPrev: "Previous question",
     questionNext: "Next question",
     questionRemaining: "{{count}} left to answer",
+    questionAnswered: "Answered",
     questionWaiting: "Waiting for your answer…",
     questionSkipped: "Skipped (no answer)",
     questionCancelled: "Question expired",

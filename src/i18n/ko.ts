@@ -246,6 +246,7 @@ export const ko: Messages = {
     questionPrev: "이전 질문",
     questionNext: "다음 질문",
     questionRemaining: "답변할 질문 {{count}}개 남음",
+    questionAnswered: "답변 완료",
     questionWaiting: "답변 대기 중…",
     questionSkipped: "건너뜀(답변 없음)",
     questionCancelled: "질문 만료됨",

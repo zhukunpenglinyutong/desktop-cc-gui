@@ -30,6 +30,10 @@ export interface SessionState {
   loading: boolean;
   /** Ownership of an explicit history reload; live updates retain it until completion. */
   historyReloadId?: number;
+  /** First-page/pagination read still owned by this particular cached entry. */
+  historyReadId?: number;
+  /** Only actionable cards survived closed-tab transcript eviction. */
+  historyEvicted?: boolean;
   streaming: boolean;
   /** Epoch ms when the current streaming turn began; drives the tail
    * indicator's elapsed timer so it survives the indicator's unmount/remount
