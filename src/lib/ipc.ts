@@ -103,7 +103,7 @@ export const AGENT_STATUS_ROLE = "__agent_status__";
 
 export interface Message {
   seq: number;
-  role: string; // "user" | "assistant" | "tool" | "thinking"
+  role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
   text: string;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
   path?: string | null;
