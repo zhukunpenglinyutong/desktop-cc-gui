@@ -107,6 +107,7 @@
 - **虚拟光标由 App 强制显示，不是设置项**：运行期间 `cu_overlay.rs` 跟随每个动作目标显示指针，模型侧没有可关闭它的工具；提示词只能说明它存在（独立驱动程序 `ccgui-computer-use` 中 mcp.rs 的 MCP `instructions`），不能决定其可见性。
 - **急停只在电脑操控回合期间武装**：`computerUseSetActive` 在发送时武装、回合终止（`engine-events.ts` 的 `done`/`error`）时解除，全局 Esc 不超出它的运行期。
 - **排队行可上下调序**：排队卡片每行在发送 / 移除之外给「上移 / 下移」箭头（`message-queue.tsx` 的 `onMove` → store 的 `moveQueued(id, "up" | "down")`），仅在队列多于一行时渲染；首尾行各有一个方向禁用（`disabled:cursor-default` + 降透明，不隐藏，控件不换位）。箭头按用户看到的列表方向移动——卡片是「最新在上、队首在下」，所以上移 = 更晚发送、下移 = 更早发送（`moveQueued` 里 `up` 即数组后移一位；越界与未知 id 为 no-op），行首编号随重排实时重算。回归：`message-queue.test.tsx`、`queue-drain.test.ts`。
+- **编辑排队消息**：点队列行的铅笔，在输入框为空时将该条消息及附件移回草稿。已有草稿或附件时提示先处理当前内容，队列继续保持原顺序。
 - **工具调用行的文件 chip 可点开目标文件**：思考过程展开后，工具行右侧的文件名 chip 是按钮（`ProcessDisclosure.tsx` 的 `fileChipFor` → `TaskListChip.onSelect`），点一下按会话工作区解析并在中间区编辑器打开该文件——图片目标落到 `ImageFileView`，即「点文件名直接看图」。解析与打开复用对话内文件链接的同一套链路（`src/features/chat/open-chat-file.ts`，含工作区外嵌套路径的索引回退），不另造一条打开逻辑；**没有可打开目标的 chip 保持纯文本**：文件夹、glob 模式、`scheme://` 目标、解析器直接拒绝的 `~/` 与 `../` 路径，以及没有会话工作区可锚定相对路径时都不长可点外观。文件 / 文件夹先按工具判断：读写编辑类工具（Read / Write / Edit 等）的目标一律是文件（`Makefile`、`Dockerfile` 可点），列目录类工具（LS / Glob）的目标一律是文件夹（`release/v1.2` 不可点）；其余工具（如 Grep，目标可能是文件也可能是目录）沿用「无扩展名 = 文件夹」的启发式。可点 chip 用原生 `<button>` 承载 `focus-visible` 焦点环（`ring-border-focus-ring`）、`aria-label`（`chat.toolFileOpen`，「打开 <文件名>」）与 `title`（完整路径，便于确认点的是哪个同名文件），点击 `stopPropagation` 以免同时触发行级点击。打开器（`useChatFileOpener`）按工作区记忆、引用稳定，流式刷新时已完成的工具行不重渲染。回归：`ProcessDisclosure.test.tsx` 的「file chips」组。
 - 可交互元素至少实现：默认 / hover / `focus-visible`（`ring-border-focus-ring`）/ active / disabled。按钮类控件的焦点环只走 `focus-visible`（不打扰鼠标用户）；输入类控件可以用 `focus:border-border-focus-ring` 表示聚焦，因为文本输入聚焦本身就是用户意图。三个搜索面板（⌘K 命令 / ⌘L 会话 / ⌘P 文件）的输入框例外：无边框，聚焦只靠光标与键盘高亮行，`.palette-search-field`（`globals.css`）负责压掉平台默认焦点框——Windows WebView2 会在 `outline-none` 之外再画一圈，macOS WKWebView 不画。
 - **渠道选择后保留当前引擎面板**：`engine-model-panel.tsx` 的 `ChannelPicker` 在选项卸载前将焦点交回同一面板的渠道按钮（`preventScroll: true`），桌面浮层与移动端弹窗共用。不能让选项卸载后的焦点恢复落到首个引擎行，触发 `onFocus` 把 Codex 面板切成 Claude Code；正常的引擎行点击、键盘导航与悬停切换保持不变。
@@ -137,6 +138,10 @@
   - **`title` 列不写分支标题**：`title` 是转录本的忠实投影（扫描推导），分支标题只进 `custom_title`。两列曾共用同一个值，导致 `taken_titles`（两列都读）被残留的 `(fork #N)` 占号，**同一个操作因中间是否发生重扫而拿到不同编号**（真机表现为 `#1 → #3 → #4`）。
   - 回归：`fork/tests.rs` 的 `next_fork_title_uses_the_source_row_current_name`、`fork_numbers_use_max_plus_one_and_never_reuse_a_gap`、`registration_writes_the_numbered_branch_title`、`use-chat-tabs.test.tsx`（页签标题走后端 `customTitle`）。
   - 回归：`MessageTimeline.test.tsx`（复制常驻、分叉一轮一处且悬停 / `focus-visible` 显形、流式期间保留占位 + 禁用、远程 / 不支持引擎置灰并说明、分叉在飞时按"进行中"禁用、窗口无前置用户消息时不显示分支入口）、`resolve-fork-anchor.test.ts`、`fork.test.ts`（引擎白名单与禁用原因的优先级）、`store.test.ts`（点分支后新增页签并保留原页签、双击只建一个分支、会话激活只广播一次）、`use-chat-tabs.test.tsx`（标题走后端 `customTitle`）。
+- **编辑 / 撤回已发送消息**：所有本地 CLI 的已保存会话可从用户气泡发起，支持首轮。先预检，再显示所选轮次可还原的相对路径、冲突与同工作区并行会话提醒。对话回到所选轮次之前，原会话仍可从侧栏打开。文件还原只处理能用原生转录本确认归属的工具写入。预检和执行均复核文件内容、修改时间和权限。轮次归属不明或文件有冲突时保留原文件。
+  - 支持原生分叉且保留前缀符合 128 KiB 预算时，撤回分支沿根标题统一编号。其余情况使用新对话与最多 24 KiB 的历史摘要，先定位上一条用户消息，再裁剪展示历史和摘要。确认框提示历史省略，首轮从空上下文开始。预检后预算变化需要再次确认。其他原生分叉错误直接显示。
+  - 编辑回填原消息文字和附件。关闭未发送的撤回草稿时清理该草稿、历史和附带的上下文。正文和助手预设拼接后超出发送上限时，保留草稿和附件并提示原因；排队发送也只在完整请求校验通过后移除队首，拒发时保留可编辑正文和图片。原生撤回预览记录转录本内容摘要，确认时如转录本已变化则拒绝执行并要求重新预览，避免重复提问改变轮次边界。发送续接时如调整或拒收图片，输入区显示原因。
+- **拖入会话作为引用**：把侧栏会话拖入输入框会显示落点并插入可读路径。需要导出时，文本缓存上限为单份 512 KiB、128 份，14 天后清理。读不到记录时插入会话 ID 并提示原因。Windows 盘符引用统一写作 @C:/...。
 - **异步动作进行中不可重入**：进行中禁用按钮（或首行拦截 `if (running) return`），避免重复请求。
 - **反馈不改变布局**：图标在默认态与反馈态之间切换时，外层容器尺寸固定（`ActionFeedbackIcon` 用 `iconClassName` 同时约束容器和图标），按钮不能因为换图标而抖动。
 - **动效可降级**：过渡类一律带 `motion-reduce:transition-none`；关键帧动画的降级见 [§8](#8-待收敛)。

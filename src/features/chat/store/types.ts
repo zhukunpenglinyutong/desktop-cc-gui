@@ -1,3 +1,5 @@
+import type { TurnAnchor } from "@/lib/ipc";
+import type { RevertPreview } from "./revert-actions";
 import type { OmpServiceTier } from "@/lib/omp-service-tier";
 import type {
   EngineInfo,
@@ -26,6 +28,22 @@ export type PlanReviewRespondResult =
   | { kind: "conflict"; record: PlanReview }
   | { kind: "error"; error: string };
 
+/** 用户点了气泡上的编辑/撤回按钮，等着在确认框里点"确定"的那一条。
+ *  `turnAnchor` 是目标消息自己这一轮的锚点（文件快照查找用），`forkAnchor`
+ *  是它前一轮的锚点（Fork 截断点用）——两者跟 `revertTurn` 的参数顺序和
+ *  含义一一对应，不要传反。`text`/`images` 是目标消息的原始内容，只有
+ *  `mode === "edit"` 时才用得上（撤回后回填到新会话的草稿框）。 */
+export interface PendingRevert {
+  engine: string;
+  sessionId: string;
+  workspacePath: string;
+  mode: "edit" | "revert";
+  text: string;
+  images: string[];
+  turnAnchor: TurnAnchor;
+  forkAnchor: TurnAnchor | null;
+}
+
 /** Per-send options carried from the composer to the spawn request. */
 export interface SendOptions {
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP
@@ -36,6 +54,8 @@ export interface SendOptions {
    *  compact RPC 命令。用户自定义的同名目录命令不带这个标记，仍按普通
    *  提示词发给 CLI。 */
   nativeCompact?: boolean;
+  /** Clear the submitted composer content once the assembled prompt passes validation. */
+  onAccepted?: () => void;
   /** 内部：宿主能力（插件 session-run bridge）用它在 spawn 成功后拿到
    *  runId / 原生 sessionId，好把轮次回执给发起方。聊天发送不传。 */
   onStarted?: (info: { runId: string; sessionId: string | null }) => void;
@@ -106,6 +126,8 @@ export interface ChatStore {
    * keyed `${engine}/${sessionId}` like the sidebar thread id. In-memory only. */
   unseen: Record<string, boolean>;
   drafts: Record<string, string>;
+  /** An ordinary pending draft temporarily displaced by an edit or revert. */
+  parkedPendingChats: Record<string, { tab: ActiveSession; draft?: string; attachments?: ComposerAttachments }>;
   /** Pending image attachments per session key. Keyed like `drafts` because a
    * single ChatConversation instance serves every session the tab strip and
    * the split panes show: attachments belong to the conversation, not to the
@@ -170,6 +192,15 @@ export interface ChatStore {
     workspacePath: string,
     anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
   ) => Promise<void>;
+  revertTurn: (
+    engine: string, sessionId: string, workspacePath: string,
+    turnAnchor: TurnAnchor, forkAnchor: TurnAnchor | null,
+  ) => Promise<{ reverted: string[]; conflicts: string[] } | null>;
+  pendingRevert: PendingRevert | null;
+  revertPreview: RevertPreview | null;
+  requestRevert: (args: PendingRevert) => Promise<void>;
+  dismissPendingRevert: () => void;
+  confirmPendingRevert: () => Promise<string | undefined>;
   closeTab: (
     engine: string,
     sessionId: string | null,

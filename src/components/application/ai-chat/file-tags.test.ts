@@ -8,12 +8,12 @@ import {
 } from "./file-tags";
 
 describe("mentionToken", () => {
-  it("normalizes Windows paths to the /-rooted mention form", () => {
+  it("keeps Windows drive paths native inside mentions", () => {
     expect(mentionToken("S:\\AIWorker\\desktop-cc-gui/tests")).toBe(
-      "@/S:/AIWorker/desktop-cc-gui/tests",
+      "@S:/AIWorker/desktop-cc-gui/tests",
     );
     expect(mentionToken("C:\\Users\\Me\\My Docs\\proj")).toBe(
-      '@"/C:/Users/Me/My Docs/proj"',
+      '@"C:/Users/Me/My Docs/proj"',
     );
   });
 
@@ -35,7 +35,7 @@ describe("renderFileTags", () => {
     // The chip carries the canonical mention path (what gets sent), not the
     // native separator spelling.
     expect(chip?.getAttribute("data-file-path")).toBe(
-      "/S:/AIWorker/desktop-cc-gui/tests",
+      "S:/AIWorker/desktop-cc-gui/tests",
     );
   });
 });

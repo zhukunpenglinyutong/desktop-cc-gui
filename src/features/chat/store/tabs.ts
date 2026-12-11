@@ -244,6 +244,18 @@ export function createTabActions(
     });
   }
 
+  function clearUnsentRewind(state: ChatStore, key: string): Partial<ChatStore> {
+    if (state.streamingByKey[key] || state.bySession[key]?.streaming
+      || !(state.bySession[key]?.rewindAttachments || state.bySession[key]?.continuation)) return {};
+    const bySession = { ...state.bySession };
+    const drafts = { ...state.drafts };
+    const composerAttachments = { ...state.composerAttachments };
+    delete bySession[key];
+    delete drafts[key];
+    delete composerAttachments[key];
+    return { bySession, drafts, composerAttachments };
+  }
+
   /** Remove a tab; when it was active, fall back to its nearest neighbor. */
   function removeTab(
     engine: string,
@@ -257,8 +269,11 @@ export function createTabActions(
     );
     if (idx < 0) return;
     const openTabs = s.openTabs.filter((_, i) => i !== idx);
-    set({ openTabs });
-    rememberClosedTab(sessionKey(engine, sessionId, workspacePath));
+    const key = sessionKey(engine, sessionId, workspacePath);
+    const rewind = sessionId === null ? clearUnsentRewind(s, key) : {};
+    const closePreview = s.pendingRevert?.engine === engine && s.pendingRevert.sessionId === sessionId;
+    set({ openTabs, ...rewind, ...(closePreview ? { pendingRevert: null, revertPreview: null } : {}) });
+    if (!rewind.bySession) rememberClosedTab(key);
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       // activateTab 会为这个被关掉的会话触发一次 sessionEnded。
       activateTab(openTabs[Math.min(idx, openTabs.length - 1)] ?? null);
@@ -315,20 +330,25 @@ export function createTabActions(
       }
       const usesWorkspaceEngine = Boolean(engineOverride || preferred);
       const engine = engineOverride ?? (preferred || state.activeEngine);
+      const pendingKey = sessionKey(engine, null, workspacePath);
+      if (state.forkingByKey[pendingKey]) return;
       if (engine !== state.activeEngine) writeStored(ENGINE_PREF_KEY, engine);
       // Before activation: callers clear center surfaces and the /new draft here.
       onOpened?.();
       // One pending chat per workspace+engine: re-focus it instead of
       // piling up empty "new" tabs.
       const previous = get().active;
-      set((s) => {
-        const existing = s.openTabs.find(
+      set((current) => {
+        const existing = current.openTabs.find(
           (t) =>
             t.sessionId === null &&
             t.engine === engine &&
             t.workspacePath === workspacePath,
         );
-        const tab: ActiveSession = existing ?? {
+        const clean = existing ? {} : clearUnsentRewind(current, pendingKey);
+        const s = { ...current, ...clean };
+        const saved = existing ? undefined : s.parkedPendingChats[pendingKey];
+        const tab: ActiveSession = existing ?? saved?.tab ?? {
           engine,
           sessionId: null,
           workspacePath,
@@ -356,6 +376,16 @@ export function createTabActions(
               ? null
               : s.pendingRuntimeSwitch;
         persistTabs(openTabs, tab);
+        if (saved) {
+          const parkedPendingChats = { ...s.parkedPendingChats };
+          delete parkedPendingChats[pendingKey];
+          return {
+            ...clean, openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch,
+            parkedPendingChats,
+            drafts: saved.draft ? { ...s.drafts, [pendingKey]: saved.draft } : s.drafts,
+            composerAttachments: saved.attachments ? { ...s.composerAttachments, [pendingKey]: saved.attachments } : s.composerAttachments,
+          };
+        }
         // 没有标签页时贴的图（composerAttachments[""]）同样交给这个会话。
         // 图片能合并去重、不会丢，所以总是搬（不像草稿要让位给已有文字）。
         // 无标签页输入框正显示着时（!s.active），即使图还没保存完也记一笔
@@ -374,11 +404,11 @@ export function createTabActions(
         // 整个 drafts 对象的订阅者无谓重渲染。
         const unbound = s.drafts[UNBOUND_DRAFT_KEY];
         if (!unbound || s.drafts[newKey] !== undefined) {
-          return { openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, ...attachments };
+          return { ...clean, openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, ...attachments };
         }
         const drafts = { ...s.drafts, [newKey]: unbound };
         delete drafts[UNBOUND_DRAFT_KEY];
-        return { openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, drafts, ...attachments };
+        return { ...clean, openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, drafts, ...attachments };
       });
       // New-chat entry points (sidebar, ⌘N, workspace plus) skip activateTab,
       // so announce the switch here — otherwise plugins keep the previous
@@ -435,9 +465,12 @@ export function createTabActions(
 
     setActiveEngine: (engine) => {
       const current = get().active;
-      if (current && getConversationModeState().isTabCloseBlocked(
-        sessionKey(current.engine, current.sessionId, current.workspacePath), current.workspacePath,
-      )) return;
+      if (current) {
+        const currentKey = sessionKey(current.engine, current.sessionId, current.workspacePath);
+        const destinationKey = sessionKey(engine, null, current.workspacePath);
+        if (get().forkingByKey[currentKey] || get().forkingByKey[destinationKey]
+          || getConversationModeState().isTabCloseBlocked(currentKey, current.workspacePath)) return;
+      }
       writeStored(ENGINE_PREF_KEY, engine);
       // Plugins follow the active engine through `session://activated`; the
       // picker is one of the ways it changes. Only the retarget below actually

@@ -19,7 +19,7 @@ import {
   type QueuedMessage,
   type QueueMoveDirection,
 } from "../store";
-import type { SessionState } from "../store/stream";
+import { patchSession, type SessionState } from "../store/stream";
 
 import { MessageTimeline } from "./MessageTimeline";
 import { ConversationFooter } from "./ConversationFooter";
@@ -448,6 +448,7 @@ export const ChatConversation = memo(function ChatConversation({
     key ? (s.bySession[key]?.error ?? null) : null,
   );
   const dismissSessionError = useChatStore((s) => s.dismissSessionError);
+  const adjustedImages = useChatStore((s) => s.bySession[key]?.adjustedImages);
   const queue = useChatStore((s) =>
     key ? (s.bySession[key]?.queue ?? EMPTY_QUEUE) : EMPTY_QUEUE,
   );
@@ -614,6 +615,29 @@ export const ChatConversation = memo(function ChatConversation({
     supportsImages,
     composerInputRef,
   });
+  // 把排队里的一条消息编辑回输入框：图片/文本都原样搬回去，再把那一条
+  // 从队列摘掉——用户在输入框里改完照常发送即可，不需要新开一条路径。
+  const setComposerAttachments = useChatStore((s) => s.setComposerAttachments);
+  const handleEditQueued = useCallback(
+    (id: string) => {
+      const state = useChatStore.getState();
+      const item = state.bySession[key]?.queue.find((q) => q.id === id);
+      if (!item) return;
+      if (state.drafts[key] || state.composerAttachments[key]?.images.length) {
+        state.setSessionError(key, t("chat.queuedEditDraftBusy"));
+        return;
+      }
+      removeQueued(id, key);
+      handleDraftChange(item.computerUse ? "/ccgui-cua " + item.text : item.text);
+      // 没有图片时不写一次空附件——会盖掉用户这期间自己粘贴/拖进来的图片
+      // （setComposerAttachments(key, null) 是显式清空，跟"不碰"不是一回事）。
+      if (item.images.length > 0) {
+        setComposerAttachments(key, { images: item.images, previews: {}, error: null });
+      }
+      composerInputRef.current?.focus();
+    },
+    [removeQueued, key, handleDraftChange, setComposerAttachments, composerInputRef, t],
+  );
   // 插件桥给出该工作区的引擎允许表(meta 形状留在插件侧,宿主不解释);
   // null = 非接管工作区,按本机探针展示。
   const uiHooks = useWorkspaceUIHooks();
@@ -674,6 +698,14 @@ export const ChatConversation = memo(function ChatConversation({
         onLoadEarlier={handleLoadEarlier}
       />
 
+      {Boolean(adjustedImages) && (
+        <ErrorBanner
+          tone="warning"
+          className="mx-4 mb-2"
+          message={t("chat.rewindImagesAdjusted", { count: adjustedImages })}
+          onDismiss={() => patchSession(useChatStore.setState, key, { adjustedImages: undefined })}
+        />
+      )}
       <ConversationFooter
         active={active}
         workspaces={workspaces}
@@ -681,6 +713,7 @@ export const ChatConversation = memo(function ChatConversation({
         onRemoveQueued={handleRemoveQueued}
         onMoveQueued={handleMoveQueued}
         onSendQueuedNow={handleSendQueuedNow}
+        onEditQueued={handleEditQueued}
         onClearQueued={handleClearQueue}
         imageError={imageError}
         branchError={branchError}

@@ -1,3 +1,4 @@
+import { selectSelectedBot, freezeSelectedBotBlock, clearSelectedBot } from "@/features/bots/selected-bot";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
@@ -116,6 +117,22 @@ describe("queued messages after a turn settles", () => {
       expect.objectContaining({ prompt: "继续" }),
     ));
     expect(queueOf()).toHaveLength(0);
+  });
+
+  it("retains the editable queued text and images when the full preset exceeds the limit", async () => {
+    const text = "x".repeat(61 * 1024);
+    const images = ["draft.png"];
+    selectSelectedBot(WS, TAB.sessionId, { id: "large", name: "Large", avatar: { type: "emoji", value: "🎨" }, source: "builtIn" });
+    freezeSelectedBotBlock(WS, TAB.sessionId, "y".repeat(4 * 1024));
+    useChatStore.setState((s) => ({ bySession: { ...s.bySession, [KEY]: {
+      ...s.bySession[KEY], queue: [{ id: "large", text, images, queuedAt: 0 }],
+    } } }));
+    try {
+      await settle("done");
+      await vi.waitFor(() => expect(useChatStore.getState().bySession[KEY].error).toBeTruthy());
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(queueOf()).toEqual([{ id: "large", text, images, queuedAt: 0 }]);
+    } finally { clearSelectedBot(WS, TAB.sessionId); }
   });
 
   it("keeps the queue parked when the user stopped the turn", async () => {

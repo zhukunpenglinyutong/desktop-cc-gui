@@ -1,3 +1,9 @@
+pub(crate) mod session_reference;
+pub use session_reference::{resolve_session_reference, ReferenceMessage};
+pub(crate) use session_reference::{prune_session_references, write_session_reference};
+#[cfg(test)]
+use session_reference::resolve_session_reference_blocking;
+
 use super::{parse_session_file, Message, ParsedSession, SessionMeta};
 use base64::Engine as _;
 use parking_lot::Mutex;
@@ -349,7 +355,12 @@ pub(crate) fn session_file_path(
     engine: &str,
     session_id: &str,
 ) -> Result<PathBuf, String> {
-    find_session_file_path(db, engine, session_id)?
+    if let Some(path) = find_session_file_path(db, engine, session_id)?
+        .filter(|path| super::stat_signature(path).is_some())
+    {
+        return Ok(path);
+    }
+    super::scanner::index_discovered_session(db, engine, session_id, None, |_| Ok(()))?
         .ok_or_else(|| format!("session not found: {engine}/{session_id}"))
 }
 
@@ -2714,6 +2725,99 @@ mod tests {
              VALUES(?1,?2,'/ws',?3,1,1)",
             rusqlite::params![engine, id, path.to_string_lossy()],
         ).unwrap();
+    }
+
+    #[test]
+    fn resolve_session_reference_reuses_a_readable_native_transcript() {
+        let dir = scratch_dir("session-reference-native");
+        let db = crate::db::Db::open_at(&dir.join("index.db")).unwrap();
+        let path = dir.join("conversation.jsonl");
+        write_session(&path, &dir, "native reply");
+        register_history_source(&db, "claude", "native", &path);
+        let reference = resolve_session_reference_blocking(
+            &db, &dir, "claude".into(), "native".into(), "", Some("Fallback title".into()), &[],
+        ).unwrap();
+        assert!(!reference.exported);
+        assert_eq!(reference.file_path, path);
+        assert_eq!(reference.session_id, "native");
+        assert!(!dir.join("session-refs").exists());
+    }
+
+    #[test]
+    fn resolve_session_reference_exports_indexed_history_without_a_path() {
+        let dir = scratch_dir("session-reference-index");
+        let db = crate::db::Db::open_at(&dir.join("index.db")).unwrap();
+        let id = "../../indexed";
+        register_history_source(&db, "pi", id, Path::new(""));
+        {
+            let conn = db.0.lock();
+            conn.execute("UPDATE sessions SET custom_title='Indexed title' WHERE session_id=?1", [id]).unwrap();
+            conn.execute(
+                "INSERT INTO session_messages(engine, session_id, seq, role, text)
+                 VALUES('pi', ?1, 2, 'assistant', 'second'), ('pi', ?1, 1, 'user', '第一条')",
+                [id],
+            ).unwrap();
+        }
+        let reference = resolve_session_reference_blocking(
+            &db, &dir, "pi".into(), id.into(), "", None, &[],
+        ).unwrap();
+        assert!(reference.exported);
+        assert_eq!(reference.session_id, id);
+        assert_eq!(reference.file_path.parent(), Some(dir.join("session-refs").as_path()));
+        let text = std::fs::read_to_string(&reference.file_path).unwrap();
+        assert!(text.starts_with("Indexed title\nSession: pi/../../indexed"));
+        assert!(text.contains("[user]\n第一条\n\n[assistant]\nsecond"));
+        let again = resolve_session_reference_blocking(&db, &dir, "pi".into(), id.into(), "", None, &[]).unwrap();
+        assert_eq!(again.file_path, reference.file_path);
+    }
+
+    #[test]
+    fn resolve_session_reference_reads_opencode_sqlite_through_history_parser() {
+        let dir = scratch_dir("session-reference-opencode");
+        let db = crate::db::Db::open_at(&dir.join("index.db")).unwrap();
+        let native = dir.join("opencode.db");
+        rusqlite::Connection::open(&native).unwrap().execute_batch(
+            "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);
+             INSERT INTO message VALUES('m', 'ses_ref', 1000, '{\"role\":\"user\"}');
+             INSERT INTO part VALUES('p', 'm', 1000, '{\"type\":\"text\",\"text\":\"Build an index\"}');",
+        ).unwrap();
+        let address = crate::history::opencode_db_session_path(&native, "ses_ref");
+        register_history_source(&db, "opencode", "ses_ref", &address);
+        let reference = resolve_session_reference_blocking(&db, &dir, "opencode".into(), "ses_ref".into(), "", None, &[]).unwrap();
+        assert!(reference.exported);
+        assert!(std::fs::read_to_string(reference.file_path).unwrap().contains("[user]\nBuild an index"));
+    }
+
+    #[test]
+    fn resolve_session_reference_exports_visible_messages_before_the_first_transcript_flush() {
+        let dir = scratch_dir("session-reference-live");
+        let db = crate::db::Db::open_at(&dir.join("index.db")).unwrap();
+        let id = "new-codex-thread";
+        let live = [
+            ReferenceMessage { role: "user".into(), text: "刚发出的消息".into() },
+            ReferenceMessage { role: "thinking".into(), text: "internal".into() },
+            ReferenceMessage { role: "assistant".into(), text: "收到".into() },
+        ];
+        let reference = resolve_session_reference_blocking(
+            &db, &dir, "codex".into(), id.into(), "", None, &live,
+        ).unwrap();
+        assert!(reference.exported);
+        assert_eq!(reference.session_id, id);
+        let text = std::fs::read_to_string(reference.file_path).unwrap();
+        assert!(text.contains("[user]\n刚发出的消息\n\n[assistant]\n收到"));
+        assert!(!text.contains("internal"));
+        assert!(session_meta_by_id(&db, "codex", id).unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_session_reference_leaves_no_file_when_history_is_missing() {
+        let dir = scratch_dir("session-reference-missing");
+        let db = crate::db::Db::open_at(&dir.join("index.db")).unwrap();
+        let error = resolve_session_reference_blocking(&db, &dir, "kimi".into(), "missing".into(), "", None, &[])
+            .unwrap_err();
+        assert!(error.contains("conversation history not found"));
+        assert_eq!(std::fs::read_dir(dir.join("session-refs")).unwrap().count(), 0);
     }
 
     fn assistant_text(page: &SessionPage) -> &str {

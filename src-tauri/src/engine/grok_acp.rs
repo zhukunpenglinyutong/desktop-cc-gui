@@ -229,7 +229,7 @@ async fn handshake_and_prompt(
                 park_question(core, state, id, params)
             }
             AcpLine::AgentRequest { id, method, params } => {
-                Some(answer_agent_request(&workspace, id, method, params))
+                Some(answer_agent_request(&workspace, id, method, params, &core.run_id))
             }
             _ => None,
         };

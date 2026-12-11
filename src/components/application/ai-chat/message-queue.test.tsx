@@ -91,4 +91,22 @@ describe("MessageQueue", () => {
     expect(container.querySelectorAll("button[aria-label='发送']")).toHaveLength(0);
     expect(container.querySelectorAll("button[aria-label='移出队列']")).toHaveLength(2);
   });
+
+  it("报告要编辑的那一行，不会跟移出队列混一起", async () => {
+    const onEdit = vi.fn();
+    await render({ onEdit });
+
+    const rows = [...container.querySelectorAll("button[aria-label='编辑']")];
+    expect(rows).toHaveLength(2);
+
+    await act(async () => {
+      rows[0].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onEdit).toHaveBeenCalledWith("q-2");
+  });
+
+  it("调用方不提供 onEdit 时不渲染编辑按钮", async () => {
+    await render();
+    expect(container.querySelectorAll("button[aria-label='编辑']")).toHaveLength(0);
+  });
 });

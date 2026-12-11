@@ -37,6 +37,9 @@ pub struct ForkAnchor {
     /// 更新的那一条，分支随之多带几轮。这是已知限制，不在这里猜测性地兜底。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail_occurrence: Option<u32>,
+    /// Content revision verified by rewind preview; confirmation must match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
 }
 
 
@@ -364,6 +367,7 @@ mod codex_cut_tests {
             user_text_sha256: text_sha256_hex(anchor_text),
             seq_hint: None,
             tail_occurrence: None,
+            source_revision: None,
         };
         let keep = fork_keep_count_codex(&source, &anchor, &parsed, &HashSet::new())
             .expect("应能定位到锚点轮");

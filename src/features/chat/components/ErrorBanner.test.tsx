@@ -10,9 +10,9 @@ let container: HTMLDivElement;
 let root: Root;
 const onDismiss = vi.fn();
 
-async function render(message: string | null) {
+async function render(message: string | null, tone?: "error" | "warning") {
   await act(async () => {
-    root.render(<ErrorBanner message={message} onDismiss={onDismiss} />);
+    root.render(<ErrorBanner tone={tone} message={message} onDismiss={onDismiss} />);
   });
 }
 
@@ -32,6 +32,21 @@ afterEach(async () => {
 });
 
 describe("ErrorBanner", () => {
+  it("keeps warning status accessible and pauses for keyboard focus", async () => {
+    await render("Image compressed", "warning");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    const banner = container.querySelector('[role="status"]')!;
+    const text = banner.querySelector("span")!;
+    await act(async () => vi.advanceTimersByTime(4_000));
+    await act(async () => text.focus());
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(onDismiss).not.toHaveBeenCalled();
+    await act(async () => text.blur());
+    await act(async () => vi.advanceTimersByTime(5_999));
+    expect(onDismiss).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTime(1));
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
   it("dismisses after ten seconds of unpaused display", async () => {
     await render("Something failed");
     await act(async () => vi.advanceTimersByTime(9_999));

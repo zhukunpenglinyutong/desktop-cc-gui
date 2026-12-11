@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { FORK_ENGINES, engineSupportsFork, forkUnavailableReason } from "./fork";
+import { FORK_ENGINES, engineSupportsFork, forkUnavailableReason, revertUnavailableReason } from "./fork";
 
 /** 分叉入口的可用性判定：引擎白名单必须与后端 `fork_session` 的允许集合一致，
  *  原因按"用户最该先知道的那一件事"取。 */
@@ -82,5 +82,17 @@ describe("fork availability", () => {
       "busy",
     );
     expect(forkUnavailableReason({ ...base, live: true })).toBe("live");
+  });
+});
+
+describe("revert availability", () => {
+  const local = { sessionId: "session", remote: false, live: false, pending: false };
+
+  it("depends on the state of the local session", () => {
+    expect(revertUnavailableReason(local)).toBeNull();
+    expect(revertUnavailableReason({ ...local, sessionId: null })).toBe("unsaved");
+    expect(revertUnavailableReason({ ...local, live: true })).toBe("live");
+    expect(revertUnavailableReason({ ...local, pending: true })).toBe("busy");
+    expect(revertUnavailableReason({ ...local, remote: true, live: true })).toBe("remote");
   });
 });

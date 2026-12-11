@@ -571,7 +571,7 @@ pub(crate) fn handle_fs_read(workspace_root: &Path, params: &Value) -> Result<Va
     Ok(json!({ "content": content }))
 }
 
-pub(crate) fn handle_fs_write(workspace_root: &Path, params: &Value) -> Result<Value, String> {
+fn handle_fs_write(workspace_root: &Path, params: &Value, run_id: &str) -> Result<Value, String> {
     let path = params
         .get("path")
         .and_then(Value::as_str)
@@ -581,11 +581,13 @@ pub(crate) fn handle_fs_write(workspace_root: &Path, params: &Value) -> Result<V
         .and_then(Value::as_str)
         .ok_or_else(|| "fs/write_text_file missing content".to_string())?;
     let confined = confine_path_to_workspace(workspace_root, path, true)?;
-    if let Some(parent) = confined.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    std::fs::write(&confined, content).map_err(|error| error.to_string())?;
-    Ok(json!({}))
+    super::snapshot::acp_write(run_id, &confined, content, || {
+        if let Some(parent) = confined.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(&confined, content).map_err(|error| error.to_string())?;
+        Ok(json!({}))
+    })
 }
 
 pub(crate) fn answer_agent_request(
@@ -593,6 +595,7 @@ pub(crate) fn answer_agent_request(
     id: &Value,
     method: &str,
     params: &Value,
+    run_id: &str,
 ) -> Value {
     match method {
         "session/request_permission" => match permission_auto_answer(params) {
@@ -603,7 +606,7 @@ pub(crate) fn answer_agent_request(
             Ok(result) => jsonrpc_result_response(id, result),
             Err(message) => jsonrpc_error_response(id, JSONRPC_INVALID_PARAMS, &message),
         },
-        "fs/write_text_file" => match handle_fs_write(workspace_root, params) {
+        "fs/write_text_file" => match handle_fs_write(workspace_root, params, run_id) {
             Ok(result) => jsonrpc_result_response(id, result),
             Err(message) => jsonrpc_error_response(id, JSONRPC_INVALID_PARAMS, &message),
         },
@@ -725,6 +728,7 @@ fn assemble_prompt_blocks(
 // ==================== ACP process ====================
 
 pub(crate) struct AcpProcess {
+    file_write_run: Option<String>,
     /// Shared with the registry: a parked question is answered by writing
     /// this child's stdin from `answer_question`, not from the read loop.
     pub(crate) stdin: Arc<TokioMutex<Option<ChildStdin>>>,
@@ -766,6 +770,7 @@ impl AcpProcess {
         workspace_root: PathBuf,
     ) -> Self {
         Self {
+            file_write_run: None,
             stdin,
             reader: BufReader::new(stdout),
             line_buf: Vec::new(),
@@ -818,13 +823,14 @@ impl AcpProcess {
         on_update: &mut (dyn FnMut(&Value) + Send),
     ) -> Result<Value, String> {
         let workspace = self.workspace_root.clone();
+        let run_id = self.file_write_run.clone().unwrap_or_default();
         let mut router = |line: &AcpLine| match line {
             AcpLine::Notification { method, params } if method == "session/update" => {
                 on_update(params);
                 None
             }
             AcpLine::AgentRequest { id, method, params } => {
-                Some(answer_agent_request(&workspace, id, method, params))
+                Some(answer_agent_request(&workspace, id, method, params, &run_id))
             }
             _ => None,
         };
@@ -1275,6 +1281,7 @@ async fn turn_inner(
         .args(effort_launch_args(req.effort.as_deref()));
     let mut spawned = spawn_piped_acp(&mut command, bin, &req.workspace)?;
     spawned.acp.qoder_login = QoderLoginWatch::Watching;
+    spawned.acp.file_write_run = Some(core.run_id.clone());
     let result = handshake_and_prompt(&mut spawned.acp, core, state, view, req, killed).await;
     teardown(&mut spawned.child).await;
     match result {
@@ -1747,7 +1754,7 @@ mod tests {
     #[test]
     fn unknown_agent_request_returns_method_not_found() {
         let root = std::env::temp_dir();
-        let response = answer_agent_request(&root, &json!(3), "totally/unknown", &json!({}));
+        let response = answer_agent_request(&root, &json!(3), "totally/unknown", &json!({}), "");
         assert_eq!(response["error"]["code"], json!(JSONRPC_METHOD_NOT_FOUND));
     }
 

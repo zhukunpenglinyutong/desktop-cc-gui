@@ -1,0 +1,480 @@
+use super::*;
+use crate::engine::EngineEvent;
+use serde_json::json;
+
+const PROMPT: &str = "继续";
+const FIRST: &str = "2025-12-10T10:00:00Z";
+const SECOND: &str = "2025-12-10T10:03:00Z";
+
+struct Workspace(PathBuf);
+impl Workspace {
+    fn new() -> Self {
+        let path =
+            std::env::temp_dir().join(format!("ccgui-targeted-undo-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(path.join(".github")).unwrap();
+        Self(dunce::canonicalize(path).unwrap())
+    }
+
+    fn turn(&self) -> Turn {
+        let db = Arc::new(Db::open_at(&self.0.join("undo.db")).unwrap());
+        let id = uuid::Uuid::new_v4().to_string();
+        Turn::new(&db, "claude", &self.0, None, PROMPT, &id)
+    }
+
+    fn append_transcript(&self, db: &Db, engine: &str, session: &str, rows: &[serde_json::Value]) {
+        let path = self.0.join(format!("{session}.jsonl"));
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        for row in rows {
+            writeln!(file, "{row}").unwrap();
+        }
+        db.0.lock().execute(
+            "INSERT OR IGNORE INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, 0)",
+            rusqlite::params![engine, session, self.0.to_str().unwrap(), path.to_str().unwrap()],
+        ).unwrap();
+    }
+
+    fn save(&self, turn: &mut Turn, session: &str, timestamp: &str) {
+        turn.started_at_ms = history::parse_ts_ms_str(timestamp).unwrap();
+        let rows = if let Some(id) = &turn.codex_turn_id {
+            vec![
+                json!({"type":"event_msg", "payload":{"type":"task_started","turn_id":id}}),
+                json!({"type":"response_item","timestamp":timestamp,"payload":{
+                    "type":"message","role":"user","content":[{"type":"input_text","text":PROMPT}]
+                }}),
+                json!({"type":"event_msg", "payload":{"type":"task_complete","turn_id":id}}),
+            ]
+        } else {
+            let calls: Vec<_> = turn
+                .tool_call_ids
+                .iter()
+                .map(|id| json!({"type":"tool_use","id":id,"name":"Write","input":{}}))
+                .collect();
+            vec![
+                claude_prompt(timestamp),
+                json!({"type":"assistant","message":{"role":"assistant","content":calls}}),
+            ]
+        };
+        self.append_transcript(&turn.db, &turn.engine, session, &rows);
+        persistence::save(turn, session, &self.0).unwrap();
+    }
+}
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn claude_prompt(timestamp: &str) -> serde_json::Value {
+    json!({"type":"user","timestamp":timestamp,"message":{"role":"user","content":PROMPT}})
+}
+
+fn anchor(timestamp: &str) -> SnapshotAnchor {
+    SnapshotAnchor {
+        user_text_sha256: text_sha256_hex(PROMPT),
+        transcript_timestamp: Some(timestamp.into()),
+        live_turn_id: None,
+    }
+}
+
+fn write(turn: &mut Turn, root: &Path, path: &str, text: &str) {
+    let args = json!({"file_path": path, "content": text});
+    let id = uuid::Uuid::new_v4().to_string();
+    let start = crate::engine::tool_call_message_with_id("Write", Some(&args), Some(&id));
+    tools::observe(turn, &start);
+    fs::write(root.join(path), text).unwrap();
+    let done = crate::engine::tool_result_patch_with_id(
+        "Write",
+        Some(&json!({"status":"completed"})),
+        Some(&id),
+    );
+    tools::observe(turn, &done);
+}
+
+#[test]
+fn only_verified_tool_paths_are_restored_including_hidden_and_ignored_files() {
+    let ws = Workspace::new();
+    let root = &ws.0;
+    let mut turn = ws.turn();
+    fs::write(root.join(".gitignore"), "secret.log\n").unwrap();
+    fs::write(root.join("secret.log"), "keep me").unwrap();
+    fs::write(root.join(".env"), "before").unwrap();
+    fs::write(root.join("manual.txt"), "before").unwrap();
+    write(&mut turn, root, ".gitignore", "");
+    write(&mut turn, root, ".env", "changed");
+    write(&mut turn, root, ".github/new.yml", "new");
+    fs::write(root.join("manual.txt"), "human change").unwrap();
+    fs::write(root.join("sibling.txt"), "new elsewhere").unwrap();
+    ws.save(&mut turn, "session", FIRST);
+    let plan = preview(&turn.db, root, "claude", "session", root, &anchor(FIRST)).unwrap();
+    assert_eq!(plan.files, [".env", ".github/new.yml", ".gitignore"]);
+    assert!(plan.conflicts.is_empty());
+    let report = restore(
+        &turn.db,
+        root,
+        "claude",
+        "session",
+        root,
+        &anchor(FIRST),
+        &plan.files,
+    )
+    .unwrap();
+    assert_eq!(report.reverted, plan.files);
+    assert_eq!(fs::read(root.join(".gitignore")).unwrap(), b"secret.log\n");
+    assert_eq!(fs::read(root.join(".env")).unwrap(), b"before");
+    assert_eq!(fs::read(root.join("secret.log")).unwrap(), b"keep me");
+    assert_eq!(fs::read(root.join("manual.txt")).unwrap(), b"human change");
+    assert_eq!(
+        fs::read(root.join("sibling.txt")).unwrap(),
+        b"new elsewhere"
+    );
+    assert!(!root.join(".github/new.yml").exists());
+}
+
+#[test]
+fn conflicts_are_rechecked_after_preview_and_later_turns_are_untouched() {
+    let ws = Workspace::new();
+    let root = &ws.0;
+    let mut first = ws.turn();
+    fs::write(root.join("later.txt"), "before").unwrap();
+    write(&mut first, root, "later.txt", "first");
+    write(&mut first, root, "human.txt", "first");
+    let args = json!({"path":"removed.txt"});
+    fs::write(root.join("removed.txt"), "seed").unwrap();
+    tools::observe(
+        &mut first,
+        &crate::engine::tool_call_message("delete_file", Some(&args)),
+    );
+    fs::remove_file(root.join("removed.txt")).unwrap();
+    tools::observe(
+        &mut first,
+        &crate::engine::tool_result_patch("delete_file", Some(&json!({}))),
+    );
+    ws.save(&mut first, "session", FIRST);
+    let mut second = ws.turn();
+    write(&mut second, root, "later.txt", "second");
+    write(&mut second, root, "unrelated.txt", "second turn");
+    ws.save(&mut second, "session", SECOND);
+
+    let plan = preview(&first.db, root, "claude", "session", root, &anchor(FIRST)).unwrap();
+    assert_eq!(plan.files, ["human.txt", "removed.txt"]);
+    assert_eq!(plan.conflicts, ["later.txt"]);
+    fs::write(root.join("human.txt"), "manual now").unwrap();
+    let report = restore(
+        &first.db,
+        root,
+        "claude",
+        "session",
+        root,
+        &anchor(FIRST),
+        &plan.files,
+    )
+    .unwrap();
+    assert_eq!(report.reverted, ["removed.txt"]);
+    assert_eq!(report.conflicts, ["human.txt"]);
+    assert_eq!(fs::read(root.join("removed.txt")).unwrap(), b"seed");
+    assert_eq!(
+        fs::read(root.join("unrelated.txt")).unwrap(),
+        b"second turn"
+    );
+    assert_eq!(fs::read(root.join("later.txt")).unwrap(), b"second");
+    assert_eq!(fs::read(root.join("human.txt")).unwrap(), b"manual now");
+}
+
+#[test]
+fn sibling_running_in_the_workspace_is_warned_about_and_its_target_is_skipped() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    write(&mut turn, &ws.0, ".env", "first");
+    ws.save(&mut turn, "source", FIRST);
+    let sibling = uuid::Uuid::new_v4().to_string();
+    start(
+        &turn.db,
+        &sibling,
+        "omp",
+        &ws.0,
+        Some("sibling"),
+        "different",
+        &sibling,
+    );
+    observe(
+        &sibling,
+        &crate::engine::tool_call_message(
+            "Write",
+            Some(&json!({"path":".env", "content":"second"})),
+        ),
+    );
+    let plan = preview(&turn.db, &ws.0, "claude", "source", &ws.0, &anchor(FIRST)).unwrap();
+    discard(&sibling);
+    assert!(plan.other_running);
+    assert!(plan.files.is_empty());
+    assert_eq!(plan.conflicts, [".env"]);
+}
+
+#[test]
+fn plain_turn_never_resolves_or_reads_the_workspace_at_launch() {
+    let ws = Workspace::new();
+    let db = Arc::new(Db::open_at(&ws.0.join("undo.db")).unwrap());
+    let id = uuid::Uuid::new_v4().to_string();
+    start(&db, &id, "claude", &ws.0, None, "question only", &id);
+    observe(
+        &id,
+        &crate::engine::tool_call_message("Read", Some(&json!({"path":".env"}))),
+    );
+    observe(&id, &EngineEvent::Delta("answer".into()));
+    let active = RUNS.lock().remove(&id).unwrap();
+    let turn = active.lock();
+    assert!(turn.root.get().is_none());
+    assert!(turn.files.is_empty() && turn.pending.is_empty());
+}
+
+#[test]
+fn codex_native_patch_can_supply_before_image_even_after_the_edit() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    turn.engine = "codex".into();
+    fs::write(ws.0.join(".env"), "user setting\nnew\n").unwrap();
+    let item = json!({
+        "id":"patch-1", "status":"completed",
+        "changes":[{"path":".env","kind":{"type":"update","movePath":null},"diff":"@@ -2 +2 @@\n-old\n+new\n"}]
+    });
+    tools::codex_changes(&mut turn, &item, true);
+    let state = turn.files.get(".env").unwrap();
+    assert_eq!(state.before.as_ref().unwrap().0, b"user setting\nold\n");
+}
+
+#[test]
+fn codex_add_diff_is_plain_file_content() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    turn.engine = "codex".into();
+    turn.codex_turn_id = Some("native-turn-1".into());
+    let item = json!({
+        "id":"patch-add", "status":"completed",
+        "changes":[{"path":"new.txt","kind":{"type":"add"},"diff":"hello"}]
+    });
+    tools::codex_changes(&mut turn, &item, false);
+    let path = ws.0.join("new.txt");
+    fs::write(&path, b"hello").unwrap();
+    tools::codex_changes(&mut turn, &item, true);
+    ws.save(&mut turn, "session", FIRST);
+    let plan = preview(&turn.db, &ws.0, "codex", "session", &ws.0, &anchor(FIRST)).unwrap();
+    assert_eq!(plan.files, ["new.txt"]);
+    assert_eq!(fs::read(&path).unwrap(), b"hello");
+    let report = restore(
+        &turn.db,
+        &ws.0,
+        "codex",
+        "session",
+        &ws.0,
+        &anchor(FIRST),
+        &plan.files,
+    )
+    .unwrap();
+    assert_eq!(report.reverted, ["new.txt"]);
+    assert!(!path.exists());
+}
+
+#[test]
+fn late_codex_delete_restores_the_exact_original_bytes() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    turn.engine = "codex".into();
+    turn.codex_turn_id = Some("native-turn-1".into());
+    let item = json!({
+        "id":"patch-delete", "status":"completed",
+        "changes":[{"path":"list.txt","kind":{"type":"delete"},"diff":"- milk\r\n- 面包"}]
+    });
+    // The completion arrives after the file has already disappeared.
+    tools::codex_changes(&mut turn, &item, true);
+    ws.save(&mut turn, "session", FIRST);
+    let plan = preview(&turn.db, &ws.0, "codex", "session", &ws.0, &anchor(FIRST)).unwrap();
+    assert_eq!(plan.files, ["list.txt"]);
+    let report = restore(
+        &turn.db,
+        &ws.0,
+        "codex",
+        "session",
+        &ws.0,
+        &anchor(FIRST),
+        &plan.files,
+    )
+    .unwrap();
+    assert_eq!(report.reverted, ["list.txt"]);
+    assert_eq!(
+        fs::read(ws.0.join("list.txt")).unwrap(),
+        "- milk\r\n- 面包".as_bytes()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn permission_only_changes_conflict_in_preview_and_restore() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    let early = ws.0.join("early.txt");
+    let late = ws.0.join("late.txt");
+    for path in [&early, &late] {
+        fs::write(path, "before").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        write(
+            &mut turn,
+            &ws.0,
+            path.file_name().unwrap().to_str().unwrap(),
+            "after",
+        );
+    }
+    ws.save(&mut turn, "session", FIRST);
+    let tighten = |path: &Path| {
+        let modified = fs::metadata(path).unwrap().modified().unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+    };
+    tighten(&early);
+    let plan = preview(&turn.db, &ws.0, "claude", "session", &ws.0, &anchor(FIRST)).unwrap();
+    assert_eq!(plan.conflicts, ["early.txt"]);
+    assert_eq!(plan.files, ["late.txt"]);
+    tighten(&late);
+    let report = restore(
+        &turn.db,
+        &ws.0,
+        "claude",
+        "session",
+        &ws.0,
+        &anchor(FIRST),
+        &plan.files,
+    )
+    .unwrap();
+    assert_eq!(report.conflicts, ["late.txt"]);
+    assert!(report.reverted.is_empty());
+    for path in [&early, &late] {
+        assert_eq!(fs::read(path).unwrap(), b"after");
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn a_result_that_does_not_match_the_expected_write_is_skipped() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    fs::write(ws.0.join("file"), "before").unwrap();
+    tools::observe(
+        &mut turn,
+        &crate::engine::tool_call_message(
+            "Write",
+            Some(&json!({"path":"file","content":"expected"})),
+        ),
+    );
+    fs::write(ws.0.join("file"), "manual during the tool").unwrap();
+    tools::observe(
+        &mut turn,
+        &crate::engine::tool_result_patch("Write", Some(&json!({}))),
+    );
+    assert!(turn.files.is_empty());
+    assert!(turn.skipped.contains("file"));
+}
+
+#[test]
+fn a_terminal_repeat_cannot_restore_an_earlier_desktop_turn() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    write(&mut turn, &ws.0, "note.txt", "created in the desktop turn");
+    ws.save(&mut turn, "assigned", FIRST);
+    // The terminal continues the same session with the same prompt but
+    // generates no writes and has no row in the snapshot database.
+    ws.append_transcript(&turn.db, "claude", "assigned", &[claude_prompt(SECOND)]);
+    let latest = preview(
+        &turn.db,
+        &ws.0,
+        "claude",
+        "assigned",
+        &ws.0,
+        &anchor(SECOND),
+    )
+    .unwrap();
+    assert!(!latest.available && latest.files.is_empty());
+    let report = restore(
+        &turn.db,
+        &ws.0,
+        "claude",
+        "assigned",
+        &ws.0,
+        &anchor(SECOND),
+        &["note.txt".into()],
+    )
+    .unwrap();
+    assert!(report.reverted.is_empty());
+    assert_eq!(report.conflicts, ["note.txt"]);
+    assert_eq!(
+        fs::read(ws.0.join("note.txt")).unwrap(),
+        b"created in the desktop turn"
+    );
+    assert_eq!(
+        preview(&turn.db, &ws.0, "claude", "assigned", &ws.0, &anchor(FIRST))
+            .unwrap()
+            .files,
+        ["note.txt"]
+    );
+    let live_anchor = SnapshotAnchor {
+        transcript_timestamp: None,
+        live_turn_id: Some(turn.live_turn_id.clone()),
+        ..anchor(FIRST)
+    };
+    assert_eq!(
+        preview(&turn.db, &ws.0, "claude", "assigned", &ws.0, &live_anchor)
+            .unwrap()
+            .files,
+        ["note.txt"]
+    );
+}
+
+#[test]
+fn expired_rows_and_their_blobs_are_pruned() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    fs::write(ws.0.join("file"), "seed").unwrap();
+    write(&mut turn, &ws.0, "file", "modified");
+    ws.save(&mut turn, "session", FIRST);
+    let dir = ws.0.join("turn-snapshot-blobs");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    turn.db
+        .0
+        .lock()
+        .execute("UPDATE turn_snapshots SET created_at = 0", [])
+        .unwrap();
+    persistence::prune(&turn.db, &ws.0).unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(
+        !preview(&turn.db, &ws.0, "claude", "session", &ws.0, &anchor(FIRST))
+            .unwrap()
+            .available
+    );
+}
+
+#[test]
+fn codex_add_of_identical_existing_file_conflicts_and_preserves_bytes() {
+    let ws = Workspace::new();
+    fs::write(ws.0.join("note.txt"), b"hello\n").unwrap();
+    let mut turn = ws.turn();
+    turn.engine = "codex".into();
+    turn.codex_turn_id = Some("native-turn-1".into());
+    let item = json!({"id":"existing-add", "status":"completed",
+        "changes":[{"path":"note.txt","kind":{"type":"add"},"diff":"hello\n"}]});
+    tools::codex_changes(&mut turn, &item, true);
+    ws.save(&mut turn, "session", FIRST);
+    let plan = preview(&turn.db, &ws.0, "codex", "session", &ws.0, &anchor(FIRST)).unwrap();
+    assert!(plan.files.is_empty());
+    assert!(plan.conflicts.contains(&"note.txt".to_owned()));
+    let report = restore(&turn.db, &ws.0, "codex", "session", &ws.0, &anchor(FIRST), &["note.txt".into()]).unwrap();
+    assert!(report.reverted.is_empty());
+    assert_eq!(fs::read(ws.0.join("note.txt")).unwrap(), b"hello\n");
+}
