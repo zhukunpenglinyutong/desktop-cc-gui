@@ -216,6 +216,31 @@ describe("SwimlanePanel", () => {
     expect(drawer().textContent).toContain("Review ran out of time");
   });
 
+  it.each(["paused", "stopped", "failed"])("keeps a %s background task non-running in its node and inspector", async (status) => {
+    const control = vi.spyOn(ipc, "controlClaudeTask").mockResolvedValue({ output: "unexpected read" });
+    try {
+      const active = { engine: "claude", sessionId: "settled-background", workspacePath: "/repo" };
+      const messages: Message[] = [
+        { seq: 1, role: "tool", text: "Bash", ts: null, toolCallId: "call-bg",
+          args: { command: "sleep 120", run_in_background: true } },
+        { seq: 2, role: AGENT_STATUS_ROLE, text: "", ts: null,
+          result: { claudeTask: { id: "native-bg", tool_use_id: "call-bg", status } } },
+      ];
+      useChatStore.setState({ active, bySession: { "claude/settled-background": { ...EMPTY_SESSION, messages } } });
+      renderPanel();
+      const node = container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:1"]')!;
+      expect(node.querySelector("svg.text-notification-success-foreground")).toBeNull();
+      expect(node.textContent).toContain(i18n.t(`subagents.status.${status}`));
+      await act(async () => node.click());
+      expect(drawer().querySelector("header svg.text-notification-success-foreground")).toBeNull();
+      expect([...drawer().querySelectorAll("button")].some((button) =>
+        button.textContent?.includes(i18n.t("subagents.stopAction")))).toBe(false);
+      expect(control).not.toHaveBeenCalled();
+    } finally {
+      control.mockRestore();
+    }
+  });
+
   describe("Claude background log polling", () => {
     function setup() {
       const active = { engine: "claude", sessionId: "logs", workspacePath: "/repo" };
