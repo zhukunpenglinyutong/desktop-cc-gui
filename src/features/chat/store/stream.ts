@@ -155,29 +155,15 @@ export function resolveSessionModel(
  *  the request-side record, which is spelled the way the picker spells it. */
 export function resolveLaunchModel(
   tab: { engine: string; model?: string } | null | undefined,
-  session:
-    | Pick<SessionState, "requestedModel" | "activeModel" | "reportedModel" | "messages">
-    | undefined,
+  session: Pick<SessionState, "requestedModel"> | undefined,
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
   if (tab.model) return tab.model;
   if (session?.requestedModel) return session.requestedModel;
-  // State from before this record existed (or a session the app never sent
-  // to): the session's own name is still the best available answer, except
-  // for a name the engine reported — that is what a gateway rename looked
-  // like, and launching with it is the bug this resolver exists to prevent.
-  const reported = session?.reportedModel;
-  if (session?.activeModel && session.activeModel !== reported) {
-    return session.activeModel;
-  }
-  const messages = session?.messages;
-  if (messages) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const model = messages[i].model;
-      if (model && model !== reported) return model;
-    }
-  }
+  // A historical row and `activeModel` are display-side evidence. They may
+  // contain a gateway's renamed served id, and after a restart there is no
+  // runtime marker left to distinguish it from a request selector.
   return engineDefault;
 }
 

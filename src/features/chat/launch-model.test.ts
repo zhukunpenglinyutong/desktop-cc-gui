@@ -132,6 +132,17 @@ describe("launch model comes from the request side, never from what the engine r
     expect(resolveLaunchModel({ engine: "claude" }, session, "claude")).toBe("claude");
   });
 
+  it("does not use a history-only model after reopening an old session", () => {
+    // `reportedModel` is runtime-only. After a restart, a historical row is
+    // not enough evidence that its model id is accepted as a launch selector.
+    const reopened = {
+      ...EMPTY_SESSION,
+      activeModel: SERVED,
+      messages: [row(SERVED)],
+    };
+    expect(resolveLaunchModel({ engine: "claude" }, reopened, "claude")).toBe("claude");
+  });
+
   it("sends and remembers the request-side id after the engine renamed the model", async () => {
     const tab = { engine: "claude", sessionId: SID, workspacePath: WS };
     useChatStore.setState({
