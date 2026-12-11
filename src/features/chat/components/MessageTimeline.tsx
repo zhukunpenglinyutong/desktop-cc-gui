@@ -32,6 +32,7 @@ import { createAnchorRowsBuilder } from "./timeline-anchors";
 import { buildRows, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
 import { forkUnavailableReason, type ForkUnavailable } from "../fork";
 import { formatDuration } from "./format-duration";
+import { turnPerformance } from "./turn-performance";
 import { modelDisplayName } from "@/features/chat/model-display-name";
 import { ProcessDisclosure, type ProcessSearchTarget } from "./ProcessDisclosure";
 import { ResponseCheckBadge } from "./response-check-badge";
@@ -328,6 +329,9 @@ function formatUsage(usage: unknown): string | null {
 /** Passive per-message facts, revealed on message hover: time · duration · token usage · model · effort. */
 function MessageMeta({ message }: { message: Message }) {
   const { t } = useTranslation();
+  const performance = message.role === "assistant"
+    ? turnPerformance(message.usage, message.generationMs, message.cacheReadReported)
+    : null;
   const effortText = useMemo(() => {
     if (!message.effort) return null;
     const key = `chat.effort${message.effort.charAt(0).toUpperCase() + message.effort.slice(1).toLowerCase()}`;
@@ -355,14 +359,38 @@ function MessageMeta({ message }: { message: Message }) {
     effortText,
   ].filter((p): p is string => Boolean(p));
   const check = message.responseCheck ?? null;
-  if (parts.length === 0 && !check) return null;
+  const hasPerformance = performance && (
+    performance.tokensPerSecond !== null || performance.cacheHitPercent !== null
+  );
+  if (parts.length === 0 && !check && !hasPerformance) return null;
   return (
-    <span className="text-caption-1-regular tabular-nums text-text-tertiary opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-      {parts.join(" · ")}
-      {/* Recorded at settle: the response check outlives the tail indicator. */}
-      {check && (
-        <span className="ml-1.5 inline-flex items-center align-middle">
-          <ResponseCheckBadge check={check} />
+    <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+      {hasPerformance && performance.tokensPerSecond !== null && (
+        <span className="rounded-md border border-separator-border bg-background-secondary-default px-1.5 py-0.5 text-caption-2-medium tabular-nums text-text-secondary"
+          title={t("chat.metaGenerationSpeedTooltip")}>
+          {t("chat.metaGenerationSpeed", {
+            speed: new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(performance.tokensPerSecond),
+          })}
+        </span>
+      )}
+      {hasPerformance && performance.cacheHitPercent !== null && performance.cacheReadTokens !== null && (
+        <span className="rounded-md border border-separator-border bg-background-secondary-default px-1.5 py-0.5 text-caption-2-medium tabular-nums text-text-secondary"
+          title={t("chat.metaCacheHitTooltip", { tokens: formatTokens(performance.cacheReadTokens) })}>
+          {t("chat.metaCacheHit", {
+            percent: Math.round(performance.cacheHitPercent),
+            tokens: formatTokens(performance.cacheReadTokens),
+          })}
+        </span>
+      )}
+      {(parts.length > 0 || check) && (
+        <span className="text-caption-1-regular tabular-nums text-text-tertiary opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+          {parts.join(" · ")}
+          {/* Recorded at settle: the response check outlives the tail indicator. */}
+          {check && (
+            <span className="ml-1.5 inline-flex items-center align-middle">
+              <ResponseCheckBadge check={check} />
+            </span>
+          )}
         </span>
       )}
     </span>
@@ -718,7 +746,7 @@ export const MessageRow = memo(function MessageRow({
       <Markdown text={text} workspacePath={workspacePath} streaming={message.live} />
       {/* 复制常驻、分叉悬停显形（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
-      <div className="mt-1 flex items-center gap-2">
+      <div className="mt-1 flex flex-wrap items-center gap-2">
         <MessageActions
           text={message.text}
           live={messageLive}

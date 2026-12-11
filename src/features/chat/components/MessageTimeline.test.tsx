@@ -400,6 +400,39 @@ describe("assistant message actions", () => {
 
   const reply: Message = { seq: 2, role: "assistant", text: "答案", ts: null };
 
+  it("shows per-turn generation speed and cache hit metrics in the reply footer", async () => {
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={{
+            ...reply,
+            usage: { input_tokens: 400, output_tokens: 300, cache_read_input_tokens: 600 },
+            generationMs: 1500,
+            cacheReadReported: true,
+          }}
+          workspacePath="/ws"
+          turnFinal
+        />,
+      );
+    });
+    expect(container.textContent).toContain("生成 200 tok/s");
+    expect(container.textContent).toContain("缓存 60% · 600");
+  });
+
+  it("hides unsupported metrics instead of presenting fabricated zeros", async () => {
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={{ ...reply, usage: { input_tokens: 400, output_tokens: 300 }, cacheReadReported: false }}
+          workspacePath="/ws"
+          turnFinal
+        />,
+      );
+    });
+    expect(container.textContent).not.toContain("tok/s");
+    expect(container.textContent).not.toContain("缓存");
+  });
+
   it("keeps copy visible and offers a fork entry that is not GitBranch", async () => {
     await act(async () => {
       root.render(

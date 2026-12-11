@@ -58,6 +58,7 @@ import {
   type AskLoop,
 } from "./ask-loop";
 import {
+  hasReportedCacheRead,
   mergeUsage,
   occupancyUsageOf,
   parseUsage,
@@ -1199,9 +1200,13 @@ function onSession(
  *  the tail indicator and the settled row show this total: what the reply has
  *  spent so far. Claude reports nothing until the end, so it never appears. */
 const turnUsageTotals = new Map<string, ParsedUsage>();
+const turnGenerationMsTotals = new Map<string, number>();
+const turnCacheReadReported = new Map<string, boolean>();
 /** Drop a run's usage bookkeeping (settled, interrupted, or swept). */
 export function dropRunUsage(runId: string) {
   turnUsageTotals.delete(runId);
+  turnGenerationMsTotals.delete(runId);
+  turnCacheReadReported.delete(runId);
   dropStreamDisplayContext(runId);
 }
 
@@ -1280,6 +1285,10 @@ function onUsage(
 ) {
   const parsed = parseUsage(event.data);
   const totals = parsed ? addTurnUsage(event.runId, parsed) : null;
+  if (typeof event.genMs === "number" && Number.isFinite(event.genMs) && event.genMs > 0) {
+    turnGenerationMsTotals.set(event.runId, (turnGenerationMsTotals.get(event.runId) ?? 0) + event.genMs);
+  }
+  if (hasReportedCacheRead(event.data)) turnCacheReadReported.set(event.runId, true);
   // Context meter reads occupancy, not a multi-step billing sum: when an
   // engine carries both (OMP ACP's `context_usage`), feed only occupancy to
   // `session.usage` while `turnUsage` keeps the billed total for the message
@@ -1974,6 +1983,13 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
   const data = event.data as { usage: unknown };
+  if (typeof event.genMs === "number" && Number.isFinite(event.genMs) && event.genMs > 0) {
+    turnGenerationMsTotals.set(event.runId, (turnGenerationMsTotals.get(event.runId) ?? 0) + event.genMs);
+  }
+  const generationMs = turnGenerationMsTotals.get(event.runId);
+  const cacheReadReported = turnCacheReadReported.get(event.runId) ?? hasReportedCacheRead(data.usage);
+  turnGenerationMsTotals.delete(event.runId);
+  turnCacheReadReported.delete(event.runId);
   const buffered = flushInternalFrameDelta(event.runId);
   if (buffered) {
     bufferStreamPart(
@@ -2036,6 +2052,8 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
             ...messages[i],
             ...(finalUsage ? { usage: finalUsage } : {}),
             ...(durationMs != null ? { durationMs } : {}),
+            ...(generationMs != null ? { generationMs } : {}),
+            cacheReadReported,
             ...(effort ? { effort } : {}),
             ...(model ? { model } : {}),
             ...(settledCheck ? { responseCheck: settledCheck } : {}),
