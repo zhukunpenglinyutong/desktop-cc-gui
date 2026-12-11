@@ -980,6 +980,41 @@ describe("host compaction rows", () => {
     expect(container.textContent).toContain(i18n.t("chat.thinking"));
   });
 
+  // A reloaded session re-parses the engine transcript, where Claude Code's
+  // compaction summary is a `user` turn the CLI labels with its own role
+  // (issue #1603). It is host bookkeeping: one grey line, never a bubble.
+  const SUMMARY_TEXT =
+    "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.";
+
+  it("renders a reloaded compaction summary as one grey line, not a user bubble", async () => {
+    await renderCompacting(
+      [
+        { seq: 1, role: "__compact_summary__", text: SUMMARY_TEXT, ts: null },
+        { seq: 2, role: "assistant", text: "继续之前的任务。", ts: null },
+      ],
+      null,
+      false,
+    );
+
+    expect(curtains().length).toBe(1);
+    expect(curtains()[0].textContent).toBe(`< ${i18n.t("chat.compactedContext")} >`);
+    expect(container.textContent).not.toContain(SUMMARY_TEXT);
+  });
+
+  // The role is the identity: a user message that merely quotes the header is
+  // still user text, and older CLIs without the marker stay untreated. No
+  // string sniffing, so a paste can never be swallowed.
+  it("keeps a user message that quotes the summary header as a bubble", async () => {
+    await renderCompacting(
+      [{ seq: 1, role: "user", text: SUMMARY_TEXT, ts: null }],
+      null,
+      false,
+    );
+
+    expect(curtains().length).toBe(0);
+    expect(container.textContent).toContain(SUMMARY_TEXT);
+  });
+
   it("keeps the run-activity trigger mounted when an engine compaction starts", async () => {
     const messages: Message[] = [{ seq: 1, role: "user", text: "继续", ts: null }];
     const trigger = () =>

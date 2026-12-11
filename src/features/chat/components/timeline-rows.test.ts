@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { zh } from "@/i18n/zh";
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
+import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
 import { buildRows, collectToolKeys, rowKey } from "./timeline-rows";
 
 describe("buildRows hidden agent status deliveries", () => {
@@ -108,5 +109,28 @@ describe("buildRows hidden agent status deliveries", () => {
     expect(rows[0]).toMatchObject({ kind: "process", firstSeq: 1 });
     expect(rows[1]).toEqual({ kind: "curtain", seq: 3 });
     expect(rows[2]).toMatchObject({ kind: "process", firstSeq: 4 });
+  });
+
+  it("turns a reloaded compaction summary into the finished curtain line", () => {
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "读一下那个文件", ts: null },
+      {
+        seq: 2,
+        role: COMPACT_SUMMARY_ROLE,
+        text: "This session is being continued from a previous conversation that ran out of context.",
+        ts: null,
+      },
+      { seq: 3, role: "assistant", text: "继续之前的任务。", ts: null },
+    ];
+
+    const rows = buildRows(messages);
+
+    expect(rows).toHaveLength(3);
+    // `done` picks the past-tense label: the compaction already finished.
+    expect(rows[1]).toEqual({ kind: "curtain", seq: 2, done: true });
+    // A curtain is a turn boundary like the user row it replaces: the reply
+    // after the summary starts a fresh turn and keeps its footer slot.
+    expect(rows[2]).toEqual({ kind: "msg", message: messages[2], turnFinal: true });
+    expect(rowKey(rows[1])).toBe("curtain-2");
   });
 });

@@ -23,14 +23,18 @@ type TextMap = Record<string, string>;
 // Stable identity: the hook below must not see a fresh array on every render.
 const EMPTY_QUESTIONS: QuestionSpec[] = [];
 
+function answerKey(question: QuestionSpec): string {
+  return question.answerKey ?? question.question;
+}
+
 /** Option pick, or the typed free-form answer when one is present. */
 function valueFor(
   text: string,
   picked: AnswerMap,
   other: TextMap,
 ): string | string[] {
-  const typed = (other[text] ?? "").trim();
-  return typed ? typed : picked[text] ?? "";
+  const typed = Object.hasOwn(other, text) ? other[text].trim() : "";
+  return typed || (Object.hasOwn(picked, text) ? picked[text] : "");
 }
 
 /** Whether a question already has an answer (an option pick or typed text). */
@@ -51,7 +55,7 @@ function nextUnansweredIndex(
   for (let step = 1; step <= questions.length; step++) {
     const at = (from + step) % questions.length;
     const spec = questions[at];
-    if (spec && !hasAnswer(spec.question, picked, other)) return at;
+    if (spec && !hasAnswer(answerKey(spec), picked, other)) return at;
   }
   return from;
 }
@@ -92,7 +96,7 @@ function useQuestionAnswers(questions: QuestionSpec[], seq: number) {
   const currentIndex = Math.min(page, Math.max(questions.length - 1, 0));
   const current = questions[currentIndex];
   const openQuestions = questions.filter(
-    (q) => !hasAnswer(q.question, picked, other),
+    (q) => q.required !== false && !hasAnswer(answerKey(q), picked, other),
   ).length;
   const complete = openQuestions === 0;
 
@@ -118,8 +122,11 @@ function useQuestionAnswers(questions: QuestionSpec[], seq: number) {
 
   const answer = () => {
     if (!key || !complete) return;
-    const merged: AnswerMap = {};
-    for (const q of questions) merged[q.question] = valueFor(q.question, picked, other);
+    const merged: AnswerMap = Object.create(null);
+    for (const q of questions) {
+      const field = answerKey(q);
+      if (hasAnswer(field, picked, other)) merged[field] = valueFor(field, picked, other);
+    }
     void respondToQuestion(key, seq, merged);
   };
 
@@ -328,7 +335,7 @@ function ToolPermissionCard({ message }: { message: Message }) {
     if (!key || submitting) return;
     setSubmitting(true);
     try {
-      await respond(key, message.seq, allow ? { decision: "allow" } : null);
+      await respond(key, message.actionSeq ?? message.seq, allow ? { decision: "allow" } : null);
     } finally {
       setSubmitting(false);
     }
@@ -360,7 +367,7 @@ function ToolPermissionCard({ message }: { message: Message }) {
 export function QuestionCard({ message }: { message: Message }) {
   return message.question?.permission
     ? <ToolPermissionCard key={message.question.requestId} message={message} />
-    : <AskQuestionCard message={message} />;
+    : <AskQuestionCard key={message.seq} message={message} />;
 }
 
 function AskQuestionCard({ message }: { message: Message }) {
@@ -380,9 +387,10 @@ function AskQuestionCard({ message }: { message: Message }) {
     typeOther,
     answer,
     skip,
-  } = useQuestionAnswers(question?.questions ?? EMPTY_QUESTIONS, message.seq);
+  } = useQuestionAnswers(question?.questions ?? EMPTY_QUESTIONS, message.actionSeq ?? message.seq);
   if (!question || !current) return null;
   const { questions } = question;
+  const field = answerKey(current);
 
   const btn =
     "inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 text-caption-1-medium transition-colors";
@@ -397,6 +405,9 @@ function AskQuestionCard({ message }: { message: Message }) {
         <span className="text-caption-1-medium text-text-primary">
           {current.question}
         </span>
+        {current.required === false && (
+          <span className="text-caption-1-regular text-text-tertiary">{t("chat.questionOptional")}</span>
+        )}
         {current.multiSelect && (
           <span className="text-caption-1-regular text-text-tertiary">
             {t("chat.questionMultiTag")}
@@ -414,10 +425,10 @@ function AskQuestionCard({ message }: { message: Message }) {
       <QuestionOptions
         question={current}
         rootRef={rootRef}
-        pickedValue={picked[current.question]}
-        typed={other[current.question] ?? ""}
-        onPick={(label) => pick(current.question, label, Boolean(current.multiSelect))}
-        onTypedChange={(value) => typeOther(current.question, value)}
+        pickedValue={Object.hasOwn(picked, field) ? picked[field] : undefined}
+        typed={Object.hasOwn(other, field) ? other[field] : ""}
+        onPick={(label) => pick(field, label, Boolean(current.multiSelect))}
+        onTypedChange={(value) => typeOther(field, value)}
         onEnter={() => {
           if (complete) answer();
           else walkToNext();
@@ -437,7 +448,7 @@ function AskQuestionCard({ message }: { message: Message }) {
           >
             {t("chat.questionSkip")}
           </button>
-          {current.multiSelect && !complete && hasAnswer(current.question, picked, other) && (
+          {current.multiSelect && !complete && hasAnswer(field, picked, other) && (
             <button
               type="button"
               onClick={walkToNext}
@@ -446,7 +457,8 @@ function AskQuestionCard({ message }: { message: Message }) {
               {t("chat.questionConfirmAndContinue")}
             </button>
           )}
-          {(!current.multiSelect || currentIndex === questions.length - 1) && (
+          {(!current.multiSelect || currentIndex === questions.length - 1 ||
+            (complete && questions.some((q) => q.required === false))) && (
             <button
               type="button"
               disabled={!complete}
@@ -504,11 +516,14 @@ export function QuestionRecord({ message }: { message: Message }) {
       {status === "answered" && (
         <div className="flex flex-col gap-0.5 text-caption-1-regular text-text-secondary">
           {questions.map((q, qi) => {
-            const value = question.answers?.[q.question];
+            const field = answerKey(q);
+            const value = question.answers && Object.hasOwn(question.answers, field)
+              ? question.answers[field] : undefined;
+            if (value === undefined && q.required === false) return null;
             const shown = Array.isArray(value) ? value.join(", ") : value ?? "";
             return (
               <div key={qi} className="break-words">
-                {q.question} → {shown}
+                {q.question} → {shown || t("chat.questionAnswered")}
               </div>
             );
           })}

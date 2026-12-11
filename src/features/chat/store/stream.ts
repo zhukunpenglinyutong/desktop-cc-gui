@@ -32,12 +32,27 @@ export interface SessionState {
   loading: boolean;
   /** Ownership of an explicit history reload; live updates retain it until completion. */
   historyReloadId?: number;
+  /** First-page/pagination read still owned by this particular cached entry. */
+  historyReadId?: number;
+  /** Only actionable cards survived closed-tab transcript eviction. */
+  historyEvicted?: boolean;
   streaming: boolean;
   /** Epoch ms when the current streaming turn began; drives the tail
    * indicator's elapsed timer so it survives the indicator's unmount/remount
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */
   turnStartedAt: number | null;
   activeModel?: string | null;
+  /** The model id this app last SENT for the session — the request side.
+   *  `activeModel` also takes what the engine reported RUNNING, and a gateway
+   *  may rename that id (e.g. a `-code` SKU suffix); the launch model is
+   *  resolved from this record so a served name never becomes a request
+   *  (see resolveLaunchModel, #1554). */
+  requestedModel?: string | null;
+  /** The model id the ENGINE last reported RUNNING. That is response-side
+   *  evidence — a gateway may rename it — so the launch resolver refuses to
+   *  start a turn with it even when it is the only name a session has left
+   *  (see resolveLaunchModel, #1554). */
+  reportedModel?: string | null;
   activeEffort?: string | null;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
@@ -89,6 +104,8 @@ export const EMPTY_SESSION: SessionState = {
   streaming: false,
   turnStartedAt: null,
   activeModel: null,
+  requestedModel: null,
+  reportedModel: null,
   activeEffort: null,
   activeProvider: null,
   responseCheck: null,
@@ -128,6 +145,31 @@ export function resolveSessionModel(
       if (model) return model;
     }
   }
+  return engineDefault;
+}
+
+/** The model id a send launches with: the tab's explicit pick, else the id
+ *  this session actually sent last time, else the engine default.
+ *
+ *  Deliberately not `resolveSessionModel`: that chain falls back to what the
+ *  engine REPORTED running and to the model a history row was stamped with,
+ *  and both are response-side evidence. A gateway that renames the model
+ *  (the `-code` suffix in #1554) would otherwise be fed back as the next
+ *  `--model`, so every turn after the rename asks the relay for an id its
+ *  model list does not have, and the CLI retries until the turn fails.
+ *  Continuing a conversation still keeps that conversation's model — from
+ *  the request-side record, which is spelled the way the picker spells it. */
+export function resolveLaunchModel(
+  tab: { engine: string; model?: string } | null | undefined,
+  session: Pick<SessionState, "requestedModel"> | undefined,
+  engineDefault?: string,
+): string | undefined {
+  if (!tab) return engineDefault;
+  if (tab.model) return tab.model;
+  if (session?.requestedModel) return session.requestedModel;
+  // A historical row and `activeModel` are display-side evidence. They may
+  // contain a gateway's renamed served id, and after a restart there is no
+  // runtime marker left to distinguish it from a request selector.
   return engineDefault;
 }
 

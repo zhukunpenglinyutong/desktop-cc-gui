@@ -7,6 +7,7 @@ import { pruneSlashCommands } from "@/components/application/ai-chat/slash-comma
 import { persistTabs, sessionKey, type ActiveSession } from "./persistence";
 import { persistSettings } from "./settings-persist";
 import { withoutComposerAttachments } from "./attachments";
+import { withoutPendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -129,6 +130,9 @@ export function createWorkspaceActions(
           }
         }
         const current = get();
+        for (const [key, reviews] of Object.entries(current.pendingPlanReviewsByKey)) {
+          if (reviews.some((review) => review.workspacePath === removedPath)) dead.add(key);
+        }
         for (const key of [
           ...Object.keys(current.bySession),
           ...Object.keys(current.drafts),
@@ -153,6 +157,7 @@ export function createWorkspaceActions(
             }
             return {
               bySession,
+              pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, dead),
               drafts,
               unseen,
               composerAttachments: withoutComposerAttachments(
