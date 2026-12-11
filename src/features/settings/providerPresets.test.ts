@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   PRESETS,
+  tomlBaseUrl,
   buildCodexConfigToml,
   claudeTemplateJson,
   findMatchedPreset,
@@ -31,4 +32,15 @@ describe("API Route preset configuration", () => {
     expect(config).not.toContain("disable_response_storage");
     expect(findMatchedPreset(PRESETS.codex!, preset.baseUrl)).toBe(preset);
   });
+});
+
+it("resolves inline provider tables by the selected key regardless of order, and refuses ambiguity", () => {
+  for (const entries of [
+    'backup = { base_url = "https://backup.example" }, main = { base_url = "https://main.example" }',
+    'main = { base_url = "https://main.example" }, backup = { base_url = "https://backup.example" }',
+  ]) {
+    expect(tomlBaseUrl(`model_provider = "main"\nmodel_providers = { ${entries} }`)).toBe("https://main.example");
+    expect(tomlBaseUrl(`model_providers = { ${entries} }`)).toBe("");
+    expect(tomlBaseUrl(`model_provider = "missing"\nmodel_providers = { ${entries} }`)).toBe("");
+  }
 });

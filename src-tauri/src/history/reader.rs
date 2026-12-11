@@ -338,19 +338,40 @@ pub async fn remember_session_provider(
     let db = Arc::clone(&state.db);
     let sink = Arc::clone(&state.sink);
     tauri::async_runtime::spawn_blocking(move || {
-        let provider = crate::config::selected_provider_id(&engine, Some(&provider_id))?;
-        db.remember_session_provider(
-            &engine,
-            &session_id,
-            &provider,
-            now,
-            reset_model.unwrap_or_default(),
-        )
+        persist_launched_provider(&db, &engine, &session_id, &provider_id, now, reset_model.unwrap_or_default())
     })
     .await
     .map_err(|e| e.to_string())??;
     sink.emit_sessions_changed();
     Ok(())
+}
+
+// This records a historical launch fact, not a request to select a live channel.
+// Never re-resolve it against config: the channel can disappear while launch runs.
+fn persist_launched_provider(
+    db: &crate::db::Db, engine: &str, session_id: &str, provider_id: &str,
+    now: i64, reset_model: bool,
+) -> Result<(), String> {
+    db.remember_session_provider(engine, session_id, provider_id, now, reset_model)
+}
+
+#[test]
+fn deleted_launch_provider_persists_without_any_live_config() {
+    let root = std::env::temp_dir().join(format!("ccgui-launch-provider-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("app.db");
+    {
+        let db = crate::db::Db::open_at(&path).unwrap();
+        persist_launched_provider(&db, "claude", "pending-native", "deleted-channel-a", 1, false).unwrap();
+    }
+    let db = crate::db::Db::open_at(&path).unwrap();
+    let saved: String = db.0.lock().query_row(
+        "SELECT provider_id FROM session_providers WHERE engine = 'claude' AND session_id = 'pending-native'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(saved, "deleted-channel-a");
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 pub(crate) fn session_file_path(

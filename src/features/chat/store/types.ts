@@ -88,6 +88,8 @@ export interface ChatStore {
    *  centered track (750px / 48rem by default). Persisted in app settings. */
   wideLayout: boolean;
   bySession: Record<string, SessionState>;
+  /** Open plan approvals survive eviction from the closed-tab history cache. */
+  pendingPlanReviewsByKey: Record<string, readonly PlanReview[]>;
   /** Flat sessionKey -> streaming map, written only when a flag flips. The
    * tab strip and sidebar select this instead of scanning bySession on every
    * store write (streaming deltas would otherwise re-render them per frame). */
@@ -196,7 +198,7 @@ export interface ChatStore {
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
-  setModel: (engine: string, model: string) => Promise<void>;
+  setModel: (engine: string, model: string, persistDefault?: boolean) => Promise<void>;
   resetTabModel: (tab: ActiveSession, model: string, provider?: string) => void;
   /** Session-scoped channel. An existing conversation keeps the pick; only a
    *  pending new-chat tab also updates the engine default for the next chat. */

@@ -7,6 +7,11 @@ import type { Message } from "@/lib/ipc";
  *  it into the grey curtain line instead of a bubble. */
 export const COMPACT_COMMAND_TEXT = "/compact";
 
+/** Role tag on Claude Code's compaction summary row (the transcript line the
+ *  CLI stamps with `isCompactSummary`). Mirrors `COMPACT_SUMMARY_ROLE` in
+ *  `src-tauri/src/history/extract.rs`; the two strings must stay identical. */
+export const COMPACT_SUMMARY_ROLE = "__compact_summary__";
+
 /** Nudge the footer sends after a threshold compaction. Identity for the
  *  renderer, so every shipped locale counts; the `Messages` type keeps the
  *  keys honest (a rename breaks the build, not the filter). */
@@ -23,6 +28,16 @@ export function isCompactCommandRow(
   message: Pick<Message, "role" | "text">,
 ): boolean {
   return message.role === "user" && message.text.trim() === COMPACT_COMMAND_TEXT;
+}
+
+/** True for the summary Claude Code writes after compacting, which a history
+ *  reload parses back from the transcript. Identity is the CLI's role tag, not
+ *  the body: older CLIs write no marker, and a user can paste the same header —
+ *  neither may turn into, or vanish from, a bubble (issue #1603). */
+export function isCompactSummaryRow(
+  message: Pick<Message, "role">,
+): boolean {
+  return message.role === COMPACT_SUMMARY_ROLE;
 }
 
 /** True for the post-compaction nudge, which never renders: the reply it

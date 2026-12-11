@@ -18,7 +18,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   useChatStore.setState({
     active: tab, openTabs: [tab], providers: { codex: "old" }, actionError: null,
-    bySession: {}, sessions: [], models: {}, streamingByKey: {}, drafts: {},
+    bySession: {}, sessions: [], models: {}, streamingByKey: {}, drafts: {}, workspaces: [],
   });
 });
 
@@ -56,7 +56,7 @@ it("uses the new channel's default on an explicit switch without taking it from 
   expect(state.bySession["codex/native"].activeModel).toBe("");
 });
 
-it("sends with the new Codex channel's default after reopening, even without a model whitelist", async () => {
+it.each([false, true])("sends with the new Codex channel default without a whitelist (reopen=%s)", async (reopen) => {
   const sessionId = "reopened";
   const workspacePath = tab.workspacePath;
   const key = `codex/${sessionId}`;
@@ -71,7 +71,7 @@ it("sends with the new Codex channel's default after reopening, even without a m
       [key]: {
         ...EMPTY_SESSION,
         activeProvider: "channel-a",
-        activeModel: "a-model",
+        activeModel: "a-model", requestedModel: "a-requested",
         messages: [{ role: "assistant", text: "previous reply", ts: "", model: "a-model", seq: 1 }],
       },
     },
@@ -82,12 +82,14 @@ it("sends with the new Codex channel's default after reopening, even without a m
   await useChatStore.getState().setProvider("codex", "channel-b");
   expect(ipc.rememberSessionProvider).toHaveBeenCalledExactlyOnceWith("codex", sessionId, "channel-b", true);
   expect(useChatStore.getState().sessions[0]).toMatchObject({ provider: "channel-b", model: "" });
-  useChatStore.getState().closeTab("codex", sessionId, workspacePath);
-  await useChatStore.getState().selectSession("codex", sessionId, workspacePath);
+  if (reopen) {
+    useChatStore.getState().closeTab("codex", sessionId, workspacePath);
+    await useChatStore.getState().selectSession("codex", sessionId, workspacePath);
+  }
   await useChatStore.getState().send("continue", []);
 
   expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    sessionId, providerId: "channel-b", model: "",
+    sessionId, providerId: "channel-b", model: null,
   }));
 });
 
@@ -103,7 +105,7 @@ it("does not retry a send on another account when its bound provider was deleted
   });
 
   await useChatStore.getState().send("hello", []);
-  expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: deleted, model: "" }));
+  expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: deleted, model: null }));
   expect(ipc.rememberSessionProvider).not.toHaveBeenCalled();
   const state = useChatStore.getState();
   expect(state.bySession["codex/native"].error).toBe(i18n.t("chat.channelMissing", { id: deleted }));
@@ -158,4 +160,16 @@ it("keeps a pending tab's model scoped to its original channel after the default
   expect(sessionSelection(state, "codex", null, "/ws")).toEqual({
     provider: "old", model: "another-old-model",
   });
+});
+
+it("keeps a remote model pick out of local defaults even through the store API", async () => {
+  useChatStore.setState({ models: { codex: "local-choice" }, workspaces: [{ path: "/ws", meta: { wsl: { distro: "Ubuntu" } } }] as never });
+  await useChatStore.getState().setModel("codex", "remote-choice");
+  expect(useChatStore.getState().models.codex).toBe("local-choice");
+  expect(useChatStore.getState().active?.model).toBe("remote-choice");
+  const local = { ...tab, workspacePath: "/local", model: undefined };
+  useChatStore.setState({ active: local, openTabs: [local], refreshSessionUsage: vi.fn(async () => {}) });
+  vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "local-run", sessionId: null });
+  await useChatStore.getState().send("local", []);
+  expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ model: "local-choice" }));
 });

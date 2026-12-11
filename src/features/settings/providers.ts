@@ -253,7 +253,9 @@ export function providerModelConnection(engine: EngineId, entry: ProviderEntry) 
   const [urlKey, apiKeyKey] = ENV_CONVENTION_KEYS[engine] ?? [];
   if (engine === "codex") {
     return {
-      baseUrl: tomlBaseUrl(codexConfigToml(entry.raw)) || asString(env[urlKey]).trim() || entry.baseUrl.trim(),
+      baseUrl: codexConfigToml(entry.raw).trim()
+        ? tomlBaseUrl(codexConfigToml(entry.raw))
+        : asString(env[urlKey]).trim() || entry.baseUrl.trim(),
       apiKey: asString(env[apiKeyKey]).trim() || entry.apiKey.trim() || authJsonApiKey(codexAuthJson(entry.raw)),
     };
   }

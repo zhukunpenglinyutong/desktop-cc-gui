@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
-import { ipc, type Message } from "@/lib/ipc";
+import { ipc, type Message, type PlanReview } from "@/lib/ipc";
+import { deriveActiveMonitorItems, selectActiveMonitorStatuses } from "../active-monitor";
+import { handleEngineEvents, type EngineEventDeps } from "./engine-events";
 import type { ActiveSession } from "./persistence";
 import { EMPTY_SESSION, type SessionState } from "./stream";
 import { createTabActions } from "./tabs";
@@ -32,6 +34,7 @@ function setup(tabs: ActiveSession[], bySession: Record<string, SessionState>) {
     sessions: [],
     engines: [],
     bySession,
+    pendingPlanReviewsByKey: {},
     streamingByKey: {},
     retryingByKey: {},
     drafts: {},
@@ -58,6 +61,51 @@ function setup(tabs: ActiveSession[], bySession: Record<string, SessionState>) {
 describe("closedTabCache eviction", () => {
   beforeEach(() => {
     localStorage.clear();
+  });
+
+  it("keeps a finished Codex turn's approval visible after four more closes, until the plan settles", () => {
+    vi.spyOn(ipc, "rescanSessions").mockResolvedValue(undefined);
+    const tabs = ["plan", "s1", "s2", "s3", "s4"].map((id) => ({ ...makeTab(id), engine: "codex" }));
+    const { store, actions } = setup(tabs, Object.fromEntries(tabs.map((tab) => [`codex/${tab.sessionId}`, makeSession(10)])));
+    const record: PlanReview = {
+      planId: "p-1", revision: 2, status: "awaiting_review", engine: "codex", sessionId: "plan", workspacePath: "/ws",
+      runId: "plan-run", title: "Review design", content: "# Design", contentHash: "hash", complete: true,
+      reviewKind: "next_turn", nativePlanId: "item-1", execPermission: "auto", execution: "not_started",
+      decisionIntentAt: null, appliedAt: null, createdAt: 1, updatedAt: 1, supersededBy: null,
+    };
+    const deps: EngineEventDeps = {
+      set: store.setState,
+      get: store.getState,
+      drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(),
+      upsertSessionMeta: vi.fn(),
+    };
+    const event = { runId: "plan-run", sessionId: "plan", engine: "codex" };
+    handleEngineEvents([
+      { ...event, seq: 1, kind: "done", data: { usage: null } },
+      { ...event, seq: 2, kind: "plan_review", data: record },
+    ], deps);
+
+    for (const tab of tabs) {
+      actions.closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+      expect(selectActiveMonitorStatuses(store.getState())).toEqual({ "codex/plan": "plan" });
+    }
+    const state = store.getState();
+    expect(state.openTabs).toEqual([]);
+    expect(state.bySession["codex/plan"]).toBeUndefined();
+    expect(deriveActiveMonitorItems(state, selectActiveMonitorStatuses(state))).toMatchObject([
+      { key: "codex/plan", status: "plan", workspaceName: "ws" },
+    ]);
+
+    handleEngineEvents([
+      { ...event, seq: 3, kind: "plan_review_settled", data: { planId: "p-1", revision: 1, status: "expired" } },
+    ], deps);
+    expect(selectActiveMonitorStatuses(store.getState())).toEqual({ "codex/plan": "plan" });
+    handleEngineEvents([
+      { ...event, seq: 4, kind: "plan_review_settled", data: { planId: "p-1", revision: 2, status: "expired" } },
+    ], deps);
+    expect(selectActiveMonitorStatuses(store.getState())).toEqual({});
+    expect(store.getState().bySession["codex/plan"]).toBeUndefined();
   });
 
   it("evicts oversized closed sessions beyond the byte budget even below count limit", () => {

@@ -98,7 +98,7 @@ export function createPreferenceActions(
         defaultEfforts: { ...settings.defaultEfforts, [engine]: effort },
       }));
     },
-    setModel: async (engine, model) => {
+    setModel: async (engine, model, persistDefault = true) => {
       const state = get();
       const active = state.active;
       const provider = active?.engine === engine ? sessionProvider(state, active) : undefined;
@@ -112,8 +112,9 @@ export function createPreferenceActions(
       // session must not rewrite the engine-wide default, or a second session
       // of the same CLI would silently switch models with it. Only a pending
       // "new chat" tab on the current default channel edits that default.
-      if (!active || (active.sessionId === null &&
-          (active.engine !== engine || usesEngineDefaultProvider(state, engine, provider)))) {
+      const remoteWorkspace = active && state.workspaces.some((ws) => ws.path === active.workspacePath && ws.meta?.wsl != null);
+      if (persistDefault && !remoteWorkspace && (!active || (active.sessionId === null &&
+          (active.engine !== engine || usesEngineDefaultProvider(state, engine, provider))))) {
         const models = { ...get().models };
         if (model) models[engine] = model;
         else delete models[engine];
@@ -147,7 +148,7 @@ export function createPreferenceActions(
               [key]: {
                 ...(bySession[key] ?? EMPTY_SESSION),
                 activeProvider: id,
-                ...(changed ? { activeModel: "" } : {}),
+                ...(changed ? { activeModel: "", requestedModel: "" } : {}),
               },
             },
             sessions: sessions.map((meta) => meta.engine === engine && meta.sessionId === sessionId

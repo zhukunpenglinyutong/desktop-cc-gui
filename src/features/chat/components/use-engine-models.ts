@@ -357,10 +357,6 @@ export function useEngineModels(
     return request;
   }, [engines, context, providers, defaultProviders]);
 
-  useEffect(() => {
-    if (cliConfig && activeEngine) void probeChannel(cliConfig, activeEngine as EngineId);
-  }, [cliConfig, probeChannel, activeEngine]);
-
   const { policies, defaultPolicies, channelsByEngine, selectedChannels } = useMemo(() => {
     const policies: Record<string, ModelPolicy> = {};
     const defaultPolicies: Record<string, ModelPolicy> = {};
@@ -446,7 +442,7 @@ export function useEngineModels(
       if (!enabled) continue;
       const loading = !selectedChannels[id] || selectedChannels[id] === PSEUDO_LOCAL
         ? pending[id]
-        : id === activeEngine && policies[id].pending;
+        : id === activeEngine && pending[id];
       if (loading) result[id] = true;
     }
     return result;

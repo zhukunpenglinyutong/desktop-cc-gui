@@ -297,7 +297,7 @@ function useConversationMenus({
   permission: ComposerPermission;
   setActiveEngine: (engine: string) => void;
   setPermission: (permission: ComposerPermission) => void;
-  setModel: (engine: string, model: string) => Promise<void>;
+  setModel: (engine: string, model: string, persistDefault?: boolean) => Promise<void>;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
   setProvider: (engine: string, providerId: string) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
@@ -562,7 +562,7 @@ export const ChatConversation = memo(function ChatConversation({
 
   const displayModel = selectedModels[activeEngine];
   const composerTarget = useMemo(() => {
-    if (!active || catalogs[activeEngine]?.remote || displayModel === undefined ||
+    if (!active || displayModel === undefined ||
         displayModel === displayModels[activeEngine]) return active;
     return { ...active, model: displayModel };
   }, [active, activeEngine, catalogs, displayModel, displayModels]);
@@ -640,6 +640,10 @@ export const ChatConversation = memo(function ChatConversation({
     () => workspaceAllowedEngines(active?.workspacePath),
     [uiHooks, active?.workspacePath],
   );
+  const setConversationModel = useCallback(
+    (engine: string, model: string) => setModel(engine, model, catalogs[engine] !== undefined && catalogs[engine].remote !== true),
+    [setModel, catalogs],
+  );
   const { addMenu, cliMenu, permissionMenu, noEnabledEngines } =
     useConversationMenus({
       engines,
@@ -658,7 +662,7 @@ export const ChatConversation = memo(function ChatConversation({
       permission,
       setActiveEngine,
       setPermission,
-      setModel,
+      setModel: setConversationModel,
       setEffort,
       setProvider,
       setOmpServiceTier,

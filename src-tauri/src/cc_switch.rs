@@ -296,7 +296,17 @@ pub struct CcSwitchImportResult {
     pub updated: usize,
     /// Id collides with a manually created channel — left untouched.
     pub skipped: usize,
-    /// cc-switch-sourced channels that disappeared upstream.
+    fn codex_config_base_url(config: &Value) -> Option<&str> {
+    let providers = config.get("model_providers")?.as_object()?;
+    let provider = match config.get("model_provider") {
+        Some(selected) => providers.get(selected.as_str()?)?,
+        None if providers.len() == 1 => providers.values().next()?,
+        _ => return None,
+    };
+    provider.get("base_url")?.as_str().map(str::trim).filter(|url| !url.is_empty())
+}
+
+/// cc-switch-sourced channels that disappeared upstream.
     pub removed: usize,
 }
 
@@ -360,14 +370,8 @@ fn convert_provider(engine: &str, id: &str, p: &Value) -> Value {
                     if let Some(m) = tbl["model"].as_str() {
                         out.insert("model".into(), Value::String(m.to_string()));
                     }
-                    // First model_providers.*.base_url wins.
-                    if let Some(providers) = tbl["model_providers"].as_object() {
-                        for mp in providers.values() {
-                            if let Some(u) = mp["base_url"].as_str() {
-                                out.insert("baseUrl".into(), Value::String(u.to_string()));
-                                break;
-                            }
-                        }
+                    if let Some(url) = codex_config_base_url(&tbl) {
+                        out.insert("baseUrl".into(), Value::String(url.to_owned()));
                     }
                 }
             }
@@ -519,6 +523,18 @@ pub fn import_cc_switch_from_path(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_inline_selected_provider_is_order_independent() {
+        for entries in [
+            r#"backup = { base_url = "https://backup.example" }, main = { base_url = "https://main.example" }"#,
+            r#"main = { base_url = "https://main.example" }, backup = { base_url = "https://backup.example" }"#,
+        ] {
+            let config = format!("model_provider = \"main\"\nmodel_providers = {{ {entries} }}");
+            let imported = super::convert_provider("codex", "test", &serde_json::json!({"settingsConfig": {"config": config}}));
+            assert_eq!(imported["baseUrl"], "https://main.example");
+        }
+    }
+
     use super::*;
 
     fn temp_path(name: &str) -> PathBuf {

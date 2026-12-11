@@ -10,6 +10,7 @@ import {
   type ActiveSession,
 } from "./persistence";
 import {
+  EMPTY_SESSION,
   moveRetryingFlag,
   moveStreamingFlag,
   resolveSessionEffort,
@@ -25,6 +26,7 @@ import { sessionProvider, sessionSelection, usesEngineDefaultProvider } from "./
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
 import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
+import { movePendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -131,14 +133,15 @@ export function createTabActions(
     else {
       // A pending tab sends with its own engine, so the picker must follow it
       // — otherwise the chip shows one CLI while sends go to another.
-      const syncEngine = tab.engine !== get().activeEngine;
-      if (syncEngine) writeStored(ENGINE_PREF_KEY, tab.engine);
-      set(
-        syncEngine
-          ? { active: tab, activeEngine: tab.engine }
-          : { active: tab },
-      );
-      persistTabs(get().openTabs, tab);
+      const { activeEngine, openTabs } = get();
+      if (tab.engine !== activeEngine) writeStored(ENGINE_PREF_KEY, tab.engine);
+      // A still-running first turn can be reopened from the sidebar after
+      // its tab was closed. Restore the tab together with its selection.
+      const tabs = openTabs.some((candidate) => sameTab(candidate, tab.engine, null, tab.workspacePath))
+        ? openTabs
+        : [...openTabs, tab];
+      set({ active: tab, activeEngine: tab.engine, openTabs: tabs });
+      persistTabs(tabs, tab);
       prewarmOmpSession(tab);
       emitSessionActivated(
         tab.engine,
@@ -233,7 +236,18 @@ export function createTabActions(
     }
     set((s) => {
       const bySession = { ...s.bySession };
-      for (const cached of evict) delete bySession[cached];
+      for (const cached of evict) {
+        const current = bySession[cached];
+        const cards = current?.messages.filter((m) =>
+          m.question?.status === "pending" || (m.grant?.status === "pending" && m.path),
+        );
+        if (cards?.length) {
+          bySession[cached] = {
+            ...EMPTY_SESSION, messages: cards, historyEvicted: true,
+            settledRunIds: current.settledRunIds,
+          };
+        } else delete bySession[cached];
+      }
       return { bySession };
     });
   }
@@ -545,6 +559,7 @@ export function createTabActions(
           bySession,
           drafts,
           ...attachments,
+          pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, oldKey, newKey),
           streamingByKey: moveStreamingFlag(s.streamingByKey, oldKey, newKey),
           pendingRuntimeSwitch: {
             sourceEngine: active.engine,

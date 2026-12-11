@@ -1684,17 +1684,45 @@ mod tests {
             "with the switch off there is nothing to pair with"
         );
     }
+
+    #[test]
+    fn system_theme_never_pins_the_native_window() {
+        // "system" must reach tao as None so the window keeps following the OS;
+        // pinning either scheme is what froze 跟随系统 to dark on Windows
+        // (issue #1553). Each explicit mode pins exactly itself.
+        assert_eq!(preferred_window_theme("system"), None);
+        assert_eq!(preferred_window_theme("dark"), Some(tauri::Theme::Dark));
+        assert_eq!(preferred_window_theme("light"), Some(tauri::Theme::Light));
+        // Unknown values follow the OS instead of freezing a scheme.
+        assert_eq!(preferred_window_theme(""), None);
+    }
 }
+
+/// Native window theme request for a settings value: `None` means "follow the
+/// OS" — tao then keeps listening to system theme changes. An explicit
+/// Dark/Light pin makes tao ignore later flips (tao 0.37 `update_theme`
+/// returns early while `preferred_theme` is `Some`), which also freezes
+/// WebView2's `prefers-color-scheme` media query.
+///
+/// Unrecognized values follow the OS instead of pinning anything.
+pub(crate) fn preferred_window_theme(theme: &str) -> Option<tauri::Theme> {
+    match theme {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None,
+    }
+}
+
 #[tauri::command]
-pub fn set_window_theme(app: tauri::AppHandle, dark: bool) -> Result<(), String> {
+pub fn set_window_theme(app: tauri::AppHandle, theme: String) -> Result<(), String> {
     // Only Windows consumes these; reference unconditionally so macOS/Linux
     // builds don't warn.
-    let _ = (&app, dark);
+    let _ = (&app, &theme);
     #[cfg(target_os = "windows")]
     {
-        use tauri::{Manager, Theme};
+        use tauri::Manager;
         if let Some(window) = app.get_webview_window("main") {
-            let _ = window.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }));
+            let _ = window.set_theme(preferred_window_theme(&theme));
         }
     }
     Ok(())

@@ -1,5 +1,5 @@
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
-import { isCompactCommandRow, isResumeNudgeRow } from "../internal-rows";
+import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "../internal-rows";
 
 export type ProcessItem = {
   type: "tool" | "thinking";
@@ -17,8 +17,10 @@ export type TimelineRow =
   | { kind: "msg"; message: Message; turnFinal: boolean }
   | { kind: "process"; items: ProcessItem[]; firstSeq: number }
   /** Host-sent compaction (/compact): renders as one grey line in place of the
-   *  bubble and stays there, so the compaction is still traceable later. */
-  | { kind: "curtain"; seq: number };
+   *  bubble and stays there, so the compaction is still traceable later.
+   *  `done` switches the line to the past-tense text a reloaded transcript's
+   *  compaction summary (issue #1603) needs — that compaction already ended. */
+  | { kind: "curtain"; seq: number; done?: boolean };
 
 /** Letters, digits, or emoji make a segment real content. Harnesses emit
  * bare placeholder segments ("·", ".") between tool batches; rendered as a
@@ -57,10 +59,13 @@ function getMsgRow(message: Message, turnFinal: boolean): MsgRow {
   return row;
 }
 
-function getCurtainRow(message: Message): Extract<TimelineRow, { kind: "curtain" }> {
+function getCurtainRow(
+  message: Message,
+  done = false,
+): Extract<TimelineRow, { kind: "curtain" }> {
   let row = curtainRowCache.get(message);
   if (!row) {
-    row = { kind: "curtain", seq: message.seq };
+    row = { kind: "curtain", seq: message.seq, ...(done ? { done: true } : {}) };
     curtainRowCache.set(message, row);
   }
   return row;
@@ -115,6 +120,13 @@ export function buildRows(messages: Message[]): TimelineRow[] {
     // The compaction command keeps its place as a grey line in the transcript.
     if (isCompactCommandRow(message)) {
       rows.push(getCurtainRow(message));
+      i++;
+      continue;
+    }
+    // A reloaded transcript's compaction summary is the same grey line, in
+    // past tense: what is left of a compaction that already finished.
+    if (isCompactSummaryRow(message)) {
+      rows.push(getCurtainRow(message, true));
       i++;
       continue;
     }

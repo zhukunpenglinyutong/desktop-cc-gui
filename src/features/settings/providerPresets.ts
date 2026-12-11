@@ -1,3 +1,4 @@
+import { parse } from "smol-toml";
 /** Preset tables and config templates for ProviderDialog, ported from the
  *  reference desktop-cc-gui's features/vendors/types.ts. */
 
@@ -147,25 +148,24 @@ export const OFFICIAL_CODEX_CONFIG_TOML = buildCodexConfigToml(
 /** The selected provider's endpoint. Imported single-provider configs can
  *  also specify a single URL without a model_provider key. */
 export function tomlBaseUrl(toml: string): string {
-  const table = firstTomlTable(toml);
-  const root = table < 0 ? toml : toml.slice(0, table);
-  const provider = root.match(/^[\t ]*model_provider[\t ]*=[\t ]*(?:"([^"\r\n]+)"|'([^'\r\n]+)')/m);
-  if (provider) {
-    const id = provider[1] ?? provider[2];
-    const tables = toml.split(/^(?=[\t ]*\[)/m);
-    const selected = tables.find((section) => {
-      const match = section.match(/^[\t ]*\[[\t ]*model_providers[\t ]*\.[\t ]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([\w-]+))[\t ]*\]/);
-      return match && (match[1] ?? match[2] ?? match[3]) === id;
-    });
-    return selected ? tomlBaseUrls(selected)[0] ?? "" : "";
+  // Parse the same document as the importer, including inline/dotted tables.
+  let config: Record<string, unknown>;
+  try {
+    config = parse(toml);
+  } catch {
+    // Invalid input has no authoritative endpoint. Never send credentials.
+    return "";
   }
-  const urls = tomlBaseUrls(toml);
-  return urls.length === 1 ? urls[0] : "";
-}
-
-function tomlBaseUrls(toml: string): string[] {
-  return Array.from(toml.matchAll(/^[\t ]*base_url[\t ]*=[\t ]*(?:"([^"\r\n]*)"|'([^'\r\n]*)')/gm),
-    (match) => (match[1] ?? match[2]).trim());
+  const providers = config.model_providers;
+  if (!providers || typeof providers !== "object" || Array.isArray(providers)) return "";
+  const entries = providers as Record<string, unknown>;
+  const selected = config.model_provider;
+  const provider = selected !== undefined
+    ? typeof selected === "string" ? entries[selected] : undefined
+    : Object.keys(entries).length === 1 ? Object.values(entries)[0] : undefined;
+  if (!provider || typeof provider !== "object" || Array.isArray(provider)) return "";
+  const url = (provider as Record<string, unknown>).base_url;
+  return typeof url === "string" ? url.trim() : "";
 }
 
 const ROOT_MODEL_LINE = /^([\t ]*model[\t ]*=[\t ]*)("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')/m;

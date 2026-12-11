@@ -15,7 +15,7 @@ import {
   moveRetryingFlag,
   moveStreamingFlag,
   patchSession,
-  resolveSessionModel,
+  resolveLaunchModel,
   resolveSessionEffort,
   routeRun,
   rememberSettledRun,
@@ -48,7 +48,7 @@ import {
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
 import { computerUseRefusalKey } from "../computer-use";
 import type { SendOptions } from "./types";
-import { patchPlanReview } from "./plan-review";
+import { movePendingPlanReviews, patchPlanReview, planReviewsIn, updatePendingPlanReviews } from "./plan-review";
 import { effectivePermission } from "./permissions";
 import {
   buildBotBlock,
@@ -246,14 +246,13 @@ export function createMessagingActions(
       return;
     }
     // Resolve BEFORE the optimistic rows land: the patch below writes
-    // activeModel, and a resolver reading it afterwards would see its own
-    // write instead of the session's history.
+    // requestedModel, and a resolver reading it afterwards would see its own
+    // write instead of the session's own record.
     // The session's own model, not the engine default: continuing a
-    // conversation keeps running the model that conversation uses.
     const state = get();
     const provider = sessionProvider(state, tab) ?? null;
     const defaultModel = usesEngineDefaultProvider(state, engine, provider) ? state.models[engine] : "";
-    const model = resolveSessionModel(tab, state.bySession[key], defaultModel) ?? null;
+    const model = resolveLaunchModel(tab, state.bySession[key], defaultModel) || null;
     // Remember what this session runs, spelled as the picker spells it: the
     // engine's own transcript keeps only the bare model name, so this record
     // is what a restart or another client reads back (see
@@ -312,6 +311,8 @@ export function createMessagingActions(
         interrupted: false,
         turnStartedAt: Date.now(),
         activeModel: model,
+        // The launch record: this is what the next send starts from.
+        requestedModel: model,
         activeEffort: effort,
         ...(!tab.sessionId ? { activeProvider: provider } : {}),
         // 电脑操控 is per-send opt-in (never sticky: a later ordinary
@@ -550,6 +551,7 @@ export function createMessagingActions(
             active,
             drafts,
             ...attachments,
+            pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, key, newKey),
             streamingByKey: moveStreamingFlag(s.streamingByKey, key, newKey),
             retryingByKey: moveRetryingFlag(s.retryingByKey, key, newKey),
           };
@@ -832,7 +834,7 @@ export function createMessagingActions(
     },
 
     respondToGrant: async (key, seq, accept) => {
-      const message = get().bySession[key]?.messages.find((m) => m.seq === seq);
+      const message = get().bySession[key]?.messages.find((m) => m.grant && (m.actionSeq ?? m.seq) === seq);
       if (!message || message.role !== "grant" || message.grant?.status !== "pending") {
         return;
       }
@@ -891,11 +893,7 @@ export function createMessagingActions(
         // Applied or conflict, the returned record is the backend's truth:
         // a conflict replaces the card with the current state instead of
         // pretending the submit landed.
-        patchPlanReview(set, key, planId, expectedRevision, () => outcome.review);
-        // A landed decision closes a dock the user reopened from the card.
-        if (get().bySession[key]?.planReviewResume === `${planId}:${expectedRevision}`) {
-          patchSession(set, key, { planReviewResume: null });
-        }
+        patchPlanReview(set, key, planId, expectedRevision, () => outcome.review, true);
         return outcome.outcome === "applied"
           ? { kind: "applied", record: outcome.review }
           : { kind: "conflict", record: outcome.review };
@@ -910,11 +908,18 @@ export function createMessagingActions(
     },
 
     resumePlanReview: (key, resume) => {
-      patchSession(set, key, { planReviewResume: resume });
+      set((s) => {
+        const cur = s.bySession[key];
+        if (!cur || cur.planReviewResume === resume) return {};
+        return {
+          bySession: { ...s.bySession, [key]: { ...cur, planReviewResume: resume } },
+          pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(cur.messages), resume),
+        };
+      });
     },
 
     respondToQuestion: async (key, seq, answers) => {
-      const message = get().bySession[key]?.messages.find((m) => m.seq === seq);
+      const message = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq);
       const question = message?.question;
       if (
         !message ||
@@ -928,7 +933,7 @@ export function createMessagingActions(
         try {
           await ipc.answerQuestion(question.runId, question.requestId, answers);
         } catch (error) {
-          const current = get().bySession[key]?.messages.find((m) => m.seq === seq)?.question;
+          const current = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq)?.question;
           if (current?.status === "pending") patchSession(set, key, { error: errorText(error) });
         }
         return;
@@ -945,7 +950,7 @@ export function createMessagingActions(
           question.requestId,
           loop ? { [loop.base]: ASK_OTHER_OPTION } : answers,
         );
-        patchQuestionByRequestId(set, key, question.requestId, (cur) => ({
+        patchQuestionByRequestId(set, key, question.runId, question.requestId, (cur) => ({
           ...cur,
           status: answers ? ("answered" as const) : ("dismissed" as const),
           ...(answers ? { answers } : {}),
