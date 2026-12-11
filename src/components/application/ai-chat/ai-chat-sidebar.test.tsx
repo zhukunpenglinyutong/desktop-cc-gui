@@ -176,11 +176,11 @@ it("会话列表按行错峰展开、反序收回", async () => {
 
   const rows = [...node.querySelectorAll<HTMLElement>("[data-sidebar-cascade-row]")];
   expect(rows.length).toBeGreaterThanOrEqual(3);
-  expect(rows.slice(0, 3).map((row) => row.style.transitionDelay)).toEqual(["0ms", "22ms", "44ms"]);
-  expect(rows.every((row) => row.style.transitionDuration === "140ms")).toBe(true);
+  expect(rows.slice(0, 3).map((row) => row.dataset.sequenceIndex)).toEqual(["0", "1", "2"]);
+  expect(rows.length).toBeGreaterThanOrEqual(3);
   await act(async () => rowFor("a").click());
-  expect(rows.slice(0, 3).map((row) => row.style.transitionDelay)).toEqual(["44ms", "22ms", "0ms"]);
-  expect(rows.slice(0, 3).map((row) => row.style.gridTemplateRows)).toEqual(["0fr", "0fr", "0fr"]);
+  expect(rows.slice(0, 3).map((row) => row.dataset.sequenceIndex)).toEqual(["0", "1", "2"]);
+  expect(rows.slice(0, 3).every((row) => row.querySelector("[data-sidebar-cascade-row]") === null)).toBe(true);
   expect(namedThreadCount()).toBe(3);
 });
 

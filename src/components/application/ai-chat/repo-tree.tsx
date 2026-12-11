@@ -333,7 +333,7 @@ function RepoHeaderRow({
   return (
     <div
       onContextMenu={onContextMenu}
-      className="group flex w-full cursor-pointer items-center gap-2 rounded-2lg p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
+      className="group relative z-20 flex w-full cursor-pointer items-center gap-2 rounded-2lg bg-background-primary-default p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
     >
       <button
         type="button"
@@ -807,71 +807,46 @@ export function SidebarDisclosure({
     <div
       ref={panelRef}
       data-sidebar-disclosure
-      style={cascadeRows ? undefined : { height: initialHeight.current }}
+      style={cascadeRows ? { clipPath: "inset(0px -8px -96px -8px)" } : { height: initialHeight.current }}
       aria-hidden={!expanded}
       {...(!expanded ? { inert: "" } : {})}
-      className={cx("overflow-clip", !cascadeRows && "[contain:layout]")}
+      className={cx("relative z-10", !cascadeRows && "overflow-clip [contain:layout]")}
     >
-      <div className={cx("min-h-0", cascadeRows ? "overflow-clip" : "overflow-hidden")}>
+      <div className="min-h-0">
         {mounted ? children : null}
       </div>
     </div>
   );
 }
 
-/** A conversation row unfolds from the folder edge and is consumed in reverse
- *  order. Grid-track clipping changes each row's layout height without fading
- *  the list or measuring it on every frame. */
-function SidebarCascadeRow({
-  expanded,
-  index,
-  count,
-  children,
-}: {
-  expanded: boolean;
-  index: number;
-  count: number;
-  children: ReactNode;
-}) {
+/** Independent conversation branch: the row itself moves and fades while its
+ *  parent only keeps enough lifetime for reversal; no row-height animation. */
+function SidebarCascadeRow({ expanded, index, count, children }: { expanded: boolean; index: number; count: number; children: ReactNode }) {
   const reducedMotion = prefersReducedMotion();
-  const delay = reducedMotion
-    ? 0
-    : (expanded ? index : Math.max(0, count - 1 - index)) * SIDEBAR_ROW_CASCADE_STEP_MS;
-  const duration = reducedMotion ? 0 : SIDEBAR_ROW_CASCADE_DURATION_MS;
+  const cap = Math.min(count, 8);
+  const i = Math.min(index, 7);
+  const openDelay = index < 8 ? i * 35 : 0;
+  const closeDelay = index < 8 ? Math.max(0, cap - 1 - i) * 28 : 0;
+  const delay = reducedMotion ? 0 : (expanded ? openDelay : closeDelay);
+  const duration = reducedMotion ? 0 : (expanded ? 220 : 180);
+  const cardStyle = {
+    transform: expanded ? "translate3d(0, 0, 0) scale(1)" : "translate3d(-10px, -14px, 0) scale(0.96)",
+    opacity: expanded ? 1 : 0,
+    transition: reducedMotion ? "none" : `transform ${duration}ms cubic-bezier(0.22, 1, 0.36, 1) ${delay}ms, opacity ${Math.round(duration * 0.72)}ms ease ${delay}ms`,
+  };
+  const twigStyle = {
+    transformOrigin: "left center",
+    transform: expanded ? "scaleX(1)" : "scaleX(0)",
+    opacity: expanded ? 0.55 : 0,
+    transition: reducedMotion ? "none" : `transform 120ms ease ${Math.max(0, delay - 12)}ms, opacity 90ms ease ${Math.max(0, delay - 12)}ms`,
+  };
   return (
-    <div
-      data-sidebar-cascade-row
-      data-sequence-index={index}
-      aria-hidden={!expanded}
-      {...(!expanded ? { inert: "" } : {})}
-      style={{
-        transitionProperty: "grid-template-rows",
-        transitionDuration: `${duration}ms`,
-        transitionDelay: `${delay}ms`,
-        transitionTimingFunction: "cubic-bezier(0.2, 0.7, 0.2, 1)",
-        gridTemplateRows: expanded ? "1fr" : "0fr",
-      }}
-      className="grid min-h-0 overflow-clip"
-    >
-      <div className="min-h-0 overflow-clip">
-        <div
-          style={{
-            transform: expanded ? "translateX(0) scaleY(1)" : "translateX(-3px) scaleY(0.94)",
-            transformOrigin: expanded ? "top" : "bottom",
-            transitionProperty: "transform",
-            transitionDuration: `${duration}ms`,
-            transitionDelay: `${delay}ms`,
-            transitionTimingFunction: "cubic-bezier(0.2, 0.7, 0.2, 1)",
-          }}
-          className="pb-0.5"
-        >
-          {children}
-        </div>
-      </div>
+    <div data-sidebar-cascade-row data-sequence-index={index} aria-hidden={!expanded} {...(!expanded ? { inert: "" } : {})} className="relative flex items-center gap-1.5">
+      <span aria-hidden="true" style={twigStyle} className="pointer-events-none absolute -left-2.5 top-1/2 h-px w-2.5 -translate-y-1/2 rounded-full bg-border" />
+      <div style={cardStyle} className="min-w-0 flex-1 rounded-lg border border-border/60 bg-background-secondary shadow-sm will-change-[transform,opacity]">{children}</div>
     </div>
   );
 }
-
 /** The collapsible thread area under a repo row, animated by
  *  `SidebarDisclosure` (height clips shut, no opacity fade). */
 function RepoThreadList({
@@ -1143,6 +1118,7 @@ function PagedThreadList({
   const renderThread = (thread: AiChatThread, index: number, inGroup = false) => {
     const item = (
       <ThreadItem
+        key={thread.id ?? thread.label}
         {...thread}
         // 分组标题已带引擎图标，组内行不再重复。
         engine={inGroup ? undefined : thread.engine}
