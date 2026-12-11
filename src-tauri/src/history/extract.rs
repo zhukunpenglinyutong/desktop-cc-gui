@@ -92,7 +92,9 @@ pub fn scan_summary_file(
     Ok(summary)
 }
 
-/// DSH always uses zstd. Codex compresses older rollouts in place.
+/// DSH always uses zstd. Codex compresses older rollouts in place (`rollout-*.jsonl.zst`,
+/// issue #1611); everything else is plain. The predicate is `super::zstd_session_file`
+/// so discovery, head peek and this reader cannot drift apart.
 ///
 /// dsh 的压缩不是可选项：`Decoder` 默认**跨帧拼接到 EOF**（`single_frame()` 才是
 /// 只读第一帧），而真实转录本的第 1 帧通常只有 header 一行（实测：7.4 MB / 3 887
@@ -100,7 +102,7 @@ pub fn scan_summary_file(
 /// 可见性暴露出去——两处各包一层 zstd 解码必然漂移。
 pub(crate) fn open_line_reader(engine: &str, path: &Path) -> Result<Box<dyn BufRead>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    if engine == "dsh" || (engine == "codex" && crate::engine::codex_usage::compressed_rollout(path)) {
+    if super::zstd_session_file(engine, path) {
         let decoder = zstd::stream::read::Decoder::new(file)
             .map_err(|e| format!("zstd {}: {e}", path.display()))?;
         Ok(Box::new(std::io::BufReader::new(decoder)))

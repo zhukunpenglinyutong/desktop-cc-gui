@@ -1568,7 +1568,7 @@ fn is_codex_subagent_head(head: &serde_json::Value) -> bool {
 }
 
 pub(super) fn is_codex_subagent_file(path: &Path) -> bool {
-    peek_head_json_lines(path, crate::engine::codex_usage::compressed_rollout(path), 8)
+    peek_head_json_lines(path, super::zstd_session_file("codex", path), 8)
         .iter()
         .any(is_codex_subagent_head)
 }
@@ -1622,9 +1622,7 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     };
     // Scan the first few head lines: newer pi-family files prepend a
     // `title` line before the `session` line.
-    let compressed = engine == "dsh"
-        || (engine == "codex" && crate::engine::codex_usage::compressed_rollout(path));
-    for head in peek_head_json_lines(path, compressed, 8) {
+    for head in peek_head_json_lines(path, super::zstd_session_file(engine, path), 8) {
         if head.get("type").and_then(|v| v.as_str()) != Some(expected) {
             continue;
         }
