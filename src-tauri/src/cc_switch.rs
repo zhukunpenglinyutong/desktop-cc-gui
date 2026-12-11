@@ -296,17 +296,7 @@ pub struct CcSwitchImportResult {
     pub updated: usize,
     /// Id collides with a manually created channel — left untouched.
     pub skipped: usize,
-    fn codex_config_base_url(config: &Value) -> Option<&str> {
-    let providers = config.get("model_providers")?.as_object()?;
-    let provider = match config.get("model_provider") {
-        Some(selected) => providers.get(selected.as_str()?)?,
-        None if providers.len() == 1 => providers.values().next()?,
-        _ => return None,
-    };
-    provider.get("base_url")?.as_str().map(str::trim).filter(|url| !url.is_empty())
-}
-
-/// cc-switch-sourced channels that disappeared upstream.
+    /// cc-switch-sourced channels that disappeared upstream.
     pub removed: usize,
 }
 
@@ -382,6 +372,16 @@ fn convert_provider(engine: &str, id: &str, p: &Value) -> Value {
     out.insert("source".into(), Value::String("cc-switch".into()));
     out.insert("ccsId".into(), Value::String(id.to_string()));
     Value::Object(out)
+}
+
+fn codex_config_base_url(config: &Value) -> Option<&str> {
+    let providers = config.get("model_providers")?.as_object()?;
+    let provider = match config.get("model_provider") {
+        Some(selected) => providers.get(selected.as_str()?)?,
+        None if providers.len() == 1 => providers.values().next()?,
+        _ => return None,
+    };
+    provider.get("base_url")?.as_str().map(str::trim).filter(|url| !url.is_empty())
 }
 
 /// Merge one engine's cc-switch providers into our config. `prune` removes
