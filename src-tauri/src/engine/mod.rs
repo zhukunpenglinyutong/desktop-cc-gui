@@ -1888,11 +1888,9 @@ pub async fn answer_question(
         None
     };
     if let Some((context, frame)) = omp_parked {
-        state.omp_daemon.write_parked_reply(context, &frame).await?;
-        if let Ok(mut questions) = entry.questions.lock() {
-            questions.remove(&request_id);
-        }
-        return Ok(());
+        return state.omp_daemon.answer_parked_question(
+            context, &entry.run_id, request_id, frame, answers.is_some(),
+        ).await;
     }
     if input.get("claudePermission").is_some() {
         return state.processes
@@ -2331,6 +2329,11 @@ pub async fn respond_plan_review(
     let review = plan_review::get_review(&state.db, &plan_id, expected_revision)?
         .ok_or_else(|| "plan review vanished mid-decision".to_string())?;
     Ok(PlanRespondOutcome::Applied { review })
+}
+
+#[tauri::command]
+pub async fn list_pending_plan_reviews(state: tauri::State<'_, crate::AppState>) -> Result<Vec<PlanReview>, String> {
+    plan_review::list_pending_reviews(&state.db)
 }
 
 /// 计划审批历史(重启后历史页加载):按 planId/revision 主键去重,随会话

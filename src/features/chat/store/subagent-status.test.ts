@@ -45,6 +45,8 @@ function page(messages: Message[], subagentHistory: Message[] = []): SessionPage
 
 function setup(messages: Message[] = [dispatch()], subagentHistory: Message[] = []) {
   const store = createStore<ChatStore>(() => ({
+    archivedSessionKeys: {},
+    pendingPlanReviewsByKey: {},
     bySession: { [KEY]: { ...EMPTY_SESSION, messages, subagentHistory, nextBefore: 77 } },
     openTabs: [TAB], active: TAB, activeEngine: "omp", sessions: [], unseen: {}, providers: {}, models: {},
     restoredSessionKeys: { [KEY]: true }, streamingByKey: {}, retryingByKey: {},

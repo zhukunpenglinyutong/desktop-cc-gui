@@ -196,6 +196,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     thinkingAutoCollapse: true,
     wideLayout: false,
     bySession: {},
+    pendingPlanReviewsByKey: {},
     streamingByKey: {},
     retryingByKey: {},
     forkingByKey: {},

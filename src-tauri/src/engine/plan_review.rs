@@ -361,6 +361,18 @@ pub(crate) fn list_reviews(db: &Db, engine: &str, session_id: &str) -> Result<Ve
     Ok(out)
 }
 
+/// Unopened sessions can still own a durable next-turn approval after restart.
+pub(crate) fn list_pending_reviews(db: &Db) -> Result<Vec<PlanReview>, String> {
+    let conn = db.0.lock();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {REVIEW_COLUMNS} FROM plan_reviews
+         WHERE review_kind = 'next_turn' AND status = 'awaiting_review'
+         ORDER BY plan_id, revision"
+    )).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], map_review).map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
+}
+
 /// CAS 结果：要么本次调用抢占了提交权，要么原样返回当前状态供调用方
 /// 呈现冲突（重复点击返回相同结果或明确冲突——PRD §4.2）。
 #[derive(Debug)]
@@ -746,6 +758,22 @@ mod tests {
         }
         assert!(get_review(&db, "p2", 1).unwrap().is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn startup_lists_only_outstanding_next_turn_reviews() {
+        let (db, dir) = temp_db("startup-pending");
+        record_review(&db, &review("native", "s1")).unwrap();
+        let mut plan = review("next", "s2");
+        plan.review_kind = PlanReviewKind::NextTurn;
+        record_review(&db, &plan).unwrap();
+        record_review(&db, &plan).unwrap();
+        let pending = list_pending_reviews(&db).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].plan_id, "next");
+        assert_eq!(pending[0].revision, 2);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -614,6 +614,7 @@ describe("plan review history restore (first-page load)", () => {
       active: null,
       sessions: [],
       bySession: {},
+      pendingPlanReviewsByKey: {},
       streamingByKey: {},
     });
   });

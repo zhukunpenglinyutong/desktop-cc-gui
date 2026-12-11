@@ -335,7 +335,7 @@ function ToolPermissionCard({ message }: { message: Message }) {
     if (!key || submitting) return;
     setSubmitting(true);
     try {
-      await respond(key, message.seq, allow ? { decision: "allow" } : null);
+      await respond(key, message.actionSeq ?? message.seq, allow ? { decision: "allow" } : null);
     } finally {
       setSubmitting(false);
     }
@@ -387,7 +387,7 @@ function AskQuestionCard({ message }: { message: Message }) {
     typeOther,
     answer,
     skip,
-  } = useQuestionAnswers(question?.questions ?? EMPTY_QUESTIONS, message.seq);
+  } = useQuestionAnswers(question?.questions ?? EMPTY_QUESTIONS, message.actionSeq ?? message.seq);
   if (!question || !current) return null;
   const { questions } = question;
   const field = answerKey(current);
@@ -523,7 +523,7 @@ export function QuestionRecord({ message }: { message: Message }) {
             const shown = Array.isArray(value) ? value.join(", ") : value ?? "";
             return (
               <div key={qi} className="break-words">
-                {q.question} → {shown}
+                {q.question} → {shown || t("chat.questionAnswered")}
               </div>
             );
           })}

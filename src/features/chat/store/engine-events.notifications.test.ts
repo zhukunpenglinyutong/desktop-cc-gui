@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-events";
 import type { Message } from "@/lib/ipc";
+import { selectActiveMonitorStatuses } from "../active-monitor";
 import type { ChatStore } from "./types";
 import { EMPTY_SESSION, runRouting } from "./stream";
 import * as notifications from "@/lib/notifications";
@@ -46,8 +47,9 @@ describe("engine-events notifications", () => {
     };
     const state = {
       bySession: { [KEY]: session },
+      pendingPlanReviewsByKey: {},
       openTabs: [],
-      streamingByKey: { [KEY]: true },
+      streamingByKey: { [KEY]: true as const },
       retryingByKey: {},
       models: {},
       efforts: {},
@@ -77,6 +79,72 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyTurnComplete).toHaveBeenCalledWith(KEY, "hello world", false);
     expect(notifications.notifyInterrupted).not.toHaveBeenCalled();
     expect(notifications.notifyTurnError).not.toHaveBeenCalled();
+  });
+
+  it.each(["answered", "dismissed"] as const)("clears an observer's OMP permission with the reported status %s", (status) => {
+    const { state, deps } = createDeps(false);
+    const event = { runId: "r-1", sessionId: "s-1", engine: "omp" };
+    handleEngineEvents([{ ...event, seq: 1, kind: "question", data: {
+      requestId: "permission", input: { ompAcpPermission: {}, questions: [{ question: "Proceed?", options: [{ label: "Allow" }] }] },
+    } }], deps);
+    expect(selectActiveMonitorStatuses(state)[KEY]).toBe("permission");
+    handleEngineEvents([{ ...event, seq: 2, kind: "question_settled", data: { requestId: "permission", status } }], deps);
+    expect(state.bySession[KEY].messages.at(-1)?.question?.status).toBe(status);
+    expect(selectActiveMonitorStatuses(state)[KEY]).toBe("running");
+  });
+
+  it("settles a late question by run and request after error without touching a newer run", () => {
+    const { state, deps } = createDeps(false);
+    const event = { sessionId: "s-1", engine: "claude" };
+    const ask = (runId: string, seq: number, requestId: string) => ({
+      ...event, runId, seq, kind: "question" as const,
+      data: { requestId, input: { questions: [{ question: "Which option?", options: [{ label: "A" }] }] } },
+    });
+    const settle = (runId: string, seq: number, requestId: string) => ({
+      ...event, runId, seq, kind: "question_settled" as const, data: { requestId },
+    });
+    handleEngineEvents([
+      ask("r-1", 3, "ask"),
+      ask("r-1", 4, "other"),
+      { ...event, runId: "r-1", seq: 5, kind: "error", data: "stream closed" },
+    ], deps);
+    expect(selectActiveMonitorStatuses(state)).toEqual({ [KEY]: "question" });
+
+    runRouting.set("r-2", KEY);
+    handleEngineEvents([ask("r-2", 1, "ask"), settle("r-1", 6, "ask")], deps);
+    const statuses = () => state.bySession[KEY].messages.flatMap(({ question }) => question
+      ? [[question.runId, question.requestId, question.status]]
+      : []);
+    expect(statuses()).toEqual([
+      ["r-1", "ask", "cancelled"],
+      ["r-1", "other", "pending"],
+      ["r-2", "ask", "pending"],
+    ]);
+    expect(runRouting.has("r-1")).toBe(false);
+
+    handleEngineEvents([settle("r-1", 7, "other"), settle("r-2", 2, "ask")], deps);
+    expect(selectActiveMonitorStatuses(state)).toEqual({ [KEY]: "running" });
+    handleEngineEvents([{ ...event, runId: "r-2", seq: 3, kind: "done", data: { usage: null } }], deps);
+    expect(selectActiveMonitorStatuses(state)).toEqual({});
+  });
+
+  it("keeps only Claude denials with an actionable directory in the approval monitor", () => {
+    const { state, deps } = createDeps(false);
+    const event = { runId: "r-1", sessionId: "s-1", engine: "claude" };
+    handleEngineEvents([
+      { ...event, seq: 3, kind: "permission_denied", data: { tool: "Bash", path: null, message: "Command denied" } },
+      { ...event, seq: 4, kind: "delta", data: "Finished another way" },
+      { ...event, seq: 5, kind: "done", data: { usage: null } },
+    ], deps);
+    expect(state.bySession[KEY].messages).toContainEqual(expect.objectContaining({ role: "grant", path: null }));
+    expect(selectActiveMonitorStatuses(state)).toEqual({});
+
+    runRouting.set("r-2", KEY);
+    handleEngineEvents([
+      { ...event, runId: "r-2", seq: 1, kind: "permission_denied", data: { tool: "Read", path: "/outside/file" } },
+      { ...event, runId: "r-2", seq: 2, kind: "done", data: { usage: null } },
+    ], deps);
+    expect(selectActiveMonitorStatuses(state)).toEqual({ [KEY]: "permission" });
   });
 
   it("does NOT trigger notifyInterrupted onDone when user manually interrupted", () => {

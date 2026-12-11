@@ -32,7 +32,7 @@ export function GrantCard({ message }: { message: Message }) {
   const path = message.path ?? "";
 
   const answer = (accept: boolean) => {
-    if (key) void respondToGrant(key, message.seq, accept);
+    if (key) void respondToGrant(key, message.actionSeq ?? message.seq, accept);
   };
 
   return (
