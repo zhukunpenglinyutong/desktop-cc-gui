@@ -1743,6 +1743,73 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// Codex may write a rollout compressed (`rollout-*.jsonl.zst`, issue
+    /// #1611). The candidate filter only accepted `.jsonl`, so those sessions
+    /// never reached the sessions table and never opened.
+    #[test]
+    fn scan_indexes_compressed_codex_rollout() -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-zst-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("11");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let head = |id: &str| {
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}})
+                .to_string()
+        };
+        let user = |text: &str| {
+            serde_json::json!({"type":"response_item","payload":{
+                "type":"message","role":"user",
+                "content":[{"type":"input_text","text":text}]}})
+            .to_string()
+        };
+        std::fs::write(
+            rollout_dir.join("rollout-2026-12-11T00-00-00-plain.jsonl"),
+            format!("{}\n{}\n", head("plain"), user("明文会话")),
+        )
+        .map_err(|e| e.to_string())?;
+        let zst = rollout_dir.join("rollout-2026-12-11T00-00-01-packed.jsonl.zst");
+        write_zstd_jsonl(&zst, &[&head("packed"), &user("压缩会话")]);
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+
+        assert_eq!(scan_with(&db, || {})?.reparsed, 2);
+        for (id, title) in [("plain", "明文会话"), ("packed", "压缩会话")] {
+            let stored: String = db
+                .0
+                .lock()
+                .query_row(
+                    "SELECT title FROM sessions WHERE engine='codex' AND session_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("{id}: {e}"))?;
+            assert_eq!(stored, title);
+        }
+        // Opening the session reads the same file: the compressed rollout must
+        // decode to the same message list, not binary noise.
+        let parsed = crate::history::parse_session_file("codex", &zst, &HashSet::new())?;
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].text, "压缩会话");
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
     /// Spawned Codex subagent rollouts share the parent's first user line.
     /// They must not become extra sidebar rows, and a previously indexed
     /// child must be pruned on the next scan.

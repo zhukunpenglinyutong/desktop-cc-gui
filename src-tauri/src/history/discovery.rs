@@ -1399,7 +1399,7 @@ fn is_codex_subagent_head(head: &serde_json::Value) -> bool {
 }
 
 pub(super) fn is_codex_subagent_file(path: &Path) -> bool {
-    peek_head_json_lines(path, false, 8)
+    peek_head_json_lines(path, super::zstd_session_file("codex", path), 8)
         .iter()
         .any(is_codex_subagent_head)
 }
@@ -1438,7 +1438,7 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     };
     // Scan the first few head lines: newer pi-family files prepend a
     // `title` line before the `session` line.
-    for head in peek_head_json_lines(path, engine == "dsh", 8) {
+    for head in peek_head_json_lines(path, super::zstd_session_file(engine, path), 8) {
         if head.get("type").and_then(|v| v.as_str()) != Some(expected) {
             continue;
         }
@@ -1463,7 +1463,9 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     None
 }
 
-/// Codex rollout files (readdir only, no content reads).
+/// Codex rollout files (readdir only, no content reads). Names are
+/// `rollout-<ts>[-<id>].jsonl`, or `.jsonl.zst` when the CLI writes compressed
+/// rollouts — both are history rows (issue #1611).
 pub(super) fn codex_candidates() -> Vec<PathBuf> {
     // Beyond the active home, every v0.9 managed provider home keeps its
     // own sessions tree.
@@ -1484,7 +1486,10 @@ pub(super) fn codex_candidates() -> Vec<PathBuf> {
                     } else if path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+                        .map(|n| {
+                            n.starts_with("rollout-")
+                                && (n.ends_with(".jsonl") || n.ends_with(".jsonl.zst"))
+                        })
                         .unwrap_or(false)
                     {
                         out.push(path);

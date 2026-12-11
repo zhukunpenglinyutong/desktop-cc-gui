@@ -154,6 +154,20 @@ pub(crate) fn split_opencode_db_path(path: &Path) -> Option<(PathBuf, String)> {
     Some((PathBuf::from(db), session_id.to_string()))
 }
 
+/// 这条会话文件是否 zstd 压缩。dsh 的转录本一律压缩;codex 只在开启压缩
+/// rollout 的版本里写 `rollout-*.jsonl.zst`(其余仍是明文 `.jsonl`,见 issue
+/// #1611)。发现、头探测、正文读取共用这一份判据——各自按扩展名猜必然漂移。
+pub(crate) fn zstd_session_file(engine: &str, path: &Path) -> bool {
+    if engine == "dsh" {
+        return true;
+    }
+    engine == "codex"
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".jsonl.zst"))
+}
+
 /// &str entry point: skips the `Value::String` wrapper allocation the
 /// timestamp hot path used to pay per call.
 pub fn parse_ts_ms_str(text: &str) -> Option<i64> {
@@ -496,6 +510,29 @@ fn strip_title_noise(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The compression predicate is the one place discovery / head peek / body
+    /// read agree on: only codex's `.jsonl.zst` rollouts and dsh's always
+    /// compressed transcripts are zstd; every other engine and suffix is plain.
+    #[test]
+    fn zstd_session_file_only_matches_compressed_engines() {
+        for (engine, name) in [
+            ("dsh", "session.v2.jsonl.zstd"),
+            ("dsh", "session.jsonl.zstd"),
+            ("codex", "rollout-2026-12-11T00-00-00-abc.jsonl.zst"),
+        ] {
+            assert!(zstd_session_file(engine, Path::new(name)), "{engine}/{name}");
+        }
+        for (engine, name) in [
+            ("codex", "rollout-2026-12-11T00-00-00-abc.jsonl"),
+            ("codex", "rollout.jsonl.gz"),
+            ("codex", "notes.zst"),
+            ("claude", "sid.jsonl.zst"),
+            ("pi", "sid.jsonl"),
+        ] {
+            assert!(!zstd_session_file(engine, Path::new(name)), "{engine}/{name}");
+        }
+    }
 
     /// Title derivation = strip noise, then truncate (mirrors ScanAcc::accept).
     fn stripped(text: &str) -> String {
