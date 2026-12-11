@@ -10,7 +10,7 @@ vi.hoisted(() => {
   };
 });
 
-import { resolveMarkdownImageSrc } from "./markdown-image-src";
+import { normalizePathSegments, resolveMarkdownImageSrc } from "./markdown-image-src";
 
 const PREFIX = "http://asset.localhost/";
 const SOURCE = "D:\\proj\\README.md";
@@ -64,5 +64,23 @@ describe("resolveMarkdownImageSrc", () => {
 
   it("cannot resolve without a directory to resolve against", () => {
     expect(resolveMarkdownImageSrc("./pic.png", "README.md")).toBe("./pic.png");
+  });
+
+  // Windows roots are not directories the cleaner may pop: a `..` chain must
+  // stop at the drive letter, and a UNC path keeps its share as the root.
+  // Both used to be mangled by the old segment walk (`D:/a/../../x.png` lost
+  // `D:`, `\\server\share\pic.png` became `/server/share/pic.png`).
+  it("keeps the drive letter when .. walks up to the drive root", () => {
+    expect(normalizePathSegments("D:/a/../../pic.png")).toBe("D:/pic.png");
+    expect(normalizePathSegments("D:\\a\\..\\..\\pic.png")).toBe("D:/pic.png");
+  });
+
+  it("keeps the UNC share root when .. walks up to it", () => {
+    const unc = String.raw`\\server\share\pic.png`;
+    expect(normalizePathSegments(unc)).toBe(unc);
+    expect(normalizePathSegments(String.raw`\\server\share\img\..\pic.png`)).toBe(unc);
+    expect(normalizePathSegments(String.raw`\\server\share\..\pic.png`)).toBe(unc);
+    // Forward-slash spelling of the same share.
+    expect(normalizePathSegments("//server/share/pic.png")).toBe(unc);
   });
 });

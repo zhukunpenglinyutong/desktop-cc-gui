@@ -946,7 +946,8 @@ async fn file_handler(
     if token_required(&headers, peer) && supplied != &*ctx.token {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match read_scoped_file(Path::new(&q.path)) {
+    let db = ctx.app.state::<crate::AppState>().db.clone();
+    match read_scoped_file(Path::new(&q.path), &db) {
         Some((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -975,23 +976,33 @@ async fn plugin_asset_handler(
     crate::plugins::asset_protocol::handle(&method, &path, uri.query(), &prefix).await.map(axum::body::Body::from)
 }
 
-/// Same scope as tauri.conf.json's assetProtocol: everything under $HOME
-/// except the credential/app-data dirs. Canonicalized first so symlinks and
-/// `..` cannot escape.
-fn read_scoped_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
+/// Same boundary as the desktop preview surface: `$HOME` (minus the
+/// credential/app-data dirs) plus the registered workspaces and user-granted
+/// directories the IPC file commands trust. Canonicalized first so symlinks
+/// and `..` cannot escape.
+fn read_scoped_file(path: &Path, db: &crate::db::Db) -> Option<(Vec<u8>, &'static str)> {
     const MAX_BYTES: u64 = 64 * 1024 * 1024;
     let canon = dunce::canonicalize(path).ok()?;
     if !canon.is_file() {
         return None;
     }
-    let home = dirs::home_dir()?;
-    if !canon.starts_with(&home) {
+    let home = crate::paths::home_dir();
+    // A markdown preview can reference the image next to a workspace file, so
+    // `/file` must serve the same roots `read_file` accepts (#1502 review);
+    // the host scope alone left every image outside `$HOME` refusing.
+    // `content_roots` keeps Windows' verbatim `\\?\` prefix, while the
+    // canonical path here is the dunce form — compare in one form.
+    let under_workspace = crate::files::content_roots(db)
+        .into_iter()
+        .any(|root| canon.starts_with(crate::files::strip_verbatim_prefix(root)));
+    if !canon.starts_with(&home) && !under_workspace {
         return None;
     }
     // Portable mode can move the app home away from ~/.ccgui-next, and the
     // static deny list below (mirroring tauri.conf.json's assetProtocol
     // scope) only knows that one name — refuse the resolved app_home() too
-    // so plugins.json, provider API keys, and session history never leak.
+    // so plugins.json, provider API keys, and session history never leak,
+    // even when a workspace grant covers it.
     if canon.starts_with(crate::paths::app_home()) {
         return None;
     }
@@ -1554,5 +1565,52 @@ mod tests {
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         assert_eq!(token.len(), 64);
         assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    /// The maintainer's example: `$HOME` on C:, `D:\proj` added as a
+    /// workspace, its README references `./pic.png`. The web `/file` route is
+    /// the actual reader in web-access mode, so the test asserts the bytes and
+    /// MIME it returns — a URL can be right while the request is refused, which
+    /// is exactly how the earlier URL-only tests stayed green (#1502 review).
+    #[test]
+    fn file_route_serves_images_from_workspaces_outside_home() {
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let home = SettingsHome::new();
+        let scratch = std::env::temp_dir().join(format!("ccgui-scope-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let workspace = scratch.join("proj");
+        let outsider = scratch.join("other");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outsider).unwrap();
+        std::fs::write(workspace.join("README.md"), "![示意图](./pic.png)\n").unwrap();
+        std::fs::write(workspace.join("pic.png"), png).unwrap();
+        std::fs::write(outsider.join("pic.png"), png).unwrap();
+
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'proj')",
+                rusqlite::params![workspace.to_string_lossy().to_string()],
+            )
+            .unwrap();
+
+        let served = read_scoped_file(&workspace.join("pic.png"), &db)
+            .expect("a registered workspace image outside $HOME must be served");
+        assert_eq!(served.0, png);
+        assert_eq!(served.1, "image/png");
+
+        // The old boundary still holds: $HOME serves, credential dirs and
+        // the app home never do, and an unauthorized sibling tree stays out.
+        let home_png = home.dir.join("home-pic.png");
+        std::fs::write(&home_png, png).unwrap();
+        assert!(read_scoped_file(&home_png, &db).is_some());
+        std::fs::create_dir_all(home.dir.join(".ssh")).unwrap();
+        std::fs::write(home.dir.join(".ssh").join("key.png"), png).unwrap();
+        assert!(read_scoped_file(&home.dir.join(".ssh").join("key.png"), &db).is_none());
+        std::fs::write(home.dir.join(".ccgui-next").join("plugins.json"), png).unwrap();
+        assert!(read_scoped_file(&home.dir.join(".ccgui-next").join("plugins.json"), &db).is_none());
+        assert!(read_scoped_file(&outsider.join("pic.png"), &db).is_none());
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

@@ -181,6 +181,11 @@ pub fn run() {
             // files.rs commands inject State<'_, Arc<db::Db>> for workspace
             // confinement, so the Arc itself must be managed alongside.
             app.manage(Arc::clone(&db));
+            // Registered workspaces and granted roots must be loadable through
+            // the asset protocol so a Markdown preview can show images beside
+            // a file outside $HOME; `read_file` refreshes it for workspaces
+            // added later (see files::sync_asset_scope).
+            files::sync_asset_scope(app.handle());
             let emitters = event_sink::BroadcastEmit::new(Arc::new(app.handle().clone()));
             let state = AppState {
                 db,

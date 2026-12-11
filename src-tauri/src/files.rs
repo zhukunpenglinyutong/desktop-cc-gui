@@ -232,22 +232,68 @@ pub(crate) fn canonicalize_lenient(path: &Path) -> Result<PathBuf, String> {
     Ok(canonicalize_lenient(parent)?.join(name))
 }
 
-/// Workspace roots, user-granted directories and the pasted-images sandbox
-/// are the only trees the file commands may touch: `path` comes over IPC and
-/// would otherwise be an arbitrary-filesystem primitive.
-fn allowed_roots(db: &crate::db::Db) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = db
-        .workspace_paths()
+/// Registered workspaces plus user-granted directories: the trees the user
+/// has authorized. This is the one scope definition every consumer reuses —
+/// the IPC file commands (`ensure_allowed`), the desktop asset protocol
+/// (`sync_asset_scope`) and the web bridge's `/file` route
+/// (`web::read_scoped_file`) — so none of them can drift into its own
+/// allow-list. The pasted-image sandbox is deliberately not here: it lives
+/// under the never-served app home.
+pub(crate) fn content_roots(db: &crate::db::Db) -> Vec<PathBuf> {
+    db.workspace_paths()
         .unwrap_or_default()
         .iter()
         .chain(db.granted_roots().unwrap_or_default().iter())
         .filter_map(|w| canonicalize_lenient(Path::new(w)).ok())
-        .collect();
+        .collect()
+}
+
+/// Workspace roots, user-granted directories and the pasted-images sandbox
+/// are the only trees the file commands may touch: `path` comes over IPC and
+/// would otherwise be an arbitrary-filesystem primitive.
+fn allowed_roots(db: &crate::db::Db) -> Vec<PathBuf> {
+    let mut roots = content_roots(db);
     let pasted = crate::engine::images::pasted_images_dir();
     if let Ok(resolved) = canonicalize_lenient(&pasted) {
         roots.push(resolved);
     }
     roots
+}
+
+/// Desktop: let the asset protocol serve the same trees the IPC file boundary
+/// already trusts. Tauri seeds that scope from `tauri.conf.json` (`$HOME/**`
+/// minus the credential dirs) and knows nothing about workspaces, so a
+/// preview of a file in an added workspace computed a correct asset URL that
+/// the protocol then refused with a 403 no frontend code can observe (#1502
+/// review). The URL-only tests stayed green precisely because the refusal
+/// happens after the URL is built.
+///
+/// Called at startup and on every `read_file` (a preview cannot exist before
+/// the markdown itself was read through that gate), so workspaces added later
+/// are picked up without a new IPC command. Idempotent: `allow_directory`
+/// merges into the scope's pattern set. Scope entries cannot be removed again,
+/// so a workspace deleted mid-session keeps serving its images until the next
+/// launch — the app-home tree is denied instead, which matters because
+/// portable mode can move it outside `$HOME` where the static deny list cannot
+/// reach.
+pub(crate) fn sync_asset_scope<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+
+    let Some(db) = app.try_state::<Arc<crate::db::Db>>() else {
+        return;
+    };
+    let scope = app.asset_protocol_scope();
+    static APP_HOME_DENIED: std::sync::Once = std::sync::Once::new();
+    APP_HOME_DENIED.call_once(|| {
+        let app_home = crate::paths::app_home();
+        let path = dunce::canonicalize(&app_home).unwrap_or(app_home);
+        // Deny beats allow, including an allow entry for a workspace that
+        // happens to contain the app home.
+        let _ = scope.forbid_directory(&path, true);
+    });
+    for root in content_roots(&db) {
+        let _ = scope.allow_directory(&root, true);
+    }
 }
 
 pub(crate) fn ensure_allowed(path: &str, db: &crate::db::Db) -> Result<PathBuf, String> {
@@ -268,7 +314,7 @@ pub(crate) fn ensure_allowed(path: &str, db: &crate::db::Db) -> Result<PathBuf, 
 /// Windows `canonicalize` returns verbatim paths (`\\?\C:\...`); strip the
 /// prefix so granted roots are stored and displayed in normal form.
 /// Comparisons re-canonicalize both sides, so stripping is lossless here.
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let s = path.to_string_lossy();
     match s.strip_prefix(r"\\?\") {
         Some(rest) => PathBuf::from(rest),
@@ -512,10 +558,14 @@ fn read_file_blocking(
 
 #[tauri::command]
 pub async fn read_file(
+    app: tauri::AppHandle,
     db: tauri::State<'_, Arc<crate::db::Db>>,
     path: String,
     encoding: Option<String>,
 ) -> Result<FileContent, String> {
+    // Anything the preview of this file will reference (images beside it) must
+    // already be inside the asset protocol scope when the first frame renders.
+    sync_asset_scope(&app);
     let db = Arc::clone(db.inner());
     tauri::async_runtime::spawn_blocking(move || {
         read_file_blocking(&db, &path, encoding.as_deref())
@@ -1923,5 +1973,47 @@ mod tests {
         assert!(!filtered.iter().any(|e| e.rel == "release/app.exe"));
         let all = list_file_index_blocking(&db, &root, true).unwrap();
         assert!(all.iter().any(|e| e.rel == "release/app.exe"));
+    }
+
+    /// A workspace the user added outside `$HOME` (`D:\proj` with a README
+    /// next to `pic.png`): the asset protocol must serve that image, not just
+    /// compute a URL for it. Tauri's handler calls `scope.is_allowed(path)`
+    /// before `File::open` (tauri `protocol/asset.rs`), so this asserts the
+    /// request gate the frontend tests could not reach — that gate answered
+    /// 403 before this fix, invisibly to every URL-only assertion (#1502).
+    #[test]
+    fn asset_scope_serves_images_from_workspaces_outside_home() {
+        use tauri::Manager;
+
+        let scratch = Scratch::new();
+        let workspace = Scratch::new();
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let pic = workspace.0.join("pic.png");
+        std::fs::write(&pic, png).unwrap();
+        std::fs::write(workspace.0.join("README.md"), "![示意图](./pic.png)\n").unwrap();
+
+        // Register it the way `add_workspace` does: the row both
+        // `ensure_allowed` and `content_roots` read.
+        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'proj')",
+                rusqlite::params![workspace.0.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        assert!(ensure_allowed(pic.to_str().unwrap(), &db).is_ok());
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        app.manage(Arc::new(db));
+        let scope = app.asset_protocol_scope();
+        // `mock_context` seeds the scope from the default config, i.e. the
+        // host-only world the real app starts in: outside `$HOME` is refused.
+        assert!(!scope.is_allowed(&pic));
+        sync_asset_scope(app.handle());
+        assert!(scope.is_allowed(&pic), "workspace image must pass the asset gate");
+        // And the bytes the protocol would stream are really there.
+        assert_eq!(std::fs::read(&pic).unwrap(), png);
     }
 }

@@ -17,24 +17,36 @@ const ABSOLUTE_PATH_RE = /^([a-zA-Z]:[\\/]|\/|\\\\)/;
 /** `a/../b` → `b`, `./x` → `x`; keeps drive letters and UNC roots.
  *  Shared with the preview link resolver, which opens files next to the md. */
 export function normalizePathSegments(path: string): string {
-  const isAbsolute = /^([a-zA-Z]:[\\/]|\/|\\\\)/.test(path);
-  const segments = path.split(/[\\/]+/);
+  // Split the root off before walking the segments: `..` must never delete a
+  // drive letter, and a UNC share name (`\\server\share`) is part of the root,
+  // not a directory `..` may pop (it used to become `/server/share/…`).
+  const unc = path.match(/^[\\/]{2}([^\\/]+)[\\/]+([^\\/]+)(?:[\\/]+|$)/);
+  const drive = !unc && path.match(/^[a-zA-Z]:([\\/]+|$)/);
+  let root = "";
+  let rest = path;
+  if (unc) {
+    root = `\\\\${unc[1]}\\${unc[2]}`;
+    rest = path.slice(unc[0].length);
+  } else if (drive) {
+    root = drive[0].slice(0, 2);
+    rest = path.slice(drive[0].length);
+  } else if (path.startsWith("/") || path.startsWith("\\")) {
+    root = "/";
+  }
   const out: string[] = [];
-  for (const seg of segments) {
+  for (const seg of rest.split(/[\\/]+/)) {
     if (!seg || seg === ".") continue;
     if (seg === "..") {
       if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
-      else if (!isAbsolute) out.push("..");
+      else if (!root) out.push("..");
       continue;
     }
     out.push(seg);
   }
-  const joined = out.join("/");
-  if (isAbsolute) {
-    const prefix = /^[a-zA-Z]:/.test(path) ? "" : "/";
-    return prefix + joined;
-  }
-  return joined;
+  if (!root) return out.join("/");
+  const sep = unc ? "\\" : "/";
+  if (out.length === 0) return root === "/" ? "/" : `${root}${sep}`;
+  return `${root}${root.endsWith(sep) ? "" : sep}${out.join(sep)}`;
 }
 
 /**
