@@ -729,7 +729,7 @@ describe("model selection is per session", () => {
     expect(useChatStore.getState().active?.model).toBe("glm-5.3-flash");
   });
 
-  it("continues a session on the model that session actually ran", async () => {
+  it("continues a session on the model that session last requested", async () => {
     const a = sess("s-a");
     useChatStore.setState({
       activeEngine: "omp",
@@ -739,6 +739,7 @@ describe("model selection is per session", () => {
       bySession: {
         "omp/s-a": {
           ...EMPTY_SESSION,
+          requestedModel: "glm-5.3-flash",
           messages: [
             { seq: 1, role: "assistant", text: "hi", ts: null, model: "glm-5.3-flash" },
           ],
@@ -765,6 +766,7 @@ describe("model selection is per session", () => {
         "omp/s-a": {
           ...EMPTY_SESSION,
           activeModel: "gpt-5.6-luna",
+          requestedModel: "gpt-5.6-luna",
           messages: [
             { seq: 1, role: "assistant", text: "hi", ts: null, model: "glm-5.3-flash" },
           ],
@@ -786,7 +788,7 @@ describe("model selection is per session", () => {
       active: { ...a, model: "claude-opus-5" },
       models: { omp: "kimi-k3" },
       bySession: {
-        "omp/s-a": { ...EMPTY_SESSION, activeModel: "gpt-5.6-luna" },
+        "omp/s-a": { ...EMPTY_SESSION, activeModel: "gpt-5.6-luna", requestedModel: "gpt-5.6-luna" },
       },
     });
 

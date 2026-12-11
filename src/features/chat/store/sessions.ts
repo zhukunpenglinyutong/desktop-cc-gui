@@ -969,6 +969,13 @@ export function createSessionActions(
             activeModel: current.streaming && current.activeModel
               ? current.activeModel
               : meta.model ?? current.activeModel,
+            // The launch record follows the saved selector too, but keeps
+            // what the running turn sent: the engine's reported name must
+            // never become the next request (#1554).
+            requestedModel:
+              current.streaming && current.requestedModel
+                ? current.requestedModel
+                : meta.model ?? current.requestedModel,
             activeEffort: meta.effort ?? current.activeEffort,
             activeProvider: meta.provider ?? current.activeProvider,
           };
@@ -1069,14 +1076,18 @@ export function createSessionActions(
         let bySession = s.bySession;
         if (meta) {
           const needModel = Boolean(meta.model && !curSession?.activeModel);
+          // Our own saved selector is also the launch record, independent of
+          // whatever name the engine last reported running (#1554).
+          const needRequestedModel = Boolean(meta.model && !curSession?.requestedModel);
           const needEffort = Boolean(meta.effort && !curSession?.activeEffort);
           const needProvider = Boolean(meta.provider && !curSession?.activeProvider);
-          if (needModel || needEffort || needProvider) {
+          if (needModel || needRequestedModel || needEffort || needProvider) {
             bySession = {
               ...s.bySession,
               [key]: {
                 ...(curSession ?? EMPTY_SESSION),
                 ...(needModel ? { activeModel: meta.model } : {}),
+                ...(needRequestedModel ? { requestedModel: meta.model } : {}),
                 ...(needEffort ? { activeEffort: meta.effort } : {}),
                 ...(needProvider ? { activeProvider: meta.provider } : {}),
               },

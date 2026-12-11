@@ -15,7 +15,7 @@ import {
   moveRetryingFlag,
   moveStreamingFlag,
   patchSession,
-  resolveSessionModel,
+  resolveLaunchModel,
   resolveSessionEffort,
   resolveSessionProvider,
   routeRun,
@@ -248,12 +248,14 @@ export function createMessagingActions(
       return;
     }
     // Resolve BEFORE the optimistic rows land: the patch below writes
-    // activeModel, and a resolver reading it afterwards would see its own
-    // write instead of the session's history.
+    // requestedModel, and a resolver reading it afterwards would see its own
+    // write instead of the session's own record.
     // The session's own model, not the engine default: continuing a
-    // conversation keeps running the model that conversation uses.
+    // conversation keeps running the model that conversation uses. Only the
+    // request side is read here — what the engine reported running is response
+    // evidence and must never become the next `--model` (#1554).
     const model =
-      resolveSessionModel(tab, get().bySession[key], get().models[engine]) ||
+      resolveLaunchModel(tab, get().bySession[key], get().models[engine]) ||
       null;
     // Remember what this session runs, spelled as the picker spells it: the
     // engine's own transcript keeps only the bare model name, so this record
@@ -328,6 +330,8 @@ export function createMessagingActions(
         interrupted: false,
         turnStartedAt: Date.now(),
         activeModel: model,
+        // The launch record: this is what the next send starts from.
+        requestedModel: model,
         activeEffort: effort,
         activeProvider: provider,
         // 电脑操控 is per-send opt-in (never sticky: a later ordinary
