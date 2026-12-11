@@ -12,14 +12,18 @@ function phaseStatus(steps: readonly MainFlowStep[]): Pick<PhaseGroup, "state" |
   let endedAtMs: number | undefined;
   let active = false;
   let failed = false;
+  let paused = false;
+  let stopped = false;
   for (const step of steps) {
     startedAtMs ??= step.startedAtMs;
     if (step.endedAtMs !== undefined) endedAtMs = Math.max(endedAtMs ?? step.endedAtMs, step.endedAtMs);
     active ||= step.state === "active";
     failed ||= step.state === "failed";
+    paused ||= step.state === "paused";
+    stopped ||= step.state === "stopped";
   }
   return {
-    state: active ? "active" : failed ? "failed" : "complete",
+    state: active ? "active" : failed ? "failed" : paused ? "paused" : stopped ? "stopped" : "complete",
     startedAtMs,
     endedAtMs: active ? undefined : endedAtMs,
   };
@@ -101,7 +105,7 @@ export function deriveSessionRunGraph(
   const activeMain = mainSteps.filter((m) => m.state === "active");
 
   const doneSubagents = subagents.filter((s) => s.state === "complete").length;
-  const doneBg = backgroundTasks.filter((b) => b.state !== "active").length;
+  const doneBg = backgroundTasks.filter((b) => b.state === "complete").length;
   const doneMain = mainSteps.filter((m) => m.state === "complete").length;
 
   const mode: SessionRunMode = subagents.length > 0

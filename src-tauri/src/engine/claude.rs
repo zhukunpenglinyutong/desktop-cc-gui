@@ -3,7 +3,7 @@ use super::{
     tool_call_patch_with_id, BuiltCommand, Engine, EngineEvent, SendRequest,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 pub struct ClaudeEngine {
@@ -18,6 +18,9 @@ pub struct ClaudeEngine {
     /// denials resolve the real denied path from here instead of scraping
     /// the free-text error.
     tool_paths: Mutex<HashMap<String, String>>,
+    /// Claude tasks currently reported as running by task lifecycle events or
+    /// the latest complete background-task roster.
+    running_background_tasks: Mutex<HashSet<String>>,
     /// Post-compaction remaining context tokens from `compact_boundary` event,
     /// used to report accurate post-compaction usage instead of the turn's billing usage.
     compact_post_tokens: Mutex<Option<i64>>,
@@ -80,6 +83,7 @@ impl ClaudeEngine {
             pending_tool_json: Mutex::new(HashMap::new()),
             tool_names: Mutex::new(HashMap::new()),
             tool_paths: Mutex::new(HashMap::new()),
+            running_background_tasks: Mutex::new(HashSet::new()),
             compact_post_tokens: Mutex::new(None),
             stopped_task_result_pending: Mutex::new(false),
         }
@@ -399,7 +403,39 @@ impl Engine for ClaudeEngine {
                         out.push(EngineEvent::McpServers { servers, tools });
                     }
                 } else if matches!(subtype, Some("task_started" | "task_progress")) {
+                    if let (Some(task_id), Ok(mut running)) = (
+                        value.get("task_id").and_then(Value::as_str),
+                        self.running_background_tasks.lock(),
+                    ) {
+                        running.insert(task_id.to_string());
+                    }
                     push_task_report(&value, "running", None, out);
+                } else if subtype == Some("task_updated") {
+                    if let (Some(task_id), Some(status)) = (
+                        value.get("task_id").and_then(Value::as_str),
+                        value
+                            .get("patch")
+                            .and_then(|patch| patch.get("status"))
+                            .and_then(Value::as_str),
+                    ) {
+                        if let Ok(mut running) = self.running_background_tasks.lock() {
+                            if status == "running" {
+                                running.insert(task_id.to_string());
+                            } else {
+                                running.remove(task_id);
+                            }
+                        }
+                        let mut report = value.clone();
+                        if let (Some(details), Some(patch)) = (
+                            report.as_object_mut(),
+                            value.get("patch").and_then(Value::as_object),
+                        ) {
+                            for (key, value) in patch {
+                                details.entry(key.clone()).or_insert_with(|| value.clone());
+                            }
+                        }
+                        push_task_report(&report, status, None, out);
+                    }
                 } else if subtype == Some("task_notification") {
                     if let Some(status) = value.get("status").and_then(Value::as_str) {
                         if status == "stopped" {
@@ -407,11 +443,30 @@ impl Engine for ClaudeEngine {
                                 *lock = true;
                             }
                         }
+                        if let (Some(task_id), Ok(mut running)) = (
+                            value.get("task_id").and_then(Value::as_str),
+                            self.running_background_tasks.lock(),
+                        ) {
+                            running.remove(task_id);
+                        }
                         push_task_report(&value, status, None, out);
                     }
                 } else if subtype == Some("background_tasks_changed") {
                     if let Some(tasks) = value.get("tasks").and_then(Value::as_array) {
-                        out.push(EngineEvent::BackgroundTasks { pending: tasks.len() });
+                        out.push(EngineEvent::BackgroundTasks {
+                            pending: tasks.len(),
+                        });
+                        let current = tasks
+                            .iter()
+                            .filter_map(|task| task.get("task_id").and_then(Value::as_str))
+                            .map(str::to_string)
+                            .collect::<HashSet<_>>();
+                        if let Ok(mut running) = self.running_background_tasks.lock() {
+                            for task_id in running.difference(&current) {
+                                push_task_report(&serde_json::json!({ "task_id": task_id }), "stopped", None, out);
+                            }
+                            *running = current;
+                        }
                         for task in tasks {
                             push_task_report(task, "running", Some(true), out);
                         }
@@ -552,12 +607,20 @@ impl Engine for ClaudeEngine {
                             // avoid double-reporting — but the call is over
                             // (a failed command is is_error), so tell the
                             // run-activity panel to stop listing it as running.
-                            if block
+                            let is_error = block
                                 .get("is_error")
                                 .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                                || is_claude_permission_denial(&tool_result_block_text(block))
-                            {
+                                .unwrap_or(false);
+                            let is_permission_denial =
+                                is_claude_permission_denial(&tool_result_block_text(block));
+                            if is_error && !is_permission_denial {
+                                let result = serde_json::json!({
+                                    "isError": true,
+                                    "aggregatedOutput": tool_result_block_text(block),
+                                });
+                                out.push(super::tool_result_patch_with_id(name, Some(&result), tool_call_id));
+                                continue;
+                            } else if is_error || is_permission_denial {
                                 out.push(super::tool_settled(name, tool_call_id));
                                 continue;
                             }
@@ -1964,7 +2027,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_non_error_and_non_denial_stay_silent() {
+    fn tool_result_failures_keep_status_and_permission_denials_stay_out_of_timeline() {
         for (is_error, text) in [
             (
                 false,
@@ -1997,14 +2060,23 @@ mod tests {
             .to_string();
             let mut out = Vec::new();
             ClaudeEngine::new().parse_line(&line, &mut out);
-            // Nothing for the timeline: only the activity marker that ends the call.
-            assert!(
-                matches!(
+            let is_permission_denial = is_claude_permission_denial(text);
+            if is_error && !is_permission_denial {
+                assert!(matches!(
+                    &out[..],
+                    [EngineEvent::Message {
+                        patch: true,
+                        tool_call_id: Some(id),
+                        result: Some(result),
+                        ..
+                    }] if id == "toolu_1" && result["isError"] == true
+                ), "failed tool results must retain their failure fact: {out:?}");
+            } else {
+                assert!(matches!(
                     &out[..],
                     [EngineEvent::ToolSettled { tool_call_id: Some(id), .. }] if id == "toolu_1"
-                ),
-                "is_error={is_error} text={text} out={out:?}"
-            );
+                ), "permission denials settle without a duplicate result row: {out:?}");
+            }
         }
     }
 
@@ -2047,6 +2119,75 @@ mod tests {
         let settled = super::super::activity::snapshot(&[id.to_string()]);
         super::super::activity::end(id);
         assert!(settled[0].tools.is_empty(), "a failed command is no longer running");
+    }
+
+    #[test]
+    fn task_updates_and_complete_rosters_settle_background_state() {
+        let engine = ClaudeEngine::new();
+        let parse = |value: Value| {
+            let mut out = Vec::new();
+            engine.parse_line(&value.to_string(), &mut out);
+            out
+        };
+
+        let started = parse(serde_json::json!({
+            "type": "system", "subtype": "task_started", "task_id": "bg-1",
+            "description": "long-running command"
+        }));
+        assert!(matches!(started.as_slice(), [EngineEvent::ClaudeTask { status, .. }] if status == "running"));
+
+        let paused = parse(serde_json::json!({
+            "type": "system", "subtype": "task_updated", "task_id": "bg-1",
+            "patch": { "status": "paused" }
+        }));
+        assert!(matches!(paused.as_slice(), [EngineEvent::ClaudeTask { status, .. }] if status == "paused"));
+
+        let absent_from_roster = parse(serde_json::json!({
+            "type": "system", "subtype": "background_tasks_changed", "tasks": []
+        }));
+        assert!(matches!(
+            absent_from_roster.as_slice(),
+            [EngineEvent::BackgroundTasks { pending: 0 }]
+        ), "a paused task is already non-running and is not resurrected as stopped: {absent_from_roster:?}");
+
+        parse(serde_json::json!({
+            "type": "system", "subtype": "task_started", "task_id": "bg-2"
+        }));
+        let ended = parse(serde_json::json!({
+            "type": "system", "subtype": "background_tasks_changed", "tasks": []
+        }));
+        assert!(matches!(
+            ended.as_slice(),
+            [EngineEvent::BackgroundTasks { pending: 0 }, EngineEvent::ClaudeTask { id, status, .. }]
+                if id == "bg-2" && status == "stopped"
+        ), "an omitted running task must settle: {ended:?}");
+    }
+
+    #[test]
+    fn failed_foreground_tool_result_carries_failure_into_timeline_row() {
+        let engine = ClaudeEngine::new();
+        let start = serde_json::json!({ "type": "stream_event", "event": {
+            "type": "content_block_start", "index": 0,
+            "content_block": { "type": "tool_use", "id": "toolu_fail", "name": "Bash", "input": {} }
+        }});
+        let mut out = Vec::new();
+        engine.parse_line(&start.to_string(), &mut out);
+        let failed_result = serde_json::json!({ "type": "user", "message": { "role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": "toolu_fail", "is_error": true,
+            "content": "Exit code 2\\ncommand failed"
+        }] }});
+        let mut out = Vec::new();
+        engine.parse_line(&failed_result.to_string(), &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [EngineEvent::Message { patch: true, tool_call_id: Some(id), result: Some(result), .. }]
+                if id == "toolu_fail" && result["isError"] == true && result["aggregatedOutput"].as_str().unwrap().contains("Exit code 2")
+        ), "failed command result must reach the corresponding tool row: {out:?}");
+
+        let success = serde_json::json!({ "type": "result", "subtype": "success", "is_error": false });
+        let mut out = Vec::new();
+        engine.parse_line(&success.to_string(), &mut out);
+        assert!(out.iter().any(|event| matches!(event, EngineEvent::Done { .. })));
     }
 
     #[test]

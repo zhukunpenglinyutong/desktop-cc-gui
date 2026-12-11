@@ -10,6 +10,8 @@ import { phaseTitle } from "./swimlane-node";
 const segmentColors: Record<SwimlaneStatus, string> = {
   complete: "bg-button-ghost-foreground/65",
   active: "bg-button-ghost-foreground/30",
+  paused: "bg-background-tertiary-hover",
+  stopped: "bg-background-tertiary-hover",
   pending: "bg-background-tertiary-hover",
   failed: "bg-background-tertiary-error",
   blocked: "bg-background-tertiary-hover",

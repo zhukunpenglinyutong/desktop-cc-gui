@@ -119,7 +119,7 @@ describe("a CLI turn that follows a background task", () => {
     expect(session.streaming).toBe(false);
     expect(useChatStore.getState().streamingByKey[KEY]).toBeFalsy();
     expect(deriveBackgroundTasks(session.messages, false)[0]).toMatchObject({
-      nativeTaskId: "bg-1", state: "complete",
+      nativeTaskId: "bg-1", state: "stopped",
     });
   });
 

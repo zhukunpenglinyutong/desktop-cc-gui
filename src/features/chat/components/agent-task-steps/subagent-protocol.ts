@@ -228,24 +228,29 @@ export function agentState(status: unknown): AgentTaskStepState | undefined {
     case "queued":
     case "running":
       return "active";
+    case "paused":
+      return "paused";
     case "aborted":
     case "canceled":
     case "cancelled":
+    case "killed":
+    case "stopped":
+      return "stopped";
     case "complete":
     case "completed":
     case "done":
+      return "complete";
     case "error":
     case "errored":
     case "failed":
-    case "finished":
-    case "idle":
-    case "killed":
-    case "parked":
-    case "stopped":
-    case "succeeded":
-    case "success":
     case "timed_out":
     case "timeout":
+      return "failed";
+    case "finished":
+    case "idle":
+    case "parked":
+    case "succeeded":
+    case "success":
       return "complete";
     default:
       return undefined;
@@ -309,8 +314,14 @@ export function reportedActivity(value: unknown): AgentTaskStep["activity"] {
     const report = { ...step, ...recordOf(result) };
     const { output, stderr } = commandOutput(report);
     const stdout = output ?? (command ? argText(result) : undefined);
-    const state = resultIndicatesFailure(report, command) ? "failed"
-      : agentState(report.status) ?? (result != null || stdout || stderr ? "complete" : undefined);
+    const failed = resultIndicatesFailure(report, command);
+    const reportedState = agentState(report.status);
+    const ripgrepNoMatch = !failed && reportedState === "failed" && command !== undefined &&
+      RIPGREP.test(commandHead(command).name) &&
+      (report.exitCode === 1 || report.exit_code === 1);
+    const state = failed ? "failed"
+      : ripgrepNoMatch ? "complete"
+        : reportedState ?? (result != null || stdout || stderr ? "complete" : undefined);
     return [{
       label: label ?? tool, status, tool, command, args, stdout, stderr, state,
       result: stdout || stderr ? undefined : result,

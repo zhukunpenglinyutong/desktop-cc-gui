@@ -2158,6 +2158,8 @@ export const en: Messages = {
     detailArgs: "Arguments",
     status: {
       active: "In progress",
+      paused: "Paused",
+      stopped: "Stopped",
       complete: "Complete",
       pending: "Pending",
       failed: "Failed",

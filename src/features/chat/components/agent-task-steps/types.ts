@@ -1,4 +1,4 @@
-export type AgentTaskStepState = "active" | "complete" | "failed";
+export type AgentTaskStepState = "active" | "paused" | "stopped" | "complete" | "failed";
 
 export interface AgentActivityStep {
   label: string;
@@ -49,7 +49,7 @@ export type SubagentRef = {
   detail?: string;
 };
 
-export type BackgroundTaskState = "active" | "complete" | "failed";
+export type BackgroundTaskState = "active" | "paused" | "stopped" | "complete" | "failed";
 
 export interface BackgroundTaskItem {
   key: string;
@@ -71,7 +71,7 @@ export interface BackgroundTaskItem {
 }
 
 export type MainFlowStepKind = "read" | "edit" | "exec" | "dispatch" | "tool";
-export type MainFlowStepState = "active" | "complete" | "failed";
+export type MainFlowStepState = "active" | "paused" | "stopped" | "complete" | "failed";
 export type CommandTaskLabel = "readFiles" | "searchCode" | "editCode" | "runTests" | "buildCheck" | "queryStatus" | "runCommand";
 export type MainFlowStepLabel = CommandTaskLabel | "callTool" | "dispatchAgents";
 

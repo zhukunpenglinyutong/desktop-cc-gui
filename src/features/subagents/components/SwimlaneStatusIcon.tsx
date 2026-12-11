@@ -3,7 +3,7 @@ import CircleAlert from "lucide-react/dist/esm/icons/circle-alert";
 import CircleCheck from "lucide-react/dist/esm/icons/circle-check";
 import LoaderCircle from "lucide-react/dist/esm/icons/loader-circle";
 
-export type SwimlaneStatus = "active" | "complete" | "pending" | "failed" | "blocked";
+export type SwimlaneStatus = "active" | "paused" | "stopped" | "complete" | "pending" | "failed" | "blocked";
 
 export function SwimlaneStatusIcon({ state }: { state: SwimlaneStatus }) {
   if (state === "active") {
@@ -11,6 +11,9 @@ export function SwimlaneStatusIcon({ state }: { state: SwimlaneStatus }) {
   }
   if (state === "complete") {
     return <CircleCheck className="size-3.5 shrink-0 text-notification-success-foreground" aria-hidden />;
+  }
+  if (state === "paused" || state === "stopped") {
+    return <Circle className="size-3.5 shrink-0 text-foreground-icon-tertiary" aria-hidden />;
   }
   if (state === "failed" || state === "blocked") {
     return <CircleAlert className={state === "failed"

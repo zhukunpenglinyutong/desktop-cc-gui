@@ -2089,6 +2089,8 @@ export const zh = {
     detailArgs: "参数",
     status: {
       active: "进行中",
+      paused: "已暂停",
+      stopped: "已停止",
       complete: "已完成",
       pending: "待处理",
       failed: "失败",

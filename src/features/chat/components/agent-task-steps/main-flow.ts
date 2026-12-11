@@ -117,7 +117,11 @@ export function deriveMainFlowSteps(
     const command = classification.kind === "dispatch"
       ? undefined
       : classification.command ?? commandArgument(row.args) ?? row.text.split("·")[0].trim();
-    const state = resultIndicatesFailure(row.result, command) ? "failed" : complete ? "complete" : "active";
+    const state = resultIndicatesFailure(row.result, command)
+      ? "failed"
+      : reported === "paused" || reported === "stopped"
+        ? reported
+        : complete ? "complete" : "active";
     const { output, stderr } = dispatch ? {} : commandOutput(row.result);
     const result = output ?? (!dispatch && row.result != null && typeof row.result === "object"
       ? JSON.stringify(row.result, null, 2) : undefined);

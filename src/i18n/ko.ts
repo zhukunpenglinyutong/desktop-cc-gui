@@ -2029,6 +2029,8 @@ export const ko: Messages = {
     detailArgs: "인수",
     status: {
       active: "진행 중",
+      paused: "일시 중지",
+      stopped: "중지됨",
       complete: "완료",
       pending: "대기 중",
       failed: "실패",

@@ -20,6 +20,32 @@ function claudeTask(seq: number, task: Record<string, unknown>): Message {
 }
 
 describe("native Claude task reports", () => {
+  it("keeps paused and stopped tasks out of successful completion counts", () => {
+    const messages = [
+      { ...tool(1, "Bash", { command: "sleep 120", run_in_background: true }), toolCallId: "call-paused" },
+      { ...tool(2, "Bash", { command: "sleep 180", run_in_background: true }), toolCallId: "call-stopped" },
+      { ...tool(3, "Bash", { command: "exit 2", run_in_background: true }), toolCallId: "call-failed" },
+      claudeTask(4, { id: "paused", tool_use_id: "call-paused", status: "paused" }),
+      claudeTask(5, { id: "stopped", tool_use_id: "call-stopped", status: "stopped" }),
+      claudeTask(6, { id: "failed", tool_use_id: "call-failed", status: "failed" }),
+    ];
+    const graph = deriveSessionRunGraph(messages, [], false, "claude");
+    expect(graph.backgroundTasks.map(({ state }) => state)).toEqual(["paused", "stopped", "failed"]);
+    expect(graph.completedCount).toBe(0);
+    expect(graph.activeCount).toBe(0);
+  });
+
+  it("keeps a failed foreground command failed after a successful assistant reply", () => {
+    const failed = { isError: true, aggregatedOutput: "Exit code 2\\ncommand failed" };
+    const messages = [
+      { ...tool(1, "Bash", { command: "npm test" }, failed), toolCallId: "call-failed-command" },
+      { seq: 2, role: "assistant", text: "The command failed, but I completed the response.", ts: null },
+    ];
+    const graph = deriveSessionRunGraph(messages, [], false, "claude");
+    expect(graph.mainSteps).toMatchObject([{ state: "failed", result: failed.aggregatedOutput }]);
+    expect(graph.completedCount).toBe(0);
+  });
+
   it("keeps background commands live between turns and settles only the task reported stopped", () => {
     const messages = [
       { ...tool(1, "Bash", { command: "sleep 120", run_in_background: true }), toolCallId: "call-first" },
@@ -30,7 +56,7 @@ describe("native Claude task reports", () => {
     expect(deriveSessionRunGraph(messages, [], false, "claude").activeCount).toBe(2);
     const graph = deriveSessionRunGraph([...messages, claudeTask(5, { id: "first", status: "stopped" })], [], false, "claude");
     expect(graph.backgroundTasks).toMatchObject([
-      { nativeTaskId: "first", state: "complete", endedAtMs: 5000 },
+      { nativeTaskId: "first", state: "stopped", endedAtMs: 5000 },
       { nativeTaskId: "second", state: "active", endedAtMs: undefined },
     ]);
     expect(graph.activeCount).toBe(1);
@@ -87,12 +113,13 @@ describe("engine status words", () => {
    *  table misses leaves the strip running until the retry budget expires,
    *  which is the bug the hidden-delivery fold exists to fix. */
   it("settles every terminal word an engine reports", () => {
-    const terminal = [
-      "completed", "complete", "succeeded", "success", "done", "finished",
-      "failed", "error", "errored", "aborted", "cancelled", "canceled",
-      "killed", "timed_out", "timeout", "stopped", "idle", "parked",
-    ];
-    for (const word of terminal) expect(agentState(word)).toBe("complete");
+    const successful = ["completed", "complete", "succeeded", "success", "done", "finished", "idle", "parked"];
+    const failed = ["failed", "error", "errored", "timed_out", "timeout"];
+    const stopped = ["aborted", "cancelled", "canceled", "killed", "stopped"];
+    for (const word of successful) expect(agentState(word)).toBe("complete");
+    for (const word of failed) expect(agentState(word)).toBe("failed");
+    for (const word of stopped) expect(agentState(word)).toBe("stopped");
+    expect(agentState("paused")).toBe("paused");
   });
 
   it("treats only progress words as running and leaves the rest unknown", () => {
@@ -402,6 +429,7 @@ describe("subagent counting", () => {
   it.each(["completed", "failed", "cancelled", "aborted"])(
     "settles a renamed dispatch from a hidden %s delivery without a hub wait",
     (status) => {
+      const expectedState = status === "failed" ? "failed" : status === "completed" ? "complete" : "stopped";
       const dispatch = tool(2, "task · Dispatching worker", {
         tasks: [{
           name: "Worker",
@@ -432,7 +460,7 @@ describe("subagent counting", () => {
         key: "2:dispatch:0",
         label: "Review the relay",
         sourceSeq: 2,
-        state: "complete",
+        state: expectedState,
         subagentType: "reviewer",
         detail: "# Target\nReview relay.rs.",
       }]);
@@ -504,8 +532,8 @@ describe("subagent counting", () => {
       ({ label, state, subagentType, detail }) => ({ label, state, subagentType, detail }),
     )).toEqual([
       { label: "Root.Worker", state: "active", subagentType: "scout", detail: "Map sources." },
-      { label: "Root.Worker-2", state: "complete", subagentType: "reviewer", detail: "Review sources." },
-      { label: "Root.Worker-2-2", state: "complete", subagentType: "task", detail: "Fix sources." },
+      { label: "Root.Worker-2", state: "failed", subagentType: "reviewer", detail: "Review sources." },
+      { label: "Root.Worker-2-2", state: "stopped", subagentType: "task", detail: "Fix sources." },
     ]);
   });
 
@@ -1071,6 +1099,13 @@ it("keeps a failed read in the aggregate after the next search finds no matches"
   ], false));
   expect(phase).toMatchObject({ label: "researchCode", state: "failed" });
   expect(phase.steps.map((step) => step.state)).toEqual(["failed", "complete"]);
+});
+
+it.each(["paused", "stopped"] as const)("does not show a %s phase as successful completion", (status) => {
+  const [phase] = groupMainPhases(deriveMainFlowSteps([
+    tool(1, "Bash", { command: "long-running command" }, { status }),
+  ], false));
+  expect(phase.state).toBe(status);
 });
 
 it.each([
