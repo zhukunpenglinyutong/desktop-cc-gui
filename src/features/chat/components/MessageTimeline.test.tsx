@@ -380,8 +380,8 @@ describe("user bubble copy affordance", () => {
   });
 });
 
-/** design §4.3.1：**助手回复**的操作区里复制常驻、分叉悬停 / 获焦才显形，
- *  元信息也走 hover；分支图标用 GitFork 而不是 GitBranch（状态栏 git 切换器
+/** design §4.3.1：**助手回复**的操作区里复制与元信息常驻、分叉悬停 / 获焦才显形；
+ *  分支图标用 GitFork 而不是 GitBranch（状态栏 git 切换器
  *  已占用后者）。用户气泡不常驻、也没有分叉入口（见 user bubble copy affordance）。 */
 describe("assistant message actions", () => {
   let container: HTMLDivElement;
@@ -500,6 +500,24 @@ describe("assistant message actions", () => {
     // 未定稿的行仍给操作入口（按钮常驻），但不给元信息（时间/用量/模型）。
     expect(container.querySelector(".message-copy-btn")).not.toBeNull();
     expect(container.textContent ?? "").not.toContain("·");
+  });
+
+  it("keeps the meta readout visible without hover on a settled reply", async () => {
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={{ ...reply, ts: "2026-10-21T12:00:00.000Z", model: "gemini-4-neon", effort: "high" }}
+          workspacePath="/ws"
+          turnFinal
+          forkAnchor={null}
+        />,
+      );
+    });
+    const meta = Array.from(container.querySelectorAll("span")).find((s) =>
+      (s.textContent ?? "").includes("gemini-4-neon"),
+    );
+    expect(meta).toBeDefined();
+    expect(meta!.className).not.toContain("opacity-0");
   });
 });
 

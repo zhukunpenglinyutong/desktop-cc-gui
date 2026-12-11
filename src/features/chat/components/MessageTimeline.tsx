@@ -328,7 +328,7 @@ function formatUsage(usage: unknown): string | null {
   return parts.join(" ");
 }
 
-/** Passive per-message facts, revealed on message hover: time · duration · token usage · model · effort. */
+/** Passive per-message facts, always shown under a settled reply: time · duration · token usage · model · effort. */
 function MessageMeta({ message }: { message: Message }) {
   const { t } = useTranslation();
   const effortText = useMemo(() => {
@@ -360,7 +360,7 @@ function MessageMeta({ message }: { message: Message }) {
   const check = message.responseCheck ?? null;
   if (parts.length === 0 && !check) return null;
   return (
-    <span className="text-caption-1-regular tabular-nums text-text-tertiary opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+    <span className="text-caption-1-regular tabular-nums text-text-tertiary">
       {parts.join(" · ")}
       {/* Recorded at settle: the response check outlives the tail indicator. */}
       {check && (
@@ -373,7 +373,7 @@ function MessageMeta({ message }: { message: Message }) {
 }
 
 /** 消息操作按钮的共用外观。复制常驻；分叉只在该轮最后一个分段、悬停或获焦时
- *  显形（design §4.3.1）。元信息也走 hover。`focus-visible` 是可达性要求（ui-ux-spec §3：按钮类
+ *  显形（design §4.3.1）。元信息常驻。`focus-visible` 是可达性要求（ui-ux-spec §3：按钮类
  *  控件的焦点环只走 focus-visible）——分叉靠 hover 显形，`focus-visible` 让它
  *  在键盘 Tab 到时同样可见，不能只有悬停一条路。
  *  `aria-disabled` 的视觉与 `disabled` 同款：解释性禁用走前者（原生 disabled
@@ -719,7 +719,7 @@ export const MessageRow = memo(function MessageRow({
   return (
     <div className="group flex flex-col text-left">
       <Markdown text={text} workspacePath={workspacePath} streaming={message.live} />
-      {/* 复制常驻、分叉悬停显形（design §4.3.1）。分叉入口由 `TimelineRowView`
+      {/* 复制与元信息常驻、分叉悬停显形（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">
         <MessageActions
