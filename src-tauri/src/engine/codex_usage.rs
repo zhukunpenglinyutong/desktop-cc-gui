@@ -135,6 +135,9 @@ pub(crate) fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
     // separator before it, prevents a truncated id from matching another
     // rollout whose filename merely ends with the same characters.
     uuid::Uuid::parse_str(thread_id).ok()?;
+    if let Some(path) = state_db_rollout_path(home, thread_id) {
+        return Some(path);
+    }
     let suffix = format!("-{thread_id}.jsonl");
     for root in [home.join("sessions"), home.join("archived_sessions")] {
         let mut stack = vec![root];
@@ -153,6 +156,49 @@ pub(crate) fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
                 {
                     return Some(path);
                 }
+            }
+        }
+    }
+    None
+}
+
+/// Codex's state DB stores the selected rollout path. This is authoritative
+/// after `thread/revert`, which keeps the thread id stable but switches to a
+/// new immutable `..._<rollout_id>.jsonl` file.
+fn state_db_rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
+    let mut databases = std::fs::read_dir(home)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let version = name
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse::<u64>()
+                .ok()?;
+            Some((version, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    databases.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    for (_, path) in databases {
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            continue;
+        };
+        let selected: Option<String> = conn
+            .query_row(
+                "SELECT rollout_path FROM threads WHERE id=?1 LIMIT 1",
+                rusqlite::params![thread_id],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(selected) = selected.filter(|path| !path.trim().is_empty()) {
+            let selected = PathBuf::from(selected);
+            if selected.is_file() {
+                return Some(selected);
             }
         }
     }
@@ -338,5 +384,47 @@ mod tests {
         assert_eq!(rollout_path(&dir, &thread[..8]), None);
         assert_eq!(rollout_path(&dir, "missing"), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reverted_thread_uses_the_state_db_selected_rollout() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let mut homes = Vec::new();
+        let mut selected = Vec::new();
+        for tag in ["home-a", "home-b"] {
+            let home = scratch(tag);
+            let day = home.join("sessions/2026/01/02");
+            std::fs::create_dir_all(&day).unwrap();
+            std::fs::write(
+                day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl")),
+                "{}\n",
+            )
+            .unwrap();
+            let reverted = day.join(format!(
+                "rollout-2026-01-02T03-05-00-{thread}_01a20d5d-9999-7000-8000-000000000001.jsonl"
+            ));
+            std::fs::write(&reverted, "{}\n").unwrap();
+            {
+                let conn = rusqlite::Connection::open(home.join("state_7.sqlite")).unwrap();
+                conn.execute(
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                    rusqlite::params![thread, reverted.to_string_lossy()],
+                )
+                .unwrap();
+            }
+            selected.push(reverted);
+            homes.push(home);
+        }
+        for (home, expected) in homes.iter().zip(&selected) {
+            assert_eq!(rollout_path(home, thread).as_ref(), Some(expected));
+        }
+        for home in homes {
+            std::fs::remove_dir_all(home).ok();
+        }
     }
 }

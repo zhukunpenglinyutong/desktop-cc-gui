@@ -1327,20 +1327,6 @@ async fn send_reserved(
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
-    // Only touch the rollout after launch validation has accepted this send:
-    // a disabled engine, WSL run, or filtered/unknown session id must leave
-    // Codex history untouched.
-    if let Some(session_id) = rollout_budget_session(
-        &engine,
-        wsl_tp.is_none(),
-        launch.req.session_id.as_deref(),
-    ) {
-        let session_id = session_id.to_string();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            crate::history::codex_image_budget::limit_rollout_blocking(Some(&session_id));
-        })
-        .await;
-    }
     if wsl_tp.is_none() && matches!(engine.as_str(), "pi" | "omp") {
         // 只向登录 shell 查询当前引擎配置中的变量：PI 用 $VAR，OMP 用裸名字。
         // 只注入这次子进程；WSL 不带本机 env，跳过。
@@ -1414,6 +1400,7 @@ async fn send_reserved(
         if engine == "codex" && !codex_read_only::requested(&launch.req) {
             codex_provider_env::apply(&mut launch.built.command).await;
         }
+        limit_codex_rollout_if_needed(&engine, false, &launch.built.command, &launch.req).await;
         return send_host_stream(
             state,
             sink,
@@ -1472,6 +1459,7 @@ async fn send_reserved(
         // "exit code: 1" banner. Fail fast with an actionable message.
         codex::check_exec_support(&launch.bin, launch.req.session_id.is_some()).await?;
         codex_provider_env::apply(&mut command).await;
+        limit_codex_rollout_if_needed(&engine, false, &command, &launch.req).await;
     }
     command
         .stdin(
@@ -1704,6 +1692,37 @@ fn rollout_budget_session<'a>(
         .then_some(session_id)
         .flatten()
         .filter(|id| !id.trim().is_empty())
+}
+
+async fn limit_codex_rollout_if_needed(
+    engine: &str,
+    wsl: bool,
+    command: &Command,
+    req: &SendRequest,
+) {
+    let Some(session_id) = rollout_budget_session(engine, !wsl, req.session_id.as_deref()) else {
+        return;
+    };
+    let home = codex_home_for_command(command);
+    let reserved = crate::history::codex_image_budget::current_attachment_chars(
+        &req.images,
+        &req.workspace,
+    );
+    crate::history::codex_image_budget::limit_rollout(&home, Some(session_id), reserved).await;
+}
+
+fn codex_home_for_command(command: &Command) -> PathBuf {
+    command
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| {
+            key.to_string_lossy()
+                .eq_ignore_ascii_case("CODEX_HOME")
+                .then(|| value.map(PathBuf::from))
+                .flatten()
+        })
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(codex_home)
 }
 
 /// Virtual run path for engines that drive their own transport
@@ -3331,6 +3350,14 @@ mod retry_lifecycle_tests {
         assert_eq!(rollout_budget_session("claude", true, Some(id)), None);
         assert_eq!(rollout_budget_session("codex", true, None), None);
         assert_eq!(rollout_budget_session("codex", true, Some("  ")), None);
+    }
+
+    #[test]
+    fn rollout_budget_uses_the_launches_codex_home() {
+        let home = PathBuf::from("E:/tmp/channel-codex-home");
+        let mut command = Command::new("codex");
+        command.env("CODEX_HOME", &home);
+        assert_eq!(codex_home_for_command(&command), home);
     }
 
     /// Done with a background task pending settles the turn but parks the run

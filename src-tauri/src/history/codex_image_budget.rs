@@ -35,6 +35,7 @@ const RETAINED_IMAGE_COUNT: usize = 6;
 const STALE_MAX_EDGE: u32 = 896;
 const STALE_JPEG_QUALITY: u8 = 80;
 const STALE_JPEG_TARGET_BYTES: usize = 256 * 1024;
+const SMALL_JPEG_RECOMPRESS_FLOOR: usize = 128 * 1024;
 const MAX_PENDING_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,13 +89,16 @@ const DEFAULT_BUDGET: ImageBudget = ImageBudget {
 /// the request budget. This is an optimization before a resume, never a
 /// prerequisite: a rollout we cannot rewrite must still be sent, because the
 /// provider may be fine with it and failing here would block the session.
-pub(crate) async fn limit_rollout(session_id: Option<&str>) {
+pub(crate) async fn limit_rollout(home: &Path, session_id: Option<&str>, reserved_chars: usize) {
     let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) else {
         return;
     };
+    let home = home.to_path_buf();
     let session_id = session_id.to_string();
-    match tauri::async_runtime::spawn_blocking(move || limit_rollout_blocking(Some(&session_id)))
-        .await
+    match tauri::async_runtime::spawn_blocking(move || {
+        limit_rollout_blocking(&home, Some(&session_id), reserved_chars)
+    })
+    .await
     {
         Ok(()) => {}
         Err(error) => eprintln!("[codex-image-budget] background task failed: {error}"),
@@ -102,18 +106,21 @@ pub(crate) async fn limit_rollout(session_id: Option<&str>) {
 }
 
 /// Best-effort variant for callers already running inside a blocking worker.
-pub(crate) fn limit_rollout_blocking(session_id: Option<&str>) {
-    if let Err(error) = try_limit_rollout(session_id) {
+pub(crate) fn limit_rollout_blocking(home: &Path, session_id: Option<&str>, reserved_chars: usize) {
+    if let Err(error) = try_limit_rollout(home, session_id, reserved_chars) {
         eprintln!("[codex-image-budget] skipped: {error}");
     }
 }
 
-fn try_limit_rollout(session_id: Option<&str>) -> Result<(), String> {
+fn try_limit_rollout(
+    home: &Path,
+    session_id: Option<&str>,
+    reserved_chars: usize,
+) -> Result<(), String> {
     let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) else {
         return Ok(());
     };
-    let home = crate::engine::codex_home();
-    let Some(path) = crate::engine::codex_usage::rollout_path(&home, session_id) else {
+    let Some(path) = crate::engine::codex_usage::rollout_path(home, session_id) else {
         return Ok(());
     };
     let before = std::fs::metadata(&path)
@@ -122,11 +129,19 @@ fn try_limit_rollout(session_id: Option<&str>) -> Result<(), String> {
     if before.is_some_and(|stamp| already_scanned(&path, stamp)) {
         return Ok(());
     }
-    shrink_file(&path, DEFAULT_BUDGET)?;
+    shrink_rollout(home, &path, DEFAULT_BUDGET, reserved_chars)?;
     if let Ok(metadata) = std::fs::metadata(&path) {
         remember_scan(&path, &metadata);
     }
     Ok(())
+}
+
+pub(crate) fn current_attachment_chars(images: &[String], workspace: &Path) -> usize {
+    images
+        .iter()
+        .filter_map(|raw| crate::engine::images::load_image(raw, workspace).ok())
+        .map(|(mime, base64)| "data:".len() + mime.len() + ";base64,".len() + base64.len())
+        .sum()
 }
 
 fn visit_image_urls(value: &mut Value, visit: &mut impl FnMut(&mut String)) -> usize {
@@ -169,13 +184,19 @@ struct RolloutScan {
     sizes: Vec<usize>,
 }
 
+#[cfg(test)]
 fn scan_rollout(path: &Path) -> Result<RolloutScan, String> {
+    scan_rollout_to(path, None)
+}
+
+fn scan_rollout_to(path: &Path, limit: Option<u64>) -> Result<RolloutScan, String> {
     let file = File::open(path)
         .map_err(|error| format!("open Codex rollout {}: {error}", path.display()))?;
-    let len = file
+    let file_len = file
         .metadata()
         .map_err(|error| format!("stat Codex rollout {}: {error}", path.display()))?
         .len();
+    let len = limit.unwrap_or(file_len).min(file_len);
     let mut reader = BufReader::new(
         file.try_clone()
             .map_err(|error| format!("clone Codex rollout reader: {error}"))?,
@@ -220,6 +241,97 @@ fn scan_rollout(path: &Path) -> Result<RolloutScan, String> {
         snapshot_len: len,
         active_start,
         sizes,
+    })
+}
+
+#[derive(Clone)]
+struct ReplaySegment {
+    path: PathBuf,
+    limit: Option<u64>,
+}
+
+/// Codex's revert keeps the thread id but creates a new rollout whose
+/// `history_base` points at the immutable prefix it replays. Walk that chain so
+/// the compressor sees exactly the history the resumed thread will send.
+fn replay_segments(home: &Path, selected: &Path) -> Vec<ReplaySegment> {
+    let mut chain = Vec::new();
+    let mut current = selected.to_path_buf();
+    let mut limit = None;
+    let mut seen = HashSet::new();
+    loop {
+        chain.push(ReplaySegment {
+            path: current.clone(),
+            limit,
+        });
+        if !seen.insert(current.clone()) {
+            break;
+        }
+        let Some((base_id, end_byte_offset)) = history_base(&current) else {
+            break;
+        };
+        let Some(base) = find_rollout_by_id(home, &base_id) else {
+            break;
+        };
+        current = base;
+        limit = Some(end_byte_offset);
+    }
+    chain.reverse();
+    chain
+}
+
+fn history_base(path: &Path) -> Option<(String, u64)> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line).ok()?;
+    let value = serde_json::from_slice::<Value>(&line).ok()?;
+    let base = value.pointer("/payload/history_base")?;
+    Some((
+        base.get("thread_id")?.as_str()?.to_string(),
+        base.get("end_byte_offset")?.as_u64()?,
+    ))
+}
+
+fn find_rollout_by_id(home: &Path, rollout_id: &str) -> Option<PathBuf> {
+    let suffixes = [
+        format!("-{rollout_id}.jsonl"),
+        format!("_{rollout_id}.jsonl"),
+    ];
+    for root in [home.join("sessions"), home.join("archived_sessions")] {
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() && !file_type.is_symlink() {
+                    stack.push(entry.path());
+                } else if file_type.is_file() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with("rollout-")
+                        && suffixes.iter().any(|suffix| name.ends_with(suffix))
+                    {
+                        return Some(entry.path());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn codex_home_for_rollout(path: &Path) -> Option<PathBuf> {
+    path.ancestors().skip(1).find_map(|ancestor| {
+        matches!(
+            ancestor.file_name().and_then(|name| name.to_str()),
+            Some("sessions" | "archived_sessions")
+        )
+        .then(|| ancestor.parent().map(Path::to_path_buf))
+        .flatten()
     })
 }
 
@@ -269,7 +381,16 @@ fn encode_jpeg(image: &image::DynamicImage, edge: u32, quality: u8) -> Option<Ve
     (!bytes.is_empty()).then_some(bytes)
 }
 
+#[cfg(test)]
 fn compress_data_url(raw: &str, budget: ImageBudget) -> Option<String> {
+    compress_data_url_mode(raw, budget, false)
+}
+
+fn compress_data_url_mode(
+    raw: &str,
+    budget: ImageBudget,
+    force_small_jpeg: bool,
+) -> Option<String> {
     let rest = raw.strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(',')?;
     let mut parts = meta.split(';');
@@ -285,11 +406,11 @@ fn compress_data_url(raw: &str, budget: ImageBudget) -> Option<String> {
     let image = image::load_from_memory(&decoded).ok()?;
     // Already one of our bounded JPEGs: re-encoding it can only lose quality
     // and may even grow the file. Leave it byte-for-byte alone.
-    if mime.eq_ignore_ascii_case("image/jpeg")
+    let already_bounded = mime.eq_ignore_ascii_case("image/jpeg")
         && image.width() <= budget.max_edge
         && image.height() <= budget.max_edge
-        && decoded.len() <= STALE_JPEG_TARGET_BYTES
-    {
+        && decoded.len() <= STALE_JPEG_TARGET_BYTES;
+    if already_bounded && !(force_small_jpeg && decoded.len() > SMALL_JPEG_RECOMPRESS_FLOOR) {
         return None;
     }
     let mut best = encode_jpeg(&image, budget.max_edge, budget.quality)?;
@@ -335,11 +456,6 @@ struct LineChange {
     replacement: Vec<u8>,
 }
 
-struct OriginalImage {
-    line: u64,
-    url: String,
-}
-
 struct RewriteOutcome {
     compressed: usize,
     backup_path: Option<PathBuf>,
@@ -360,35 +476,55 @@ impl OriginalBackupWriter {
         }
     }
 
-    fn append(&mut self, originals: &[OriginalImage]) -> Result<(), String> {
-        if originals.is_empty() {
-            return Ok(());
-        }
+    fn ensure_file(&mut self) -> Result<&mut File, String> {
         if self.file.is_none() {
             let path = originals_backup_path(&self.source)?;
             let file = super::edit::create_private_backup_file(&path)?;
             self.file = Some(file);
             self.path = Some(path);
         }
-        let file = self
-            .file
+        self.file
             .as_mut()
-            .ok_or_else(|| "image backup file is unavailable".to_string())?;
-        for original in originals {
-            serde_json::to_writer(
-                &mut *file,
-                &serde_json::json!({
-                    "source": self.source.file_name().map(|name| name.to_string_lossy()).unwrap_or_default(),
-                    "line": original.line,
-                    "url": original.url,
-                }),
-            )
-            .map_err(|error| format!("encode image original backup: {error}"))?;
-            file.write_all(b"\n")
-                .map_err(|error| format!("write image original backup: {error}"))?;
-        }
+            .ok_or_else(|| "image backup file is unavailable".to_string())
+    }
+
+    fn write_one(&mut self, line: u64, url: &str) -> Result<(), String> {
+        let source = self
+            .source
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default()
+            .into_owned();
+        let file = self.ensure_file()?;
+        serde_json::to_writer(
+            &mut *file,
+            &serde_json::json!({ "source": source, "line": line, "url": url }),
+        )
+        .map_err(|error| format!("encode image original backup: {error}"))?;
+        file.write_all(b"\n")
+            .map_err(|error| format!("write image original backup: {error}"))
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
         file.sync_all()
-            .map_err(|error| format!("flush image original backup: {error}"))
+            .map_err(|error| format!("flush image original backup: {error}"))?;
+        #[cfg(unix)]
+        if let Some(parent) = self.path.as_deref().and_then(Path::parent) {
+            File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| format!("flush image backup directory: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn discard(&mut self) {
+        self.file = None;
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn path(&self) -> Option<&Path> {
@@ -411,28 +547,21 @@ fn flush_rewrite_batch(
     path: &Path,
     writer: &mut OriginalBackupWriter,
     modifications: &mut Vec<LineChange>,
-    originals: &mut Vec<OriginalImage>,
+    pending_compressed: &mut usize,
     compressed: &mut usize,
 ) -> Result<(), String> {
     if modifications.is_empty() {
         return Ok(());
     }
-    writer.append(originals)?;
+    writer.sync()?;
     apply_line_changes(path, modifications)?;
-    *compressed = compressed.saturating_add(originals.len());
+    *compressed = compressed.saturating_add(*pending_compressed);
+    *pending_compressed = 0;
     modifications.clear();
-    originals.clear();
     Ok(())
 }
 
-fn rewrite_pass(
-    path: &Path,
-    scan: &RolloutScan,
-    budget: ImageBudget,
-) -> Result<Option<RewriteOutcome>, String> {
-    rewrite_pass_with_limit(path, scan, budget, MAX_PENDING_REWRITE_BYTES)
-}
-
+#[cfg(test)]
 fn rewrite_pass_with_limit(
     path: &Path,
     scan: &RolloutScan,
@@ -449,7 +578,32 @@ fn rewrite_pass_with_limit(
         return Ok(None);
     }
     let target_savings = before_chars.saturating_sub(budget.max_chars);
+    let mut saved_chars = 0usize;
+    rewrite_pass_window(
+        path,
+        scan,
+        budget,
+        pending_limit,
+        0,
+        compress_before,
+        &mut saved_chars,
+        target_savings,
+        false,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn rewrite_pass_window(
+    path: &Path,
+    scan: &RolloutScan,
+    budget: ImageBudget,
+    pending_limit: usize,
+    image_start: usize,
+    compress_before: usize,
+    saved_chars: &mut usize,
+    target_savings: usize,
+    force_small_jpeg: bool,
+) -> Result<Option<RewriteOutcome>, String> {
     let file = File::open(path)
         .map_err(|error| format!("open Codex rollout {}: {error}", path.display()))?;
     let mut reader = BufReader::new(
@@ -458,11 +612,10 @@ fn rewrite_pass_with_limit(
     );
     let mut offset = 0u64;
     let mut line_number = 0u64;
-    let mut image_index = 0usize;
-    let mut saved_chars = 0usize;
+    let mut image_index = image_start;
     let mut compressed = 0usize;
+    let mut pending_compressed = 0usize;
     let mut modifications = Vec::new();
-    let mut originals = Vec::new();
     let mut pending_bytes = 0usize;
     let mut writer = OriginalBackupWriter::new(path);
     let mut line = Vec::new();
@@ -493,8 +646,9 @@ fn rewrite_pass_with_limit(
             // it byte-for-byte and shrink the lines that are still readable.
             continue;
         };
-        let mut line_originals = Vec::new();
         let mut line_saved = 0usize;
+        let mut line_compressed = 0usize;
+        let mut backup_error = None;
         visit_image_urls(&mut value, &mut |url| {
             let current = image_index;
             image_index += 1;
@@ -503,53 +657,54 @@ fn rewrite_pass_with_limit(
             {
                 return;
             }
-            let Some(smaller) = compress_data_url(url, budget) else {
+            let Some(smaller) = compress_data_url_mode(url, budget, force_small_jpeg) else {
                 return;
             };
-            let saved = url.len().saturating_sub(smaller.len());
-            line_saved = line_saved.saturating_add(saved);
-            line_originals.push(url.clone());
+            if let Err(error) = writer.write_one(line_number, url) {
+                backup_error = Some(error);
+                return;
+            }
+            line_saved = line_saved.saturating_add(url.len().saturating_sub(smaller.len()));
+            line_compressed += 1;
             *url = smaller;
         });
-        if line_originals.is_empty() {
+        if let Some(error) = backup_error {
+            return Err(error);
+        }
+        if line_compressed == 0 {
             continue;
         }
 
-        let replacement_body = serde_json::to_string(&value)
+        let mut replacement = serde_json::to_vec(&value)
             .map_err(|error| format!("serialize Codex rollout line: {error}"))?;
+        drop(value);
         let (body, newline) = split_line_bytes(&line);
         // Codex's paginated history indexes the rollout by byte offset. Never
         // change a line's byte length: pad shorter JSON with spaces before the
         // newline, and leave a line untouched if its payload grew.
-        if replacement_body.len() > body.len() {
+        if replacement.len() > body.len() {
             continue;
         }
-        let mut replacement = Vec::with_capacity(line.len());
-        replacement.extend_from_slice(replacement_body.as_bytes());
         replacement.resize(body.len(), b' ');
         replacement.extend_from_slice(newline);
         debug_assert_eq!(replacement.len(), line.len());
 
         pending_bytes = pending_bytes
             .saturating_add(line.len())
-            .saturating_add(replacement.len())
-            .saturating_add(line_originals.iter().map(String::len).sum::<usize>());
-        saved_chars = saved_chars.saturating_add(line_saved);
+            .saturating_add(replacement.len());
+        *saved_chars = saved_chars.saturating_add(line_saved);
         modifications.push(LineChange {
             offset: line_start,
-            original: line.clone(),
+            original: std::mem::take(&mut line),
             replacement,
         });
-        originals.extend(line_originals.into_iter().map(|url| OriginalImage {
-            line: line_number,
-            url,
-        }));
+        pending_compressed += line_compressed;
         if pending_bytes >= pending_limit.max(1) {
             flush_rewrite_batch(
                 path,
                 &mut writer,
                 &mut modifications,
-                &mut originals,
+                &mut pending_compressed,
                 &mut compressed,
             )?;
             pending_bytes = 0;
@@ -559,11 +714,12 @@ fn rewrite_pass_with_limit(
         path,
         &mut writer,
         &mut modifications,
-        &mut originals,
+        &mut pending_compressed,
         &mut compressed,
     )?;
 
     if compressed == 0 {
+        writer.discard();
         return Ok(None);
     }
     Ok(Some(RewriteOutcome {
@@ -614,11 +770,16 @@ fn apply_line_changes(path: &Path, changes: &[LineChange]) -> Result<(), String>
     for change in changes {
         file.seek(SeekFrom::Start(change.offset))
             .map_err(|error| format!("seek Codex rollout: {error}"))?;
-        let mut current = vec![0u8; change.original.len()];
-        file.read_exact(&mut current)
-            .map_err(|error| format!("verify Codex rollout line: {error}"))?;
-        if current != change.original {
-            return Err("Codex rollout changed while preparing image rewrite".to_string());
+        let mut compared = 0usize;
+        let mut current = [0u8; 64 * 1024];
+        while compared < change.original.len() {
+            let take = (change.original.len() - compared).min(current.len());
+            file.read_exact(&mut current[..take])
+                .map_err(|error| format!("verify Codex rollout line: {error}"))?;
+            if current[..take] != change.original[compared..compared + take] {
+                return Err("Codex rollout changed while preparing image rewrite".to_string());
+            }
+            compared += take;
         }
     }
     for change in changes {
@@ -635,31 +796,87 @@ fn scan_total(scan: &RolloutScan) -> usize {
     scan.sizes.iter().copied().sum()
 }
 
+#[cfg(test)]
 fn shrink_file(path: &Path, budget: ImageBudget) -> Result<(), String> {
-    // Fail before spending seconds re-encoding images when the destination is
-    // unsafe to write (read-only file, symlinked CODEX_HOME, ...).
-    validate_rewrite_target(path)?;
-    let initial = scan_rollout(path)?;
-    let before_chars = scan_total(&initial);
-    if before_chars <= budget.max_chars || initial.sizes.len() <= 1 {
+    let home = codex_home_for_rollout(path)
+        .or_else(|| path.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    shrink_rollout(&home, path, budget, 0)
+}
+
+fn shrink_rollout(
+    home: &Path,
+    selected: &Path,
+    budget: ImageBudget,
+    reserved_chars: usize,
+) -> Result<(), String> {
+    let budget = ImageBudget {
+        max_chars: budget.max_chars.saturating_sub(reserved_chars),
+        ..budget
+    };
+    if reserved_chars > 0 {
+        eprintln!(
+            "[codex-image-budget] reserving {:.1} MiB for this turn's attachments",
+            reserved_chars as f64 / (1024.0 * 1024.0),
+        );
+    }
+    let segments = replay_segments(home, selected);
+    for segment in &segments {
+        validate_rewrite_target(&segment.path)?;
+    }
+    let initial = segments
+        .iter()
+        .map(|segment| scan_rollout_to(&segment.path, segment.limit))
+        .collect::<Result<Vec<_>, _>>()?;
+    let before_chars = initial.iter().map(scan_total).sum::<usize>();
+    let image_count = initial.iter().map(|scan| scan.sizes.len()).sum::<usize>();
+    if before_chars <= budget.max_chars || image_count <= 1 {
         return Ok(());
     }
 
     let mut compressed = 0usize;
     let mut current = budget;
     for phase in 0..2 {
-        let scan = scan_rollout(path)?;
-        if scan_total(&scan) <= budget.max_chars {
+        let scans = segments
+            .iter()
+            .map(|segment| scan_rollout_to(&segment.path, segment.limit))
+            .collect::<Result<Vec<_>, _>>()?;
+        let total = scans.iter().map(scan_total).sum::<usize>();
+        if total <= budget.max_chars {
             break;
         }
-        if let Some(outcome) = rewrite_pass(path, &scan, current)? {
-            compressed += outcome.compressed;
-            if let Some(backup) = outcome.backup_path {
-                eprintln!(
-                    "[codex-image-budget] saved {} originals to {}",
-                    outcome.compressed,
-                    backup.display(),
-                );
+        let sizes = scans
+            .iter()
+            .flat_map(|scan| scan.sizes.iter().copied())
+            .collect::<Vec<_>>();
+        let retained = retained_images(&sizes, current);
+        let compress_before = sizes.len().saturating_sub(retained);
+        if compress_before > 0 {
+            let target_savings = total.saturating_sub(budget.max_chars);
+            let mut saved_chars = 0usize;
+            let mut image_start = 0usize;
+            for (segment, scan) in segments.iter().zip(&scans) {
+                if let Some(outcome) = rewrite_pass_window(
+                    &segment.path,
+                    scan,
+                    current,
+                    MAX_PENDING_REWRITE_BYTES,
+                    image_start,
+                    compress_before,
+                    &mut saved_chars,
+                    target_savings,
+                    phase == 1,
+                )? {
+                    compressed += outcome.compressed;
+                    if let Some(backup) = outcome.backup_path {
+                        eprintln!(
+                            "[codex-image-budget] saved {} originals to {}",
+                            outcome.compressed,
+                            backup.display(),
+                        );
+                    }
+                }
+                image_start += scan.sizes.len();
             }
         }
         if phase == 0 {
@@ -676,13 +893,16 @@ fn shrink_file(path: &Path, budget: ImageBudget) -> Result<(), String> {
     if compressed == 0 {
         return Ok(());
     }
-    let after_chars = scan_rollout(path)
-        .map(|scan| scan_total(&scan))
+    let after_chars = segments
+        .iter()
+        .map(|segment| scan_rollout_to(&segment.path, segment.limit))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|scans| scans.iter().map(scan_total).sum::<usize>())
         .unwrap_or(before_chars);
     eprintln!(
         "[codex-image-budget] {}: {} tool images, {:.1} MiB -> {:.1} MiB ({} downscaled; file length preserved)",
-        path.display(),
-        initial.sizes.len(),
+        selected.display(),
+        image_count,
         before_chars as f64 / (1024.0 * 1024.0),
         after_chars as f64 / (1024.0 * 1024.0),
         compressed,
@@ -693,24 +913,43 @@ fn shrink_file(path: &Path, budget: ImageBudget) -> Result<(), String> {
 /// Image originals are sidecars created by this module. They stay until the
 /// session is deleted, so later trims never lose images added after the first.
 pub(super) fn original_backup_files(source: &Path) -> Vec<PathBuf> {
-    let (Some(parent), Some(name)) = (source.parent(), source.file_name()) else {
+    if source.file_name().is_none() {
         return Vec::new();
-    };
-    let prefix = format!("{}.ccgui-originals-", name.to_string_lossy());
+    }
     let mut found = HashSet::new();
-    collect_original_backups(parent, &prefix, &mut found);
+    let home = codex_home_for_rollout(source);
+    let segments = home
+        .as_deref()
+        .map(|home| replay_segments(home, source))
+        .unwrap_or_else(|| {
+            vec![ReplaySegment {
+                path: source.to_path_buf(),
+                limit: None,
+            }]
+        });
+    let prefixes = segments
+        .iter()
+        .filter_map(|segment| {
+            segment.path.file_name().map(|name| {
+                (
+                    segment.path.clone(),
+                    format!("{}.ccgui-originals-", name.to_string_lossy()),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    for (path, prefix) in &prefixes {
+        if let Some(parent) = path.parent() {
+            collect_original_backups(parent, prefix, &mut found);
+        }
+    }
     // Codex's native archive moves only the rollout. Search both trees by the
-    // stable rollout filename so the sidecar remains discoverable after that.
-    if let Some(home) = source.ancestors().skip(1).find_map(|ancestor| {
-        matches!(
-            ancestor.file_name().and_then(|name| name.to_str()),
-            Some("sessions" | "archived_sessions")
-        )
-        .then(|| ancestor.parent().map(Path::to_path_buf))
-        .flatten()
-    }) {
+    // stable rollout filename so sidecars for any replays remain discoverable.
+    if let Some(home) = home {
         for root in [home.join("sessions"), home.join("archived_sessions")] {
-            collect_original_backups(&root, &prefix, &mut found);
+            for (_, prefix) in &prefixes {
+                collect_original_backups(&root, prefix, &mut found);
+            }
         }
     }
     let mut paths = found.into_iter().collect::<Vec<_>>();
@@ -754,6 +993,20 @@ mod tests {
         ));
         std::fs::create_dir_all(dir.join("sessions/2026/11/24")).unwrap();
         dir
+    }
+
+    fn select_rollout(home: &Path, thread: &str, rollout: &Path) {
+        let conn = rusqlite::Connection::open(home.join("state_7.sqlite")).unwrap();
+        conn.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+            rusqlite::params![thread, rollout.to_string_lossy()],
+        )
+        .unwrap();
     }
 
     fn noise_png(seed: u32, width: u32, height: u32) -> Vec<u8> {
@@ -889,6 +1142,27 @@ mod tests {
                 ^ seed.wrapping_mul(2_246_822_519))
             .wrapping_mul(2_246_822_519);
             Rgb([(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), quality)
+            .encode_image(&image)
+            .unwrap();
+        jpeg
+    }
+
+    fn jpeg_photo(seed: u32, width: u32, height: u32, quality: u8) -> Vec<u8> {
+        let image = RgbImage::from_fn(width, height, |x, y| {
+            let wave = (((x / 8 + y / 8 + seed) % 64) as i32 * 3) as u8;
+            let grain = (x
+                .wrapping_mul(1_103_515_245)
+                .wrapping_add(y.wrapping_mul(12_345))
+                .wrapping_add(seed.wrapping_mul(2_654_435_761))
+                % 40) as u8;
+            Rgb([
+                wave.saturating_add(grain),
+                wave.saturating_add(grain / 2),
+                wave.saturating_sub(grain / 3),
+            ])
         });
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), quality)
@@ -1130,7 +1404,7 @@ mod tests {
         let original = rollout(&images);
         std::fs::write(&path, &original).unwrap();
         let budget = ImageBudget {
-            max_chars: 1,
+            max_chars: 3 * 1024 * 1024,
             retained_chars: 8 * 1024 * 1024,
             retained_count: 2,
             max_edge: 640,
@@ -1140,7 +1414,7 @@ mod tests {
         shrink_file(&path, budget).unwrap();
         let first = std::fs::read(&path).unwrap();
         let backups = original_backup_files(&path);
-        assert_eq!(backups.len(), 1);
+        assert!(!backups.is_empty());
         let saved = std::fs::read_to_string(&backups[0]).unwrap();
         for url in &image_urls(&original)[..2] {
             assert!(saved.contains(url), "compressed original was not backed up");
@@ -1458,6 +1732,230 @@ mod tests {
         let mode = std::fs::metadata(backup).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn emergency_pass_handles_512px_jpegs_below_the_normal_skip_threshold() {
+        let dir = scratch("jpeg-512");
+        let path = dir.join("sessions/2026/11/24/rollout-2026-11-24T13-21-15-jpeg512.jsonl");
+        let original = jpeg_rollout(
+            &(0..90)
+                .map(|seed| jpeg_photo(seed, 512, 512, 96))
+                .collect::<Vec<_>>(),
+        );
+        std::fs::write(&path, &original).unwrap();
+        let original_urls = image_urls(&original);
+        let before = original_urls.iter().map(String::len).sum::<usize>();
+        eprintln!(
+            "[codex-image-budget-test] 512px payload: {:.2} MiB (avg {:.1} KiB/image)",
+            before as f64 / (1024.0 * 1024.0),
+            before as f64 / original_urls.len() as f64 / 1024.0,
+        );
+        assert!(before > DEFAULT_BUDGET.max_chars);
+
+        shrink_file(&path, DEFAULT_BUDGET).unwrap();
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        let rewritten_urls = image_urls(&rewritten);
+        let after = rewritten_urls.iter().map(String::len).sum::<usize>();
+        assert!(after <= DEFAULT_BUDGET.max_chars, "{before} -> {after}");
+        assert_eq!(&rewritten_urls[88..], &original_urls[88..]);
+        assert_eq!(rewritten.len(), original.len());
+        let first = std::fs::read(&path).unwrap();
+        shrink_file(&path, DEFAULT_BUDGET).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn current_attachments_reduce_the_history_budget() {
+        let dir = scratch("mixed-attachments");
+        let path = dir.join("sessions/2026/11/24/rollout-2026-11-24T13-21-15-mixed.jsonl");
+        let images = (0..14)
+            .map(|seed| noise_png(seed, 640, 480))
+            .collect::<Vec<_>>();
+        let original = rollout(&images);
+        std::fs::write(&path, &original).unwrap();
+        let original_urls = image_urls(&original);
+        let reserved = 10 * 1024 * 1024;
+
+        shrink_rollout(&dir, &path, DEFAULT_BUDGET, reserved).unwrap();
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        let rewritten_urls = image_urls(&rewritten);
+        assert!(
+            rewritten_urls.iter().map(String::len).sum::<usize>()
+                <= DEFAULT_BUDGET.max_chars.saturating_sub(reserved)
+        );
+        assert_eq!(&rewritten_urls[12..], &original_urls[12..]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn reverted_summary_uses_the_replayed_prefix_not_the_withdrawn_summary() {
+        let dir = scratch("revert-summary");
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let day = dir.join("sessions/2026/11/24");
+        let original_path = day.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
+        let prefix = rollout(
+            &(0..4)
+                .map(|seed| noise_png(seed, 640, 480))
+                .collect::<Vec<_>>(),
+        );
+        let summary = compaction_with_images(
+            &(10..14)
+                .map(|seed| noise_png(seed, 640, 480))
+                .collect::<Vec<_>>(),
+        );
+        let original = format!("{prefix}{summary}");
+        std::fs::write(&original_path, &original).unwrap();
+        let cutoff = prefix.len() as u64;
+        let reverted_path = day.join(format!(
+            "rollout-2026-11-24T13-22-00-{thread}_01a20d5d-9999-7000-8000-000000000002.jsonl"
+        ));
+        let meta = serde_json::json!({
+            "type": "session_meta",
+            "payload": {
+                "id": thread,
+                "history_base": {
+                    "thread_id": thread,
+                    "end_ordinal_exclusive": 4,
+                    "end_byte_offset": cutoff,
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        std::fs::write(&reverted_path, meta).unwrap();
+        select_rollout(&dir, thread, &reverted_path);
+
+        let selected = crate::engine::codex_usage::rollout_path(&dir, thread).unwrap();
+        assert_eq!(selected, reverted_path);
+        shrink_rollout(&dir, &selected, ONE_RETAINED, 0).unwrap();
+
+        let rewritten = std::fs::read_to_string(&original_path).unwrap();
+        assert!(rewritten.ends_with(&summary));
+        let rewritten_prefix = &rewritten[..cutoff as usize];
+        let urls = image_urls(rewritten_prefix);
+        assert!(urls[..3]
+            .iter()
+            .all(|url| url.starts_with("data:image/jpeg;base64,")));
+        assert_eq!(urls[3], image_urls(&prefix)[3]);
+        assert!(!original_backup_files(&reverted_path).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn reverted_image_turn_is_not_rewritten() {
+        let dir = scratch("revert-images");
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let day = dir.join("sessions/2026/11/24");
+        let original_path = day.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
+        let prefix =
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[]}}\n";
+        let reverted_turn = rollout(
+            &(0..13)
+                .map(|seed| noise_png(seed, 640, 480))
+                .collect::<Vec<_>>(),
+        );
+        let original = format!("{prefix}{reverted_turn}");
+        std::fs::write(&original_path, &original).unwrap();
+        let reverted_path = day.join(format!(
+            "rollout-2026-11-24T13-22-00-{thread}_01a20d5d-9999-7000-8000-000000000003.jsonl"
+        ));
+        let meta = serde_json::json!({
+            "type": "session_meta",
+            "payload": {
+                "id": thread,
+                "history_base": {
+                    "thread_id": thread,
+                    "end_ordinal_exclusive": 1,
+                    "end_byte_offset": prefix.len(),
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        std::fs::write(&reverted_path, meta).unwrap();
+        select_rollout(&dir, thread, &reverted_path);
+
+        let selected = crate::engine::codex_usage::rollout_path(&dir, thread).unwrap();
+        shrink_rollout(&dir, &selected, ONE_RETAINED, 0).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&original_path).unwrap(), original);
+        assert!(original_backup_files(&reverted_path).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn one_summary_line_with_many_images_stays_byte_stable() {
+        let dir = scratch("single-line-summary");
+        let path = dir.join("sessions/2026/11/24/rollout-2026-11-24T13-21-15-one-line.jsonl");
+        let summary = compaction_with_images(
+            &(0..24)
+                .map(|seed| jpeg_photo(seed, 896, 800, 100))
+                .collect::<Vec<_>>(),
+        );
+        std::fs::write(&path, &summary).unwrap();
+        let before_len = summary.len();
+        assert!(
+            image_urls(&summary).iter().map(String::len).sum::<usize>() > DEFAULT_BUDGET.max_chars
+        );
+
+        shrink_file(&path, DEFAULT_BUDGET).unwrap();
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(rewritten.len(), before_len);
+        assert_eq!(line_ends(&rewritten).len(), 1);
+        assert!(
+            image_urls(&rewritten)
+                .iter()
+                .map(String::len)
+                .sum::<usize>()
+                <= DEFAULT_BUDGET.max_chars
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rollout_lookup_uses_the_explicit_home() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let mut homes = Vec::new();
+        let mut contents = Vec::new();
+        for tag in ["home-a", "home-b"] {
+            let home = scratch(tag);
+            let day = home.join("sessions/2026/11/24");
+            let path = day.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
+            let original = four_images(if tag == "home-a" { 0 } else { 10 });
+            std::fs::write(&path, &original).unwrap();
+            contents.push(original);
+            homes.push(home);
+        }
+        let reserved = DEFAULT_BUDGET
+            .max_chars
+            .saturating_sub(ONE_RETAINED.max_chars);
+        limit_rollout_blocking(&homes[0], Some(thread), reserved);
+        assert_ne!(
+            std::fs::read_to_string(
+                homes[0]
+                    .join("sessions/2026/11/24")
+                    .join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"))
+            )
+            .unwrap(),
+            contents[0]
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                homes[1]
+                    .join("sessions/2026/11/24")
+                    .join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"))
+            )
+            .unwrap(),
+            contents[1]
+        );
+        for home in homes {
+            std::fs::remove_dir_all(home).ok();
+        }
     }
 
     #[test]
