@@ -218,6 +218,7 @@ export const en: Messages = {
     sessionEditRunning: "Stop the running session before editing its file.",
     sessionRefreshRunning: "Stop the running session before refreshing its rendering.",
     sessionRefreshFailed: "Failed to refresh conversation rendering: {{error}}",
+    sessionRefreshCheckFailed: "Could not check whether the session is still running, so its rendering was not refreshed: {{error}}",
     sessionRevealRemote: "This session file is remote, so its folder cannot be opened here. Use \"Copy file path\" to find it in its own environment.",
     sessionRevealFailed: "Failed to open the session file location: {{error}}",
     loadEarlier: "Load earlier messages",

@@ -29,7 +29,7 @@ import {
   type ActiveSession,
 } from "./persistence";
 import { EMPTY_SESSION, patchSession } from "./stream";
-import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
+import { handleEngineEvents, settleDeadRunsForSession, upsertSessionMetaInto } from "./engine-events";
 import { mergePlanReviewHistory } from "./plan-review";
 import { withoutComposerAttachments } from "./attachments";
 import i18n from "@/lib/i18n";
@@ -1191,11 +1191,24 @@ export function createSessionActions(
     reloadSession: async (session) => {
       const { engine, sessionId, workspacePath } = session;
       const key = sessionKey(engine, sessionId, workspacePath);
-      const existing = get().bySession[key];
-      if (get().streamingByKey[key] || existing?.streaming) {
-        set({ actionError: i18n.t("chat.sessionRefreshRunning") });
-        return;
+      const isRunning = () => Boolean(get().streamingByKey[key] || get().bySession[key]?.streaming);
+      if (isRunning()) {
+        // The session can show as running after its run is gone (a done/error
+        // that never arrived). Ask the host before refusing, so a stuck
+        // window can be re-read without stopping a live run or restarting.
+        let idle = false;
+        try {
+          idle = await settleDeadRunsForSession(set, key);
+        } catch (error) {
+          set({ actionError: i18n.t("chat.sessionRefreshCheckFailed", { error: errorText(error) }) });
+          return;
+        }
+        if (!idle || isRunning()) {
+          set({ actionError: i18n.t("chat.sessionRefreshRunning") });
+          return;
+        }
       }
+      const existing = get().bySession[key];
       if (existing?.loading || get().archivedSessionKeys[key]) return;
       // A status append replaces `messages`, which would make every `unchanged`
       // check below fail and drop this refresh without any feedback.

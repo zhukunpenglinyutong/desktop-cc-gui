@@ -236,6 +236,25 @@ export function dropOrphanRun(runId: string): string | undefined {
   return key;
 }
 
+/** Run ids still routed to this session key. */
+export function routedRunsFor(key: string): string[] {
+  const runIds: string[] = [];
+  for (const [runId, routedKey] of runRouting) {
+    if (routedKey === key) runIds.push(runId);
+  }
+  return runIds;
+}
+
+/** Drop a run the host just confirmed it no longer runs, without the silent
+ * TTL: the user asked to re-read this session now (Refresh rendering).
+ * Returns the session key it was routed to. */
+export function dropDeadRun(runId: string): string | undefined {
+  runActivity.delete(runId);
+  const key = runRouting.get(runId);
+  runRouting.delete(runId);
+  return key;
+}
+
 /** One ordered stream chunk. Thinking and text deltas interleave within a
  * turn (extended thinking resumes between tool calls), so per-kind string
  * buffers would scramble their relative order; parts append in arrival order

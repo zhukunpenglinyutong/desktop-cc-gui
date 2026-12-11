@@ -3,6 +3,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SessionTabStrip, type SessionTabItem } from "./SessionTabStrip";
 import { TabStripContextMenu } from "./TabStripContextMenu";
+import { useChatStore } from "../store";
+import type { SessionMeta } from "@/lib/ipc";
 
 vi.mock("react-i18next", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react-i18next")>();
@@ -178,6 +180,56 @@ it("renders batch close and split options on session tab right-click", async () 
   // Click close left
   await act(async () => items[1].click());
   expect(onCloseLeft).toHaveBeenCalledWith("s2");
+});
+
+it("offers Refresh rendering for a session tab and re-reads only that session", async () => {
+  const meta: SessionMeta = {
+    engine: "claude", sessionId: "2", workspacePath: "/w", filePath: "/w/2.jsonl",
+    fileSize: 1, fileMtimeMs: 1, title: "Session 2", preview: "",
+    createdAt: 1, updatedAt: 1, messageCount: 1, pinned: false, customTitle: null,
+  };
+  const original = useChatStore.getState();
+  const reloadSession = vi.fn(async () => {});
+  useChatStore.setState({ sessions: [meta], reloadSession });
+  try {
+    await render({
+      tabs: [
+        { key: "s1", label: "Session 1", streaming: false, session: { engine: "claude", sessionId: "1", workspacePath: "/w" } },
+        { key: "s2", label: "Session 2", streaming: true, session: { engine: "claude", sessionId: "2", workspacePath: "/w" } },
+        { key: "draft", label: "New chat", streaming: false, session: { engine: "claude", sessionId: null, workspacePath: "/w" } },
+      ],
+      onCloseAll: vi.fn(),
+    });
+
+    const open = async (key: string) => {
+      const tab = node.querySelector<HTMLElement>(`[data-tab-key="${key}"]`);
+      if (!tab) throw new Error(`tab ${key} not found`);
+      await act(async () => {
+        tab.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 100, clientY: 12 }));
+      });
+    };
+
+    await open("s2");
+    expect(menuItems()).toEqual([
+      "chat.closeAllTabs",
+      "chat.refreshSessionRendering",
+      "chat.splitRight",
+      "chat.splitDown",
+    ]);
+    const refresh = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')][1];
+    await act(async () => refresh.click());
+    expect(reloadSession).toHaveBeenCalledTimes(1);
+    expect(reloadSession).toHaveBeenCalledWith(meta);
+
+    // No native session on disk yet (a draft tab, or a session the list has
+    // not picked up): there is nothing to re-read.
+    await open("draft");
+    expect(menuItems()).not.toContain("chat.refreshSessionRendering");
+    await open("s1");
+    expect(menuItems()).not.toContain("chat.refreshSessionRendering");
+  } finally {
+    useChatStore.setState({ sessions: original.sessions, reloadSession: original.reloadSession });
+  }
 });
 
 it("renders file actions when right clicking a file tab", async () => {

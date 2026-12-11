@@ -402,7 +402,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 | MCP 服务「重新生成」访问凭证 | `src/features/settings/McpServerSection.tsx` | **不加反馈**（先确认） | 轮换不是刷新；旧凭证立刻失效，所以先 `ConfirmDialog`（danger），新凭证的末 4 位随即换上 |
 | Git 任务管理「刷新」 | `ccgui-plugin/git-tasks/main.js` | `useRunningFeedback` 等价实现（0.6s 转圈 → 900ms 对号，失败复位） | 独立 ESM 插件（`exec:gh` / `exec:git`），不导入宿主 hook；重读当前预设下的议题 / PR 与预设计数。缺省不接入新的宿主依赖 |
 | Git 任务管理「重新读取工作区与仓库」 | 同上 | **不加反馈** | 弹层内的菜单项，点击即关闭入口（同「重新加载」成功后按钮消失一类）；加载态由选择器自身的分组转圈与计数表达。重读 `ctx.workspaces.list` + git remote 解析 + `gh repo list` |
-| 会话右键「刷新渲染」 | `src/components/application/ai-chat/thread-context-menu.tsx`、`src/features/chat/use-chat-sidebar.ts`、`src/features/chat/components/MessageTimeline.tsx` | 菜单点击即关闭；幕布中显示刷新图标（`animate-refresh-spin`）与加载文案 | 成功以目标幕布更新表达，不为消失的菜单项硬留对号；失败 `actionError` 横幅，旧内容不丢。首次页强制绕过原生解析缓存，其余页沿用同次缓存；不重载整个应用。内置编辑器保存成功后，对聊天中已载入的该会话自动走同一路径（不切页签） |
+| 会话右键「刷新渲染」 | `src/components/application/ai-chat/thread-context-menu.tsx`、`src/features/chat/use-chat-sidebar.ts`、`src/features/chat/components/TabStripContextMenu.tsx`（会话页签右键）、`src/features/chat/components/MessageTimeline.tsx` | 菜单点击即关闭；幕布中显示刷新图标（`animate-refresh-spin`）与加载文案 | 成功以目标幕布更新表达，不为消失的菜单项硬留对号；失败 `actionError` 横幅，旧内容不丢。首次页强制绕过原生解析缓存，其余页沿用同次缓存；不重载整个应用。内置编辑器保存成功后，对聊天中已载入的该会话自动走同一路径（不切页签）。会话仍显示运行中时先向宿主确认（`live_runs`）：宿主已不再运行该会话的回合（done/error 没送到），就按孤儿回合收尾后重读，不必等 30 分钟清扫或重启应用；宿主仍在运行则提示先停止；确认失败则提示原因、不重读。页签右键只对已有原生会话的页签显示 |
 | 接力引擎列表 | `ccgui-plugin/ccgui-plugin-plan-execute-relay/main.js` | 异步动作期间禁用，失败行内告警 | 独立 ESM 插件的文本动作；不导入宿主私有反馈 hook。刷新仅重读可用引擎、渠道名和模型，不触发模型请求 |
 | 用量与限额「刷新」（状态栏面板 / 概览 / 限额页） | `ccgui-plugin-usage-limits/src/ui/feedback.tsx`（`RefreshButton`，用于 `status/Popover.tsx`、`page/UsagePage.tsx`） | `useRunningFeedback` 等价实现（0.6s 转圈 → 900ms 对号，失败复位） | 独立插件，不导入宿主 hook。概览刷新走 `ctx.usage.refresh()`（增量）；面板与限额页同时刷新限额，任一启用平台失败（离线 / 限流 / 403）不出对号。面板打开时数据超过 60 秒自动按同一反馈刷新 |
 | 用量与限额「重新扫描全部」 | `ccgui-plugin-usage-limits/src/ui/Rescan.tsx` | 进度语言（`Loader2` + 百分比，`ctx.usage.onScanProgress`） | 不是刷新：从头重读磁盘上全部日志，已被 CLI 清理的旧日志对应的用量保留，所以不走破坏性确认；宿主 60 秒冷却，冷却中的报错以 `role="alert"` 行内显示 |
@@ -423,6 +423,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 
 | 版本 | 时间 | 内容 |
 |---|---|---|
+| v1.48 | 2026-12-10 | 「刷新渲染」新增会话页签右键入口；会话仍显示运行中时先向宿主确认，回合已不在运行就收尾后重读（#1390）。§7 同步 |
 | v1.47 | 2026-12-07 | 已归档父仓库下新建 worktree（含插件自动化、MCP）完成时自动取消父行归档，子行挂回父行下，不再降级成顶层工作区。§3 同步 |
 | v1.46 | 2026-12-05 | v1.2.8 发版审查修复：侧栏引擎筛选改存隐藏列表（之后才有会话的引擎默认显示），数量相同按引擎 id 排序，计数 0 的已隐藏行不提供「仅此」；「按引擎分组」改为先分组再组内分页。§3 同步 |
 | v1.45 | 2026-12-05 | 「MCP 服务」开放插件工具：插件经 `ctx.mcp.registerTool`（SDK 0.3.28，权限 `mcp:tool`）开放的工具列在内建工具之后并标出来源插件，MCP 客户端可调用，在插件上下文中执行。§3 同步 |
