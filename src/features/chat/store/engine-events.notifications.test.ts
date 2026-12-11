@@ -4,6 +4,7 @@ import type { Message } from "@/lib/ipc";
 import type { ChatStore } from "./types";
 import { EMPTY_SESSION, runRouting } from "./stream";
 import * as notifications from "@/lib/notifications";
+import i18n from "@/lib/i18n";
 
 vi.mock("@/lib/notifications", () => ({
   notifyTurnComplete: vi.fn(),
@@ -117,6 +118,26 @@ describe("engine-events notifications", () => {
     );
     expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, "401 Unauthorized");
     expect(notifications.notifyInterrupted).not.toHaveBeenCalled();
+  });
+
+  it("localizes Qoder login and unsafe model errors before displaying them", () => {
+    const { state, deps } = createDeps(false);
+    const loginMessage = i18n.t("chat.qoderMcpLoginIncomplete");
+    handleEngineEvents(
+      [{ runId: "r-1", sessionId: "s-1", engine: "qoder-cn", seq: 3, kind: "error", data: "CCGUI_QODER_MCP_LOGIN_INCOMPLETE" }],
+      deps,
+    );
+    expect(state.bySession[KEY].error).toBe(loginMessage);
+    expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, loginMessage);
+
+    vi.clearAllMocks();
+    const modelMessage = i18n.t("chat.qoderModelIdUnsupported");
+    const next = createDeps(false, "r-2");
+    handleEngineEvents(
+      [{ runId: "r-2", sessionId: "s-1", engine: "qoder-cn", seq: 3, kind: "error", data: "CCGUI_QODER_MODEL_ID_UNSUPPORTED" }],
+      next.deps,
+    );
+    expect(next.state.bySession[KEY].error).toBe(modelMessage);
   });
 
   it("triggers notifyQuestion on a pending question card", () => {
