@@ -15,7 +15,6 @@ import {
   moveStreamingFlag,
   resolveSessionEffort,
   resolveSessionModel,
-  resolveSessionProvider,
 } from "./stream";
 import { effectivePermission } from "./permissions";
 import { getSelectedBot } from "@/features/bots/selected-bot";
@@ -23,7 +22,7 @@ import { botById } from "@/features/bots/bot-store";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { isEmptyAttachments, moveComposerState } from "./attachments";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionSelection } from "./selection";
+import { sessionProvider, sessionSelection, usesEngineDefaultProvider } from "./selection";
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
 import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
@@ -52,6 +51,11 @@ export interface TabHelpers {
   activateTab: (tab: ActiveSession | null) => void;
   /** Stamp a per-tab composer override (model/effort) onto the active tab. */
   stampActiveTab: (patch: Partial<ActiveSession>) => void;
+  stampTab: (
+    tab: ActiveSession,
+    patch: Partial<ActiveSession>,
+    sessionUpdates?: Pick<ChatStore, "bySession" | "sessions">,
+  ) => void;
   /** Remove a tab; when it was active, fall back to its nearest neighbor. */
   removeTab: (
     engine: string,
@@ -69,7 +73,7 @@ export function createTabActions(
 ): TabHelpers &
   Pick<
     ChatStore,
-    "startNewChat" | "closeTab" | "focusTab" | "moveTab" | "setActiveEngine"
+    "startNewChat" | "closeTab" | "focusTab" | "moveTab" | "setActiveEngine" | "resetTabModel"
   > {
   const { set, get } = deps;
 
@@ -79,8 +83,11 @@ export function createTabActions(
   function prewarmOmpSession(tab: ActiveSession) {
     if (tab.engine !== "omp") return;
     const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
-    const session = get().bySession[key];
-    if (get().streamingByKey[key] || session?.loading) return;
+    const state = get();
+    const session = state.bySession[key];
+    if (state.streamingByKey[key] || session?.loading) return;
+    const provider = sessionProvider(state, tab);
+    const defaultModel = usesEngineDefaultProvider(state, "omp", provider) ? state.models.omp : "";
     const selectedBot = getSelectedBot(tab.workspacePath, tab.sessionId);
     const pinnedBot = selectedBot ? botById(selectedBot.id) : null;
     const memoryBot =
@@ -93,11 +100,10 @@ export function createTabActions(
       .prewarmOmpSession?.({
         workspacePath: tab.workspacePath,
         sessionId: tab.sessionId,
-        model: resolveSessionModel(tab, session, get().models.omp) ?? null,
+        model: resolveSessionModel(tab, session, defaultModel) ?? null,
         effort: resolveSessionEffort(tab, session, get().efforts.omp) ?? null,
         permission: effectivePermission(get().engines, "omp", get().permission),
-        providerId:
-          resolveSessionProvider(tab, session, get().providers.omp) ?? null,
+        providerId: provider ?? null,
         memoryBot,
       })
       ?.catch(() => {});
@@ -145,22 +151,24 @@ export function createTabActions(
     }
   }
 
-  /** Stamp a per-tab composer override (model/effort) onto the active tab, so
-   * the picker follows each session across tab switches. Persists with the
-   * tab list; no-op without an active tab. */
-  function stampActiveTab(patch: Partial<ActiveSession>) {
-    set((s) => {
-      const current = s.active;
-      if (!current) return {};
-      const active: ActiveSession = { ...current, ...patch };
-      const openTabs = s.openTabs.map((t) =>
-        sameTab(t, current.engine, current.sessionId, current.workspacePath)
-          ? active
-          : t,
-      );
+  const stampTab: TabHelpers["stampTab"] = (tab, patch, sessionUpdates) => {
+    set((state) => {
+      const matches = (item: ActiveSession) =>
+        sameTab(item, tab.engine, tab.sessionId, tab.workspacePath);
+      const isActive = state.active !== null && matches(state.active);
+      const current = isActive ? state.active : state.openTabs.find(matches);
+      if (!current) return sessionUpdates ?? state;
+      const updated = { ...current, ...patch };
+      const openTabs = state.openTabs.map((item) => matches(item) ? updated : item);
+      const active = isActive ? updated : state.active;
       persistTabs(openTabs, active);
-      return { openTabs, active };
+      return { ...sessionUpdates, openTabs, active };
     });
+  };
+
+  function stampActiveTab(patch: Partial<ActiveSession>) {
+    const active = get().active;
+    if (active) stampTab(active, patch);
   }
 
   /** Reopen cache for closed tabs: keys whose bySession entry survives tab
@@ -284,6 +292,17 @@ export function createTabActions(
   return {
     activateTab,
     stampActiveTab,
+    stampTab,
+    resetTabModel: (target, model, provider) => {
+      const state = get();
+      const matches = (tab: ActiveSession) =>
+        sameTab(tab, target.engine, target.sessionId, target.workspacePath);
+      const tab = state.active && matches(state.active) ? state.active : state.openTabs.find(matches);
+      if (tab && tab.model === target.model && tab.model !== model &&
+          sessionProvider(state, tab) === provider) {
+        stampTab(tab, { model });
+      }
+    },
     removeTab,
     forgetClosedTab,
     forgetClosedTabs,
@@ -482,8 +501,13 @@ export function createTabActions(
         // Carry unsent drafts / session state over to the new key.
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
-        if (bySession[oldKey] && !bySession[newKey])
-          bySession[newKey] = bySession[oldKey];
+        if (bySession[oldKey] && !bySession[newKey]) {
+          bySession[newKey] = {
+            ...bySession[oldKey],
+            activeProvider: undefined,
+            activeModel: undefined,
+          };
+        }
         delete bySession[oldKey];
         // The text the user is looking at belongs to the tab the picker is
         // retargeting, so it wins over an empty destination draft. A

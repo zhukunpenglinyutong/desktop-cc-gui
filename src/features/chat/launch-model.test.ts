@@ -116,7 +116,7 @@ describe("launch model comes from the request side, never from what the engine r
     // is what the CLI receives, for every provider the app does not know.
     for (const id of ["deepseek-v4-1-flash", "relay/x[1m]", "acme/opus-5", ""]) {
       const session = { ...EMPTY_SESSION, requestedModel: id };
-      expect(resolveLaunchModel({ engine: "acme" }, session, undefined)).toBe(id || undefined);
+      expect(resolveLaunchModel({ engine: "acme" }, session, undefined)).toBe(id);
     }
   });
 

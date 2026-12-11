@@ -1,10 +1,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CliConfig, EngineCatalog, EngineInfo, ProviderSection } from "@/lib/ipc";
+import type { AppSettings, CliConfig, EngineCatalog, EngineInfo, ProviderSection } from "@/lib/ipc";
 import { ipc } from "@/lib/ipc";
 import "@/lib/i18n";
-import i18n from "@/lib/i18n";
+import { notifyCliConfigChanged, PSEUDO_LOCAL } from "@/features/settings/providers";
 import { useEngineModels, type EngineModelsState } from "./use-engine-models";
 
 vi.mock("@/lib/ipc", () => ({
@@ -12,6 +12,7 @@ vi.mock("@/lib/ipc", () => ({
     getCliConfig: vi.fn(async () => ({})),
     getAppSettings: vi.fn(async () => ({})),
     listEngineModels: vi.fn(async () => ({ models: [], authoritative: false })),
+    fetchProviderModels: vi.fn(async () => ({ models: [], endpoint: "" })),
   },
 }));
 
@@ -39,6 +40,24 @@ const engineInfo = (id: string, available: boolean, enabled = true): EngineInfo 
 
 const noopPin = async () => {};
 
+// \u6a21\u5757\u7ea7\uff0c\u4ee5\u4fbf\u6240\u6709 describe \u5757\u5171\u7528\uff08\u539f\u6765\u53ea\u5728\u7b2c\u4e00\u4e2a describe \u91cc\uff09\u3002
+const EMPTY_SECTION: ProviderSection = { providers: {}, current: null };
+const cliConfigWith = (claude: ProviderSection): CliConfig => ({
+  claude,
+  kimi: EMPTY_SECTION,
+  grok: EMPTY_SECTION,
+  codex: EMPTY_SECTION,
+  pi: EMPTY_SECTION,
+  omp: EMPTY_SECTION,
+  dsh: EMPTY_SECTION,
+  agy: EMPTY_SECTION,
+  opencode: EMPTY_SECTION,
+  qoder: EMPTY_SECTION,
+  "qoder-cn": EMPTY_SECTION,
+  minimax: EMPTY_SECTION,
+  codebuddy: EMPTY_SECTION,
+});
+
 beforeEach(() => {
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -49,22 +68,31 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  vi.mocked(ipc.getCliConfig).mockReset();
+  vi.mocked(ipc.getAppSettings).mockReset();
   vi.mocked(ipc.listEngineModels).mockReset();
+  vi.mocked(ipc.fetchProviderModels).mockReset();
 });
 
 function Harness({
   models,
   pinModels,
+  activeEngine = engines[0]?.id,
   workspacePath,
   providers = {},
+  displayedModels,
+  defaultProviders,
 }: {
   models: Record<string, string>;
   pinModels: (updates: Record<string, string>, persist?: boolean) => Promise<void>;
+  activeEngine?: string;
   workspacePath?: string;
   /** Session-resolved channel per engine (what the picker refreshes on). */
   providers?: Record<string, string>;
+  displayedModels?: Record<string, string>;
+  defaultProviders?: Record<string, string>;
 }) {
-  latest = useEngineModels(engines, models, pinModels, providers, workspacePath);
+  latest = useEngineModels(engines, models, pinModels, activeEngine, providers, workspacePath, displayedModels, defaultProviders);
   return null;
 }
 
@@ -98,127 +126,369 @@ async function show(
 }
 
 describe("useEngineModels channel models", () => {
-  const EMPTY_SECTION: ProviderSection = { providers: {}, current: null };
-  const cliConfigWith = (claude: ProviderSection): CliConfig => ({
-    claude,
-    kimi: EMPTY_SECTION,
-    grok: EMPTY_SECTION,
-    codex: EMPTY_SECTION,
-    pi: EMPTY_SECTION,
-    omp: EMPTY_SECTION,
-    dsh: EMPTY_SECTION,
-    agy: EMPTY_SECTION,
-    opencode: EMPTY_SECTION,
-    qoder: EMPTY_SECTION,
-    "qoder-cn": EMPTY_SECTION,
-    minimax: EMPTY_SECTION,
-    codebuddy: EMPTY_SECTION,
-  });
-
-  it("切换渠道后别名行改指该渠道映射的模型", async () => {
-    // 报告的问题:选中渠道 ss2a 后模型列表仍是官方 settings.json 解析出的行
-    // （后端 catalog 只认 CLI 自己的配置）。渠道自己的 ANTHROPIC_DEFAULT_*_MODEL
-    // 才是这次选择真正会跑的 id，切渠道必须让别名行跟着换。
+  it.each([true, false])("只展示本渠道模型，切回官方配置校验选项（权威目录=%s）", async (authoritative) => {
     vi.mocked(ipc.getCliConfig).mockResolvedValue(
       cliConfigWith({
-        current: "c1",
+        current: "a",
         providers: {
-          c1: {
-            name: "one",
-            settingsConfig: { env: { ANTHROPIC_DEFAULT_OPUS_MODEL: "one-opus" } },
-          },
-          c2: {
-            name: "two",
-            settingsConfig: { env: { ANTHROPIC_DEFAULT_OPUS_MODEL: "two-opus" } },
+          a: { name: "Relay A", model: "a-default", models: ["a-checked", "a-default"] },
+          b: {
+            name: "Relay B",
+            baseUrl: "https://b.example",
+            settingsConfig: {
+              model: "opus",
+              env: {
+                ANTHROPIC_DEFAULT_OPUS_MODEL: "b-default",
+                ANTHROPIC_DEFAULT_HAIKU_MODEL: "b-haiku",
+              },
+            },
+            models: ["b-checked", "b-checked", "b-haiku"],
           },
         },
       }),
     );
+    vi.mocked(ipc.getAppSettings).mockResolvedValue({
+      customModels: { claude: ["global-custom"] },
+    } as unknown as AppSettings);
     vi.mocked(ipc.listEngineModels).mockResolvedValue({
-      models: [
-        { id: "default", name: "Default", description: "Use the default model" },
-        { id: "opus", name: "official-opus", description: "Custom Opus model" },
-      ],
-      authoritative: true,
-    } as unknown as EngineCatalog);
+      models: [{ id: "official-model", name: "Official", provider: "anthropic" }, { id: "opus", name: "Official Opus", provider: "anthropic" }],
+      authoritative,
+    });
+    engines = [engineInfo("claude", true)];
+    const pinModels = vi.fn(async () => {});
+    const models = { claude: "a-checked" };
+    const ids = () => latest.modelsByEngine.claude?.map((model) => model.id);
+    await render({ models, pinModels });
+    expect(ids()).toEqual(["a-default", "a-checked"]);
+    expect(latest.selectedChannels.claude).toBe("a");
+    expect(latest.modelResets).toEqual({});
 
-    await show([engineInfo("claude", true)], undefined, { claude: "c1" });
-    const opusLabel = () =>
-      latest.modelsByEngine.claude?.find((model) => model.id === "opus")?.label;
-    expect(opusLabel()).toBe("one-opus");
-    // The remapped row carries the CLI menu's own subtitle, translated.
-    expect(
-      latest.modelsByEngine.claude?.find((model) => model.id === "opus")?.description,
-    ).toBe(i18n.t("chat.customFamilyModel", { family: "Opus" }));
+    await render({ models, pinModels, providers: { claude: "b" } });
+    expect(ids()).toEqual(["b-default", "b-checked", "b-haiku"]);
+    expect(latest.selectedModels.claude).toBe("b-default");
+    expect(latest.modelResets).toEqual({ claude: "b-default" });
 
-    await show(null, undefined, { claude: "c2" });
-    expect(opusLabel()).toBe("two-opus");
+    await render({ models, pinModels, providers: { claude: "b" }, displayedModels: { claude: "b-checked" } });
+    expect(latest.modelResets).toEqual({});
+    expect(pinModels).not.toHaveBeenCalled();
+    expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
+
+    await render({ models, pinModels, providers: { claude: PSEUDO_LOCAL }, displayedModels: { claude: "" } });
+    expect(ids()).toEqual(["official-model", "opus", "global-custom"]);
+    expect(latest.selectedModels.claude).toBe("official-model");
+    expect(latest.modelResets).toEqual({});
+
+    await render({ models, pinModels, providers: { claude: PSEUDO_LOCAL }, displayedModels: { claude: "global-custom" } });
+    expect(latest.selectedModels.claude).toBe("global-custom");
+    expect(latest.modelResets).toEqual({});
+
+    // The conversation store observes a successful switch before the config
+    // reload returns. Pinning must follow the newly selected engine default.
+    await render({
+      models: { claude: "b-checked" },
+      pinModels,
+      providers: { claude: "b" },
+      defaultProviders: { claude: "b" },
+    });
+    expect(latest.modelResets).toEqual({});
+    expect(pinModels).not.toHaveBeenCalled();
   });
 
-  it("CodeBuddy 动态返回真实模型且渠道配置模型置顶", async () => {
+
+  it("删除最后一个渠道后仍可显式切回官方，原绑定保留到用户选择", async () => {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(cliConfigWith(EMPTY_SECTION));
+    engines = [engineInfo("claude", true)];
+    const pinModels = vi.fn(async () => {});
+    await render({ models: {}, displayedModels: { claude: "saved" }, providers: { claude: "deleted" }, pinModels });
+    expect(latest.selectedChannels.claude).toBe("deleted");
+    expect(latest.channelsByEngine.claude.map((channel) => channel.id)).toEqual([PSEUDO_LOCAL]);
+    expect(latest.selectedModels.claude).toBe("saved");
+    expect(latest.modelResets).toEqual({});
+  });
+
+  it("保留官方 Claude 首轮上报的完整模型名，经刷新也不写回 default", async () => {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(cliConfigWith(EMPTY_SECTION));
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [{ id: "default", provider: "anthropic" }, { id: "opus", provider: "anthropic" }],
+      authoritative: true,
+    });
+    engines = [engineInfo("claude", true)];
+    const pinModels = vi.fn(async () => {});
+    const props = { models: { claude: "opus" }, pinModels };
+    await render(props);
+    expect(latest.selectedModels.claude).toBe("opus");
+
+    const runtime = "claude-opus-4-5-20251101";
+    await render({ ...props, displayedModels: { claude: runtime } });
+    await act(async () => latest.refresh());
+    expect(latest.selectedModels.claude).toBe(runtime);
+    expect(latest.modelResets).toEqual({});
+    expect(pinModels).not.toHaveBeenCalled();
+    expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
+  });
+
+  it("中继探测失败或返回有效空列表时保留已选模型", async () => {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(cliConfigWith({
+      current: "relay",
+      providers: { relay: { baseUrl: "https://relay.example", model: "configured" } },
+    }));
+    vi.mocked(ipc.fetchProviderModels)
+      .mockRejectedValueOnce(new Error("relay offline"))
+      .mockResolvedValueOnce({ models: [], endpoint: "https://relay.example/v1/models" });
+    engines = [engineInfo("claude", true)];
+    const pinModels = vi.fn(async () => {});
+    await render({ models: { claude: "saved" }, displayedModels: { claude: "active" }, pinModels });
+    expect(latest.pendingEngines.claude).toBeUndefined();
+    expect(latest.selectedModels.claude).toBe("active");
+    expect(latest.modelResets).toEqual({});
+    expect(pinModels).not.toHaveBeenCalled();
+
+    await act(async () => latest.refresh());
+    await act(async () => latest.refresh());
+    expect(ipc.fetchProviderModels).toHaveBeenCalledTimes(2);
+    expect(latest.pendingEngines.claude).toBeUndefined();
+    expect(latest.modelsByEngine.claude.map((model) => model.id)).toEqual(["configured"]);
+    expect(latest.selectedModels.claude).toBe("active");
+    expect(latest.modelResets).toEqual({});
+    expect(pinModels).not.toHaveBeenCalled();
+  });
+
+  it("打开聊天和切换引擎零请求，显式刷新才请求所选渠道", async () => {
+    engines = [engineInfo("claude", true), engineInfo("codex", true)];
     vi.mocked(ipc.getCliConfig).mockResolvedValue({
       ...cliConfigWith(EMPTY_SECTION),
-      codebuddy: {
-        current: "cb1",
+      codex: {
+        current: "relay",
+        providers: { relay: { baseUrl: "https://codex.example", apiKey: "codex-key" } },
+      },
+    });
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValue({
+      models: ["relay-model"], endpoint: "https://codex.example/v1/models",
+    });
+    const props = { models: {}, pinModels: noopPin, workspacePath: "/local" };
+    await render({ ...props, activeEngine: "claude" });
+    expect(latest.selectedChannels.claude).toBe(PSEUDO_LOCAL);
+    expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
+
+    await render({ ...props, activeEngine: "codex" });
+    expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
+    await act(async () => latest.refresh());
+    expect(ipc.fetchProviderModels).toHaveBeenCalledExactlyOnceWith("https://codex.example", "codex-key");
+    expect(latest.modelsByEngine.codex.map(({ id }) => id)).toEqual(["relay-model"]);
+  });
+
+  it("从中继、白名单和官方目录中滤掉非对话模型", async () => {
+    const nonChat = [
+      "text-embedding-3-large", "openai/dall-e-3", "tts-1-hd", "gpt-4o-audio-preview",
+      "rerank-v3", "omni-moderation-latest", "whisper-1", "gpt-image-1",
+    ];
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(cliConfigWith({
+      current: "relay",
+      providers: {
+        relay: { baseUrl: "https://relay.example", model: "whisper-1" },
+        checked: { model: "tts-1", models: ["dall-e-3", "gpt-4-vision-preview"] },
+      },
+    }));
+    vi.mocked(ipc.getAppSettings).mockResolvedValue({ customModels: { claude: ["gpt-image-1"] } } as unknown as AppSettings);
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: ["whisper-1", "opus"].map((id) => ({ id, provider: "anthropic" })),
+      authoritative: true,
+    });
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValue({
+      models: [...nonChat, "speech-proxy/claude-sonnet", "gpt-4o"],
+      endpoint: "https://relay.example/v1/models",
+    });
+    engines = [engineInfo("claude", true)];
+    const pinModels = vi.fn(async () => {});
+    const props = { models: {}, pinModels };
+    const ids = () => latest.modelsByEngine.claude.map((model) => model.id);
+    await render(props);
+    await act(async () => latest.refresh());
+    expect(ids()).toEqual(["speech-proxy/claude-sonnet", "gpt-4o"]);
+    expect(pinModels).toHaveBeenLastCalledWith({ claude: "speech-proxy/claude-sonnet" });
+
+    await render({ ...props, providers: { claude: "checked" } });
+    expect(ids()).toEqual(["gpt-4-vision-preview"]);
+    expect(latest.selectedModels.claude).toBe("gpt-4-vision-preview");
+    await render({ ...props, providers: { claude: PSEUDO_LOCAL } });
+    expect(ids()).toEqual(["opus"]);
+  });
+
+  it("渠道配置更新后撤下移除的选项，空白名单不会回退到自动探测", async () => {
+    const config = (models?: string[]) => cliConfigWith({
+      current: "relay",
+      providers: { relay: { baseUrl: "https://relay.example", models } },
+    });
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(config());
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValue({
+      models: ["old", "next", "unselected"],
+      endpoint: "https://relay.example",
+    });
+    engines = [engineInfo("claude", true)];
+    const pinModels = vi.fn(async () => {});
+    await render({ models: { claude: "old" }, pinModels });
+    await act(async () => latest.refresh());
+    expect(latest.selectedModels.claude).toBe("old");
+
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(config(["next"]));
+    await act(async () => notifyCliConfigChanged());
+    expect(latest.modelsByEngine.claude?.map((model) => model.id)).toEqual(["next"]);
+    expect(latest.modelResets).toEqual({ claude: "next" });
+    expect(pinModels).toHaveBeenLastCalledWith({ claude: "next" });
+
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(config([]));
+    await act(async () => notifyCliConfigChanged());
+    expect(latest.modelsByEngine.claude).toEqual([]);
+    expect(latest.modelResets).toEqual({ claude: "" });
+    expect(ipc.fetchProviderModels).toHaveBeenCalledTimes(1);
+  });
+
+  it("DSH 裸 ID 匹配唯一的宿主选择器，白名单不引入宿主的其他模型", async () => {
+    const bare = "deepseek-v4-pro";
+    const composite = `dsh-relay/${bare}`;
+    vi.mocked(ipc.getCliConfig).mockResolvedValue({
+      ...cliConfigWith(EMPTY_SECTION),
+      dsh: {
+        current: "dsh-relay",
         providers: {
-          cb1: {
-            name: "guomo",
-            model: "glm-5.3",
-          },
+          "dsh-relay": { model: bare, models: [bare, composite, "relay-chat"] },
         },
       },
     });
     vi.mocked(ipc.listEngineModels).mockResolvedValue({
-      models: [
-        { id: "custom:kimi-k3", name: "Kimi K3" },
-        { id: "hy4-preview", name: "Hunyuan 4 Preview" },
-        { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro" },
-      ],
+      models: [composite, "another-provider/host-only"].map((id) => ({ id, provider: id.split("/")[0] })),
       authoritative: true,
-    } as unknown as EngineCatalog);
-
-    await show([engineInfo("codebuddy", true)], undefined, { codebuddy: "cb1" });
-    const ids = latest.modelsByEngine.codebuddy?.map((m) => m.id);
-    expect(ids).toEqual(["glm-5.3", "custom:kimi-k3", "hy4-preview", "deepseek-v4-pro"]);
+    });
+    engines = [engineInfo("dsh", true)];
+    const pinModels = vi.fn(async () => {});
+    await render({ models: { dsh: bare }, pinModels });
+    expect(latest.modelsByEngine.dsh.map((model) => model.id)).toEqual([composite, "relay-chat"]);
+    expect(latest.selectedModels.dsh).toBe(composite);
+    expect(latest.modelResets).toEqual({});
+    expect(pinModels).not.toHaveBeenCalled();
   });
 
-  it("DSH 渠道裸模型 id 与目录的 provider/model 复合 id 合并为一行", async () => {
-    // 报告的问题:DSH 选择器里 deepseek-v4-pro(渠道配置的裸 id)与
-    // DeepSeek-V4-Pro(catalog 的 deepseek-official/deepseek-v4-pro)重复出现。
+  it("DSH 渠道使用自己的模型 ID，且配置与探测重复项只出现一次", async () => {
     vi.mocked(ipc.getCliConfig).mockResolvedValue({
       ...cliConfigWith(EMPTY_SECTION),
       dsh: {
         current: "ch1",
-        providers: { ch1: { name: "Deepseek", model: "deepseek-v4-pro" } },
+        providers: {
+          ch1: { name: "DeepSeek", baseUrl: "https://relay.example", model: "deepseek-v4-pro" },
+        },
       },
     });
     vi.mocked(ipc.listEngineModels).mockResolvedValue({
-      models: [
-        {
-          id: "deepseek-official/deepseek-v4-pro",
-          name: "DeepSeek-V4-Pro",
-          description: "Stronger agentic coding",
-          provider: "deepseek-official",
-        },
-        {
-          id: "deepseek-official/deepseek-flash",
-          name: "DeepSeek-V41-Flash",
-          provider: "deepseek-official",
-        },
-      ],
+      models: [{ id: "deepseek-official/deepseek-v4-pro", name: "Official", provider: "deepseek-official" }],
       authoritative: true,
-    } as unknown as EngineCatalog);
-
+    });
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValue({
+      models: ["deepseek-v4-pro", "relay/model-b"],
+      endpoint: "https://relay.example",
+    });
     await show([engineInfo("dsh", true)]);
-    const rows = latest.modelsByEngine.dsh ?? [];
-    expect(rows).toHaveLength(2);
-    expect(rows[0]?.id).toBe("deepseek-official/deepseek-v4-pro");
-    expect(rows[0]?.label).toBe("DeepSeek-V4-Pro");
-    expect(rows[0]?.description).toBe("Stronger agentic coding");
+    await act(async () => latest.refresh());
+    expect(latest.modelsByEngine.dsh?.map((model) => model.id)).toEqual(["deepseek-official/deepseek-v4-pro", "relay/model-b"]);
   });
+
+  it("自定义渠道探测自己的完整模型列表，不再只显示配置的单个模型", async () => {
+    // 报告的问题：CLI 管理里配置了多渠道，但每个渠道在对话里只能选到一个模型
+    // （渠道自己 settingsConfig.model 里存的那一个）——渠道的中继端点明明能
+    // 列出一整份模型清单，却从未被探测过。
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: null,
+        providers: {
+          relay1: {
+            name: "relay-one",
+            baseUrl: "https://relay-one.example/api",
+            apiKey: "key-1",
+            model: "saved-default",
+          },
+        },
+      }),
+    );
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValue({
+      models: ["relay-model-a", "relay-model-b", "relay-model-c"],
+      endpoint: "https://relay-one.example/api/v1/models",
+    });
+
+    await show([engineInfo("claude", true)], undefined, { claude: "relay1" });
+    await act(async () => latest.refresh());
+    expect(ipc.fetchProviderModels).toHaveBeenCalledWith(
+      "https://relay-one.example/api",
+      "key-1",
+    );
+    const ids = latest.modelsByEngine.claude?.map((m) => m.id) ?? [];
+    expect(ids).toEqual(["saved-default", "relay-model-a", "relay-model-b", "relay-model-c"]);
+  });
+
+  it("切换渠道后只展示该渠道自己探测到的模型，不残留上一个渠道的列表", async () => {
+    // 报告的问题：主页新对话里选中了渠道 B，模型列表却还是渠道 A 的——
+    // 探测结果此前只按引擎缓存，从不区分渠道。
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: null,
+        providers: {
+          relayA: { name: "A", baseUrl: "https://a.example", apiKey: "ka" },
+          relayB: { name: "B", baseUrl: "https://b.example", apiKey: "kb" },
+        },
+      }),
+    );
+    vi.mocked(ipc.fetchProviderModels).mockImplementation(async (baseUrl: string) => ({
+      models: baseUrl === "https://a.example" ? ["a-model-1"] : ["b-model-1", "b-model-2"],
+      endpoint: baseUrl,
+    }));
+
+    await show([engineInfo("claude", true)], undefined, { claude: "relayA" });
+    await act(async () => latest.refresh());
+    expect(latest.modelsByEngine.claude?.map((m) => m.id)).toEqual(
+      expect.arrayContaining(["a-model-1"]),
+    );
+    expect(latest.modelsByEngine.claude?.map((m) => m.id)).not.toEqual(
+      expect.arrayContaining(["b-model-1"]),
+    );
+
+    await show(null, undefined, { claude: "relayB" });
+    await act(async () => latest.refresh());
+    const idsForB = latest.modelsByEngine.claude?.map((m) => m.id) ?? [];
+    expect(idsForB).toEqual(["b-model-1", "b-model-2"]);
+  });
+
+
 });
 
 describe("useEngineModels pin effect", () => {
+  it("等待工作区目录时保留远程会话模型，避免按本机白名单重置", async () => {
+    const remote = Promise.withResolvers<EngineCatalog>();
+    engines = [engineInfo("claude", true)];
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(cliConfigWith({
+      current: "local",
+      providers: { local: { model: "local-model", models: ["local-model"] } },
+    }));
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(remote.promise);
+    const pinModels = vi.fn(async () => {});
+    await render({
+      models: { claude: "saved-local-model" },
+      displayedModels: { claude: "remote-model" },
+      pinModels,
+      workspacePath: WS_REMOTE,
+    });
+    expect(ipc.listEngineModels).toHaveBeenCalledWith("claude", WS_REMOTE);
+    expect(latest.selectedModels.claude).toBe("remote-model");
+    expect(latest.modelResets).toEqual({});
+    expect(pinModels).not.toHaveBeenCalled();
+
+    await act(async () => remote.resolve({
+      models: [{ id: "remote-model", provider: "anthropic" }],
+      authoritative: true,
+      remote: true,
+    }));
+    expect(latest.selectedModels.claude).toBe("remote-model");
+    expect(latest.modelResets).toEqual({});
+    expect(pinModels).not.toHaveBeenCalled();
+  });
+
   it("远端(remote)catalog 只做展示:永不触发 pin,不污染全局 models / persisted 默认", async () => {
     vi.mocked(ipc.listEngineModels).mockResolvedValue({
       models: [{ id: "remote-m1", name: "Remote M1" }],
@@ -240,6 +510,36 @@ describe("useEngineModels pin effect", () => {
     const pinModels = vi.fn(async () => {});
     await render({ models: { omp: "stale-id" }, pinModels });
     expect(pinModels).toHaveBeenCalledWith({ omp: "m1" });
+  });
+
+  it("渠道探测到的模型被选中后，不会被 pin effect 改回渠道配置的单个模型（issue 1 阻塞项回归）", async () => {
+    // 维护者复现：claude catalog 是 authoritative 的 [default, opus]，渠道
+    // relay1 自己的 model 字段是 saved-default，探测返回 [relay-model-a]；
+    // 把 models.claude 设为 relay-model-a 后，之前会立刻收到
+    // pinModels({ claude: "saved-default" })，把用户刚选的模型改回去。
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: {
+          relay1: { name: "relay-one", baseUrl: "https://relay-one.example", apiKey: "key-1", model: "saved-default" },
+        },
+      }),
+    );
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [{ id: "default", name: "Default" }, { id: "opus", name: "Opus" }],
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValue({
+      models: ["relay-model-a"],
+      endpoint: "https://relay-one.example",
+    });
+
+    const pinModels = vi.fn(async () => {});
+    await show([engineInfo("claude", true)], undefined, { claude: "relay1" });
+    await act(async () => latest.refresh());
+    await render({ models: { claude: "relay-model-a" }, pinModels, providers: { claude: "relay1" } });
+    await settle();
+    expect(pinModels).not.toHaveBeenCalled();
   });
 });
 
@@ -376,4 +676,106 @@ describe("useEngineModels refresh scope", () => {
     await show(null, "/ws-other");
     expect(latest.catalogs.omp?.models[0]?.id).toBe("local-new");
   });
+});
+
+describe("useEngineModels channel probe safety", () => {
+  it("停用的引擎即使配置了渠道，也不会被自动联网探测模型（issue 3 回归）", async () => {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: { relay1: { name: "r", baseUrl: "https://x.example", apiKey: "k" } },
+      }),
+    );
+    await show([engineInfo("claude", true, false)], undefined, { claude: "relay1" });
+    expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
+  });
+
+  it("渠道地址变更（notifyCliConfigChanged）后会重新探测，不再残留旧地址的结果（issue 4 回归）", async () => {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: { relay1: { name: "r", baseUrl: "https://a.example", apiKey: "k" } },
+      }),
+    );
+    const oldProbe = Promise.withResolvers<{ models: string[]; endpoint: string }>();
+    vi.mocked(ipc.fetchProviderModels).mockReturnValueOnce(oldProbe.promise);
+    await show([engineInfo("claude", true)], undefined, { claude: "relay1" });
+    act(() => { void latest.refresh(); });
+    await settle();
+    expect(ipc.fetchProviderModels).toHaveBeenCalledWith("https://a.example", "k");
+
+    // 在渠道编辑弹窗里把地址改成了 b.example。
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: { relay1: { name: "r", baseUrl: "https://b.example", apiKey: "k" } },
+      }),
+    );
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValueOnce({
+      models: ["b-model"],
+      endpoint: "https://b.example",
+    });
+    await act(async () => {
+      notifyCliConfigChanged();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await settle();
+    await act(async () => latest.refresh());
+    expect(ipc.fetchProviderModels).toHaveBeenLastCalledWith("https://b.example", "k");
+    await act(async () => oldProbe.resolve({ models: ["a-model"], endpoint: "https://a.example" }));
+    expect(latest.modelsByEngine.claude?.map((model) => model.id)).toEqual(["b-model"]);
+  });
+
+  it("探测失败一次后，配置变更事件会让它重新探测，而不是永久停在失败状态（issue 4 回归）", async () => {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: { relay1: { name: "r", baseUrl: "https://down.example", apiKey: "k" } },
+      }),
+    );
+    vi.mocked(ipc.fetchProviderModels).mockRejectedValueOnce(new Error("down"));
+    await show([engineInfo("claude", true)], undefined, { claude: "relay1" });
+    await act(async () => latest.refresh());
+    expect(ipc.fetchProviderModels).toHaveBeenCalledTimes(1);
+
+    // 真实后端每次应答都是新反序列化出来的对象，不会是同一个引用；这里重新
+    // mock 一份内容相同但引用不同的新对象，否则 React 的 setState 会因为
+    // 引用相等直接跳过重渲染，探测 effect 也就不会重新跑。
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      cliConfigWith({
+        current: "relay1",
+        providers: { relay1: { name: "r", baseUrl: "https://down.example", apiKey: "k" } },
+      }),
+    );
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValueOnce({
+      models: ["now-up"],
+      endpoint: "https://down.example",
+    });
+    await act(async () => {
+      notifyCliConfigChanged();
+      await Promise.resolve();
+    });
+    await settle();
+    await act(async () => latest.refresh());
+    expect(ipc.fetchProviderModels).toHaveBeenCalledTimes(2);
+  });
+});
+
+it("inline Codex primary receives refreshes in either order and an ambiguous config never probes its fallback URL", async () => {
+  engines = [engineInfo("codex", true)];
+  for (const entries of [
+    'backup = { base_url = "https://backup.example" }, main = { base_url = "https://main.example" }',
+    'main = { base_url = "https://main.example" }, backup = { base_url = "https://backup.example" }',
+  ]) {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue({ ...cliConfigWith(EMPTY_SECTION), codex: { current: "relay", providers: { relay: { baseUrl: "https://backup.example", apiKey: "fake", settingsConfig: { config: `model_provider = "main"\nmodel_providers = { ${entries} }` } } } } });
+    await render({ models: {}, activeEngine: "codex", pinModels: noopPin });
+    await act(async () => latest.refresh());
+    expect(ipc.fetchProviderModels).toHaveBeenLastCalledWith("https://main.example", "fake");
+  }
+  expect(vi.mocked(ipc.fetchProviderModels).mock.calls.every(([url]) => url === "https://main.example")).toBe(true);
+  vi.mocked(ipc.fetchProviderModels).mockClear();
+  vi.mocked(ipc.getCliConfig).mockResolvedValue({ ...cliConfigWith(EMPTY_SECTION), codex: { current: "relay", providers: { relay: { baseUrl: "https://backup.example", apiKey: "fake", settingsConfig: { config: 'model_provider = "missing"\nmodel_providers = { backup = { base_url = "https://backup.example" } }' } } } } });
+  await act(async () => latest.refresh());
+  expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
 });

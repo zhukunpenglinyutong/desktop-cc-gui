@@ -144,7 +144,16 @@ pub fn import_legacy_config_once() {
             .map(str::to_string);
         if let Some(target) = config.section_mut(engine) {
             target.providers = providers;
-            target.current = current;
+            target.current = current.map(|id| {
+                if is_official_provider(&id) || id == DISABLED_PROVIDER_ID {
+                    return id;
+                }
+                find_legacy_provider_id(target, &id)
+                    .ok()
+                    .flatten()
+                    .map(str::to_string)
+                    .unwrap_or(id)
+            });
         }
     }
     let _ = write_config(&config);
@@ -167,39 +176,66 @@ fn is_official_provider(id: &str) -> bool {
     id.is_empty() || id == LOCAL_PROVIDER_ID || id == LEGACY_LOCAL_CONFIG_TOML_ID
 }
 
-/// Helper to find a provider in a section by exact id or by plugin prefix/suffix match.
+/// Canonicalize an alias when importing old config or explicitly changing the default.
 /// For example, "custom_123" matches "plugin_model-switcher_custom_123",
 /// and "plugin_model-switcher_custom_123" matches "custom_123".
 /// More than one fuzzy candidate is an error: picking by insertion order
 /// could silently send the conversation to the wrong endpoint.
-pub(crate) fn find_provider<'a>(
+fn find_legacy_provider_id<'a>(
     section: &'a ProviderSection,
     id: &str,
-) -> Result<Option<(&'a str, &'a Value)>, String> {
-    if let Some((k, v)) = section.providers.get_key_value(id) {
-        return Ok(Some((k.as_str(), v)));
+) -> Result<Option<&'a str>, String> {
+    if let Some((key, _)) = section.providers.get_key_value(id) {
+        return Ok(Some(key.as_str()));
     }
     // Fuzzy both ways: a key ending with "_<id>" (caller passed the id
     // without its plugin prefix), or the id ending with "_<key>" (caller
     // passed it with an extra prefix).
     let mut matches = section
         .providers
-        .iter()
-        .filter(|(k, _)| k.ends_with(&format!("_{id}")) || id.ends_with(&format!("_{k}")));
-    let first = matches.next();
-    if let Some((second, _)) = matches.next() {
-        let first_key = first.map(|(k, _)| k.as_str()).unwrap_or("");
-        return Err(format!(
-            "provider id {id} is ambiguous: matches {first_key} and {second}"
-        ));
+        .keys()
+        .filter(|key| key.ends_with(&format!("_{id}")) || id.ends_with(&format!("_{key}")));
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if let Some(second) = matches.next() {
+        return Err(format!("provider id {id} is ambiguous: matches {first} and {second}"));
     }
-    Ok(first.map(|(k, v)| (k.as_str(), v)))
+    Ok(Some(first.as_str()))
 }
 
-/// Env a spawn should inject for `provider_id` on `engine`. Official / empty
-/// / unknown-but-pseudo ids yield an empty map (the CLI's own files apply).
-/// `__disabled__` is a launch error. Claude is injected the same way as the
-/// other engines — unlike the old spawn path which skipped it.
+fn select_provider<'a>(
+    config: &'a CliConfig,
+    engine: &str,
+    requested: Option<&str>,
+) -> Result<(&'a str, Option<&'a Value>), String> {
+    let section = config
+        .section(engine)
+        .ok_or_else(|| format!("unknown engine: {engine}"))?;
+    let current = section.current.as_deref().unwrap_or("").trim();
+    let id = requested.map(str::trim).filter(|id| !id.is_empty()).unwrap_or(current);
+    if current == DISABLED_PROVIDER_ID || id == DISABLED_PROVIDER_ID {
+        return Err(format!("engine {engine} is disabled"));
+    }
+    if is_official_provider(id) {
+        return Ok((LOCAL_PROVIDER_ID, None));
+    }
+    // A nonempty current or session binding identifies an endpoint. Leaving
+    // it unresolved could send the turn through a different account.
+    section
+        .providers
+        .get_key_value(id)
+        .map(|(key, provider)| (key.as_str(), Some(provider)))
+        .ok_or_else(|| format!("CCGUI_PROVIDER_NOT_FOUND: {id}"))
+}
+
+/// Canonicalize a selection for persistence or check it before reusing a run.
+pub(crate) fn selected_provider_id(engine: &str, requested: Option<&str>) -> Result<String, String> {
+    Ok(select_provider(&read_config()?, engine, requested)?.0.to_string())
+}
+
+/// Env a spawn should inject for the selected channel. Official uses the
+/// CLI's own files and disabled engines refuse launch.
 pub fn resolve_provider_env(
     engine: &str,
     provider_id: Option<&str>,
@@ -209,43 +245,24 @@ pub fn resolve_provider_env(
         .unwrap_or_else(|| Ok(HashMap::new()))
 }
 
-/// Read one channel snapshot for the whole launch (env and native overrides).
 pub(crate) fn resolve_provider(
     engine: &str,
     provider_id: Option<&str>,
 ) -> Result<Option<Value>, String> {
+    Ok(resolve_launch_provider(engine, provider_id)?.1)
+}
+
+/// Read the canonical id and config from a single launch snapshot.
+pub(crate) fn resolve_launch_provider(
+    engine: &str,
+    provider_id: Option<&str>,
+) -> Result<(String, Option<Value>), String> {
     let config = read_config()?;
-    let section = config
-        .section(engine)
-        .ok_or_else(|| format!("unknown engine: {engine}"))?;
-    crate::provider_files::migrate_legacy(engine, section)?;
-    let explicit = provider_id.map(str::trim).filter(|s| !s.is_empty());
-    let id = explicit.unwrap_or_else(|| section.current.as_deref().unwrap_or("").trim());
-    if id == DISABLED_PROVIDER_ID {
-        return Err(format!("engine {engine} is disabled"));
+    let (id, provider) = select_provider(&config, engine, provider_id)?;
+    if let Some(section) = config.section(engine) {
+        crate::provider_files::migrate_legacy(engine, section)?;
     }
-    if is_official_provider(id) {
-        return Ok(None);
-    }
-
-    if let Some((_matched_key, provider)) = find_provider(section, id)? {
-        return Ok(Some(provider.clone()));
-    }
-
-    if explicit.is_some() {
-        // An explicitly chosen channel that no longer resolves must not
-        // silently reroute the conversation to whatever channel is current:
-        // the user picked an endpoint. Fail the send so they can re-pick.
-        return Err(format!("provider {id} not found for engine {engine}"));
-    }
-
-    // Only the stored current id may be stale (the channel was deleted out
-    // from under the config): fall back to the official config rather than
-    // fail every send.
-    eprintln!(
-        "[config] current provider {id} not found for {engine}, falling back to official config"
-    );
-    Ok(None)
+    Ok((id.to_string(), provider.cloned()))
 }
 
 // ==================== Commands ====================
@@ -379,7 +396,7 @@ fn set_current_provider_inner(
             && id != DISABLED_PROVIDER_ID
             && id != LEGACY_LOCAL_CONFIG_TOML_ID
         {
-            if let Some((matched_key, _)) = find_provider(section, &id)? {
+            if let Some(matched_key) = find_legacy_provider_id(section, &id)? {
                 section.current = Some(matched_key.to_string());
                 return Ok(());
             }
@@ -543,19 +560,23 @@ mod tests {
     }
 
     #[test]
-    fn resolve_provider_env_matches_plugin_prefix_and_falls_back() {
+    fn selecting_a_legacy_alias_saves_the_complete_provider_id() {
         let _scratch = Scratch::new();
+        let full_id = "plugin_model-switcher_custom_1789366959743";
         seed_channel(
             "claude",
-            "plugin_model-switcher_custom_1789366959743",
-            Some("plugin_model-switcher_custom_1789366959743"),
+            full_id,
+            None,
             json!({
                 "baseUrl": "https://tobapi.example.com",
                 "apiKey": "sk-test",
             }),
         );
-        // Suffix match: caller passes unprefixed id from plugin
-        let env = resolve_provider_env("claude", Some("custom_1789366959743")).unwrap();
+        let alias = "custom_1789366959743";
+        let store = ConfigStore::default();
+        set_current_provider_inner(&store, "claude".into(), alias.into()).unwrap();
+        assert_eq!(selected_provider_id("claude", None).unwrap(), full_id);
+        let env = resolve_provider_env("claude", Some(full_id)).unwrap();
         assert_eq!(
             env.get("ANTHROPIC_BASE_URL").map(String::as_str),
             Some("https://tobapi.example.com")
@@ -565,15 +586,59 @@ mod tests {
             Some("sk-test")
         );
 
-        // A stale explicit id must fail, not silently reroute the
-        // conversation to whatever channel happens to be current.
-        let stale = resolve_provider_env("claude", Some("deleted_channel_123"));
-        assert!(stale.is_err(), "stale explicit provider id must error");
-        assert!(stale.unwrap_err().contains("deleted_channel_123"));
     }
 
     #[test]
-    fn find_provider_fails_on_ambiguous_suffix_match() {
+    fn deleted_provider_bindings_error_until_the_user_selects_another_channel() {
+        let _scratch = Scratch::new();
+        let deleted = "plugin_model-switcher_custom_123";
+        let backup = "custom_123";
+        seed_channel("claude", deleted, Some(deleted), json!({"baseUrl": "https://deleted.example"}));
+        let store = ConfigStore::default();
+        upsert_provider_inner(
+            &store,
+            "claude".into(),
+            backup.into(),
+            json!({"baseUrl": "https://backup.example"}),
+        ).unwrap();
+        delete_provider_inner(&store, "claude".into(), deleted.into()).unwrap();
+        let missing = format!("CCGUI_PROVIDER_NOT_FOUND: {deleted}");
+
+        // The delete action resets the default for unbound new chats only.
+        assert!(resolve_provider_env("claude", None).unwrap().is_empty());
+        assert_eq!(resolve_provider_env("claude", Some(deleted)).unwrap_err(), missing);
+
+        set_current_provider_inner(&store, "claude".into(), backup.into()).unwrap();
+        assert_eq!(resolve_provider_env("claude", Some(deleted)).unwrap_err(), missing);
+        assert_eq!(selected_provider_id("claude", Some(deleted)).unwrap_err(), missing);
+        assert_eq!(
+            resolve_provider_env("claude", Some(backup)).unwrap()["ANTHROPIC_BASE_URL"],
+            "https://backup.example"
+        );
+        assert!(resolve_provider_env("claude", Some(LOCAL_PROVIDER_ID)).unwrap().is_empty());
+
+        // Also fail closed if a stale default survives a manual config edit.
+        let mut config = read_config().unwrap();
+        config.section_mut("claude").unwrap().current = Some(deleted.to_string());
+        write_config(&config).unwrap();
+        assert_eq!(resolve_provider_env("claude", None).unwrap_err(), missing);
+    }
+
+    #[test]
+    fn a_foreign_exact_provider_id_cannot_match_this_engines_legacy_suffix() {
+        let id = "shared-id";
+        let mut config = CliConfig::default();
+        config.section_mut("pi").unwrap().providers.insert(id.into(), json!({}));
+        config.section_mut("claude").unwrap().providers.insert(format!("plugin_{id}"), json!({}));
+        assert_eq!(
+            select_provider(&config, "claude", Some(id)).unwrap_err(),
+            "CCGUI_PROVIDER_NOT_FOUND: shared-id"
+        );
+        assert_eq!(select_provider(&config, "pi", Some(id)).unwrap().0, id);
+    }
+
+    #[test]
+    fn legacy_alias_lookup_fails_on_ambiguous_suffix_match() {
         let _scratch = Scratch::new();
         let mut section = ProviderSection::default();
         section.providers.insert(
@@ -584,13 +649,13 @@ mod tests {
             "plugin_b_custom_1".to_string(),
             json!({"baseUrl": "https://b.example"}),
         );
-        assert!(find_provider(&section, "custom_1").is_err());
+        assert!(find_legacy_provider_id(&section, "custom_1").is_err());
         // Exact id still wins over fuzzy candidates.
         section.providers.insert(
             "custom_1".to_string(),
             json!({"baseUrl": "https://exact.example"}),
         );
-        let (key, _) = find_provider(&section, "custom_1").unwrap().unwrap();
+        let key = find_legacy_provider_id(&section, "custom_1").unwrap().unwrap();
         assert_eq!(key, "custom_1");
     }
 

@@ -120,7 +120,7 @@ export const EMPTY_SESSION: SessionState = {
 /** The model one session runs with, most specific first:
  *
  *  1. the tab's own pick (an explicit choice for this session),
- *  2. what the engine reported running for this session,
+ *  2. what the engine reported running, or "" to use the channel default,
  *  3. the model this session's history was written with,
  *  4. the engine default (new chats, sessions with no history yet).
  *
@@ -134,8 +134,8 @@ export function resolveSessionModel(
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
-  if (tab.model) return tab.model;
-  if (session?.activeModel) return session.activeModel;
+  if (tab.model !== undefined) return tab.model;
+  if (session?.activeModel != null) return session.activeModel;
   const messages = session?.messages;
   if (messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -163,8 +163,8 @@ export function resolveLaunchModel(
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
-  if (tab.model) return tab.model;
-  if (session?.requestedModel) return session.requestedModel;
+  if (tab.model !== undefined) return tab.model;
+  if (session?.requestedModel != null) return session.requestedModel;
   // A historical row and `activeModel` are display-side evidence. They may
   // contain a gateway's renamed served id, and after a restart there is no
   // runtime marker left to distinguish it from a request selector.
@@ -203,7 +203,9 @@ export function resolveSessionProvider(
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
-  if (tab.sessionId === null && tab.provider) return tab.provider;
+  // A pending session's activeProvider records the channel of its in-flight
+  // send. Until an id is assigned, a new attempt still follows the tab pick.
+  if (tab.sessionId === null) return tab.provider || engineDefault;
   if (session?.activeProvider) return session.activeProvider;
   return engineDefault;
 }

@@ -8,6 +8,7 @@ import {
   CodexFormSections,
   FlatModelSection,
   ProviderBasicFields,
+  ProviderModelsSection,
   ProviderPresetSections,
 } from "./ProviderFormSections";
 import { useProviderForm } from "./useProviderForm";
@@ -22,7 +23,7 @@ import { useProviderForm } from "./useProviderForm";
  *     apiKey/model mirrors are extracted from them at submit for the row
  *     display and model picker).
  *   - kimi/grok/pi/omp/dsh: preset cards → flat name/remark/URL/key/model,
- *     with a 拉取模型 datalist on the model field.
+ *     with a shared model whitelist editor.
  *
  * `raw` stays with the parent and is merged back on save so fields this form
  * doesn't know (source, customModels, …) survive.
@@ -33,6 +34,7 @@ export interface ProviderFormValue {
   baseUrl: string;
   apiKey: string;
   model: string;
+  models?: string[];
   /** claude: full settings.json text → stored as settingsConfig. */
   settingsJson: string;
   /** codex: config.toml text → stored as settingsConfig.config. */
@@ -57,6 +59,7 @@ export function ProviderDialog({ engine, title, initial, onSubmit, onCancel }: P
 
   return (
     <ModalShell
+      label={title}
       onClose={onCancel}
       className="max-h-[calc(100vh-48px)] w-[560px] max-w-[calc(100vw-32px)] overflow-y-auto p-6"
     >
@@ -83,6 +86,7 @@ export function ProviderDialog({ engine, title, initial, onSubmit, onCancel }: P
       >
         <ProviderPresetSections engine={engine} form={form} />
         <ProviderBasicFields engine={engine} form={form} />
+        <ProviderModelsSection form={form} />
         <ClaudeFormSections engine={engine} form={form} />
         <FlatModelSection engine={engine} form={form} />
         <CodexFormSections engine={engine} form={form} />

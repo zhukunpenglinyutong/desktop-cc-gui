@@ -59,6 +59,7 @@
     "rehype-sanitize": "^6.0.0",
     "remark-gfm": "^4",
     "remark-math": "^6.0.0",
+    "smol-toml": "1.9.1",
     "streamdown": "^2.6.0",
     "tailwind-merge": "^3.6.0",
     "unified": "^11.0.5",

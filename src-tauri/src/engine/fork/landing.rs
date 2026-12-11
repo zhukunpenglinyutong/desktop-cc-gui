@@ -797,7 +797,7 @@ fn inherit_session_memory(
         }
     }
     if let Some(provider) = present(&source.provider) {
-        if let Err(e) = db.remember_session_provider(engine, target_session_id, &provider, now) {
+        if let Err(e) = db.remember_session_provider(engine, target_session_id, &provider, now, false) {
             degraded.push("provider".into());
             eprintln!("[fork] 分支 {target_session_id} 未能继承供应商（{e}）");
         }

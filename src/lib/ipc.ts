@@ -47,8 +47,7 @@ export interface SessionMeta {
   messageCount: number;
   pinned: boolean;
   customTitle: string | null;
-  /** Model this app last sent for the session ("provider/model"), absent when
-   * it never sent one — see ipc.rememberSessionModel. */
+  /** Saved model selector, or "" to use the bound channel's default. */
   model?: string | null;
   /** Reasoning effort this app last sent for the session, absent when it never
    *  recorded one — see ipc.rememberSessionEffort. */
@@ -1642,6 +1641,7 @@ export const ipc = {
      *  仍然作为普通提示词发给 CLI。 */
     nativeCompact?: boolean;
     imagePaths: string[] | null;
+    /** Empty opts into the selected channel's own default. */
     model: string | null;
     effort: string | null;
     permission: string | null;
@@ -1876,8 +1876,8 @@ export const ipc = {
     }),
   /** Remember the in-app channel a session ran, so reopening it keeps that
    *  channel without rewriting the CLI's own config file. */
-  rememberSessionProvider: (engine: string, sessionId: string, providerId: string) =>
-    invoke<void>("remember_session_provider", { engine, sessionId, providerId }),
+  rememberSessionProvider: (engine: string, sessionId: string, providerId: string, resetModel?: boolean) =>
+    invoke<void>("remember_session_provider", { engine, sessionId, providerId, resetModel }),
   rescanSessions: () => invoke<void>("rescan_sessions"),
   listWorkspaces: () => invoke<Workspace[]>("list_workspaces"),
   addWorkspace: (path: string, meta?: Record<string, unknown>) =>

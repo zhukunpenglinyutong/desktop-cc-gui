@@ -177,3 +177,17 @@ describe("OMP ACP daemon prewarm and close lifecycle", () => {
     expect(closeOmp).toHaveBeenCalledWith("s1");
   });
 });
+
+describe("channel-scoped model reset", () => {
+  it("does not apply a stale whitelist decision to a tab that changed channels", () => {
+    const tab = { ...makeTab("s1"), model: "relay-model" };
+    const { store, actions } = setup([tab], {
+      "omp/s1": { ...EMPTY_SESSION, activeProvider: "new-channel" },
+    });
+
+    actions.resetTabModel(tab, "fallback-model", "old-channel");
+    expect(store.getState().active?.model).toBe("relay-model");
+    actions.resetTabModel(tab, "fallback-model", "new-channel");
+    expect(store.getState().active?.model).toBe("fallback-model");
+  });
+});

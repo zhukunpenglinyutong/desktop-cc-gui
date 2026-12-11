@@ -5,6 +5,7 @@ import {
   claudeSettingsJson,
   codexAuthJson,
   codexConfigToml,
+  providerModelConnection,
 } from "./providers";
 import type { CliConfigState } from "./useCliConfig";
 
@@ -13,8 +14,10 @@ import type { CliConfigState } from "./useCliConfig";
 export function CliProviderDialog({ cli }: { cli: CliConfigState }) {
   const { t, engine, dialog, setDialog, saveProvider } = cli;
   if (!dialog) return null;
+  const entry = dialog.entry;
   return (
     <ProviderDialog
+      key={`${engine}:${dialog.entry?.id ?? ""}`}
       engine={engine}
       title={
         dialog.entry
@@ -22,16 +25,16 @@ export function CliProviderDialog({ cli }: { cli: CliConfigState }) {
           : t("settings.cliDialogAddEngine", { name: CLI_DISPLAY_NAMES[engine] })
       }
       initial={
-        dialog.entry
+          entry
           ? {
-              name: dialog.entry.name,
-              remark: dialog.entry.remark,
-              baseUrl: dialog.entry.baseUrl,
-              apiKey: dialog.entry.apiKey,
-              model: dialog.entry.model,
-              settingsJson: engine === "claude" ? claudeSettingsJson(dialog.entry.raw) : "",
-              configToml: engine === "codex" ? codexConfigToml(dialog.entry.raw) : "",
-              authJson: engine === "codex" ? codexAuthJson(dialog.entry.raw) : "",
+              name: entry.name,
+              remark: entry.remark,
+              ...providerModelConnection(engine, entry),
+              model: entry.model,
+              models: entry.models,
+              settingsJson: engine === "claude" ? claudeSettingsJson(entry.raw) : "",
+              configToml: engine === "codex" ? codexConfigToml(entry.raw) : "",
+              authJson: engine === "codex" ? codexAuthJson(entry.raw) : "",
             }
           : undefined
       }

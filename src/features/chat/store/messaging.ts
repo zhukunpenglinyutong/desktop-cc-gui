@@ -17,7 +17,6 @@ import {
   patchSession,
   resolveLaunchModel,
   resolveSessionEffort,
-  resolveSessionProvider,
   routeRun,
   rememberSettledRun,
   runRouting,
@@ -44,7 +43,6 @@ import {
   rememberEffortForRun,
   patchQuestionByRequestId,
   reapOrphanedRuns,
-  rememberProviderForRun,
   upsertSessionMetaInto,
 } from "./engine-events";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
@@ -86,7 +84,7 @@ import {
   runBeforeSwitch,
 } from "@/features/plugins/runtime/hooks";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionSelection } from "./selection";
+import { sessionProvider, sessionSelection, usesEngineDefaultProvider } from "./selection";
 import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
 import type {
@@ -251,12 +249,10 @@ export function createMessagingActions(
     // requestedModel, and a resolver reading it afterwards would see its own
     // write instead of the session's own record.
     // The session's own model, not the engine default: continuing a
-    // conversation keeps running the model that conversation uses. Only the
-    // request side is read here — what the engine reported running is response
-    // evidence and must never become the next `--model` (#1554).
-    const model =
-      resolveLaunchModel(tab, get().bySession[key], get().models[engine]) ||
-      null;
+    const state = get();
+    const provider = sessionProvider(state, tab) ?? null;
+    const defaultModel = usesEngineDefaultProvider(state, engine, provider) ? state.models[engine] : "";
+    const model = resolveLaunchModel(tab, state.bySession[key], defaultModel) || null;
     // Remember what this session runs, spelled as the picker spells it: the
     // engine's own transcript keeps only the bare model name, so this record
     // is what a restart or another client reads back (see
@@ -284,21 +280,6 @@ export function createMessagingActions(
           ?.catch(() => {});
       } else {
         rememberEffortForRun(key, effort);
-      }
-    }
-    const provider =
-      resolveSessionProvider(
-        tab,
-        get().bySession[key],
-        get().providers[engine],
-      ) ?? null;
-    if (provider) {
-      if (tab.sessionId) {
-        void ipc
-          .rememberSessionProvider?.(engine, tab.sessionId, provider)
-          ?.catch(() => {});
-      } else {
-        rememberProviderForRun(key, provider);
       }
     }
     // Optimistic user message.
@@ -333,7 +314,7 @@ export function createMessagingActions(
         // The launch record: this is what the next send starts from.
         requestedModel: model,
         activeEffort: effort,
-        activeProvider: provider,
+        ...(!tab.sessionId ? { activeProvider: provider } : {}),
         // 电脑操控 is per-send opt-in (never sticky: a later ordinary
         // message must not silently regain machine control). The record only
         // feeds resendLastUser, which repeats this very message.
@@ -442,6 +423,10 @@ export function createMessagingActions(
         computerUse: options?.computerUse === true,
         memoryBot: memoryToolAvailable ? pinnedBot.id : null,
       });
+      if (provider && tab.sessionId && sessionProvider(get(), tab) === provider) {
+        patchSession(set, key, { activeProvider: provider });
+        void ipc.rememberSessionProvider?.(engine, tab.sessionId, provider)?.catch(() => {});
+      }
       confirmPromptContributions(promptContributions);
       if (switchEvent) {
         set((s) => ({
@@ -474,7 +459,8 @@ export function createMessagingActions(
       // done that carried the id silently): without it the tab stays pending
       // forever and no one clears its streaming flag. If onSession already
       // migrated the state, bySession[key] is gone and this stays a no-op.
-      const stillPending = get().bySession[key] !== undefined;
+      const pending = get().bySession[key];
+      const stillPending = pending !== undefined;
       if (result.sessionId && !tab.sessionId
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
         // Preassigned native id (grok): adopt immediately.
@@ -495,9 +481,9 @@ export function createMessagingActions(
             .rememberSessionEffort?.(engine, result.sessionId, effort)
             ?.catch(() => {});
         }
-        if (provider) {
+        if (pending?.activeProvider) {
           void ipc
-            .rememberSessionProvider?.(engine, result.sessionId, provider)
+            .rememberSessionProvider?.(engine, result.sessionId, pending.activeProvider)
             ?.catch(() => {});
         }
         void reapOrphanedRuns(set, routeRun(result.runId, newKey));
@@ -529,7 +515,7 @@ export function createMessagingActions(
                 return t;
               }
               stamped = true;
-              return { ...t, sessionId: result.sessionId, effort: undefined };
+              return { ...t, sessionId: result.sessionId, effort: undefined, provider: undefined };
             }),
           );
           // Only the active tab adopts the native id on `active`; a
@@ -539,7 +525,7 @@ export function createMessagingActions(
             s.active.engine === engine &&
             s.active.sessionId === null &&
             s.active.workspacePath === tab.workspacePath
-              ? { ...s.active, sessionId: result.sessionId, effort: undefined }
+              ? { ...s.active, sessionId: result.sessionId, effort: undefined, provider: undefined }
               : s.active;
           // The draft typed while the CLI was starting follows the tab to the
           // native key: the composer reads the native key afterwards, so a
@@ -656,7 +642,7 @@ export function createMessagingActions(
         streamingByKey: setStreamingFlag(s.streamingByKey, failedKey, false),
       }));
       patchSession(set, failedKey, {
-        error: String(error),
+        error: errorText(error),
         streaming: false,
         turnStartedAt: null,
       });

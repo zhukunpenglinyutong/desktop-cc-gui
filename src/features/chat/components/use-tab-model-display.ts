@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { EFFORT_LEVELS, type EffortLevel } from "@/components/application/ai-chat/effort-levels";
 import { useChatStore, type ActiveSession } from "../store";
 import { memoizeMessageHistory } from "./memoize-message-history";
+import { sessionProvider, usesEngineDefaultProvider } from "../store/selection";
 
 /** Session records and history rows carry plain strings; anything that is not
  *  one of the picker's stops (a hand-edited settings file, an engine that
@@ -37,6 +38,9 @@ export function useTabModelDisplay({
   efforts: Record<string, EffortLevel>;
   providers: Record<string, string>;
 }) {
+  const tabProvider = useChatStore((s) =>
+    active?.engine === activeEngine ? sessionProvider(s, active) : undefined,
+  );
   const sessionActiveModel = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.activeModel ?? null) : null,
   );
@@ -54,13 +58,9 @@ export function useTabModelDisplay({
     if (!active || active.engine !== activeEngine) return undefined;
     // tab pick → what the engine reported running → this session's history
     // → the engine default for a session with nothing recorded yet.
-    return (
-      active.model ||
-      sessionActiveModel ||
-      sessionHistoryModel ||
-      models[activeEngine]
-    );
-  }, [active, activeEngine, sessionActiveModel, sessionHistoryModel, models]);
+    const defaultModel = usesEngineDefaultProvider({ providers }, activeEngine, tabProvider) ? models[activeEngine] : "";
+    return active.model ?? sessionActiveModel ?? (sessionHistoryModel || defaultModel);
+  }, [active, activeEngine, sessionActiveModel, sessionHistoryModel, models, providers, tabProvider]);
   const sessionActiveEffort = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.activeEffort ?? null) : null,
   );
@@ -101,19 +101,6 @@ export function useTabModelDisplay({
         : efforts,
     [tabEffort, efforts, activeEngine],
   );
-  // Channel has no transcript scan: native files never record it. Tab
-  // override only on a pending new-chat (same as effort).
-  const sessionActiveProvider = useChatStore((s) =>
-    sessionKey ? (s.bySession[sessionKey]?.activeProvider ?? null) : null,
-  );
-  const tabProvider = useMemo(() => {
-    if (!active || active.engine !== activeEngine) return undefined;
-    return (
-      (active.sessionId === null ? active.provider : undefined) ||
-      sessionActiveProvider ||
-      providers[activeEngine]
-    );
-  }, [active, activeEngine, sessionActiveProvider, providers]);
   const displayProviders = useMemo(
     () =>
       tabProvider !== undefined

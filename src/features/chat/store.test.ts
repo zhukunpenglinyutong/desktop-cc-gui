@@ -29,6 +29,7 @@ vi.mock("@/lib/ipc", () => ({
     closeIdleCodeBuddy: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
+    rememberSessionProvider: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
     listPendingPlanReviews: vi.fn(async () => []),
@@ -1446,6 +1447,83 @@ describe("session://selection-changed emissions", () => {
       activated.dispose();
       changed.dispose();
     }
+  });
+
+  it.each(["response", "session event"])("keeps both sends on the draft's channel when the %s assigns its id first", async (first) => {
+    const pending = { engine: "claude", sessionId: null, workspacePath: WS, provider: "channel-a" };
+    const sessionId = "bound-session";
+    useChatStore.setState({
+      active: pending, openTabs: [pending], sessions: [], providers: { claude: "channel-b" },
+    });
+    const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
+    const firstSend = useChatStore.getState().send("first", []);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+    const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    const deps = engineDeps();
+
+    if (first === "session event") {
+      handleEngineEvents([
+        { engine: "claude", runId, sessionId: null, seq: 1, kind: "session", data: sessionId },
+      ], deps);
+    } else {
+      response.resolve({ runId, sessionId });
+      await firstSend;
+    }
+    expect(useChatStore.getState().active?.sessionId).toBe(sessionId);
+    handleEngineEvents([
+      { engine: "claude", runId, sessionId, seq: 2, kind: "done", data: {} },
+    ], deps);
+    await useChatStore.getState().send("second", []);
+    expect(vi.mocked(ipc.sendMessage).mock.calls.map(([request]) => [
+      request.sessionId, request.providerId,
+    ])).toEqual([[null, "channel-a"], [sessionId, "channel-a"]]);
+
+    response.resolve({ runId, sessionId });
+    await firstSend;
+  });
+
+  it.each(["response", "session event"])("retains the deleted launch channel across restart when the %s assigns its id first", async (first) => {
+    const pending = { engine: "claude", sessionId: null, workspacePath: WS, provider: "channel-a" };
+    const sessionId = "bound-session";
+    useChatStore.setState({
+      active: pending, openTabs: [pending], sessions: [], providers: { claude: "channel-a" },
+    });
+    const saved = new Map<string, string>();
+    vi.mocked(ipc.rememberSessionProvider).mockImplementation(async (_engine, id, provider) => { saved.set(id, provider); });
+    const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
+    const firstSend = useChatStore.getState().send("first", []);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+    const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    // A disappears after launch while B becomes the default.
+    useChatStore.setState({ providers: { claude: "channel-b" } });
+    const deps = engineDeps();
+
+    if (first === "session event") {
+      handleEngineEvents([
+        { engine: "claude", runId, sessionId: null, seq: 1, kind: "session", data: sessionId },
+      ], deps);
+    } else {
+      response.resolve({ runId, sessionId });
+      await firstSend;
+    }
+    expect(useChatStore.getState().active?.sessionId).toBe(sessionId);
+    handleEngineEvents([
+      { engine: "claude", runId, sessionId, seq: 2, kind: "done", data: {} },
+    ], deps);
+    response.resolve({ runId, sessionId });
+    await firstSend;
+    expect(ipc.rememberSessionProvider).toHaveBeenCalledWith("claude", sessionId, "channel-a");
+    // Reload metadata as a new process would, without runtime SessionState.
+    const row = useChatStore.getState().sessions.find((meta) => meta.sessionId === sessionId)!;
+    useChatStore.setState({ bySession: {}, sessions: [{ ...row, engine: "claude", sessionId, provider: saved.get(sessionId) }], streamingByKey: {} });
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce("CCGUI_PROVIDER_NOT_FOUND: channel-a");
+    await useChatStore.getState().send("second", []);
+    expect(vi.mocked(ipc.sendMessage).mock.calls.map(([request]) => [
+      request.sessionId, request.providerId,
+    ])).toEqual([[null, "channel-a"], [sessionId, "channel-a"]]);
+
   });
 
   it("does not read the adoption's half-applied tab strip as a model change", async () => {

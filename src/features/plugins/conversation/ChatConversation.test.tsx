@@ -16,7 +16,7 @@ vi.mock("@/components/application/ai-chat/add-menu", () => ({ AddMenu: () => nul
 vi.mock("@/components/application/ai-chat/permission-menu", () => ({ PermissionMenu: () => null }));
 vi.mock("@/features/chat/components/use-branch-switcher", () => ({ useBranchSwitcher: () => ({}) }));
 vi.mock("@/features/chat/components/use-engine-models", () => ({ useEngineModels: () => ({
-  catalogs: {}, modelsByEngine: {}, channelsByEngine: {}, pendingEngines: {}, refresh: vi.fn(),
+  catalogs: {}, selectedChannels: {}, selectedModels: {}, modelResets: {}, modelsByEngine: {}, channelsByEngine: {}, pendingEngines: {}, refresh: vi.fn(),
 }) }));
 vi.mock("@/features/chat/components/MessageTimeline", () => ({ MessageTimeline: () => <div data-testid="timeline">Normal history</div> }));
 vi.mock("@/features/chat/components/ConversationFooter", () => ({

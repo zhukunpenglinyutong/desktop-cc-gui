@@ -128,6 +128,20 @@ describe("sessionSelection", () => {
     });
   });
 
+
+  it("preserves a saved channel binding before history loads", () => {
+    const selection = sessionSelection(
+      state({
+        sessions: [{ engine: "pi", sessionId: "s-1", provider: "missing-channel" }],
+        providers: { pi: "channel-default" },
+        models: { pi: "default-model-from-another-channel" },
+      }),
+      "pi",
+      "s-1",
+      WORKSPACE,
+    );
+    expect(selection).toEqual({ provider: "missing-channel", model: null });
+  });
   it("falls back to the engine defaults for a session without state", () => {
     const selection = sessionSelection(
       state({

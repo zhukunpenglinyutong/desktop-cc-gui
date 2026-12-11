@@ -427,7 +427,7 @@ fn dedupe_models(
 ) -> Vec<crate::engine::models::EngineModel> {
     let mut result = Vec::new();
     for model in models {
-        if !model.id.trim().is_empty()
+        if crate::provider_models::is_chat_model_id(&model.id)
             && !result
                 .iter()
                 .any(|known: &crate::engine::models::EngineModel| known.id == model.id)
@@ -467,10 +467,9 @@ fn model_source(
     }
 }
 
-/// Per-engine provider sources: configured models offline by default; a live
-/// refresh happens only on explicit request and failures degrade to the
-/// configured list plus a sanitized error — URLs, keys, and upstream error
-/// text never cross the plugin boundary.
+/// A plugin requests live provider catalogs explicitly with refresh_providers.
+/// This is independent of the chat picker's discovery of the selected legacy
+/// channel. Failed refreshes return configured models and a sanitized error.
 async fn provider_model_sources(
     engine_id: &str,
     section: &crate::config::ProviderSection,
