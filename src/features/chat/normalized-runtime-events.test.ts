@@ -322,6 +322,35 @@ describe("normalizeEngineEvent file-change preview", () => {
     expect(settled).toMatchObject({ kind: "tool-finished", toolName: "edit" });
   });
 
+  it("does not emit file-changed when an OMP ACP result marks failure only in details", () => {
+    expect(
+      normalizeEngineEvent(
+        toolMessage({
+          text: "edit",
+          args: {
+            input:
+              '[manifest.json#17E3]\nPUT 4:\n+  "version": "0.3.0",\n[src/00-utils.js#E154]\nPUT 8:\n+const PLUGIN_VERSION = "0.3.0";\n',
+          },
+          toolCallId: "call-acp-failed",
+        }),
+        context,
+      ),
+    ).toBeNull();
+
+    const settled = normalizeEngineEvent(
+      toolMessage({
+        text: "edit",
+        result: {
+          content: [{ type: "text", text: 'Validation failed for tool "edit"' }],
+          details: { isError: true, error: 'Validation failed for tool "edit"' },
+        },
+        toolCallId: "call-acp-failed",
+      }),
+      context,
+    );
+    expect(settled).toMatchObject({ kind: "tool-finished", toolName: "edit" });
+  });
+
   it("ignores non-file URI targets like proc://, xd://, agent:// without leaking content", () => {
     for (const target of ["proc://999/stdin", "xd://tool/run", "agent://worker-1"]) {
       const id = `call-uri-${target}`;

@@ -922,11 +922,7 @@ pub(crate) fn handle_session_update(
             let name = tool_name
                 .or_else(|| view.tool_names.get(&tool_id).cloned())
                 .unwrap_or_else(|| "tool".to_string());
-            let result = match (output, error) {
-                (Some(output), _) => output,
-                (None, Some(error)) => json!({ "text": error, "isError": true }),
-                (None, None) => Value::Null,
-            };
+            let result = tool_completed_result(output, error);
             core.dispatch_event(
                 state,
                 crate::engine::tool_result_patch_with_id(name, Some(&result), Some(&tool_id)),
@@ -934,6 +930,24 @@ pub(crate) fn handle_session_update(
         }
         QoderSessionUpdate::Ignore => {}
     }
+}
+
+/// `tool_call_update` 落定的结果值。failed 状态带 rawOutput 时不能只取
+/// output：失败标记必须落在 `result.isError`（前端只认这一处），漏了会把
+/// 失败调用参数里的路径误报成 file-changed。
+fn tool_completed_result(output: Option<Value>, error: Option<String>) -> Value {
+    let failed = error.is_some();
+    let mut result = match (output, error) {
+        (Some(output), _) => output,
+        (None, Some(error)) => json!({ "text": error, "isError": true }),
+        (None, None) => Value::Null,
+    };
+    if failed {
+        if let Value::Object(fields) = &mut result {
+            fields.entry("isError").or_insert(Value::Bool(true));
+        }
+    }
+    result
 }
 
 /// prompt 应答的 usage（acp-agent.ts:2187-2206 buildTurnUsage：
@@ -1444,5 +1458,48 @@ mod tests {
         assert_eq!(last["input_tokens"], json!(18_500));
         assert_eq!(last["total_tokens"], json!(18_500));
         assert_eq!(last["model_context_window"], json!(200_000));
+    }
+
+    #[tokio::test]
+    async fn failed_tool_completion_keeps_the_failure_flag_on_raw_output() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+
+        // OMP ACP：失败调用仍带 rawOutput，失败标记在 status 与 details 里。
+        handle_session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "sessionId": "s-omp",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-1",
+                    "name": "edit",
+                    "status": "failed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "Validation failed" } }],
+                    "rawOutput": {
+                        "content": [{ "type": "text", "text": "Validation failed" }],
+                        "details": { "isError": true, "error": "Validation failed" }
+                    }
+                }
+            }),
+        );
+        core.sink.flush();
+
+        let events: Vec<Value> = emitter
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw).expect("event json"))
+            .collect();
+        let settled = events
+            .iter()
+            .find(|event| event["kind"] == "message" && event["data"]["toolCallId"] == "call-1")
+            .expect("tool result event");
+        assert_eq!(settled["data"]["result"]["isError"], json!(true));
+        assert_eq!(settled["data"]["result"]["details"]["isError"], json!(true));
     }
 }
