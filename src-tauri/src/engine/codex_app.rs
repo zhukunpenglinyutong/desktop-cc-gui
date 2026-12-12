@@ -563,7 +563,7 @@ fn handle_item(
         return;
     };
     let item_id = item.get("id").and_then(Value::as_str);
-    // 完成态工具结果统一过一遍失败标记（见 [`settled_item_result`]）。
+    // 非命令类完成态工具结果统一过一遍失败标记（见 [`settled_item_result`]）。
     let settled = |keys: &[&str]| settled_item_result(item, pick(item, keys));
     match kind {
         "agentMessage" => {
@@ -690,7 +690,13 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&settled(&["aggregatedOutput", "exitCode"]))),
+                    tool_result_patch(
+                        name,
+                        Some(&settled_command_result(
+                            item,
+                            pick(item, &["aggregatedOutput", "exitCode"]),
+                        )),
+                    ),
                 );
             } else {
                 core.dispatch_event(
@@ -761,7 +767,7 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch("web_search", Some(&settled(&["results"]))),
+                    tool_result_patch("web_search", Some(&pick(item, &["results"]))),
                 );
             } else {
                 core.dispatch_event(
@@ -1318,20 +1324,74 @@ fn pick(value: &Value, keys: &[&str]) -> Value {
     Value::Object(out)
 }
 
-/// 完成态 item 的工具结果。codex 用 `status: "failed"` / `error` / `success: false`
-/// 表示失败，失败标记必须落到 `result.isError`（前端只认这一处），否则失败的
-/// 工具调用会被当成成功。
-fn settled_item_result(item: &Value, picked: Value) -> Value {
-    let failed = item.get("status").and_then(Value::as_str) == Some("failed")
-        || item.get("success").and_then(Value::as_bool) == Some(false)
-        || item.get("error").filter(|error| !error.is_null()).is_some();
-    let mut result = picked;
-    if failed {
-        if let Value::Object(fields) = &mut result {
-            fields.entry("isError").or_insert(Value::Bool(true));
-        }
+/// 按 Codex app-server 协议判断 `error` / `failure` 字段是否真的表示失败：
+/// `null`、`false`、空/空白字符串与空容器都不算失败，避免正常完成态里携带
+/// 占位字段被误标成错误。
+fn is_failure_payload(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        _ => false,
+    }
+}
+
+fn has_signal_value(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Number(num)) => num.as_i64() != Some(0),
+        other => is_failure_payload(other),
+    }
+}
+
+fn mark_result_error(mut result: Value) -> Value {
+    if let Value::Object(fields) = &mut result {
+        fields.insert("isError".to_string(), Value::Bool(true));
     }
     result
+}
+
+/// 非命令类完成态 item（`fileChange` / `mcpToolCall` / `dynamicToolCall` /
+/// `imageGeneration`）的工具结果。失败状态（`failed` / `declined`）、
+/// `success: false` 或有效 `error` / `failure` 载荷统一在顶层标 `isError: true`
+/// （覆盖已有的 `false`），正常结果原样透传。
+fn settled_item_result(item: &Value, picked: Value) -> Value {
+    let failed = matches!(
+        item.get("status").and_then(Value::as_str),
+        Some("failed" | "declined")
+    ) || item.get("success").and_then(Value::as_bool) == Some(false)
+        || is_failure_payload(item.get("error"))
+        || is_failure_payload(item.get("failure"));
+    if failed {
+        mark_result_error(picked)
+    } else {
+        picked
+    }
+}
+
+/// `commandExecution` 完成态结果：保留启动失败（无退出码）、退出码非 1
+/// （如 `rg` 语法错误退出码 2）、被拒（`declined`）、信号终止与显式错误的
+/// `isError: true`；对 `status: "failed"` 且 `exitCode: 1`（无信号/错误）不抢加
+/// `isError: true`，让前端泳道按命令语义区分单条 `rg` 无匹配与普通命令失败。
+fn settled_command_result(item: &Value, picked: Value) -> Value {
+    let status = item.get("status").and_then(Value::as_str);
+    let exit_code = item
+        .get("exitCode")
+        .or_else(|| item.get("exit_code"))
+        .and_then(Value::as_i64);
+    let signaled = item.get("killed").and_then(Value::as_bool) == Some(true)
+        || has_signal_value(item.get("signal"))
+        || has_signal_value(item.get("exitSignal"))
+        || has_signal_value(item.get("signal_code"));
+    let definite_failure = status == Some("declined")
+        || signaled
+        || is_failure_payload(item.get("error"))
+        || (status == Some("failed") && exit_code != Some(1));
+    if definite_failure {
+        mark_result_error(picked)
+    } else {
+        picked
+    }
 }
 
 // ==================== plan review (next_turn) ====================
@@ -4177,25 +4237,142 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
 
     #[test]
     fn settled_item_result_marks_failed_items() {
+        // fileChange：failed / declined 标失败，completed 保持原样
         let failed = json!({ "status": "failed" });
         assert_eq!(
             settled_item_result(&failed, pick(&failed, &["status"])),
             json!({ "status": "failed", "isError": true })
         );
-
-        let ok = json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0 });
+        let declined = json!({ "status": "declined" });
         assert_eq!(
-            settled_item_result(&ok, pick(&ok, &["aggregatedOutput", "exitCode"])),
-            json!({ "aggregatedOutput": "hi", "exitCode": 0 })
+            settled_item_result(&declined, pick(&declined, &["status"])),
+            json!({ "status": "declined", "isError": true })
+        );
+        let ok_patch = json!({ "status": "completed" });
+        assert_eq!(
+            settled_item_result(&ok_patch, pick(&ok_patch, &["status"])),
+            json!({ "status": "completed" })
         );
 
-        let mcp_error = json!({ "error": { "message": "boom" } });
+        // mcpToolCall：有效 error 对象标失败；error: null / false / "" / {} 不误标
+        let mcp_error = json!({ "status": "failed", "error": { "message": "boom" } });
         let settled =
             settled_item_result(&mcp_error, pick(&mcp_error, &["result", "error", "status"]));
         assert_eq!(settled["isError"], json!(true));
 
-        let denied = json!({ "success": false, "contentItems": [] });
+        for benign_error in [
+            json!(null),
+            json!(false),
+            json!(""),
+            json!("   "),
+            json!({}),
+        ] {
+            let item = json!({
+                "status": "completed",
+                "result": { "content": [] },
+                "error": benign_error,
+            });
+            let settled = settled_item_result(&item, pick(&item, &["result", "error", "status"]));
+            assert!(
+                settled.get("isError").is_none(),
+                "benign error must not fail: {settled}"
+            );
+        }
+
+        // dynamicToolCall：success=false 标失败，success=true 不标
+        let denied = json!({ "status": "completed", "success": false, "contentItems": [] });
         let settled = settled_item_result(&denied, pick(&denied, &["success", "contentItems"]));
         assert_eq!(settled["isError"], json!(true));
+
+        let ok_dyn = json!({ "status": "completed", "success": true, "contentItems": [] });
+        let settled = settled_item_result(&ok_dyn, pick(&ok_dyn, &["success", "contentItems"]));
+        assert!(settled.get("isError").is_none());
+
+        // imageGeneration：带 failure 载荷标失败
+        let img_fail = json!({
+            "status": "completed",
+            "failure": { "type": "usageLimitExceeded", "limitId": "img" },
+        });
+        let settled = settled_item_result(
+            &img_fail,
+            pick(&img_fail, &["status", "savedPath", "failure"]),
+        );
+        assert_eq!(settled["isError"], json!(true));
+    }
+
+    #[test]
+    fn settled_command_result_preserves_exit_1_for_no_match_and_marks_real_errors() {
+        // 单条 rg 无匹配（status=failed, exitCode=1，无信号/无错误）不抢加 isError，
+        // 让前端泳道按命令语义区分无匹配与普通失败（兼容 #1595）。
+        let rg_no_match = json!({
+            "command": "rg missing src",
+            "status": "failed",
+            "exitCode": 1,
+            "aggregatedOutput": "",
+        });
+        assert_eq!(
+            settled_command_result(
+                &rg_no_match,
+                pick(&rg_no_match, &["aggregatedOutput", "exitCode"]),
+            ),
+            json!({ "aggregatedOutput": "", "exitCode": 1 })
+        );
+
+        // 退出码 2（rg 语法错误等）属于明确失败
+        let exit_2 = json!({
+            "command": "rg --bad",
+            "status": "failed",
+            "exitCode": 2,
+            "aggregatedOutput": "invalid flag",
+        });
+        assert_eq!(
+            settled_command_result(&exit_2, pick(&exit_2, &["aggregatedOutput", "exitCode"])),
+            json!({ "aggregatedOutput": "invalid flag", "exitCode": 2, "isError": true })
+        );
+
+        // 启动失败（status=failed 但无 exitCode）属于明确失败
+        let launch_fail = json!({
+            "command": "missing-bin",
+            "status": "failed",
+            "exitCode": null,
+            "aggregatedOutput": "",
+        });
+        assert_eq!(
+            settled_command_result(
+                &launch_fail,
+                pick(&launch_fail, &["aggregatedOutput", "exitCode"]),
+            ),
+            json!({ "aggregatedOutput": "", "isError": true })
+        );
+
+        // 信号终止 / declined / 显式非空 error 即使 exitCode=1 也是明确失败
+        for failing in [
+            json!({ "status": "failed", "exitCode": 1, "signal": "SIGKILL" }),
+            json!({ "status": "failed", "exitCode": 1, "exitSignal": "SIGTERM" }),
+            json!({ "status": "failed", "exitCode": 1, "killed": true }),
+            json!({ "status": "failed", "exitCode": 1, "error": "spawn failed" }),
+            json!({ "status": "declined", "exitCode": null }),
+        ] {
+            let settled =
+                settled_command_result(&failing, pick(&failing, &["aggregatedOutput", "exitCode"]));
+            assert_eq!(
+                settled["isError"],
+                json!(true),
+                "expected error for {failing}"
+            );
+        }
+
+        // 正常完成 + 占位 error: false / "" 不误标
+        for ok in [
+            json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0 }),
+            json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0, "error": false }),
+            json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0, "error": "" }),
+        ] {
+            let settled = settled_command_result(&ok, pick(&ok, &["aggregatedOutput", "exitCode"]));
+            assert!(
+                settled.get("isError").is_none(),
+                "unexpected error for {ok}"
+            );
+        }
     }
 }

@@ -918,11 +918,12 @@ pub(crate) fn handle_session_update(
             tool_name,
             output,
             error,
+            failed,
         } => {
             let name = tool_name
                 .or_else(|| view.tool_names.get(&tool_id).cloned())
                 .unwrap_or_else(|| "tool".to_string());
-            let result = crate::engine::qoder_session::tool_completed_result(output, error);
+            let result = crate::engine::qoder_session::tool_completed_result(output, error, failed);
             core.dispatch_event(
                 state,
                 crate::engine::tool_result_patch_with_id(name, Some(&result), Some(&tool_id)),
@@ -1448,7 +1449,7 @@ mod tests {
         let mut state = TurnState::new(None);
         let mut view = TurnView::default();
 
-        // OMP ACP：失败调用仍带 rawOutput，失败标记在 status 与 details 里。
+        // 1. 失败调用带 rawOutput（details.isError=true，顶层缺 isError）。
         handle_session_update(
             &core,
             &mut state,
@@ -1468,6 +1469,98 @@ mod tests {
                 }
             }),
         );
+        // 2. 仅 status=failed（无文本、无 rawOutput），先有 pending tool_call。
+        handle_session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "sessionId": "s-omp",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t1",
+                    "title": "Edit a.md",
+                    "name": "edit",
+                    "status": "pending",
+                    "rawInput": { "path": "a.md" }
+                }
+            }),
+        );
+        handle_session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "sessionId": "s-omp",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "t1",
+                    "status": "failed"
+                }
+            }),
+        );
+        // 3. 失败带 content 数组与 isError: false 对象。
+        handle_session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "sessionId": "s-omp",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "t2",
+                    "name": "edit",
+                    "status": "failed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "boom" } }]
+                }
+            }),
+        );
+        handle_session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "sessionId": "s-omp",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t3",
+                    "name": "edit",
+                    "status": "failed",
+                    "rawOutput": { "isError": false, "details": { "path": "a.md" } }
+                }
+            }),
+        );
+        // 4. 成功对照：正常完成保留原始 rawOutput，不打失败标记。
+        handle_session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "sessionId": "s-omp",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t-ok",
+                    "title": "Edit ok.md",
+                    "name": "edit",
+                    "status": "pending",
+                    "rawInput": { "path": "ok.md" }
+                }
+            }),
+        );
+        handle_session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "sessionId": "s-omp",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "t-ok",
+                    "status": "completed",
+                    "rawOutput": { "details": { "path": "ok.md", "diff": "-a\n+b" } }
+                }
+            }),
+        );
         core.sink.flush();
 
         let events: Vec<Value> = emitter
@@ -1475,13 +1568,40 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|raw| serde_json::from_str::<Value>(raw).expect("event json"))
+            .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).expect("event json"))
             .collect();
-        let settled = events
-            .iter()
-            .find(|event| event["kind"] == "message" && event["data"]["toolCallId"] == "call-1")
-            .expect("tool result event");
-        assert_eq!(settled["data"]["result"]["isError"], json!(true));
-        assert_eq!(settled["data"]["result"]["details"]["isError"], json!(true));
+        let result_of = |id: &str| {
+            events
+                .iter()
+                .find(|event| {
+                    event["kind"] == "message"
+                        && event["data"]["toolCallId"] == id
+                        && event["data"].get("result").is_some()
+                })
+                .unwrap_or_else(|| panic!("tool result event for {id}"))
+                .pointer("/data/result")
+                .cloned()
+                .unwrap()
+        };
+
+        let r1 = result_of("call-1");
+        assert_eq!(r1["isError"], json!(true));
+        assert_eq!(r1["details"]["isError"], json!(true));
+
+        let rt1 = result_of("t1");
+        assert_eq!(rt1, json!({ "isError": true }));
+
+        let rt2 = result_of("t2");
+        assert_eq!(rt2["isError"], json!(true));
+        assert_eq!(rt2["text"], json!("boom"));
+        assert!(rt2["output"].is_array());
+
+        let rt3 = result_of("t3");
+        assert_eq!(rt3["isError"], json!(true));
+        assert_eq!(rt3["details"]["path"], json!("a.md"));
+
+        let rok = result_of("t-ok");
+        assert!(rok.get("isError").is_none());
+        assert_eq!(rok["details"]["path"], json!("ok.md"));
     }
 }
