@@ -42,6 +42,7 @@ pub mod proxy;
 pub mod quit_guard;
 pub mod relay;
 pub mod settings;
+pub mod scoped_asset;
 pub mod skills_hub;
 pub mod slash_commands;
 pub mod terminal;
@@ -127,7 +128,9 @@ pub fn run() {
         settings::apply_codex_home(&settings);
     }
 
-    plugins::asset_protocol::register(preview_protocol::register(tauri::Builder::default()))
+    plugins::asset_protocol::register(preview_protocol::register(scoped_asset::register(
+        tauri::Builder::default(),
+    )))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -181,11 +184,6 @@ pub fn run() {
             // files.rs commands inject State<'_, Arc<db::Db>> for workspace
             // confinement, so the Arc itself must be managed alongside.
             app.manage(Arc::clone(&db));
-            // Registered workspaces and granted roots must be loadable through
-            // the asset protocol so a Markdown preview can show images beside
-            // a file outside $HOME; `read_file` refreshes it for workspaces
-            // added later (see files::sync_asset_scope).
-            files::sync_asset_scope(app.handle());
             let emitters = event_sink::BroadcastEmit::new(Arc::new(app.handle().clone()));
             let state = AppState {
                 db,

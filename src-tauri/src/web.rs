@@ -921,7 +921,7 @@ pub(crate) fn content_type(path: &str) -> &'static str {
     }
 }
 
-// ==================== /file (mirrors the Tauri asset protocol scope) ====================
+// ==================== /file (authorized preview images) ====================
 
 #[derive(Deserialize)]
 struct FileQuery {
@@ -947,10 +947,22 @@ async fn file_handler(
         return StatusCode::FORBIDDEN.into_response();
     }
     let db = ctx.app.state::<crate::AppState>().db.clone();
-    match read_scoped_file(Path::new(&q.path), &db) {
-        Some((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+    let Some((bytes, mime)) = read_scoped_file(Path::new(&q.path), &db) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut response = Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .body(axum::body::Body::from(bytes))
+        .expect("image response");
+    // Same headers as the desktop protocol: `nosniff`, `no-store` and, for
+    // SVG, the CSP that blocks script when the URL is opened directly.
+    for (name, value) in crate::files::image_response_headers(mime) {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static(name),
+            axum::http::HeaderValue::from_static(value),
+        );
     }
+    response
 }
 
 async fn plugin_asset_handler(
@@ -976,47 +988,14 @@ async fn plugin_asset_handler(
     crate::plugins::asset_protocol::handle(&method, &path, uri.query(), &prefix).await.map(axum::body::Body::from)
 }
 
-/// Same boundary as the desktop preview surface: `$HOME` (minus the
-/// credential/app-data dirs) plus the registered workspaces and user-granted
-/// directories the IPC file commands trust. Canonicalized first so symlinks
-/// and `..` cannot escape.
+/// Preview images for the Markdown surface — the same reader the desktop
+/// `ccgui-asset` protocol uses, so a file is served or refused identically in
+/// both modes. `files::read_scoped_image` canonicalizes the request and the
+/// boundary roots, denies first, re-reads the grants on every call, and answers
+/// only for image types: nothing here can hand a page (or any other document)
+/// to a browser sitting on the web app's own origin.
 fn read_scoped_file(path: &Path, db: &crate::db::Db) -> Option<(Vec<u8>, &'static str)> {
-    const MAX_BYTES: u64 = 64 * 1024 * 1024;
-    let canon = dunce::canonicalize(path).ok()?;
-    if !canon.is_file() {
-        return None;
-    }
-    let home = crate::paths::home_dir();
-    // A markdown preview can reference the image next to a workspace file, so
-    // `/file` must serve the same roots `read_file` accepts (#1502 review);
-    // the host scope alone left every image outside `$HOME` refusing.
-    // `content_roots` keeps Windows' verbatim `\\?\` prefix, while the
-    // canonical path here is the dunce form — compare in one form.
-    let under_workspace = crate::files::content_roots(db)
-        .into_iter()
-        .any(|root| canon.starts_with(crate::files::strip_verbatim_prefix(root)));
-    if !canon.starts_with(&home) && !under_workspace {
-        return None;
-    }
-    // Portable mode can move the app home away from ~/.ccgui-next, and the
-    // static deny list below (mirroring tauri.conf.json's assetProtocol
-    // scope) only knows that one name — refuse the resolved app_home() too
-    // so plugins.json, provider API keys, and session history never leak,
-    // even when a workspace grant covers it.
-    if canon.starts_with(crate::paths::app_home()) {
-        return None;
-    }
-    for denied in [".ssh", ".aws", ".gnupg", ".ccgui-next"] {
-        if canon.starts_with(home.join(denied)) {
-            return None;
-        }
-    }
-    if std::fs::metadata(&canon).ok()?.len() > MAX_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(&canon).ok()?;
-    let mime = content_type(&canon.to_string_lossy());
-    Some((bytes, mime))
+    crate::files::read_scoped_image(path, db)
 }
 
 // ==================== Misc ====================
@@ -1607,9 +1586,118 @@ mod tests {
         std::fs::create_dir_all(home.dir.join(".ssh")).unwrap();
         std::fs::write(home.dir.join(".ssh").join("key.png"), png).unwrap();
         assert!(read_scoped_file(&home.dir.join(".ssh").join("key.png"), &db).is_none());
-        std::fs::write(home.dir.join(".ccgui-next").join("plugins.json"), png).unwrap();
-        assert!(read_scoped_file(&home.dir.join(".ccgui-next").join("plugins.json"), &db).is_none());
+        std::fs::create_dir_all(home.dir.join(".ccgui-next").join("attachments")).unwrap();
+        let secret = home.dir.join(".ccgui-next").join("attachments").join("shot.png");
+        std::fs::write(&secret, png).unwrap();
+        assert!(read_scoped_file(&secret, &db).is_none());
         assert!(read_scoped_file(&outsider.join("pic.png"), &db).is_none());
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Directory link for the alias cases (`$HOME` spelled one way, canonically
+    /// another) and for the app-home-inside-a-grant case. Windows needs either
+    /// Developer Mode or the symlink privilege; a host that refuses is reported
+    /// instead of leaving a case that silently proves nothing.
+    fn directory_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+    }
+
+    /// The `/file` route used to return whatever sat in an authorized tree, so a
+    /// script-free `sample.html` next to a granted image came back as
+    /// `text/html` on the web app's *own* origin: no script in the file needed
+    /// to matter, the page was simply same-origin with CC GUI. The preview
+    /// surface only ever asks for images, so everything else is refused.
+    #[test]
+    fn file_route_refuses_pages_from_granted_roots() {
+        let _home = SettingsHome::new();
+        let scratch = scratch_dir("ccgui-scope-pages");
+        let grant = scratch.join("grant");
+        std::fs::create_dir_all(&grant).unwrap();
+        std::fs::write(grant.join("sample.html"), "<h1>no script here</h1>\n").unwrap();
+        std::fs::write(grant.join("pic.png"), PNG).unwrap();
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        db.add_granted_root(&grant.to_string_lossy()).unwrap();
+
+        assert!(
+            read_scoped_file(&grant.join("sample.html"), &db).is_none(),
+            "a granted page must not be served from the web app's origin"
+        );
+        assert!(read_scoped_file(&grant.join("pic.png"), &db).is_some());
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// macOS hands out `/var/...` for `$HOME` while the canonical path is
+    /// `/private/var/...`. The request path was canonicalized but `$HOME` was
+    /// not, so an ordinary home image was refused — the failure the reviewer
+    /// saw when `web.rs:1606` ran on its own. Both sides are canonical now.
+    #[test]
+    fn file_route_compares_the_canonical_home_not_its_configured_spelling() {
+        let _home = SettingsHome::new();
+        let scratch = scratch_dir("ccgui-scope-alias");
+        let real_home = scratch.join("real-home");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::write(real_home.join("pic.png"), PNG).unwrap();
+        let link_home = scratch.join("home-link");
+        assert!(
+            directory_link(&real_home, &link_home),
+            "this host cannot create a directory link, so the alias case cannot run"
+        );
+        // HOME still points at the link (the guard in `_home` is what restores it).
+        std::env::set_var("HOME", &link_home);
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+
+        // The file commands canonicalize what the webview asks for, so the
+        // request names the real directory while `$HOME` names the link.
+        assert!(
+            read_scoped_file(&real_home.join("pic.png"), &db).is_some(),
+            "a home image reached through the canonical path must still be served"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The app data dir can be a directory link into a granted tree (or a
+    /// portable `appHome` can live under one). Comparing the configured
+    /// spelling of the app home missed it entirely; deny roots are canonical and
+    /// checked before any allow root, so the real directory stays refused.
+    #[test]
+    fn file_route_refuses_the_app_home_reached_through_a_link() {
+        let home = SettingsHome::new();
+        let scratch = scratch_dir("ccgui-scope-apphome");
+        let grant = scratch.join("grant");
+        let appdata = grant.join("ccgui-data");
+        std::fs::create_dir_all(&appdata).unwrap();
+        std::fs::write(appdata.join("banner.png"), PNG).unwrap();
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        db.add_granted_root(&grant.to_string_lossy()).unwrap();
+
+        std::fs::remove_dir_all(home.dir.join(".ccgui-next")).unwrap();
+        assert!(
+            directory_link(&appdata, &home.dir.join(".ccgui-next")),
+            "this host cannot create a directory link, so the app-home case cannot run"
+        );
+
+        assert!(
+            read_scoped_file(&appdata.join("banner.png"), &db).is_none(),
+            "the app home stays denied even when its real directory is under a granted root"
+        );
 
         let _ = std::fs::remove_dir_all(&scratch);
     }

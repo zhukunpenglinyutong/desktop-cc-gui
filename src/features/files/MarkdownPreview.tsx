@@ -69,14 +69,18 @@ function streamdownSanitizeEntry(): [unknown, { protocols?: Record<string, strin
  * 把裸相对/绝对路径的 src 整个换成 "[Image blocked: …]" 文本，本地图片因此
  * 永远不显示（#1502）。harden 的通配配置实质只做协议过滤和相对路径归一，
  * 协议过滤由 sanitize 负责，链接/图片 scheme 则由下面两个组件覆写把关。
+ *
+ * 图片目录以插件**选项**传入（`[markdownImageRehypePlugin, { sourceFilePath }]`）：
+ * Streamdown 2.6 按「插件函数名 + 序列化选项」缓存解析器，闭包形式的工厂给
+ * 每份文档算出同一个 key，第二份文档于是用第一份的目录解析相对路径。
  */
 function previewRehypePlugins(path: string): StreamdownRehypePlugins {
   const [sanitize, schema] = streamdownSanitizeEntry();
   const protocols = schema.protocols ?? {};
   return [
     defaultRehypePlugins.raw,
-    markdownImageRehypePlugin(path),
-    [sanitize, { ...schema, protocols: { ...protocols, src: [...(protocols.src ?? []), "asset"] } }],
+    [markdownImageRehypePlugin, { sourceFilePath: path }],
+    [sanitize, { ...schema, protocols: { ...protocols, src: [...(protocols.src ?? []), "asset", "ccgui-asset"] } }],
   ] as StreamdownRehypePlugins;
 }
 

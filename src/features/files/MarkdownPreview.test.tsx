@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // Tauri 2's asset protocol on Windows (tauri src/webview/mod.rs): absolute
 // path → `http://asset.localhost/<encodeURIComponent(path)>`. `isWeb` is read
 // when `@/lib/platform` is first imported, so the stub must exist before that
-// import: `vi.hoisted` runs ahead of the module graph.
+// import: `vi.hoisted` runs ahead of the module graph. Local preview images
+// no longer ride that protocol (the app serves them itself, see
+// src-tauri/src/scoped_asset.rs), so the URLs below are built by `fileUrl` and
+// the prefix is taken from it instead of hard-coded.
 vi.hoisted(() => {
   (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
     convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
@@ -14,6 +17,7 @@ vi.hoisted(() => {
   };
 });
 
+import { fileUrl } from "@/lib/platform";
 import { MarkdownPreview } from "./MarkdownPreview";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -48,7 +52,7 @@ const DOC = `![bare](pic.png)
 [文档](./plan.md)
 `;
 
-const ASSET_PREFIX = "http://asset.localhost/";
+const ASSET_PREFIX = fileUrl("");
 
 function assetPath(src: string | null): string | null {
   if (!src || !src.startsWith(ASSET_PREFIX)) return null;
@@ -65,6 +69,23 @@ describe("MarkdownPreview image sources", () => {
     root = null;
     container = null;
   });
+
+  /** Mount one preview, let Streamdown's static pass run, then unmount. */
+  async function mount(path: string, draft: string): Promise<HTMLDivElement> {
+    const element = document.createElement("div");
+    document.body.appendChild(element);
+    const mounted = createRoot(element);
+    await act(async () => {
+      mounted.render(<MarkdownPreview path={path} draft={draft} />);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    if (root) await act(async () => root?.unmount());
+    root = mounted;
+    container = element;
+    return element;
+  }
 
   it("resolves local image paths next to the markdown file and keeps remote ones", async () => {
     container = document.createElement("div");
@@ -109,8 +130,7 @@ describe("MarkdownPreview image sources", () => {
     expect(link?.getAttribute("title")).toBe("D:/proj/plan.md");
   }, 60_000);
 
-  it("never lets dangerous image URLs reach the DOM", async () => {
-    container = document.createElement("div");
+  it("never lets dangerous image URLs reach the DOM", async () => {    container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
@@ -125,5 +145,25 @@ describe("MarkdownPreview image sources", () => {
       expect(url).not.toMatch(/^(?:javascript:|vbscript:|file:|data:text)/i);
       expect(url).not.toContain("msgbox");
     }
+  }, 60_000);
+
+  // Streamdown 2.6 caches its unified processor per plugin *function name* + the
+  // serialized options (dist/chunk-*.js `generateCacheKey`). A resolver closure
+  // over the file path produced the same key for every document, so the second
+  // preview of the same process rendered `./pic.png` against the *first*
+  // document's directory — even when the first document had no images at all.
+  it("resolves a second document's images against its own directory", async () => {
+    await mount(
+      "D:\\first\\intro.md",
+      "没有任何图片的文档\n",
+    );
+
+    const second = await mount(
+      "D:\\second\\README.md",
+      "![p](./pic.png)\n",
+    );
+    const img = second.querySelector("img");
+    expect(img).not.toBeNull();
+    expect(assetPath(img?.getAttribute("src") ?? null)).toBe("D:/second/pic.png");
   }, 60_000);
 });

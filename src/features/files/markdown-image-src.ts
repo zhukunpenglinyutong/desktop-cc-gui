@@ -59,14 +59,18 @@ export function resolveMarkdownImageSrc(src: string, sourceFilePath: string): st
   // Loadable srcs come back byte-for-byte: decoding a `data:` or `asset:` URL
   // would rewrite what the webview already accepts.
   if (BROWSER_LOADABLE_SRC_RE.test(src)) return src;
+  // Drop a real URL suffix from the raw src, *before* decoding: an unencoded
+  // `?`/`#` is a query/fragment, while `%23` is a literal `#` in the file name
+  // (`ch%231.png` is `ch#1.png`, and stripping after decoding cut it to `ch`).
+  const raw = src.replace(/[?#].*$/, "");
   let cleaned: string;
   try {
-    cleaned = decodeURIComponent(src);
+    cleaned = decodeURIComponent(raw);
   } catch {
-    cleaned = src;
+    cleaned = raw;
   }
   if (!IMAGE_EXTENSION_RE.test(cleaned)) return cleaned;
-  const pathOnly = cleaned.replace(/[?#].*$/, "");
+  const pathOnly = cleaned;
   // Absolute before scheme: `D:/x.png` is a drive path, not a `d:` URL.
   if (ABSOLUTE_PATH_RE.test(pathOnly)) {
     return fileUrl(normalizePathSegments(pathOnly));
@@ -104,15 +108,28 @@ function resolveImages(node: HastNode, sourceFilePath: string) {
   for (const child of node.children ?? []) resolveImages(child, sourceFilePath);
 }
 
+/** Options of {@link markdownImageRehypePlugin}. */
+export interface MarkdownImagePluginOptions {
+  /** Absolute path of the Markdown file the images sit next to. */
+  sourceFilePath?: string;
+}
+
 /**
  * rehype plugin that resolves `img` srcs before the sanitizer runs. It has to
  * run first: Streamdown's default chain ends with `rehype-harden`, which turns
  * `./pic.png` into the drive root `/pic.png` and replaces bare relative or
  * absolute srcs with "[Image blocked: …]" text — before the React `img`
  * override could resolve them (#1502).
+ *
+ * The directory arrives as a *plugin option* and the function itself is stable
+ * on purpose: Streamdown 2.6 caches its unified processor per plugin function
+ * name + serialized options (`generateCacheKey`), so a factory closing over the
+ * path produced one key for every document and the second preview of the same
+ * process rendered `./pic.png` against the first document's directory.
  */
-export function markdownImageRehypePlugin(sourceFilePath: string) {
-  return () => (tree: HastNode) => {
+export function markdownImageRehypePlugin(options?: MarkdownImagePluginOptions) {
+  const sourceFilePath = options?.sourceFilePath ?? "";
+  return (tree: HastNode) => {
     resolveImages(tree, sourceFilePath);
   };
 }

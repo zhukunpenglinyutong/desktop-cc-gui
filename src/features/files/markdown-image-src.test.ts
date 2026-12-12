@@ -10,9 +10,14 @@ vi.hoisted(() => {
   };
 });
 
-import { normalizePathSegments, resolveMarkdownImageSrc } from "./markdown-image-src";
+import {
+  markdownImageRehypePlugin,
+  normalizePathSegments,
+  resolveMarkdownImageSrc,
+} from "./markdown-image-src";
+import { fileUrl } from "@/lib/platform";
 
-const PREFIX = "http://asset.localhost/";
+const PREFIX = fileUrl("");
 const SOURCE = "D:\\proj\\README.md";
 
 /** Asset URL → the absolute file path the webview would read. */
@@ -37,6 +42,15 @@ describe("resolveMarkdownImageSrc", () => {
   it("leaves absolute file paths pointing at the file itself", () => {
     expect(assetPath(resolveMarkdownImageSrc("D:/proj/abs.png", SOURCE))).toBe("D:/proj/abs.png");
     expect(assetPath(resolveMarkdownImageSrc("D:\\proj\\abs.png", SOURCE))).toBe("D:/proj/abs.png");
+  });
+
+  // A `#` inside the file name arrives percent-encoded. Stripping the query /
+  // fragment from the *decoded* text turned `ch%231.png` into `ch`, so the
+  // image was requested by a name that does not exist.
+  it("keeps a percent-encoded # in the file name and still drops real suffixes", () => {
+    expect(assetPath(resolveMarkdownImageSrc("./ch%231.png", SOURCE))).toBe("D:/proj/ch#1.png");
+    expect(assetPath(resolveMarkdownImageSrc("./pic.png?v=2", SOURCE))).toBe("D:/proj/pic.png");
+    expect(assetPath(resolveMarkdownImageSrc("./pic.png#frag", SOURCE))).toBe("D:/proj/pic.png");
   });
 
   it("does not rewrite remote, inline or asset URLs", () => {
@@ -70,6 +84,27 @@ describe("resolveMarkdownImageSrc", () => {
   // stop at the drive letter, and a UNC path keeps its share as the root.
   // Both used to be mangled by the old segment walk (`D:/a/../../x.png` lost
   // `D:`, `\\server\share\pic.png` became `/server/share/pic.png`).
+  // The plugin takes its directory from the options object, not a closure:
+  // Streamdown caches its processor per plugin function name + serialized
+  // options, so two closures produced identical keys and the second document
+  // was rendered with the first one's directory.
+  it("resolves each document's images from the plugin options", () => {
+    const image = () => ({
+      type: "root",
+      children: [
+        { type: "element", tagName: "img", properties: { src: "./pic.png" }, children: [] },
+      ],
+    });
+    const first = image();
+    const second = image();
+    markdownImageRehypePlugin({ sourceFilePath: "D:\\first\\intro.md" })(first);
+    markdownImageRehypePlugin({ sourceFilePath: "D:\\second\\README.md" })(second);
+    const srcOf = (tree: { children: { properties?: { src?: string } }[] }) =>
+      tree.children[0].properties?.src ?? "";
+    expect(assetPath(srcOf(first))).toBe("D:/first/pic.png");
+    expect(assetPath(srcOf(second))).toBe("D:/second/pic.png");
+  });
+
   it("keeps the drive letter when .. walks up to the drive root", () => {
     expect(normalizePathSegments("D:/a/../../pic.png")).toBe("D:/pic.png");
     expect(normalizePathSegments("D:\\a\\..\\..\\pic.png")).toBe("D:/pic.png");
