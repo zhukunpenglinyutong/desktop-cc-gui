@@ -232,15 +232,20 @@ pub(crate) fn canonicalize_lenient(path: &Path) -> Result<PathBuf, String> {
     Ok(canonicalize_lenient(parent)?.join(name))
 }
 
-/// Registered workspaces plus user-granted directories: the trees the user
-/// has authorized. This is the one scope definition every consumer reuses —
+/// Locally registered workspaces plus user-granted directories: the trees the
+/// user has authorized *on this machine* (a workspace registered from another
+/// host is a label, not an authorization — see `db::local_workspace_paths`).
+/// This is the one scope definition every consumer reuses —
 /// the IPC file commands (`ensure_allowed`) and the preview image reads
 /// (`read_scoped_image`, therefore the desktop protocol and the web bridge's
 /// `/file` route) — so none of them can drift into its own allow-list. The
 /// pasted-image sandbox is deliberately not here: it lives under the
 /// never-served app home.
 pub(crate) fn content_roots(db: &crate::db::Db) -> Vec<PathBuf> {
-    db.workspace_paths()
+    // `local_workspace_paths`, not `workspace_paths`: a record registered from
+    // another host (`meta.wsl`) names a path on *that* host, and the same
+    // spelling here is a different directory the user never authorized.
+    db.local_workspace_paths()
         .unwrap_or_default()
         .iter()
         .chain(db.granted_roots().unwrap_or_default().iter())
@@ -317,6 +322,25 @@ pub(crate) fn image_response_headers(mime: &'static str) -> Vec<(&'static str, &
     headers
 }
 
+/// Share root of a Windows network path (`\\server\share`), parsed lexically.
+///
+/// `None` for a local path. This deliberately never touches the filesystem: an
+/// unauthorized share has to be refused *before* anything canonicalizes it, or a
+/// preview request turns into an SMB lookup — a network round trip for a path
+/// nobody granted, and on some hosts a credential prompt attached to it.
+fn unc_share_root(path: &Path) -> Option<PathBuf> {
+    let text = path.to_string_lossy();
+    // `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`.
+    let rest = match text.strip_prefix(r"\\?\") {
+        Some(verbatim) => verbatim.strip_prefix("UNC\\")?,
+        None => text.strip_prefix(r"\\")?,
+    };
+    let mut parts = rest.splitn(3, '\\');
+    let server = parts.next().filter(|part| !part.is_empty())?;
+    let share = parts.next().filter(|part| !part.is_empty())?;
+    Some(PathBuf::from(format!(r"\\{server}\{share}")))
+}
+
 /// The preview surface's read boundary, resolved for the request in hand:
 /// `$HOME` plus the workspaces and granted directories registered *right now*,
 /// minus the app home and the credential dirs. Deny beats allow.
@@ -352,6 +376,38 @@ impl ImageBoundary {
         !self.deny.iter().any(|root| canonical.starts_with(root))
             && self.allow.iter().any(|root| canonical.starts_with(root))
     }
+
+    /// Prefix-only coverage for a path that must not be touched yet (a network
+    /// share root). Deny first, as everywhere; on the allow side a root may sit
+    /// inside the share (`\\nas\projects\app`) — the real-path check after
+    /// canonicalization narrows it down.
+    fn covers_lexically(&self, path: &Path) -> bool {
+        !self.deny.iter().any(|root| path.starts_with(root))
+            && self
+                .allow
+                .iter()
+                .any(|root| path.starts_with(root) || root.starts_with(path))
+    }
+}
+
+/// Canonical spelling of the *requested* path. Kept apart from
+/// [`boundary_path`] (which also resolves the boundary's own roots) so tests can
+/// count how often untrusted input reaches the filesystem: a network share must
+/// be authorized before the first such probe.
+fn request_path(path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    REQUEST_PATH_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    boundary_path(path)
+}
+
+/// How many times a requested path has been canonicalized (tests only).
+#[cfg(test)]
+static REQUEST_PATH_PROBES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn request_path_probes() -> usize {
+    REQUEST_PATH_PROBES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The one authorization step behind every preview image read. Both read
@@ -364,11 +420,23 @@ pub(crate) fn read_scoped_image(
     db: &crate::db::Db,
 ) -> Option<(Vec<u8>, &'static str)> {
     const MAX_BYTES: u64 = 64 * 1024 * 1024;
-    let canonical = boundary_path(path)?;
-    let mime = image_content_type(&canonical)?;
+    // The extension decides first: it is pure, so a non-image never costs a
+    // filesystem probe (and an unmapped extension is never served, whatever the
+    // file contains).
+    let mime = image_content_type(path)?;
+    let boundary = ImageBoundary::current(db);
+    // A Windows share is decided lexically *before* the first probe: an
+    // unauthorized share must not be looked at, and an authorized one is
+    // re-checked against its canonical path below.
+    if let Some(share) = unc_share_root(path) {
+        if !boundary.covers_lexically(&share) {
+            return None;
+        }
+    }
+    let canonical = request_path(path)?;
     // Boundary before existence: nothing outside it may learn whether a file
     // is there.
-    if !ImageBoundary::current(db).allows(&canonical) || !canonical.is_file() {
+    if !boundary.allows(&canonical) || !canonical.is_file() {
         return None;
     }
     if std::fs::metadata(&canonical).ok()?.len() > MAX_BYTES {
@@ -2057,6 +2125,48 @@ mod tests {
         assert!(!filtered.iter().any(|e| e.rel == "release/app.exe"));
         let all = list_file_index_blocking(&db, &root, true).unwrap();
         assert!(all.iter().any(|e| e.rel == "release/app.exe"));
+    }
+
+    /// A workspace row registered from another host (`meta.wsl`, written only
+    /// by the plugin path for distro paths that do not exist here) is a path on
+    /// *that* host: the same spelling on this machine is a different directory,
+    /// so it must not widen the local read scope. Local worktrees carry
+    /// `meta.worktree` and stay authorized.
+    #[test]
+    fn content_roots_skip_remote_workspaces_but_keep_local_worktrees() {
+        let scratch = Scratch::new();
+        let worktree = Scratch::new();
+        let remote_path = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+        let insert = |id: &str, dir: &Path, meta: Option<&str>| {
+            db.0.lock()
+                .execute(
+                    "INSERT INTO workspaces(id, path, name, meta) VALUES(?1, ?2, 'ws', ?3)",
+                    rusqlite::params![id, dir.to_string_lossy().to_string(), meta],
+                )
+                .unwrap();
+        };
+        insert("w-worktree", &worktree.0, Some(r#"{"worktree":{"branch":"feature"}}"#));
+        insert(
+            "w-remote",
+            &remote_path.0,
+            Some(r#"{"wsl":{"hostId":"h1","distro":"Ubuntu"}}"#),
+        );
+
+        let roots: Vec<PathBuf> = content_roots(&db)
+            .into_iter()
+            .map(strip_verbatim_prefix)
+            .collect();
+        let canonical =
+            |dir: &Path| strip_verbatim_prefix(std::fs::canonicalize(dir).unwrap());
+        assert!(
+            roots.contains(&canonical(&worktree.0)),
+            "a local worktree stays authorized: {roots:?}"
+        );
+        assert!(
+            !roots.contains(&canonical(&remote_path.0)),
+            "a remote record must not authorize the local path of the same name: {roots:?}"
+        );
     }
 
     /// Extension table for the preview surface: the image types a Markdown
