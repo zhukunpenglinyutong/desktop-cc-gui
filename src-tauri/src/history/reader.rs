@@ -1203,6 +1203,7 @@ fn delete_opencode_db_session(db: &Path, session_id: &str) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(test)]
 /// A deleted transcript must not survive as its editor backup. Only once the
 /// source is really gone: the layout guards above may refuse a delete.
 fn delete_session_backups(engine: &str, path: &Path) -> Result<(), String> {
@@ -1211,7 +1212,11 @@ fn delete_session_backups(engine: &str, path: &Path) -> Result<(), String> {
     if !gone {
         return Ok(());
     }
-    for backup in super::edit::session_backup_files(engine, path) {
+    remove_session_backup_files(&super::edit::session_backup_files(engine, path))
+}
+
+fn remove_session_backup_files(backups: &[std::path::PathBuf]) -> Result<(), String> {
+    for backup in backups {
         match std::fs::remove_file(&backup) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1219,6 +1224,14 @@ fn delete_session_backups(engine: &str, path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Resolve every backup this session owns before deleting the source: a
+/// reverted rollout's `history_base` is only readable while the file exists.
+fn delete_session_with_backups(engine: &str, path: &Path) -> Result<(), String> {
+    let backups = super::edit::session_backup_files(engine, path);
+    delete_session_disk(engine, path)?;
+    remove_session_backup_files(&backups)
 }
 
 /// Sync body of `delete_session` (disk + db work off the main thread).
@@ -1241,8 +1254,7 @@ pub(super) fn delete_session_blocking(
     }
     if let Some(path) = path {
         check_claude_path_identity(engine, session_id, &path)?;
-        delete_session_disk(engine, &path)?;
-        delete_session_backups(engine, &path)?;
+        delete_session_with_backups(engine, &path)?;
     }
     // No indexed transcript after the scan is a valid empty/failed session.
     // Model and effort can already exist even when no transcript was created.
@@ -4365,6 +4377,76 @@ mod tests {
         std::fs::write(&kept_backup, "previous").unwrap();
         delete_session_backups("omp", &kept).unwrap();
         assert!(kept_backup.exists());
+
+        // Codex's native archive moves only the rollout. Image-original
+        // sidecars stay in the original sessions tree and must still be found
+        // by the rollout's stable filename when CCGUI deletes the archived row.
+        let codex_home = scratch.0.join("codex-home");
+        let active_dir = codex_home.join("sessions/2026/11/24");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let rollout = active_dir.join(
+            "rollout-2026-11-24T13-21-15-01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b.jsonl",
+        );
+        let sidecar = active_dir.join(format!(
+            "{}.ccgui-originals-test",
+            rollout.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&rollout, "{}\n").unwrap();
+        std::fs::write(&sidecar, "original image").unwrap();
+        let archived_dir = codex_home.join("archived_sessions");
+        std::fs::create_dir_all(&archived_dir).unwrap();
+        let archived = archived_dir.join(rollout.file_name().unwrap());
+        std::fs::rename(&rollout, &archived).unwrap();
+        delete_session_disk("codex", &archived).unwrap();
+        delete_session_backups("codex", &archived).unwrap();
+        assert!(!sidecar.exists());
+    }
+
+    #[test]
+    fn deleting_a_reverted_codex_session_removes_only_its_own_backups() {
+        let scratch = Scratch::new();
+        let home = scratch.0.join("codex-home");
+        let day = home.join("sessions/2026/11/24");
+        std::fs::create_dir_all(&day).unwrap();
+        let parent_id = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let child_id = "01a20d5d-1111-7000-8000-000000000011";
+        let parent = day.join(format!("rollout-2026-11-24T13-21-15-{parent_id}.jsonl"));
+        let parent_meta = json!({"type":"session_meta","payload":{"id":parent_id}}).to_string() + "\n";
+        std::fs::write(&parent, &parent_meta).unwrap();
+        let child = day.join(format!(
+            "rollout-2026-11-24T13-22-00-{child_id}_01a20d5d-9999-7000-8000-000000000012.jsonl"
+        ));
+        let child_meta = json!({
+            "type":"session_meta",
+            "payload":{
+                "id":child_id,
+                "history_base":{
+                    "thread_id":parent_id,
+                    "end_ordinal_exclusive":1,
+                    "end_byte_offset":parent_meta.len(),
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        std::fs::write(&child, child_meta).unwrap();
+        let parent_backup = day.join(format!(
+            "{}.ccgui-originals-parent",
+            parent.file_name().unwrap().to_string_lossy()
+        ));
+        let child_backup = day.join(format!(
+            "{}.ccgui-originals-child",
+            child.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&parent_backup, "parent original").unwrap();
+        std::fs::write(&child_backup, "child original").unwrap();
+
+        delete_session_with_backups("codex", &child).unwrap();
+
+        assert!(!child.exists());
+        assert!(!child_backup.exists());
+        assert!(parent.exists());
+        assert!(parent_backup.exists(), "another thread's backup was removed");
     }
 
     /// Unknown engines fail loudly instead of silently skipping the disk

@@ -130,8 +130,17 @@ impl UsageTail {
 /// Rollout file of `thread_id` under a codex home: `sessions/**` first, then
 /// the archived tree (`codex exec resume` keeps the original file where it
 /// was written, whatever day that was).
-fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
-    let suffix = format!("{thread_id}.jsonl");
+pub(crate) fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
+    // Codex thread ids are UUIDs. Requiring the complete id, including the
+    // separator before it, prevents a truncated id from matching another
+    // rollout whose filename merely ends with the same characters.
+    uuid::Uuid::parse_str(thread_id).ok()?;
+    if let Some(path) = state_db_rollout_path(home, thread_id) {
+        if rollout_belongs_to_home(&path, home) && rollout_owner_matches(&path, thread_id) {
+            return Some(path);
+        }
+    }
+    let suffix = format!("-{thread_id}.jsonl");
     for root in [home.join("sessions"), home.join("archived_sessions")] {
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {
@@ -147,8 +156,88 @@ fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&suffix))
                 {
-                    return Some(path);
+                    if rollout_owner_matches(&path, thread_id) {
+                        return Some(path);
+                    }
                 }
+            }
+        }
+    }
+    None
+}
+
+fn rollout_belongs_to_home(path: &Path, home: &Path) -> bool {
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    ["sessions", "archived_sessions"].iter().any(|tree| {
+        std::fs::canonicalize(home.join(tree))
+            .map(|root| path.starts_with(root))
+            .unwrap_or(false)
+    })
+}
+
+fn rollout_owner_matches(path: &Path, thread_id: &str) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    if std::io::BufRead::read_line(&mut reader, &mut line).is_err() {
+        return false;
+    }
+    if line.trim().is_empty() {
+        return true;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&line) else {
+        return false;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return true;
+    }
+    match value.pointer("/payload/id").and_then(Value::as_str) {
+        Some(owner) => owner == thread_id,
+        None => true,
+    }
+}
+
+/// Codex's state DB stores the selected rollout path. This is authoritative
+/// after `thread/revert`, which keeps the thread id stable but switches to a
+/// new immutable `..._<rollout_id>.jsonl` file.
+fn state_db_rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
+    let mut databases = std::fs::read_dir(home)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let version = name
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse::<u64>()
+                .ok()?;
+            Some((version, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    databases.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    for (_, path) in databases {
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            continue;
+        };
+        let selected: Option<String> = conn
+            .query_row(
+                "SELECT rollout_path FROM threads WHERE id=?1 LIMIT 1",
+                rusqlite::params![thread_id],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(selected) = selected.filter(|path| !path.trim().is_empty()) {
+            let selected = PathBuf::from(selected);
+            if selected.is_file() {
+                return Some(selected);
             }
         }
     }
@@ -159,6 +248,12 @@ fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    const T1: &str = "00000000-0000-0000-0000-000000000001";
+    const T2: &str = "00000000-0000-0000-0000-000000000002";
+    const T3: &str = "00000000-0000-0000-0000-000000000003";
+    const T4: &str = "00000000-0000-0000-0000-000000000004";
+    const T_MILLION: &str = "00000000-0000-0000-0000-000000100000";
 
     fn scratch(tag: &str) -> PathBuf {
         let dir =
@@ -174,7 +269,7 @@ mod tests {
                 "timestamp": "2026-09-11T01:00:00Z",
                 "type": "token_usage_record",
                 "payload": {
-                    "thread_id": "t-1",
+                    "thread_id": T1,
                     "usage": {
                         "input_tokens": input,
                         "cached_input_tokens": 400,
@@ -229,7 +324,7 @@ mod tests {
     #[test]
     fn each_response_record_is_reported_once() {
         let dir = scratch("records");
-        let (mut tail, path) = tail_over(&dir, "t-1");
+        let (mut tail, path) = tail_over(&dir, T1);
         assert!(tail.poll().is_empty(), "nothing yet");
 
         append(&path, &record_line(1000, 40, 1040));
@@ -253,7 +348,7 @@ mod tests {
         let dir = scratch("resume");
         let day = dir.join("sessions").join("2026").join("09").join("11");
         std::fs::create_dir_all(&day).unwrap();
-        let path = day.join("rollout-2026-09-11T01-00-00-t-4.jsonl");
+        let path = day.join(format!("rollout-2026-09-11T01-00-00-{T4}.jsonl"));
         std::fs::write(
             &path,
             format!(
@@ -264,7 +359,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut tail = UsageTail::open_in(&dir, "t-4").expect("tail opens");
+        let mut tail = UsageTail::open_in(&dir, T4).expect("tail opens");
         assert!(
             tail.poll().is_empty(),
             "earlier turns are not this run's usage"
@@ -280,7 +375,7 @@ mod tests {
     #[test]
     fn repeated_token_counts_do_not_become_reports() {
         let dir = scratch("counts");
-        let (mut tail, path) = tail_over(&dir, "t-2");
+        let (mut tail, path) = tail_over(&dir, T2);
         append(&path, &token_count_line(500, 10, 510, 258_400));
         append(&path, &token_count_line(500, 10, 510, 258_400));
         assert!(
@@ -294,7 +389,7 @@ mod tests {
     #[test]
     fn a_record_carries_the_window_and_a_half_written_line_waits() {
         let dir = scratch("window");
-        let (mut tail, path) = tail_over(&dir, "t-3");
+        let (mut tail, path) = tail_over(&dir, T3);
         append(&path, &token_count_line(1, 1, 2, 258_400));
         let line = record_line(700, 30, 730);
         append(&path, &line[..line.len() - 6]);
@@ -311,7 +406,7 @@ mod tests {
     #[test]
     fn following_token_count_attaches_one_million_window_without_double_billing() {
         let dir = scratch("million");
-        let (mut tail, path) = tail_over(&dir, "t-million");
+        let (mut tail, path) = tail_over(&dir, T_MILLION);
         append(&path, &record_line(89_000, 1_000, 90_000));
         append(&path, &token_count_line(89_000, 1_000, 90_000, 1_000_000));
         let reports = tail.poll();
@@ -326,11 +421,127 @@ mod tests {
         let dir = scratch("lookup");
         let day = dir.join("sessions").join("2026").join("01").join("02");
         std::fs::create_dir_all(&day).unwrap();
-        let wanted = day.join("rollout-2026-01-02T03-04-05-thread-abc.jsonl");
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let wanted = day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
         std::fs::write(&wanted, "").unwrap();
         std::fs::write(day.join("rollout-2026-01-02T03-04-05-other.jsonl"), "").unwrap();
-        assert_eq!(rollout_path(&dir, "thread-abc"), Some(wanted));
+        assert_eq!(rollout_path(&dir, thread), Some(wanted));
+        assert_eq!(rollout_path(&dir, &thread[..8]), None);
         assert_eq!(rollout_path(&dir, "missing"), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reverted_thread_uses_the_state_db_selected_rollout() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let mut homes = Vec::new();
+        let mut selected = Vec::new();
+        for tag in ["home-a", "home-b"] {
+            let home = scratch(tag);
+            let day = home.join("sessions/2026/01/02");
+            std::fs::create_dir_all(&day).unwrap();
+            std::fs::write(
+                day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl")),
+                "{}\n",
+            )
+            .unwrap();
+            let reverted = day.join(format!(
+                "rollout-2026-01-02T03-05-00-{thread}_01a20d5d-9999-7000-8000-000000000001.jsonl"
+            ));
+            std::fs::write(&reverted, "{}\n").unwrap();
+            {
+                let conn = rusqlite::Connection::open(home.join("state_7.sqlite")).unwrap();
+                conn.execute(
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                    rusqlite::params![thread, reverted.to_string_lossy()],
+                )
+                .unwrap();
+            }
+            selected.push(reverted);
+            homes.push(home);
+        }
+        for (home, expected) in homes.iter().zip(&selected) {
+            assert_eq!(rollout_path(home, thread).as_ref(), Some(expected));
+        }
+        for home in homes {
+            std::fs::remove_dir_all(home).ok();
+        }
+    }
+
+    #[test]
+    fn stale_cross_home_state_pointer_does_not_escape_the_selected_home() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let home_a = scratch("stale-a");
+        let home_b = scratch("stale-b");
+        let make = |home: &Path| {
+            let day = home.join("sessions/2026/01/02");
+            std::fs::create_dir_all(&day).unwrap();
+            let path = day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
+            std::fs::write(
+                &path,
+                format!(
+                    "{}\n",
+                    serde_json::json!({"type":"session_meta","payload":{"id":thread}})
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let path_a = make(&home_a);
+        let path_b = make(&home_b);
+        {
+            let conn = rusqlite::Connection::open(home_b.join("state_7.sqlite")).unwrap();
+            conn.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                rusqlite::params![thread, path_a.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        assert_eq!(rollout_path(&home_b, thread), Some(path_b));
+        std::fs::remove_dir_all(home_a).ok();
+        std::fs::remove_dir_all(home_b).ok();
+    }
+
+    #[test]
+    fn state_pointer_with_a_mismatched_file_header_is_rejected() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let other = "01a20d5d-9999-7000-8000-000000000099";
+        let home = scratch("wrong-header");
+        let day = home.join("sessions/2026/01/02");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":other}})
+            ),
+        )
+        .unwrap();
+        {
+            let conn = rusqlite::Connection::open(home.join("state_7.sqlite")).unwrap();
+            conn.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                rusqlite::params![thread, path.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        assert_eq!(rollout_path(&home, thread), None);
+        std::fs::remove_dir_all(home).ok();
     }
 }

@@ -2218,18 +2218,7 @@ pub(crate) async fn run_plan_decision(
         questions: Arc::new(Mutex::new(HashMap::new())),
         plans: Arc::new(Mutex::new(HashMap::new())),
     };
-    {
-        let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
-        state.processes.ensure_session_not_editing(Some(&thread_id))?;
-        if super::registry::active_run_count(&map) >= super::MAX_CONCURRENT_RUNS {
-            return Err(format!(
-                "too many concurrent runs ({}); wait for one to finish",
-                super::MAX_CONCURRENT_RUNS
-            ));
-        }
-        map.insert(run_id.clone(), entry.clone());
-        map.entry(thread_id.clone()).or_insert(entry);
-    }
+    reserve_plan_decision(&state.processes, &thread_id, entry, &built.command, &req).await?;
 
     let core = TurnCore {
         sink: Arc::clone(&state.sink),
@@ -2288,6 +2277,43 @@ pub(crate) async fn run_plan_decision(
         view,
     ));
     let _ = reader_abort.set(task.abort_handle());
+    Ok(())
+}
+
+async fn reserve_plan_decision(
+    processes: &Arc<super::ProcessRegistry>,
+    thread_id: &str,
+    entry: ChildEntry,
+    command: &tokio::process::Command,
+    req: &SendRequest,
+) -> Result<(), String> {
+    {
+        let mut map = processes.0.lock().map_err(|e| e.to_string())?;
+        processes.ensure_session_not_editing(Some(thread_id))?;
+        if super::registry::active_run_count(&map) >= super::MAX_CONCURRENT_RUNS {
+            return Err(format!(
+                "too many concurrent runs ({}); wait for one to finish",
+                super::MAX_CONCURRENT_RUNS
+            ));
+        }
+        map.insert(entry.run_id.clone(), entry.clone());
+        map.entry(thread_id.to_string()).or_insert(entry);
+    }
+
+    // The image rewrite is best-effort and must not run before the editing
+    // lock and concurrency slot have accepted this decision. Otherwise a
+    // rejected approval could still mutate the rollout.
+    let codex_home = super::codex_home_for_command(command);
+    let reserved = crate::history::codex_image_budget::current_attachment_chars(
+        &req.images,
+        &req.workspace,
+    );
+    crate::history::codex_image_budget::limit_rollout(
+        &codex_home,
+        req.session_id.as_deref(),
+        reserved,
+    )
+    .await;
     Ok(())
 }
 
@@ -4145,6 +4171,123 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
 
     /// Paused time races past the child process, so wait on the wall clock
     /// for `cat` to record what the driver sent before tearing it down.
+    #[tokio::test]
+    async fn rejected_plan_decisions_leave_the_rollout_and_backups_untouched() {
+        use base64::Engine as _;
+        use image::{Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let home = std::env::temp_dir().join(format!(
+            "ccgui-plan-budget-reject-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let day = home.join("sessions/2026/11/24");
+        std::fs::create_dir_all(&day).unwrap();
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let rollout = day.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
+        let mut text = String::new();
+        for seed in 0..4u32 {
+            let image = RgbImage::from_fn(640, 480, |x, y| {
+                Rgb([
+                    ((x * 17 + y * 31 + seed * 13) % 256) as u8,
+                    ((x * 29 + y * 7 + seed * 47) % 256) as u8,
+                    ((x * 3 + y * 19 + seed * 61) % 256) as u8,
+                ])
+            });
+            let mut png = Vec::new();
+            let mut cursor = Cursor::new(&mut png);
+            image
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .unwrap();
+            let url = format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(png)
+            );
+            text.push_str(
+                &serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "output": [{ "type": "input_image", "image_url": url }]
+                    }
+                })
+                .to_string(),
+            );
+            text.push('\n');
+        }
+        std::fs::write(&rollout, &text).unwrap();
+
+        let mut command = Command::new("codex");
+        command.env("CODEX_HOME", &home);
+        let mut huge = "data:image/png;base64,".to_string();
+        let seed = base64::engine::general_purpose::STANDARD.encode(b"png");
+        while huge.len() < 7_500_000 {
+            huge.push_str(&seed);
+        }
+        huge.truncate(huge.len() - huge.len() % 4);
+        let req = SendRequest {
+            session_id: Some(thread.to_string()),
+            workspace: home.clone(),
+            prompt: "approve plan".into(),
+            prompt_contributions: Vec::new(),
+            native_compact: false,
+            images: vec![huge.clone(), huge],
+            model: None,
+            effort: None,
+            service_tier: None,
+            permission: Some("auto".into()),
+            additional_dirs: Vec::new(),
+            provider_id: None,
+            computer_use: None,
+            memory_bot: None,
+            allowed_tools: None,
+            no_tools: false,
+        };
+        let entry = |run_id: &str, pid: u32| ChildEntry {
+            child: None,
+            pid,
+            run_id: run_id.to_string(),
+            killed: Arc::new(AtomicBool::new(false)),
+            reader_abort: Arc::new(std::sync::OnceLock::new()),
+            stdin: None,
+            questions: Arc::new(Mutex::new(HashMap::new())),
+            plans: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let processes = Arc::new(ProcessRegistry::default());
+        let sidecars = || {
+            std::fs::read_dir(rollout.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry.file_name().to_string_lossy().contains(".ccgui-originals-")
+                })
+                .count()
+        };
+        let edit = processes.begin_session_edit(thread).unwrap();
+        assert!(
+            reserve_plan_decision(&processes, thread, entry("edit-reject", 90), &command, &req)
+                .await
+                .is_err()
+        );
+        drop(edit);
+        assert_eq!(std::fs::read_to_string(&rollout).unwrap(), text);
+        assert_eq!(sidecars(), 0);
+
+        let processes = Arc::new(ProcessRegistry::default());
+        for n in 0..crate::engine::MAX_CONCURRENT_RUNS {
+            processes.insert(format!("busy-{n}"), entry(&format!("busy-{n}"), 100 + n as u32));
+        }
+        assert!(
+            reserve_plan_decision(&processes, thread, entry("busy-reject", 999), &command, &req)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&rollout).unwrap(), text);
+        assert_eq!(sidecars(), 0);
+        std::fs::remove_dir_all(home).ok();
+    }
+
     #[cfg(unix)]
     fn recorded(path: &Path, needle: &str) -> String {
         for _ in 0..300 {

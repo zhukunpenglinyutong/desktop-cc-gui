@@ -18,7 +18,7 @@ pub mod codebuddy;
 mod codex_app;
 mod codex_provider_env;
 mod codex_read_only;
-mod codex_usage;
+pub(crate) mod codex_usage;
 pub mod dsh;
 mod dsh_images;
 mod dsh_session;
@@ -1400,6 +1400,7 @@ async fn send_reserved(
         if engine == "codex" && !codex_read_only::requested(&launch.req) {
             codex_provider_env::apply(&mut launch.built.command).await;
         }
+        limit_codex_rollout_if_needed(&engine, false, &launch.built.command, &launch.req).await;
         return send_host_stream(
             state,
             sink,
@@ -1458,6 +1459,7 @@ async fn send_reserved(
         // "exit code: 1" banner. Fail fast with an actionable message.
         codex::check_exec_support(&launch.bin, launch.req.session_id.is_some()).await?;
         codex_provider_env::apply(&mut command).await;
+        limit_codex_rollout_if_needed(&engine, false, &command, &launch.req).await;
     }
     command
         .stdin(
@@ -1679,6 +1681,48 @@ async fn send_reserved(
         run_id,
         session_id: launch.built.preassigned_session_id,
     })
+}
+
+fn rollout_budget_session<'a>(
+    engine: &str,
+    local: bool,
+    session_id: Option<&'a str>,
+) -> Option<&'a str> {
+    (engine == "codex" && local)
+        .then_some(session_id)
+        .flatten()
+        .filter(|id| !id.trim().is_empty())
+}
+
+async fn limit_codex_rollout_if_needed(
+    engine: &str,
+    wsl: bool,
+    command: &Command,
+    req: &SendRequest,
+) {
+    let Some(session_id) = rollout_budget_session(engine, !wsl, req.session_id.as_deref()) else {
+        return;
+    };
+    let home = codex_home_for_command(command);
+    let reserved = crate::history::codex_image_budget::current_attachment_chars(
+        &req.images,
+        &req.workspace,
+    );
+    crate::history::codex_image_budget::limit_rollout(&home, Some(session_id), reserved).await;
+}
+
+fn codex_home_for_command(command: &Command) -> PathBuf {
+    command
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| {
+            key.to_string_lossy()
+                .eq_ignore_ascii_case("CODEX_HOME")
+                .then(|| value.map(PathBuf::from))
+                .flatten()
+        })
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(codex_home)
 }
 
 /// Virtual run path for engines that drive their own transport
@@ -3296,6 +3340,24 @@ mod retry_lifecycle_tests {
             allowed_tools: None,
             computer_use: false,
         }
+    }
+
+    #[test]
+    fn rollout_budget_targets_only_a_local_codex_session() {
+        let id = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        assert_eq!(rollout_budget_session("codex", true, Some(id)), Some(id));
+        assert_eq!(rollout_budget_session("codex", false, Some(id)), None);
+        assert_eq!(rollout_budget_session("claude", true, Some(id)), None);
+        assert_eq!(rollout_budget_session("codex", true, None), None);
+        assert_eq!(rollout_budget_session("codex", true, Some("  ")), None);
+    }
+
+    #[test]
+    fn rollout_budget_uses_the_launches_codex_home() {
+        let home = PathBuf::from("E:/tmp/channel-codex-home");
+        let mut command = Command::new("codex");
+        command.env("CODEX_HOME", &home);
+        assert_eq!(codex_home_for_command(&command), home);
     }
 
     /// Done with a background task pending settles the turn but parks the run
