@@ -253,6 +253,135 @@ pub(super) fn apply_channel(
     Ok(())
 }
 
+fn official_openai_provider(config: &toml::Table, base_url: Option<&str>) -> bool {
+    let selected = config
+        .get("model_provider")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("openai");
+    let configured_url = config
+        .get("model_providers")
+        .and_then(toml::Value::as_table)
+        .and_then(|providers| providers.get(selected))
+        .and_then(toml::Value::as_table)
+        .and_then(|provider| provider.get("base_url"))
+        .and_then(toml::Value::as_str)
+        .or(base_url);
+    if let Some(url) = configured_url {
+        return matches!(
+            url.trim_end_matches('/'),
+            "https://api.openai.com/v1" | "https://chatgpt.com/backend-api/codex"
+        );
+    }
+    selected.eq_ignore_ascii_case("openai")
+}
+
+fn catalog_with_v1_collaboration(catalog: &mut Value) -> Result<bool, String> {
+    let models = catalog
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .ok_or("Codex model catalog must contain a models array")?;
+    if models.is_empty() {
+        return Err("Codex model catalog must not be empty".into());
+    }
+    let mut changed = false;
+    for model in models {
+        if model.get("multi_agent_version").and_then(Value::as_str) == Some("v2") {
+            model["multi_agent_version"] = Value::String("v1".into());
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+fn stage_v1_catalog(
+    source: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let bytes = std::fs::read(source)
+        .map_err(|error| format!("failed to read the Codex model catalog: {error}"))?;
+    let mut catalog: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "Invalid Codex model catalog JSON".to_string())?;
+    if !catalog_with_v1_collaboration(&mut catalog)? {
+        return Ok((source.to_path_buf(), std::path::PathBuf::new()));
+    }
+    let directory = std::env::temp_dir().join(format!(
+        "ccgui-codex-v1-collaboration-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&directory)
+        .map_err(|error| format!("failed to create the Codex compatibility directory: {error}"))?;
+    let path = directory.join("models.json");
+    if let Err(error) = std::fs::write(&path, serde_json::to_vec(&catalog).unwrap()) {
+        let _ = std::fs::remove_dir_all(&directory);
+        return Err(format!(
+            "failed to stage the Codex compatibility catalog: {error}"
+        ));
+    }
+    Ok((path, directory))
+}
+
+/// Custom Responses providers cannot decrypt V2 collaboration payloads. Use
+/// the plaintext V1 protocol for those channels, including catalogs that pin
+/// every model to V2. Everything is process-scoped; the user's files stay put.
+/// Threads already persisted as V2 keep that protocol on resume instead of
+/// being migrated silently; newly created threads get the compatibility path.
+pub(super) fn apply_custom_provider_collaboration_compat(
+    built: &mut BuiltCommand,
+    provider: &Value,
+    env: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    let text = provider
+        .pointer("/settingsConfig/config")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let config: toml::Table =
+        toml::from_str(text).map_err(|_| "Invalid Codex channel config.toml".to_string())?;
+    let base_url = env.get("OPENAI_BASE_URL").map(String::as_str);
+    if official_openai_provider(&config, base_url) {
+        return Ok(());
+    }
+    built.command.arg("-c").arg("features.multi_agent_v2=false");
+    built.command.arg("-c").arg("features.multi_agent=true");
+
+    let configured = config
+        .get("model_catalog_json")
+        .and_then(toml::Value::as_str)
+        .map(std::path::PathBuf::from);
+    let catalog_path = match configured {
+        Some(path) if path.is_absolute() => Some(path),
+        Some(path) => Some(super::codex_home().join(path)),
+        None => {
+            let native_config = super::codex_home().join("config.toml");
+            std::fs::read_to_string(native_config)
+                .ok()
+                .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+                .and_then(|config| {
+                    config
+                        .get("model_catalog_json")
+                        .and_then(toml::Value::as_str)
+                        .map(std::path::PathBuf::from)
+                })
+                .map(|path| {
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        super::codex_home().join(path)
+                    }
+                })
+        }
+    };
+    if let Some(source) = catalog_path {
+        let (path, cleanup) = stage_v1_catalog(&source)?;
+        if !cleanup.as_os_str().is_empty() {
+            built.cleanup_files.push(cleanup);
+        }
+        built.command.arg("-c").arg(format!(
+            "model_catalog_json={}",
+            toml_string(&path.to_string_lossy())
+        ));
+    }
+    Ok(())
+}
+
 impl Engine for CodexEngine {
     fn id(&self) -> &'static str {
         "codex"
@@ -699,6 +828,13 @@ mod tests {
         }
     }
 
+    fn fixture_dir(label: &str) -> std::path::PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("ccgui-codex-v1-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
     fn channel_command(provider: &Value, req: &SendRequest) -> tokio::process::Command {
         let mut built = CodexEngine.build_command(req, "fake-bin").unwrap();
         let env = crate::provider_files::channel_env("codex", provider).unwrap();
@@ -720,6 +856,120 @@ mod tests {
             }
         }
         result
+    }
+
+    #[test]
+    fn custom_providers_stage_a_v1_catalog_without_modifying_the_source() {
+        let fixture = fixture_dir("catalog");
+        let source = fixture.join("models.json");
+        std::fs::write(
+            &source,
+            serde_json::to_vec(&serde_json::json!({
+                "models": [
+                    {"slug": "custom-v2", "multi_agent_version": "v2"},
+                    {"slug": "already-v1", "multi_agent_version": "v1"},
+                    {"slug": "catalog-default", "multi_agent_version": null}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let provider = serde_json::json!({"settingsConfig": {"config": format!(
+            "model_provider = \"relay\"\nmodel_catalog_json = {}\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n",
+            toml_string(&source.to_string_lossy())
+        )}});
+        let env = Default::default();
+        let req = base_req();
+        let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
+        apply_channel(&mut built.command, &provider, &env, &req).unwrap();
+
+        apply_custom_provider_collaboration_compat(&mut built, &provider, &env).unwrap();
+
+        let config = overrides(&built.command);
+        assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(false));
+        assert_eq!(config["features"]["multi_agent"].as_bool(), Some(true));
+        let staged = std::path::PathBuf::from(
+            config["model_catalog_json"]
+                .as_str()
+                .expect("staged catalog"),
+        );
+        assert_ne!(staged, source);
+        let staged_json: Value = serde_json::from_slice(&std::fs::read(&staged).unwrap()).unwrap();
+        assert_eq!(staged_json["models"][0]["multi_agent_version"], "v1");
+        assert_eq!(staged_json["models"][1]["multi_agent_version"], "v1");
+        assert!(staged_json["models"][2]["multi_agent_version"].is_null());
+        let source_json: Value = serde_json::from_slice(&std::fs::read(&source).unwrap()).unwrap();
+        assert_eq!(source_json["models"][0]["multi_agent_version"], "v2");
+        assert_eq!(built.cleanup_files.len(), 1);
+        assert_eq!(built.cleanup_files[0], staged.parent().unwrap());
+        super::super::cleanup_staged_files(&built.cleanup_files);
+        assert!(!staged.exists());
+        assert!(source.exists());
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn official_openai_channels_keep_the_native_collaboration_protocol() {
+        let provider = serde_json::json!({"settingsConfig": {"config":
+            "model_provider = \"ccgui\"\n[model_providers.ccgui]\nbase_url = \"https://api.openai.com/v1\"\n"
+        }});
+        let req = base_req();
+        let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
+
+        apply_custom_provider_collaboration_compat(&mut built, &provider, &Default::default())
+            .unwrap();
+
+        let config = overrides(&built.command);
+        assert!(config["features"].get("multi_agent_v2").is_none());
+        assert!(config["features"].get("multi_agent").is_none());
+        assert!(config.get("model_catalog_json").is_none());
+        assert!(built.cleanup_files.is_empty());
+    }
+
+    #[test]
+    fn a_custom_relay_named_openai_still_uses_plaintext_collaboration() {
+        let fixture = fixture_dir("relay-name");
+        let source = fixture.join("models.json");
+        std::fs::write(
+            &source,
+            r#"{"models":[{"slug":"custom","multi_agent_version":"v1"}]}"#,
+        )
+        .unwrap();
+        let provider = serde_json::json!({"settingsConfig": {"config": format!(
+            "model_provider = \"OpenAI\"\nmodel_catalog_json = {}\n[model_providers.OpenAI]\nbase_url = \"https://relay.example/v1\"\n",
+            toml_string(&source.to_string_lossy())
+        )}});
+        let req = base_req();
+        let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
+
+        apply_custom_provider_collaboration_compat(&mut built, &provider, &Default::default())
+            .unwrap();
+
+        let config = overrides(&built.command);
+        assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(false));
+        assert_eq!(config["features"]["multi_agent"].as_bool(), Some(true));
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_custom_catalog_fails_instead_of_leaving_v2_enabled() {
+        let missing = std::env::temp_dir().join(format!(
+            "ccgui-codex-missing-catalog-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let provider = serde_json::json!({"settingsConfig": {"config": format!(
+            "model_provider = \"relay\"\nmodel_catalog_json = {}\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n",
+            toml_string(&missing.to_string_lossy())
+        )}});
+        let req = base_req();
+        let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
+
+        let error =
+            apply_custom_provider_collaboration_compat(&mut built, &provider, &Default::default())
+                .unwrap_err();
+
+        assert!(error.contains("failed to read the Codex model catalog"));
+        assert!(built.cleanup_files.is_empty());
     }
 
     #[test]

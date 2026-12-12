@@ -740,6 +740,18 @@ fn prepare_launch(
         ("grok", Some(provider)) => grok::isolate_channel(&mut built, provider, &req),
         _ => Ok(()),
     };
+    let configured = configured.and_then(|_| {
+        match (engine, provider.as_ref()) {
+            ("codex", Some(provider)) if !wsl => {
+                codex::apply_custom_provider_collaboration_compat(
+                    &mut built,
+                    provider,
+                    &channel_env,
+                )
+            }
+            _ => Ok(()),
+        }
+    });
     if let Err(error) = configured {
         cleanup_staged_files(&built.cleanup_files);
         if let Some(restore) = &built.mcp_restore {
