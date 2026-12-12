@@ -52,7 +52,7 @@ pub(super) fn parse_agy_session(
                     });
                     if let Some(turn) = turn {
                         seq += 1;
-                        messages.push(user_message(seq, &turn.text, turn.ts_ms));
+                        messages.push(user_message(seq, &super::extract::strip_recorded_agent_prompt(&turn.text, accepted_internal_frames), turn.ts_ms));
                     }
                 }
                 STEP_ASSISTANT => {
@@ -86,7 +86,7 @@ pub(super) fn parse_agy_session(
     // Conversation db unreadable / older than the prompt log: still show users.
     for turn in user_iter {
         seq += 1;
-        messages.push(user_message(seq, &turn.text, turn.ts_ms));
+        messages.push(user_message(seq, &super::extract::strip_recorded_agent_prompt(&turn.text, accepted_internal_frames), turn.ts_ms));
     }
 
     ParsedSession { messages }

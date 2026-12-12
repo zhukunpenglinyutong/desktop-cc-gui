@@ -472,6 +472,12 @@ impl Engine for PiFamilyEngine {
         self.id
     }
 
+    fn pasted_text_file_permissions(&self) -> &'static [&'static str] {
+        // Both local runtimes can read absolute paths through the file tool
+        // in their normal editing mode.
+        &["auto"]
+    }
+
     fn supports_images(&self) -> bool {
         true
     }

@@ -150,6 +150,7 @@ struct SendMessageArgs {
     prompt: String,
     #[serde(default)]
     prompt_contributions: Vec<crate::engine::PromptContribution>,
+    pasted_texts: Option<crate::engine::pasted_text::PastedTexts>,
     /// ccgui 内置 `/compact`：OMP 走原生 compact RPC 命令。默认值让旧客户端保持可用。
     #[serde(default)]
     native_compact: Option<bool>,
@@ -253,6 +254,10 @@ struct OfficialConfigWriteArgs {
 struct SavePastedImageArgs {
     data_base64: String,
     extension: String,
+}
+#[derive(Deserialize)]
+struct SavePastedTextArgs {
+    text: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -829,6 +834,7 @@ pub(super) async fn dispatch(
                 a.run_id,
                 remote_computer_use(a.computer_use),
                 a.memory_bot,
+                a.pasted_texts,
             )
             .await)
         }
@@ -955,6 +961,10 @@ pub(super) async fn dispatch(
                 a.data_base64,
                 a.extension,
             ))
+        }
+        "save_pasted_text" => {
+            let a: SavePastedTextArgs = parse_args(&raw)?;
+            ser(crate::engine::pasted_text::save_pasted_text(a.text).await)
         }
         "import_attachments" => {
             let a: PathsArgs = parse_args(&raw)?;

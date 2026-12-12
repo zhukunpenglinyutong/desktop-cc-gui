@@ -1,6 +1,7 @@
 import DOMPurify from "dompurify";
 import { getFileTreeIconSvg } from "@/features/files/fileIcons";
 import i18n from "@/lib/i18n";
+import { isPendingPastedTextPath, plainPastedText } from "./pasted-text-mention";
 /** An active `@` autocomplete trigger at the caret: `start` is the offset
  * of the `@` itself, `query` is the text typed after it. */
 export interface MentionTrigger {
@@ -54,19 +55,14 @@ export const FILE_TAG_CLASS = "composer-file-tag";
  */
 export const COMPOSER_INSERTING_ATTR = "data-composer-inserting";
 
-/** Absolute-path mention: `@/plain/path` or `@"quoted/path with spaces"`. */
-const MENTION_RE = /@(?:"(\/[^"]+)"|(\/[^\s@]+))/g;
+/** Absolute paths include both direct Windows drives and legacy /C:/ paths. */
+const MENTION_RE = /@(?:"((?:\/|[a-z]:\/)[^"]+)"|((?:\/|[a-z]:\/)[^\s@]+))/gi;
 
 /**
  * Mention token for a path: quoted when it contains whitespace.
  *
- * The mention grammar (MENTION_RE) and `resolveFilePath` speak one canonical
- * form: a `/`-rooted, forward-slash absolute path — Windows `C:\Users\x`
- * becomes `/C:/Users/x` (the MSYS-style prefix `resolveFilePath` strips on
- * the way back to the filesystem). Without the leading `/` the token is not
- * a mention at all: it never renders as a chip and never round-trips through
- * extractText — which is exactly what happened to tree-inserted
- * `@S:\…\path` tokens on Windows.
+ * Keep the existing `/C:/` spelling for tree and dropped files. Chip parsing
+ * also accepts `C:/` and round-trips the original token unchanged.
  */
 export function mentionToken(path: string): string {
   const slashed = path.trim().replace(/\\/g, "/");
@@ -223,13 +219,13 @@ export function setCaretOffset(el: HTMLElement, target: number) {
   }
 }
 
-function chipHtml(path: string): string {
-  const name = baseName(path);
+function chipHtml(path: string, mention: string): string {
+  const name = isPendingPastedTextPath(path) ? i18n.t("chat.longPasteSaving") : baseName(path);
   // Same heuristic as desktop-cc-gui: an extension-less name is a folder.
   const isDir = !name.includes(".");
   const icon = getFileTreeIconSvg(name, isDir);
   const escapedPath = escapeHtmlText(path);
-  const escapedMention = escapeHtmlText(mentionToken(path));
+  const escapedMention = escapeHtmlText(mention);
   return (
     `<span class="${FILE_TAG_CLASS}" contenteditable="false" data-file-path="${escapedPath}" data-mention="${escapedMention}" title="${escapedPath}">` +
     `<span class="${FILE_TAG_CLASS}-icon">${icon}</span>` +
@@ -248,7 +244,7 @@ export function htmlFromText(text: string): string {
   while ((match = MENTION_RE.exec(text)) !== null) {
     const before = text.slice(lastIndex, match.index);
     parts.push(escapeHtmlText(before).replace(/\n/g, "<br>"));
-    parts.push(chipHtml(match[1] ?? match[2]));
+    parts.push(chipHtml(match[1] ?? match[2], match[0]));
     lastIndex = match.index + match[0].length;
   }
   parts.push(escapeHtmlText(text.slice(lastIndex)).replace(/\n/g, "<br>"));
@@ -365,7 +361,7 @@ export function insertTextAtCaret(el: HTMLElement, text: string) {
   }
   range.deleteContents();
 
-  const lines = text.split("\n");
+  const lines = plainPastedText(text).split("\n");
   const fragment = document.createDocumentFragment();
   let lastNode: Node | null = null;
   lines.forEach((line, i) => {

@@ -438,6 +438,7 @@ it("「打开文件路径」只在桌面端出现：web 访问会在宿主机上
   await rightClick(threadRow("定位会话"));
   expect(openMenu().textContent).not.toContain("chat.copyClaudeResume");
   expect(openMenu().textContent).not.toContain("chat.revealSessionFile");
+  expect(openMenu().textContent).not.toContain("chat.exportMarkdown");
   expect(openMenu().textContent).toContain("chat.copySessionPath");
   await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
 
@@ -446,6 +447,10 @@ it("「打开文件路径」只在桌面端出现：web 访问会在宿主机上
     await rightClick(threadRow("定位会话"));
     await act(async () => menuItem(openMenu(), "chat.revealSessionFile").click());
     expect(onThreadAction).toHaveBeenCalledWith(codexId, "reveal");
+
+    await rightClick(threadRow("定位会话"));
+    await act(async () => menuItem(openMenu(), "chat.exportMarkdown").click());
+    expect(onThreadAction).toHaveBeenCalledWith(codexId, "exportMarkdown");
   } finally {
     platform.isWeb = true;
   }

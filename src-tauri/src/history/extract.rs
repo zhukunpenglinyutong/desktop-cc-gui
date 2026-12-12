@@ -817,7 +817,12 @@ pub fn recordable_internal_frame_hash(frame: &str) -> Option<String> {
     if payload.contains(&close) {
         return None;
     }
-    serde_json::from_str::<Value>(payload).ok()?;
+    let payload = serde_json::from_str::<Value>(payload).ok()?;
+    if nonce == "agentpromptv1" {
+        let hash = payload.get("ccguiAgentPromptHash")?.as_str()?;
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        return Some(format!("agent:{hash}"));
+    }
     Some(internal_frame_hash(frame))
 }
 
@@ -873,6 +878,50 @@ pub(super) fn strip_recorded_internal_frames(
     }
     out.trim().to_string()
 }
+/// Agent provenance is the exact host-sent prompt, not a generated-looking marker.
+/// Old transcripts without a recorded identity are preserved, including templates.
+pub(super) fn strip_recorded_agent_prompt(text: &str, accepted: &HashSet<String>) -> String {
+    let normalized = strip_internal_prompt_tail(text).replace("\r\n", "\n").replace('\r', "\n");
+    if !accepted.contains(&format!("agent:{}", internal_frame_hash(&normalized))) {
+        return text.to_string();
+    }
+    let Some((body, end)) = normalized.rsplit_once("\n<!-- ccgui:agent-end:") else { return text.to_string() };
+    let Some(end) = end.strip_suffix(" -->") else { return text.to_string() };
+    let Some((id, length)) = end.split_once(':') else { return text.to_string() };
+    if uuid::Uuid::parse_str(id).is_err() { return text.to_string(); }
+    let Ok(length) = length.parse::<usize>() else { return text.to_string() };
+    let prefix = format!("\n\n<!-- ccgui:agent-start:{id} -->\n");
+    let Some(start) = body.rfind(&prefix) else { return text.to_string() };
+    if body[start..].encode_utf16().count() != length { return text.to_string(); }
+    normalized[..start].trim_end().to_string()
+}
+
+#[cfg(test)]
+mod agent_provenance_tests {
+    use super::*;
+    #[test]
+    fn only_the_exact_recorded_prompt_loses_its_host_tail() {
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate");
+        let prompt = format!("Question\n```ts\n你好{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let record = format!("<CCGUI_INTERNAL_agentpromptv1>{}</CCGUI_INTERNAL_agentpromptv1>", serde_json::json!({"ccguiAgentPromptHash":internal_frame_hash(&prompt)}));
+        let accepted = HashSet::from([recordable_internal_frame_hash(&record).unwrap()]);
+        assert_eq!(strip_recorded_agent_prompt(&prompt, &accepted), "Question\n```ts\n你好");
+        assert_eq!(strip_recorded_agent_prompt(&prompt, &HashSet::new()), prompt);
+        let quoted = format!("Example template:\n{prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&quoted, &accepted), quoted);
+        assert_eq!(strip_recorded_agent_prompt(&prompt.replace("\n", "\r\n"), &accepted), "Question\n```ts\n你好");
+        let long_prompt = format!("{}{prompt}", "\"\\你好".repeat(100_000));
+        let record = format!("<CCGUI_INTERNAL_agentpromptv1>{}</CCGUI_INTERNAL_agentpromptv1>", serde_json::json!({"ccguiAgentPromptHash":internal_frame_hash(&long_prompt)}));
+        assert!(record.len() < 256);
+        let long_accepted = HashSet::from([recordable_internal_frame_hash(&record).unwrap()]);
+        assert!(strip_recorded_agent_prompt(&long_prompt, &long_accepted).ends_with("Question\n```ts\n你好"));
+        assert_eq!(strip_recorded_agent_prompt(&format!("{prompt}\n\n[CCGUI internal request-tail]\nplugin"), &accepted), "Question\n```ts\n你好");
+        let after = format!("{prompt}\nReal question");
+        assert_eq!(strip_recorded_agent_prompt(&after, &accepted), after);
+    }
+}
+
 /// Remove host-only prompt tails and only those internal frames whose exact
 /// identities were accepted by a live capture validator.
 fn normalize_extracted_row(
@@ -893,6 +942,7 @@ fn normalize_extracted_row(
     if row.role != "user" {
         return Some(row);
     }
+    row.text = strip_recorded_agent_prompt(&row.text, accepted_internal_frames);
     let visible = strip_internal_prompt_tail(&row.text);
     let text = super::clean_user_turn(visible);
     if super::is_injected_user_context(&text) {

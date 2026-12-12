@@ -117,7 +117,10 @@ export async function pickFile(
  * mode has no filesystem dialog, so it returns null and the caller stays
  * silent rather than inventing a path.
  */
-export async function pickSavePath(title: string, defaultPath: string): Promise<string | null> {
+export async function pickSavePath(
+  title: string,
+  defaultPath: string,
+): Promise<string | null> {
   if (isWeb) return null;
   return (await saveDialog({ title, defaultPath })) ?? null;
 }

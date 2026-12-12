@@ -373,7 +373,7 @@ fn find_session_file_path(
 /// so paging cuts the fold at the page start instead of refolding the whole
 /// prefix on every turn of the page. The fold derives from `parsed.messages`
 /// alone, so it invalidates with the same stat key.
-struct CachedSession {
+pub(super) struct CachedSession {
     parsed: ParsedSession,
     fold: SubagentFold,
     /// Computed once on a miss, never by an ordinary paging cache hit.
@@ -723,7 +723,7 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
 /// `__agent_status__` rows the timeline hides, and they often arrive in runs
 /// far longer than a page; slicing the raw array would hand back a page of
 /// nothing but hidden rows and leave the conversation looking empty.
-fn page_from_cached(
+pub(super) fn page_from_cached(
     cached: &CachedSession,
     limit: Option<usize>,
     before_seq: Option<i64>,
@@ -815,6 +815,15 @@ pub(super) fn load_session_page_blocking(
     Ok(page_from_cached(&cached, limit, before_seq))
 }
 
+/// Force one fresh parse and retain it for every page of a local export.
+pub(super) fn local_markdown_snapshot(
+    db: &crate::db::Db, engine: &str, session_id: &str,
+) -> Result<Arc<CachedSession>, String> {
+    let path = session_file_path(db, engine, session_id)?;
+    let (frames, signature) = db.accepted_internal_frames(engine, session_id)?;
+    cached_session(engine, &path, &frames, &signature, true)
+}
+
 /// Sync body of `load_remote_session_page`, once the remote transcript is
 /// cached on this machine. A remote page must consult the same accepted-frame
 /// table as a local one: `record_accepted_internal_frame` scopes an identity by
@@ -897,6 +906,87 @@ pub(crate) fn is_plausible_remote_session_path(engine: &str, path: &str) -> bool
 /// 远程转录本拉取上限(base64 前)。
 const MAX_REMOTE_SESSION_BYTES: u64 = 64 * 1024 * 1024;
 
+async fn fetch_remote_transcript(
+    db: &crate::db::Db,
+    workspace_path: &str,
+    engine: &str,
+    remote_path: &str,
+) -> Result<Vec<u8>, String> {
+    if !is_plausible_remote_session_path(engine, remote_path) {
+        return Err(format!("远程会话路径不合法: {remote_path}"));
+    }
+    let transport =
+        crate::engine::wsl_transport::transport_for_workspace(db, workspace_path)
+            .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
+    // 先远端 stat 卡住字节上限再 base64,超限/不可读直接非零退出,
+    // 避免超大转录本经 1.33× 膨胀后全量进内存。
+    let quoted = crate::engine::wsl_transport::sh_quote(remote_path);
+    let script = format!(
+        "sz=$(stat -c %s -- {quoted} 2>/dev/null) || {{ echo '远程会话文件不可读' >&2; exit 3; }}; \
+         [ \"$sz\" -le {MAX_REMOTE_SESSION_BYTES} ] || {{ echo \"远程会话文件过大(${{sz}}B,上限 {MAX_REMOTE_SESSION_BYTES}B)\" >&2; exit 4; }}; \
+         base64 -w0 -- {quoted}"
+    );
+    // run_script_output 已剥传输层噪声;载荷是单行 base64。
+    let raw = crate::engine::wsl_transport::run_script_output(&transport, &script).await?;
+    base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| format!("远程转录本解码失败: {e}"))
+}
+
+/// Export pages share one immutable parse. A live history refresh can replace
+/// its own disk cache without changing the export's cursors or contents.
+pub(super) async fn remote_markdown_snapshot(
+    db: &Arc<crate::db::Db>,
+    workspace_path: &str,
+    engine: &str,
+    session_id: &str,
+    remote_path: &str,
+) -> Result<Arc<CachedSession>, String> {
+    let bytes = fetch_remote_transcript(db, workspace_path, engine, remote_path).await?;
+    let db = Arc::clone(db);
+    let engine = engine.to_string();
+    let session_id = session_id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (accepted_frames, _) = db.accepted_internal_frames(&engine, &session_id)?;
+        let dir = crate::paths::app_home().join("remote-sessions");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+        markdown_snapshot_from_bytes(&dir, &engine, &accepted_frames, &bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub(super) fn markdown_snapshot_from_bytes(
+    dir: &Path,
+    engine: &str,
+    accepted_frames: &HashSet<String>,
+    bytes: &[u8],
+) -> Result<Arc<CachedSession>, String> {
+    use std::io::Write;
+    let path = dir.join(format!("export-{}.jsonl", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|e| format!("创建导出快照失败: {e}"))?;
+    let written = file.write_all(bytes);
+    drop(file);
+    let parsed = written.map_err(|e| format!("写入导出快照失败: {e}"))
+        .and_then(|()| {
+            let mut parsed = parse_session_file(engine, &path, accepted_frames)?;
+            parsed.messages.retain(|message| matches!(message.role.as_str(), "user" | "assistant"));
+            super::images::externalize_messages(&mut parsed.messages);
+            Ok(parsed)
+        });
+    let removed = std::fs::remove_file(&path);
+    let parsed = parsed?;
+    removed.map_err(|e| format!("删除导出快照失败: {e}"))?;
+    Ok(Arc::new(CachedSession { parsed, fold: SubagentFold::default(), footprint: 0 }))
+}
+
 /// 远程工作区会话的历史回放:插件会话源把远端 jsonl 绝对路径随 `remotePath`
 /// 上报;这里经引擎 spawn 同一套远程通道 `base64` 拉回转录本,落到本机缓存
 /// 文件后复用既有解析/分页/子代理折叠。缓存文件仅在内容有变化时重写(stat
@@ -913,25 +1003,7 @@ pub async fn load_remote_session_page(
     force_reload: Option<bool>,
 ) -> Result<SessionPage, String> {
     use sha2::Digest as _;
-    if !is_plausible_remote_session_path(&engine, &remote_path) {
-        return Err(format!("远程会话路径不合法: {remote_path}"));
-    }
-    let transport =
-        crate::engine::wsl_transport::transport_for_workspace(&state.db, &workspace_path)
-            .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
-    // 先远端 stat 卡住字节上限再 base64,超限/不可读直接非零退出,
-    // 避免超大转录本经 1.33× 膨胀后全量进内存。
-    let quoted = crate::engine::wsl_transport::sh_quote(&remote_path);
-    let script = format!(
-        "sz=$(stat -c %s -- {quoted} 2>/dev/null) || {{ echo '远程会话文件不可读' >&2; exit 3; }}; \
-         [ \"$sz\" -le {MAX_REMOTE_SESSION_BYTES} ] || {{ echo \"远程会话文件过大(${{sz}}B,上限 {MAX_REMOTE_SESSION_BYTES}B)\" >&2; exit 4; }}; \
-         base64 -w0 -- {quoted}"
-    );
-    // run_script_output 已剥传输层噪声;载荷是单行 base64。
-    let raw = crate::engine::wsl_transport::run_script_output(&transport, &script).await?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(raw.trim())
-        .map_err(|e| format!("远程转录本解码失败: {e}"))?;
+    let bytes = fetch_remote_transcript(&state.db, &workspace_path, &engine, &remote_path).await?;
 
     let dir = crate::paths::app_home().join("remote-sessions");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
@@ -1648,9 +1720,10 @@ pub struct Workspace {
     /// Parent workspace id; only set when kind="worktree".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
-    /// Opaque metadata written via host-capability callers (plugin
-    /// `workspaces.add`); absent for ordinary directories. The backend never
-    /// interprets it — consumers (spawn transport, plugin panels) own the shape.
+    /// The engine runs on a different host and cannot read local attachments.
+    pub remote: bool,
+    /// Opaque metadata forwarded from host-capability callers (plugin
+    /// `workspaces.add`); transport adapters and plugins own its shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
 }
@@ -1662,6 +1735,8 @@ fn list_workspaces_from(db: &crate::db::Db) -> Result<Vec<Workspace>, String> {
          ORDER BY sort_order IS NULL, sort_order, COALESCE(last_opened_at, 0) DESC",
         |r| {
             let meta_json: Option<String> = r.get(8)?;
+            let meta = meta_json.and_then(|text| serde_json::from_str(&text).ok());
+            let remote = meta.as_ref().and_then(crate::engine::wsl_transport::from_workspace_meta).is_some();
             Ok(Workspace {
                 id: r.get(0)?,
                 path: r.get(1)?,
@@ -1672,7 +1747,8 @@ fn list_workspaces_from(db: &crate::db::Db) -> Result<Vec<Workspace>, String> {
                 group_id: r.get(5)?,
                 kind: r.get(6)?,
                 parent_id: r.get(7)?,
-                meta: meta_json.and_then(|s| serde_json::from_str(&s).ok()),
+                remote,
+                meta,
             })
         },
     )
@@ -1814,6 +1890,7 @@ pub(crate) fn add_workspace_inner(
         group_id: None,
         kind,
         parent_id,
+        remote: meta.as_ref().and_then(crate::engine::wsl_transport::from_workspace_meta).is_some(),
         meta,
     })
 }
@@ -2846,6 +2923,12 @@ mod tests {
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
+        let export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
+        std::fs::write(&part, json!({"type":"text","text":"later!"}).to_string()).unwrap();
+        let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&next_export, None, None)), "later!");
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
     }
 
     #[test]
@@ -2883,6 +2966,12 @@ mod tests {
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
+        let export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
+        conn.execute("UPDATE part SET data=?1 WHERE id='prt_a'", [json!({"type":"text","text":"later!"}).to_string()]).unwrap();
+        let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&next_export, None, None)), "later!");
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
         assert!(Arc::ptr_eq(&unrelated, &cached_session(
             "opencode", &other, &HashSet::new(), "", false,
         ).unwrap()));

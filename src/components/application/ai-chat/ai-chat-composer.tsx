@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -42,12 +43,16 @@ import { getProxyQuickToggleAction, type ProxyQuickToggleState } from "@/compone
 import {
   FILE_TAG_CLASS,
   extractText,
+  getCaretOffset,
   htmlFromText,
   renderFileTags,
   sanitizeEditableHtml,
   setCaretOffset,
 } from "@/components/application/ai-chat/file-tags";
 import { ipc } from "@/lib/ipc";
+import { useChatStore } from "@/features/chat/store";
+import { caretAfterPasteEdit, savePastedTextForDraft } from "@/features/chat/pasted-text-draft";
+import { hasPendingPastedText, plainPastedText } from "./pasted-text-mention";
 import { listenSettingsChanged } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
 import { ASSUMED_CONTEXT_WINDOW } from "@/features/chat/usage";
@@ -120,6 +125,9 @@ export interface ComposerProps {
   onPastePaths?: (paths: string[]) => void;
   /** Active workspace root: enables the `@` file-mention picker. */
   workspacePath?: string;
+  /** Identifies the draft in which a long paste should settle. */
+  pastedTextDraftKey?: string;
+  allowPastedTextFiles?: boolean;
   /** Active session's engine. The `/` picker only lists engine-advertised
    *  (`kind: "cli"`) rows for the engine that reported them. */
   engine?: string;
@@ -146,9 +154,12 @@ export function Composer({
   onPasteImages,
   onPastePaths,
   workspacePath,
+  pastedTextDraftKey,
+  allowPastedTextFiles = true,
   engine,
   placeholder,
 }: ComposerProps = {}) {
+  const { t } = useTranslation();
   const editableRef = useRef<HTMLDivElement>(null);
   // Track active IME composition synchronously; ComposerEditable also checks
   // keyCode 229 for WebKit's candidate-confirming Enter after compositionend.
@@ -161,6 +172,40 @@ export function Composer({
   // at an explicit height; without a manual size the field keeps auto-growing.
   const { isResizing, isCollapsed, manualHeightPx, getHandleProps, nudge } =
     useResizableComposer({ editableRef });
+
+  const pastedTexts = useChatStore((s) => pastedTextDraftKey
+    ? s.composerAttachments[pastedTextDraftKey]?.pastedTexts
+    : undefined);
+  const savingPastedText = hasPendingPastedText(value ?? "");
+  const deferredPasteEdits = useRef<(() => void)[]>([]);
+  const mountedPasteDraft = useRef<string | undefined>(undefined);
+  const flushPasteEdits = useCallback(() => {
+    for (const apply of deferredPasteEdits.current.splice(0)) apply();
+  }, []);
+  useLayoutEffect(() => {
+    mountedPasteDraft.current = isCollapsed ? undefined : pastedTextDraftKey;
+    return () => {
+      mountedPasteDraft.current = undefined;
+      flushPasteEdits();
+    };
+  }, [pastedTextDraftKey, isCollapsed, flushPasteEdits]);
+  const onPasteLongText = pastedTextDraftKey && allowPastedTextFiles
+    ? (pending: string, text: string) => {
+        void savePastedTextForDraft(pastedTextDraftKey, pending, text, (apply) => {
+          // A DOM rebuild during IME would discard the candidate. Let the
+          // composition commit first, then replace the chip in that draft.
+          if (isComposingRef.current && mountedPasteDraft.current === pastedTextDraftKey) {
+            deferredPasteEdits.current.push(apply);
+          } else {
+            apply();
+          }
+        });
+      }
+    : undefined;
+  const handleComposition = (composing: boolean) => {
+    setIsComposing(composing);
+    if (!composing) flushPasteEdits();
+  };
 
   /** Last text we emitted upward; the value-sync effect skips our own echoes. */
   const lastEmittedRef = useRef("");
@@ -217,11 +262,11 @@ export function Composer({
   // Replace the field's content programmatically: rebuild DOM from text and
   // put the caret at its end. Shared by the external-value sync (draft
   // restore) and by history recall / Tab accept below.
-  const replaceEditableText = useCallback((text: string) => {
+  const replaceEditableText = useCallback((text: string, caret = text.length) => {
     const el = editableRef.current;
     if (!el) return;
     el.innerHTML = sanitizeEditableHtml(htmlFromText(text));
-    setCaretOffset(el, text.length);
+    setCaretOffset(el, caret);
   }, []);
 
   // Replace the field's content and emit upward (history recall, Tab accept).
@@ -252,12 +297,22 @@ export function Composer({
   // 光标必须我们自己落位：DOM 一重建，浏览器手里的插入点就没了，随后的
   // focus()（例如 creator flow 的 focusComposerWhenVisible）会把光标放到
   // 内容开头。落到文本末尾，用户可以直接接着敲需求。
-  useEffect(() => {
+  const previousDraftKey = useRef(pastedTextDraftKey);
+  const previousEditable = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const sameDraft = previousDraftKey.current === pastedTextDraftKey;
+    previousDraftKey.current = pastedTextDraftKey;
+    const el = editableRef.current;
+    const remounted = el !== previousEditable.current;
+    previousEditable.current = el;
+    if (!el) return;
     const v = value ?? "";
-    if (v === lastEmittedRef.current) return;
+    const previous = lastEmittedRef.current;
+    if (v === previous && !remounted) return;
     lastEmittedRef.current = v;
-    replaceEditableText(v);
-  }, [value, replaceEditableText]);
+    const caret = sameDraft && !remounted && hasPendingPastedText(previous) ? getCaretOffset(el) : -1;
+    replaceEditableText(v, caret < 0 ? undefined : caretAfterPasteEdit(previous, v, caret));
+  }, [value, pastedTextDraftKey, isCollapsed, replaceEditableText]);
 
   // Expose the field handle (focus + mention insertion from the file tree).
   useComposerInputHandle({
@@ -332,17 +387,45 @@ export function Composer({
           botMenuRef={botMenuRef}
           promptMenuRef={promptMenuRef}
           isComposingRef={isComposingRef}
-          setIsComposing={setIsComposing}
+          setIsComposing={handleComposition}
           emitChange={emitChange}
           syncTags={syncTags}
           updateTriggers={updateTriggers}
-          disabled={disabled}
+          disabled={disabled || savingPastedText}
           onSubmit={onSubmit}
           onPasteImages={onPasteImages}
           onPastePaths={onPastePaths}
+          onPasteLongText={onPasteLongText}
           manualHeightPx={manualHeightPx}
           placeholder={placeholder}
         />
+      )}
+
+      {!isCollapsed && pastedTexts && (
+        <div className="max-h-20 overflow-y-auto px-1.5 text-xs text-text-secondary">
+          {Object.entries(pastedTexts).map(([mention, paste]) => (
+            <div key={mention} className="flex flex-wrap items-baseline gap-x-2">
+              <span role="status">{t("chat.longPasteSaved")}</span>
+              <button
+                type="button"
+                className="rounded text-accent-500 hover:underline focus-visible:outline-2"
+                title={mention}
+                aria-description={mention}
+                onClick={() => {
+                  const el = editableRef.current;
+                  if (!el) return;
+                  const draft = extractText(el);
+                  const target = draft.includes(paste.inserted) ? paste.inserted : mention;
+                  if (!draft.includes(target)) return;
+                  el.focus();
+                  setEditableText(draft.replace(target, () => plainPastedText(paste.original)));
+                }}
+              >
+                {t("chat.longPasteUndo")}
+              </button>
+            </div>
+          ))}
+        </div>
       )}
 
       {!isCollapsed && (
@@ -351,8 +434,8 @@ export function Composer({
           cliMenu={cliMenu}
           permissionMenu={permissionMenu}
           streaming={streaming}
-          disabled={disabled}
-          disabledReason={disabledReason}
+          disabled={disabled || savingPastedText}
+          disabledReason={savingPastedText ? t("chat.longPasteSaving") : disabledReason}
           onStop={onStop}
           onSend={() => onSubmit?.(value ?? "")}
         />
