@@ -261,13 +261,13 @@ fn ensure_fork_source_within_limit(
     let source = crate::history::reader::session_meta_by_id(db, engine, session_id)?
         .ok_or_else(|| format!("session not found: {engine}/{session_id}"))?;
     let path = std::path::Path::new(&source.file_path);
-    let compressed_bytes = std::fs::metadata(path)
+    let file_bytes = std::fs::metadata(path)
         .map_err(|e| format!("读取源会话大小失败({}): {e}", source.file_path))?
         .len();
-    let bytes = if source.file_path.ends_with(".zstd") {
-        decompressed_len_bounded(path).unwrap_or(compressed_bytes)
+    let bytes = if crate::history::zstd_session_file(engine, path) {
+        decompressed_len_bounded(engine, path).unwrap_or(file_bytes)
     } else {
-        compressed_bytes
+        file_bytes
     };
     if bytes > MAX_FORK_SOURCE_BYTES {
         return Err(format!(
@@ -283,8 +283,8 @@ fn ensure_fork_source_within_limit(
 ///
 /// 返回 `None` 表示解码不出来（文件损坏 / 编码器不认识）——调用方退回按压缩后
 /// 大小判断，并让真正的解析去报具体错误，而不是在这里武断拒绝。
-fn decompressed_len_bounded(path: &std::path::Path) -> Option<u64> {
-    let mut reader = crate::history::open_line_reader("dsh", path).ok()?;
+fn decompressed_len_bounded(engine: &str, path: &std::path::Path) -> Option<u64> {
+    let mut reader = crate::history::open_line_reader(engine, path).ok()?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
@@ -435,6 +435,14 @@ pub(crate) fn resolve_fork_plan(
     // 都从源文件推导，从根上绕开路径编码假设）。
     let source = crate::history::reader::session_meta_by_id(db, engine, session_id)?
         .ok_or_else(|| format!("session not found: {engine}/{session_id}"))?;
+    // 压缩存储的 Codex rollout 还没有可用的分叉链路：定位分叉点、复制前缀、体积
+    // 检查都得按**解压后**内容算（`codex_copy_prefix` 是逐字节搬明文）。拒绝比生成
+    // 一个读出 0 条消息的分支好——那正是报者拿到的结果。前端把错误码翻成三语提示。
+    if engine == "codex"
+        && crate::history::zstd_session_file(engine, std::path::Path::new(&source.file_path))
+    {
+        return Err("CCGUI_FORK_COMPRESSED_SOURCE".into());
+    }
     // 这里**没有** remote 护栏，是刻意的：`session_meta_by_id` 给 `remote` 恒填
     // `None`（`sessions` 表里没有这一列），远程会话又从不落 `sessions` 行——
     // 它们在上一条查询就已经是 session not found，再加一道护栏永远不触发。
