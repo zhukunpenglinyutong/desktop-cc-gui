@@ -32,9 +32,11 @@ const browserClock: RevealClock = {
 
 /** Every appended prefix is due on the first frame at or after this age. */
 export const REVEAL_MAX_LAG_MS = 240;
-/** Shortest spread for one burst: below this the drain reads as a jump, not
- *  as flowing text (the old fixed 80ms drain is the floor, not the rule). */
-const MIN_LAG_MS = 80;
+/** Sparse provider bursts need room to animate between arrivals. A continuous
+ * stream already supplies that motion. Keep at least one 60Hz frame of
+ * interpolation even when packets arrive faster than that. */
+const BURST_MS = 80;
+const FAST_SPREAD_MIN_MS = 20;
 /** A backlog this large is a wholesale dump (tab restore, session switch,
  *  first paint of a long snapshot), not a stream: show it at once instead of
  *  animating for seconds. */
@@ -70,9 +72,11 @@ export class StreamReveal {
    *  drain finishes as the next burst lands instead of leaving the text
    *  frozen in between; a rate-matching drain keeps a long fast stream from
    *  accumulating unbounded lag. */
-  private cadence = 80;
+  private cadence = BURST_MS;
   private rate = 0;
-  private lastArrival: number | undefined;
+  private sustainedRate = 0;
+  private sampleStart: number | undefined;
+  private sampleSize = 0;
   private frame: number | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private lastTick = 0;
@@ -132,15 +136,22 @@ export class StreamReveal {
       this.finish();
       return;
     }
-    if (gained > 0 && this.lastArrival !== undefined) {
-      const gap = now - this.lastArrival;
-      // Sub-frame gaps are part of one provider batch, not a cadence.
-      if (gap >= 16) {
-        this.cadence = this.cadence * 0.5 + Math.min(gap, 220) * 0.5;
-        this.rate = this.rate > 0 ? this.rate * 0.5 + (gained / gap) * 0.5 : gained / gap;
-      }
+    const gap = now - (this.sampleStart ?? now);
+    // Combine sub-frame appends into one sample. Resetting the timestamp
+    // on each append would leave a 120Hz stream without a rate estimate.
+    if (this.sampleStart === undefined) this.sampleStart = now;
+    else if (gained > 0) this.sampleSize += gained;
+    if (gap >= 16 && this.sampleSize > 0) {
+      const measured = this.sampleSize / gap;
+      this.cadence = (this.cadence + Math.min(gap, 220)) / 2;
+      // Neither a spike nor the tiny packet immediately after it should
+      // drain a large burst in one frame. Keep the limit for the whole
+      // sample, including any additional appends less than 16ms later.
+      this.sustainedRate = gap < BURST_MS ? Math.min(this.rate, measured) : 0;
+      this.rate = this.rate > 0 ? (this.rate + measured) / 2 : measured;
+      this.sampleStart = now;
+      this.sampleSize = 0;
     }
-    this.lastArrival = now;
     if (this.holdback < 0.5) {
       this.finish();
       return;
@@ -150,10 +161,16 @@ export class StreamReveal {
     // until the queue empties. A later tiny append can change the preferred
     // pace but can never postpone an older prefix. No per-burst queue.
     this.minRate = Math.max(this.minRate, this.holdback / REVEAL_MAX_LAG_MS);
-    const spread = this.rate > 0
-      ? Math.max(this.cadence * 1.1, this.holdback / this.rate)
-      : REVEAL_MAX_LAG_MS;
-    this.drainRate = Math.max(this.minRate, this.holdback / Math.max(MIN_LAG_MS, spread));
+    // At a sustained high cadence, matching the input rate exactly preserves
+    // the initial backlog indefinitely. Leave a little headroom for the next
+    // frame. A pause or a slow provider keeps the longer burst pacing.
+    let spread = REVEAL_MAX_LAG_MS;
+    if (this.sustainedRate > 0 && this.cadence < BURST_MS) {
+      spread = Math.max(FAST_SPREAD_MIN_MS, this.cadence * 0.8, this.holdback / (2 * this.sustainedRate));
+    } else if (this.rate > 0) {
+      spread = Math.max(BURST_MS, this.cadence * 1.1, this.holdback / this.rate);
+    }
+    this.drainRate = Math.max(this.minRate, this.holdback / spread);
     this.run(now);
   }
   /** Start (or keep) the single drain loop plus its stalled-frame watchdog.

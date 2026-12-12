@@ -8,7 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "test": "pnpm run test:node && vitest run",
     "test:node": "node --experimental-strip-types --test \"tests/*.test.ts\"",
-    "test:invariants": "pnpm run test:node && vitest run src/features/chat/launch-model.test.ts src/features/chat/store/tool-batching.test.ts src/features/chat/components/timeline-rows.test.ts src/features/chat/components/MessageTimeline.test.tsx src/features/chat/components/use-scroll-follow.test.ts src/features/chat/split/store.test.ts src/features/plugins/runtime/loader.test.ts src/features/plugins/manager/usePlugins.test.ts",
+    "test:invariants": "pnpm run test:node && vitest run src/features/chat/launch-model.test.ts src/features/chat/store/tool-batching.test.ts src/features/chat/components/timeline-rows.test.ts src/features/chat/components/MessageTimeline.test.tsx src/features/chat/components/use-scroll-follow.test.ts src/features/chat/components/Markdown.test.tsx src/hooks/use-throttled.test.tsx src/features/chat/split/store.test.ts src/features/plugins/runtime/loader.test.ts src/features/plugins/manager/usePlugins.test.ts",
     "bench:chat": "node scripts/bench-chat.mjs",
     "bench:chat-stream": "vitest run --config src/features/chat/store/chat-stream.bench.config.ts",
     "bench:reveal": "node --experimental-strip-types scripts/bench-stream-reveal.ts",

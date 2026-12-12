@@ -65,6 +65,50 @@ test("each OMP batch reaches the cursor by its own deadline", t => {
   }
 });
 
+test("dense streams reach the cursor within 64ms at steady state, including sub-frame arrivals", () => {
+  for (const [interval, frameMs, units] of [[32, 8, 64], [32, 16, 64], [8, 8, 16]]) {
+    const c = clock(), reveal = new StreamReveal(false, c.api);
+    let text = "开头", previous = text.length;
+    reveal.update(text, true);
+    const ends: number[] = [];
+    for (let i = 0; i < 40; i++) {
+      text += "字".repeat(units);
+      ends.push(text.length);
+      reveal.update(text, true);
+      for (let j = 0; j < interval; j += frameMs) {
+        c.advance(frameMs);
+        const visible = reveal.read(0, text.length);
+        assert.ok(visible >= previous && visible - previous < 2 * units * frameMs / interval);
+        previous = visible;
+      }
+      const due = i + 1 - 64 / interval;
+      if (i >= 5 && due >= 0) assert.ok(previous >= ends[due], `packet ${due} still pending at 64ms`);
+    }
+    c.advance(64);
+    assert.equal(reveal.read(0, text.length), text.length);
+    assert.equal(c.pending(), 0);
+  }
+});
+
+test("a short follow-up or a sudden large packet cannot dump the previous backlog", () => {
+  const sequences = [[100, 1], [1, 100, 1], [10, 10, 10, 100], [10, 10, 10, 100, 1], [10, 10, 10, 200, 1]];
+  for (const sizes of sequences) for (const burstFrameMs of [16, 8]) {
+    const c = clock(), reveal = new StreamReveal(true, c.api);
+    let text = "", previous = 0;
+    for (const size of sizes) {
+      text += "汉".repeat(size);
+      reveal.update(text, true);
+      c.advance(text.length >= 100 ? burstFrameMs : 16);
+      const visible = reveal.read(0, text.length);
+      assert.ok(visible - previous <= 20, `jumped ${visible - previous} after ${sizes} at ${burstFrameMs}ms`);
+      previous = visible;
+    }
+    for (let i = 0; i < 15; i++) c.advance(16);
+    assert.equal(reveal.read(0, text.length), text.length);
+    assert.equal(c.pending(), 0);
+  }
+});
+
 test("arbitrary append schedules respect all earlier deadlines", () => {
   const batch = fc.tuple(fc.integer({ min: 0, max: 250 }), fc.integer({ min: 1, max: 650 }));
   fc.assert(fc.property(

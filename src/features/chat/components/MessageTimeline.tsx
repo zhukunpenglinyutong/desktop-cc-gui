@@ -16,7 +16,6 @@ import { parseUsage } from "../usage";
 import { formatTokens } from "@/utils/format-tokens";
 import { cx } from "@/utils/cx";
 import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
-import { useLiveParseInterval, useThrottled } from "@/hooks/use-throttled";
 import { useCopied } from "@/hooks/use-copied";
 import { sha256Hex } from "@/lib/sha256";
 import { useScopedSession } from "../split/session-scope";
@@ -647,13 +646,6 @@ export const MessageRow = memo(function MessageRow({
   /** 这个来源会话有一次分叉在飞（防重入）；同样由时间线取一次。 */
   forkPending?: boolean;
 }) {
-  // A live row's text grows per store flush; a full markdown reparse per
-  // flush scales linearly with reply length (~30ms at 32KB) and starves the
-  // main thread, so the parse is throttled — and backed off further when the
-  // previous commit overran the frame budget (fast streams need the frames
-  // for the reveal more than they need an extra parse).
-  const parseMs = useLiveParseInterval(message.live === true, message.text.length);
-  const text = useThrottled(message.text, parseMs);
   // Hooks must run before any early return below, or the hook count changes
   // between a card row and a chat row.
   const scoped = useScopedSession();
@@ -718,7 +710,7 @@ export const MessageRow = memo(function MessageRow({
   }
   return (
     <div className="group flex flex-col text-left">
-      <Markdown text={text} workspacePath={workspacePath} streaming={message.live} />
+      <Markdown text={message.text} workspacePath={workspacePath} streaming={message.live} />
       {/* 复制常驻、分叉悬停显形（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">

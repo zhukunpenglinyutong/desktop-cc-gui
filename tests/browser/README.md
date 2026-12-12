@@ -17,6 +17,11 @@ packets on a 20 ms schedule, ten numbered text units per packet. This models
 IPC, disk load or second visible timeline. A late timer sends overdue packets
 without moving the remaining deadlines. The real store decides when to flush.
 
+Append `?formatted` to the replay URL for a Markdown control. Each reply starts
+with a bold session label. The displayed text is identical to the default run.
+The replay checks the original Markdown in the store, the rendered text and
+the final `strong` element. Compare the two modes separately.
+
 The JSON readout reports milliseconds at the 95th percentile.
 
 | Field | Interval |

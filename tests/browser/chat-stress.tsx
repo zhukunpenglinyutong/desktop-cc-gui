@@ -28,7 +28,9 @@ const streams = Array.from({ length: 10 }, (_, i) => ({
   engine: "codex", sessionId: String(i), runId: `run-${i}`,
 }));
 const key = (i: number) => `codex/${i}`;
-const initial = (i: number) => `会话 ${i} 🙂`;
+// Both modes use the same parser and visible text. The control also checks markup.
+const formatted = new URLSearchParams(location.search).has("formatted");
+const initial = (i: number) => formatted ? `**会话 ${i}** 🙂` : `会话 ${i} 🙂`;
 const interval = 20;
 const packets = Array.from({ length: 150 }, (_, n) => streams.map((stream, i) => ({
   ...stream, seq: n + 1, kind: "delta" as const,
@@ -36,6 +38,8 @@ const packets = Array.from({ length: 150 }, (_, n) => streams.map((stream, i) =>
   data: Array.from({ length: 10 }, (_, j) => ` ${i}字${10 * n + j}`).join(""),
 })));
 const expected = streams.map((_, i) => initial(i) + packets.map(batch => batch[i].data).join(""));
+const expectedDom = formatted ? expected[0].replace("**会话 0**", "会话 0") : expected[0];
+const markupLength = expected[0].length - expectedDom.length;
 let offset = initial(0).length;
 const ends = packets.map(batch => (offset += batch[0].data.length));
 useChatStore.setState({
@@ -104,9 +108,9 @@ async function run() {
     last = now;
     const text = rendered();
     if (text != null) {
-      if (text.length < maxLength || !expected[0].startsWith(text)) prefixIntact = false;
+      if (text.length < maxLength || !expectedDom.startsWith(text)) prefixIntact = false;
       maxLength = Math.max(maxLength, text.length);
-      recordPackets(domDelays, text.length, now);
+      recordPackets(domDelays, text.length + markupLength, now);
     }
     raf = requestAnimationFrame(observe);
   }
@@ -134,10 +138,12 @@ async function run() {
   await frame();
   const viewport = document.querySelector("[data-virtual-inner]")!.parentElement!;
   const gap = Math.max(0, viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop);
-  const visible = rendered() === expected[0] && domDelays.length === packets.length && gap <= 1;
+  const strong = document.querySelector('[data-index="99999"] .prose-chat strong');
+  const visible = rendered() === expectedDom && domDelays.length === packets.length && gap <= 1 &&
+    (!formatted || strong?.textContent === "会话 0");
   output.textContent = JSON.stringify({
     status: complete && visible && prefixIntact && delays.length === packets.length ? "PASS" : "FAIL",
-    complete, visible, prefixIntact, gap, elapsedMs, packets: delays.length, commits: commits.length,
+    formatted, complete, visible, prefixIntact, gap, elapsedMs, packets: delays.length, commits: commits.length,
     storeToLayoutP95Ms: p95(commits), scheduledToLayoutP95Ms: p95(delays),
     scheduledToDomP95Ms: p95(domDelays),
     frameGapP95Ms: p95(streamFrames), framesOver50Ms: streamFrames.filter(gap => gap > 50).length,

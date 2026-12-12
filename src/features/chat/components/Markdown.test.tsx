@@ -49,6 +49,57 @@ async function renderMarkdown(text: string) {
 }
 
 describe("Markdown markdownRegistry merge (plan §4.2 #5)", () => {
+  it("retains the selection across trailing space and the paragraph across formatting and settlement", async () => {
+    vi.useFakeTimers();
+    const render = async (text: string, streaming = true) => {
+      await act(async () => root.render(<Markdown text={text} workspacePath="/ws" streaming={streaming} />));
+      await act(async () => vi.advanceTimersByTime(350));
+    };
+    try {
+      await render("你好 world");
+      const paragraph = container.querySelector("p")!;
+      const range = document.createRange();
+      const node = paragraph.querySelector("span")!.firstChild!;
+      range.setStart(node, 0);
+      range.setEnd(node, 2);
+      window.getSelection()!.addRange(range);
+      await render("你好 world ");
+      expect(container.querySelector("p")).toBe(paragraph);
+      expect(window.getSelection()!.toString()).toBe("你好");
+      await render("你好 world **bold**");
+      expect(container.querySelector("p")).toBe(paragraph);
+      expect(container.querySelector("strong")?.textContent).toBe("bold");
+      await render("你好 world **bold**", false);
+      expect(container.querySelector("p")).toBe(paragraph);
+      expect(container.textContent).toBe("你好 world bold");
+    } finally {
+      window.getSelection()!.removeAllRanges();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a live paragraph intact across plugin registration, disposal and settlement", async () => {
+    const text = "中文 Héllo e\u0301，👩‍💻 世界 123！".repeat(230);
+    await act(async () => root.render(<Markdown text={text} workspacePath="/ws" streaming />));
+    const initial = container.innerHTML;
+    expect(container.textContent).toBe(text);
+    let dispose: Disposer = () => {};
+    try {
+      await act(async () => {
+        dispose = markdownRegistry.register({
+          id: "plugin:test:paragraph",
+          components: { p: ({ children }) => <p data-custom="yes">{children}</p> },
+        });
+      });
+      expect(container.querySelector("p[data-custom]")?.textContent).toBe(text);
+    } finally {
+      await act(async () => dispose());
+    }
+    expect(container.innerHTML).toBe(initial);
+    await renderMarkdown(text);
+    expect(container.innerHTML).toBe(initial);
+  });
+
   it("publishes parsed live text and preserves the full body when settling", async () => {
     vi.useFakeTimers();
     try {

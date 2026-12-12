@@ -10,8 +10,11 @@ export function streamParseInterval(length: number): number {
  * lands in uneven chunks). A commit that costs more than the base interval
  * gets proportionally more room next time — a bounded backoff that keeps the
  * parse pipeline near half the wall clock instead of as fast as possible. */
-export function nextParseInterval(base: number, commitMs: number): number {
+export function nextParseInterval(base: number, commitMs: number, allowImmediate = false): number {
   if (!(commitMs > 0)) return base;
+  // The store already batches deltas per frame. For a cheap render, waiting
+  // another 32–64ms just adds a second queue ahead of the reveal animation.
+  if (allowImmediate && commitMs <= 3) return 0;
   return Math.min(160, Math.max(base, Math.round(commitMs * 2)));
 }
 

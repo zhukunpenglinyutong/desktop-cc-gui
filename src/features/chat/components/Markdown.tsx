@@ -30,6 +30,7 @@ import { useTranslation } from "react-i18next";
 import Copy from "lucide-react/dist/esm/icons/copy";
 import Check from "lucide-react/dist/esm/icons/check";
 import { useCopied } from "@/hooks/use-copied";
+import { useLiveMarkdownText } from "@/hooks/use-throttled";
 import { markdownRegistry, useRegistry } from "@ccgui/plugin-sdk";
 import { FileLinkContextMenu } from "./FileLinkContextMenu";
 import {
@@ -49,6 +50,8 @@ import {
 } from "@/lib/fileLinks";
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkDisplayMath, remarkGithubAlerts];
+// Keep the rendered tree mounted while the next full parse is throttled.
+const MemoMarkdown = memo(ReactMarkdown);
 /** ReactMarkdown's plugin-list prop type, derived here instead of importing
  * `PluggableList` from unified (a transitive dep we don't declare). */
 type PluginListProp = NonNullable<
@@ -239,7 +242,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 }
 
 export default memo(function Markdown({
-  text,
+  text: source,
   workspacePath,
   streaming = false,
 }: {
@@ -248,6 +251,10 @@ export default memo(function Markdown({
   streaming?: boolean;
 }) {
   const contributions = useRegistry(markdownRegistry);
+  // Plugins and large documents keep the conservative parsing cadence.
+  const text = useLiveMarkdownText(
+    source, streaming, contributions.length === 0 && source.length <= PROGRESSIVE_MARKDOWN_FROM,
+  );
   // External rehype plugins may mutate highlighted nodes in place. Avoid
   // sharing cached subtrees with that pipeline so mutations cannot accumulate.
   const hasExternalRehype = contributions.some((c) => c.rehypePlugins?.length);
@@ -486,14 +493,14 @@ export default memo(function Markdown({
           );
         })
       ) : (
-        <ReactMarkdown
+        <MemoMarkdown
           remarkPlugins={remarkPlugins}
           rehypePlugins={rehypePlugins}
           components={components}
           urlTransform={transformMarkdownUrl}
         >
           {mathText}
-        </ReactMarkdown>
+        </MemoMarkdown>
       )}
     </div>
   );
