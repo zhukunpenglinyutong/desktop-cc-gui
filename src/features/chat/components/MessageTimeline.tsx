@@ -28,7 +28,7 @@ import { PlanReviewCard } from "./PlanReviewCard";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
 import { ConversationToc } from "./ConversationToc";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
-import { createTimelineRowsBuilder, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
+import { answeredRunSeqs, createTimelineRowsBuilder, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
 import { forkUnavailableReason, type ForkUnavailable } from "../fork";
 import { formatDuration } from "./format-duration";
 import { modelDisplayName } from "@/features/chat/model-display-name";
@@ -1004,27 +1004,21 @@ export const MessageTimeline = memo(function MessageTimeline({
     }
     return null;
   }, [rows]);
-  // Whether assistant text follows a process run in the same turn. That is
-  // when the run may fold (setting on): folding on a thinking-settled edge
-  // hides a process whose tools are still running. O(n) reverse scan, reset
-  // at every user/curtain turn boundary.
+  // Whether assistant text follows a process run inside its own request. That is
+  // when the run may fold (setting on): folding on a thinking-settled edge hides
+  // a process whose tools are still running. Same turn model as the footer
+  // (`answeredRunSeqs`): a compaction summary between the tools and the reply
+  // does not end the request, while a hidden resume nudge does — the row-level
+  // scan used to clear on any curtain and reopen a folded run (#1618 review).
   const processAnswered = useMemo(() => {
-    const answered = new Array<boolean>(rows.length).fill(false);
-    let textAfter = false;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const row = rows[i];
-      if (row.kind === "curtain") {
-        textAfter = false;
-      } else if (row.kind === "process") {
-        answered[i] = textAfter;
-      } else if (row.message.role === "user") {
-        textAfter = false;
-      } else if (row.message.role === "assistant") {
-        textAfter = true;
-      }
-    }
-    return answered;
-  }, [rows]);
+    // Structure-only: roles and seqs never change on a text-only flush, so
+    // taking the layout snapshot keeps the streaming path O(1) (row and layout
+    // lengths always match — `updateTail` only replaces tail elements).
+    const answeredSeqs = answeredRunSeqs(layout.messages);
+    return layout.rows.map(
+      (row) => row.kind === "process" && answeredSeqs.has(row.firstSeq),
+    );
+  }, [layout]);
   // Live stream rows are ordinary rows that grow in place; the only extra
   // tail item is the turn-status indicator below them.
   // The tail indicator stays mounted AND visible for the whole turn — a

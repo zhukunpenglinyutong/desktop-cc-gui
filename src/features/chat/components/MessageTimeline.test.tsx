@@ -11,6 +11,7 @@ import type { BotConfig, Message } from "@/lib/ipc";
 import { EMPTY_SESSION, type SessionState } from "../store/stream";
 import { sha256Hex } from "@/lib/sha256";
 import i18n from "@/lib/i18n";
+import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
 
 const searchHarness = vi.hoisted(() => ({
   itemKey: undefined as undefined | ((index: number) => string | number),
@@ -601,6 +602,61 @@ describe("fork entry through the real row build", () => {
     return buttons[0];
   }
 
+  it("keeps one fork entry per request across a compaction and the hidden nudge", async () => {
+    // 真机反馈：Claude 重载后，压缩前那个回答的分叉入口消失了。
+    // 转写录：① 提问 → ② 回答 → ③ 压缩摘要 → ④ 宿主补发的续接提示（不渲染）→ ⑤ 续答。
+    // ④ 被 buildRows 过滤掉了，但它是新一次请求；`resolveForkAnchors` 又是按
+    // 原始用户行分段的，所以两个回答必须各留一颗入口（分别对应 ① 和 ④）。
+    const forkSession = spyOnFork();
+    const nudge = i18n.t("chat.autoCompactResume");
+    const transcript: Message[] = [
+      { seq: 1, role: "user", text: "先看第一件事", ts: null },
+      { seq: 2, role: "assistant", text: "第一件事做完了。", ts: null },
+      {
+        seq: 3,
+        role: COMPACT_SUMMARY_ROLE,
+        text: "This session is being continued from a previous conversation that ran out of context.",
+        ts: null,
+      },
+      { seq: 4, role: "user", text: nudge, ts: null },
+      { seq: 5, role: "assistant", text: "接着做第二件事。", ts: null },
+    ];
+    await renderTimeline(false, transcript);
+
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".message-fork-btn");
+    expect(buttons).toHaveLength(2);
+    await act(async () => buttons[0].click());
+    await act(async () => buttons[1].click());
+    // 压缩前那颗回到 ①，续答那颗回到隐藏的 ④——而不是只剩 ④ 一个锚点。
+    expect(forkSession).toHaveBeenNthCalledWith(1, "claude", "s-1", "/ws", {
+      userTextSha256: sha256Hex("先看第一件事"),
+      seqHint: 1,
+      tailOccurrence: 0,
+    });
+    expect(forkSession).toHaveBeenNthCalledWith(2, "claude", "s-1", "/ws", {
+      userTextSha256: sha256Hex(nudge),
+      seqHint: 4,
+      tailOccurrence: 0,
+    });
+  });
+
+  it("keeps the pre-compaction entry when the nudge never got a reply", async () => {
+    // 只有 ④、没有 ⑤：压缩前那个回答仍是它那一轮的收尾，入口不能被吞。
+    const transcript: Message[] = [
+      { seq: 1, role: "user", text: "先看第一件事", ts: null },
+      { seq: 2, role: "assistant", text: "第一件事做完了。", ts: null },
+      { seq: 3, role: COMPACT_SUMMARY_ROLE, text: "", ts: null },
+      { seq: 4, role: "user", text: i18n.t("chat.autoCompactResume"), ts: null },
+    ];
+    await renderTimeline(false, transcript);
+
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".message-fork-btn");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].closest<HTMLElement>(".group")?.textContent ?? "").toContain(
+      "第一件事做完了。",
+    );
+  });
+
   it("offers the fork entry on the assistant reply and forks at that turn", async () => {
     const forkSession = spyOnFork();
     await renderTimeline();
@@ -1142,6 +1198,48 @@ describe("process run fold timing", () => {
     await act(async () => root.unmount());
     container.remove();
     useChatStore.setState({ thinkingAutoCollapse: true });
+  });
+
+  it("keeps a folded run folded when the next turn remounts across a compaction", async () => {
+    // 真机反馈：第一轮是「提问 → 工具 → 压缩摘要 → 回答」，第二轮流式中时间线
+    // 重挂，上一轮的工具组从折叠变成展开。摘要属于同一轮，不能把这一组算成
+    // 「还没回答」——收尾与折叠用同一套轮次判断（answeredRunSeqs）。
+    const first: Message[] = [
+      { seq: 1, role: "user", text: "看一下日志", ts: null },
+      { seq: 2, role: "tool", text: "read · app.log", ts: null },
+      { seq: 3, role: COMPACT_SUMMARY_ROLE, text: "## 目标", ts: null },
+      { seq: 4, role: "assistant", text: "日志里是空指针。", ts: null },
+    ];
+    const renderSession = async (messages: Message[], streaming: boolean) => {
+      await act(async () => {
+        root.render(
+          <MessageTimeline
+            session={{ ...EMPTY_SESSION, messages, streaming }}
+            streaming={streaming}
+            onLoadEarlier={() => {}}
+            workspacePath="/ws"
+          />,
+        );
+      });
+    };
+    const header = () => container.querySelector("button[aria-expanded]");
+
+    await renderSession(first, false);
+    expect(header()!.getAttribute("aria-expanded")).toBe("false");
+
+    // 重挂（虚拟滚动 / 切回会话）时正处于第二轮流式：上一轮这一组仍是
+    // 「已有回答」，挂载后的初始态必须还是折叠。
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await renderSession(
+      [
+        ...first,
+        { seq: 5, role: "user", text: "继续", ts: null },
+        { seq: 6, role: "assistant", text: "第二轮正在跑", ts: null, live: true },
+      ],
+      true,
+    );
+    expect(header()!.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("keeps a running process open and folds it only when answer text follows", async () => {

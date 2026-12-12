@@ -380,8 +380,13 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         }
         // Same predicate as the fork cut's `user_row_lines`: a row dropped here
         // must be dropped there, or "the n-th user message" drifts by a turn.
-        // Hidden agent-status rows are intentionally textless and must survive.
-        if row.role != "__agent_status__" && !user_row_is_visible(&row.text, !row.images.is_empty()) {
+        // Hidden rows are intentionally textless and must survive: the
+        // agent-status delivery, and a compaction whose body was empty (the
+        // marker is the information — issue #1618).
+        if row.role != "__agent_status__"
+            && row.role != COMPACT_SUMMARY_ROLE
+            && !user_row_is_visible(&row.text, !row.images.is_empty())
+        {
             continue;
         }
         let parsed_ts = row.ts.as_deref().and_then(super::parse_ts_ms_str);
@@ -1364,6 +1369,21 @@ fn extract_pi_family_line(engine: &str, value: &Value, images: ImageMode) -> Lin
         && value.get("customType").and_then(Value::as_str) == Some("async-result")
     {
         return pi_async_result_rows(value);
+    }
+    // pi records a compaction as its own entry type (`type:"compaction"` with a
+    // structured `summary`), not as a message, so the message gate below used
+    // to drop it and the transcript lost the point where context was compacted
+    // (issue #1618). Retag it exactly like Claude's reloaded summary (#1603) so
+    // the timeline draws the same grey line; the body rides along unrendered.
+    // A `fromHook` compaction can carry an empty body — the marker still stands,
+    // because the compaction itself happened.
+    if value.get("type").and_then(Value::as_str) == Some("compaction") {
+        let summary = value.get("summary").and_then(Value::as_str).unwrap_or("");
+        return vec![LineRow::new(
+            COMPACT_SUMMARY_ROLE,
+            summary.to_string(),
+            ts_string(value, &["timestamp"]),
+        )];
     }
     if value.get("type").and_then(Value::as_str) != Some("message") {
         return Vec::new();
@@ -2526,6 +2546,104 @@ mod tests {
         );
         assert_eq!(rows[3].text, "answer two");
         assert_eq!(rows[3].path, None);
+    }
+
+    /// Issue #1618: pi records a compaction as its own entry type
+    /// (`type:"compaction"` with `summary`), not as a message. The timeline
+    /// draws that point as the same grey curtain Claude's reloaded summary
+    /// gets (#1603), so it must survive as a `__compact_summary__` row.
+    #[test]
+    fn pi_compaction_line_becomes_the_compact_summary_row() {
+        // Shape copied from a real pi compaction (pi 1.8.0, session
+        // 01a262dc-8837-77b0-87d1-a8737ce2d44e).
+        let line = serde_json::json!({
+            "type": "compaction",
+            "id": "c1",
+            "parentId": "a1",
+            "timestamp": "2026-12-11T02:09:31.484Z",
+            "summary": "## Goal\nThe user asked for one character.",
+            "firstKeptEntryId": "c839d9f0",
+            "tokensBefore": 6310,
+            "details": {"readFiles": [], "modifiedFiles": []},
+            "usage": {"input": 536, "output": 459, "totalTokens": 995},
+            "fromHook": false
+        });
+        let rows = extract_pi_family_line("pi", &line, ImageMode::Collect);
+        // Sidebar identity: the row counts, but title and preview keep coming
+        // from user/assistant rows only, so the summary's file paths never leak
+        // into a session title.
+        let mut acc = ScanAcc::default();
+        for row in extract_pi_family_line("pi", &line, ImageMode::Collect) {
+            acc.accept(row);
+        }
+        let scan = acc.finish();
+        assert_eq!(scan.message_count, 1);
+        assert_eq!(scan.title, "");
+        assert_eq!(scan.preview, "");
+        let parsed = fold_rows(rows);
+        assert_eq!(parsed.messages.len(), 1, "the compaction must keep its place");
+        assert_eq!(parsed.messages[0].role, COMPACT_SUMMARY_ROLE);
+        // The body is the CLI's own summary, kept for search but never rendered:
+        // the row shows the grey i18n line instead.
+        assert!(
+            parsed.messages[0].text.contains("## Goal"),
+            "the summary body rides along: {}",
+            parsed.messages[0].text
+        );
+        assert_eq!(
+            parsed.messages[0].ts.as_deref(),
+            Some("2026-12-11T02:09:31.484Z")
+        );
+    }
+
+    /// A compaction entry with no summary body (`fromHook` compactions can be
+    /// empty) is still a finished compaction: the grey marker must not vanish
+    /// with the text. Both the extractor and `fold_rows` dropped empty rows.
+    #[test]
+    fn pi_empty_summary_compaction_keeps_the_marker() {
+        let line = serde_json::json!({
+            "type": "compaction",
+            "id": "c2",
+            "parentId": "a1",
+            "timestamp": "2026-12-11T02:20:00.000Z",
+            "summary": "",
+            "firstKeptEntryId": "c839d9f0",
+            "tokensBefore": 6310,
+            "fromHook": true
+        });
+        let parsed = fold_rows(extract_pi_family_line("pi", &line, ImageMode::Collect));
+        assert_eq!(parsed.messages.len(), 1, "the marker survives an empty body");
+        assert_eq!(parsed.messages[0].role, COMPACT_SUMMARY_ROLE);
+        assert!(parsed.messages[0].text.is_empty());
+        assert_eq!(
+            parsed.messages[0].ts.as_deref(),
+            Some("2026-12-11T02:20:00.000Z")
+        );
+    }
+
+    /// The same file's ordinary rows keep the roles they had.
+    #[test]
+    fn pi_messages_next_to_a_compaction_keep_their_roles() {
+        let user = serde_json::json!({
+            "type": "message",
+            "timestamp": "2026-12-11T02:09:09.900Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+        });
+        let assistant = serde_json::json!({
+            "type": "message",
+            "timestamp": "2026-12-11T02:09:10.900Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "hello"}]}
+        });
+        let parsed = fold_rows(
+            [user, assistant]
+                .iter()
+                .flat_map(|line| extract_pi_family_line("pi", line, ImageMode::Collect))
+                .collect(),
+        );
+        let roles: Vec<&str> = parsed.messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant"]);
+        let texts: Vec<&str> = parsed.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["hi", "hello"]);
     }
 
     #[test]

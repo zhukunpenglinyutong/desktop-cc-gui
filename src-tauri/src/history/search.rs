@@ -25,8 +25,10 @@ use std::sync::Arc;
 use super::{parse_session_file, parse_ts_ms_str};
 
 /// Bump when index derivation changes (what text is indexed, tokenizer) so
-/// every session re-indexes exactly once on upgrade.
-const INDEX_VERSION: &str = "1";
+/// every session re-indexes exactly once on upgrade. "2": pi/omp compaction
+/// entries became `__compact_summary__` rows, so their summary text is
+/// indexed — an index built by v1.2.9 cannot contain it (#1618).
+const INDEX_VERSION: &str = "2";
 
 /// Stamp written when a session's file cannot be parsed. Bound to
 /// INDEX_VERSION, so an index-format upgrade retries every failure once;
@@ -228,7 +230,14 @@ fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
     // that no identity was recorded after this read.
     let (accepted_frames, accepted_signature) =
         db.accepted_internal_frames(&row.engine, &row.session_id)?;
-    let parsed = if row.message_count > 0 {
+    // `message_count` is the scan's count, possibly written by an older
+    // release: pi/omp transcripts whose first rows were images plus a
+    // compaction summary scan as 0 while the current parser does find text, so
+    // a stale count must not veto the rebuild the version stamp just asked for
+    // (#1618 review). Other engines keep the cheap guard: their zero-count
+    // rows really are empty and would only cost a parse per pass.
+    let parse_file = row.message_count > 0 || matches!(row.engine.as_str(), "pi" | "omp");
+    let parsed = if parse_file {
         match parse_session_file(&row.engine, Path::new(&row.file_path), &accepted_frames) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -944,6 +953,125 @@ mod tests {
                 rusqlite::params![session_id, path.to_string_lossy().as_ref(), size, mtime_ms],
             )
             .unwrap();
+    }
+
+    /// Issue #1618 review: an index built before pi compaction rows were
+    /// parsed cannot contain their summary text, and the file stat never
+    /// moves — so without a version bump the session would stay "indexed"
+    /// forever and the summary would be unsearchable.
+    #[test]
+    fn a_stale_index_version_reindexes_without_the_file_changing() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let lines = [
+            serde_json::json!({
+                "type": "message", "timestamp": "2026-12-11T02:09:09.900Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "第一轮提问"}]}
+            }),
+            serde_json::json!({
+                "type": "compaction", "id": "c1", "parentId": "u1",
+                "timestamp": "2026-12-11T02:09:31.484Z",
+                "summary": "## 目标\n压缩独有标记在这里",
+                "firstKeptEntryId": "c0", "tokensBefore": 6310, "fromHook": false
+            }),
+            serde_json::json!({
+                "type": "message", "timestamp": "2026-12-11T02:09:32.000Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "第一轮回答"}]}
+            }),
+        ];
+        let path = write_session_file(
+            &scratch,
+            "pi.jsonl",
+            &lines.iter().map(|line| line.to_string()).collect::<Vec<_>>(),
+        );
+        let (size, mtime_ms) = super::super::stat_signature(&path).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, message_count)
+                 VALUES('pi', 'p1', '/ws', ?1, ?2, ?3, 3)",
+                rusqlite::params![path.to_string_lossy().as_ref(), size, mtime_ms],
+            )
+            .unwrap();
+        // What the previous release stored: the compaction entry was dropped,
+        // so only the two messages exist — stamped at the stat the file still
+        // has. `1` is the INDEX_VERSION that release shipped.
+        db.0.lock()
+            .execute(
+                "INSERT INTO session_messages(engine, session_id, seq, role, text) VALUES
+                    ('pi', 'p1', 1, 'user', '第一轮提问'),
+                    ('pi', 'p1', 2, 'assistant', '第一轮回答')",
+                [],
+            )
+            .unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO fts_state(engine, session_id, file_size, file_mtime_ms, version, indexed_at)
+                 VALUES('pi', 'p1', ?1, ?2, '1', 0)",
+                rusqlite::params![size, mtime_ms],
+            )
+            .unwrap();
+
+        assert!(search(&db, "压缩独有标记", None, None).unwrap().hits.is_empty());
+        assert_eq!(pending_count(&db).unwrap(), 1, "stale version re-pends the session");
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        let page = search(&db, "压缩独有标记", None, None).unwrap();
+        assert_eq!(page.hits.len(), 1, "the compaction summary is searchable");
+        assert!(marked_text(&page.hits[0]).contains("压缩独有标记"));
+        // The pass settles: the same stat re-indexes exactly once.
+        assert_eq!(pending_count(&db).unwrap(), 0);
+        assert_eq!(index_pending(&db).unwrap(), 0);
+    }
+
+    /// Issue #1618 review: an older scan could store `message_count = 0` for a
+    /// pi transcript it read as "no messages" (an image-only turn plus a
+    /// compaction summary). `index_one` trusted that count, published an empty
+    /// index and stamped it current, so the summary stayed unsearchable until
+    /// the file itself changed. The rebuild the version stamp asked for must
+    /// actually read the file.
+    #[test]
+    fn a_zero_message_count_pi_session_still_parses_on_upgrade() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let lines = [
+            serde_json::json!({
+                "type": "message", "timestamp": "2026-12-12T03:00:00.000Z",
+                "message": {"role": "user", "content": [
+                    {"type": "image", "data": "aGk=", "mimeType": "image/png"}
+                ]}
+            }),
+            serde_json::json!({
+                "type": "compaction", "id": "c1", "parentId": "u1",
+                "timestamp": "2026-12-12T03:00:05.000Z",
+                "summary": "## 目标\n只有图片和摘要的会话",
+                "firstKeptEntryId": "c0", "tokensBefore": 6310, "fromHook": false
+            }),
+        ];
+        let path = write_session_file(
+            &scratch,
+            "pi-images.jsonl",
+            &lines.iter().map(|line| line.to_string()).collect::<Vec<_>>(),
+        );
+        let (size, mtime_ms) = super::super::stat_signature(&path).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, message_count)
+                 VALUES('pi', 'p0', '/ws', ?1, ?2, ?3, 0)",
+                rusqlite::params![path.to_string_lossy().as_ref(), size, mtime_ms],
+            )
+            .unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO fts_state(engine, session_id, file_size, file_mtime_ms, version, indexed_at)
+                 VALUES('pi', 'p0', ?1, ?2, '1', 0)",
+                rusqlite::params![size, mtime_ms],
+            )
+            .unwrap();
+
+        assert_eq!(pending_count(&db).unwrap(), 1);
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        let page = search(&db, "只有图片和摘要", None, None).unwrap();
+        assert_eq!(page.hits.len(), 1, "a zero count must not skip the rebuild");
+        assert_eq!(pending_count(&db).unwrap(), 0);
     }
 
     #[test]
