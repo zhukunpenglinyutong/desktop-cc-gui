@@ -951,6 +951,9 @@ export const zh = {
     thinkingAutoCollapse: "思考结束后自动收起",
     thinkingAutoCollapseDesc:
       "关闭后，思考过程在本轮回复中保持展开，可点击标题手动收起",
+    alwaysShowReplyDetails: "始终显示回复明细",
+    alwaysShowReplyDetailsDesc:
+      "开启后，每条已完成回复下方会常驻显示时间、耗时、用量和模型；关闭时悬停回复才显示",
     notificationsEnabled: "发送系统通知",
     notificationsEnabledDesc: "对话完成或需要用户交互时，发送操作系统级别的消息通知",
     notificationSoundEnabled: "通知提示音",

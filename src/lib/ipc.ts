@@ -645,6 +645,9 @@ export interface AppSettings {
   /** Thinking-process row behavior once its thinking settles: true/absent =
    *  auto-fold (default), false = stay expanded until the user folds it. */
   thinkingAutoCollapse?: boolean | null;
+  /** 始终显示回复明细 (设置 → 通用 → 行为): false/absent = reveal on hover
+   *  (default), true = keep per-reply metadata visible under completed replies. */
+  alwaysShowReplyDetails?: boolean | null;
   /** System notifications master switch (设置 → 通用 → 行为 → 系统通知): true/absent = enabled (default). */
   notificationsEnabled?: boolean | null;
   notificationSoundEnabled?: boolean | null;

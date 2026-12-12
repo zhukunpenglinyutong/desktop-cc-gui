@@ -8,7 +8,7 @@
 > | # | 决策 | 出处 |
 > |---|---|---|
 > | 1 | ~~**惰性落地**~~ → **v7 改为「点击即落盘」**：点「创建分支」时后端就把继承的前缀转录本写好并登记 `sessions` 行，分支页签**立刻**显示分叉点之前的全部对话。不需要真发消息、不花 token、不多轮次（文件是我们自己写的）。 | §2.3 |
-> | 2 | **操作区可见性**：**助手回复**下方复制、分支**常驻**；**用户气泡只有复制**且保持 hover / `focus-visible` 显形，**不放分叉入口**；元信息（时间/耗时/tokens/模型/推理档位）保持 hover 显形；**流式期间保留占位 + 禁用** | §4.3.1 |
+> | 2 | **操作区可见性**：**助手回复**下方复制、分支**常驻**；**用户气泡只有复制**且保持 hover / `focus-visible` 显形，**不放分叉入口**；元信息（时间/耗时/tokens/模型/推理档位）默认 hover 显形、可在设置页「始终显示回复明细」切为常驻（当前活跃轮流式期间不渲染，历史已完成轮保持留存）；**流式期间保留占位 + 禁用** | §4.3.1 |
 > | 3 | **图标用 `lucide-react` 的 `GitFork`**（不用 `GitBranch`，避免与状态栏 git 分支切换器混淆） | §4.3.1 |
 > | 4 | **user 气泡侧不常驻、也没有分叉入口**（只保留 hover 复制；分叉按「轮」定位，与同轮回复指向同一点，留一处即可） | §4.3.1 |
 >
@@ -27,7 +27,7 @@
 按"风险从低到高、每步可独立验收"排：
 
 1. **Claude tip 分叉端到端**（v4–v6 曾计划"惰性落地 + 首条消息落地"，**已被 v7 的点击即落盘取代**，此条仅存档）：`fork_session` 命令 → 人工验收（能分叉、能继承、原会话不变）。
-2. **操作区 UI**（§4.3.1）：常驻复制/分支 + 元信息 hover + 流式禁用 + `focus-visible`。可与第 1 步并行。
+2. **操作区 UI**（§4.3.1）：常驻复制/分支 + 元信息默认 hover（支持设置常驻，按当前轮守卫） + 流式禁用 + `focus-visible`。可与第 1 步并行。
 3. **Claude 中间分叉**：前缀复制 + 记录级切点（连续前缀天然祖先闭合，无需补齐）。
 4. **Codex**：与 Claude **共用同一条前缀裁剪路径**（改写第一条 `session_meta` 的身份后普通续接，见 §5.3 的 0.164 补充）。**不用** `thread/rollback`（追加式，§2.4）、也**不再用** `thread/fork`（已随 v7 一并删除）。手写 rollout 可 resume 已实测确认（§5.3）。
 5. **收尾**：`web/dispatch.rs` 注册、`ui-ux-spec.zh-CN.md` 同提交更新、`changelog.ts` 按需。
@@ -354,14 +354,14 @@ pub async fn fork_session(
 
 - **签名现实**：`MessageActions` 入参是 `{ text }: { text: string }`（`:223`），**拿不到 message**；`UserMessageCopy` 同样（`:252`，`:255` 空文本早退）。要让按钮知道"点的是哪条消息"，必须补参数。
 - 入口：**只加在助手回复的操作行**（`MessageActions`）。用户气泡**不加**分叉入口——分叉按「轮」定位，用户气泡与同轮回复指向同一个分叉点，两侧都放会让图标密度翻倍而信息量为零（**不是** `GitBranch`，理由见 §4.3.1），复用 `iconBtn` 规格（`size-6`）。
-- ⚠️ **不要放宽 `turnFinal` 守卫**：`368-378` 的守卫同时包住 `MessageActions` **和 `MessageMeta`**，而 `turnFinal` 在整个流式窗口为 false（`:107` 还有 `&& !turnLive`）。整体放宽会让「时间/用量/模型」出现在**仍在增长**的回复上。→ 按 §4.3.1 拆成"常驻行 + hover 元信息"。
+- ⚠️ **不要放宽 `turnFinal && !messageLive` 守卫**：`MessageMeta` 受 `turnFinal && !messageLive` 守卫（`messageLive` 仅对当前正在流式的那一轮成立，不误伤已完成的历史轮）。整体放宽会让「时间/用量/模型」出现在**仍在增长**的回复上。→ 按 §4.3.1 拆成"常驻按钮行 + 受当前轮守卫的元信息"。
 - 分叉点构造：按 §3.3 先取**该轮的用户消息**，用**store 里的原始 `message.text`**算 hash（**不是** `UserMessageRow` 渲染的 `stripped.text`，`:327`）。
 - 交互：点击 → 调 `forkSession` → 成功后新会话以新 tab 打开 → 用户在该 tab 继续。失败 → 见下"错误呈现"。
   （v7 更正：分支在 `fork_session` 里就已经落盘，§2.3——旧描述"此时引擎侧尚未落地、要发第一条消息才落地"已废弃。）
 
 ### 4.3.1 操作区可见性方案（已确认，覆盖原 hover-only 方案）
 
-**目标**：复制、分支两个按钮**常驻**；时间·耗时·tokens·模型·推理档位**保持 hover 显形**；不做点赞/点踩（仓库现状也没有，无需删改）。
+**目标**：复制、分支两个按钮**常驻**；时间·耗时·tokens·模型·推理档位默认 **hover 显形**，在「设置 → 通用 → 行为 → 始终显示回复明细」（`alwaysShowReplyDetails`）开启后对已完成回复**常驻显示**（当前活跃轮流式期间仍不渲染，历史已完成轮不受新一轮流式影响）；不做点赞/点踩（仓库现状也没有，无需删改）。
 
 **结构改动（必须按此拆分，否则会连带暴露元信息）**：现状是两个组件共用一行、整行被 `turnFinal` 包住（`MessageTimeline.tsx:368-378`）。正确切法：
 
@@ -371,9 +371,9 @@ pub async fn fork_session(
   {/* 常驻行：复制 + 分支（不再依赖 turnFinal） */}
   <div className="mt-1 flex items-center gap-2">
     <MessageActions … onFork={…} />
-    {/* 元信息仍留同一 flex 行内，继续用 opacity→group-hover 显形 ⇒ 不产生布局跳动
-        （MessageMeta 用 opacity-0 而非条件渲染，:210；沿用现有做法） */}
-    <MessageMeta message={message} />
+    {/* 元信息留在同一 flex 行内，受 turnFinal && !messageLive 守卫（只抑制当前正在
+        生成的轮次，历史已完成回复留存）；默认 opacity→group-hover，开关开启后常驻 */}
+    {turnFinal && !messageLive && <MessageMeta message={message} alwaysVisible={alwaysShowMeta} />}
   </div>
 </div>
 ```

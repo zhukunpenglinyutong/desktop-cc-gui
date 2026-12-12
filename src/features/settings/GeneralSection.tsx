@@ -213,6 +213,12 @@ function useGeneralSettingsState() {
     useChatStore.getState().setThinkingAutoCollapse(autoCollapse);
     void save({ thinkingAutoCollapse: autoCollapse });
   };
+  const onAlwaysShowReplyDetailsChange = (alwaysShow: boolean) => {
+    if (!settings) return;
+    setSettings({ ...settings, alwaysShowReplyDetails: alwaysShow });
+    useChatStore.getState().setAlwaysShowReplyDetails(alwaysShow);
+    void save({ alwaysShowReplyDetails: alwaysShow });
+  };
   const onWideLayoutChange = (wide: boolean) => {
     if (!settings) return;
     setSettings({ ...settings, chatWideLayout: wide });
@@ -313,6 +319,7 @@ function useGeneralSettingsState() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onAlwaysShowReplyDetailsChange,
     typographyBusy,
     onTypographyChange,
     onWideLayoutChange,
@@ -801,11 +808,13 @@ function BehaviorCard({
   settings,
   onSendShortcutChange,
   onThinkingAutoCollapseChange,
+  onAlwaysShowReplyDetailsChange,
   onNotificationPrefChange,
 }: {
   settings: AppSettings;
   onSendShortcutChange: (key: Key | null) => void;
   onThinkingAutoCollapseChange: (autoCollapse: boolean) => void;
+  onAlwaysShowReplyDetailsChange: (alwaysShow: boolean) => void;
   onNotificationPrefChange: (patch: Partial<AppSettings>) => void;
 }) {
   const { t } = useTranslation();
@@ -841,6 +850,18 @@ function BehaviorCard({
             aria-label={t("settings.thinkingAutoCollapse")}
             isSelected={settings.thinkingAutoCollapse ?? true}
             onChange={onThinkingAutoCollapseChange}
+          />
+        </SettingsRow>
+        <SettingsRow
+          anchor="alwaysShowReplyDetails"
+          label={t("settings.alwaysShowReplyDetails")}
+          description={t("settings.alwaysShowReplyDetailsDesc")}
+        >
+          <Switch
+            size="sm"
+            aria-label={t("settings.alwaysShowReplyDetails")}
+            isSelected={settings.alwaysShowReplyDetails === true}
+            onChange={onAlwaysShowReplyDetailsChange}
           />
         </SettingsRow>
         <SettingsRow
@@ -957,6 +978,7 @@ export function GeneralSection() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onAlwaysShowReplyDetailsChange,
     onWideLayoutChange,
     fontBusy,
     typographyBusy,
@@ -999,6 +1021,7 @@ export function GeneralSection() {
           settings={settings}
           onSendShortcutChange={onSendShortcutChange}
           onThinkingAutoCollapseChange={onThinkingAutoCollapseChange}
+          onAlwaysShowReplyDetailsChange={onAlwaysShowReplyDetailsChange}
           onNotificationPrefChange={onNotificationPrefChange}
         />
       )}
