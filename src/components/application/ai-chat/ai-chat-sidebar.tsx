@@ -191,7 +191,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
         />
 
         <div
-          className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain scrollbar-none"
+          className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain scrollbar-none pb-12"
           onContextMenu={onCreateGroup ? openBlankMenu : undefined}
         >
           <SessionEngineFilterContext.Provider value={engineFilter}>

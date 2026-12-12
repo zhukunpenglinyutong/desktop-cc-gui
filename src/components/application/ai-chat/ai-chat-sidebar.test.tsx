@@ -61,6 +61,35 @@ async function render(repos: AiChatRepo[]) {
   });
 }
 
+it("adds bottom scroll safety for an expanded final worktree before archive", async () => {
+  await act(async () => {
+    root.render(
+      <AiChatSidebar
+        repos={[
+          {
+            id: "parent",
+            label: "parent",
+            defaultOpen: true,
+            threads: [],
+            worktrees: [{
+              id: "parent::final",
+              label: "final-worktree",
+              worktree: { branch: "final-worktree" },
+              defaultOpen: true,
+              threads: [{ id: "final-thread", label: "final child thread", time: "" }],
+            }],
+          },
+        ]}
+        archivedRepos={[{ id: "archived", label: "archived", threads: [] }]}
+      />,
+    );
+  });
+  const scroll = node.querySelector<HTMLElement>('.overflow-y-auto');
+  if (!scroll) throw new Error("sidebar scroll container missing");
+  expect(scroll.className).toContain("pb-12");
+  expect(node.textContent).toContain("chat.archivedWorkspaces");
+  expect(node.querySelector('button[aria-label="final-worktree"]')).toBeTruthy();
+});
 it("flat workspace lists remain an ungrouped workspace drop target", async () => {
   await render([repo("flat-a"), repo("flat-b")]);
   expect(node.querySelector('[data-workspace-drop-target=""]')).toBeTruthy();
