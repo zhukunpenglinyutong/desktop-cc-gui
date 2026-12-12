@@ -873,8 +873,11 @@ pub async fn load_session_image(
 /// 用「绝对 .jsonl + 落在该引擎已知会话目录形态」收口,挡住借 IPC 读
 /// 发行版内任意 .jsonl 文件。
 pub(crate) fn is_plausible_remote_session_path(engine: &str, path: &str) -> bool {
-    // dsh 转录本是 zstd 压缩的 session*.jsonl.zstd;其余引擎均为 .jsonl。
-    let suffix_ok = path.ends_with(".jsonl") || (engine == "dsh" && path.ends_with(".jsonl.zstd"));
+    // dsh 转录本是 zstd 压缩的 session*.jsonl.zstd;Codex 0.174+ 把未归档
+    // rollout 存成 .jsonl.zst;其余引擎均为 .jsonl。
+    let suffix_ok = path.ends_with(".jsonl")
+        || (engine == "dsh" && path.ends_with(".jsonl.zstd"))
+        || (engine == "codex" && path.ends_with(".jsonl.zst"));
     if !suffix_ok || !path.starts_with('/') {
         return false;
     }
@@ -922,10 +925,18 @@ pub async fn load_remote_session_page(
     // 先远端 stat 卡住字节上限再 base64,超限/不可读直接非零退出,
     // 避免超大转录本经 1.33× 膨胀后全量进内存。
     let quoted = crate::engine::wsl_transport::sh_quote(&remote_path);
+    // Codex 的未归档 rollout 以 zstd 压缩保存;远端先解压再 base64,缓存里
+    // 始终落明文 JSONL,分页解析与其余引擎共用同一条路径。
+    let payload_cmd = if remote_path.ends_with(".jsonl.zst") {
+        "zstd -dc --"
+    } else {
+        "cat --"
+    };
     let script = format!(
-        "sz=$(stat -c %s -- {quoted} 2>/dev/null) || {{ echo '远程会话文件不可读' >&2; exit 3; }}; \
+        "set -o pipefail; \
+         sz=$(stat -c %s -- {quoted} 2>/dev/null) || {{ echo '远程会话文件不可读' >&2; exit 3; }}; \
          [ \"$sz\" -le {MAX_REMOTE_SESSION_BYTES} ] || {{ echo \"远程会话文件过大(${{sz}}B,上限 {MAX_REMOTE_SESSION_BYTES}B)\" >&2; exit 4; }}; \
-         base64 -w0 -- {quoted}"
+         {payload_cmd} {quoted} | base64 -w0"
     );
     // run_script_output 已剥传输层噪声;载荷是单行 base64。
     let raw = crate::engine::wsl_transport::run_script_output(&transport, &script).await?;
@@ -3467,6 +3478,12 @@ mod tests {
         assert!(is_plausible_remote_session_path(
             "codex",
             "/home/dev/.codex/sessions/2026/09/15/rollout-abc.jsonl"
+        ));
+        // Codex 0.174+ stores unarchived rollouts as .jsonl.zst; the path
+        // whitelist must accept that suffix or remote history cannot be opened.
+        assert!(is_plausible_remote_session_path(
+            "codex",
+            "/home/dev/.codex/sessions/2026/09/15/rollout-abc.jsonl.zst"
         ));
         assert!(is_plausible_remote_session_path(
             "omp",
