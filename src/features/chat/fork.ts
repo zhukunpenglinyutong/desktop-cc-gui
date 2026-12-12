@@ -32,6 +32,18 @@ export function engineSupportsFork(engine: string): boolean {
 }
 
 /**
+ * Codex 把转录本存成了 `.jsonl.zst`。
+ *
+ * 判定只看文件名后缀，与后端 `history::zstd_session_file` 同口径：后端分叉时按
+ * 索引路径判断，这里按同一份 meta 的 `filePath` 判断，两边不会各说一套。
+ * 压缩会话连「编辑会话」也不能开——原生编辑器按 UTF-8 读，打开是乱码，存回去
+ * 会把 zstd 帧覆盖成明文。
+ */
+export function compressedRollout(filePath: string | null | undefined): boolean {
+  return filePath?.endsWith(".jsonl.zst") === true;
+}
+
+/**
  * 取「用户最该先知道的那一件事」当禁用原因。
  *
  * 远程会话排在引擎之前：WSL 一类会话源没有本地转录本，分叉要写本地文件、要查

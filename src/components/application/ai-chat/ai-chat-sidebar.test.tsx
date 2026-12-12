@@ -38,7 +38,7 @@ let root: Root;
 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  useChatStore.setState({ workspaces: [] });
+  useChatStore.setState({ workspaces: [], sessions: [] });
   useWorktreeStore.setState({ collapsedGroups: {} });
   localStorage.clear();
   node = document.createElement("div");
@@ -466,6 +466,45 @@ it("hides agy editing but keeps Refresh rendering actionable", async () => {
   expect(menu.textContent).not.toContain("chat.editSession");
   await act(async () => menuItem(menu, "chat.refreshSessionRendering").click());
   expect(onThreadAction).toHaveBeenCalledWith("agy/one", "refresh");
+});
+
+it("disables editing a compressed codex rollout", async () => {
+  // 压缩转录本不是文本：编辑器按 UTF-8 读会得到乱码，存回去会把 zstd 帧覆盖成明文。
+  // 入口置灰并说明原因（类名用 `disabled` 而不是隐藏——用户要知道为什么不能点）。
+  useChatStore.setState({
+    sessions: [
+      {
+        engine: "codex",
+        sessionId: "compressed-1",
+        workspacePath: "/ws",
+        filePath: "/h/.codex/sessions/2026/12/12/rollout-x.jsonl.zst",
+        fileSize: 1,
+        fileMtimeMs: 0,
+        title: "压缩会话",
+        preview: "",
+        createdAt: null,
+        updatedAt: null,
+        messageCount: 2,
+        pinned: false,
+        customTitle: null,
+      },
+    ],
+  });
+  await act(async () => root.render(
+    <AiChatSidebar
+      onThreadAction={vi.fn()}
+      repos={[{
+        id: "a",
+        label: "a",
+        defaultOpen: true,
+        threads: [{ id: "codex/compressed-1", label: "压缩会话", time: "1m" }],
+      }]}
+    />,
+  ));
+  await rightClick(threadRow("压缩会话"));
+  const item = menuItem(openMenu(), "chat.editSession");
+  expect(item.getAttribute("disabled")).not.toBeNull();
+  expect(item.getAttribute("title")).toBe("chat.sessionEditCompressed");
 });
 
 it("opens the thread context menu on right-click and dispatches its entries", async () => {

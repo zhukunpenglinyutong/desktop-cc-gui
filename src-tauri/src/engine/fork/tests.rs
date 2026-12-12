@@ -1963,6 +1963,112 @@ fn forking_a_compressed_codex_rollout_is_refused_before_writing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Codex rollout 的一行 `session_meta` + 一行 user 提问。
+fn codex_rollout_body(session_id: &str, cwd: &str, text: &str) -> String {
+    [
+        serde_json::json!({"type":"session_meta","payload":{"id":session_id,"cwd":cwd}}).to_string(),
+        serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":text}]}})
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n"
+}
+
+/// 检查（体积护栏 / 切点）与复制之间源文件换了格式：复制必须**当场**发现并中止，
+/// 不能把压缩字节当明文搬进分支——那份分支能登记成功，但读出 0 条消息（报者实测：
+/// 先按明文通过检查，转压缩并重扫后 materialize_trimmed_fork 仍然成功）。
+#[test]
+fn fork_copy_rechecks_the_source_format_after_the_plan() {
+    let dir = std::env::temp_dir().join(format!("ccgui-fork-swap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+    let src_id = "33333333-3333-4333-8333-333333333333";
+    let plain = dir.join(format!("rollout-2026-12-12T00-00-07-{src_id}.jsonl"));
+    let compressed = dir.join(format!("rollout-2026-12-12T00-00-07-{src_id}.jsonl.zst"));
+    std::fs::write(&plain, codex_rollout_body(src_id, &dir.to_string_lossy(), "分叉我")).unwrap();
+    db.0.lock()
+        .execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path,
+                 file_size, file_mtime_ms, title, preview, message_count)
+             VALUES('codex', ?1, ?2, ?3, 0, 0, '分叉我', '', 1)",
+            rusqlite::params![src_id, dir.to_string_lossy(), plain.to_string_lossy()],
+        )
+        .unwrap();
+
+    let plan = resolve_fork_plan(&db, "codex", src_id, None).unwrap();
+
+    // 换格式：明文消失、只剩压缩副本，且重扫已把索引指向它。
+    std::fs::remove_file(&plain).unwrap();
+    let bytes = codex_rollout_body(src_id, &dir.to_string_lossy(), "分叉我");
+    std::fs::write(
+        &compressed,
+        zstd::stream::encode_all(bytes.as_bytes(), 0).unwrap(),
+    )
+    .unwrap();
+    db.0.lock()
+        .execute(
+            "UPDATE sessions SET file_path=?1 WHERE engine='codex' AND session_id=?2",
+            rusqlite::params![compressed.to_string_lossy(), src_id],
+        )
+        .unwrap();
+
+    let error = materialize_trimmed_fork(
+        &db,
+        "codex",
+        &plan.source_session_id,
+        &plan.target_session_id,
+        usize::MAX,
+    )
+    .unwrap_err();
+    assert_eq!(error, "CCGUI_FORK_COMPRESSED_SOURCE");
+
+    let branch_files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with("rollout-"))
+        .collect();
+    assert_eq!(
+        branch_files.len(),
+        1,
+        "no branch file may be written: {branch_files:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 索引路径过期（明文改名成压缩版后还没重扫）：分叉要在**量体积之前**就认出
+/// "现在只剩压缩副本"，统一报压缩源，而不是 "读取源会话大小失败" 这类指错方向的错。
+#[test]
+fn forking_a_session_whose_index_points_at_a_stale_path_reports_compressed_source() {
+    let dir = std::env::temp_dir().join(format!("ccgui-fork-stale-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+    let src_id = "44444444-4444-4444-8444-444444444444";
+    let stale = dir.join(format!("rollout-2026-12-12T00-00-08-{src_id}.jsonl"));
+    let compressed = dir.join(format!("rollout-2026-12-12T00-00-08-{src_id}.jsonl.zst"));
+    let body = codex_rollout_body(src_id, &dir.to_string_lossy(), "分叉我");
+    std::fs::write(
+        &compressed,
+        zstd::stream::encode_all(body.as_bytes(), 0).unwrap(),
+    )
+    .unwrap();
+    db.0.lock()
+        .execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path,
+                 file_size, file_mtime_ms, title, preview, message_count)
+             VALUES('codex', ?1, ?2, ?3, 0, 0, '分叉我', '', 1)",
+            rusqlite::params![src_id, dir.to_string_lossy(), stale.to_string_lossy()],
+        )
+        .unwrap();
+
+    let error = fork_session_blocking(&db, "codex", src_id, None).unwrap_err();
+    assert_eq!(error, "CCGUI_FORK_COMPRESSED_SOURCE");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 同一来源并发分叉：编号是「读标题快照 → 写文件 → 登记」三步，不串行就会读到
 /// 同一份快照、拿到同一个 `#N`。桌面端与局域网网页端驱动的是同一个进程，所以
 /// 由 `fork_session_blocking` 在进程内逐个执行。

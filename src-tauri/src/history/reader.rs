@@ -812,7 +812,9 @@ pub(super) fn load_session_page_blocking(
     before_seq: Option<i64>,
     force_reload: bool,
 ) -> Result<SessionPage, String> {
-    let path = resolve_session_path(engine, &session_file_path(db, engine, session_id)?);
+    let indexed = session_file_path(db, engine, session_id)?;
+    let path = resolve_session_path(engine, session_id, &indexed)
+        .map_err(|error| format!("{error}：{}", indexed.display()))?;
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
     let cached = cached_session(engine, &path, &accepted_frames, &accepted_signature, force_reload)?;
     Ok(page_from_cached(&cached, limit, before_seq))
@@ -972,7 +974,7 @@ pub async fn load_remote_session_page(
 /// codex 的一条 rollout 在磁盘上最多两份：明文 `.jsonl` 与压缩 `.jsonl.zst`。
 /// 明文在前（与 `discovery::codex_candidates` 的偏好一致）。名字不是 Codex 的
 /// rollout 形状时只返回它自己。
-fn codex_rollout_copies(path: &Path) -> Vec<PathBuf> {
+pub(super) fn codex_rollout_copies(path: &Path) -> Vec<PathBuf> {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return vec![path.to_path_buf()];
     };
@@ -991,51 +993,163 @@ fn codex_rollout_copies(path: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// 索引里的 `file_path` 是**扫描那一刻**的文件名。Codex 会在明文与压缩之间切换
-/// （压缩功能开关、从旧副本还原），换过格式后登记的路径就指向不存在的文件——
-/// 打开时报“文件不存在”，而会话明明还在侧栏里。读之前按实际存在的副本重新
-/// 解析，明文优先；两份都不在就返回登记路径，让解析报出真实错误。
-pub(crate) fn resolve_session_path(engine: &str, path: &Path) -> PathBuf {
-    if engine != "codex" {
-        return path.to_path_buf();
-    }
-    codex_rollout_copies(path)
-        .into_iter()
-        .find(|copy| copy.exists())
-        .unwrap_or_else(|| path.to_path_buf())
+/// 为什么按索引里的路径找不到可用的会话源文件。
+pub(crate) enum SessionPathError {
+    /// 两份副本都不在磁盘上（会话真的被删了，或卷没挂上）。
+    Missing,
+    /// 文件在，但归属是**另一条**会话（同名不同 ID）。
+    Foreign,
+    /// 文件在，但读不出它属于哪条会话（损坏、权限、目录占位）。
+    Unreadable(String),
 }
 
-/// Codex：同一条 rollout 的两份副本都要删。只删登记的那一份时，另一份会在下一次
-/// 扫描里把会话“复活”（报者实测：删除返回成功、重扫后又出现）。
-///
-/// 删前核对归属：文件名相同只说明是同一条 rollout（Codex 用线程 id 命名），
-/// 头部的 `session_meta` 才是真正的会话 id；读得出 id 且与请求不符就**不动**那个
-/// 文件。删完逐个确认已不存在，否则报错——不能一边说有残留一边报成功。
-fn delete_codex_session_disk(path: &Path, session_id: &str) -> Result<(), String> {
-    for copy in codex_rollout_copies(path) {
-        if std::fs::symlink_metadata(&copy).is_err() {
-            continue;
+impl std::fmt::Display for SessionPathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(f, "会话文件不存在"),
+            Self::Foreign => write!(f, "该文件属于其他会话"),
+            Self::Unreadable(reason) => write!(f, "无法确认文件归属（{reason}）"),
         }
-        if let Some((id, _)) = super::discovery::identify_head("codex", &copy) {
-            if id != session_id {
-                eprintln!(
-                    "[history] refusing to delete codex rollout of another session: {} ({id} != {session_id})",
-                    copy.display()
-                );
+    }
+}
+
+/// 索引里的 `file_path` 是**扫描那一刻**的文件名。Codex 会在明文与压缩之间切换
+/// （压缩功能开关、从旧副本还原），换过格式后登记的路径就指向不存在的文件；同一条
+/// rollout 名字下还可能是**别的**会话（同名不同 ID 的子代理或迁移残留）。
+///
+/// 所以读之前按「确实属于这条会话的副本」重新解析：逐个核对文件头的
+/// `session_meta` id，只在匹配的副本里优先明文（`codex_rollout_copies` 的次序）。
+/// 一个都不匹配时明确报错——拿同名的别人的文件顶替，比报错糟得多（评审实测：
+/// 打开 A 读出了 B 的正文）。
+pub(crate) fn resolve_session_path(
+    engine: &str,
+    session_id: &str,
+    path: &Path,
+) -> Result<PathBuf, SessionPathError> {
+    if engine != "codex" {
+        return Ok(path.to_path_buf());
+    }
+    let mut foreign = false;
+    let mut unreadable: Option<String> = None;
+    // 0 字节副本：没有内容可归属，也不是别人的正文。只当其他副本都没有时的兑底
+    // （刚建的会话、写坏了尾部的文件）——直接返回它会抢在压缩副本前面把会话变成
+    // 空页面。
+    let mut empty: Option<PathBuf> = None;
+    for copy in codex_rollout_copies(path) {
+        let metadata = match std::fs::symlink_metadata(&copy) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                unreadable.get_or_insert_with(|| error.to_string());
                 continue;
             }
+        };
+        match super::discovery::codex_rollout_owner(&copy) {
+            // 明文在前、压缩在后：第一个匹配的就是首选，不用再看后面（也省一次
+            // 有界读——这里是每次翻页都会走的一步）。
+            Ok(Some(owner)) if owner == session_id => return Ok(copy),
+            Ok(Some(_)) => foreign = true,
+            Ok(None) if metadata.len() == 0 => {
+                empty.get_or_insert(copy);
+            }
+            Ok(None) => {
+                unreadable.get_or_insert_with(|| format!("{} 里没有 session_meta", copy.display()));
+            }
+            Err(error) => {
+                unreadable.get_or_insert_with(|| format!("{}: {error}", copy.display()));
+            }
         }
-        match std::fs::remove_file(&copy) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("remove {}: {e}", copy.display())),
+    }
+    if let Some(reason) = unreadable {
+        return Err(SessionPathError::Unreadable(reason));
+    }
+    if foreign {
+        return Err(SessionPathError::Foreign);
+    }
+    if let Some(copy) = empty {
+        return Ok(copy);
+    }
+    Err(SessionPathError::Missing)
+}
+
+/// 一个磁盘文件是不是**这条会话**的。
+enum CopyOwnership {
+    Absent,
+    Other,
+    Ours,
+}
+
+/// 归属判断：打不开、读不出身份时返回 `Err`（不能猜）；空文件算自己的——没有
+/// 内容可归属，删掉不会丢别人的正文。
+fn copy_ownership(path: &Path, session_id: &str) -> Result<CopyOwnership, String> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        // 只把 NotFound 当"不存在"：目录不可访问之类的错误必须上报，否则会一边报
+        // 成功一边留下可读的正文、清掉数据库行（评审实测）。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CopyOwnership::Absent)
         }
-        delete_session_backups("codex", &copy)?;
-        if std::fs::symlink_metadata(&copy).is_ok() {
-            return Err(format!(
-                "remove {}: still present after deletion",
+        Err(error) => return Err(format!("stat {}: {error}", path.display())),
+    };
+    match super::discovery::codex_rollout_owner(path) {
+        Ok(Some(owner)) if owner == session_id => Ok(CopyOwnership::Ours),
+        Ok(Some(_)) => Ok(CopyOwnership::Other),
+        Ok(None) if metadata.len() == 0 => Ok(CopyOwnership::Ours),
+        Ok(None) => Err(format!(
+            "无法确认 {} 的会话归属：文件里没有 session_meta",
+            path.display()
+        )),
+        Err(error) => Err(format!("无法确认 {} 的会话归属：{error}", path.display())),
+    }
+}
+
+/// Codex：同一条 rollout 的**所有**副本都要删（明文 + 压缩），连同各自的
+/// `.ccgui-backup`。只删登记的那一份时，另一份会在下一次扫描里把会话“复活”，
+/// 而另一种名字的备份还能把旧正文读出来（评审实测）。
+///
+/// 两阶段：先把每个文件的归属核实清楚（`session_meta` 的 id），确认无误后才动
+/// 文件。半路失败时不会留下"删了一半、行还在"，更不会误删同名的别的会话——
+/// 明确属于别人的保留，无法确认的停止并报错（评审实测：子代理文件、截断的压缩
+/// 副本都被当成"自己的"删掉了）。
+fn delete_codex_session_disk(path: &Path, session_id: &str) -> Result<(), String> {
+    let mut owned: Vec<PathBuf> = Vec::new();
+    for copy in codex_rollout_copies(path) {
+        match copy_ownership(&copy, session_id)? {
+            CopyOwnership::Absent => {}
+            CopyOwnership::Other => eprintln!(
+                "[history] keeping codex rollout of another session: {}",
                 copy.display()
-            ));
+            ),
+            CopyOwnership::Ours => owned.push(copy),
+        }
+    }
+    // 备份名跟着原件走：原件换过格式时，另一种名字下也可能留着旧正文。
+    for copy in codex_rollout_copies(path) {
+        for backup in super::edit::session_backup_files("codex", &copy) {
+            match copy_ownership(&backup, session_id)? {
+                CopyOwnership::Absent | CopyOwnership::Other => {}
+                CopyOwnership::Ours => owned.push(backup),
+            }
+        }
+    }
+    for target in &owned {
+        match std::fs::remove_file(target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("remove {}: {error}", target.display())),
+        }
+    }
+    // 删完逐个确认：只把 NotFound 当"已删掉"。其它错误（权限、句柄占用）必须上报。
+    for target in &owned {
+        match std::fs::symlink_metadata(target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("stat {}: {error}", target.display())),
+            Ok(_) => {
+                return Err(format!(
+                    "remove {}: still present after deletion",
+                    target.display()
+                ))
+            }
         }
     }
     Ok(())
@@ -4244,6 +4358,39 @@ mod tests {
         std::fs::write(path, zstd::stream::encode_all(bytes.as_slice(), 0).unwrap()).unwrap();
     }
 
+    /// 一段"较长"的压缩转录本（多块单帧）：末尾截 2 字节只会毁掉最后一块，文件头
+    /// 的 `session_meta` 仍能解出来——评审复现的"文件头仍可识别"就是这个形状。
+    fn write_long_compressed_codex_rollout(
+        path: &Path,
+        session_id: &str,
+        first: &str,
+        reply: &str,
+    ) {
+        let filler = "x".repeat(900);
+        let mut lines = vec![
+            serde_json::json!({"type":"session_meta","payload":{"id":session_id,"cwd":"/ws"}})
+                .to_string(),
+            serde_json::json!({"type":"response_item","payload":{"type":"message",
+                "role":"user","content":[{"type":"input_text","text":first}]}})
+            .to_string(),
+            serde_json::json!({"type":"response_item","payload":{"type":"message",
+                "role":"assistant","content":[{"type":"output_text","text":reply}]}})
+            .to_string(),
+        ];
+        while lines.len() < 400 {
+            lines.push(
+                serde_json::json!({"type":"event_msg","payload":{
+                    "type":"token_count","note":filler}})
+                .to_string(),
+            );
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let body = lines.join("\n") + "\n";
+        std::fs::write(path, zstd::stream::encode_all(body.as_bytes(), 0).unwrap()).unwrap();
+    }
+
     /// Codex 会在明文与压缩之间切换存储格式，而索引里的 `file_path` 是扫描那一刻
     /// 的名字。换过格式后打开必须跟着实际文件走，否则报“文件不存在”（报者实测：
     /// 压缩版先入库、还原成明文并删掉压缩副本后打不开）。
@@ -4322,6 +4469,186 @@ mod tests {
         assert!(foreign.exists(), "another session's rollout must be kept");
     }
 
+    /// 明文副本是 0 字节（刚建好、或写入半途而废），压缩副本里才是正文：打开要给
+    /// 正文。明文“在前”只是格式偏好，不是“空文件优先”——否则会话就变成空页面。
+    #[test]
+    fn opening_a_codex_session_does_not_prefer_an_empty_copy() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("rollout-2026-12-12T00-00-09-mm.jsonl");
+        let compressed = dir.join("rollout-2026-12-12T00-00-09-mm.jsonl.zst");
+        std::fs::write(&plain, "").unwrap();
+        write_compressed_codex_rollout(&compressed, "mm", "压缩里的提问", "压缩里的回答");
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "mm", &plain);
+        let page = load_session_page_blocking(&db, "codex", "mm", None, None, false)
+            .expect("an empty plaintext copy must not hide the real transcript");
+        assert!(
+            page.messages.iter().any(|m| m.text == "压缩里的回答"),
+            "messages: {:?}",
+            page.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// 把文件末尾截掉 `n` 字节：压缩帧的校验/结束标记没了，文件头仍可读。
+    fn truncate_tail(path: &Path, n: usize) {
+        let bytes = std::fs::read(path).unwrap();
+        std::fs::write(path, &bytes[..bytes.len() - n]).unwrap();
+    }
+
+    /// A 是压缩主会话（登记的），B 是同一条 rollout 名字的明文**子代理**文件：
+    /// 头部 id 不同、还带 `source.subagent`。侧栏过滤会把子代理判成"没有身份"，
+    /// 拿它当归属判断就会把 B 当成 A 的一起删掉（报者实测：删 A 成功，B 也没了）。
+    #[test]
+    fn deleting_a_codex_session_keeps_a_same_stem_subagent_rollout() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-12T00-00-00-x.jsonl.zst");
+        let child = dir.join("rollout-2026-12-12T00-00-00-x.jsonl");
+        write_compressed_codex_rollout(&compressed, "parent", "提问", "回答");
+        let head = serde_json::json!({"type":"session_meta","payload":{
+            "id":"child","cwd":"/ws",
+            "source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","depth":1}}}}});
+        std::fs::write(&child, format!("{head}\n")).unwrap();
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "parent", &compressed);
+        delete_session_blocking(&db, "codex", "parent").unwrap();
+
+        assert!(!compressed.exists(), "the parent copy must be deleted");
+        assert!(
+            child.exists(),
+            "a subagent rollout is another session and must be kept"
+        );
+    }
+
+    /// 同一条 rollout 名字下放着**另一个会话 id** 的压缩副本，且帧尾被截断：
+    /// 解压读到一半就报错。归属看的是文件头的 `session_meta`，读到底是另一回事，
+    /// 不能因"读不了全文"把别人的文件删掉（报者实测：截 2 字节后同样被删）。
+    #[test]
+    fn deleting_a_codex_session_keeps_a_same_stem_copy_with_another_id() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("rollout-2026-12-12T00-00-01-y.jsonl");
+        let other = dir.join("rollout-2026-12-12T00-00-01-y.jsonl.zst");
+        write_codex_rollout(&plain, "parent", "提问", "回答");
+        write_long_compressed_codex_rollout(&other, "sibling", "别人的提问", "别人的回答");
+        truncate_tail(&other, 2);
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "parent", &plain);
+        delete_session_blocking(&db, "codex", "parent").unwrap();
+
+        assert!(!plain.exists(), "the indexed copy must be deleted");
+        assert!(other.exists(), "another session's copy must be kept");
+    }
+
+    /// 副本打不开（这里是同名目录占位：既打不开也删不掉）时，归属无法确认。
+    /// 必须报错并**保留数据库行**，不能删了一部分再报成功（报者实测：
+    /// `symlink_metadata` 返回 PermissionDenied 时仍返回 Ok 并清掉了行）。
+    #[test]
+    fn deleting_a_codex_session_fails_when_a_copy_cannot_be_inspected() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("rollout-2026-12-12T00-00-02-z.jsonl");
+        let blocked = dir.join("rollout-2026-12-12T00-00-02-z.jsonl.zst");
+        write_codex_rollout(&plain, "sid", "提问", "回答");
+        std::fs::create_dir_all(&blocked).unwrap();
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &plain);
+        let error = delete_session_blocking(&db, "codex", "sid").unwrap_err();
+        assert!(error.contains("rollout-2026-12-12T00-00-02-z"), "{error}");
+
+        assert!(plain.exists(), "nothing may be deleted before ownership is known");
+        assert!(blocked.is_dir());
+        let rows: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "the row must survive a failed delete");
+    }
+
+    /// 打开 A 不能读到同名的 B：压缩 A 先入库，随后同目录出现同名不同 ID 的明文
+    /// B（扫描只会收 B）。解析路径必须先核对**请求的会话 id**，再在匹配的副本里
+    /// 优先明文；拿第一个存在的同名文件就会读出 B 的正文（报者实测）。
+    #[test]
+    fn opening_a_codex_session_never_reads_a_copy_of_another_session() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-12T00-00-03-a.jsonl.zst");
+        let foreign = dir.join("rollout-2026-12-12T00-00-03-a.jsonl");
+        write_compressed_codex_rollout(&compressed, "a", "A 的提问", "A-answer");
+        write_codex_rollout(&foreign, "b", "B 的提问", "B-answer");
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "a", &compressed);
+        let page = load_session_page_blocking(&db, "codex", "a", None, None, false).unwrap();
+        let texts: Vec<&str> = page.messages.iter().map(|m| m.text.as_str()).collect();
+        assert!(texts.contains(&"A-answer"), "read B's copy instead: {texts:?}");
+        assert!(!texts.contains(&"B-answer"), "read B's copy instead: {texts:?}");
+    }
+
+    /// 磁盘上没有**属于这条会话**的副本时，打开要明确报错，而不是把同名的别人的
+    /// 文件当成它读出来。
+    #[test]
+    fn opening_a_codex_session_errors_when_no_copy_belongs_to_it() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let foreign = dir.join("rollout-2026-12-12T00-00-04-c.jsonl");
+        write_codex_rollout(&foreign, "someone-else", "别人的提问", "B-answer");
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "c", &dir.join("rollout-2026-12-12T00-00-04-c.jsonl.zst"));
+        let error = match load_session_page_blocking(&db, "codex", "c", None, None, false) {
+            Ok(_) => panic!("opening must not fall back to another session's copy"),
+            Err(error) => error,
+        };
+        assert!(error.contains("2026-12-12T00-00-04-c"), "{error}");
+    }
+
+    /// 编辑器保存会在源文件旁边留一份 `<name>.ccgui-backup`。明文转压缩后删会话，
+    /// 只清登记路径的备份会留下**另一种名字**的备份，旧正文仍能被读出来。
+    /// 归属核对方针与副本一致：确认是自己的才清，别人的备份保留。
+    #[test]
+    fn deleting_a_codex_session_removes_the_other_format_backup() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-12T00-00-05-d.jsonl.zst");
+        let plain = dir.join("rollout-2026-12-12T00-00-05-d.jsonl");
+        write_compressed_codex_rollout(&compressed, "sid", "提问", "回答");
+        // 明文时代留下的备份（同一会话），与压缩副本的备份（另一个会话）。
+        let plain_backup = plain.with_file_name("rollout-2026-12-12T00-00-05-d.jsonl.ccgui-backup");
+        let foreign_backup =
+            compressed.with_file_name("rollout-2026-12-12T00-00-05-d.jsonl.zst.ccgui-backup");
+        write_codex_rollout(&plain_backup, "sid", "旧正文", "旧回答");
+        write_codex_rollout(&foreign_backup, "other", "别人的正文", "别人的回答");
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+
+        assert!(!compressed.exists());
+        assert!(!plain_backup.exists(), "the plain-era backup must be gone");
+        assert!(
+            foreign_backup.exists(),
+            "another session's backup must be kept"
+        );
+    }
+
     #[test]
     fn delete_session_keeps_records_when_disk_removal_fails() {
         let scratch = Scratch::new();
@@ -4349,7 +4676,12 @@ mod tests {
                 .unwrap();
 
             let error = delete_session_blocking(&db, engine, "failed").unwrap_err();
-            assert!(error.contains("remove "), "{error}");
+            if engine == "codex" {
+                // codex 先核对归属：打不开的文件无法确认归属，比"删除失败"更准确。
+                assert!(error.contains("无法确认"), "{error}");
+            } else {
+                assert!(error.contains("remove "), "{error}");
+            }
             assert!(path.is_dir());
             for table in ["accepted_internal_frames", "sessions", "session_models", "session_efforts", "session_providers", "session_archives"] {
                 let count: i64 = db.0.lock().query_row(

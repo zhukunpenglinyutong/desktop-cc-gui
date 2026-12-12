@@ -19,6 +19,8 @@ import {
 } from "@ccgui/plugin-sdk";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import { compressedRollout } from "@/features/chat/fork";
+import { useChatStore } from "@/features/chat/store";
 import { openSessionBeside, sessionFromThreadId } from "@/features/chat/split/store";
 import { claudeResumeCommand } from "@/features/chat/claude-resume-command";
 import { isWeb } from "@/lib/platform";
@@ -48,6 +50,26 @@ function parseThreadTarget(threadId: string): SessionMenuTarget | null {
   return slash > 0
     ? { engine: threadId.slice(0, slash), sessionId: threadId.slice(slash + 1) }
     : null;
+}
+
+/**
+ * 这条会话的转录本是不是 Codex 的压缩格式，菜单据此禁用「编辑会话」。
+ *
+ * 一次性读 store（菜单只在右键时渲染，存续很短），不订阅：侧栏是长列表，给菜单加
+ * 一个"每个会话目录变动都重渲染"的订阅比多一次 `getState` 贵得多。
+ * `filePath` 不在线上时算未压缩——与后端 `zstd_session_file` 的默认一致。
+ */
+function isCompressedSession(threadId: string): boolean {
+  const target = parseThreadTarget(threadId);
+  if (!target) return false;
+  return useChatStore
+    .getState()
+    .sessions.some(
+      (meta) =>
+        meta.engine === target.engine &&
+        meta.sessionId === target.sessionId &&
+        compressedRollout(meta.filePath),
+    );
 }
 
 /** Host session actions in one group; destructive deletion stays separate. */
@@ -109,10 +131,15 @@ function buildHostSections({
       });
     }
     if (parseThreadTarget(threadId)?.engine !== "agy") {
+      // Codex 的压缩转录本（`.jsonl.zst`）开不了原生编辑器：读出来是二进制、存回去
+      // 会把 zstd 帧覆盖成明文。变量名与后端错误码同一个意思，置灰并说明原因。
+      const compressed = isCompressedSession(threadId);
       actions.push({
         id: "edit-session",
         label: t("chat.editSession"),
         icon: <FilePenLine className="size-4" aria-hidden />,
+        disabled: compressed,
+        title: compressed ? t("chat.sessionEditCompressed") : undefined,
         onSelect: () => onThreadAction(threadId, "edit"),
       });
     }

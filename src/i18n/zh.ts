@@ -230,6 +230,7 @@ export const zh = {
     followupDeliveryUnknown: "消息已写入 Claude，但处理结果未知。请先核对会话记录，以免重复执行。",
     followupReplyFailed: "无法回复 Claude 的后台提问，已结束该轮等待。",
     sessionEditRunning: "请先停止正在运行的会话，再编辑会话文件。",
+    sessionEditCompressed: "这条会话以 zstd 压缩格式保存（.jsonl.zst），暂不支持编辑会话文件",
     sessionRefreshRunning: "请先停止正在运行的会话，再刷新渲染。",
     sessionRefreshFailed: "刷新会话渲染失败：{{error}}",
     sessionRefreshCheckFailed: "无法确认会话是否仍在运行，未刷新渲染：{{error}}",

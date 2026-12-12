@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { FORK_ENGINES, engineSupportsFork, forkUnavailableReason } from "./fork";
+import { FORK_ENGINES, compressedRollout, engineSupportsFork, forkUnavailableReason } from "./fork";
 
 /** 分叉入口的可用性判定：引擎白名单必须与后端 `fork_session` 的允许集合一致，
  *  原因按"用户最该先知道的那一件事"取。 */
@@ -108,5 +108,18 @@ describe("fork availability", () => {
       "busy",
     );
     expect(forkUnavailableReason({ ...base, live: true })).toBe("live");
+  });
+});
+
+/** 压缩格式的判定：分叉入口与「编辑会话」共用同一份判定，两处各写一句就会漂移。 */
+describe("compressed rollout", () => {
+  it("matches only the zstd suffix codex writes", () => {
+    expect(compressedRollout("/h/.codex/sessions/2026/12/12/rollout-x.jsonl.zst")).toBe(true);
+    // 明文、其它引擎的压缩会话（dsh 也能编辑）、缺失与空值都不算。
+    expect(compressedRollout("/h/.codex/sessions/2026/12/12/rollout-x.jsonl")).toBe(false);
+    expect(compressedRollout("/h/.dsh/sessions/-ws/s-1/session.jsonl.zstd")).toBe(false);
+    expect(compressedRollout(null)).toBe(false);
+    expect(compressedRollout(undefined)).toBe(false);
+    expect(compressedRollout("")).toBe(false);
   });
 });

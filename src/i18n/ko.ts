@@ -224,6 +224,7 @@ export const ko: Messages = {
     followupDeliveryUnknown: "메시지를 Claude에 전달했지만 처리 결과를 확인할 수 없습니다. 중복 실행을 방지하려면 다시 보내기 전에 대화 기록을 확인하세요.",
     followupReplyFailed: "Claude의 백그라운드 질문에 응답하지 못해 이 턴의 대기를 종료했습니다.",
     sessionEditRunning: "실행 중인 세션을 중지한 뒤 세션 파일을 편집하세요.",
+    sessionEditCompressed: "이 세션은 zstd 압축 형식(.jsonl.zst)으로 저장되어 아직 세션 파일을 편집할 수 없습니다",
     sessionRefreshRunning: "실행 중인 세션을 중지한 뒤 렌더링을 새로고침하세요.",
     sessionRefreshFailed: "세션 렌더링 새로고침 실패: {{error}}",
     sessionRefreshCheckFailed: "세션이 아직 실행 중인지 확인할 수 없어 렌더링을 새로고침하지 않았습니다: {{error}}",

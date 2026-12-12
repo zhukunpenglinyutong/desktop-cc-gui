@@ -21,6 +21,16 @@ it("localizes a fork refused because the transcript is compressed", async () => 
   expect(errorText(new Error("CCGUI_FORK_COMPRESSED_SOURCE"))).toContain("stored compressed");
 });
 
+it("localizes a refused edit of a compressed transcript", async () => {
+  // 压缩转录本既不能分叉也不能当文本编辑：两个错误码各说各的，不能都翻成"分叉"。
+  await i18n.changeLanguage("zh");
+  expect(errorText("CCGUI_SESSION_EDIT_COMPRESSED")).toContain("暂不支持编辑");
+  await i18n.changeLanguage("en");
+  expect(errorText(new Error("CCGUI_SESSION_EDIT_COMPRESSED"))).toContain(
+    "cannot be edited",
+  );
+});
+
 it("preserves unknown and malformed errors", () => {
   expect(errorText("CCGUI_PROVIDER_MIGRATION_CONFLICT:invalid")).toBe("CCGUI_PROVIDER_MIGRATION_CONFLICT:invalid");
   expect(errorText(new Error("disk full"))).toBe("disk full");

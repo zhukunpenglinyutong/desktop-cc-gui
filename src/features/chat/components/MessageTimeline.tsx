@@ -20,6 +20,7 @@ import { AgentThinking } from "@/components/application/agent-thinking/agent-thi
 import { useCopied } from "@/hooks/use-copied";
 import { sha256Hex } from "@/lib/sha256";
 import { useScopedSession } from "../split/session-scope";
+import { compressedRollout } from "../fork";
 import { sessionKey } from "../store/persistence";
 import { RunActivityTrigger } from "./run-activity-panel";
 import { MessageImages } from "./MessageImages";
@@ -1013,7 +1014,7 @@ export const MessageTimeline = memo(function MessageTimeline({
       (meta) =>
         meta.engine === engine &&
         meta.sessionId === sessionId &&
-        meta.filePath?.endsWith(".jsonl.zst") === true,
+        compressedRollout(meta.filePath),
     );
   });
   const activeSessionKey = scoped

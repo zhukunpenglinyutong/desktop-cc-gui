@@ -3594,7 +3594,8 @@ mod tests {
             &extractor_for("claude", ImageMode::SkipDataUrls),
             &HashSet::new(),
             |_, row| acc.accept(row),
-        );
+        )
+        .expect("a cursor cannot fail to read");
         assert_eq!(acc.finish().title, "review下本地代码");
     }
 

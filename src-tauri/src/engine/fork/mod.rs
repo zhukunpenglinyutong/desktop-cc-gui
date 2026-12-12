@@ -244,6 +244,39 @@ const CODEX_FORK: ForkSupport = ForkSupport {
 /// 同口径，设计稿 §5）。超过就明确报错，不做同步大复制。
 const MAX_FORK_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// 分叉源文件：按磁盘上**实际存在**、且**确实属于这条会话**的副本解析，并统一
+/// 拒绝压缩转录本。
+///
+/// 体积检查、切点定位、前缀复制都从这里取路径——检查与复制只能是同一份事实。
+/// `materialize_trimmed_fork` 在**复制前**再调一次：评审复现过"按明文通过检查 →
+/// 换成压缩并重扫 → 复制仍成功"，分支里装的是压缩字节、读出 0 条消息。
+///
+/// 索引路径过期（明文没了、只剩压缩副本）与源本身就是压缩，对用户是同一件事：
+/// 这个会话现在只有压缩版。统一返回 `CCGUI_FORK_COMPRESSED_SOURCE`，前端把它翻成
+/// "压缩会话暂不支持分叉"。两份都不在是另一回事（文件真的没了），单说。
+fn fork_source_path(
+    engine: &str,
+    session_id: &str,
+    indexed_path: &str,
+) -> Result<std::path::PathBuf, String> {
+    let path = crate::history::reader::resolve_session_path(
+        engine,
+        session_id,
+        std::path::Path::new(indexed_path),
+    )
+    .map_err(|error| match error {
+        crate::history::reader::SessionPathError::Missing => {
+            format!("源会话转录本不存在，无法分叉：{indexed_path}（{error}）")
+        }
+        // 归属对不上 / 读不出来：拿不到可信的明文源，与"压缩会话"同样处理。
+        _ => "CCGUI_FORK_COMPRESSED_SOURCE".to_string(),
+    })?;
+    if engine == "codex" && crate::history::zstd_session_file(engine, &path) {
+        return Err("CCGUI_FORK_COMPRESSED_SOURCE".into());
+    }
+    Ok(path)
+}
+
 /// 超限就拒绝，且**在读任何内容之前**执行（见 `fork_session` 的调用位置）。
 ///
 /// 明文转录本（Claude / Codex）直接看 `metadata().len()`——基本不碰文件内容，是最
@@ -260,12 +293,14 @@ fn ensure_fork_source_within_limit(
 ) -> Result<(), String> {
     let source = crate::history::reader::session_meta_by_id(db, engine, session_id)?
         .ok_or_else(|| format!("session not found: {engine}/{session_id}"))?;
-    let path = std::path::Path::new(&source.file_path);
-    let file_bytes = std::fs::metadata(path)
-        .map_err(|e| format!("读取源会话大小失败({}): {e}", source.file_path))?
+    // 先按磁盘上**实际存在**的副本解析（索引路径可能是上一次扫描时的名字）：换过
+    // 格式的 codex 会话在这里就被拒掉，不会先报一句"读取源会话大小失败"。
+    let path = fork_source_path(engine, session_id, &source.file_path)?;
+    let file_bytes = std::fs::metadata(&path)
+        .map_err(|e| format!("读取源会话大小失败({}): {e}", path.display()))?
         .len();
-    let bytes = if crate::history::zstd_session_file(engine, path) {
-        decompressed_len_bounded(engine, path).unwrap_or(file_bytes)
+    let bytes = if crate::history::zstd_session_file(engine, &path) {
+        decompressed_len_bounded(engine, &path).unwrap_or(file_bytes)
     } else {
         file_bytes
     };
@@ -438,11 +473,8 @@ pub(crate) fn resolve_fork_plan(
     // 压缩存储的 Codex rollout 还没有可用的分叉链路：定位分叉点、复制前缀、体积
     // 检查都得按**解压后**内容算（`codex_copy_prefix` 是逐字节搬明文）。拒绝比生成
     // 一个读出 0 条消息的分支好——那正是报者拿到的结果。前端把错误码翻成三语提示。
-    if engine == "codex"
-        && crate::history::zstd_session_file(engine, std::path::Path::new(&source.file_path))
-    {
-        return Err("CCGUI_FORK_COMPRESSED_SOURCE".into());
-    }
+    // 压缩存储的 Codex rollout 以及"索引路径已过期、只剩压缩副本"都在这里被拒。
+    let source_path = fork_source_path(engine, session_id, &source.file_path)?;
     // 这里**没有** remote 护栏，是刻意的：`session_meta_by_id` 给 `remote` 恒填
     // `None`（`sessions` 表里没有这一列），远程会话又从不落 `sessions` 行——
     // 它们在上一条查询就已经是 session not found，再加一道护栏永远不触发。
@@ -457,7 +489,7 @@ pub(crate) fn resolve_fork_plan(
         // 没有锚点 = 从末尾分叉：整份转录本都搬过去。
         None => usize::MAX,
         Some(anchor) => {
-            let path = std::path::Path::new(&source.file_path);
+            let path = source_path.as_path();
             let (accepted, _) = db.accepted_internal_frames(engine, session_id)?;
             let parsed = crate::history::parse_session_file(engine, path, &accepted)?;
             // 切点**怎么算**是引擎差异，由能力表各自实现（Claude 按会话链的 user
