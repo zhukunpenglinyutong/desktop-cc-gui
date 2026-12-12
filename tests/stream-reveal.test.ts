@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { StreamReveal, REVEAL_MAX_LAG_MS, visibleLineWindow, visiblePrefix, visibleWindow } from "../src/features/chat/components/stream-reveal.ts";
+import { StreamReveal, REVEAL_MAX_LAG_MS, createVisiblePrefixReader } from "../src/features/chat/components/stream-reveal.ts";
 import { clock } from "./helpers/reveal-clock.ts";
 import * as fc from "fast-check";
 
@@ -212,11 +212,12 @@ test("completed text runs are not notified on subsequent reveal frames", () => {
 });
 test("no intermediate prefix splits CJK, emoji, flags or combining characters", () => {
   for(const text of ["你好世界","A🙂B","👩‍💻完成","🇨🇳🇸🇬","e\u0301clair"]){
+    const prefix = createVisiblePrefixReader(text);
     const boundaries=new Set([0,...[...new Intl.Segmenter(undefined,{granularity:'grapheme'}).segment(text)].map(s=>s.index+s.segment.length)]);
     for(let n=0;n<=text.length;n++){
-      const part=visiblePrefix(text,n);assert.ok(boundaries.has(part.length));assert.ok(text.startsWith(part));assert.ok(part.length<=n);
+      const part=prefix(n);assert.ok(boundaries.has(part.length));assert.ok(text.startsWith(part));assert.ok(part.length<=n);
     }
-    assert.equal(visiblePrefix(text,text.length),text);
+    assert.equal(prefix(text.length),text);
   }
 });
 
@@ -229,14 +230,14 @@ test("continuous arrivals cannot postpone the stalled-frame watchdog forever", (
   assert.equal(c.pending(),0);
 });
 
-test("thinking window follows revealed text and preserves grapheme boundaries", () => {
-  const text="x".repeat(2100)+"👩‍💻"+"y".repeat(2100);
-  assert.equal(visibleWindow(text,100,2000),"x".repeat(100));
-  assert.equal(visibleWindow(text,3000,2000).length,2000);
-  const count=2100+2+2000;
-  const window=visibleWindow(text,count,2000);
-  assert.ok(window.startsWith("👩‍💻"));
-  assert.equal(visibleWindow(text,text.length,2000),"y".repeat(2000));
+test("a long thinking line keeps its beginning and reveals whole emoji", () => {
+  const head = "x".repeat(2100);
+  const text = head + "👩‍💻" + "y".repeat(2100);
+  const prefix = createVisiblePrefixReader(text);
+  assert.equal(prefix(100), head.slice(0, 100));
+  assert.equal(prefix(head.length + 2), head);
+  assert.equal(prefix(3000), text.slice(0, 3000));
+  assert.equal(prefix(text.length), text);
 });
 
 test("virtualized remount shows received text immediately and smooths only new arrivals", () => {
@@ -332,21 +333,12 @@ test("markdown reshaping the rendered text does not dump the unrevealed backlog"
   c.advance(1000);
   assert.equal(reveal.read(0,head.length),head.length);
 });
-test("thinking window drops whole rows from the revealed cursor, not from the received tail", () => {
-  const text="1234567890\n".repeat(300);
-  const end=2000,limit=1000;
-  const windowed=visibleLineWindow(text,end,limit);
-  assert.equal(windowed.truncated,true);
-  // Cut lands on the row boundary after the limit, so the window is a pure
-  // suffix of what has been revealed and never exceeds the limit.
-  assert.equal(windowed.text,text.slice(1001,end));
-  assert.ok(windowed.text.length<=limit);
-  // A burst still being drained cannot push content out before it was shown.
-  const early=visibleLineWindow(text,600,limit);
-  assert.deepEqual(early,{text:text.slice(0,600),truncated:false});
-  const past=visibleLineWindow(text,text.length,limit);
-  assert.ok(past.text.length<=limit);
-  assert.ok(past.text.startsWith("1234567890\n"));
+test("advancing the thinking cursor keeps every revealed line, including the first", () => {
+  const text = "第一行\n" + "1234567890\n".repeat(300);
+  const prefix = createVisiblePrefixReader(text);
+  for (const count of [0, 600, 1999, 2000, 2001, 3000, text.length]) {
+    assert.equal(prefix(count), text.slice(0, count));
+  }
 });
 test("a cancelled drain resumes on the next identical snapshot instead of freezing", () => {
   // Fast Refresh re-running effects (or StrictMode's double effect) cleans up
@@ -368,15 +360,13 @@ test("a cancelled drain resumes on the next identical snapshot instead of freezi
   assert.equal(reveal.read(0,200),200,"cleared by the original deadline");
   assert.equal(c.pending(),0);
 });
-test("reused grapheme reader preserves exact boundaries while the cursor moves both ways", async () => {
-  const { createVisibleTextReader } = await import("../src/features/chat/components/stream-reveal.ts");
+test("reused grapheme reader preserves exact boundaries while the cursor moves both ways", () => {
   const text = "A👩‍💻e\u0301🇨🇳你好".repeat(30);
   const boundaries = [0, ...Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), s => s.index + s.segment.length)];
-  const reader = createVisibleTextReader(text);
-  for (const count of [...Array.from({ length: text.length + 1 }, (_, i) => i)].reverse()) {
+  const prefix = createVisiblePrefixReader(text);
+  const offsets = Array.from({ length: text.length + 1 }, (_, i) => i);
+  for (const count of [...offsets, ...offsets.reverse()]) {
     const end = boundaries.filter(n => n <= count).at(-1)!;
-    const start = boundaries.filter(n => n <= Math.max(0, end - 20)).at(-1)!;
-    assert.equal(reader.prefix(count), text.slice(0, end));
-    assert.equal(reader.window(count, 20), text.slice(start, end));
+    assert.equal(prefix(count), text.slice(0, end));
   }
 });

@@ -514,6 +514,20 @@ export function createSessionActions(
 
   const statusRefreshes = new Map<string, StatusRefreshTask>();
 
+  function createStatusTask(key: string): StatusRefreshTask {
+    const task: StatusRefreshTask = {
+      retriesScheduled: 0,
+      retriesTotal: 0,
+      timer: null,
+      promise: null,
+      cancelled: false,
+      refreshAfterCancel: false,
+      pendingArm: false,
+    };
+    statusRefreshes.set(key, task);
+    return task;
+  }
+
   const cancelStatusRefresh = (key: string) => {
     const task = statusRefreshes.get(key);
     if (!task) return;
@@ -730,18 +744,7 @@ export function createSessionActions(
       window.clearTimeout(task.timer);
       task.timer = null;
     }
-    if (!task) {
-      task = {
-        retriesScheduled: 0,
-        retriesTotal: 0,
-        timer: null,
-        promise: null,
-        cancelled: false,
-        refreshAfterCancel: false,
-        pendingArm: false,
-      };
-      statusRefreshes.set(key, task);
-    }
+    task ??= createStatusTask(key);
     task.cancelled = false;
     // A fresh signal (turn settled, failure, tab revisit) re-arms the budget.
     task.retriesScheduled = 0;
@@ -776,18 +779,7 @@ export function createSessionActions(
       if (task.cancelled) task.pendingArm = true;
       return;
     }
-    if (!task) {
-      task = {
-        retriesScheduled: 0,
-        retriesTotal: 0,
-        timer: null,
-        promise: null,
-        cancelled: false,
-        refreshAfterCancel: false,
-        pendingArm: false,
-      };
-      statusRefreshes.set(key, task);
-    }
+    task ??= createStatusTask(key);
     task.cancelled = false;
     task.refreshAfterCancel = false;
     task.retriesScheduled = 0;

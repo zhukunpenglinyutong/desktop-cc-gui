@@ -36,7 +36,6 @@ export type {
 } from "./store/stream";
 export type { ChatStore } from "./store/types";
 export { effectivePermission } from "./store/permissions";
-export { AGENT_BLOCK_HEADER } from "./components/agent-block";
 export { sortedWorkspaceGroups } from "./store/session-utils";
 
 /** Unlisteners for the module-scope event subscriptions set up in init. */

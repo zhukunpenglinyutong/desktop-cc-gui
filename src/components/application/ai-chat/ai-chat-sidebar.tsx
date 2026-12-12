@@ -29,7 +29,7 @@ import { SessionEngineFilterMenu } from "@/components/application/ai-chat/sessio
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 
-export type { AiChatRepo, AiChatRepoSection, AiChatThread, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+export type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 
 /**
  * Board UI → "ai_chat" → Sidebar (node 4030:5910, 260×876), adapted to live

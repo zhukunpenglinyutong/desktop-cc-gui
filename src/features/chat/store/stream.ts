@@ -409,24 +409,6 @@ export function migratePendingStream(fromKey: string, toKey: string) {
   );
 }
 
-/** Append a live tool-call row. Buffered stream chunks are folded in first
- * so an interleaved "thinking → text → tool → text" turn keeps chronological
- * order, and the rows they grew settle — the next delta starts a fresh row
- * below the tool call. */
-export function appendToolMessage<T extends BySessionSlice>(
-  set: SetFn<T>,
-  key: string,
-  text: string,
-  model: string | null,
-  path: string | null = null,
-  todos: TodosPayload | null = null,
-  args?: unknown,
-  patch = false,
-  result?: unknown,
-) {
-  appendToolMessages(set, key, [{ text, path, todos, args, patch, result }], model);
-}
-
 export interface ToolMessageInput {
   text: string;
   path?: string | null;
@@ -471,6 +453,8 @@ function sameToolValue(left: unknown, right: unknown): boolean {
   return true;
 }
 
+/** Flush and settle preceding stream chunks first, so even a single tool
+ * between two deltas keeps its own chronological position. */
 export function appendToolMessages<T extends BySessionSlice>(
   set: SetFn<T>,
   key: string,
@@ -643,10 +627,9 @@ export function scheduleDeltaFlush<T extends BySessionSlice>(set: SetFn<T>) {
   });
 }
 
-/** Write one session's streaming flag into the flat map ChatPage subscribes.
- * Reference-stable when the flag does not actually flip, so selectors keyed
- * on the map only re-render on real start/stop transitions. */
-export function setStreamingFlag(
+/** Both the streaming and retrying maps drive sidebar selectors. Keep
+ * the original reference when a repeat event leaves the flag unchanged. */
+export function setSessionFlag(
   rec: Record<string, true>,
   key: string,
   on: boolean,
@@ -659,37 +642,8 @@ export function setStreamingFlag(
   return next;
 }
 
-/** Write one session's retrying flag into the flat map consumed by the
- * sidebar. Reference-stable when the flag does not actually flip, so retry
- * progress never makes the sidebar subscribe to per-token session writes. */
-export function setRetryingFlag(
-  rec: Record<string, true>,
-  key: string,
-  on: boolean,
-): Record<string, true> {
-  const has = rec[key] === true;
-  if (has === on) return rec;
-  const next = { ...rec };
-  if (on) next[key] = true;
-  else delete next[key];
-  return next;
-}
-
-/** Carry the retrying flag across a pending-to-native session-key migration. */
-export function moveRetryingFlag(
-  rec: Record<string, true>,
-  fromKey: string,
-  toKey: string,
-): Record<string, true> {
-  if (rec[fromKey] !== true || fromKey === toKey) return rec;
-  const next = { ...rec };
-  delete next[fromKey];
-  next[toKey] = true;
-  return next;
-}
-
-/** Carry the streaming flag across a session-key migration. */
-export function moveStreamingFlag(
+/** Carry a flag across a pending-to-native session key migration. */
+export function moveSessionFlag(
   rec: Record<string, true>,
   fromKey: string,
   toKey: string,

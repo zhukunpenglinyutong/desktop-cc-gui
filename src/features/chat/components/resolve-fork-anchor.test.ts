@@ -1,5 +1,6 @@
+import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { resolveForkAnchor, resolveForkAnchors } from "./MessageTimeline";
+import { resolveForkAnchors } from "./MessageTimeline";
 import type { Message } from "@/lib/ipc";
 
 const msg = (seq: number, role: string, text: string): Message => ({
@@ -17,39 +18,41 @@ const convo: Message[] = [
   msg(4, "assistant", "先看这一段…"),
 ];
 
-describe("resolveForkAnchor", () => {
+describe("resolveForkAnchors", () => {
+  const anchorFor = (rows: Message[], row: Message) => resolveForkAnchors(rows).get(row) ?? null;
+
   it("resolves an assistant row to its own turn's user message", () => {
-    expect(resolveForkAnchor(convo, convo[3])).toEqual({
+    expect(anchorFor(convo, convo[3])).toEqual({
       text: "帮我看看这个 bug",
-      seq: 3,
+      seq: 3, tail: 0,
     });
     // 第一条回复 → 第一轮提问。
-    expect(resolveForkAnchor(convo, convo[1])).toEqual({
+    expect(anchorFor(convo, convo[1])).toEqual({
       text: "你好，你是谁",
-      seq: 1,
+      seq: 1, tail: 0,
     });
   });
 
   it("resolves a user row to its OWN turn (that turn is included in the branch)", () => {
     // 点用户提问 U2 = 从"U2/A2"这一轮的**末尾**分叉，所以分支里包含 U2 这一轮。
     // （点同一轮的助手回复必须给出同一个分叉点，否则同一轮点哪儿结果不同。）
-    expect(resolveForkAnchor(convo, convo[2])).toEqual({
+    expect(anchorFor(convo, convo[2])).toEqual({
       text: "帮我看看这个 bug",
-      seq: 3,
+      seq: 3, tail: 0,
     });
-    expect(resolveForkAnchor(convo, convo[0])).toEqual({
+    expect(anchorFor(convo, convo[0])).toEqual({
       text: "你好，你是谁",
-      seq: 1,
+      seq: 1, tail: 0,
     });
-    expect(resolveForkAnchor(convo, convo[2])).toEqual(
-      resolveForkAnchor(convo, convo[3]),
+    expect(anchorFor(convo, convo[2])).toEqual(
+      anchorFor(convo, convo[3]),
     );
   });
 
   it("returns null when the turn's user message is not loaded", () => {
     // 虚拟化/分页把该轮提问裁在窗口外：宁可不给入口，也不猜位置。
     const tailOnly = [msg(9, "assistant", "回答")];
-    expect(resolveForkAnchor(tailOnly, tailOnly[0])).toBeNull();
+    expect(anchorFor(tailOnly, tailOnly[0])).toBeNull();
   });
 
   it("skips card rows (grant / question / plan_review) when walking back", () => {
@@ -59,9 +62,9 @@ describe("resolveForkAnchor", () => {
       msg(3, "question", "问答"),
       msg(4, "assistant", "回答"),
     ];
-    expect(resolveForkAnchor(withCard, withCard[3])).toEqual({
+    expect(anchorFor(withCard, withCard[3])).toEqual({
       text: "提问",
-      seq: 1,
+      seq: 1, tail: 0,
     });
   });
 
@@ -70,24 +73,38 @@ describe("resolveForkAnchor", () => {
     // 用户分不清"这条消息不支持"还是"功能坏了"——所以这里要求拿到一个 text 为空、
     // seq 正确的锚点，由调用方置灰并给出原因。
     const blank: Message[] = [msg(1, "user", "   "), msg(2, "assistant", "图")];
-    expect(resolveForkAnchor(blank, blank[1])).toEqual({ text: "   ", seq: 1 });
-    expect(resolveForkAnchor(blank, blank[1])?.text.trim()).toBe("");
+    expect(anchorFor(blank, blank[1])).toEqual({ text: "   ", seq: 1, tail: 0 });
+    expect(anchorFor(blank, blank[1])?.text.trim()).toBe("");
   });
 
   it("returns null for an empty list", () => {
-    expect(resolveForkAnchor([], msg(1, "assistant", "x"))).toBeNull();
+    expect(anchorFor([], msg(1, "assistant", "x"))).toBeNull();
   });
-});
-describe("resolveForkAnchors", () => {
-  it("一趟算出每条消息的锚点，与逐条调 resolveForkAnchor 等价", () => {
+
+  it("matches a backward search and a suffix count for every row, even with repeated text and seq", () => {
+    const row = fc.tuple(
+      fc.integer({ min: 0, max: 4 }),
+      fc.constantFrom("user", "assistant", "tool", "question", "grant", "plan_review"),
+      fc.constantFrom("继续", "", "  ", "🙂", "问题\n\n## Agent Role and Instructions"),
+    ).map(([seq, role, text]) => msg(seq, role, text));
+    fc.assert(fc.property(fc.array(row, { maxLength: 48 }), rows => {
+      const anchors = resolveForkAnchors(rows);
+      for (let i = 0; i < rows.length; i++) {
+        const user = rows.slice(0, i + 1).findLast(m => m.role === "user");
+        const tail = rows.slice(i + 1).filter(m => m.role === "user" && m.text === user?.text).length;
+        expect(anchors.get(rows[i])).toEqual(user && { text: user.text, seq: user.seq, tail });
+      }
+    }), { seed: 20261211, numRuns: 150 });
+  });
+
+  it("reuses the same anchor across renders and rows of one turn", () => {
     const anchors = resolveForkAnchors(convo);
+    const again = resolveForkAnchors([...convo]);
     for (const message of convo) {
-      const got = anchors.get(message);
-      // 与逐条实现比对 text/seq（`tail` 是一趟算法额外携带的消歧信息，逐条版没有）。
-      expect(got ? { text: got.text, seq: got.seq } : null).toEqual(
-        resolveForkAnchor(convo, message),
-      );
+      expect(again.get(message)).toBe(anchors.get(message));
     }
+    expect(anchors.get(convo[2])).toBe(anchors.get(convo[3]));
+    expect(anchors.get({ ...convo[2] })).toBeUndefined();
   });
 
   it("首条 user 之前的行没有锚点", () => {

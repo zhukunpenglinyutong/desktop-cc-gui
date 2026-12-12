@@ -56,55 +56,15 @@ import {
   searchHighlightSupported,
 } from "./timeline-search";
 
-/**
- * 分叉点解算：以「该轮的用户消息」为定位键。
- *
- * 为什么不用被点击消息自身的文本：一条 assistant 记录在 `fold_rows` 里会被
- * `claude_flush_text` 拆成多行（遇 thinking / tool_use 先把累积文本单独
- * flush），前端存的那一段与后端那一行**不保证全等**。而用户轮没有这些块，
- * 一条 `user` 记录严格对应一行、文本全等（design §3.3）。
- *
- * 返回 `text` 必须是 store 里的**原始** `message.text`：后端拿它去比对转录本
- * 里的用户文本，显示层 strip 过的文本会对不上。
- *
- * 找不到前置用户消息（列表被裁剪到该轮之后）时返回 null——调用方据此不显示
- * 分叉入口，绝不猜一个位置出来。
- */
-export function resolveForkAnchor(
-  neighbors: readonly Message[],
-  message: Message,
-): { text: string; seq: number } | null {
-  const end = neighbors.indexOf(message);
-  // 用户行**包含它自己**：点用户提问这一轮，分叉点就该是"这一轮结束"，也就是
-  // 分支要**包含**用户点的那一轮（点「请教一个数学题」→ 分支里有这一轮 +
-  // 之前全部）。若从 `from - 1` 起扫，点用户气泡会退到上一轮结束，把用户刚点
-  // 的那一轮排除掉——与点同一轮的助手回复给出不同结果，是错的。
-  // `indexOf` 未命中（含"这条消息不在 neighbors 里"）时从 length 起扫：第一轮取到的
-  // 就是 `neighbors[length] === undefined`，立刻被下面的 `!row` 收口成 null。所以未命中
-  // **不会**退化成"从末尾分叉"，空列表与不在集合里都安全返回 null。
-  const from = end >= 0 ? end : neighbors.length;
-  for (let i = from; i >= 0; i -= 1) {
-    const row = neighbors[i];
-    if (!row) break;
-    // 卡片行（授权 / 问答 / 计划）不是对话轮次，跳过。
-    if (row.role !== "user") continue;
-    // 纯图片轮**照样算定位成功**，只是文本为空：锚点是拿文本摘要去转录本里比对的，
-    // 空文本没有可用的摘要（所有纯图片轮共享同一个 `""` 摘要，无法区分），所以这种
-    // 情况由调用方置灰并说明原因，而**不是**返回 null。返回 null 会让入口直接消失，
-    // 用户分不清"这条消息不支持"还是"功能坏了/记错了位置"。
-    return { text: row.text, seq: row.seq };
-  }
-  return null;
-}
-
 /** 一条消息的分叉锚点：该轮用户消息的原始文本、seq，以及**从尾部数**的同文本序号。 */
 export type ForkAnchorTarget = { text: string; seq: number; tail: number };
 
 /**
  * 一次性算出**每条消息**的锚点（用户行取自己，之后的行取最近的前一条用户行）。
  *
- * 为什么不再逐行调 `resolveForkAnchor`：那样每行都要对自己的 `neighbors` 做一次
- * `indexOf`，长列表里是 O(n²)。改成在这里一趟算完（O(n)），每行只拿自己那一份。
+ * 分叉按转录本里的用户原文定位。助手回答可能被工具或思考切成多段，气泡也可能
+ * 隐去用户的智能体指令，所以直接使用用户行的 message.text。只有图片的提问保留
+ * 空文本锚点，供 UI 置灰。若历史从半轮开始，第一条用户行之前的消息没有锚点。
  *
  * ⚠️ **锚点对象必须跨 render 复用**：`forkAnchor` 是行组件（`memo` 默认浅比较）的
  * prop，如果每次算 map 都新建 `{text, seq}` 字面量，那么引用每轮都变——行级 `memo`

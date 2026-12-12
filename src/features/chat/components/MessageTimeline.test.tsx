@@ -611,7 +611,7 @@ describe("fork entry through the real row build", () => {
 
     await act(async () => fork.click());
     // 点用户提问这一轮 = 从「这一轮结束」分叉，锚点就是这条用户消息的原文
-    // （resolveForkAnchor 的契约：用户行包含它自己）。
+    // （resolveForkAnchors 的契约：用户行包含它自己）。
     expect(forkSession).toHaveBeenCalledTimes(1);
     expect(forkSession).toHaveBeenCalledWith("claude", "s-1", "/ws", {
       userTextSha256: sha256Hex("你好，你是谁"),

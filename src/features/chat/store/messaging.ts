@@ -12,8 +12,7 @@ import {
   EMPTY_SESSION,
   applyStreamParts,
   drainPending,
-  moveRetryingFlag,
-  moveStreamingFlag,
+  moveSessionFlag,
   patchSession,
   resolveLaunchModel,
   resolveSessionEffort,
@@ -22,8 +21,7 @@ import {
   rememberSettledRun,
   runRouting,
   settledRuns,
-  setRetryingFlag,
-  setStreamingFlag,
+  setSessionFlag,
   settleLiveRows,
   untrackRun,
 } from "./stream";
@@ -312,7 +310,7 @@ export function createMessagingActions(
     // Optimistic user message, right away: the hooks below can take up to
     // their timeout, and the turn must be visible (and stoppable) meanwhile.
     set((s) => ({
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, true),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, true),
     }));
     appendCommittedRows(
       set,
@@ -579,8 +577,8 @@ export function createMessagingActions(
             drafts,
             ...attachments,
             pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, key, newKey),
-            streamingByKey: moveStreamingFlag(s.streamingByKey, key, newKey),
-            retryingByKey: moveRetryingFlag(s.retryingByKey, key, newKey),
+            streamingByKey: moveSessionFlag(s.streamingByKey, key, newKey),
+            retryingByKey: moveSessionFlag(s.retryingByKey, key, newKey),
           };
         });
         persistTabs(get().openTabs, get().active);
@@ -669,7 +667,7 @@ export function createMessagingActions(
         void ipc.computerUseSetActive?.(false)?.catch(() => {});
       }
       set((s) => ({
-        streamingByKey: setStreamingFlag(s.streamingByKey, failedKey, false),
+        streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false),
       }));
       patchSession(set, failedKey, {
         error: String(error),
@@ -759,8 +757,8 @@ export function createMessagingActions(
             retry: null,
           },
         },
-        streamingByKey: setStreamingFlag(s.streamingByKey, key, false),
-        retryingByKey: setRetryingFlag(s.retryingByKey, key, false),
+        streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+        retryingByKey: setSessionFlag(s.retryingByKey, key, false),
       };
     });
   }

@@ -23,6 +23,9 @@ pnpm bench:reveal
 | 流式 Markdown 复用 | 复用已提交的前文时，渲染结果、块间换行和展示游标偏移与整篇解析一致。插件获得完整文档 | [全文对照](../tests/cached-highlight.test.ts) 覆盖跨段引用、脚注、表格、围栏、缩进、换行分包和编辑回退。[组件回归](../src/features/chat/components/Markdown.test.tsx) 检查解析输入、DOM 节点、选区、复制和插件切换 |
 | 时间线增量更新 | 正文和思考交错时与完整重建结果一致。未变的工具组保留引用，之前的快照可继续读取。搜索读取最新内容，分叉仍指向原提问 | [行结构对照](../src/features/chat/components/timeline-rows.test.ts) 覆盖两种通道顺序、占位符转正文、历史中间编辑、模型变化和翻页。[组件回归](../src/features/chat/components/MessageTimeline.test.tsx) 覆盖虚拟列表行键、搜索和重复提问的分叉 |
 | 滚动跟随 | 上滚阅读时不被拉回。下滚到底后，即使离屏的回复重新挂载时变高也能继续跟随。较新的上滚手势优先 | [滚动时序](../src/features/chat/components/use-scroll-follow.test.ts) 覆盖滚轮事件发生在原生滚动之前和之后，以及相反方向的连续手势 |
+| 编辑差异 | 行数统计、限行预览和全文展开的增删数及行号一致。共享参数对象不能串用文件路径 | [差异对照](../src/features/chat/components/edit-line-stats.test.ts) 以独立的分行算法对照 500 组编辑、300 组补丁输入。[展开与复制](../src/features/chat/components/ProcessDisclosure.test.tsx) 覆盖前导空行、跨路径复用和原文复制 |
+| 分叉定位 | 一轮内各行都指向该轮用户原文，按后续同文本用户行数消歧。未加载该轮提问时没有锚点 | [分叉回归](../src/features/chat/components/resolve-fork-anchor.test.ts) 对照逐条反向搜索和后续计数，覆盖重复序号、图片轮、卡片和中文表情 |
+| 卡片重放 | 新卡片排在已收到的正文后面。重复卡片不切断进行中的正文和思考，不重复通知，没有待刷内容时不发布新状态 | [事件通知](../src/features/chat/store/engine-events.notifications.test.ts) 覆盖普通提问、工具确认、权限拒绝。[状态订阅](../src/features/chat/store/tool-batching.test.ts) 检查无变化时的引用与通知次数 |
 | 工具事件 | 开始调用时无需给历史序号建索引。结果按调用 ID 对应，乱序或重复序号保留原有补丁行为 | [工具批处理](../src/features/chat/store/tool-batching.test.ts) 覆盖反序结果、旧序号、无 ID 回退和历史读取次数 |
 | 会话隔离和终态 | 各会话的正文、思考和工具内容分别有序。普通迟到增量或重试不能复活已完成或出错的运行。显式恢复另有语义 | [双会话交错](../src/features/chat/store/tool-batching.test.ts) 生成分批边界及终态前后事件，检查路由和队列消费次数。历史修复 `009bc643d` |
 | 关闭会话 | 活跃任务不被淘汰。历史晚到、终态和临时键转正后重新核算预算。保留待发队列和可操作卡片。删除后不能通过旧的恢复事件重新挂接 | [真实状态仓库](../src/features/chat/store.test.ts)、[关闭预算](../src/features/chat/store/tabs.test.ts)、[重试生命周期](../src/features/chat/store/subagent-status.test.ts) 覆盖关闭重开、同批与跨批恢复、跨引擎同名会话、发送回执晚到及重试期间关闭 |
@@ -30,7 +33,7 @@ pnpm bench:reveal
 | 历史图片 | 共享在途缩略图读取，卸载时解除订阅。跨消息选择只允许最后一次有效点击打开预览 | [图片回归](../src/features/chat/components/MessageImages.test.tsx) 交错读取成功、失败、换图、关闭与快速重挂载 |
 | 启动模型 | 显式选择优先，其次是上次请求和引擎默认值。回报名称和历史模型名不影响下一次请求 | [#1554 回归](../src/features/chat/launch-model.test.ts) 包含无请求记录、只有一条历史模型名和用户主动选择带 `-code` 的名称 |
 | 持久化 | 相同会话 ID 在不同引擎下独立。乱序写入后，重开数据库仍读取时间戳最新的请求模型 | [数据库测试](../src-tauri/src/db.rs) 的 `session_model_survives_reopen_per_engine_and_session_in_any_write_order` 穷举三次写入的六种排列，含无记录的引擎 |
-| 分屏 | 在一致的页签快照下，非空格子只引用已打开的会话，同一会话至多占一格。空格可以重复 | [分屏同步](../src/features/chat/split/store.test.ts) 覆盖关闭活动页签、切换到空格、草稿转正、拖放及冷启动时暂未取得页签列表 |
+| 分屏 | 拖动途中切换落点不触发拖拽源额外提交。在一致的页签快照下，非空格子只引用已打开的会话，同一会话至多占一格。空格可以重复 | [分屏同步](../src/features/chat/split/store.test.ts) 覆盖关闭活动页签、切换到空格、草稿转正及冷启动。[拖动回放](../src/features/chat/split/SplitLayout.test.tsx) 检查落点高亮、实际分屏、焦点和源行提交次数 |
 | Markdown 高亮 | 缓存命中和淘汰不改变最终高亮与复制原文。纯文本代码块命中缓存后保留选区，组件扩展修改节点不能污染共享缓存 | [高亮对照](../tests/cached-highlight.test.ts) 使用独立的 rehype-highlight 参考结果。[长代码回归](../src/features/chat/components/Markdown.test.tsx) 覆盖未知语言、未闭合围栏、转义、复制、选区及插件卸载 |
 | 插件生命周期 | 卸载清理宿主管理的注册与样式，旧加载不得激活、覆盖或隔离新实例。旧实例不能重新订阅或替换新命令。同一管理窗口内同一插件的重试、开关和卸载按操作顺序写入 | [加载器](../src/features/plugins/runtime/loader.test.ts) 与 [插件管理](../src/features/plugins/manager/usePlugins.test.ts) 使用假插件、事件总线和可控异步返回。该队列不协调跨窗口和安装写入。浏览器已经开始执行的模块顶层代码无法撤回 |
 

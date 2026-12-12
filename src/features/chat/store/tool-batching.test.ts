@@ -5,7 +5,7 @@ import type { EngineEventPayload } from "@/lib/events";
 import type { Message } from "@/lib/ipc";
 import type { ChatStore } from "../store";
 import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-events";
-import { appendToolMessage, drainPending, EMPTY_SESSION, flushPendingStreams, runRouting } from "./stream";
+import { appendToolMessages, drainPending, EMPTY_SESSION, flushPendingStreams, runRouting } from "./stream";
 
 vi.mock("@/lib/ipc", () => ({ ipc: { rescanSessions: vi.fn(async () => {}) } }));
 
@@ -67,6 +67,19 @@ afterEach(() => {
 });
 
 describe("ordered tool batches", () => {
+  it("does not publish a replayed card when there are no pending deltas", () => {
+    const { store, deps, changed } = setup([{
+      role: "question", seq: 1, text: "继续吗？", ts: null,
+      question: { runId: "run-first", requestId: "q", questions: [], status: "pending" },
+    }]);
+    const before = store.getState();
+    handleEngineEvents([event("question", {
+      requestId: "q", input: { questions: [{ question: "继续吗？", options: [] }] },
+    })], deps);
+    expect(store.getState()).toBe(before);
+    expect(changed).not.toHaveBeenCalled();
+  });
+
   it("appends starts without indexing the settled history and scans ordered seqs once for patches", () => {
     let seqReads = 0;
     const history = Array.from({ length: 256 }, (_, i): Message => ({
@@ -160,9 +173,9 @@ describe("ordered tool batches", () => {
     const row: Message = { seq: 1, role: "tool", text: "Read", ts: null, args: {}, result: "ok" };
     const { store, deps, changed } = setup([row]);
     const before = store.getState();
-    appendToolMessage(deps.set, KEY, "Read", null, null, null, undefined, true, "ok");
-    appendToolMessage(deps.set, KEY, "Missing", null, null, null, {}, true);
-    appendToolMessage(deps.set, KEY, "Missing", null, null, null, undefined, true, "absent");
+    appendToolMessages(deps.set, KEY, [{ text: "Read", patch: true, result: "ok" }], null);
+    appendToolMessages(deps.set, KEY, [{ text: "Missing", patch: true, args: {} }], null);
+    appendToolMessages(deps.set, KEY, [{ text: "Missing", patch: true, result: "absent" }], null);
     expect(store.getState()).toBe(before);
     expect(changed).not.toHaveBeenCalled();
   });

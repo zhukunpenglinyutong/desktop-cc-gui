@@ -11,8 +11,7 @@ import {
 } from "./persistence";
 import {
   EMPTY_SESSION,
-  moveRetryingFlag,
-  moveStreamingFlag,
+  moveSessionFlag,
   resolveSessionEffort,
   resolveSessionModel,
   resolveSessionProvider,
@@ -607,7 +606,7 @@ export function createTabActions(
           drafts,
           ...attachments,
           pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, oldKey, newKey),
-          streamingByKey: moveStreamingFlag(s.streamingByKey, oldKey, newKey),
+          streamingByKey: moveSessionFlag(s.streamingByKey, oldKey, newKey),
           pendingRuntimeSwitch: {
             sourceEngine: active.engine,
             targetEngine: engine,
@@ -615,7 +614,7 @@ export function createTabActions(
             targetSessionId: null,
             workspacePath: active.workspacePath,
           },
-          retryingByKey: moveRetryingFlag(s.retryingByKey, oldKey, newKey),
+          retryingByKey: moveSessionFlag(s.retryingByKey, oldKey, newKey),
         };
       });
       if (retargets) {

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-events";
-import type { Message } from "@/lib/ipc";
+import { ipc, type Message } from "@/lib/ipc";
 import { selectActiveMonitorStatuses } from "../active-monitor";
 import type { ChatStore } from "./types";
 import { EMPTY_SESSION, runRouting } from "./stream";
@@ -255,41 +255,63 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyQuestion).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the text streamed before a replayed question frame", () => {
-    // The duplicate frame drains the buffered chunks to fold them in before
-    // the card; returning early on the duplicate must not throw them away.
-    const { state, deps } = createDeps(false);
-    const question = {
-      runId: "r-1",
-      sessionId: "s-1",
-      engine: "claude",
-      seq: 3,
-      kind: "question" as const,
+  it.each([
+    {
+      kind: "question" as const, role: "question",
       data: { requestId: "q-1", input: { questions: [{ question: "继续吗？", header: "确认", options: [] }] } },
-    };
-    handleEngineEvents(
-      [
-        question,
-        { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "delta", data: "still streaming" },
-        { ...question, seq: 5 },
-      ],
-      deps,
-    );
-    const texts = state.bySession[KEY].messages.map((m) => m.text);
-    expect(texts).toContain("still streaming");
-    expect(state.bySession[KEY].messages.filter((m) => m.role === "question")).toHaveLength(1);
+    },
+    {
+      kind: "question" as const, role: "question",
+      data: { requestId: "q-permission", permission: { toolName: "Read", input: { file_path: "a" } } },
+    },
+    {
+      kind: "permission_denied" as const, role: "grant",
+      data: { tool: "Read", path: "/etc/hosts", message: "" },
+    },
+  ])("settles text before a new $kind but keeps both channels live across replays (#%#)", ({ kind, role, data }) => {
+    const { state, deps } = createDeps(false);
+    const event = { runId: "r-1", sessionId: "s-1", engine: "claude" };
+    const card = (seq: number) => ({ ...event, seq, kind, data });
+    handleEngineEvents([
+      { ...event, seq: 3, kind: "delta", data: "before" }, card(4),
+      { ...event, seq: 5, kind: "delta", data: "still streaming" },
+      { ...event, seq: 6, kind: "thinking", data: "思" }, card(7),
+    ], deps);
+    const first = state.bySession[KEY].messages;
+    expect(first.slice(2)).toMatchObject([
+      { seq: 3, role: "assistant", text: "before", live: false },
+      { seq: 4, role },
+      { seq: 5, role: "assistant", text: "still streaming", live: true },
+      { seq: 6, role: "thinking", text: "思", live: true },
+    ]);
+    handleEngineEvents([card(8)], deps);
+    expect(state.bySession[KEY].messages).toBe(first);
+    handleEngineEvents([
+      { ...event, seq: 9, kind: "thinking", data: "考" },
+      { ...event, seq: 10, kind: "delta", data: " 🙂" }, card(11),
+    ], deps);
+    const next = state.bySession[KEY].messages;
+    expect(next.filter(m => m.role === role)).toHaveLength(1);
+    expect(next[3]).toBe(first[3]);
+    expect(next.slice(4)).toMatchObject([
+      { seq: 5, role: "assistant", text: "still streaming 🙂", live: true },
+      { seq: 6, role: "thinking", text: "思考", live: true },
+    ]);
+    expect(ipc.grantScope).toHaveBeenCalledTimes(role === "grant" ? 1 : 0);
+    expect(notifications.notifyQuestion).toHaveBeenCalledTimes(role === "question" ? 1 : 0);
   });
 
-  it("keeps the text streamed before a duplicate denial", () => {
-    const { state, deps } = createDeps(false);
-    const denied = (seq: number) =>
-      ({ runId: "r-1", sessionId: "s-1", engine: "claude", seq, kind: "permission_denied", data: { tool: "Read", path: "/etc/hosts", message: "" } }) as const;
-    handleEngineEvents(
-      [denied(3), { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "delta", data: "still streaming" }, denied(5)],
-      deps,
-    );
-    expect(state.bySession[KEY].messages.map((m) => m.text)).toContain("still streaming");
-    expect(state.bySession[KEY].messages.filter((m) => m.role === "grant")).toHaveLength(1);
+  it("creates an idle first denial without marking the grant as an evicted plan history", () => {
+    const { deps } = createDeps();
+    deps.set(() => ({ bySession: {}, streamingByKey: {} }));
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "claude", seq: 1,
+      kind: "permission_denied", data: { tool: "Read", path: "/outside" },
+    }], deps);
+    const session = deps.get().bySession[KEY];
+    expect(session.historyEvicted).toBeUndefined();
+    expect(session.streaming).toBe(false);
+    expect(session.messages).toMatchObject([{ seq: 1, role: "grant", path: "/outside" }]);
   });
 
   it("triggers notifyPermissionRequest on a pending grant card", () => {
