@@ -149,13 +149,12 @@ export function normalizeEngineEvent(
 
     // A mutating tool call may report its path in the call args, while OMP's
     // edit tool reports the authoritative path(s) in result.details.path or
-    // result.details.perFileResults[]. Failed tool results (isError/is_error)
+    // result.details.perFileResults[]. Failed tool results (see resultFailed)
     // never emit `file-changed` — they fall through to `tool-finished`.
     if (Object.hasOwn(MUTATING_TOOLS, toolName) && data.hasResult) {
       const pending =
         data.toolCallId !== null ? takePendingFileChange(event.runId, data.toolCallId) : null;
-      const resultRecord = asRecord(data.result);
-      const failed = resultRecord?.isError === true || resultRecord?.is_error === true;
+      const failed = resultFailed(data.result);
       if (!failed) {
         const perFile = resultPerFileChanges(data.result, context.workspacePath);
         if (perFile !== null) {
@@ -361,6 +360,17 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null
     ? (value as Record<string, unknown>)
     : null;
+}
+
+/** A settled tool result that reports failure. The flag sits at the top level
+ *  for the line protocol (pi/omp fold it into `result`) and inside `details`
+ *  for OMP's ACP rawOutput (`{ content, details: { isError, error } }`). */
+function resultFailed(result: unknown): boolean {
+  const record = asRecord(result);
+  if (!record) return false;
+  if (record.isError === true || record.is_error === true) return true;
+  const details = asRecord(record.details);
+  return details?.isError === true || details?.is_error === true;
 }
 
 /** 非文件路径的 URI 协议前缀（如 OMP 的 `proc://`、`xd://`、`agent://`）。

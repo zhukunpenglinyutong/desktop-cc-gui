@@ -628,15 +628,12 @@ fn handle_session_update(
             tool_name,
             output,
             error,
+            failed,
         } => {
             let name = tool_name
                 .or_else(|| view.tool_names.get(&tool_id).cloned())
                 .unwrap_or_else(|| "tool".to_string());
-            let result = match (output, error) {
-                (Some(output), _) => output,
-                (None, Some(error)) => json!({ "text": error, "isError": true }),
-                (None, None) => Value::Null,
-            };
+            let result = super::qoder_session::tool_completed_result(output, error, failed);
             core.dispatch_event(state, super::tool_result_patch(name, Some(&result)));
         }
         super::qoder_session::QoderSessionUpdate::Ignore => {}
@@ -1188,5 +1185,81 @@ mod tests {
         );
         assert!(usage_update(&json!({"update": {"sessionUpdate": "agent_message_chunk"}})).is_none());
         assert!(prompt_usage(&json!({})).is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_tool_completion_keeps_the_failure_flag_on_raw_output() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+
+        // 1. failed 带 rawOutput（含 details.isError）。
+        handle_session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "sessionId": "s-acp",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-1",
+                    "name": "edit",
+                    "status": "failed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "Validation failed" } }],
+                    "rawOutput": {
+                        "content": [{ "type": "text", "text": "Validation failed" }],
+                        "details": { "isError": true, "error": "Validation failed" }
+                    }
+                }
+            }),
+        );
+        // 2. 仅 status=failed（无文本、无 rawOutput）。
+        handle_session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "sessionId": "s-acp",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-2",
+                    "name": "edit",
+                    "status": "failed"
+                }
+            }),
+        );
+        // 3. 成功对照：正常完成不打失败标记。
+        handle_session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "sessionId": "s-acp",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-ok",
+                    "name": "edit",
+                    "status": "completed",
+                    "rawOutput": { "details": { "path": "ok.md" } }
+                }
+            }),
+        );
+        core.sink.flush();
+
+        let results: Vec<Value> = emitter
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).expect("event json"))
+            .filter(|event| event["kind"] == "message" && event["data"].get("result").is_some())
+            .map(|event| event["data"]["result"].clone())
+            .collect();
+        assert_eq!(results.len(), 3, "expected 3 tool result events: {results:?}");
+        assert_eq!(results[0]["isError"], json!(true));
+        assert_eq!(results[0]["details"]["isError"], json!(true));
+        assert_eq!(results[1], json!({ "isError": true }));
+        assert!(results[2].get("isError").is_none());
+        assert_eq!(results[2]["details"]["path"], json!("ok.md"));
     }
 }

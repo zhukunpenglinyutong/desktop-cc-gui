@@ -322,6 +322,93 @@ describe("normalizeEngineEvent file-change preview", () => {
     expect(settled).toMatchObject({ kind: "tool-finished", toolName: "edit" });
   });
 
+  it("does not emit file-changed when an OMP ACP result marks failure only in details", () => {
+    expect(
+      normalizeEngineEvent(
+        toolMessage({
+          text: "edit",
+          args: {
+            input:
+              '[manifest.json#17E3]\nPUT 4:\n+  "version": "0.3.0",\n[src/00-utils.js#E154]\nPUT 8:\n+const PLUGIN_VERSION = "0.3.0";\n',
+          },
+          toolCallId: "call-acp-failed",
+        }),
+        context,
+      ),
+    ).toBeNull();
+
+    const settled = normalizeEngineEvent(
+      toolMessage({
+        text: "edit",
+        result: {
+          content: [{ type: "text", text: 'Validation failed for tool "edit"' }],
+          details: { isError: true, error: 'Validation failed for tool "edit"' },
+        },
+        toolCallId: "call-acp-failed",
+      }),
+      context,
+    );
+    expect(settled).toMatchObject({ kind: "tool-finished", toolName: "edit" });
+  });
+
+  it("does not emit file-changed for ACP bare-failed or wrapped non-object results, while normal edits still emit", () => {
+    for (const [id, result] of [
+      ["call-acp-bare-fail", { isError: true }],
+      ["call-acp-str-fail", { isError: true, output: "disk full" }],
+      [
+        "call-acp-arr-fail",
+        {
+          isError: true,
+          text: "boom",
+          output: [{ type: "content", content: { type: "text", text: "boom" } }],
+        },
+      ],
+    ] as const) {
+      expect(
+        normalizeEngineEvent(
+          toolMessage({
+            text: "edit",
+            args: { path: "a.md" },
+            toolCallId: id,
+          }),
+          context,
+        ),
+      ).toBeNull();
+      const settled = normalizeEngineEvent(
+        toolMessage({ text: "edit", result, toolCallId: id }),
+        context,
+      );
+      expect(settled).toMatchObject({ kind: "tool-finished", toolName: "edit" });
+    }
+
+    // 成功对照：正常编辑（对象 / 字符串 / null / isError: false）仍正确发出 file-changed。
+    for (const [id, result, expectedPreview] of [
+      ["call-acp-ok-obj", { isError: false, details: { path: "a.md", diff: "-old\n+new" } }, "-old\n+new"],
+      ["call-acp-ok-str", "ok", undefined],
+      ["call-acp-ok-null", null, undefined],
+    ] as const) {
+      expect(
+        normalizeEngineEvent(
+          toolMessage({
+            text: "edit",
+            args: { path: "a.md" },
+            toolCallId: id,
+          }),
+          context,
+        ),
+      ).toBeNull();
+      const settled = normalizeEngineEvent(
+        toolMessage({ text: "edit", result, toolCallId: id }),
+        context,
+      );
+      expect(settled).toMatchObject({
+        kind: "file-changed",
+        path: "a.md",
+        ...(expectedPreview ? { preview: expectedPreview } : {}),
+      });
+    }
+  });
+
   it("ignores non-file URI targets like proc://, xd://, agent:// without leaking content", () => {
     for (const target of ["proc://999/stdin", "xd://tool/run", "agent://worker-1"]) {
       const id = `call-uri-${target}`;

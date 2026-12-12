@@ -269,6 +269,7 @@ pub(crate) enum QoderSessionUpdate {
         tool_name: Option<String>,
         output: Option<Value>,
         error: Option<String>,
+        failed: bool,
     },
     Ignore,
 }
@@ -403,12 +404,13 @@ pub(crate) fn map_session_update(update: &Value) -> QoderSessionUpdate {
             // Replay compresses a tool into one status=completed tool_call
             // snapshot; accepting only pending would drop the block whole.
             if status == "completed" || status == "failed" {
+                let failed = status == "failed";
                 let output = update
                     .get("rawOutput")
                     .cloned()
                     .or_else(|| update.get("output").cloned())
                     .or_else(|| update.get("content").cloned());
-                let error = (status == "failed")
+                let error = failed
                     .then(|| extract_tool_content_text(update).trim().to_string())
                     .filter(|value| !value.is_empty());
                 return QoderSessionUpdate::ToolCompleted {
@@ -416,6 +418,7 @@ pub(crate) fn map_session_update(update: &Value) -> QoderSessionUpdate {
                     tool_name: Some(tool_name),
                     output,
                     error,
+                    failed,
                 };
             }
             if status != "pending" && status != "in_progress" {
@@ -435,12 +438,13 @@ pub(crate) fn map_session_update(update: &Value) -> QoderSessionUpdate {
             let Some(tool_id) = extract_tool_call_id(update) else {
                 return QoderSessionUpdate::Ignore;
             };
+            let failed = status == "failed";
             let output = update
                 .get("rawOutput")
                 .cloned()
                 .or_else(|| update.get("output").cloned())
                 .or_else(|| update.get("content").cloned());
-            let error = (status == "failed")
+            let error = failed
                 .then(|| extract_tool_content_text(update).trim().to_string())
                 .filter(|value| !value.is_empty());
             QoderSessionUpdate::ToolCompleted {
@@ -448,6 +452,7 @@ pub(crate) fn map_session_update(update: &Value) -> QoderSessionUpdate {
                 tool_name: extract_tool_name(update),
                 output,
                 error,
+                failed,
             }
         }
         // plan / available_commands_update / config_option_update /
@@ -459,6 +464,45 @@ pub(crate) fn map_session_update(update: &Value) -> QoderSessionUpdate {
 pub(crate) fn session_update_from_notification(params: &Value) -> QoderSessionUpdate {
     let update = params.get("update").unwrap_or(params);
     map_session_update(update)
+}
+
+/// `tool_call` / `tool_call_update` 落定的结果值。明确失败时顶层必须带
+/// `isError: true`（强制覆盖对象内已有的 `isError: false`，非对象与 `null`
+/// 也包裹为对象并保留原始输出），避免前端把失败调用参数里的路径误报成
+/// `file-changed`；成功调用原样透传输出。omp / grok / minimax / qoder 共用。
+pub(crate) fn tool_completed_result(
+    output: Option<Value>,
+    error: Option<String>,
+    failed: bool,
+) -> Value {
+    let failed = failed || error.is_some();
+    if !failed {
+        return output.unwrap_or(Value::Null);
+    }
+    match output {
+        Some(Value::Object(mut fields)) => {
+            fields.insert("isError".to_string(), Value::Bool(true));
+            Value::Object(fields)
+        }
+        Some(Value::Null) | None => match error {
+            Some(text) => json!({ "text": text, "isError": true }),
+            None => json!({ "isError": true }),
+        },
+        Some(other) => {
+            let mut fields = serde_json::Map::new();
+            fields.insert("isError".to_string(), Value::Bool(true));
+            if let Some(text) = error {
+                let same_as_output = other
+                    .as_str()
+                    .is_some_and(|raw| raw.trim() == text.as_str());
+                if !same_as_output {
+                    fields.insert("text".to_string(), Value::String(text));
+                }
+            }
+            fields.insert("output".to_string(), other);
+            Value::Object(fields)
+        }
+    }
 }
 
 // ==================== agent-initiated requests ====================
@@ -1410,15 +1454,12 @@ fn handle_session_update(
             tool_name,
             output,
             error,
+            failed,
         } => {
             let name = tool_name
                 .or_else(|| view.tool_names.get(&tool_id).cloned())
                 .unwrap_or_else(|| "tool".to_string());
-            let result = match (output, error) {
-                (Some(output), _) => output,
-                (None, Some(error)) => json!({ "text": error, "isError": true }),
-                (None, None) => Value::Null,
-            };
+            let result = tool_completed_result(output, error, failed);
             core.dispatch_event(
                 state,
                 super::tool_result_patch_with_id(name, Some(&result), Some(&tool_id)),
@@ -1642,6 +1683,7 @@ mod tests {
                 tool_name: Some("read".to_string()),
                 output: Some(json!("ok")),
                 error: None,
+                failed: false,
             }
         );
         let failed = json!({"sessionUpdate":"tool_call_update","toolCallId":"call-2","status":"failed","content":[{"type":"content","content":{"type":"text","text":"boom"}}]});
@@ -1652,6 +1694,31 @@ mod tests {
                 tool_name: None,
                 output: Some(json!([{"type":"content","content":{"type":"text","text":"boom"}}])),
                 error: Some("boom".to_string()),
+                failed: true,
+            }
+        );
+        // 仅带 status=failed 且无错误文本时，tool_call 与 tool_call_update 都必须保留 failed=true。
+        let bare_update_fail =
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"call-2b","status":"failed"});
+        assert_eq!(
+            map_session_update(&bare_update_fail),
+            QoderSessionUpdate::ToolCompleted {
+                tool_id: "call-2b".to_string(),
+                tool_name: None,
+                output: None,
+                error: None,
+                failed: true,
+            }
+        );
+        let bare_call_fail = json!({"sessionUpdate":"tool_call","toolCallId":"call-2c","name":"edit","status":"failed","rawInput":{"path":"a.md"}});
+        assert_eq!(
+            map_session_update(&bare_call_fail),
+            QoderSessionUpdate::ToolCompleted {
+                tool_id: "call-2c".to_string(),
+                tool_name: Some("edit".to_string()),
+                output: None,
+                error: None,
+                failed: true,
             }
         );
         // Concrete tool ids win over the human title: `_meta.<vendor>.toolName`
@@ -2251,5 +2318,66 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn tool_completed_result_keeps_the_failure_flag_on_raw_output() {
+        // 1. 仅 status=failed、无 output 与错误文本 → 顶层仍有 isError: true
+        assert_eq!(
+            tool_completed_result(None, None, true),
+            json!({ "isError": true })
+        );
+        // 2. output 为 null 且失败（有/无错误文本）→ 包裹为对象并保留错误文本
+        assert_eq!(
+            tool_completed_result(Some(Value::Null), None, true),
+            json!({ "isError": true })
+        );
+        assert_eq!(
+            tool_completed_result(Some(Value::Null), Some("boom".to_string()), true),
+            json!({ "text": "boom", "isError": true })
+        );
+        // 3. output 为对象且失败：补顶层 isError 并保留 details；已有 isError: false 必须被覆盖
+        let raw = json!({
+            "content": [{ "type": "text", "text": "boom" }],
+            "details": { "isError": true, "error": "boom" }
+        });
+        let settled = tool_completed_result(Some(raw.clone()), Some("boom".to_string()), true);
+        assert_eq!(settled["isError"], json!(true));
+        assert_eq!(settled["details"], raw["details"]);
+
+        let false_flag = json!({ "isError": false, "details": { "path": "a.md" } });
+        let overridden = tool_completed_result(Some(false_flag), None, true);
+        assert_eq!(overridden["isError"], json!(true));
+        assert_eq!(overridden["details"], json!({ "path": "a.md" }));
+
+        // 4. output 为字符串 / content 数组且失败 → 顶层 isError: true 且保留原始输出
+        let str_fail = tool_completed_result(
+            Some(json!("disk full")),
+            Some("disk full".to_string()),
+            true,
+        );
+        assert_eq!(str_fail, json!({ "isError": true, "output": "disk full" }));
+
+        let blocks = json!([{ "type": "content", "content": { "type": "text", "text": "boom" } }]);
+        let arr_fail = tool_completed_result(Some(blocks.clone()), Some("boom".to_string()), true);
+        assert_eq!(arr_fail["isError"], json!(true));
+        assert_eq!(arr_fail["text"], json!("boom"));
+        assert_eq!(arr_fail["output"], blocks);
+
+        // 5. 成功对照：对象、字符串、数组、null 均原样透传，不打失败标记
+        let ok_obj = json!({ "isError": false, "details": { "path": "a.md", "diff": "-a\n+b" } });
+        assert_eq!(
+            tool_completed_result(Some(ok_obj.clone()), None, false),
+            ok_obj
+        );
+        assert_eq!(
+            tool_completed_result(Some(json!("ok")), None, false),
+            json!("ok")
+        );
+        assert_eq!(
+            tool_completed_result(Some(blocks.clone()), None, false),
+            blocks
+        );
+        assert_eq!(tool_completed_result(None, None, false), Value::Null);
     }
 }
