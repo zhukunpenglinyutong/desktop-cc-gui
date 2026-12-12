@@ -58,6 +58,7 @@ export const ko: Messages = {
     "forkFailed": "대화 분기에 실패했습니다: {{reason}}",
     "forkUnavailableRemote": "원격(WSL) 세션은 아직 대화 분기를 지원하지 않습니다",
     "forkUnavailableEngine": "현재 엔진은 아직 대화 분기를 지원하지 않습니다",
+    "forkUnavailableCompressed": "이 세션은 zstd 압축 형식(.jsonl.zst)으로 저장되어 아직 대화 분기를 지원하지 않습니다",
     "forkUnavailableImageOnly": "이 턴에는 이미지만 있고 텍스트가 없어 대화 분기를 지원하지 않습니다",
     "forkDegraded": "분기는 만들었지만 {{items}}을(를) 이어받지 못했습니다. 첫 턴은 엔진 기본값으로 실행됩니다.",
     "forkDegradedItem": { "model": "모델", "effort": "추론 강도", "provider": "제공자" },

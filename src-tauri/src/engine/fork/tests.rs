@@ -1906,6 +1906,55 @@ fn codex_branch_path_uses_local_time_and_falls_back_to_the_source_dir() {
     );
 }
 
+/// Codex 的压缩转录本（`.jsonl.zst`）还不在分叉链路里：定位切点、复制前缀都按
+/// 明文写，直接做只会生成一个读出 0 条消息的分支（报者实测：不传锚点时"成功"
+/// 返回，落盘的 `.jsonl` 里还是压缩字节）。必须在**写任何文件之前**拒绝。
+#[test]
+fn forking_a_compressed_codex_rollout_is_refused_before_writing() {
+    let dir = std::env::temp_dir().join(format!("ccgui-fork-zst-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+    let src_id = "22222222-2222-4222-8222-222222222222";
+    let src_path = dir.join(format!("rollout-2026-12-12T00-00-00-{src_id}.jsonl.zst"));
+    let body = [
+        serde_json::json!({"type":"session_meta","payload":{"id":src_id,"cwd":dir.to_string_lossy()}})
+            .to_string(),
+        serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"压缩会话里的提问"}]}})
+        .to_string(),
+    ]
+    .join("\n");
+    std::fs::write(&src_path, zstd::stream::encode_all(body.as_bytes(), 0).unwrap()).unwrap();
+    db.0.lock()
+        .execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path,
+                 file_size, file_mtime_ms, title, preview, message_count)
+             VALUES('codex', ?1, ?2, ?3, 0, 0, '压缩会话里的提问', '', 1)",
+            rusqlite::params![src_id, dir.to_string_lossy(), src_path.to_string_lossy()],
+        )
+        .unwrap();
+
+    // 不传锚点 = 从末尾分叉，正是报者拿到"成功但分支不可用"的那条路径。
+    let error = fork_session_blocking(&db, "codex", src_id, None).unwrap_err();
+    assert_eq!(error, "CCGUI_FORK_COMPRESSED_SOURCE");
+
+    // 拒绝发生在落盘与登记之前：没有多出分支文件，也没有多出 sessions 行。
+    let rows: i64 = db
+        .0
+        .lock()
+        .query_row("SELECT COUNT(*) FROM sessions WHERE engine='codex'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1, "no branch row may be registered");
+    let files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("rollout-"))
+        .collect();
+    assert_eq!(files.len(), 1, "no branch file may be written: {files:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 同一来源并发分叉：编号是「读标题快照 → 写文件 → 登记」三步，不串行就会读到
 /// 同一份快照、拿到同一个 `#N`。桌面端与局域网网页端驱动的是同一个进程，所以
 /// 由 `fork_session_blocking` 在进程内逐个执行。

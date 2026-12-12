@@ -55,6 +55,32 @@ describe("fork availability", () => {
     expect(forkUnavailableReason({ ...base, engine: "" })).toBe("engine");
   });
 
+  it("reports a compressed codex rollout and outranks per-turn blockers", () => {
+    // Codex 把转录本存成 `.jsonl.zst`：后端在写文件前就拒绝（分叉链路只认明文），
+    // 入口在这里同样置灰。它属于会话级阻塞——比"这一轮只有图片/还在跑"更根本。
+    expect(
+      forkUnavailableReason({ ...base, engine: "codex", compressedRollout: true }),
+    ).toBe("compressed");
+    expect(
+      forkUnavailableReason({
+        ...base,
+        engine: "codex",
+        compressedRollout: true,
+        imageOnly: true,
+        live: true,
+      }),
+    ).toBe("compressed");
+    // 远程与引擎不支持仍排在它前面：那些情况根本走不到压缩格式这一步。
+    expect(
+      forkUnavailableReason({ ...base, engine: "codex", compressedRollout: true, remote: true }),
+    ).toBe("remote");
+    expect(
+      forkUnavailableReason({ ...base, engine: "kimi", compressedRollout: true }),
+    ).toBe("engine");
+    // 明文会话不受影响。
+    expect(forkUnavailableReason({ ...base, engine: "codex", compressedRollout: false })).toBeNull();
+  });
+
   it("reports an image-only turn, after the session-level blockers", () => {
     // 纯图片轮：定位得到但没有文本摘要可当锚点。它比"这一轮还在跑"更持久、也更
     // 贴近用户刚点的那条消息，所以排在会话级阻塞之后、进行态之前。

@@ -665,6 +665,31 @@ describe("fork entry through the real row build", () => {
     expect(forkSession).not.toHaveBeenCalled();
   });
 
+  it("greys the entry for a compressed codex rollout and explains why", async () => {
+    const forkSession = spyOnFork();
+    // Codex 把转录本存成 `.jsonl.zst` 时后端在写文件前拒绝（只认明文）：入口
+    // 在这里就置灰并说明，免得用户点出一个读不出任何消息的分支（#1611）。
+    useChatStore.setState({
+      active: { engine: "codex", sessionId: "s-1", workspacePath: "/ws" },
+      sessions: [
+        {
+          engine: "codex",
+          sessionId: "s-1",
+          workspacePath: "/ws",
+          filePath: "/home/u/.codex/sessions/2026/12/12/rollout-x.jsonl.zst",
+        } as never,
+      ],
+    });
+    await renderTimeline();
+
+    const fork = replyForkButton();
+    expect(fork.getAttribute("aria-disabled")).toBe("true");
+    expect(fork.disabled).toBe(false);
+    expect(fork.getAttribute("title")).toBe(i18n.t("chat.forkUnavailableCompressed"));
+    await act(async () => fork.click());
+    expect(forkSession).not.toHaveBeenCalled();
+  });
+
   it("marks the entry busy with the wait cursor while a fork is in flight", async () => {
     const forkSession = spyOnFork();
     useChatStore.setState({ forkingByKey: { "claude/s-1": true } });

@@ -17,7 +17,13 @@
 
 /** 分叉入口不可用的原因；`null` = 可用。可见性另算（见 MessageTimeline 的
  *  `ForkButton`）：能当锚点就有入口，不可用只置灰，不隐藏。 */
-export type ForkUnavailable = "remote" | "engine" | "image-only" | "live" | "busy";
+export type ForkUnavailable =
+  | "remote"
+  | "engine"
+  | "compressed"
+  | "image-only"
+  | "live"
+  | "busy";
 
 export const FORK_ENGINES: readonly string[] = ["claude", "codex", "dsh"];
 
@@ -38,6 +44,8 @@ export function forkUnavailableReason(input: {
   engine: string;
   /** 会话目录里的 `SessionMeta.remote`（插件会话源，如 WSL 发行版内的 CLI）。 */
   remote: boolean;
+  /** Codex 把转录本存成了 `.jsonl.zst`：后端的分叉链路只认明文，明确拒绝。 */
+  compressedRollout?: boolean;
   /** 这一轮只有图片、没有文字：定位得到，但没有文本摘要可当锚点。 */
   imageOnly?: boolean;
   /** 这一轮还在流式：分叉点还没定稿。 */
@@ -47,6 +55,7 @@ export function forkUnavailableReason(input: {
 }): ForkUnavailable | null {
   if (input.remote) return "remote";
   if (!engineSupportsFork(input.engine)) return "engine";
+  if (input.compressedRollout) return "compressed";
   if (input.imageOnly) return "image-only";
   if (input.pending) return "busy";
   if (input.live) return "live";

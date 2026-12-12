@@ -179,6 +179,7 @@ const TimelineRowView = memo(function TimelineRowView({
   searchTarget,
   forkAnchor,
   sessionRemote,
+  sessionCompressed,
   forkPending,
 }: {
   row: TimelineRow;
@@ -203,6 +204,8 @@ const TimelineRowView = memo(function TimelineRowView({
   forkAnchor: ForkAnchorTarget | null;
   /** 远程会话（不分叉）与该来源会话的分叉在飞标记，透传给消息行。 */
   sessionRemote: boolean;
+  /** Codex 把转录本存成了 `.jsonl.zst`：分叉链路还只认明文，入口置灰并说明。 */
+  sessionCompressed: boolean;
   forkPending: boolean;
 }) {
   // Plugin-defined row kinds (plan §4.2 #5) dispatch to the registered
@@ -249,6 +252,7 @@ const TimelineRowView = memo(function TimelineRowView({
       turnLive={turnLive}
       turnStartSeq={turnStartSeq}
       sessionRemote={sessionRemote}
+      sessionCompressed={sessionCompressed}
       forkPending={forkPending}
       // 一轮里的每个助手分段都解析到**同一个**锚点（`resolveForkAnchors` 按用户
       // 消息分发），把入口摊到每一段只是把同一个操作重复 N 次——真机反馈：一句话
@@ -449,9 +453,11 @@ function ForkButton({
       ? t("chat.forkUnavailableRemote")
       : unavailable === "engine"
         ? t("chat.forkUnavailableEngine")
-        : unavailable === "image-only"
-          ? t("chat.forkUnavailableImageOnly")
-          : null;
+        : unavailable === "compressed"
+          ? t("chat.forkUnavailableCompressed")
+          : unavailable === "image-only"
+            ? t("chat.forkUnavailableImageOnly")
+            : null;
   return (
     <button
       type="button"
@@ -629,6 +635,7 @@ export const MessageRow = memo(function MessageRow({
   turnLive = false,
   turnStartSeq = null,
   sessionRemote = false,
+  sessionCompressed = false,
   forkPending = false,
 }: {
   message: Message;
@@ -644,6 +651,8 @@ export const MessageRow = memo(function MessageRow({
   /** 会话目录里的远程标记（远程会话不分叉）；由时间线取一次往下传，避免每行
    *  各自订阅会话目录、在每个流式 flush 里重扫一遍。 */
   sessionRemote?: boolean;
+  /** 转录本是 Codex 的压缩格式（`.jsonl.zst`）：后端拒绝分叉，入口置灰。 */
+  sessionCompressed?: boolean;
   /** 这个来源会话有一次分叉在飞（防重入）；同样由时间线取一次。 */
   forkPending?: boolean;
 }) {
@@ -706,6 +715,7 @@ export const MessageRow = memo(function MessageRow({
     ? forkUnavailableReason({
         engine: scoped?.engine ?? "",
         remote: sessionRemote,
+        compressedRollout: sessionCompressed,
         imageOnly: !forkTarget.text.trim(),
         live: messageLive,
         pending: forkPending,
@@ -1012,6 +1022,19 @@ export const MessageTimeline = memo(function MessageTimeline({
     return s.sessions.some(
       (meta) =>
         meta.engine === engine && meta.sessionId === sessionId && meta.remote === true,
+    );
+  });
+  // Codex 的压缩转录本（`.jsonl.zst`）还不在分叉链路里：后端会拒绝，入口在这里
+  // 就先置灰并说明原因，用户不必点一次才发现（#1611）。
+  const sessionCompressed = useChatStore((s) => {
+    const engine = scoped?.engine;
+    const sessionId = scoped?.sessionId;
+    if (!engine || !sessionId) return false;
+    return s.sessions.some(
+      (meta) =>
+        meta.engine === engine &&
+        meta.sessionId === sessionId &&
+        meta.filePath?.endsWith(".jsonl.zst") === true,
     );
   });
   const activeSessionKey = scoped
@@ -1369,6 +1392,7 @@ export const MessageTimeline = memo(function MessageTimeline({
                       searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
                       forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
                       sessionRemote={sessionRemote}
+                      sessionCompressed={sessionCompressed}
                       forkPending={forkPending}
                     />
                   )}

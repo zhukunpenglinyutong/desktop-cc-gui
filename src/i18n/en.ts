@@ -237,6 +237,7 @@ export const en: Messages = {
      *  carries this as a `title` plus aria-disabled, so it stays reachable). */
     forkUnavailableRemote: "Remote (WSL) sessions cannot be forked yet",
     forkUnavailableEngine: "This engine cannot fork conversations yet",
+    forkUnavailableCompressed: "This session is stored compressed (.jsonl.zst), which cannot be forked yet",
     forkUnavailableImageOnly: "This turn has images but no text, so it cannot be forked yet",
     copied: "Copied",
     searchPlaceholder: "Search conversation",

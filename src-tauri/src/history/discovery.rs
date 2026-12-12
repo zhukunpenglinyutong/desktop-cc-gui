@@ -1399,7 +1399,7 @@ fn is_codex_subagent_head(head: &serde_json::Value) -> bool {
 }
 
 pub(super) fn is_codex_subagent_file(path: &Path) -> bool {
-    peek_head_json_lines(path, false, 8)
+    peek_head_json_lines(path, super::zstd_session_file("codex", path), 8)
         .iter()
         .any(is_codex_subagent_head)
 }
@@ -1438,7 +1438,7 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     };
     // Scan the first few head lines: newer pi-family files prepend a
     // `title` line before the `session` line.
-    for head in peek_head_json_lines(path, engine == "dsh", 8) {
+    for head in peek_head_json_lines(path, super::zstd_session_file(engine, path), 8) {
         if head.get("type").and_then(|v| v.as_str()) != Some(expected) {
             continue;
         }
@@ -1463,7 +1463,9 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     None
 }
 
-/// Codex rollout files (readdir only, no content reads).
+/// Codex rollout files (readdir only, no content reads). Names are
+/// `rollout-<ts>[-<id>].jsonl`, or `.jsonl.zst` when the CLI writes compressed
+/// rollouts — both are history rows (issue #1611).
 pub(super) fn codex_candidates() -> Vec<PathBuf> {
     // Beyond the active home, every v0.9 managed provider home keeps its
     // own sessions tree.
@@ -1484,8 +1486,12 @@ pub(super) fn codex_candidates() -> Vec<PathBuf> {
                     } else if path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+                        .map(|n| {
+                            n.starts_with("rollout-")
+                                && (n.ends_with(".jsonl") || n.ends_with(".jsonl.zst"))
+                        })
                         .unwrap_or(false)
+                        && !codex_compressed_shadowed_by_plain(&path)
                     {
                         out.push(path);
                     }
@@ -1494,6 +1500,22 @@ pub(super) fn codex_candidates() -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// 压缩副本在没有明文同名文件时才入历史（Codex 0.174 的读取规则：
+/// `codex-rs/rollout/src/compression.rs`，同一条 rollout 两份都在时以明文为准）。
+///
+/// 两份都收会让**同一段对话**在列表里翻新旧内容：压缩副本是压缩功能留下的旧
+/// 快照，只新增别的会话触发重扫时，这条会话的标题/首句会在「旧 → 新 → 旧」之间
+/// 来回跳（issue #1611 的后续报告）。
+fn codex_compressed_shadowed_by_plain(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".jsonl.zst") else {
+        return false;
+    };
+    path.with_file_name(format!("{stem}.jsonl")).exists()
 }
 
 pub(super) fn pi_family_candidates(home_dir_name: &str) -> Vec<PathBuf> {
@@ -2465,6 +2487,37 @@ mod tests {
             .collect();
         assert!(names.iter().any(|n| n.contains("new")));
         assert!(names.iter().any(|n| n.contains("old")));
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// 同一条 rollout 的明文与压缩副本同在时只收明文（Codex 0.174 的读取规则）：
+    /// 两条都收会让同一段对话在列表里翻新旧内容。
+    #[test]
+    fn codex_candidates_prefer_the_plain_rollout() {
+        let home = scratch_dir("codex-candidates-plain-wins");
+        let dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rollout-2026-12-12T00-00-00-both.jsonl"), "").unwrap();
+        std::fs::write(dir.join("rollout-2026-12-12T00-00-00-both.jsonl.zst"), "").unwrap();
+        std::fs::write(dir.join("rollout-2026-12-12T00-00-01-onlyzst.jsonl.zst"), "").unwrap();
+
+        let _guard = HomeGuard::set(&home);
+        let names: Vec<String> = codex_candidates()
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect();
+        assert!(names.contains(&"rollout-2026-12-12T00-00-00-both.jsonl".to_string()));
+        assert!(
+            !names.contains(&"rollout-2026-12-12T00-00-00-both.jsonl.zst".to_string()),
+            "a stale compressed copy must not shadow the plain rollout: {names:?}"
+        );
+        assert!(names.contains(&"rollout-2026-12-12T00-00-01-onlyzst.jsonl.zst".to_string()));
 
         std::fs::remove_dir_all(&home).ok();
     }

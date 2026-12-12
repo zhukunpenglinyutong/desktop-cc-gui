@@ -205,7 +205,7 @@ pub(crate) fn keep_count(
     // 就是这么错的（见 `fork/anchor.rs` 的 `fork_keep_count_codex`）。
     let user_lines = {
         let reader = crate::history::open_line_reader("dsh", path).ok()?;
-        crate::history::user_row_lines("dsh", reader, accepted_frames)
+        crate::history::user_row_lines("dsh", reader, accepted_frames).ok()?
     };
     let anchor_line = *user_lines.get(anchor_user_ordinal)?;
     // 哨兵 `usize::MAX` 只会在锚点序号超出可见 user 条数时取到，而 `anchor_turn` 的

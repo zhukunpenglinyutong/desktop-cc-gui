@@ -232,6 +232,7 @@ export const zh = {
      *  点击守卫，文案才 hover / focus 得到）。 */
     forkUnavailableRemote: "远程（WSL）会话暂不支持创建分支",
     forkUnavailableEngine: "当前引擎暂不支持创建分支",
+    forkUnavailableCompressed: "这条会话以 zstd 压缩格式保存（.jsonl.zst），暂不支持创建分支",
     forkUnavailableImageOnly: "这一轮只有图片、没有文字，暂不支持创建分支",
     copied: "已复制",
     searchPlaceholder: "搜索对话内容",
