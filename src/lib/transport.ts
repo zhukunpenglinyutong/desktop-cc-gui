@@ -1,5 +1,6 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
+import { decodeRemoteFrame, REMOTE_PROTOCOL } from "./remote-wire";
 
 /**
  * Transport layer: identical invoke/listen surface as the Tauri IPC API, but
@@ -60,6 +61,7 @@ class WebBridge {
   private retryMs = 1000;
   private versionValue: string | null = null;
   private versionWaiters: ((v: string | null) => void)[] = [];
+  private allowGzip = true;
 
   /** Connect if needed; resolves once the socket is open. */
   private ensure(): Promise<void> {
@@ -70,9 +72,13 @@ class WebBridge {
       return this.openGate!;
     }
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(
-      `${proto}://${location.host}/ws?token=${encodeURIComponent(webToken ?? "")}`,
-    );
+    const params = new URLSearchParams({ token: webToken ?? "" });
+    const offerGzip = this.allowGzip && typeof DecompressionStream === "function";
+    if (offerGzip) {
+      params.set("protocol", String(REMOTE_PROTOCOL));
+      params.set("encoding", "gzip");
+    }
+    const ws = new WebSocket(`${proto}://${location.host}/ws?${params}`);
     this.ws = ws;
     const { promise, resolve } = Promise.withResolvers<void>();
     this.openGate = promise;
@@ -85,10 +91,24 @@ class WebBridge {
     // frame type; until then they come back as bytes, and String(blob) is
     // "[object Blob]" — every response was being dropped on the floor.
     ws.binaryType = "arraybuffer";
-    ws.onmessage = (e) =>
-      this.onMessage(
-        typeof e.data === "string" ? e.data : new TextDecoder().decode(e.data as ArrayBuffer),
-      );
+    let received = Promise.resolve();
+    let gzip = false;
+    ws.onmessage = ({ data }) => {
+      received = received.then(async () => {
+        if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+        let text: string;
+        try {
+          text = typeof data === "string" ? data : await decodeRemoteFrame(data as ArrayBuffer, gzip);
+        } catch {
+          this.allowGzip = false;
+          ws.close();
+          return;
+        }
+        if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+        const negotiated = this.onMessage(text);
+        if (negotiated !== undefined) gzip = offerGzip && negotiated;
+      }).catch(() => {});
+    };
     ws.onclose = () => this.onClose(ws);
     ws.onerror = () => {
       // onclose follows and handles the retry.
@@ -96,10 +116,12 @@ class WebBridge {
     return promise;
   }
 
-  private onMessage(text: string) {
+  private onMessage(text: string): boolean | undefined {
     let msg: {
       type?: string;
       version?: string;
+      protocol?: number;
+      encoding?: string;
       id?: unknown;
       ok?: boolean;
       payload?: unknown;
@@ -114,7 +136,7 @@ class WebBridge {
     if (msg.type === "hello") {
       this.versionValue = typeof msg.version === "string" ? msg.version : null;
       for (const w of this.versionWaiters.splice(0)) w(this.versionValue);
-      return;
+      return msg.protocol === REMOTE_PROTOCOL && msg.encoding === "gzip";
     }
     if (msg.type === "response") {
       const id = Number(msg.id);
