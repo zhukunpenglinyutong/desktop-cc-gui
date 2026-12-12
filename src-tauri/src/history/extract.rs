@@ -1065,8 +1065,7 @@ fn minimax_usage(usage: Option<&Value>) -> Option<Value> {
 
 // ==================== OpenCode ====================
 
-/// Codex rollout lines: {timestamp, type, payload}. Messages are
-/// response_item payloads of type "message".
+/// Codex rollout lines: {timestamp, type, payload}.
 fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
     let line_type = type_str(value);
     let ts = ts_string(value, &["timestamp"]);
@@ -1075,9 +1074,10 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
             let Some(payload) = value.get("payload") else {
                 return Vec::new();
             };
+            let kind = type_str(payload);
             // Reasoning items persist the visible summary; encrypted
             // content is skipped.
-            if payload.get("type").and_then(Value::as_str) == Some("reasoning") {
+            if kind == "reasoning" {
                 let text = match payload.get("summary") {
                     Some(Value::Array(parts)) => text_of_parts(parts, false, "\n"),
                     _ => String::new(),
@@ -1088,7 +1088,29 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
                     vec![LineRow::new("thinking", text, ts)]
                 };
             }
-            if payload.get("type").and_then(Value::as_str) != Some("message") {
+            if matches!(kind, "function_call" | "custom_tool_call") {
+                let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let args = payload
+                    .get(if kind == "function_call" { "arguments" } else { "input" })
+                    .and_then(crate::engine::parse_tool_args_value);
+                return vec![LineRow {
+                    path: args.as_ref().and_then(crate::engine::tool_path_arg),
+                    args,
+                    tool_call_id: payload.get("call_id").and_then(Value::as_str).map(str::to_owned),
+                    ..LineRow::new("tool", name.to_owned(), ts)
+                }];
+            }
+            if matches!(kind, "function_call_output" | "custom_tool_call_output") {
+                let Some(call_id) = payload.get("call_id").and_then(Value::as_str) else {
+                    return Vec::new();
+                };
+                return vec![LineRow {
+                    tool_call_id: Some(call_id.to_owned()),
+                    result: payload.get("output").filter(|output| !output.is_null()).cloned(),
+                    ..LineRow::new("__tool_result__", String::new(), ts)
+                }];
+            }
+            if kind != "message" {
                 return Vec::new();
             }
             let role = payload
@@ -3369,6 +3391,36 @@ mod tests {
         });
         assert!(extract_codex_line(&encrypted, ImageMode::Collect).is_empty());
     }
+
+    #[test]
+    fn codex_history_restores_tool_calls_and_matches_results_by_call_id() {
+        let payloads = [
+            serde_json::json!({"type":"function_call", "name":"exec_command", "call_id":"first", "arguments":"{\"cmd\":\"one\"}"}),
+            serde_json::json!({"type":"function_call", "name":"exec_command", "call_id":"second", "arguments":"{\"cmd\":\"two\"}"}),
+            serde_json::json!({"type":"function_call_output", "call_id":"second", "output":{"text":"second output"}}),
+            serde_json::json!({"type":"function_call_output", "call_id":"first", "output":"first output"}),
+            serde_json::json!({"type":"custom_tool_call", "name":"apply_patch", "call_id":"patch", "input":"patch text"}),
+            serde_json::json!({"type":"custom_tool_call_output", "call_id":"patch", "output":"changed"}),
+        ];
+        let transcript = payloads
+            .into_iter()
+            .map(|payload| serde_json::json!({"type":"response_item", "payload":payload}).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let messages = collect_session(
+            std::io::Cursor::new(transcript.into_bytes()),
+            &extractor_for("codex", ImageMode::Collect),
+            &HashSet::new(),
+        ).messages;
+        assert_eq!(messages.len(), 3);
+        assert!(messages.iter().all(|message| message.role == "tool"));
+        assert_eq!(messages[0].args, Some(serde_json::json!({"cmd":"one"})));
+        assert_eq!(messages[0].result, Some(serde_json::json!("first output")));
+        assert_eq!(messages[1].result, Some(serde_json::json!({"text":"second output"})));
+        assert_eq!(messages[2].args, Some(serde_json::json!("patch text")));
+        assert_eq!(messages[2].result, Some(serde_json::json!("changed")));
+    }
+
     #[test]
     fn kimi_prompt_row_recovers_image_paths() {
         let prompt = crate::engine::images::kimi_prompt_with_images(
