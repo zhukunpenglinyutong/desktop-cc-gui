@@ -30,8 +30,7 @@ const browserClock: RevealClock = {
   clearTimeout: id => clearTimeout(id),
 };
 
-/** Upper bound on how long received text may stay hidden. Every burst is
- *  drained by this deadline, so the display never lags more than this. */
+/** Every appended prefix is due on the first frame at or after this age. */
 export const REVEAL_MAX_LAG_MS = 240;
 /** Shortest spread for one burst: below this the drain reads as a jump, not
  *  as flowing text (the old fixed 80ms drain is the floor, not the rule). */
@@ -49,11 +48,11 @@ const STALL_MS = 100;
  *  Only the head can diverge during markdown re-parsing (a construct at the
  *  start of the text completing), so a generous head threshold is enough. */
 function isReplacement(previous: string, next: string): boolean {
-  if (!previous || !next) return false;
-  const limit = Math.min(previous.length, next.length);
-  let common = 0;
-  while (common < limit && previous[common] === next[common]) common += 1;
-  return common < Math.min(24, limit * 0.5);
+  // A longer common prefix cannot change the decision. In particular, don't
+  // scan the entire conversation on each one-character append.
+  const threshold = Math.min(24, Math.min(previous.length, next.length) / 2);
+  for (let i = 0; i < threshold; i++) if (previous[i] !== next[i]) return true;
+  return false;
 }
 
 export class StreamReveal {
@@ -63,8 +62,9 @@ export class StreamReveal {
   private visible: number;
   /** Trailing characters already rendered but not published yet. */
   private holdback = 0;
-  /** Wall-clock time by which the current holdback must be fully revealed. */
-  private deadline = 0;
+  private drainRate = 0;
+  private minRate = 0;
+  private lastProgress = 0;
   /** Measured arrival: cadence (ms between text changes) and rate (characters
    *  per ms). A burst is spread over the cadence that produced it, so the
    *  drain finishes as the next burst lands instead of leaving the text
@@ -100,7 +100,9 @@ export class StreamReveal {
   }
   update(text: string, animate: boolean) {
     if (text === this.text) {
-      if (!animate) {
+      // An empty mount is a real initial snapshot. Only existing history
+      // bypasses animation, not the first batch that arrives afterwards.
+      if (!animate || this.visible === Infinity) {
         this.finish();
         return;
       }
@@ -123,7 +125,9 @@ export class StreamReveal {
     // what needs revealing — not the whole snapshot — so track the cursor
     // relative to the end and let a reshape move it with the text.
     const gained = text.length - previous.length;
-    this.holdback = Math.max(0, this.holdback + gained);
+    // Elapsed time belongs to the old backlog, never to a just-arrived batch.
+    this.advance(now);
+    this.holdback += gained;
     if (this.holdback > MAX_HOLDBACK) {
       this.finish();
       return;
@@ -137,20 +141,19 @@ export class StreamReveal {
       }
     }
     this.lastArrival = now;
-    // Text may only be pulled back by text that actually disappeared.
-    if (this.text.length < this.visible) this.publish(this.text.length);
-    if (this.holdback <= 0) {
-      this.cancel();
+    if (this.holdback < 0.5) {
+      this.finish();
       return;
     }
-    // Never drain faster than the arrival cadence (that would empty the queue
-    // and stall between bursts) nor faster than the measured rate can feed
-    // (that would burn the whole burst in one frame); both are bounded by
-    // MAX_LAG so the display never lags more than that.
+    // Each arrival with H units pending needs at least H / MAX_LAG units/ms
+    // until that prefix is visible. Keep the strongest such lower bound
+    // until the queue empties. A later tiny append can change the preferred
+    // pace but can never postpone an older prefix. No per-burst queue.
+    this.minRate = Math.max(this.minRate, this.holdback / REVEAL_MAX_LAG_MS);
     const spread = this.rate > 0
       ? Math.max(this.cadence * 1.1, this.holdback / this.rate)
       : REVEAL_MAX_LAG_MS;
-    this.deadline = now + Math.min(REVEAL_MAX_LAG_MS, Math.max(MIN_LAG_MS, spread));
+    this.drainRate = Math.max(this.minRate, this.holdback / Math.max(MIN_LAG_MS, spread));
     this.run(now);
   }
   /** Start (or keep) the single drain loop plus its stalled-frame watchdog.
@@ -174,31 +177,30 @@ export class StreamReveal {
       this.timer = this.clock.timeout(watchdog, STALL_MS);
     }
   }
-  /** Drain at the rate that clears the holdback exactly at `deadline`. The
-   *  release is fractional, so a small burst still lands one character at a
-   *  time over its whole cadence instead of emptying the queue in one frame. */
+  /** Updates can advance the estimate, but only a frame resets the watchdog. */
+  private advance(now: number) {
+    this.holdback = Math.max(0, this.holdback - this.drainRate * (now - this.lastProgress));
+    this.lastProgress = now;
+    if (this.holdback === 0) this.minRate = 0;
+  }
   private tick() {
     this.frame = undefined;
-    const now = this.clock.now();
-    const remaining = this.deadline - now;
-    if (this.holdback <= 0.5 || remaining <= 0) {
-      this.holdback = 0;
-      this.publish(this.text.length);
-      this.cancel();
+    this.lastTick = this.clock.now();
+    this.advance(this.lastTick);
+    if (this.holdback < 0.5) {
+      this.finish();
       return;
     }
-    const dt = Math.max(0, Math.min(now - this.lastTick, remaining));
-    this.lastTick = now;
-    this.holdback = Math.max(0, this.holdback - (this.holdback * dt) / remaining);
+    this.frame = this.clock.frame(() => this.tick());
     // Never step backwards inside the loop; only shrinking text may do that
     // (handled by update()).
     const target = this.text.length - Math.round(this.holdback);
     if (target > this.visible) this.publish(target);
-    this.frame = this.clock.frame(() => this.tick());
   }
   finish() {
     this.cancel();
     this.holdback = 0;
+    this.minRate = 0;
     this.publish(this.text.length);
   }
   cancel() {

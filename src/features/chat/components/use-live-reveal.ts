@@ -29,7 +29,6 @@ export function useLiveReveal(text: string | { text: string }, live: boolean): S
       // until the provider happens to send more text. Publish it instead.
       // (A real unmount has no listeners left, so this is a no-op there.)
       controller.finish();
-      controller.cancel();
     };
   }, [controller]);
   return controller;

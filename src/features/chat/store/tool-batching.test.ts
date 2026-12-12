@@ -1,3 +1,4 @@
+import * as fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
 import type { EngineEventPayload } from "@/lib/events";
@@ -252,6 +253,58 @@ describe("ordered tool batches", () => {
     expect(store.getState().bySession[KEY].messages).toMatchObject([{ text: "Read", args: { first: true } }]);
     expect(store.getState().bySession[OTHER].messages).toMatchObject([{ text: "Write", result: "second" }]);
     expect(store.getState().bySession[OTHER].streaming).toBe(true);
+  });
+
+  it("preserves each channel across batch boundaries and ignores late content and retries", () => {
+    const chunks = fc.array(fc.record({
+      second: fc.boolean(),
+      role: fc.constantFrom("assistant", "thinking", "tool"),
+    }), { minLength: 1, maxLength: 12 });
+    fc.assert(fc.property(
+      chunks, fc.constantFrom("done", "error"), chunks, fc.integer({ min: 1, max: 8 }),
+      (before, terminal, after, batchSize) => {
+        settledRuns.clear();
+        const { store, deps } = setup();
+        const events: EngineEventPayload[] = [];
+        const expected = {
+          [KEY]: { assistant: "", thinking: "", tool: "" },
+          [OTHER]: { assistant: "", thinking: "", tool: "" },
+        };
+        // Thinking and prose can coalesce into separate rows. Compare each
+        // channel's ordered content, independent of how many rows it used.
+        const append = (parts: typeof before, settled: boolean) => {
+          for (const { second, role } of parts) {
+            const text = `字${events.length}🙂`;
+            if (second || !settled) expected[second ? OTHER : KEY][role] += text;
+            events.push(role === "tool" ? tool(text, {}, second)
+              : event(role === "assistant" ? "delta" : "thinking", text, second));
+          }
+        };
+        append(before, false);
+        events.push(event(terminal, terminal === "done" ? { usage: null } : "failure"));
+        append(after, true);
+        // A late retry used to be adopted as a new observed run (009bc643d).
+        events.push(event("retry", { attempt: 2, max: 3, message: "late" }));
+        for (let i = 0; i < events.length; i += batchSize) {
+          handleEngineEvents(events.slice(i, i + batchSize), deps);
+          vi.advanceTimersByTime(8);
+        }
+        vi.runAllTimers();
+        const { bySession, streamingByKey, retryingByKey } = store.getState();
+        for (const key of [KEY, OTHER] as const) {
+          const { messages, streaming } = bySession[key];
+          expect(streaming).toBe(key === OTHER);
+          for (const role of ["assistant", "thinking", "tool"] as const) {
+            const actual = messages.filter(m => m.role === role).map(m => m.text).join("");
+            expect(actual).toBe(expected[key][role]);
+          }
+        }
+        expect(streamingByKey).toEqual({ [OTHER]: true });
+        expect(retryingByKey).toEqual({});
+        expect(runRouting).toEqual(new Map([["run-second", OTHER]]));
+        expect(deps.drainQueue).toHaveBeenCalledExactlyOnceWith(KEY);
+      },
+    ), { seed: 643, numRuns: 128 });
   });
 
   it.each(["done", "error"] as const)("keeps an interrupted queue parked at %s", (terminal) => {

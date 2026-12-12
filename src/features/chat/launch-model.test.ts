@@ -1,3 +1,4 @@
+import * as fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type Message, type SessionMeta } from "@/lib/ipc";
 import { useChatStore } from "./store";
@@ -141,6 +142,31 @@ describe("launch model comes from the request side, never from what the engine r
       messages: [row(SERVED)],
     };
     expect(resolveLaunchModel({ engine: "claude" }, reopened, "claude")).toBe("claude");
+  });
+
+  it("keeps launch choices independent of engine reports and multi-turn history (#1554)", () => {
+    const id = fc.stringMatching(/^[a-z][a-z0-9-]{0,15}$/);
+    const state = fc.record({
+      requestedModel: id,
+      engineDefault: fc.option(id, { nil: undefined }),
+      activeModel: fc.option(id),
+      reportedModel: fc.option(id),
+      history: fc.array(id, { maxLength: 12 }),
+    });
+    fc.assert(
+      fc.property(state, ({ history, engineDefault, ...models }) => {
+        const tab = { engine: "claude" };
+        const messages = history.map((name, i) => ({ ...row(name), seq: i + 1 }));
+        const session = { ...models, messages };
+        const unrecorded = { ...session, requestedModel: null };
+        expect(resolveLaunchModel(tab, unrecorded, engineDefault)).toBe(engineDefault);
+        expect(resolveLaunchModel(tab, session, engineDefault)).toBe(session.requestedModel);
+        // A user can explicitly pick a selector ending in the gateway's suffix.
+        const model = `${session.requestedModel}-code`;
+        expect(resolveLaunchModel({ ...tab, model }, session, engineDefault)).toBe(model);
+      }),
+      { seed: 1554, numRuns: 100 },
+    );
   });
 
   it("sends and remembers the request-side id after the engine renamed the model", async () => {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import * as fc from "fast-check";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import Markdown from "react-markdown";
@@ -36,6 +37,21 @@ test("settled output exactly matches original highlighter across Markdown syntax
     assert.equal(render(text, plugin), reference(text));
     assert.equal(render(text, plugin), reference(text));
   }
+});
+
+test("arbitrary streaming cuts and cache evictions preserve settled Markdown", () => {
+  const fragment = fc.constantFrom(...fixtures, "你好👩‍💻", "[ref][late]", "[late]: https://example.com");
+  fc.assert(fc.property(
+    fc.array(fragment, { minLength: 2, maxLength: 6 }),
+    fc.array(fc.nat(), { minLength: 1, maxLength: 4 }),
+    (parts, cuts) => {
+      const text = parts.join("\n\n");
+      const plugin = createCachedHighlighter(undefined, { entries: 2, characters: 160 });
+      const offsets = cuts.map(n => n % text.length).sort((a, b) => a - b);
+      for (const end of offsets) render(text.slice(0, end), plugin, true);
+      assert.equal(render(text, plugin), reference(text));
+    },
+  ), { seed: 710, numRuns: 32 });
 });
 
 test("complete fences highlight during streaming, incomplete fences remain plain and settle correctly", () => {
