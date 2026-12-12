@@ -25,7 +25,8 @@ import {
 import { RevealText } from "./reveal-text";
 import { useLiveReveal } from "./use-live-reveal";
 import { planLiveMarkdown, type LiveMarkdown } from "./live-markdown";
-import { codeTokens, createCachedHighlighter, sharedCachedHighlighter } from "./cached-highlight";
+import { codeTokens, createCachedHighlighter, fenceTokens, sharedCachedHighlighter } from "./cached-highlight";
+import { readLongFence } from "./long-fence";
 import { splitMarkdown } from "./markdown-chunks";
 import { openExternal } from "@/lib/platform";
 import { useTranslation } from "react-i18next";
@@ -190,20 +191,39 @@ const LivePart = memo(function LivePart({
  *  transition that mounts later slices never re-parses earlier ones. */
 const MarkdownChunk = memo(function MarkdownChunk({
   text,
+  builtInOnly,
+  growing,
   remarkPlugins,
   rehypePlugins,
   components,
-}: RenderOptions & { text: string }) {
+}: RenderOptions & { text: string; builtInOnly: boolean; growing: boolean }) {
+  const fence = builtInOnly && text.length > PROGRESSIVE_MARKDOWN_FROM ? readLongFence(text) : undefined;
+  const direct = fence && fence.value.length >= PROGRESSIVE_MARKDOWN_FROM ? fence : undefined;
+  const highlight = !growing || !!direct?.closed;
+  const markdown = direct ? direct.tail : text;
+  const hasTail = direct && /[^ \t\r\n]/.test(markdown);
   return (
     <div className="md-chunk">
-      <ReactMarkdown
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={rehypePlugins}
-        components={components}
-        urlTransform={transformMarkdownUrl}
-      >
-        {text}
-      </ReactMarkdown>
+      {direct && (
+        <CodeBlock>
+          <FenceCode
+            language={direct.language}
+            className={(highlight ? "hljs " : "") + "language-" + direct.language}
+            highlight={highlight}
+          >{direct.value}</FenceCode>
+        </CodeBlock>
+      )}
+      {hasTail && "\n"}
+      {(!direct || hasTail) && (
+        <ReactMarkdown
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={rehypePlugins}
+          components={components}
+          urlTransform={transformMarkdownUrl}
+        >
+          {markdown}
+        </ReactMarkdown>
+      )}
     </div>
   );
 });
@@ -218,6 +238,88 @@ function renderTokens(tokens: Tokens): ReactNode {
 }
 const HighlightedTokens = memo(function HighlightedTokens({ tokens }: { tokens: Tokens }) {
   return <>{renderTokens(tokens)}</>;
+});
+
+const TOKENS_PER_GROUP = 512;
+const GROUPS_PER_FRAME = 8;
+const NO_GROUPS: Tokens[] = [];
+
+// Highlight the complete source once so multiline strings and comments
+// keep their grammar context. Split only at top-level text line endings.
+function tokenGroups(tokens: Tokens) {
+  const groups: Tokens[] = [];
+  let start = 0;
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const token = tokens[i];
+    if (i - start < TOKENS_PER_GROUP || token.type !== "text" ||
+        !token.value.endsWith("\n") || token.value.endsWith("\n\n")) continue;
+    const group = tokens.slice(start, i);
+    if (token.value.length > 1) group.push({ type: "text", value: token.value.slice(0, -1) });
+    groups.push(group);
+    start = i + 1;
+  }
+  groups.push(tokens.slice(start));
+  return groups;
+}
+
+function groupText(tokens: Tokens): string {
+  return tokens.map(token => token.type === "text" ? token.value : groupText(token.children)).join("");
+}
+
+const TokenGroup = memo(function TokenGroup({ tokens, active, last }: {
+  tokens: Tokens; active: boolean; last: boolean;
+}) {
+  const text = useMemo(() => groupText(tokens), [tokens]);
+  const content = active ? renderTokens(tokens) : text;
+  if (last) return <>{content}</>;
+  // Keep the line break outside the inline block so selection and innerText
+  // contain precisely one LF at the boundary. Reserve off-screen line height.
+  return (
+    <>
+      <span style={{
+        display: "inline-block", verticalAlign: "bottom", contentVisibility: "auto",
+        containIntrinsicBlockSize: `auto ${text.split("\n").length}lh`,
+      }}>{content}</span>{"\n"}
+    </>
+  );
+});
+
+const FenceCode = memo(function FenceCode({ children, language, className, highlight }: {
+  children: string; language: string; className: string; highlight: boolean;
+}) {
+  const groups = useMemo(() => {
+    const tokens = highlight && fenceTokens(language, children);
+    return tokens ? tokenGroups(tokens) : NO_GROUPS;
+  }, [language, children, highlight]);
+  const [progress, setProgress] = useState({ groups, count: 1 });
+  if (groups !== progress.groups) setProgress({ groups, count: 1 });
+  const ref = useRef<HTMLElement>(null);
+  const busy = progress.count < groups.length;
+  useEffect(() => {
+    if (!busy) return;
+    function advance() {
+      // Replacing selected text nodes with spans would collapse the range.
+      const selection = window.getSelection();
+      if (ref.current && selection?.rangeCount && !selection.isCollapsed &&
+          selection.getRangeAt(0).intersectsNode(ref.current)) {
+        document.addEventListener("selectionchange", advance, { once: true });
+        return;
+      }
+      startTransition(() => setProgress({ groups, count: progress.count + GROUPS_PER_FRAME }));
+    }
+    const cancel = afterPaint(advance);
+    return () => {
+      cancel();
+      document.removeEventListener("selectionchange", advance);
+    };
+  }, [groups, progress.count, busy]);
+  return (
+    <code ref={ref} className={className} aria-busy={busy || undefined}>
+      {groups.length === 0 ? children : groups.map((group, i) => (
+        <TokenGroup key={i} tokens={group} active={i < progress.count} last={i === groups.length - 1} />
+      ))}
+    </code>
+  );
 });
 
 /** Pull the raw text out of a rendered <code> node (hljs wraps tokens in
@@ -519,6 +621,8 @@ export default memo(function Markdown({
             <MarkdownChunk
               key={chunk.start}
               text={chunk.text}
+              builtInOnly={builtInOnly}
+              growing={isGrowingTail}
               remarkPlugins={remarkPlugins}
               rehypePlugins={isGrowingTail ? rehypePlugins : chunkRehypePlugins}
               components={components}

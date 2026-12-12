@@ -254,6 +254,78 @@ describe("Markdown markdownRegistry merge (plan §4.2 #5)", () => {
 });
 
 describe("large document rendering", () => {
+  it("skips full parses while a standalone long fence grows and rechecks a tentative closing line", async () => {
+    vi.useFakeTimers();
+    const prefix = "```ts\nconst name = '👩‍💻';\n// " + "长".repeat(18_000);
+    try {
+      await renderStream(prefix);
+      vi.mocked(ReactMarkdown).mockClear();
+      const code = container.querySelector("pre code")!;
+      await renderStream(prefix + "补全\n");
+      expect(container.querySelector("pre code")).toBe(code);
+      expect(code.textContent).toBe(prefix.slice(6) + "补全\n");
+      const marker = prefix + "补全\n```";
+      await renderStream(marker);
+      expect(code.querySelector(".hljs-keyword")?.textContent).toBe("const");
+      await renderStream(marker + "x");
+      expect(code.textContent).toBe(marker.slice(6) + "x\n");
+      expect(code.querySelector(".hljs-keyword")).toBeNull();
+      expect(vi.mocked(ReactMarkdown)).not.toHaveBeenCalled();
+      await renderStream(marker + "x\n```\n**后文**", false);
+      expect(container.querySelector("strong")?.textContent).toBe("后文");
+      expect(container.querySelector("pre code")?.textContent).toBe(marker.slice(6) + "x\n");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps all code available while applying multiline highlights and cancels replaced work", async () => {
+    vi.useFakeTimers();
+    const body = Array.from({ length: 1600 }, (_, i) =>
+      i === 85 ? "/* 多行\n\n注释 */" : `const value${i} = "原文👩‍💻";`).join("\n");
+    const source = "```ts\n" + body + "\n```";
+    try {
+      await act(async () => root.render(<Markdown text={source} workspacePath="/ws" streaming />));
+      const code = container.querySelector("pre code")!;
+      expect(code.textContent).toBe(body + "\n");
+      expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+      const range = document.createRange();
+      const pending = code.children[1];
+      range.selectNodeContents(pending);
+      const selected = range.toString();
+      expect(selected.length).toBeGreaterThan(0);
+      window.getSelection()!.addRange(range);
+      const before = code.querySelectorAll(".hljs-keyword").length;
+      await act(async () => vi.advanceTimersByTime(20));
+      expect(window.getSelection()!.toString()).toBe(selected);
+      expect(code.querySelectorAll(".hljs-keyword").length).toBe(before);
+      await act(async () => {
+        window.getSelection()!.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      await act(async () => vi.advanceTimersByTime(20));
+      expect(code.querySelectorAll(".hljs-keyword").length).toBeGreaterThan(before);
+      await act(async () => container.querySelector<HTMLButtonElement>(".md-codeblock-copy")!.click());
+      expect(copyText).toHaveBeenCalledWith(body);
+      await renderStream("替换", false);
+      expect(container.textContent).toBe("替换");
+      await act(async () => root.render(<Markdown text={source} workspacePath="/ws" streaming />));
+      for (let frame = 0; frame < 20 && container.querySelector('[aria-busy="true"]'); frame++) {
+        await act(async () => vi.advanceTimersByTime(20));
+        expect(container.querySelector("pre code")?.textContent).toBe(body + "\n");
+      }
+      expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+      expect(container.querySelectorAll(".hljs-keyword")).toHaveLength(1599);
+      expect(container.querySelector(".hljs-comment")?.textContent).toBe("/* 多行\n\n注释 */");
+      const token = container.querySelector(".hljs-string");
+      await renderStream(source + "\n\n收尾", false);
+      expect(container.querySelector(".hljs-string")).toBe(token);
+    } finally {
+      window.getSelection()!.removeAllRanges();
+      vi.useRealTimers();
+    }
+  });
+
   it("preserves a large fence's tokens, escaped text, selection and copy value across appends", async () => {
     vi.useFakeTimers();
     const value = 'const label = "</code><img src=x>中文 👩‍💻 e\u0301";\n' +
@@ -270,6 +342,11 @@ describe("large document rendering", () => {
       const selection = document.createRange();
       selection.selectNodeContents(token);
       window.getSelection()!.addRange(selection);
+      await renderStream(source + "\n**后文**");
+      expect(container.querySelector("strong")?.textContent).toBe("后文");
+      expect(container.querySelector(".md-codeblock")?.nextSibling?.textContent).toBe("\n");
+      expect(container.querySelector(".hljs-string")).toBe(token);
+      expect(window.getSelection()!.toString()).toBe(token.textContent);
       await renderStream(source + "\n\n后文");
       await renderStream(source + "\n\n后文完成", false);
       expect(container.querySelector(".hljs-string")).toBe(token);

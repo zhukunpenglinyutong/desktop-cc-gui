@@ -2,7 +2,7 @@ import "../../src/index.css";
 import "@/lib/i18n";
 
 const params = new URLSearchParams(location.search);
-const mode = ["rich50", "rich100", "code50", "code100"].find(name => params.has(name));
+const mode = ["rich50", "rich100", "code50", "code100", "grow50", "grow100"].find(name => params.has(name));
 
 // Load only one fixture. The document benchmark should not allocate the ten
 // session histories, and the timeline replay should retain its lazy renderer.

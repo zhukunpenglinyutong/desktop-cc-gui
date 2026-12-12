@@ -31,15 +31,64 @@ function documentFor(units: number, rich: boolean) {
 
 const frame = () => new Promise<number>(resolve => requestAnimationFrame(() => resolve(performance.now())));
 
+async function appendPackets(
+  packet: (i: number) => string,
+  send: (suffix: string, final: boolean) => void,
+  readSuffix: () => string | undefined,
+  ready: () => boolean = () => true,
+) {
+  const interval = 20;
+  let expected = "";
+  const packets = Array.from({ length: 60 }, (_, i) => (expected += packet(i)));
+  const boundaries = new Map(["", ...packets].map((text, i) => [text, i]));
+  const delays: number[] = [];
+  let sent = 0, liveMaxFrameMs = 0, prefixIntact = true;
+  performanceRecorder.sample(Date.now(), document.hidden);
+  const start = await frame();
+  let last = start;
+  function observe(now: number) {
+    liveMaxFrameMs = Math.max(liveMaxFrameMs, now - last);
+    last = now;
+    const shown = readSuffix();
+    const count = shown === undefined ? undefined : boundaries.get(shown);
+    if (count === undefined || count < delays.length || count > sent) {
+      prefixIntact = false;
+      return;
+    }
+    while (delays.length < count) delays.push(now - (start + delays.length * interval));
+  }
+  // Keep absolute deadlines when a long commit makes several packets due.
+  while (delays.length < packets.length || !ready()) {
+    const due = Math.min(packets.length, 1 + Math.floor((last - start) / interval));
+    if (due > sent) {
+      sent = due;
+      send(packets[sent - 1], sent === packets.length);
+    }
+    const now = await frame();
+    observe(now);
+    if (now - start > 10_000) throw new Error("Appended Markdown did not finish");
+  }
+  observe(await frame());
+  const metrics = performanceRecorder.snapshot().pending.durations.liveRenderCommit;
+  return {
+    expected, packets: delays.length, prefixIntact, liveMaxFrameMs,
+    scheduledToDomP95Ms: delays.sort((a, b) => a - b)[Math.ceil(delays.length * 0.95) - 1],
+    liveRenderCommits: metrics?.count, liveRenderTotalMs: metrics?.totalMs,
+  };
+}
+
 export async function runLongMarkdown(mode: string) {
-  if (!/^(rich|code)(50|100)$/.test(mode)) throw new Error("Unknown long Markdown case");
+  if (!/^(rich|code|grow)(50|100)$/.test(mode)) throw new Error("Unknown long Markdown case");
   const units = mode.endsWith("50") ? 50_000 : 100_000;
-  const { source, snippets, paragraphs } = documentFor(units, mode.startsWith("rich"));
+  const growing = mode.startsWith("grow");
+  // Remove the closing fence while keeping the same starting source length.
+  const { source, snippets, paragraphs } = documentFor(units + (growing ? 3 : 0), mode.startsWith("rich"));
+  const initial = growing ? source.slice(0, -3) : source;
   const host = document.getElementById("fixture")!;
   const root = createRoot(host);
   const render = (suffix: string, streaming: boolean) => root.render(
     <div style={{ width: "100%", overflow: "auto" }}>
-      <Markdown text={source + suffix} workspacePath="" streaming={streaming} />
+      <Markdown text={initial + suffix} workspacePath="" streaming={streaming} />
     </div>,
   );
   const codes = host.getElementsByTagName("code");
@@ -66,6 +115,49 @@ export async function runLongMarkdown(mode: string) {
   const onVisibility = () => { hidden ||= document.hidden; };
   document.addEventListener("visibilitychange", onVisibility);
   try {
+    if (growing) {
+      const original = snippets[0];
+      const read = () => codes.length === 1 ? codes[0].textContent : null;
+      const start = await frame();
+      render("", true);
+      while (read() !== original) {
+        if (await frame() - start > 10_000) throw new Error("Open code did not mount");
+      }
+      const openReadyMs = performance.now() - start;
+      await frame();
+      if (read() !== original) throw new Error("Open code changed before the first packet");
+      const { expected, ...live } = await appendPackets(
+        i => `// 追加${i} 👩‍💻 e\u0301\n`,
+        suffix => render(suffix, true),
+        () => {
+          const code = read();
+          return code?.startsWith(original) ? code.slice(original.length) : undefined;
+        },
+      );
+
+      // Only close after packet 60 is visible, keeping final highlighting
+      // out of the live append measurements.
+      const whole = original + expected;
+      const settleStart = await frame();
+      let last = settleStart, settleMaxFrameMs = 0, codeIntact = read() === whole;
+      render(expected + "```", false);
+      do {
+        const now = await frame();
+        settleMaxFrameMs = Math.max(settleMaxFrameMs, now - last);
+        last = now;
+        if (read() !== whole) codeIntact = false;
+        if (now - settleStart > 10_000) throw new Error("Closing highlight did not finish");
+      } while (!ready());
+      const settleReadyMs = last - settleStart;
+      settleMaxFrameMs = Math.max(settleMaxFrameMs, (await frame()) - last);
+      const complete = ready() && read() === whole &&
+        codes[0].lastElementChild?.textContent === expected.trimEnd().split("\n").at(-1);
+      return {
+        status: !hidden && complete && codeIntact && live.prefixIntact && live.liveRenderCommits ? "PASS" : "FAIL",
+        units, blocks: 1, hidden, codeIntact, complete, openReadyMs, ...live, settleReadyMs, settleMaxFrameMs,
+      };
+    }
+
     const start = await frame();
     let last = start, historyFirstMs: number | undefined, historyMaxFrameMs = 0;
     render("", false);
@@ -82,52 +174,24 @@ export async function runLongMarkdown(mode: string) {
     const first = codes[0], final = codes[codes.length - 1];
     const highlighted = (code: Element) => code.lastElementChild?.classList.contains("hljs-comment");
 
-    const interval = 20;
-    let expected = "";
-    const packets = Array.from({ length: 60 }, (_, i) => (expected += `追加${i}🙂。`));
-    const boundaries = new Map(["", ...packets].map((text, i) => [text, i]));
-    const delays: number[] = [];
-    let sent = 0, liveMaxFrameMs = 0;
-    let prefixIntact = true, codeIntact = true;
-    function observe(now: number) {
-      liveMaxFrameMs = Math.max(liveMaxFrameMs, now - last);
-      last = now;
+    let codeIntact = true;
+    function readSuffix() {
       if (codes.length !== snippets.length || codes[0] !== first || codes[codes.length - 1] !== final ||
         !highlighted(first) || !highlighted(final)) codeIntact = false;
       const end = host.querySelector(".prose-chat")?.lastElementChild;
       const tail = end?.classList.contains("md-chunk") ? end.lastElementChild : end;
-      const shown = tail?.tagName === "P" ? tail.textContent ?? "" : "";
-      const count = boundaries.get(shown);
-      if (count === undefined || count < delays.length || count > sent) {
-        prefixIntact = false;
-        return;
-      }
-      while (delays.length < count) delays.push(now - (liveStart + delays.length * interval));
+      return tail?.tagName === "P" ? tail.textContent ?? "" : "";
     }
-    performanceRecorder.sample(Date.now(), hidden);
-    const liveStart = await frame();
-    last = liveStart;
-    // Keep absolute deadlines if a long commit causes several packets to
-    // arrive together. The final packet settles the reply without a throttle.
-    while (delays.length < packets.length || !ready()) {
-      const due = Math.min(packets.length, 1 + Math.floor((last - liveStart) / interval));
-      if (due > sent) {
-        sent = due;
-        render("\n\n" + packets[sent - 1], sent < packets.length);
-      }
-      const now = await frame();
-      observe(now);
-      if (now - liveStart > 10_000) throw new Error("Appended Markdown did not finish");
-    }
-    observe(await frame());
-    const metrics = performanceRecorder.snapshot().pending.durations.liveRenderCommit;
+    const { expected, ...live } = await appendPackets(
+      i => `追加${i}🙂。`,
+      (suffix, final) => render("\n\n" + suffix, !final),
+      readSuffix, ready,
+    );
     const complete = matches(expected);
     return {
-      status: !hidden && historyIntact && complete && prefixIntact && codeIntact && metrics?.count ? "PASS" : "FAIL",
-      units, blocks: snippets.length, packets: delays.length, hidden, historyIntact, complete, prefixIntact, codeIntact,
-      historyFirstMs, historyReadyMs, historyMaxFrameMs, liveMaxFrameMs,
-      scheduledToDomP95Ms: delays.sort((a, b) => a - b)[Math.ceil(delays.length * 0.95) - 1],
-      liveRenderCommits: metrics?.count, liveRenderTotalMs: metrics?.totalMs,
+      status: !hidden && historyIntact && complete && live.prefixIntact && codeIntact && live.liveRenderCommits ? "PASS" : "FAIL",
+      units, blocks: snippets.length, hidden, historyIntact, complete, codeIntact,
+      historyFirstMs, historyReadyMs, historyMaxFrameMs, ...live,
     };
   } finally {
     document.removeEventListener("visibilitychange", onVisibility);

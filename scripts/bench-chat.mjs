@@ -15,7 +15,7 @@ const buildReplay = (outDir) => build({
 if (process.argv[2] === "--native") {
   const modes = process.argv.slice(3);
   if (!modes.length) modes.push("plain", "formatted", "rich");
-  const supported = ["plain", "formatted", "rich", "rich50", "rich100", "code50", "code100"];
+  const supported = ["plain", "formatted", "rich", "rich50", "rich100", "code50", "code100", "grow50", "grow100"];
   if (modes.some(mode => !supported.includes(mode))) {
     throw new Error(`Use pnpm bench:chat:native [${supported.join("|")}] ...`);
   }

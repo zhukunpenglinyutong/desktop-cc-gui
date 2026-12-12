@@ -13,6 +13,14 @@ import {
 } from "./loader";
 import { commandRegistry, settingsRegistry } from "@ccgui/plugin-sdk";
 import type { PluginInfo } from "@/lib/ipc";
+import { listen } from "@/lib/transport";
+
+// Bootstrap subscribes outside LoaderBackend. A real WebSocket in jsdom
+// would schedule reconnects that outlive this test environment.
+vi.mock(import("@/lib/transport"), async (original) => ({
+  ...await original(),
+  listen: vi.fn(async () => vi.fn()),
+}));
 
 function fakeBackend(files: Record<string, string> = {}) {
   const quarantined: string[] = [];
@@ -700,6 +708,7 @@ describe("bootstrapPlugins", () => {
 
   it("shares one in-flight pass between concurrent callers", async () => {
     const loader = await freshLoader();
+    vi.mocked(listen).mockClear();
     const backend = fakeBackend();
     let listCalls = 0;
     const { promise: listResult, resolve: resolveList } =
@@ -715,6 +724,9 @@ describe("bootstrapPlugins", () => {
     resolveList([]);
     const [a, b] = await Promise.all([first, second]);
     expect(listCalls).toBe(1);
+    expect(vi.mocked(listen).mock.calls.map(([name]) => name).sort()).toEqual([
+      "engine://event", "plugin-agent://event",
+    ]);
     expect(a).toBe(b);
     expect(loader.getPluginState("bp-c")).toBe("active");
   });

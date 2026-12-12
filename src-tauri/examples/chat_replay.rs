@@ -1,4 +1,4 @@
-//! pnpm bench:chat:native [plain|formatted|rich|rich50|rich100|code50|code100] ...
+//! pnpm bench:chat:native [plain|formatted|rich|rich50|rich100|code50|code100|grow50|grow100] ...
 //! Use the platform WebView with an empty test context. Do not initialize the
 //! app's data home, engine, plugins, session index or IPC command handlers.
 use serde_json::{json, Value};
@@ -88,7 +88,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "invalid mode")?;
     if !matches!(
         mode.as_str(),
-        "plain" | "formatted" | "rich" | "rich50" | "rich100" | "code50" | "code100"
+        "plain"
+            | "formatted"
+            | "rich"
+            | "rich50"
+            | "rich100"
+            | "code50"
+            | "code100"
+            | "grow50"
+            | "grow100"
     ) {
         return Err("unknown chat replay mode".into());
     }

@@ -105,8 +105,21 @@ Passing requires a visible document throughout measurement, live commits,
 exact paragraphs, table cells and code before and after appending, and
 complete, ordered packet boundaries in sampled frames. Every live sample
 also checks the code block count and the first and last code elements'
-identity and final highlight. These cases do not test typing inside an
-open fence or scrolling the virtual list.
+identity and final highlight. None of the single-reply cases scroll the
+virtual list.
+
+Run `pnpm bench:chat:native grow50 grow100` or use `?grow50` or `?grow100`
+to append **inside** an open TypeScript fence. `openReadyMs` measures
+the initial streaming mount until the complete 50,000 or 100,000 unit
+source renders as code. All 60 comment lines arrive at 20 ms intervals
+while the fence stays open. Each frame checks the original code and
+complete packet boundaries, including Chinese, emoji and combining marks.
+Here `scheduledToDomP95Ms`, `liveRenderTotalMs` and `liveMaxFrameMs` cover
+just this append phase. After packet 60 appears, a separate update closes
+the fence and ends streaming. `settleReadyMs` measures that update until
+the final comment is highlighted and all busy markers are gone.
+`settleMaxFrameMs` includes one extra frame after completion. The full
+code must remain unchanged on every sampled frame during settlement.
 
 Open `/tests/browser/sidebar-loaded-sessions.html` for the session list's
 left-rail collapse control. Load another page of synthetic conversations,

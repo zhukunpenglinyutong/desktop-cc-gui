@@ -1,4 +1,5 @@
 import rehypeHighlight from "rehype-highlight";
+import { common, createLowlight } from "lowlight";
 
 type Highlight = ReturnType<typeof rehypeHighlight>;
 type Tree = Parameters<Highlight>[0];
@@ -11,7 +12,7 @@ type Token = Extract<Element["children"][number], { type: "text" }> |
   (Element & { properties: { className: string[] }; children: Token[] });
 const tokensByCode = new WeakMap<Element, Token[]>();
 
-function isTokenTree(nodes: Element["children"]): nodes is Token[] {
+function isTokenTree(nodes: Tree["children"]): nodes is Token[] {
   return nodes.every(node => node.type === "text" || (
     node.type === "element" && node.tagName === "span" &&
     Object.keys(node.properties).length === 1 && Array.isArray(node.properties.className) &&
@@ -40,15 +41,39 @@ export function closedFence(node: Element, source: string): boolean {
     closing[1].length >= opening[1].length;
 }
 
-/** Bounded syntax highlighting cache. Block boundaries and reference
- * resolution belong to the Markdown parser. Reuse only code children.
- */
+type Highlighted = { children: Element["children"]; className: Element["properties"]["className"] };
+
+function highlightCache(limits: { entries: number; characters: number }) {
+  const cache = new Map<string, Highlighted>();
+  let characters = 0;
+  return (className: Highlighted["className"], value: string, compute: () => Highlighted) => {
+    const key = JSON.stringify([className ?? null, value]);
+    if (key.length > limits.characters) return compute();
+    const hit = cache.get(key);
+    if (hit) {
+      cache.delete(key);
+      cache.set(key, hit);
+      return hit;
+    }
+    const result = compute();
+    while (cache.size >= limits.entries || characters + key.length > limits.characters) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+      characters -= oldest.length;
+    }
+    cache.set(key, result);
+    characters += key.length;
+    return result;
+  };
+}
+
+/** Reuse only code children. Plugins with mutable nodes bypass the cache. */
 export function createCachedHighlighter(
   transform: Highlight = highlight,
   limits = { entries: 32, characters: 256_000 },
+  reuse = highlightCache(limits),
 ) {
-  const cache = new Map<string, { children: Element["children"]; className: Element["properties"]["className"] }>();
-  let characters = 0;
   return function cachedHighlight(options: { streaming?: boolean; directTokensFrom?: number } = {}): Highlight {
     return (tree, file) => {
       const source = typeof file.value === "string" ? file.value : "";
@@ -62,29 +87,18 @@ export function createCachedHighlighter(
             // The fixed Markdown pipeline gives code plain text children.
             // Fall back rather than caching unexpected structured input.
             const original = node.children;
-            const plain = limits.entries > 0 && original.every(child => child.type === "text");
-            const value = plain ? original.map(child => child.value).join("") : "";
-            const key = plain ? JSON.stringify([node.properties.className ?? null, value]) : "";
-            const cached = key ? cache.get(key) : undefined;
-            if (cached) {
-              cache.delete(key);
-              cache.set(key, cached);
-              node.children = cached.children;
-              if (cached.className !== undefined) node.properties.className = cached.className;
-            } else {
-              // Delegate language aliases, escaping and unknown languages.
+            const compute = () => {
               transform({ type: "root", children: [{ ...parent, children: [node] }] }, file);
-              if (key && key.length <= limits.characters) {
-                while (cache.size >= limits.entries || characters + key.length > limits.characters) {
-                  const oldest = cache.keys().next().value;
-                  if (oldest === undefined) break;
-                  cache.delete(oldest);
-                  characters -= oldest.length;
-                }
-                cache.set(key, { children: node.children, className: node.properties.className });
-                characters += key.length;
-              }
+              return { children: node.children, className: node.properties.className };
+            };
+            if (!limits.entries || !original.every(child => child.type === "text")) {
+              compute();
+              continue;
             }
+            const value = original.map(child => child.value).join("");
+            const cached = reuse(node.properties.className, value, compute);
+            node.children = cached.children;
+            if (cached.className !== undefined) node.properties.className = cached.className;
             if (options.directTokensFrom && value.length >= options.directTokensFrom &&
                 node.children.some(child => child.type === "element") && isTokenTree(node.children)) {
               tokensByCode.set(node, node.children);
@@ -104,7 +118,22 @@ export function createCachedHighlighter(
  *  or scrolling rows in/out of the virtualizer reuses highlighted code trees
  *  instead of re-running highlight.js from scratch. External plugins and
  *  component overrides can mutate these trees and must bypass this cache. */
-export const sharedCachedHighlighter = createCachedHighlighter(highlight, {
-  entries: 256,
-  characters: 2_000_000,
-});
+const limits = { entries: 256, characters: 2_000_000 };
+const shared = highlightCache(limits);
+export const sharedCachedHighlighter = createCachedHighlighter(highlight, limits, shared);
+
+// Same grammars, aliases and classes as rehype-highlight. With a known
+// plain fence there is no HAST document to walk before or after highlighting.
+let languages: ReturnType<typeof createLowlight> | undefined;
+export function fenceTokens(language: string, value: string) {
+  const name = "language-" + language;
+  const { children } = shared([name], value, () => {
+    languages ??= createLowlight(common);
+    const children = languages.registered(language) ? languages.highlight(language, value).children : [];
+    return {
+      className: ["hljs", name],
+      children: children.length && isTokenTree(children) ? children : [{ type: "text", value }],
+    };
+  });
+  return children.some(child => child.type === "element") && isTokenTree(children) ? children : undefined;
+}
