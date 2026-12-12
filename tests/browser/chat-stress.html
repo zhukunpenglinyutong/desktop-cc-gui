@@ -4,9 +4,10 @@
   <body>
     <output style="display:block;white-space:pre-wrap">Loading…</output>
     <main id="fixture" style="display:flex;height:640px;width:960px"></main>
-    <script>
-      // Keep the production transport off the network during the replay.
-      window.__TAURI_INTERNALS__ = {
+    <script type="module">
+      // Browsers need a local stub. The isolated native runner already has
+      // Tauri's own internals with no application command handlers.
+      window.__TAURI_INTERNALS__ ??= {
         transformCallback() { return 1; },
         unregisterCallback() {},
         convertFileSrc: path => path,

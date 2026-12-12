@@ -22,6 +22,18 @@ with a bold session label. The displayed text is identical to the default run.
 The replay checks the original Markdown in the store, the rendered text and
 the final `strong` element. Compare the two modes separately.
 
+Use `?rich` for a different workload. Five successive packets build a paragraph
+with CJK, combining marks and emoji, a GFM table, a fenced TypeScript example
+and a unique bold checkpoint. The replay sends 30 blocks per session on the
+same 20 ms packet schedule. It checks each raw message and the foreground
+paragraphs, table cells, code text and bold labels after settlement.
+While a table or fence is still open, Markdown may reshape earlier text.
+The live check tracks the last completed checkpoint and waits for the next
+one in order. In this mode only, `scheduledToDomP95Ms` measures 30 samples
+from the scheduled **closing packet** of each block to the first frame where
+its entire label appears in a `strong` element. This input has variable packet
+sizes. Compare it with other rich runs only.
+
 The JSON readout reports milliseconds at the 95th percentile.
 
 | Field | Interval |
@@ -40,6 +52,33 @@ position should hold during the pause and follow the growing reply on return.
 Exclude that run from timing comparisons. The separate
 `pnpm bench:chat-stream` command times event routing, manual flushes and tool
 updates without mounting React or pacing the input in real time.
+
+### Native WebView replay
+
+Run `pnpm bench:chat:native` with the project's Rust and Tauri build tools
+installed. It builds the replay once in a temporary directory and runs
+`plain`, `formatted`, then `rich`. To choose the sequence or repeat a case,
+run e.g. `pnpm bench:chat:native rich plain rich`. Leave each 1024 × 760
+window visible, without scrolling. A fresh window closes and prints a JSON
+record after each run. The first failure stops the sequence. A missing
+report, early close or 30 s timeout fails the command.
+
+The Rust example uses the platform WebView in a private Tauri test window.
+Only the Vite fixture and its assets are served. It does not start a web
+server, initialize the desktop app, read the session database, register
+application IPC commands or run a model. Input still enters the frontend
+event handler directly. The two title changes report synthetic test data.
+
+| Additional field | Scope |
+|---|---|
+| `hostCpuMs`, `hostCpuPct`, `hostWallMs` | Host process CPU time, percentage of one core and elapsed wall time between start and result notifications. Includes settlement, excludes window launch and warm-up. CPU fields are null where the Unix process clock is unavailable. Other processes, including WebKit content and GPU services, are excluded. |
+| `liveRenderCommits`, `liveRenderTotalMs`, `liveRenderMaxMs` | Count, total and longest render-to-layout durations from the live Markdown recorder. Wall time includes React work. These numbers cannot be interpreted as CPU time or time to paint. |
+| `resizeSamples`, `maxResizeGap` | Count of virtual content resize observations and maximum remaining scroll distance in CSS pixels after the follow handler runs. No screen capture. |
+| `hidden`, `reducedMotion` | Whether the document was hidden during sampling, and the system motion preference. Compare like settings. |
+
+Native runs additionally require a visible document, recorded live commits,
+multiple size observations and no more than 1 px left to scroll after any
+observed resize. Performance values are measurements, not CI thresholds.
 
 Open `/tests/browser/sidebar-loaded-sessions.html` for the session list's
 left-rail collapse control. Load another page of synthetic conversations,
