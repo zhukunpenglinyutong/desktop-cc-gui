@@ -16,13 +16,16 @@ function grant(status: NonNullable<Message["grant"]>["status"]): Message {
   return { role: "grant", text: "", seq: 1, ts: null, path: "/work/outside", grant: { status } };
 }
 
-function question(status: NonNullable<Message["question"]>["status"]): Message {
+function question(
+  status: NonNullable<Message["question"]>["status"],
+  fields: Partial<NonNullable<Message["question"]>> = {},
+): Message {
   return {
     role: "question",
     text: "",
     seq: 1,
     ts: null,
-    question: { requestId: "ask", runId: "run", questions: [], status },
+    question: { requestId: "ask", runId: "run", questions: [], status, ...fields },
   };
 }
 
@@ -110,8 +113,7 @@ describe("active monitor rows", () => {
   });
 
   it("labels interactive permission prompts as approvals and prioritizes the plan dock", () => {
-    const request = question("pending");
-    request.question!.permission = { toolName: "Edit" };
+    const request = question("pending", { permission: { toolName: "Edit" } });
     const messages = [grant("pending"), question("pending"), request];
     expect(selectActiveMonitorStatuses({
       bySession: {
@@ -121,6 +123,65 @@ describe("active monitor rows", () => {
       pendingPlanReviewsByKey: { "codex/plan": [plan("awaiting_review")] },
       streamingByKey: {},
     })).toEqual({ "codex/permission": "permission", "codex/plan": "plan" });
+  });
+
+  it.each([
+    { engine: "claude", runId: "current", both: "permission" },
+    { engine: "claude", runId: "previous", both: "question" },
+    { engine: "omp", runId: "previous", both: "question" },
+  ])("isolates $engine approvals from the $runId turn across partial settlements", ({ engine, runId, both }) => {
+    const owner = { ...session("shared", "Owner"), engine };
+    const tab = { engine, sessionId: owner.sessionId, workspacePath: owner.workspacePath };
+    const other = session("shared", "Other", "/work/other");
+    const key = `${engine}/shared`;
+    const review = { ...plan("awaiting_review"), engine, sessionId: owner.sessionId };
+    // Every subset still pending after three independent callbacks. The two
+    // request IDs can repeat across turns, but not within one turn.
+    const subsets = [
+      ["cancelled", "answered", "declined", undefined],
+      ["cancelled", "answered", "pending", "permission"],
+      ["cancelled", "pending", "declined", "question"],
+      ["cancelled", "pending", "pending", "question"],
+      ["pending", "answered", "declined", "permission"],
+      ["pending", "answered", "pending", "permission"],
+      ["pending", "pending", "declined", both],
+      ["pending", "pending", "pending", both],
+    ] as const;
+    for (const [permission, asking, directory, expected] of subsets) {
+      const messages = [
+        grant(directory),
+        question(permission, {
+          runId, requestId: runId === "current" ? "approve" : "ask",
+          ...(engine === "omp" ? { kind: "permission" } : { permission: { toolName: "Edit" } }),
+        }),
+        question(asking, { runId: "current" }),
+        { ...grant("pending"), path: undefined }, // informational only
+      ].map((message, index) => ({ ...message, seq: index + 1 }));
+
+      // Toggle plan and stream independently without replacing the history.
+      for (const running of [false, true]) {
+        for (const reviewing of [false, true]) {
+          const pendingPlanReviewsByKey = reviewing ? { [key]: [review] } : {};
+          const statuses = selectActiveMonitorStatuses({
+            bySession: {
+              [key]: { ...EMPTY_SESSION, messages, streaming: running },
+              "codex/shared": { ...EMPTY_SESSION, messages: [grant("pending")], historyEvicted: true },
+            },
+            pendingPlanReviewsByKey, streamingByKey: {},
+          });
+          const rows = deriveActiveMonitorItems({
+            sessions: [owner, other], openTabs: [tab], pendingPlanReviewsByKey, retryingByKey: {},
+          }, statuses);
+          const status = reviewing ? "plan" : expected ?? (running ? "running" : undefined);
+          const label = JSON.stringify({ permission, asking, directory, running, reviewing });
+          expect(rows.filter((row) => row.key === key).map((row) => row.status), label)
+            .toEqual(status ? [status] : []);
+          expect(rows.find((row) => row.key === "codex/shared"), label).toMatchObject({
+            title: "Other", workspacePath: other.workspacePath, status: "permission",
+          });
+        }
+      }
+    }
   });
 
   it("can address first turns before metadata arrives or after the draft tab is closed", () => {

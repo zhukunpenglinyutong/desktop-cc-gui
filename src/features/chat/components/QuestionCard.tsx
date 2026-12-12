@@ -85,10 +85,8 @@ function focusRow(root: HTMLElement | null, delta: 1 | -1) {
 
 /** Answering state for the docked card; kept JSX-free so the component below
  *  only composes the header, options, and footer. */
-function useQuestionAnswers(questions: QuestionSpec[], seq: number) {
+function useQuestionAnswers(questions: QuestionSpec[], key: string, seq: number) {
   const respondToQuestion = useChatStore((s) => s.respondToQuestion);
-  // 会话 key 取自所属栏位：分屏时各格管各格的问答卡。
-  const key = useScopedSessionKey();
   const [picked, setPicked] = useState<AnswerMap>({});
   const [other, setOther] = useState<TextMap>({});
   const [page, setPage] = useState(0);
@@ -135,7 +133,6 @@ function useQuestionAnswers(questions: QuestionSpec[], seq: number) {
   };
 
   return {
-    key,
     picked,
     other,
     page,
@@ -323,19 +320,20 @@ function QuestionOptions({
   );
 }
 
-function ToolPermissionCard({ message }: { message: Message }) {
+type ScopedCardProps = { message: Message; sessionKey: string };
+
+function ToolPermissionCard({ message, sessionKey }: ScopedCardProps) {
   const { t } = useTranslation();
-  const key = useScopedSessionKey();
   const respond = useChatStore((s) => s.respondToQuestion);
   const [submitting, setSubmitting] = useState(false);
   const permission = message.question?.permission;
   if (!permission) return null;
 
   const decide = async (allow: boolean) => {
-    if (!key || submitting) return;
+    if (!sessionKey || submitting) return;
     setSubmitting(true);
     try {
-      await respond(key, message.actionSeq ?? message.seq, allow ? { decision: "allow" } : null);
+      await respond(sessionKey, message.actionSeq ?? message.seq, allow ? { decision: "allow" } : null);
     } finally {
       setSubmitting(false);
     }
@@ -365,12 +363,18 @@ function ToolPermissionCard({ message }: { message: Message }) {
 }
 
 export function QuestionCard({ message }: { message: Message }) {
-  return message.question?.permission
-    ? <ToolPermissionCard key={message.question.requestId} message={message} />
-    : <AskQuestionCard key={message.seq} message={message} />;
+  const sessionKey = useScopedSessionKey();
+  const question = message.question;
+  // A bridge re-ask can change requestId on the same row, and a history
+  // reload can renumber it. Keep local answers only for that pane's action.
+  const action = question?.permission ? question.requestId : message.actionSeq ?? message.seq;
+  const key = JSON.stringify([sessionKey, question?.runId, action]);
+  return question?.permission
+    ? <ToolPermissionCard key={key} message={message} sessionKey={sessionKey} />
+    : <AskQuestionCard key={key} message={message} sessionKey={sessionKey} />;
 }
 
-function AskQuestionCard({ message }: { message: Message }) {
+function AskQuestionCard({ message, sessionKey }: ScopedCardProps) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLDivElement>(null);
   const question = message.question;
@@ -387,7 +391,7 @@ function AskQuestionCard({ message }: { message: Message }) {
     typeOther,
     answer,
     skip,
-  } = useQuestionAnswers(question?.questions ?? EMPTY_QUESTIONS, message.actionSeq ?? message.seq);
+  } = useQuestionAnswers(question?.questions ?? EMPTY_QUESTIONS, sessionKey, message.actionSeq ?? message.seq);
   if (!question || !current) return null;
   const { questions } = question;
   const field = answerKey(current);

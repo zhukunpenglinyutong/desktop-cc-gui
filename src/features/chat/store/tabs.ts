@@ -288,8 +288,9 @@ export function createTabActions(
       const from = closedTabCache[i];
       // Both the session event and the send response log key migrations,
       // even without attachments. Follow a first send closed before its id arrived.
+      // A refresh may retire uploads before the history itself is removed.
       const key = moved
-        ? resolveAttachmentKey(state.composerAttachmentMoves, from, prev.composerAttachmentMoves?.seq ?? 0)
+        ? resolveAttachmentKey(state.composerAttachmentMoves, from, prev.composerAttachmentMoves?.seq ?? 0) ?? from
         : from;
       const current = state.bySession[key];
       if (!current || open?.has(key) || (moved && closedTabCache.lastIndexOf(key) > i)) {

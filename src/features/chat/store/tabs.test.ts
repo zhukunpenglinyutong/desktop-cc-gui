@@ -5,6 +5,7 @@ import { deriveActiveMonitorItems, selectActiveMonitorStatuses } from "../active
 import { handleEngineEvents, type EngineEventDeps } from "./engine-events";
 import type { ActiveSession } from "./persistence";
 import { EMPTY_SESSION, type SessionState } from "./stream";
+import { dropComposerState, NO_ATTACHMENT_MOVES } from "./attachments";
 import { createTabActions } from "./tabs";
 import type { ChatStore } from "./types";
 
@@ -39,7 +40,7 @@ function setup(tabs: ActiveSession[], bySession: Record<string, SessionState>) {
     retryingByKey: {},
     drafts: {},
     composerAttachments: {},
-    composerAttachmentMoves: [],
+    composerAttachmentMoves: NO_ATTACHMENT_MOVES,
     unseen: {},
     providers: {},
     models: {},
@@ -147,6 +148,16 @@ describe("closedTabCache eviction", () => {
     actions.closeTab("omp", "s1", "/ws");
     expect(store.getState().bySession["omp/s1"]).toBeUndefined();
     expect(cancel).toHaveBeenCalledExactlyOnceWith("omp/s1");
+  });
+
+  it("counts closed histories even when an engine refresh has already retired their attachments", () => {
+    const tabs = ["a", "b", "c", "d", "e"].map(makeTab);
+    const { store, actions } = setup(tabs, Object.fromEntries(tabs.map((tab) =>
+      [`omp/${tab.sessionId}`, makeSession(10)])));
+    actions.closeTab("omp", "a", "/ws");
+    store.setState((s) => ({ ...dropComposerState(s, ["omp/a"]), archivedSessionKeys: { "omp/a": true } }));
+    for (const tab of tabs.slice(1)) actions.closeTab("omp", tab.sessionId, "/ws");
+    expect(Object.keys(store.getState().bySession)).toEqual(["omp/b", "omp/c", "omp/d", "omp/e"]);
   });
 
   it("does not re-price growing messages per delta and rechecks the count once all turns settle", async () => {

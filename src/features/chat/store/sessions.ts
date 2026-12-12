@@ -36,7 +36,7 @@ import {
   updatePendingPlanReviews,
   withoutPendingPlanReviews,
 } from "./plan-review";
-import { withoutComposerAttachments } from "./attachments";
+import { dropComposerState } from "./attachments";
 import i18n from "@/lib/i18n";
 import {
   listExternalSessionMetas,
@@ -95,6 +95,15 @@ function archivedKeyMap(sessions: SessionMeta[]): Record<string, true> {
       true as const,
     ]),
   );
+}
+
+// Refresh can return the same archive list repeatedly. Only new removals
+// invalidate outstanding callbacks, otherwise polling would exhaust the log.
+function dropArchivedAttachments(s: ChatStore, archived: Record<string, true>) {
+  const removed = Object.keys(archived).filter(
+    (key) => !s.archivedSessionKeys[key] || s.composerAttachments[key],
+  );
+  return removed.length ? dropComposerState(s, removed) : {};
 }
 
 function withoutArchived(
@@ -988,13 +997,6 @@ export function createSessionActions(
           delete streamingByKey[key];
           delete retryingByKey[key];
         }
-        // Composer attachments die with their session, same as the draft
-        // above: a hidden conversation must not keep a picture (and its
-        // sandbox file reference) alive.
-        const composerAttachments = withoutComposerAttachments(
-          s.composerAttachments,
-          Object.keys(archivedSessionKeys),
-        );
         for (const meta of merged) {
           const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
           const current = bySession[key];
@@ -1042,7 +1044,7 @@ export function createSessionActions(
           unseen,
           streamingByKey,
           retryingByKey,
-          composerAttachments,
+          ...dropArchivedAttachments(s, archivedSessionKeys),
           openTabs,
           active,
         };
@@ -1065,6 +1067,7 @@ export function createSessionActions(
         return {
           engines,
           archivedSessionKeys: keys,
+          ...dropArchivedAttachments(s, keys),
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(keys)),
           ...(sessions
             ? {
@@ -1481,7 +1484,7 @@ export function createSessionActions(
           bySession,
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, [key]),
           drafts,
-          composerAttachments: withoutComposerAttachments(s.composerAttachments, [key]),
+          ...dropComposerState(s, [key]),
           unseen: omitKey(s.unseen, key),
           actionError: null,
         };
@@ -1537,7 +1540,7 @@ export function createSessionActions(
           bySession,
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, [key]),
           drafts,
-          composerAttachments: withoutComposerAttachments(s.composerAttachments, [key]),
+          ...dropComposerState(s, [key]),
           streamingByKey,
           retryingByKey,
           unseen: omitKey(s.unseen, key),

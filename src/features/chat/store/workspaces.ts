@@ -4,9 +4,9 @@ import i18n from "@/lib/i18n";
 import { newId } from "@/lib/id";
 import { pruneMentionIndex } from "@/components/application/ai-chat/mention-files";
 import { pruneSlashCommands } from "@/components/application/ai-chat/slash-commands";
-import { persistTabs, sessionKey, type ActiveSession } from "./persistence";
+import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./persistence";
 import { persistSettings } from "./settings-persist";
-import { withoutComposerAttachments } from "./attachments";
+import { dropComposerState } from "./attachments";
 import { withoutPendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
@@ -130,6 +130,9 @@ export function createWorkspaceActions(
           }
         }
         const current = get();
+        for (const tab of current.openTabs) {
+          if (tab.workspacePath === removedPath) dead.add(sessionKey(tab.engine, tab.sessionId, removedPath));
+        }
         for (const [key, reviews] of Object.entries(current.pendingPlanReviewsByKey)) {
           if (reviews.some((review) => review.workspacePath === removedPath)) dead.add(key);
         }
@@ -140,8 +143,15 @@ export function createWorkspaceActions(
           // A pending chat may hold only pictures: no draft, no session yet.
           ...Object.keys(current.composerAttachments),
         ]) {
-          if (key.startsWith("new:") && key.endsWith(`:${removedPath}`)) {
+          if (parseDraftSessionKey(key)?.workspacePath === removedPath) {
             dead.add(key);
+          }
+        }
+        // A native session key omits the path. Keep shared state while a
+        // second workspace still has the same conversation open.
+        for (const tab of current.openTabs) {
+          if (tab.workspacePath !== removedPath) {
+            dead.delete(sessionKey(tab.engine, tab.sessionId, tab.workspacePath));
           }
         }
         if (dead.size > 0) {
@@ -160,12 +170,12 @@ export function createWorkspaceActions(
               pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, dead),
               drafts,
               unseen,
-              composerAttachments: withoutComposerAttachments(
-                s.composerAttachments,
-                dead,
-              ),
+              ...dropComposerState(s, dead, removedPath),
             };
           });
+        } else {
+          // A closed, still-empty draft may have a picker or import in flight.
+          set((s) => dropComposerState(s, dead, removedPath));
         }
         const openTabs = get().openTabs.filter(
           (t) => t.workspacePath !== removedPath,

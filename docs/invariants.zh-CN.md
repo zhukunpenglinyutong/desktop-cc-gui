@@ -1,6 +1,6 @@
 # CCGUI 工程验证指南
 
-优先确认哪些行为必须始终成立，再设计能推翻它们的输入。以下记录首批已经接入回归的场景。每行只覆盖列出的边界。
+优先确认哪些行为必须始终成立，再设计能推翻它们的输入。下表列出已接入回归的场景与边界。整轮结果、历史修复索引与未测项见[对话专项验收](../.reports/chat-acceptance.zh-CN.md)。
 
 ## 执行入口
 
@@ -12,7 +12,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib db::tests::session_model
 pnpm bench:reveal
 ```
 
-第一条运行 Node 回归与相关 Vitest 文件。这些测试也随 `pnpm test` 运行。[Frontend invariants](../.github/workflows/frontend-invariants.yml) 在 PR 新建、更新提交、重新打开、编辑或转为待评审时执行同一命令。同一 PR 的旧任务会自动取消。工作流使用只读权限，按锁文件安装且禁用依赖安装脚本。第二条在临时 SQLite 库验证模型选择，已有 Windows 库测试也会执行。第三条仅测量展示控制器的更新耗时。浏览器验证方法见 [React 回放说明](../tests/browser/README.md)。
+第一条运行 Node 回归和[专项清单](../vitest.invariants.config.ts)中的 Vitest 文件。清单里的文件改名或删除时，配置加载会报错。这些测试也随 `pnpm test` 运行。[Frontend invariants](../.github/workflows/frontend-invariants.yml) 在 PR 新建、更新提交、重新打开、编辑或转为待评审时执行同一命令。同一 PR 的旧任务会自动取消。工作流使用只读权限，按锁文件安装且禁用依赖安装脚本。第二条在临时 SQLite 库验证模型选择，已有 Windows 库测试也会执行。第三条仅测量展示控制器的更新耗时。浏览器验证方法见 [React 回放说明](../tests/browser/README.md)。
 
 ## 核心不变量和已知反例
 
@@ -35,6 +35,10 @@ pnpm bench:reveal
 | 持久化 | 相同会话 ID 在不同引擎下独立。乱序写入后，重开数据库仍读取时间戳最新的请求模型 | [数据库测试](../src-tauri/src/db.rs) 的 `session_model_survives_reopen_per_engine_and_session_in_any_write_order` 穷举三次写入的六种排列，含无记录的引擎 |
 | 分屏 | 拖动途中切换落点不触发拖拽源额外提交。在一致的页签快照下，非空格子只引用已打开的会话，同一会话至多占一格。空格可以重复 | [分屏同步](../src/features/chat/split/store.test.ts) 覆盖关闭活动页签、切换到空格、草稿转正及冷启动。[拖动回放](../src/features/chat/split/SplitLayout.test.tsx) 检查落点高亮、实际分屏、焦点和源行提交次数 |
 | Markdown 高亮 | 缓存命中和淘汰不改变最终高亮与复制原文。纯文本代码块命中缓存后保留选区，组件扩展修改节点不能污染共享缓存 | [高亮对照](../tests/cached-highlight.test.ts) 使用独立的 rehype-highlight 参考结果。[长代码回归](../src/features/chat/components/Markdown.test.tsx) 覆盖未知语言、未闭合围栏、转义、复制、选区及插件卸载 |
+| 问答与审批 | 侧栏和输入区指向同一待办。不同会话或轮次的回答、提交状态相互隔离。同一问题重编号或续帧时保留输入 | [监控组合](../src/features/chat/active-monitor.test.ts) 穷举 96 种状态。[组件联动](../src/features/chat/active-monitor.test.tsx) 和[问答回放](../src/features/chat/question.test.tsx) 覆盖旧轮审批、同序号、迟到回执及 OMP 续帧 |
+| 待发图片 | 图片、预览和错误只跟随原会话。键复用后，已删除、归档或无法追溯的请求不能写回 | [归属对照](../src/features/chat/store/attachments.test.ts) 把 300 组延迟保存与即时保存的最终归属比较。[会话迁移](../src/features/chat/store/composer-attachments.test.ts) 和[异步导入](../src/features/chat/components/use-composer-images.test.tsx) 检查共享历史、工作区移除和迟到回调 |
+| 工作区菜单缓存 | 失效后再次读取不等待旧请求。旧请求的成功、失败或结束都不能影响更新的结果 | [请求交错](../src/components/application/ai-chat/create-root-cache-store.test.ts) 穷举失效或移除、返回顺序、成功或失败。没有新请求时已开菜单可展示过期内容，下一次打开仍重新读取 |
+| 插件文件事件 | 同包和分包的单文件写入以解析后的路径为准。失败项不报修改，多目标编辑不把合并预览发给单个文件 | [事件对照](../src/features/chat/normalized-runtime-events.test.ts) 覆盖路径别名、非文件目标、逐文件结果、两种错误标记和结果重放 |
 | 插件生命周期 | 卸载清理宿主管理的注册与样式，旧加载不得激活、覆盖或隔离新实例。旧实例不能重新订阅或替换新命令。同一管理窗口内同一插件的重试、开关和卸载按操作顺序写入 | [加载器](../src/features/plugins/runtime/loader.test.ts) 与 [插件管理](../src/features/plugins/manager/usePlugins.test.ts) 使用假插件、事件总线和可控异步返回。该队列不协调跨窗口和安装写入。浏览器已经开始执行的模块顶层代码无法撤回 |
 
 ## 把历史缺陷转成回归

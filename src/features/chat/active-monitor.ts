@@ -1,9 +1,8 @@
-import type { Message } from "@/lib/ipc";
+import { pendingInteractions } from "./pending-interactions";
 import { parseDraftSessionKey, sessionKey, type ActiveSession } from "./store/persistence";
 import type { ChatStore } from "./store/types";
 
-type InteractionStatus = "permission" | "question";
-type MonitorStatus = InteractionStatus | "plan" | "running";
+type MonitorStatus = "permission" | "question" | "plan" | "running";
 type StatusByKey = Partial<Record<string, MonitorStatus>>;
 
 interface ActiveMonitorItem {
@@ -16,29 +15,6 @@ interface ActiveMonitorItem {
   retrying: boolean;
 }
 
-function awaitingInteraction(messages: Message[]): InteractionStatus | undefined {
-  let pendingGrant = false;
-  let pendingQuestion = false;
-  for (const message of messages) {
-    if (message.role === "question" && message.question?.status === "pending") {
-      if (message.question.permission || message.question.kind === "permission") return "permission";
-      pendingQuestion = true;
-    }
-    if (message.role === "grant" && message.grant?.status === "pending" && message.path) pendingGrant = true;
-  }
-  // A directory grant stays actionable after the CLI carries on with the turn.
-  return pendingQuestion ? "question" : pendingGrant ? "permission" : undefined;
-}
-
-// Histories are immutable. Only scan the changed history on a stream flush,
-// and release its cache entry when the history itself is collected.
-const awaitingByHistory = new WeakMap<Message[], InteractionStatus | undefined>();
-
-function cachedAwaitingInteraction(messages: Message[]) {
-  if (!awaitingByHistory.has(messages)) awaitingByHistory.set(messages, awaitingInteraction(messages));
-  return awaitingByHistory.get(messages);
-}
-
 /** The status values stay shallow-equal while only message text is streaming. */
 export function selectActiveMonitorStatuses({
   bySession,
@@ -48,8 +24,10 @@ export function selectActiveMonitorStatuses({
   const statuses: StatusByKey = {};
   for (const key of Object.keys(streamingByKey)) statuses[key] = "running";
   for (const [key, session] of Object.entries(bySession)) {
-    const awaiting = cachedAwaitingInteraction(session.messages);
-    if (awaiting) statuses[key] = awaiting;
+    const { question, hasDirectoryGrant } = pendingInteractions(session.messages);
+    const prompt = question?.message.question;
+    if (prompt) statuses[key] = prompt.permission || prompt.kind === "permission" ? "permission" : "question";
+    else if (hasDirectoryGrant) statuses[key] = "permission";
     else if (session.streaming) statuses[key] = "running";
   }
   for (const key of Object.keys(pendingPlanReviewsByKey)) statuses[key] = "plan";

@@ -1,4 +1,4 @@
-import { act, useMemo, useRef } from "react";
+import { act, useMemo, useRef, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import i18n from "@/lib/i18n";
 import type { Message, SessionMeta, Workspace } from "@/lib/ipc";
 import { ChatSidebarFrame } from "./ChatSidebarFrame";
 import * as centerSurfaces from "./center-surfaces";
+import { QuestionDock } from "./components/QuestionDock";
 import { installSplitSync, paneIdForSession, useSplitStore } from "./split/store";
 import { findPane, makeBranch, makePane } from "./split/tree";
 import { sessionKey, useChatStore } from "./store";
@@ -114,10 +115,11 @@ describe("sidebar active monitor", () => {
     vi.restoreAllMocks();
   });
 
-  async function render() {
+  async function render(extra?: ReactNode) {
     await act(async () => root.render(
-      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <MemoryRouter>
         <Sidebar />
+        {extra}
       </MemoryRouter>,
     ));
   }
@@ -194,6 +196,45 @@ describe("sidebar active monitor", () => {
     expect(row("OMP question").textContent).toContain("Awaiting answer");
     runRouting.delete("omp-permission-run");
     runRouting.delete("omp-question-run");
+  });
+
+  it("matches the visible question while a previous turn's approval settles late", async () => {
+    const active = { engine: "claude", sessionId: review.sessionId, workspacePath: review.workspacePath };
+    const stale: Message = {
+      seq: 1, role: "question", text: "Edit", ts: null,
+      question: {
+        runId: "old", requestId: "same", status: "pending", questions: [],
+        permission: { toolName: "Edit", input: {} },
+      },
+    };
+    const current: Message = {
+      seq: 2, role: "question", text: "Which file?", ts: null,
+      question: {
+        runId: "current", requestId: "same", status: "pending",
+        questions: [{ question: "Which file?", header: "File", options: [{ label: "README" }] }],
+      },
+    };
+    useChatStore.setState({
+      active, activeEngine: active.engine, sessions: [{ ...review, ...active }], openTabs: [active],
+      bySession: { "claude/review": { ...EMPTY_SESSION, messages: [stale, current] } },
+    });
+    await render(<QuestionDock />);
+    expect(container.textContent).toContain("Which file?");
+    expect(row("Check API").textContent).toContain("Awaiting answer");
+
+    const settle = (runId: string) => act(async () => handleEngineEvents([{
+      engine: active.engine, sessionId: active.sessionId, runId, seq: 3,
+      kind: "question_settled", data: { requestId: "same" },
+    }], {
+      set: useChatStore.setState, get: useChatStore.getState,
+      drainQueue: vi.fn(), markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn(),
+    }));
+    await settle("old");
+    expect(container.textContent).toContain("Which file?");
+    expect(row("Check API").textContent).toContain("Awaiting answer");
+    await settle("current");
+    expect(container.textContent).not.toContain("Which file?");
+    expect(monitor()).toBeNull();
   });
 
   it("renders the monitor before workspaces, with a count, statuses and collapse control", async () => {
