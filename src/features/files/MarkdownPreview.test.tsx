@@ -17,8 +17,10 @@ vi.hoisted(() => {
   };
 });
 
+import type { FileContent } from "@/lib/ipc";
 import { fileUrl } from "@/lib/platform";
 import { MarkdownPreview } from "./MarkdownPreview";
+import { installFilesBridge, readRemoteAware } from "./remote-files";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -145,6 +147,63 @@ describe("MarkdownPreview image sources", () => {
       expect(url).not.toMatch(/^(?:javascript:|vbscript:|file:|data:text)/i);
       expect(url).not.toContain("msgbox");
     }
+  }, 60_000);
+
+  // Switching files inside one preview instance (same tab, only `path` moves)
+  // used to keep the first document's directory: every image and relative link
+  // in the second file resolved against the first file's folder.
+  it("re-resolves images and links when the same instance switches file", async () => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const draft = "![p](./pic.png)\n\n[d](./plan.md)\n";
+
+    await act(async () => {
+      root?.render(<MarkdownPreview path="D:\\first\\intro.md" draft={draft} />);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    expect(assetPath(container.querySelector("img")?.getAttribute("src") ?? null)).toBe(
+      "D:/first/pic.png",
+    );
+
+    await act(async () => {
+      root?.render(<MarkdownPreview path="D:\\second\\README.md" draft={draft} />);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    expect(assetPath(container.querySelector("img")?.getAttribute("src") ?? null)).toBe(
+      "D:/second/pic.png",
+    );
+    expect(container.querySelector('a[href="./plan.md"]')?.getAttribute("title")).toBe(
+      "D:/second/plan.md",
+    );
+  }, 60_000);
+
+  // A document served by the remote (WSL) reader has no local directory the
+  // images could live in, and remote images are not supported yet: the preview
+  // must show the alt text instead of pointing a ccgui-asset URL at a path that
+  // exists on the other host only.
+  it("shows alt text instead of images for a remotely served document", async () => {
+    const remotePath = "//wsl$/home/u/README.md";
+    installFilesBridge(async () => {});
+    const remoteText = (body: string): FileContent => ({
+      kind: "text",
+      text: body,
+      dataUrl: null,
+      truncated: false,
+    });
+    window.__ccguiFiles?.registerRemoteFileReader(async () => remoteText("remote"));
+    await readRemoteAware(remotePath, async () => remoteText("local"));
+    expect(window.__ccguiFiles?.isRemote(remotePath)).toBe(true);
+
+    const element = await mount(remotePath, "![示意图](./pic.png)\n");
+    expect(element.querySelector("img")).toBeNull();
+    expect(element.textContent).toContain("示意图");
+
+    window.__ccguiFiles?.registerRemoteFileReader(null);
   }, 60_000);
 
   // Streamdown 2.6 caches its unified processor per plugin *function name* + the

@@ -8,11 +8,29 @@ const BROWSER_LOADABLE_SRC_RE = /^(?:https?:|data:|blob:|asset:)/i;
  *  whether it may stay (currently: it strips every one of them). */
 const EXPLICIT_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
-/** Only these extensions are worth turning into a file URL. */
-const IMAGE_EXTENSION_RE = /\.(?:apng|avif|bmp|gif|jpe?g|png|svg|webp)(?:[?#].*)?$/i;
+/** Only these extensions are worth turning into a file URL — the same allow-list
+ *  the backend serves (files::image_content_type), so a preview never asks for a
+ *  type the reader will refuse. */
+const IMAGE_EXTENSION_RE = /\.(?:apng|avif|bmp|gif|ico|jpe?g|jpe|png|svg|webp)(?:[?#].*)?$/i;
 
 /** Drive-letter, POSIX-root and UNC paths are files, not URL schemes. */
 const ABSOLUTE_PATH_RE = /^([a-zA-Z]:[\\/]|\/|\\\\)/;
+
+/**
+ * `//host.tld/a.png` — a page address whose scheme the author omitted. Only a
+ * dotted host (or `localhost`) counts: a bare `//name/a.png` is a Windows share
+ * spelled with forward slashes (`//wsl$/u/a.png`, the WSL plugin's form) and
+ * stays a local path. Treating a web address as `\\\\host\\share` sent the
+ * backend off to canonicalize a network path before any authorization check and
+ * dropped the query string.
+ */
+const SCHEME_RELATIVE_WEB_RE = /^\/\/(?:localhost(?::\d+)?|[^\\/$?#:\s]+\.[^\\/$?#:\s]+)(?:[\\/]|$)/i;
+
+/** `//cdn.example.invalid/a.png?v=9` → `https://cdn.example.invalid/a.png?v=9`;
+ *  everything else (including a share-spelled `//wsl$/…`) is returned as is. */
+export function schemeRelativeToHttps(src: string): string {
+  return SCHEME_RELATIVE_WEB_RE.test(src) ? `https:${src}` : src;
+}
 
 /** `a/../b` → `b`, `./x` → `x`; keeps drive letters and UNC roots.
  *  Shared with the preview link resolver, which opens files next to the md. */
@@ -59,6 +77,10 @@ export function resolveMarkdownImageSrc(src: string, sourceFilePath: string): st
   // Loadable srcs come back byte-for-byte: decoding a `data:` or `asset:` URL
   // would rewrite what the webview already accepts.
   if (BROWSER_LOADABLE_SRC_RE.test(src)) return src;
+  // A scheme-relative page address goes out as https, query intact — it is not
+  // a local path and must never be spelled as one.
+  const web = schemeRelativeToHttps(src);
+  if (web !== src) return web;
   // Drop a real URL suffix from the raw src, *before* decoding: an unencoded
   // `?`/`#` is a query/fragment, while `%23` is a literal `#` in the file name
   // (`ch%231.png` is `ch#1.png`, and stripping after decoding cut it to `ch`).

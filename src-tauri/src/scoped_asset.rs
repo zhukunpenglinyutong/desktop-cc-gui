@@ -94,9 +94,10 @@ pub(crate) fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
             .app_handle()
             .try_state::<Arc<crate::db::Db>>()
             .map(|state| Arc::clone(&state));
-        // Off the webview thread: every request reads the database and the
-        // file, and a preview can pull a handful of images at once.
-        tauri::async_runtime::spawn(async move {
+        // Off the webview thread *and* off the async workers: every request
+        // reads the database and the file, and a preview can pull a handful of
+        // images at once.
+        tauri::async_runtime::spawn_blocking(move || {
             let response = match db {
                 Some(db) => handle(&request, &db),
                 None => text_response(StatusCode::NOT_FOUND, "asset scope unavailable"),
@@ -267,6 +268,101 @@ mod tests {
             StatusCode::NOT_FOUND,
             "移除工作区后，下一次取图必须被拒"
         );
+    }
+
+    /// A workspace row registered from another host (`meta.wsl`) names a path
+    /// on *that* host; the same spelling here is a different directory. It used
+    /// to authorize the local one, so the desktop preview could read images from
+    /// a plain local folder that was never granted.
+    #[test]
+    fn remote_workspace_record_does_not_authorize_the_local_path() {
+        let _home = TestHome::new();
+        let scratch = Scratch::new("ccgui-asset-remote");
+        let local = Scratch::new("ccgui-asset-remote-local");
+        std::fs::write(local.0.join("pic.png"), png()).unwrap();
+        let pic = local.0.join("pic.png");
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name, meta) VALUES('w1', ?1, 'proj', ?2)",
+                rusqlite::params![
+                    local.0.to_string_lossy().to_string(),
+                    r#"{"wsl":{"hostId":"h1","distro":"Ubuntu"}}"#
+                ],
+            )
+            .unwrap();
+
+        assert_eq!(
+            handle(&get(&pic), &db).status(),
+            StatusCode::NOT_FOUND,
+            "远程工作区记录不能授权本机同名目录"
+        );
+        db.add_granted_root(&local.0.to_string_lossy()).unwrap();
+        assert_eq!(
+            handle(&get(&pic), &db).status(),
+            StatusCode::OK,
+            "另行授予本地目录权限后应可读"
+        );
+        db.remove_granted_root(&local.0.to_string_lossy()).unwrap();
+        assert_eq!(
+            handle(&get(&pic), &db).status(),
+            StatusCode::NOT_FOUND,
+            "撤销本地权限后应再次拒绝"
+        );
+    }
+
+    /// A Windows share path is untrusted input: `\\srv\share\pic.png` in a
+    /// preview used to reach `canonicalize` — a network round trip, possibly a
+    /// credential prompt — before any authorization check. A share nothing
+    /// covers must not be looked at, not even once.
+    #[test]
+    fn unauthorized_share_is_refused_before_any_filesystem_access() {
+        let _home = TestHome::new();
+        let scratch = Scratch::new("ccgui-asset-share");
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+
+        let before = files::request_path_probes();
+        let response = handle(&get(Path::new(r"\\ccgui-test.invalid\share\pic.png")), &db);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            files::request_path_probes(),
+            before,
+            "an unauthorized share must not be touched, not even once"
+        );
+    }
+
+    /// An authorized share passes the lexical gate and only then gets the
+    /// real-path re-check — that is what makes a workspace living on a share
+    /// readable while keeping the gate in front of the network.
+    ///
+    /// `\\localhost\C$` is the one share a Windows test host reliably has; on a
+    /// host without it (or on macOS/Linux, where this is not a share at all) the
+    /// case is reported as skipped instead of silently passing.
+    #[test]
+    fn authorized_share_is_read_after_the_lexical_gate() {
+        let _home = TestHome::new();
+        let scratch = Scratch::new("ccgui-asset-share2");
+        let share = Path::new(r"\\localhost\C$");
+        let image = share.join(r"Windows\Web\Wallpaper\Windows\img0.jpg");
+        if !image.is_file() {
+            eprintln!(r"skipped: no reachable \localhost\C$ share on this host");
+            return;
+        }
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        db.add_granted_root(&share.to_string_lossy()).unwrap();
+
+        let before = files::request_path_probes();
+        let response = handle(&get(&image), &db);
+        assert_eq!(
+            files::request_path_probes(),
+            before + 1,
+            "an authorized share must reach the real-path check"
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header_of(&response, "content-type"), Some("image/jpeg"));
+        assert!(!response.body().is_empty());
     }
 
     /// A page, a file outside the boundary and a non-image in an authorized

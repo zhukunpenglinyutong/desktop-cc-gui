@@ -53,6 +53,33 @@ describe("resolveMarkdownImageSrc", () => {
     expect(assetPath(resolveMarkdownImageSrc("./pic.png#frag", SOURCE))).toBe("D:/proj/pic.png");
   });
 
+  // `//cdn.example.invalid/x.png?v=9` is a page-relative address the author
+  // omitted the scheme on, not a Windows share: turning it into `\\\\host\\share`
+  // made the backend canonicalize a network path before any authorization
+  // check, and dropped the query. A bare `//name/...` (`//wsl$/u/a.png`) is how
+  // the WSL plugin spells a real share and stays a local path.
+  it("treats a scheme-relative web address as https and keeps its query", () => {
+    expect(resolveMarkdownImageSrc("//cdn.example.invalid/assets/banner.png?v=9", SOURCE)).toBe(
+      "https://cdn.example.invalid/assets/banner.png?v=9",
+    );
+    expect(resolveMarkdownImageSrc("//LOCALHOST:8443/a.png", SOURCE)).toBe(
+      "https://LOCALHOST:8443/a.png",
+    );
+    // No dot and no localhost: a share spelled with forward slashes stays a file.
+    expect(assetPath(resolveMarkdownImageSrc("//wsl$/u/a.png", SOURCE))).toBe("\\\\wsl$\\u\\a.png");
+    expect(assetPath(resolveMarkdownImageSrc(String.raw`\\server\share\a.png`, SOURCE))).toBe(
+      String.raw`\\server\share\a.png`,
+    );
+  });
+
+  // The backend's extension allow-list also serves .ico and .jpe; the preview
+  // used to leave those srcs unresolved, so the image 404'd against the app
+  // origin even though the file was readable.
+  it("resolves every extension the backend serves", () => {
+    expect(assetPath(resolveMarkdownImageSrc("./favicon.ico", SOURCE))).toBe("D:/proj/favicon.ico");
+    expect(assetPath(resolveMarkdownImageSrc("./pic.jpe", SOURCE))).toBe("D:/proj/pic.jpe");
+  });
+
   it("does not rewrite remote, inline or asset URLs", () => {
     for (const src of [
       "https://example.com/a.png",

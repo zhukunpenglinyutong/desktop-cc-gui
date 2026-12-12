@@ -947,7 +947,14 @@ async fn file_handler(
         return StatusCode::FORBIDDEN.into_response();
     }
     let db = ctx.app.state::<crate::AppState>().db.clone();
-    let Some((bytes, mime)) = read_scoped_file(Path::new(&q.path), &db) else {
+    // The read touches the database and the disk; keep it off the async workers.
+    let read = tokio::task::spawn_blocking(move || {
+        read_scoped_file(Path::new(&q.path), &db)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((bytes, mime)) = read else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut response = Response::builder()
@@ -1668,6 +1675,49 @@ mod tests {
         assert!(
             read_scoped_file(&real_home.join("pic.png"), &db).is_some(),
             "a home image reached through the canonical path must still be served"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A workspace registered from another host (`meta.wsl`) names a directory
+    /// on *that* host. The same spelling exists here, and the record used to
+    /// authorize it, so `/file` served local images out of a folder the user
+    /// never granted. Granting the local directory explicitly still works, and
+    /// revoking it takes the access away again.
+    #[test]
+    fn file_route_ignores_remote_workspace_records() {
+        let _home = SettingsHome::new();
+        let scratch = scratch_dir("ccgui-scope-remote");
+        let local = scratch.join("proj");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("pic.png"), PNG).unwrap();
+        let pic = local.join("pic.png");
+
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name, meta) VALUES('w1', ?1, 'proj', ?2)",
+                rusqlite::params![
+                    local.to_string_lossy().to_string(),
+                    r#"{"wsl":{"hostId":"h1","distro":"Ubuntu"}}"#
+                ],
+            )
+            .unwrap();
+
+        assert!(
+            read_scoped_file(&pic, &db).is_none(),
+            "远程工作区记录不能授权本机同名目录"
+        );
+        db.add_granted_root(&local.to_string_lossy()).unwrap();
+        assert!(
+            read_scoped_file(&pic, &db).is_some(),
+            "另行授予本地目录权限后应可读"
+        );
+        db.remove_granted_root(&local.to_string_lossy()).unwrap();
+        assert!(
+            read_scoped_file(&pic, &db).is_none(),
+            "撤销本地权限后应再次拒绝"
         );
 
         let _ = std::fs::remove_dir_all(&scratch);
