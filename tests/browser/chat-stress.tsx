@@ -1,7 +1,5 @@
 import { useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
-import "../../src/index.css";
-import "@/lib/i18n";
 import type { Message } from "@/lib/ipc";
 import { MessageTimeline } from "@/features/chat/components/MessageTimeline";
 import { useChatStore } from "@/features/chat/store";

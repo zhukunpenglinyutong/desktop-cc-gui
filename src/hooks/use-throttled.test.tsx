@@ -12,7 +12,10 @@ it("backs off after a slow Markdown commit even when the next store updates are 
   const root = createRoot(container);
   function Body({ text }: { text: string }) {
     // Child layout work finishes before the parent's measurement.
-    useLayoutEffect(() => { now += text === "ab" ? 25 : 1; }, [text]);
+    useLayoutEffect(() => {
+      // A fast commit can finish within a single WebView clock tick.
+      if (text !== "abcde") now += text === "ab" ? 25 : 1;
+    }, [text]);
     return <p>{text}</p>;
   }
   function Probe({ source, live }: { source: string; live: boolean }) {
@@ -34,7 +37,8 @@ it("backs off after a slow Markdown commit even when the next store updates are 
     act(() => vi.advanceTimersByTime(1));
     expect(container.textContent).toBe("abcd");
     expect(render("abcde")).toBe("abcde");
-    expect(render("abcdef", false)).toBe("abcdef");
+    expect(render("abcdef")).toBe("abcdef");
+    expect(render("abcdefg", false)).toBe("abcdefg");
   } finally {
     act(() => root.unmount());
     clock.mockRestore();

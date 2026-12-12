@@ -76,9 +76,37 @@ event handler directly. The two title changes report synthetic test data.
 | `resizeSamples`, `maxResizeGap` | Count of virtual content resize observations and maximum remaining scroll distance in CSS pixels after the follow handler runs. No screen capture. |
 | `hidden`, `reducedMotion` | Whether the document was hidden during sampling, and the system motion preference. Compare like settings. |
 
-Native runs additionally require a visible document, recorded live commits,
+Native timeline runs additionally require a visible document, recorded live commits,
 multiple size observations and no more than 1 px left to scroll after any
 observed resize. Performance values are measurements, not CI thresholds.
+
+### Long Markdown replay
+
+Run `pnpm bench:chat:native rich50 rich100 code50 code100` or append one
+mode such as `?code100` to the browser replay URL. These optional cases
+mount one real `Markdown` component in a 960 × 640 container after ten
+warm-up frames. They bypass the timeline, store, engine and IPC. The
+suffix gives the starting length in thousands of UTF-16 units. Each
+`rich` case here contains 125 or 250 paragraphs with GFM tables and
+TypeScript fences. Each `code` case contains one closed TypeScript fence.
+
+The first phase mounts a historical reply. `historyFirstMs` ends at the
+first frame with content, including the initial plain snapshot.
+`historyReadyMs` ends when all placeholders are gone and every code block
+has its highlighted final comment. The second phase appends a paragraph
+to the same reply in 60 packets at 20 ms intervals, settling on packet 60.
+`scheduledToDomP95Ms` includes missed deadlines and settlement, ending at
+the first sampled frame with each complete prefix. `liveRenderTotalMs`
+only sums live commits, excluding settlement. `historyMaxFrameMs` and
+`liveMaxFrameMs` are the longest frame callback gaps in each phase,
+including one extra frame at the end. None of these measures screen paint.
+
+Passing requires a visible document throughout measurement, live commits,
+exact paragraphs, table cells and code before and after appending, and
+complete, ordered packet boundaries in sampled frames. Every live sample
+also checks the code block count and the first and last code elements'
+identity and final highlight. These cases do not test typing inside an
+open fence or scrolling the virtual list.
 
 Open `/tests/browser/sidebar-loaded-sessions.html` for the session list's
 left-rail collapse control. Load another page of synthetic conversations,
@@ -193,12 +221,14 @@ Run the deterministic timing, grapheme, Markdown and store regressions with:
 node --experimental-strip-types --test tests/*.test.ts
 ```
 
-The presentation cursor still reveals text per frame. Markdown parses are
-budgeted separately: 32ms up to 4,000 UTF-16 units, 64ms up to 16,000, and 128ms
-above that. Completion bypasses the budget. These limits trade parser work
-against arrival latency; they do not guarantee a frame-time bound for very
-large Markdown documents. A live row that overran the budget extends its own
-interval (up to 160ms) so a 200 tok/s stream cannot starve the reveal frames.
+Markdown parsing has a separate budget from the presentation cursor.
+The base interval is 32 ms up to 4,000 UTF-16 units, 64 ms up to 16,000
+and 128 ms above that. With no Markdown extensions and a last measurable
+live commit of 3 ms or less, short replies skip this wait and replies over
+16,000 units keep a 64 ms interval. A zero clock reading preserves the
+last positive sample for this stream. Slow commits extend the interval
+up to 160 ms. Completion bypasses the budget. These limits cannot guarantee
+a frame-time bound for very large documents.
 
 Open `/tests/browser/thinking-reveal.html` to check the live thinking panel at
 provider speed: the real `ThinkingSurface` replays a 200 tok/s stream (100

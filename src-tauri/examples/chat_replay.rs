@@ -1,4 +1,4 @@
-//! pnpm bench:chat:native [plain|formatted|rich] ...
+//! pnpm bench:chat:native [plain|formatted|rich|rich50|rich100|code50|code100] ...
 //! Use the platform WebView with an empty test context. Do not initialize the
 //! app's data home, engine, plugins, session index or IPC command handlers.
 use serde_json::{json, Value};
@@ -86,8 +86,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("missing replay mode")?
         .into_string()
         .map_err(|_| "invalid mode")?;
-    if !matches!(mode.as_str(), "plain" | "formatted" | "rich") {
-        return Err("expected plain, formatted or rich".into());
+    if !matches!(
+        mode.as_str(),
+        "plain" | "formatted" | "rich" | "rich50" | "rich100" | "code50" | "code100"
+    ) {
+        return Err("unknown chat replay mode".into());
     }
     let mut context = tauri::test::mock_context(ReplayAssets::load(Path::new(&root))?);
     context.config_mut().identifier = "com.ccgui.chat-replay".into();

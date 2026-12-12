@@ -7,10 +7,10 @@ export { nextParseInterval, streamParseInterval };
 /** Base the cadence on the previous displayed Markdown snapshot. While the
  * timer is pending the parent can render many times without parsing. Those
  * cheap commits must not overwrite the last real measurement. */
-export function useLiveMarkdownText(source: string, live: boolean, allowImmediate: boolean): string {
+export function useLiveMarkdownText(source: string, live: boolean, allowFaster: boolean): string {
   const commitMs = useRef(0);
   const interval = live
-    ? nextParseInterval(streamParseInterval(source.length), commitMs.current, allowImmediate)
+    ? nextParseInterval(streamParseInterval(source.length), commitMs.current, allowFaster)
     : 0;
   const text = useThrottled(source, interval);
   // Timestamp taken in render and captured by this render's layout effect:
@@ -18,8 +18,15 @@ export function useLiveMarkdownText(source: string, live: boolean, allowImmediat
   // (React may replay or discard render work).
   const renderStartedAt = performance.now();
   useLayoutEffect(() => {
-    commitMs.current = live ? performance.now() - renderStartedAt : 0;
-    if (live) performanceRecorder.duration("liveRenderCommit", commitMs.current);
+    if (!live) {
+      commitMs.current = 0;
+      return;
+    }
+    const elapsed = performance.now() - renderStartedAt;
+    // Coarse WebView clocks can report 0ms. Keep the last usable sample
+    // for scheduling, but record the actual duration for diagnostics.
+    if (elapsed > 0) commitMs.current = elapsed;
+    performanceRecorder.duration("liveRenderCommit", elapsed);
   }, [live, text]);
   return text;
 }

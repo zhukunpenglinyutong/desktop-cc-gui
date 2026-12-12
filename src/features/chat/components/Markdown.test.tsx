@@ -254,6 +254,89 @@ describe("Markdown markdownRegistry merge (plan §4.2 #5)", () => {
 });
 
 describe("large document rendering", () => {
+  it("preserves a large fence's tokens, escaped text, selection and copy value across appends", async () => {
+    vi.useFakeTimers();
+    const value = 'const label = "</code><img src=x>中文 👩‍💻 e\u0301";\n' +
+      "// " + "大".repeat(18_000) + "\nconsole.log(label);";
+    const source = "```ts\n" + value + "\n```";
+    let dispose: Disposer | undefined;
+    try {
+      await renderStream(source);
+      const code = container.querySelector("pre code")!;
+      const token = code.querySelector(".hljs-string")!;
+      const expected = code.innerHTML;
+      expect(code.textContent).toBe(value + "\n");
+      expect(code.querySelector("img")).toBeNull();
+      const selection = document.createRange();
+      selection.selectNodeContents(token);
+      window.getSelection()!.addRange(selection);
+      await renderStream(source + "\n\n后文");
+      await renderStream(source + "\n\n后文完成", false);
+      expect(container.querySelector(".hljs-string")).toBe(token);
+      expect(window.getSelection()!.toString()).toBe(token.textContent);
+      expect(container.querySelectorAll(".md-codeblock-copy")).toHaveLength(1);
+      await act(async () => container.querySelector<HTMLButtonElement>(".md-codeblock-copy")!.click());
+      expect(copyText).toHaveBeenCalledWith(value);
+      // With an extension, ReactMarkdown must receive the full highlight tree.
+      await act(async () => {
+        dispose = markdownRegistry.register({
+          id: "plugin:test:long-code",
+          components: {
+            code: ({ node, children }) => {
+              // An extension may edit its own tree in place.
+              node?.children.splice(0, 1);
+              return <code data-full="yes">{children}</code>;
+            },
+          },
+        });
+      });
+      expect(container.querySelector("code[data-full]")?.innerHTML).toBe(expected);
+      await act(async () => dispose?.());
+      dispose = undefined;
+      expect(container.querySelector("pre code")?.innerHTML).toBe(expected);
+    } finally {
+      window.getSelection()!.removeAllRanges();
+      await act(async () => dispose?.());
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["", "unknown-ccgui"])("keeps the selected plain code node on cache hits for '%s'", async language => {
+    vi.useFakeTimers();
+    const source = "```" + language + "\n原文\n" + "字".repeat(18_000) + "\n```";
+    try {
+      await renderStream(source);
+      const text = container.querySelector("pre code")!.firstChild!;
+      const range = document.createRange();
+      range.setStart(text, 0);
+      range.setEnd(text, 2);
+      window.getSelection()!.addRange(range);
+      await renderStream(source + "\n\n后文");
+      expect(container.querySelector("pre code")!.firstChild).toBe(text);
+      expect(window.getSelection()!.toString()).toBe("原文");
+    } finally {
+      window.getSelection()!.removeAllRanges();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([true, false])("keeps growing code plain until closure or settlement (closed=%s)", async close => {
+    vi.useFakeTimers();
+    const code = "const name = 1;\n// " + "长".repeat(18_000);
+    const open = "```ts\n" + code;
+    try {
+      await renderStream(open);
+      await renderStream(open + "新🙂");
+      expect(container.querySelector("pre code")?.textContent).toBe(code + "新🙂\n");
+      expect(container.querySelector(".hljs-keyword")).toBeNull();
+      await renderStream(open + "新🙂" + (close ? "\n```" : ""), close);
+      expect(container.querySelector(".hljs-keyword")?.textContent).toBe("const");
+      expect(container.querySelector("pre code")?.textContent).toBe(code + "新🙂\n");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   const largeText = Array.from(
     { length: 320 },
     (_, i) => `## 段${i}\n\n内容 ${"字".repeat(40)} **粗体${i}**`,

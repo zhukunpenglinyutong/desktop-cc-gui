@@ -25,7 +25,7 @@ import {
 import { RevealText } from "./reveal-text";
 import { useLiveReveal } from "./use-live-reveal";
 import { planLiveMarkdown, type LiveMarkdown } from "./live-markdown";
-import { createCachedHighlighter, sharedCachedHighlighter } from "./cached-highlight";
+import { codeTokens, createCachedHighlighter, sharedCachedHighlighter } from "./cached-highlight";
 import { splitMarkdown } from "./markdown-chunks";
 import { openExternal } from "@/lib/platform";
 import { useTranslation } from "react-i18next";
@@ -208,6 +208,18 @@ const MarkdownChunk = memo(function MarkdownChunk({
   );
 });
 
+// Only the built-in highlighter's validated text/span tree reaches here.
+// Keep escaping in React, and memoize by the existing bounded cache entry.
+type Tokens = NonNullable<ReturnType<typeof codeTokens>>;
+function renderTokens(tokens: Tokens): ReactNode {
+  return tokens.map((token, i) => token.type === "text" ? token.value : (
+    <span key={i} className={token.properties.className.join(" ")}>{renderTokens(token.children)}</span>
+  ));
+}
+const HighlightedTokens = memo(function HighlightedTokens({ tokens }: { tokens: Tokens }) {
+  return <>{renderTokens(tokens)}</>;
+});
+
 /** Pull the raw text out of a rendered <code> node (hljs wraps tokens in
  * spans, so children is a tree, not a string). */
 function extractText(node: ReactNode): string {
@@ -270,19 +282,15 @@ export default memo(function Markdown({
   streaming?: boolean;
 }) {
   const contributions = useRegistry(markdownRegistry);
-  // Plugins and large documents keep the conservative parsing cadence.
-  const text = useLiveMarkdownText(
-    source, streaming, contributions.length === 0 && source.length <= PROGRESSIVE_MARKDOWN_FROM,
-  );
-  // External rehype plugins may mutate highlighted nodes in place. Avoid
-  // sharing cached subtrees with that pipeline so mutations cannot accumulate.
-  const hasExternalRehype = contributions.some((c) => c.rehypePlugins?.length);
+  const builtInOnly = contributions.length === 0;
+  const text = useLiveMarkdownText(source, streaming, builtInOnly);
+  // Both rehype plugins and component overrides can mutate highlighted nodes.
   const cachedHighlight = useMemo(
     () =>
-      hasExternalRehype
-        ? createCachedHighlighter(undefined, { entries: 0, characters: 0 })
-        : sharedCachedHighlighter,
-    [hasExternalRehype],
+      builtInOnly
+        ? sharedCachedHighlighter
+        : createCachedHighlighter(undefined, { entries: 0, characters: 0 }),
+    [builtInOnly],
   );
   // Historical rows need no reveal spans/subscriptions. Once a live row uses
   // them, retain its DOM shape on settle so selection does not jump.
@@ -420,7 +428,9 @@ export default memo(function Markdown({
         // plain text, never a navigable anchor.
         return <span>{children}</span>;
       },
-      code: ({ className, children }) => {
+      code: ({ node, className, children }) => {
+        const tokens = node && codeTokens(node);
+        if (tokens) return <code className={className}><HighlightedTokens tokens={tokens} /></code>;
         // Block code (inside <pre>) carries the hljs class — leave it alone.
         if (className) return <code className={className}>{children}</code>;
         const value = extractText(children).trim();
@@ -462,15 +472,17 @@ export default memo(function Markdown({
       ] as PluginListProp,
     [contributions],
   );
+  // Reveal spans and third-party plugins need the complete highlight tree.
+  const directTokensFrom = large && builtInOnly ? PROGRESSIVE_MARKDOWN_FROM : undefined;
   const chunkRehypePlugins = useMemo(
     () =>
       [
         restoreMathDollars,
         rehypeKatex,
-        [cachedHighlight, { streaming: false }],
+        [cachedHighlight, { streaming: false, directTokensFrom }],
         ...contributions.flatMap((c) => c.rehypePlugins ?? []),
       ] as PluginListProp,
-    [contributions, cachedHighlight],
+    [contributions, cachedHighlight, directTokensFrom],
   );
   const rehypePlugins = useMemo(
     () =>
@@ -481,10 +493,10 @@ export default memo(function Markdown({
         // restore runs before KaTeX so nested `$...$` reaches the renderer.
         restoreMathDollars,
         rehypeKatex,
-        [cachedHighlight, { streaming }],
+        [cachedHighlight, { streaming, directTokensFrom }],
         ...contributions.flatMap((c) => c.rehypePlugins ?? []),
       ] as PluginListProp,
-    [contributions, cachedHighlight, streaming],
+    [contributions, cachedHighlight, streaming, directTokensFrom],
   );
   // Later wins: plugin component overrides may intentionally shadow host
   // keys, and later registrations shadow earlier ones.
