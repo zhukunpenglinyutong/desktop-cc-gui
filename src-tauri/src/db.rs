@@ -70,6 +70,20 @@ pub struct WorkspaceMetadata {
 /// connection made every `list_sessions`/`search` wait for a full FTS rebuild.
 pub struct Db(pub Mutex<Connection>, Mutex<Connection>);
 
+/// True when a workspace row's opaque meta says the tree lives on another host.
+///
+/// Today the only such marker is `wsl` (written by `plugin_add_workspace` for
+/// distro paths that do not exist here). Local worktrees carry
+/// `{ worktree: … }` and stay authoritative.
+pub(crate) fn remote_workspace_meta(meta: Option<&str>) -> bool {
+    meta.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .is_some_and(|value| {
+            value
+                .as_object()
+                .is_some_and(|object| object.contains_key("wsl"))
+        })
+}
+
 impl Db {
     /// Reader for hot query paths. Never use it for INSERT/UPDATE/DELETE:
     /// the connection runs with `query_only`, which rejects writes.
@@ -150,6 +164,35 @@ impl Db {
         for row in rows {
             match row {
                 Ok(path) => out.push(path),
+                Err(e) => eprintln!("[db] skipping undecodable workspace row: {e}"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Workspace roots that live on *this* machine: [`workspace_paths`] minus the
+    /// rows registered from another host. A plugin registers a remote tree with
+    /// `meta = { wsl: { hostId, distro } }` precisely because the path exists
+    /// only there; the same spelling here names a different directory, so a
+    /// remote record must never widen a local read scope.
+    pub fn local_workspace_paths(&self) -> Result<Vec<String>, String> {
+        let conn = self.read();
+        let mut stmt = conn
+            .prepare("SELECT path, meta FROM workspaces")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            match row {
+                Ok((path, meta)) => {
+                    if !remote_workspace_meta(meta.as_deref()) {
+                        out.push(path);
+                    }
+                }
                 Err(e) => eprintln!("[db] skipping undecodable workspace row: {e}"),
             }
         }

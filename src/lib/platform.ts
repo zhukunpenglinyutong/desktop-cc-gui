@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { isWeb, serverVersion, webToken } from "./transport";
@@ -39,15 +39,23 @@ export function getAppVersion(): Promise<string | null> {
 }
 
 /**
- * Absolute filesystem path → URL loadable by an <img>. Native uses the asset
- * protocol; web mode uses the bridge's scoped /file route (same $HOME scope,
- * see web.rs).
+ * Absolute filesystem path → URL loadable by an <img>. Desktop asks the app's
+ * own `ccgui-asset` protocol (src-tauri/src/scoped_asset.rs); web mode uses the
+ * bridge's /file route. Both read through `files::read_scoped_image`, so the
+ * boundary ($HOME minus the credential dirs, plus the registered workspaces and
+ * granted roots) is identical, re-checked on every request, and limited to
+ * images.
+ *
+ * Not Tauri's asset protocol: its scope is a glob set fixed at launch and it
+ * cannot shrink, so an image whose directory lost its grant kept loading until
+ * the next restart.
  */
 export function fileUrl(path: string): string {
   if (isWeb) {
     return `/file?path=${encodeURIComponent(path)}&token=${encodeURIComponent(webToken ?? "")}`;
   }
-  return convertFileSrc(path);
+  const origin = IS_WINDOWS ? "http://ccgui-asset.localhost" : "ccgui-asset://localhost";
+  return `${origin}/${encodeURIComponent(path)}`;
 }
 
 /** Webview zoom is a no-op on web — browsers have native pinch/⌘± zoom. */

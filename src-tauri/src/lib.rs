@@ -42,6 +42,7 @@ pub mod proxy;
 pub mod quit_guard;
 pub mod relay;
 pub mod settings;
+pub mod scoped_asset;
 pub mod skills_hub;
 pub mod slash_commands;
 pub mod terminal;
@@ -127,7 +128,9 @@ pub fn run() {
         settings::apply_codex_home(&settings);
     }
 
-    plugins::asset_protocol::register(preview_protocol::register(tauri::Builder::default()))
+    plugins::asset_protocol::register(preview_protocol::register(scoped_asset::register(
+        tauri::Builder::default(),
+    )))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())

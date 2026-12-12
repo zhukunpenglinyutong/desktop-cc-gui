@@ -232,22 +232,217 @@ pub(crate) fn canonicalize_lenient(path: &Path) -> Result<PathBuf, String> {
     Ok(canonicalize_lenient(parent)?.join(name))
 }
 
-/// Workspace roots, user-granted directories and the pasted-images sandbox
-/// are the only trees the file commands may touch: `path` comes over IPC and
-/// would otherwise be an arbitrary-filesystem primitive.
-fn allowed_roots(db: &crate::db::Db) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = db
-        .workspace_paths()
+/// Locally registered workspaces plus user-granted directories: the trees the
+/// user has authorized *on this machine* (a workspace registered from another
+/// host is a label, not an authorization — see `db::local_workspace_paths`).
+/// This is the one scope definition every consumer reuses —
+/// the IPC file commands (`ensure_allowed`) and the preview image reads
+/// (`read_scoped_image`, therefore the desktop protocol and the web bridge's
+/// `/file` route) — so none of them can drift into its own allow-list. The
+/// pasted-image sandbox is deliberately not here: it lives under the
+/// never-served app home.
+pub(crate) fn content_roots(db: &crate::db::Db) -> Vec<PathBuf> {
+    // `local_workspace_paths`, not `workspace_paths`: a record registered from
+    // another host (`meta.wsl`) names a path on *that* host, and the same
+    // spelling here is a different directory the user never authorized.
+    db.local_workspace_paths()
         .unwrap_or_default()
         .iter()
         .chain(db.granted_roots().unwrap_or_default().iter())
         .filter_map(|w| canonicalize_lenient(Path::new(w)).ok())
-        .collect();
+        .collect()
+}
+
+/// Workspace roots, user-granted directories and the pasted-images sandbox
+/// are the only trees the file commands may touch: `path` comes over IPC and
+/// would otherwise be an arbitrary-filesystem primitive.
+fn allowed_roots(db: &crate::db::Db) -> Vec<PathBuf> {
+    let mut roots = content_roots(db);
     let pasted = crate::engine::images::pasted_images_dir();
     if let Ok(resolved) = canonicalize_lenient(&pasted) {
         roots.push(resolved);
     }
     roots
+}
+
+/// One canonical spelling for a request path and for every boundary root:
+/// symlinks and junctions resolved, Windows' verbatim prefix (`\\?\`) dropped.
+/// Two things went wrong when the sides were spelled differently: an app-data
+/// dir linked into a granted tree slipped past the deny list (the configured
+/// spelling never matched the real directory), and a `$HOME` handed out as
+/// `/var/...` while the request canonicalized to `/private/var/...` (macOS)
+/// refused an ordinary home image.
+pub(crate) fn boundary_path(path: &Path) -> Option<PathBuf> {
+    // `canonicalize_lenient` also covers a root that was never created (a
+    // fresh `~/.ssh`): it resolves the deepest existing ancestor and
+    // re-appends the missing names, so the comparison stays meaningful.
+    canonicalize_lenient(path).ok().map(strip_verbatim_prefix)
+}
+
+/// Extension → MIME for the images a preview may reference. Everything else is
+/// refused: `/file` used to hand out any file inside an authorized tree, so a
+/// script-free `sample.html` came back as `text/html` on the web app's own
+/// origin, where no script is needed to be same-origin with CC GUI.
+pub(crate) fn image_content_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "apng" => "image/apng",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "jpe" | "jpeg" | "jpg" => "image/jpeg",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        _ => return None,
+    })
+}
+
+/// Headers every preview-image response carries, for both read surfaces
+/// (desktop `ccgui-asset`, web `/file`).
+///
+/// `nosniff` keeps a text file named `x.png` from being sniffed into a
+/// document. An SVG is a *document* when its URL is opened directly and XML can
+/// carry script, so it also gets a CSP that forbids everything and sandboxes
+/// it (`<img>` use ignores response CSP, so previews are unaffected).
+/// `no-store` is what makes a revoked grant stop mattering immediately instead
+/// of after a cache eviction.
+pub(crate) fn image_response_headers(mime: &'static str) -> Vec<(&'static str, &'static str)> {
+    let mut headers = vec![
+        ("x-content-type-options", "nosniff"),
+        ("cache-control", "no-store"),
+    ];
+    if mime == "image/svg+xml" {
+        headers.push((
+            "content-security-policy",
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        ));
+    }
+    headers
+}
+
+/// Share root of a Windows network path (`\\server\share`), parsed lexically.
+///
+/// `None` for a local path. This deliberately never touches the filesystem: an
+/// unauthorized share has to be refused *before* anything canonicalizes it, or a
+/// preview request turns into an SMB lookup — a network round trip for a path
+/// nobody granted, and on some hosts a credential prompt attached to it.
+fn unc_share_root(path: &Path) -> Option<PathBuf> {
+    let text = path.to_string_lossy();
+    // `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`.
+    let rest = match text.strip_prefix(r"\\?\") {
+        Some(verbatim) => verbatim.strip_prefix("UNC\\")?,
+        None => text.strip_prefix(r"\\")?,
+    };
+    let mut parts = rest.splitn(3, '\\');
+    let server = parts.next().filter(|part| !part.is_empty())?;
+    let share = parts.next().filter(|part| !part.is_empty())?;
+    Some(PathBuf::from(format!(r"\\{server}\{share}")))
+}
+
+/// The preview surface's read boundary, resolved for the request in hand:
+/// `$HOME` plus the workspaces and granted directories registered *right now*,
+/// minus the app home and the credential dirs. Deny beats allow.
+pub(crate) struct ImageBoundary {
+    allow: Vec<PathBuf>,
+    deny: Vec<PathBuf>,
+}
+
+impl ImageBoundary {
+    fn current(db: &crate::db::Db) -> Self {
+        let home = boundary_path(&crate::paths::home_dir());
+        let mut allow: Vec<PathBuf> = home.iter().cloned().collect();
+        // `content_roots` already resolved symlinks; only the Windows verbatim
+        // prefix has to be dropped to spell them like a request path.
+        allow.extend(content_roots(db).into_iter().map(strip_verbatim_prefix));
+
+        let mut deny: Vec<PathBuf> = Vec::new();
+        // Portable mode can move the app home outside `$HOME`, where the static
+        // deny list cannot reach it.
+        deny.extend(boundary_path(&crate::paths::app_home()));
+        if let Some(home) = &home {
+            for name in [".ssh", ".aws", ".gnupg", ".ccgui-next"] {
+                deny.extend(boundary_path(&home.join(name)));
+            }
+        }
+        Self { allow, deny }
+    }
+
+    /// `canonical` comes from [`boundary_path`]. Deny roots are tested first: a
+    /// grant that happens to contain the app home (or a link pointing into it)
+    /// must not re-open it.
+    fn allows(&self, canonical: &Path) -> bool {
+        !self.deny.iter().any(|root| canonical.starts_with(root))
+            && self.allow.iter().any(|root| canonical.starts_with(root))
+    }
+
+    /// Prefix-only coverage for a path that must not be touched yet (a network
+    /// share root). Deny first, as everywhere; on the allow side a root may sit
+    /// inside the share (`\\nas\projects\app`) — the real-path check after
+    /// canonicalization narrows it down.
+    fn covers_lexically(&self, path: &Path) -> bool {
+        !self.deny.iter().any(|root| path.starts_with(root))
+            && self
+                .allow
+                .iter()
+                .any(|root| path.starts_with(root) || root.starts_with(path))
+    }
+}
+
+/// Canonical spelling of the *requested* path. Kept apart from
+/// [`boundary_path`] (which also resolves the boundary's own roots) so tests can
+/// count how often untrusted input reaches the filesystem: a network share must
+/// be authorized before the first such probe.
+fn request_path(path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    REQUEST_PATH_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    boundary_path(path)
+}
+
+/// How many times a requested path has been canonicalized (tests only).
+#[cfg(test)]
+static REQUEST_PATH_PROBES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn request_path_probes() -> usize {
+    REQUEST_PATH_PROBES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The one authorization step behind every preview image read. Both read
+/// surfaces call it, and it re-reads the database on every call, so revoking a
+/// grant, removing a workspace or granting again takes effect on the next
+/// request instead of the next launch — which is what the settings page
+/// promises and what a session-long asset scope could not do.
+pub(crate) fn read_scoped_image(
+    path: &Path,
+    db: &crate::db::Db,
+) -> Option<(Vec<u8>, &'static str)> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    // The extension decides first: it is pure, so a non-image never costs a
+    // filesystem probe (and an unmapped extension is never served, whatever the
+    // file contains).
+    let mime = image_content_type(path)?;
+    let boundary = ImageBoundary::current(db);
+    // A Windows share is decided lexically *before* the first probe: an
+    // unauthorized share must not be looked at, and an authorized one is
+    // re-checked against its canonical path below.
+    if let Some(share) = unc_share_root(path) {
+        if !boundary.covers_lexically(&share) {
+            return None;
+        }
+    }
+    let canonical = request_path(path)?;
+    // Boundary before existence: nothing outside it may learn whether a file
+    // is there.
+    if !boundary.allows(&canonical) || !canonical.is_file() {
+        return None;
+    }
+    if std::fs::metadata(&canonical).ok()?.len() > MAX_BYTES {
+        return None;
+    }
+    Some((std::fs::read(&canonical).ok()?, mime))
 }
 
 pub(crate) fn ensure_allowed(path: &str, db: &crate::db::Db) -> Result<PathBuf, String> {
@@ -268,8 +463,15 @@ pub(crate) fn ensure_allowed(path: &str, db: &crate::db::Db) -> Result<PathBuf, 
 /// Windows `canonicalize` returns verbatim paths (`\\?\C:\...`); strip the
 /// prefix so granted roots are stored and displayed in normal form.
 /// Comparisons re-canonicalize both sides, so stripping is lossless here.
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+///
+/// `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`: dropping
+/// only `\\?\` would leave a literal `UNC\server\share` that no request path
+/// ever starts with, so a workspace on a network share stopped matching.
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
     match s.strip_prefix(r"\\?\") {
         Some(rest) => PathBuf::from(rest),
         None => path,
@@ -1924,4 +2126,126 @@ mod tests {
         let all = list_file_index_blocking(&db, &root, true).unwrap();
         assert!(all.iter().any(|e| e.rel == "release/app.exe"));
     }
+
+    /// A workspace row registered from another host (`meta.wsl`, written only
+    /// by the plugin path for distro paths that do not exist here) is a path on
+    /// *that* host: the same spelling on this machine is a different directory,
+    /// so it must not widen the local read scope. Local worktrees carry
+    /// `meta.worktree` and stay authorized.
+    #[test]
+    fn content_roots_skip_remote_workspaces_but_keep_local_worktrees() {
+        let scratch = Scratch::new();
+        let worktree = Scratch::new();
+        let remote_path = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+        let insert = |id: &str, dir: &Path, meta: Option<&str>| {
+            db.0.lock()
+                .execute(
+                    "INSERT INTO workspaces(id, path, name, meta) VALUES(?1, ?2, 'ws', ?3)",
+                    rusqlite::params![id, dir.to_string_lossy().to_string(), meta],
+                )
+                .unwrap();
+        };
+        insert("w-worktree", &worktree.0, Some(r#"{"worktree":{"branch":"feature"}}"#));
+        insert(
+            "w-remote",
+            &remote_path.0,
+            Some(r#"{"wsl":{"hostId":"h1","distro":"Ubuntu"}}"#),
+        );
+
+        let roots: Vec<PathBuf> = content_roots(&db)
+            .into_iter()
+            .map(strip_verbatim_prefix)
+            .collect();
+        let canonical =
+            |dir: &Path| strip_verbatim_prefix(std::fs::canonicalize(dir).unwrap());
+        assert!(
+            roots.contains(&canonical(&worktree.0)),
+            "a local worktree stays authorized: {roots:?}"
+        );
+        assert!(
+            !roots.contains(&canonical(&remote_path.0)),
+            "a remote record must not authorize the local path of the same name: {roots:?}"
+        );
+    }
+
+    /// Extension table for the preview surface: the image types a Markdown
+    /// document can reference, and nothing else. `/file` used to answer with
+    /// `text/html` for a page sitting in an authorized tree.
+    #[test]
+    fn image_content_types_cover_the_preview_and_nothing_else() {
+        for (name, mime) in [
+            ("a.png", "image/png"),
+            ("a.PNG", "image/png"),
+            ("a.jpg", "image/jpeg"),
+            ("a.jpeg", "image/jpeg"),
+            ("a.apng", "image/apng"),
+            ("a.avif", "image/avif"),
+            ("a.bmp", "image/bmp"),
+            ("a.gif", "image/gif"),
+            ("a.ico", "image/x-icon"),
+            ("a.svg", "image/svg+xml"),
+            ("a.webp", "image/webp"),
+        ] {
+            assert_eq!(image_content_type(Path::new(name)), Some(mime), "{name}");
+        }
+        for name in [
+            "sample.html",
+            "notes.txt",
+            "README.md",
+            "plugin.json",
+            "no-extension",
+            "x.png.html",
+            "bundle.zip",
+        ] {
+            assert_eq!(image_content_type(Path::new(name)), None, "{name}");
+        }
+    }
+
+    /// An SVG is a document when its URL is opened directly, and XML can carry
+    /// script; `<img>` use ignores response CSP, so the preview is unaffected.
+    #[test]
+    fn svg_responses_forbid_script_when_opened_directly() {
+        let png = image_response_headers("image/png");
+        assert!(png.contains(&("x-content-type-options", "nosniff")));
+        assert!(
+            !png.iter().any(|(name, _)| *name == "content-security-policy"),
+            "a PNG rendered through <img> needs no CSP"
+        );
+
+        let svg = image_response_headers("image/svg+xml");
+        let csp = svg
+            .iter()
+            .find(|(name, _)| *name == "content-security-policy")
+            .map(|(_, value)| *value)
+            .expect("a directly opened SVG needs a CSP");
+        assert!(csp.contains("default-src 'none'"), "{csp}");
+        assert!(csp.contains("sandbox"), "a directly opened SVG must not run script: {csp}");
+    }
+
+    /// `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`.
+    /// Dropping only `\\?\` leaves `UNC\server\share`, which no request path
+    /// and no root ever starts with, so a workspace on a network share stopped
+    /// matching in the web route (it compared the request against that form).
+    #[test]
+    fn strips_the_verbatim_prefix_from_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\D:\proj\pic.png")),
+            PathBuf::from(r"D:\proj\pic.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\pic.png")),
+            PathBuf::from(r"\\srv\share\pic.png")
+        );
+        // Already-normal spellings are untouched.
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"D:\proj\pic.png")),
+            PathBuf::from(r"D:\proj\pic.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\srv\share\pic.png")),
+            PathBuf::from(r"\\srv\share\pic.png")
+        );
+    }
+
 }
