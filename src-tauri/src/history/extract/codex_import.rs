@@ -413,6 +413,7 @@ mod tests {
             &extractor_for("codex", ImageMode::Collect),
             &frames,
         )
+        .unwrap()
         .messages;
         assert_eq!(
             rows.iter()
@@ -429,7 +430,7 @@ mod tests {
         assert_eq!(rows[2].usage.as_ref().unwrap()["total_tokens"], 4200);
         assert!(rows[1].usage.is_none());
         assert_eq!(
-            user_row_lines("codex", input.as_bytes(), &frames),
+            user_row_lines("codex", input.as_bytes(), &frames).unwrap(),
             [1, next_line, usize::MAX]
         );
         let mut acc = ScanAcc::default();
@@ -438,7 +439,8 @@ mod tests {
             &extractor_for("codex", ImageMode::SkipDataUrls),
             &frames,
             |_, row| acc.accept(row),
-        );
+        )
+        .unwrap();
         let scan = acc.finish();
         assert_eq!(scan.preview, "真正的回复");
         assert_eq!(scan.message_count, 4);
@@ -474,6 +476,7 @@ mod tests {
                 &extractor_for("codex", ImageMode::Collect),
                 &HashSet::new(),
             )
+            .unwrap()
             .messages;
             assert_eq!(rows.len(), 2, "{case}");
             assert_eq!(rows[0].role, "assistant", "{case}");
@@ -503,6 +506,7 @@ mod tests {
                 &extractor_for("codex", ImageMode::Collect),
                 &HashSet::new(),
             )
+            .unwrap()
             .messages;
             assert_eq!(rows.len(), 3);
             assert_eq!(rows[0].text, "answer");
@@ -863,6 +867,7 @@ mod tests {
                 &extractor_for("codex", ImageMode::Collect),
                 &HashSet::new(),
             )
+            .unwrap()
             .messages;
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].role, "assistant");
@@ -904,6 +909,7 @@ mod tests {
             &extractor_for("codex", ImageMode::Collect),
             &frames,
         )
+        .unwrap()
         .messages;
         assert_eq!(
             rows.iter()
@@ -927,7 +933,7 @@ mod tests {
         assert_eq!(rows[4].result.as_ref().unwrap()["is_error"], true);
         assert_eq!(rows[4].result.as_ref().unwrap()["stderr"], "exit 1");
         assert_eq!(
-            user_row_lines("codex", input.as_bytes(), &frames),
+            user_row_lines("codex", input.as_bytes(), &frames).unwrap(),
             [1, 14, usize::MAX]
         );
         let mut acc = ScanAcc::default();
@@ -936,7 +942,8 @@ mod tests {
             &extractor_for("codex", ImageMode::SkipDataUrls),
             &frames,
             |_, row| acc.accept(row),
-        );
+        )
+        .unwrap();
         let summary = acc.finish();
         assert_eq!(summary.message_count, rows.len() as i64);
         assert_eq!(summary.title, "请构建");
@@ -968,6 +975,7 @@ mod tests {
             &extractor_for("codex", ImageMode::Collect),
             &HashSet::new(),
         )
+        .unwrap()
         .messages;
         assert_eq!(rows.len(), 8);
         assert_eq!(rows[0].text, format!("例子\n{IMPORT_CALL}"));
@@ -991,6 +999,7 @@ mod tests {
                 &extractor_for("codex", ImageMode::Collect),
                 &HashSet::new(),
             )
+            .unwrap()
             .messages;
             assert_eq!(rows.len(), 2 * count);
             assert!(rows[..count].iter().all(|m| m.result.is_none()));
@@ -1020,6 +1029,7 @@ mod tests {
             &extractor_for("codex", ImageMode::Collect),
             &HashSet::new(),
         )
+        .unwrap()
         .messages;
         assert_eq!(rows.len(), 4);
         assert!(rows.iter().all(|m| m.role == "tool"));

@@ -27,11 +27,12 @@ pub fn parse_session_file(
         return Ok(parse_opencode_session(path, accepted_internal_frames));
     }
     let reader = open_line_reader(engine, path)?;
-    Ok(collect_session(
+    collect_session(
         reader,
         &extractor_for(engine, ImageMode::Collect),
         accepted_internal_frames,
-    ))
+    )
+    .map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
 /// Everything the sidebar needs from a scan: title/preview/timestamps/count.
@@ -73,7 +74,8 @@ pub fn scan_summary_file(
         }
         extract(value)
     });
-    walk_lines(reader, &observing, accepted_internal_frames, |_, row| acc.accept(row));
+    walk_lines(reader, &observing, accepted_internal_frames, |_, row| acc.accept(row))
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
     drop(observing);
     let mut summary = acc.finish();
     if engine == "claude" {
@@ -288,12 +290,19 @@ fn claude_drop_local_command(value: &Value, open: &mut bool) -> bool {
 /// `line` 是该行在文件里的行号（0 起），随每条 row 一起交给 `consume`：会话
 /// 分叉要按"锚点轮结束在第几行"复制前缀，行号只有在这一层拿得到（row 一旦
 /// 折进 `Message` 就与源码位置脱钩了）。
+///
+/// 两种错误必须分开：**单行**解析不出来（非 JSON、截断的尾行）就跳过该行，正文
+/// 其余部分照常；**流本身**读不出来（压缩帧损坏、盘掉线）必须结束这个文件并往上传
+/// 错误——`BufRead`/解压器卡在同一位置时重试**永远不会前进**，`continue` 会在这里
+/// 自旋到把扫描锁一直占住（实测：截掉 2 字节的 `.jsonl.zst` 连续 10 000 次
+/// `UnexpectedEof`，扫描 3 秒超时不返回）。调用方拿到错误后保留已有索引、继续扫
+/// 其它文件。
 fn walk_lines(
-    reader: impl BufRead,
+    mut reader: impl BufRead,
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
     mut consume: impl FnMut(usize, LineRow),
-) {
+) -> std::io::Result<()> {
     let mut emit = |line, value: &Value| {
         for row in extract(value) {
             if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
@@ -301,21 +310,33 @@ fn walk_lines(
             }
         }
     };
-    for (line, text) in reader.lines().enumerate() {
-        let Ok(text) = text else { continue };
-        let trimmed = text.trim();
-        if trimmed.is_empty() || !trimmed.contains("\"type\"") {
-            continue;
+    // 按字节读到 `\n` 而不是 `lines()`：`Lines` 把"非 UTF-8"和"读失败"都塞进同一个
+    // `Err`，这里必须能分辨。`read_until` 的 `Err` 只可能是流读取失败（包括解压器
+    // 报的 `UnexpectedEof`），非 UTF-8 回落到逐行跳过，与改动前一致。
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut line = 0usize;
+    loop {
+        buffer.clear();
+        if reader.read_until(b'\n', &mut buffer)? == 0 {
+            break;
         }
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(text) = std::str::from_utf8(&buffer) else {
+            line += 1;
             continue;
         };
-        emit(line, &value);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed.contains("\"type\"") {
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                emit(line, &value);
+            }
+        }
+        line += 1;
     }
     // A null value cannot be a typed transcript record. At EOF it flushes
     // the Codex extractor's one pending assistant message, including when
     // reading a still-open rollout. Fork anchors are never deferred.
     emit(usize::MAX, &Value::Null);
+    Ok(())
 }
 
 /// 分叉切点用的**用户消息源行号**，按出现顺序排列；最后一个元素是 `usize::MAX`
@@ -336,17 +357,21 @@ pub(crate) fn user_row_lines(
     engine: &str,
     reader: impl BufRead,
     accepted_internal_frames: &HashSet<String>,
-) -> Vec<usize> {
+) -> Result<Vec<usize>, String> {
     fork_lines(engine, reader, accepted_internal_frames, false)
 }
 
 /// Imported background notifications can start a separate Codex turn
 /// continuing the previous prompt. Search for its end after the last such
 /// notification, without adding another user ordinal.
+///
+/// 与 `user_row_lines` 同一条流水线（`fork_lines`），只是多认"导入的后台通知"。
+/// 返回值同样是 `Result`：读流失败（压缩帧损坏）必须往上传，不能静默算出一份
+/// 错误的切点表。
 pub(crate) fn codex_fork_lines(
     reader: impl BufRead,
     accepted_internal_frames: &HashSet<String>,
-) -> Vec<usize> {
+) -> Result<Vec<usize>, String> {
     fork_lines("codex", reader, accepted_internal_frames, true)
 }
 
@@ -355,7 +380,7 @@ fn fork_lines(
     reader: impl BufRead,
     accepted_internal_frames: &HashSet<String>,
     include_followups: bool,
-) -> Vec<usize> {
+) -> Result<Vec<usize>, String> {
     let mut lines = Vec::new();
     walk_lines(
         reader,
@@ -373,22 +398,24 @@ fn fork_lines(
                 }
             }
         },
-    );
+    )
+    .map_err(|e| e.to_string())?;
     // 末尾哨兵：锚点轮是最后一轮时，切点取它（= 整份文件），分支仍**包含**该轮。
     lines.push(usize::MAX);
-    lines
+    Ok(lines)
 }
 
 fn collect_session(
     reader: impl BufRead,
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
-) -> ParsedSession {
+) -> Result<ParsedSession, String> {
     let mut rows = Vec::new();
     walk_lines(reader, extract, accepted_internal_frames, |_, row| {
         rows.push(row)
-    });
-    fold_rows(rows)
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(fold_rows(rows))
 }
 
 /// Shared fold over extracted rows (usage markers, tool-result pairing,
@@ -2510,6 +2537,81 @@ fn scan_opencode_summary(
 mod tests {
     use super::*;
 
+    /// 流读取失败（截断的 zstd 帧、盘掉线）必须结束当前文件并上报：解码器卡在同一个
+    /// 位置时重试永远不会前进，旧实现里 `continue` 会在这里无限自旋（报者实测连续
+    /// 10 000 次 `UnexpectedEof`，扫描 3 秒超时仍不返回）。单行 JSON 坏了只跳过该行。
+    #[test]
+    fn walk_lines_ends_the_file_on_a_stream_read_failure() {
+        struct AlwaysFails(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl std::io::Read for AlwaysFails {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+            }
+        }
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = std::io::BufReader::new(AlwaysFails(std::sync::Arc::clone(&reads)));
+        // 有界：失败的形态是“永不返回”，所以用线程 + 超时把它变成一条红用例，
+        // 而不是让回归在 CI 里挂住。
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut rows = 0usize;
+            let result = walk_lines(
+                reader,
+                &extractor_for("codex", ImageMode::Collect),
+                &HashSet::new(),
+                |_, _| rows += 1,
+            );
+            let _ = tx.send((result.is_err(), rows));
+        });
+        let (failed, rows) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a broken stream must end the file, not spin on it");
+        assert!(failed, "stream failure must surface as an error");
+        assert_eq!(rows, 0);
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "must not retry the same broken position"
+        );
+    }
+
+    /// 末尾截掉 2 字节的真实 zstd 帧：`scan_summary_file` 必须**有限时间内**返回
+    /// `Err`（修前一直不返回），让调用方保留已有索引、继续扫其它文件。
+    /// 用线程 + 超时卡住“红”，因为失败模式是“永不返回”而不是“返回错值”。
+    #[test]
+    fn truncated_zstd_summary_fails_instead_of_spinning() {
+        let dir = std::env::temp_dir().join(format!(
+            "ccgui-zstd-truncated-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-2026-12-12T00-00-00-cut.jsonl.zst");
+        {
+            use std::io::Write;
+            let file = std::fs::File::create(&path).unwrap();
+            let mut encoder = zstd::stream::write::Encoder::new(file, 0).unwrap();
+            encoder
+                .write_all(b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"cut\",\"cwd\":\"/ws\"}}\n")
+                .unwrap();
+            encoder.finish().unwrap();
+        }
+        // 注：帧尾少了校验/结束标记，文件头仍可识别。
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 2]).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = super::scan_summary_file("codex", &path, &HashSet::new());
+            let _ = tx.send(result.is_err());
+        });
+        let failed = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("scan summary must not spin on a truncated zstd frame");
+        assert!(failed, "a truncated frame must be reported as an error");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn normalization_hides_internal_prompt_contributions_from_user_history() {
         let row = LineRow::new(
@@ -3042,7 +3144,7 @@ mod tests {
         let input = format!("\nnot json\nnull\n{{}}\n{damaged}\n\n{valid}\n");
         let extractor: LineExtractor<'_> =
             Box::new(|value| extract_pi_family_line("omp", value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new()).unwrap();
         assert_eq!(parsed.messages.len(), 1);
         assert_eq!(parsed.messages[0].role, "__agent_status__");
         assert_eq!(parsed.messages[0].seq, 1);
@@ -3089,7 +3191,7 @@ mod tests {
         let input = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
         let extractor: LineExtractor<'_> =
             Box::new(|value| extract_pi_family_line("omp", value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new()).unwrap();
         assert_eq!(parsed.messages.len(), 4);
         assert_eq!(parsed.messages[1].result, Some(serde_json::json!("Spawned")));
         assert_eq!(parsed.messages[2].role, "__agent_status__");
@@ -3120,7 +3222,8 @@ mod tests {
                 std::io::Cursor::new(input),
                 &extractor_for(engine, ImageMode::Collect),
                 &HashSet::new(),
-            );
+            )
+            .unwrap();
             let rows = serde_json::to_value(&parsed.messages).unwrap();
             assert_eq!(rows[0]["toolCallId"], "call-1");
             assert_eq!(rows[0]["result"], serde_json::json!({"text":"Validation failed","isError":true}));
@@ -3177,7 +3280,7 @@ mod tests {
             .join("\n");
         let extractor: LineExtractor<'_> =
             Box::new(|value: &Value| extract_pi_family_line("omp", value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new()).unwrap();
 
         let (first, second) = (&parsed.messages[0], &parsed.messages[1]);
         assert_eq!(
@@ -3221,7 +3324,7 @@ mod tests {
         let input = format!("{}\n{}", call, result);
         let extractor: LineExtractor<'_> =
             Box::new(|value: &Value| extract_pi_family_line("omp", value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new()).unwrap();
         assert_eq!(parsed.messages.len(), 1);
         let todos = parsed.messages[0].todos.as_ref().expect("todos must be populated");
         assert_eq!(todos.items.len(), 1);
@@ -3338,7 +3441,7 @@ mod tests {
             .join("\n");
         let extractor: LineExtractor<'_> =
             Box::new(|value: &Value| extract_claude_line(value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new()).unwrap();
 
         assert_eq!(parsed.messages.len(), 2);
         let (first, second) = (&parsed.messages[0], &parsed.messages[1]);
@@ -3387,7 +3490,7 @@ mod tests {
             .join("\n");
         let extractor: LineExtractor<'_> =
             Box::new(|value: &Value| extract_claude_line(value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new()).unwrap();
 
         assert_eq!(parsed.messages.len(), 3);
         assert_eq!(parsed.messages[0].todos.as_ref().unwrap().items[0].id.as_deref(), Some("1"));
@@ -3430,6 +3533,7 @@ mod tests {
             .join("\n");
         let extractor = extractor_for("claude", ImageMode::Collect);
         collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new())
+            .unwrap()
             .messages
             .into_iter()
             .map(|m| m.text)
@@ -3549,7 +3653,7 @@ mod tests {
 
         let cursor = || std::io::Cursor::new(input.clone());
         assert_eq!(
-            user_row_lines("claude", cursor(), &HashSet::new()),
+            user_row_lines("claude", cursor(), &HashSet::new()).unwrap(),
             [3, 5, 7, 8, usize::MAX],
             "可见 user 行的行号（0 起）+ 末尾哨兵"
         );
@@ -3558,7 +3662,8 @@ mod tests {
             cursor(),
             &extractor_for("claude", ImageMode::Collect),
             &HashSet::new(),
-        );
+        )
+        .unwrap();
         let texts: Vec<String> = parsed
             .messages
             .iter()
@@ -4235,7 +4340,7 @@ mod tests {
         ];
         let input = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
         let extractor = extractor_for("claude", ImageMode::Collect);
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new()).unwrap();
 
         assert_eq!(parsed.messages[0].role, COMPACT_SUMMARY_ROLE);
         assert_eq!(parsed.messages[0].text, claude_summary_body());
@@ -4258,13 +4363,14 @@ mod tests {
         let input = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
 
         assert_eq!(
-            user_row_lines("claude", std::io::Cursor::new(input.clone()), &HashSet::new()),
+            user_row_lines("claude", std::io::Cursor::new(input.clone()), &HashSet::new())
+                .unwrap(),
             [0, 2, usize::MAX],
             "摘要行不占 user 行号，切点仍落在两条真实提问上"
         );
 
         let extractor = extractor_for("claude", ImageMode::Collect);
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new()).unwrap();
         let anchors: Vec<&str> = parsed
             .messages
             .iter()
@@ -4374,7 +4480,7 @@ mod tests {
             .join("\n");
         let extractor: LineExtractor<'_> =
             Box::new(|value: &Value| extract_qoder_line(value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new()).unwrap();
         assert_eq!(parsed.messages.len(), 2);
         assert_eq!(parsed.messages[0].result, Some(serde_json::json!("body a")));
         assert_eq!(parsed.messages[1].result, Some(serde_json::json!("body b")));
