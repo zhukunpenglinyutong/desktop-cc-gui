@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { zh } from "@/i18n/zh";
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
 import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
-import { buildRows, collectToolKeys, createTimelineRowsBuilder, rowKey } from "./timeline-rows";
+import { answeredRunSeqs, buildRows, collectToolKeys, createTimelineRowsBuilder, rowKey } from "./timeline-rows";
 
 describe("incremental timeline rows", () => {
   const prompt: Message = { seq: 1, role: "user", text: "继续", ts: null };
@@ -226,9 +226,57 @@ describe("buildRows hidden agent status deliveries", () => {
     expect(rows).toHaveLength(3);
     // `done` picks the past-tense label: the compaction already finished.
     expect(rows[1]).toEqual({ kind: "curtain", seq: 2, done: true });
-    // A curtain is a turn boundary like the user row it replaces: the reply
-    // after the summary starts a fresh turn and keeps its footer slot.
+    // The reply after the summary keeps its footer slot: it is the last reply
+    // of the (still open) request, since nothing follows it.
     expect(rows[2]).toEqual({ kind: "msg", message: messages[2], turnFinal: true });
     expect(rowKey(rows[1])).toBe("curtain-2");
+  });
+});
+
+/** 收尾与自动折叠用的是**同一套轮次判断**：原始消息里的 `user` 行开新请求
+ *  （包括重载后不渲染的续接提示），压缩摘要只是轮次内的一条记录。 */
+describe("turn model shared by the footer and the auto-fold", () => {
+  const nudge = zh.chat.autoCompactResume;
+
+  it("answers the run across a compaction summary inside one request", () => {
+    // 第一轮：提问 → 工具 → 压缩摘要 → 回答。摘要把两者隔开，但仍是同一轮，
+    // 所以这个工具组是「已有回答」：重挂时间线时不能重新展开。
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "看一下日志", ts: null },
+      { seq: 2, role: "tool", text: "read · app.log", ts: null },
+      { seq: 3, role: COMPACT_SUMMARY_ROLE, text: "", ts: null },
+      { seq: 4, role: "assistant", text: "日志里是空指针。", ts: null },
+    ];
+
+    expect([...answeredRunSeqs(messages)]).toEqual([2]);
+  });
+
+  it("keeps the hidden resume nudge as a request boundary", () => {
+    // 压缩后宿主补发续接提示（不渲染）再续答：那是新一次请求，上一轮的工具组
+    // 不能被下一轮的回答算成「已有回答」，两个请求也各有一个收尾。
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "看一下日志", ts: null },
+      { seq: 2, role: "tool", text: "read · app.log", ts: null },
+      { seq: 3, role: COMPACT_SUMMARY_ROLE, text: "", ts: null },
+      { seq: 4, role: "user", text: nudge, ts: null },
+      { seq: 5, role: "assistant", text: "继续之前的问题。", ts: null },
+    ];
+
+    expect([...answeredRunSeqs(messages)]).toEqual([]);
+  });
+
+  it("gives each request its own turn end across a compaction and a nudge", () => {
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "先看第一件事", ts: null },
+      { seq: 2, role: "assistant", text: "第一件事做完了。", ts: null },
+      { seq: 3, role: COMPACT_SUMMARY_ROLE, text: "", ts: null },
+      { seq: 4, role: "user", text: nudge, ts: null },
+      { seq: 5, role: "assistant", text: "接着做第二件事。", ts: null },
+    ];
+
+    const endings = buildRows(messages)
+      .filter((row) => row.kind === "msg" && row.turnFinal)
+      .map((row) => (row.kind === "msg" ? row.message.seq : 0));
+    expect(endings).toEqual([2, 5]);
   });
 });

@@ -152,33 +152,21 @@ export function buildRows(messages: Message[]): TimelineRow[] {
       i++;
     }
   }
-  // Footer (copy + meta) renders only on a reply's final assistant segment:
-  // walk backwards, resetting at each user message. Cards (grant / question /
-  // plan review) render their own chrome and must not consume the slot — a
-  // denied tool used to leave the last assistant reply footerless. turnFinal
-  // variants are cached too — a flip swaps in the other cached wrapper, no
-  // mutation.
-  let seenAssistant = false;
-  for (let j = rows.length - 1; j >= 0; j--) {
+  // Footer (copy + meta) renders only on a reply's final assistant segment.
+  // Turn boundaries come from the raw message list, not from the built rows:
+  // the host's hidden resume nudge is filtered out of the rows but is still the
+  // user request that reopens a turn after a compaction, and a compaction
+  // summary between a reply and that nudge is a record, not a boundary — the
+  // two bugs cancelled each other out until both were keyed on messages
+  // (#1618 review). Cards (grant / question / plan review) render their own
+  // chrome and are neither a boundary nor a reply. turnFinal variants are
+  // cached too — a flip swaps in the other cached wrapper, no mutation.
+  const finalSeqs = turnFinalSeqs(messages);
+  for (let j = 0; j < rows.length; j++) {
     const row = rows[j];
-    // A host `/compact` curtain is a turn boundary like the user row it
-    // replaces: the reply before it is final, the one after it starts a fresh
-    // turn. A reloaded compaction summary (`done`) is not a boundary — pi and
-    // omp auto-compact in the middle of a turn and then continue the same
-    // reply, so resetting here marked both segments final and offered the
-    // fork entry twice in one turn (#1618).
-    if (row.kind === "curtain") {
-      if (!row.done) seenAssistant = false;
-      continue;
-    }
-    if (row.kind !== "msg") continue;
-    if (row.message.role === "user") {
-      seenAssistant = false;
-    } else if (row.message.role === "assistant") {
-      const turnFinal = !seenAssistant;
-      seenAssistant = true;
-      if (row.turnFinal !== turnFinal) rows[j] = getMsgRow(row.message, turnFinal);
-    }
+    if (row.kind !== "msg" || row.message.role !== "assistant") continue;
+    const turnFinal = finalSeqs.has(row.message.seq);
+    if (row.turnFinal !== turnFinal) rows[j] = getMsgRow(row.message, turnFinal);
   }
   return rows;
 }
@@ -248,6 +236,54 @@ export function createTimelineRowsBuilder() {
     }
     return { layout, rows: previous.rows };
   };
+}
+
+/** The one reply that ends each request: the last real assistant message before
+ *  the next `user` row. A compaction summary is a record inside a turn and never
+ *  splits it; a `user` row opens a request even when it never renders (the
+ *  hidden resume nudge), because that is the row the fork anchors key on. */
+function turnFinalSeqs(messages: readonly Message[]): Set<number> {
+  const finalSeqs = new Set<number>();
+  let seenAssistant = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === "user") {
+      seenAssistant = false;
+    } else if (
+      message.role === "assistant" &&
+      !isPlaceholderMessage(message) &&
+      !seenAssistant
+    ) {
+      finalSeqs.add(message.seq);
+      seenAssistant = true;
+    }
+  }
+  return finalSeqs;
+}
+
+/** Process runs that already have assistant text after them inside their own
+ *  request — the auto-fold signal (`ProcessDisclosure` reopens a run that looks
+ *  unanswered). Message-based for the same reason as `turnFinalSeqs`: a hidden
+ *  resume nudge ends the request even though its row is filtered, and a
+ *  compaction summary between the tools and the reply does not. Keyed by the
+ *  run's first message seq, which is what `buildRows` records as `firstSeq`. */
+export function answeredRunSeqs(messages: readonly Message[]): Set<number> {
+  const answered = new Set<number>();
+  let textAfter = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === "user") {
+      textAfter = false;
+    } else if (message.role === "assistant") {
+      if (!isPlaceholderMessage(message)) textAfter = true;
+    } else if (
+      (message.role === "tool" || message.role === "thinking") &&
+      textAfter
+    ) {
+      answered.add(message.seq);
+    }
+  }
+  return answered;
 }
 
 export function rowKey(row: TimelineRow): string | number {

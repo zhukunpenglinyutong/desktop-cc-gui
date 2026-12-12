@@ -230,7 +230,14 @@ fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
     // that no identity was recorded after this read.
     let (accepted_frames, accepted_signature) =
         db.accepted_internal_frames(&row.engine, &row.session_id)?;
-    let parsed = if row.message_count > 0 {
+    // `message_count` is the scan's count, possibly written by an older
+    // release: pi/omp transcripts whose first rows were images plus a
+    // compaction summary scan as 0 while the current parser does find text, so
+    // a stale count must not veto the rebuild the version stamp just asked for
+    // (#1618 review). Other engines keep the cheap guard: their zero-count
+    // rows really are empty and would only cost a parse per pass.
+    let parse_file = row.message_count > 0 || matches!(row.engine.as_str(), "pi" | "omp");
+    let parsed = if parse_file {
         match parse_session_file(&row.engine, Path::new(&row.file_path), &accepted_frames) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -1013,6 +1020,58 @@ mod tests {
         // The pass settles: the same stat re-indexes exactly once.
         assert_eq!(pending_count(&db).unwrap(), 0);
         assert_eq!(index_pending(&db).unwrap(), 0);
+    }
+
+    /// Issue #1618 review: an older scan could store `message_count = 0` for a
+    /// pi transcript it read as "no messages" (an image-only turn plus a
+    /// compaction summary). `index_one` trusted that count, published an empty
+    /// index and stamped it current, so the summary stayed unsearchable until
+    /// the file itself changed. The rebuild the version stamp asked for must
+    /// actually read the file.
+    #[test]
+    fn a_zero_message_count_pi_session_still_parses_on_upgrade() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let lines = [
+            serde_json::json!({
+                "type": "message", "timestamp": "2026-12-12T03:00:00.000Z",
+                "message": {"role": "user", "content": [
+                    {"type": "image", "data": "aGk=", "mimeType": "image/png"}
+                ]}
+            }),
+            serde_json::json!({
+                "type": "compaction", "id": "c1", "parentId": "u1",
+                "timestamp": "2026-12-12T03:00:05.000Z",
+                "summary": "## 目标\n只有图片和摘要的会话",
+                "firstKeptEntryId": "c0", "tokensBefore": 6310, "fromHook": false
+            }),
+        ];
+        let path = write_session_file(
+            &scratch,
+            "pi-images.jsonl",
+            &lines.iter().map(|line| line.to_string()).collect::<Vec<_>>(),
+        );
+        let (size, mtime_ms) = super::super::stat_signature(&path).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, message_count)
+                 VALUES('pi', 'p0', '/ws', ?1, ?2, ?3, 0)",
+                rusqlite::params![path.to_string_lossy().as_ref(), size, mtime_ms],
+            )
+            .unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO fts_state(engine, session_id, file_size, file_mtime_ms, version, indexed_at)
+                 VALUES('pi', 'p0', ?1, ?2, '1', 0)",
+                rusqlite::params![size, mtime_ms],
+            )
+            .unwrap();
+
+        assert_eq!(pending_count(&db).unwrap(), 1);
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        let page = search(&db, "只有图片和摘要", None, None).unwrap();
+        assert_eq!(page.hits.len(), 1, "a zero count must not skip the rebuild");
+        assert_eq!(pending_count(&db).unwrap(), 0);
     }
 
     #[test]
