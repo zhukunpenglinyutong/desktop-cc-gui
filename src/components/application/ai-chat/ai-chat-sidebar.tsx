@@ -183,17 +183,17 @@ export const AiChatSidebar = memo(function AiChatSidebar({
       <div className="flex min-h-0 w-full flex-1 flex-col gap-3 p-3">
         {flat && <SidebarBrandRow onOpenSearch={openSearch} />}
 
+        <SidebarPrimaryNav
+          onNewSession={onNewSession}
+          onNewBrowser={onNewBrowser}
+          onOpenPlugins={onOpenPlugins}
+          onOpenMission={onOpenMission}
+        />
+
         <div
-          className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto overscroll-contain scrollbar-none"
+          className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain scrollbar-none"
           onContextMenu={onCreateGroup ? openBlankMenu : undefined}
         >
-          <SidebarPrimaryNav
-            onNewSession={onNewSession}
-            onNewBrowser={onNewBrowser}
-            onOpenPlugins={onOpenPlugins}
-            onOpenMission={onOpenMission}
-          />
-
           <SessionEngineFilterContext.Provider value={engineFilter}>
             <WorkspaceSection
               repos={repos}
@@ -240,9 +240,8 @@ export const AiChatSidebar = memo(function AiChatSidebar({
             <p className="px-2 text-body-regular text-text-tertiary">{t("chat.noSessions")}</p>
           )}
         </div>
+        <SidebarFooter onOpenSettings={onOpenSettings} />
       </div>
-
-      <SidebarFooter onOpenSettings={onOpenSettings} />
 
       <SessionSearchPalette
         open={searchOpen}

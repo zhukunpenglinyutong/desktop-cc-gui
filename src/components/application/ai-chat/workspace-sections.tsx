@@ -40,18 +40,18 @@ function GroupHeaderRow({
       type="button"
       aria-expanded={!collapsed}
       onClick={onToggle}
-      className="flex w-full cursor-pointer items-center gap-1 rounded-2lg px-1 py-[5px] transition-colors duration-150 ease hover:bg-background-secondary-hover"
+      className="flex min-h-8 w-full cursor-pointer items-center gap-1 rounded-2lg px-1 transition-colors duration-150 ease hover:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
     >
+      <span className="min-w-0 flex-1 truncate text-left text-caption-1-medium text-text-tertiary">
+        {name}
+      </span>
       <ChevronRight
         className={cx(
-          "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-150",
+          "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-200 ease-out motion-reduce:transition-none",
           !collapsed && "rotate-90",
         )}
         aria-hidden
       />
-      <span className="min-w-0 flex-1 truncate text-left text-caption-1-medium text-text-tertiary">
-        {name}
-      </span>
     </button>
   );
 }
@@ -154,8 +154,8 @@ export function ArchivedSection({
         collapsed={collapsed}
         onToggle={onToggle}
       />
-      {!collapsed && (
-        <div className="flex w-full flex-col gap-1">
+      <SidebarDisclosure expanded={!collapsed} keepMounted>
+        <div className="ml-[11px] flex w-full flex-col gap-1 border-l border-border-button-default pl-2">
           {repos.map((repo) => (
             <ArchivedRepoRow
               key={repo.id ?? repo.label}
@@ -168,7 +168,7 @@ export function ArchivedSection({
             />
           ))}
         </div>
-      )}
+      </SidebarDisclosure>
     </div>
   );
 }
@@ -308,10 +308,7 @@ export function WorkspaceSection({
   return (
     <div className="flex w-full flex-col gap-2.5">
       {beforeTree}
-      <div
-        {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }}
-        className="flex w-full items-center justify-between rounded-2lg transition-colors duration-150 data-[drop-hover=true]:bg-background-secondary-hover data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active"
-      >
+      <div className="flex w-full items-center justify-between rounded-2lg border-b border-border-button-default/60 px-2 pb-2">
         <span className="text-body-2-medium text-text-secondary">
           {t("chat.workspaces")}
         </span>
@@ -330,12 +327,18 @@ export function WorkspaceSection({
           )}
         </div>
       </div>
-      {!hasGroups && renderRepoList(repos, null)}
+      {!hasGroups && (
+        <div {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }} className={dropTargetClasses}>
+          {renderRepoList(repos, null)}
+        </div>
+      )}
       {hasGroups &&
         sections!.map((section) =>
           section.id === null ? (
             <div key="ungrouped" {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }} className={dropTargetClasses}>
-              {renderRepoList(section.repos, null)}
+              <SidebarDisclosure expanded keepMounted>
+                {renderRepoList(section.repos, null)}
+              </SidebarDisclosure>
             </div>
           ) : (
             // Empty groups stay visible: the sidebar is where groups are

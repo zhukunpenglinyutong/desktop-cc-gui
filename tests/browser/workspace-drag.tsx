@@ -165,6 +165,18 @@ function Test() {
           }
         }
 
+        // Legacy flat-list mode must still expose the ungrouped drop target.
+        const flatHost = document.createElement("div");
+        document.body.append(flatHost);
+        const flatRoot = createRoot(flatHost);
+        flatRoot.render(<AiChatSidebar repos={repos} />);
+        await sleep(100);
+        if (!flatHost.querySelector('[data-workspace-drop-target=""]')) {
+          failures.push("flat workspace list lost its ungrouped drop target");
+        }
+        flatRoot.unmount();
+        flatHost.remove();
+
         // 5. Plain in-section reorder still commits: ws-4 above ws-3 in g2.
         const before = reorders.current.length;
         const row3 = document.querySelector('[data-workspace-id="ws-3"]');

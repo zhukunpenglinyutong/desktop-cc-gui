@@ -513,12 +513,12 @@ function WorktreeChildRow({
         aria-label={repo.worktree?.branch}
         title={repo.originalLabel}
         onClick={onToggleOpen}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+        className="flex min-w-0 min-h-8 flex-1 cursor-pointer items-center gap-1.5 rounded-lg px-1 text-left outline-none transition-colors hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
       >
         <ChevronRight
           aria-hidden
           className={cx(
-            "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-150",
+            "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
             expanded && "rotate-90",
           )}
         />
@@ -642,12 +642,12 @@ function WorktreeGroup({
           type="button"
           aria-expanded={!collapsed}
           onClick={() => parentId && toggleGroupCollapsed(parentId)}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left"
+          className="flex min-w-0 min-h-8 flex-1 cursor-pointer items-center gap-1 rounded-lg pl-1 text-left outline-none transition-colors hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
         >
           <ChevronRight
             aria-hidden
             className={cx(
-              "size-3 shrink-0 text-foreground-icon-secondary transition-transform duration-150",
+              "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
               !collapsed && "rotate-90",
             )}
           />
@@ -742,34 +742,116 @@ export function SidebarDisclosure({
   children: ReactNode;
 }) {
   const [mounted, setMounted] = useState(expanded);
+  const [contentHeight, setContentHeight] = useState<number | null>(expanded ? null : 0);
+  const [transitionMs, setTransitionMs] = useState(240);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const expandedRef = useRef(expanded);
+  const unmountTimer = useRef<number | null>(null);
+  const transitionStart = useRef<{ height: number; at: number; expanded: boolean } | null>(null);
+  const reducedMotion = prefersReducedMotion();
+
   useLayoutEffect(() => {
+    if (unmountTimer.current !== null) {
+      window.clearTimeout(unmountTimer.current);
+      unmountTimer.current = null;
+    }
+
     if (expanded) {
-      setMounted(true);
+      expandedRef.current = true;
+      if (!mounted) {
+        setMounted(true);
+        return;
+      }
+      const height = contentRef.current?.scrollHeight;
+      if (height !== undefined) {
+        const origin = transitionStart.current;
+        if (origin?.expanded === false) {
+          const element = contentRef.current?.parentElement;
+          const currentHeight = element ? element.getBoundingClientRect().height : origin.height;
+          const remaining = Math.abs(height - currentHeight);
+          const fullHeight = Math.max(height, currentHeight, 1);
+          const elapsed = performance.now() - origin.at;
+          const progress = Math.min(1, Math.max(0, elapsed / transitionMs));
+          setTransitionMs(Math.round(160 + 120 * (remaining / fullHeight) * (1 - progress)));
+        }
+        transitionStart.current = { height, at: performance.now(), expanded: true };
+        setContentHeight(height);
+      }
       return;
     }
-    // keepMounted only protects rows that have already been shown; it never
-    // force-mounts a group the user has not expanded yet.
-    if (keepMounted) return;
-    if (prefersReducedMotion()) {
-      setMounted(false);
+
+    expandedRef.current = false;
+    if (reducedMotion) {
+      setContentHeight(0);
+      if (!keepMounted) setMounted(false);
       return;
     }
-    const timeout = window.setTimeout(() => setMounted(false), SIDEBAR_COLLAPSE_MS);
-    return () => window.clearTimeout(timeout);
-  }, [expanded, keepMounted]);
+    if (keepMounted) {
+      setContentHeight(0);
+      return;
+    }
+
+    const element = contentRef.current?.parentElement;
+    const currentHeight = element ? element.getBoundingClientRect().height : contentHeight ?? 0;
+    const targetHeight = contentRef.current?.scrollHeight ?? 0;
+    const elapsed = transitionStart.current
+      ? performance.now() - transitionStart.current.at
+      : 0;
+    const remaining = Math.abs(targetHeight - currentHeight);
+    const fullHeight = Math.max(targetHeight, currentHeight, 1);
+    const progress = Math.min(1, Math.max(0, elapsed / transitionMs));
+    setTransitionMs(Math.round(160 + 120 * (remaining / fullHeight) * (1 - progress)));
+    transitionStart.current = { height: currentHeight, at: performance.now(), expanded: false };
+    setContentHeight(0);
+
+    // Keep rows mounted while their measured height eases to zero; cancel this
+    // timer if the user reverses direction before the close finishes.
+    unmountTimer.current = window.setTimeout(() => {
+      unmountTimer.current = null;
+      if (!expandedRef.current) setMounted(false);
+    }, Math.max(SIDEBAR_COLLAPSE_MS, transitionMs));
+
+    return () => {
+      if (unmountTimer.current !== null) {
+        window.clearTimeout(unmountTimer.current);
+        unmountTimer.current = null;
+      }
+    };
+  }, [expanded, keepMounted, reducedMotion]);
+
+  useLayoutEffect(() => {
+    const content = contentRef.current;
+    if (!content || !expanded || !mounted) return;
+    const height = content.scrollHeight;
+    if (contentHeight !== height) setContentHeight(height);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (expandedRef.current) setContentHeight(content.scrollHeight);
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [expanded, mounted]);
+
+  useEffect(() => () => {
+    if (unmountTimer.current !== null) window.clearTimeout(unmountTimer.current);
+  }, []);
 
   return (
     <div
       aria-hidden={!expanded}
       {...(!expanded ? { inert: "" } : {})}
+      style={{
+        height: expanded ? contentHeight ?? "auto" : keepMounted && !mounted ? "auto" : (contentHeight ?? 0),
+        transitionDuration: `${reducedMotion ? 0 : transitionMs}ms`,
+      }}
       className={cx(
-        "grid transition-[grid-template-rows] duration-300 ease-in-out motion-reduce:transition-none",
-        expanded ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
+        "min-h-0 w-full overflow-clip transition-[height] motion-reduce:transition-none",
+        "ease-[cubic-bezier(0.22,1,0.36,1)]",
       )}
     >
-      {/* Keep the sticky arrow tied to the sidebar scroller. With overflow-clip,
-          the grid item also needs min-w-0 so long titles can't widen the group. */}
-      <div className="min-h-0 min-w-0 overflow-clip">{mounted ? children : null}</div>
+      <div ref={contentRef} className="min-h-0 min-w-0">
+        {mounted ? children : null}
+      </div>
     </div>
   );
 }

@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { sessionMenuRegistry, workspaceMenuRegistry } from "@ccgui/plugin-sdk";
 import { useChatStore } from "@/features/chat/store";
+import { useWorktreeStore } from "@/features/worktree/store";
 import { AiChatSidebar } from "./ai-chat-sidebar";
 import type { AiChatRepo } from "./ai-chat-sidebar";
 
@@ -34,6 +35,7 @@ let root: Root;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   useChatStore.setState({ workspaces: [] });
+  useWorktreeStore.setState({ collapsedGroups: {} });
   localStorage.clear();
   node = document.createElement("div");
   document.body.append(node);
@@ -58,6 +60,11 @@ async function render(repos: AiChatRepo[]) {
     root.render(<AiChatSidebar repos={repos} />);
   });
 }
+
+it("flat workspace lists remain an ungrouped workspace drop target", async () => {
+  await render([repo("flat-a"), repo("flat-b")]);
+  expect(node.querySelector('[data-workspace-drop-target=""]')).toBeTruthy();
+});
 
 it("remembers which workspaces the user expanded", async () => {
   // The bug: expansion lived in component state, so every restart reopened
@@ -177,12 +184,12 @@ it("收起会话列表时裁切高度而不做透明度淡出", async () => {
   await act(async () => rowFor("a").click());
 
   const panel = [...node.querySelectorAll<HTMLElement>("[aria-hidden]")].find((el) =>
-    (el.getAttribute("class") ?? "").includes("grid-rows-"),
+    (el.getAttribute("class") ?? "").includes("transition-[height]"),
   );
   if (!panel) throw new Error("no collapse panel");
-  expect(panel.className).toContain("grid-rows-[0fr]");
+  expect(panel.className).toContain("transition-[height]");
   expect(panel.className).not.toMatch(/opacity-0/);
-  expect(panel.querySelector(".min-h-0.overflow-clip")).toBeTruthy();
+  expect(panel.querySelector(".min-h-0.min-w-0")).toBeTruthy();
   // Still in the DOM so the height can clip shut; the next workspace must
   // not see a faded copy of these rows.
   expect(namedThreadCount()).toBe(3);
@@ -621,7 +628,7 @@ it("collapsed workspace groups keep their rows mounted for instant re-expand", a
   // Rows stay mounted under a clipped + inert region: remounting them would
   // recreate the row avatar <img> and flash the folder fallback on re-expand.
   const region = [...node.querySelectorAll<HTMLElement>("[aria-hidden='true']")].find(
-    (el) => (el.getAttribute("class") ?? "").includes("grid-rows-[0fr]"),
+    (el) => (el.getAttribute("class") ?? "").includes("transition-[height]"),
   );
   if (!region) throw new Error("no collapsed group region");
   expect(region.hasAttribute("inert")).toBe(true);
@@ -815,26 +822,66 @@ it("WORKTREES 分组折叠走高度动画：内容随收起动画卸载后才离
   });
 
   const region = worktreeDisclosure();
-  expect(region.className).toContain("grid-rows-[1fr]");
+  expect(region.className).toContain("transition-[height]");
 
   vi.useFakeTimers();
   try {
-    await act(async () => rowFor("worktree.groupLabel").click());
+    const row = () => rowFor("worktree.groupLabel");
+    const disclosure = region;
+    const realRect = disclosure.getBoundingClientRect.bind(disclosure);
+    let rectHeight = 120;
+    vi.spyOn(disclosure, "getBoundingClientRect").mockImplementation(() => {
+      const rect = realRect();
+      return { ...rect, height: rectHeight, top: 0, bottom: rectHeight } as DOMRect;
+    });
+    const regionHeight = () => disclosure.getBoundingClientRect().height;
+    const pendingBeforeClose = vi.getTimerCount();
+    await act(async () => row().click());
 
     // Collapsed now, but the rows stay mounted so the height can clip shut.
-    expect(region.className).toContain("grid-rows-[0fr]");
-    expect(region.className).toContain("transition-[grid-template-rows]");
+    expect(region.className).toContain("transition-[height]");
     expect(region.getAttribute("aria-hidden")).toBe("true");
     expect(region.hasAttribute("inert")).toBe(true);
     expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+    await act(async () => {
+      vi.advanceTimersByTime(80);
+    });
+    rectHeight = 70; // halfway down the real transition before reversing.
+    const midCollapseHeight = regionHeight();
+    expect(midCollapseHeight).toBe(70);
+    expect(vi.getTimerCount()).toBeGreaterThan(pendingBeforeClose);
 
+    await act(async () => row().click());
+    expect(region.getAttribute("aria-hidden")).toBe("false");
+    expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+    const reversalDuration = Number.parseFloat(region.style.transitionDuration);
+    expect(reversalDuration).toBeGreaterThan(0);
+    expect(reversalDuration).toBeLessThan(280);
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    const nextHeight = regionHeight();
+    expect(nextHeight).toBeGreaterThanOrEqual(midCollapseHeight);
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    rectHeight = 120;
+    expect(regionHeight()).toBeGreaterThanOrEqual(nextHeight);
+    expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+    await act(async () => {
+      vi.advanceTimersByTime(400);
+    });
+    expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+
+    // Reverse a second close all the way to 0, then verify delayed unmount occurs.
+    await act(async () => row().click());
     await act(async () => {
       vi.advanceTimersByTime(350);
     });
     expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeNull();
 
     await act(async () => rowFor("worktree.groupLabel").click());
-    expect(region.className).toContain("grid-rows-[1fr]");
+    expect(region.className).toContain("transition-[height]");
     expect(region.getAttribute("aria-hidden")).toBe("false");
     expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
   } finally {
@@ -842,6 +889,53 @@ it("WORKTREES 分组折叠走高度动画：内容随收起动画卸载后才离
   }
 });
 
+it("WORKTREES 分组折叠立即尊重 reduced motion", async () => {
+  const media = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    matches: query === "(prefers-reduced-motion: reduce)",
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  }));
+  try {
+    await act(async () => {
+      root.render(
+        <AiChatSidebar
+          repos={[{
+            id: "a",
+            label: "a",
+            defaultOpen: true,
+            threads: [],
+            worktrees: [{
+              id: "a::pr-1865",
+              label: "pr-1865-fix",
+              threads: [{ id: "t-1", label: "线程一", time: "1m" }],
+              worktree: { branch: "pr-1865-fix", prNumber: 1865 },
+            }],
+          }]}
+        />,
+      );
+    });
+    vi.useFakeTimers();
+    const groupRow = rowFor("worktree.groupLabel");
+    const region = worktreeDisclosure();
+    try {
+      await act(async () => groupRow.click());
+      expect(region.style.height).toBe("0px");
+      vi.advanceTimersByTime(1000);
+      expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeNull();
+      await act(async () => groupRow.click());
+      expect(region.style.transitionDuration).toBe("0ms");
+    } finally {
+      vi.useRealTimers();
+    }
+  } finally {
+    media.mockRestore();
+  }
+});
 it("收起的 worktree 子行聚合显示运行中状态点，展开后让位给各线程行", async () => {
   // 子行折叠时看不到线程行自己的呼吸点，不知道里面有没有会话在跑——
   // 聚合点把这层信息提到子行上；展开后各线程行已有自己的点，聚合点退出。
@@ -949,7 +1043,7 @@ it("工作区头行透传名下所有会话的运行状态（worktree 子级也�
 
 /** The innermost disclosure region holding the worktree child rows. */
 function worktreeDisclosure(): HTMLElement {
-  const regions = [...node.querySelectorAll<HTMLElement>('div[class*="grid-rows-"]')]
+  const regions = [...node.querySelectorAll<HTMLElement>('div[class*="transition-[height]"]')]
     .filter((el) => el.textContent?.includes("pr-1865-fix"));
   const region = regions[regions.length - 1];
   if (!region) throw new Error("no worktree group disclosure");
