@@ -54,6 +54,14 @@ export interface TabHelpers {
   activateTab: (tab: ActiveSession | null) => void;
   /** Stamp a per-tab composer override (model/effort) onto the active tab. */
   stampActiveTab: (patch: Partial<ActiveSession>) => void;
+  /** Stamp a composer override onto one tab even when it is not active (a
+   *  save can finish after the user switched away). */
+  patchTab: (
+    engine: string,
+    sessionId: string | null,
+    workspacePath: string,
+    patch: Partial<ActiveSession>,
+  ) => void;
   /** Remove a tab; when it was active, fall back to its nearest neighbor. */
   removeTab: (
     engine: string,
@@ -160,6 +168,27 @@ export function createTabActions(
           ? active
           : t,
       );
+      persistTabs(openTabs, active);
+      return { openTabs, active };
+    });
+  }
+
+  function patchTab(
+    engine: string,
+    sessionId: string | null,
+    workspacePath: string,
+    patch: Partial<ActiveSession>,
+  ) {
+    set((s) => {
+      const openTabs = s.openTabs.map((tab) =>
+        sameTab(tab, engine, sessionId, workspacePath)
+          ? { ...tab, ...patch }
+          : tab,
+      );
+      const active =
+        s.active && sameTab(s.active, engine, sessionId, workspacePath)
+          ? { ...s.active, ...patch }
+          : s.active;
       persistTabs(openTabs, active);
       return { openTabs, active };
     });
@@ -354,6 +383,7 @@ export function createTabActions(
   return {
     activateTab,
     stampActiveTab,
+    patchTab,
     removeTab,
     onClosedTabChange,
     forgetClosedTab,

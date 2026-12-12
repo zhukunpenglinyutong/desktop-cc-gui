@@ -202,6 +202,13 @@ export interface ChatStore {
   /** Session-scoped channel. An existing conversation keeps the pick; only a
    *  pending new-chat tab also updates the engine default for the next chat. */
   setProvider: (engine: string, providerId: string) => Promise<void>;
+  /** Set a Codex model and the channel that owns it in one commit. The
+   *  channel persists first; a refusal leaves both halves unchanged. */
+  setModelChannel: (
+    engine: string,
+    model: string,
+    providerId: string,
+  ) => Promise<void>;
   /** Pin several engines' models at once (startup defaulting); one settings
    * write instead of one per engine. */
   /** persist=false keeps the update session-scoped (remote-catalog resets

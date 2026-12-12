@@ -2,8 +2,10 @@ import type { ModelOption } from "./cli-menu";
 
 /** Model rows bucketed by provider, first-appearance order. */
 export interface ModelGroup {
-  /** Provider id, "" for rows with no provider. */
+  /** Stable grouping key: channel id when known, else provider, "" when none. */
   key: string;
+  /** Header text; channels resolve their live display name here. */
+  title: string;
   rows: ModelOption[];
 }
 
@@ -18,17 +20,22 @@ export function groupModelsByProvider(models: ModelOption[]): ModelGroup[] {
   const groups: ModelGroup[] = [];
   const byKey = new Map<string, ModelGroup>();
   for (const model of models) {
-    const key = model.provider ?? "";
+    // A channel id is stable across renames and keeps two channels with the
+    // same display name in separate sections. Non-channel engines keep the
+    // provider key they always used.
+    const key = model.channel ?? model.provider ?? "";
     let group = byKey.get(key);
     if (!group) {
-      group = { key, rows: [] };
+      group = { key, title: model.provider ?? key, rows: [] };
       byKey.set(key, group);
       groups.push(group);
+    } else if (!group.title && model.provider) {
+      group.title = model.provider;
     }
     group.rows.push(model);
   }
   const labeled = groups.filter((g) => g.key !== "");
-  return labeled.length > 0 ? groups : [{ key: "", rows: models }];
+  return labeled.length > 0 ? groups : [{ key: "", title: "", rows: models }];
 }
 
 /**

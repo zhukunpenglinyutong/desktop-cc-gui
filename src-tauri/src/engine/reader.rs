@@ -1224,7 +1224,8 @@ impl Drop for VirtualRunGuard {
 }
 
 /// Remove leftover staging dirs (`claude-staging`/`grok-staging`/
-/// `codex-plan-staging`/`codebuddy-staging` under app_home) from a crashed
+/// `codex-plan-staging`/`codex-collaboration-staging`/`codebuddy-staging`
+/// under app_home) from a crashed
 /// run: they hold per-send credentials and must not linger on disk. Live runs
 /// recreate them per send, so sweeping at startup is safe. Only these known
 /// names are touched.
@@ -1234,6 +1235,7 @@ pub fn sweep_staging_dirs() {
         "claude-staging",
         "grok-staging",
         "codex-plan-staging",
+        "codex-collaboration-staging",
         "codebuddy-staging",
     ] {
         let dir = home.join(name);

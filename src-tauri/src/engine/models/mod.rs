@@ -36,6 +36,8 @@
 //! caches the last success. Remaining engines are filled by the frontend
 //! from the configured provider channels instead.
 
+use std::collections::BTreeMap;
+
 mod agy;
 mod claude;
 mod codebuddy;
@@ -54,6 +56,16 @@ mod wsl;
 /// when the CLI build skips its own env remap.
 pub(crate) fn resolve_claude_launch_model(selector: &str) -> String {
     claude::resolve_launch_model(selector)
+}
+
+/// Codex picker ids carry their channel separately; resolve the exact CLI
+/// model slug and reject a request whose channel does not own the pick.
+pub(crate) fn resolve_codex_launch_model(
+    model: &str,
+    effective_provider: Option<&str>,
+    custom_models: &[String],
+) -> Result<String, String> {
+    codex::resolve_launch_model(model, effective_provider, custom_models)
 }
 
 pub(crate) fn claude_comparison_model(
@@ -229,6 +241,11 @@ pub struct EngineCatalog {
     /// into it — only the distro CLI's own list is runnable there.
     #[serde(default)]
     pub remote: bool,
+    /// Picker id -> stable channel id, when a row belongs to an in-app
+    /// relay channel. The frontend groups by this key (not the mutable
+    /// display name) and the backend uses it instead of guessing from `/`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, String>,
 }
 
 impl EngineCatalog {
@@ -237,6 +254,19 @@ impl EngineCatalog {
             models,
             authoritative: true,
             remote: false,
+            sources: BTreeMap::new(),
+        }
+    }
+
+    fn authoritative_with_sources(
+        models: Vec<EngineModel>,
+        sources: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            models,
+            authoritative: true,
+            remote: false,
+            sources,
         }
     }
 
@@ -247,6 +277,7 @@ impl EngineCatalog {
             models,
             authoritative: true,
             remote: true,
+            sources: BTreeMap::new(),
         }
     }
 }
@@ -703,27 +734,61 @@ fn flatten_llm_models(
 async fn codex_catalog() -> (EngineCatalog, bool) {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = super::engine_bin(&settings, "codex");
-    if let Ok(mut models) = codex::run_codex_debug_models(&bin).await {
-        if !models.is_empty() {
-            let configured = codex::codex_config_model();
+    let configured = codex::codex_config_model();
+    let channels = codex::channel_catalogs();
+    let native = match codex::run_codex_debug_models(&bin).await {
+        Ok(mut native) if !native.is_empty() => {
             // The explicit CLI setting overrides its catalog default (e.g.
             // a configured 1M window). max_context_window alone is capability,
             // not the window this request actually uses.
             if let Some(window) = configured.as_ref().and_then(|model| model.context_window) {
-                for model in &mut models {
+                for model in &mut native {
                     model.context_window = Some(window);
                 }
             }
-            return (
-                EngineCatalog::authoritative(with_default_first(models, configured)),
-                true,
-            );
+            (native, true)
         }
+        _ => (Vec::new(), false),
+    };
+    (assemble_codex_catalog(native.0, channels, configured), native.1)
+}
+
+/// Merge the CLI's native rows with the in-app channels. When the official
+/// config is active the native list leads and its own default stays the
+/// picker's first row, so a standby relay can never become the default for a
+/// new conversation. Under a channel, that channel's configured model leads.
+fn assemble_codex_catalog(
+    native: Vec<EngineModel>,
+    channels: codex::ChannelCatalog,
+    configured: Option<EngineModel>,
+) -> EngineCatalog {
+    let channel_active = channels.default.is_some();
+    let channel_default = channels.default;
+    let sources = channels.sources;
+    let models = if channel_active {
+        let mut models = channels.models;
+        models.extend(native);
+        models
+    } else {
+        let mut models = native;
+        models.extend(channels.models);
+        models
+    };
+    // The active channel is the endpoint a prompt without a model pick would
+    // use, so its configured model leads the list; under the official config
+    // only the CLI's own configured model may take that spot.
+    let default = if channel_active {
+        channel_default
+    } else {
+        configured
+    };
+    if models.is_empty() {
+        return EngineCatalog::authoritative_with_sources(
+            default.into_iter().collect(),
+            sources,
+        );
     }
-    (
-        EngineCatalog::authoritative(codex::codex_config_model().into_iter().collect()),
-        false,
-    )
+    EngineCatalog::authoritative_with_sources(with_default_first(models, default), sources)
 }
 
 async fn kimi_catalog() -> (EngineCatalog, bool) {

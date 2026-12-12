@@ -7,6 +7,10 @@ import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { cx } from "@/utils/cx";
 import { useDismissOnOutsidePress } from "@/utils/use-dismiss-on-outside-press";
 import { useChatStore } from "@/features/chat/store";
+import {
+  disambiguateChannelNames,
+  PSEUDO_LOCAL,
+} from "@/features/settings/providers";
 import { ipc, type EngineCatalog, type EngineInfo, type Workspace } from "@/lib/ipc";
 import { resolveMissionExecution, type MissionExecutionInvalidReason } from "../runtime";
 import { useMissionStore } from "../store";
@@ -256,6 +260,31 @@ function ExecutionPopover({
   onUnpin: () => void;
 }) {
   const { t } = useTranslation();
+  const channelLabels = (() => {
+    const entries = new Map<string, { id: string; name: string }>();
+    for (const model of catalog?.models ?? []) {
+      const source = catalog?.sources?.[model.id];
+      if (source && model.provider) {
+        entries.set(source, { id: source, name: model.provider });
+      }
+    }
+    return disambiguateChannelNames([...entries.values()]);
+  })();
+  const modelLabel = (model: {
+    id: string;
+    name?: string | null;
+    provider?: string;
+  }) => {
+    const name = model.name ?? model.id;
+    if (effective?.engine !== "codex") return name;
+    const source = catalog?.sources?.[model.id];
+    if (source) {
+      return `${name} · ${channelLabels.get(source) ?? model.provider ?? source}`;
+    }
+    return model.provider === "codex"
+      ? `${name} · ${t("settings.cliOfficial")}`
+      : name;
+  };
   return (
     <dialog
       open
@@ -311,12 +340,24 @@ function ExecutionPopover({
             className="mt-1 w-full rounded-md border border-border-button-default bg-background-primary-default px-2 py-1.5 text-body-2-regular text-text-primary outline-none focus:border-status-blue-text/60 disabled:opacity-60"
             value={effective?.model ?? ""}
             disabled={loading}
-            onChange={(event) => onApply({ model: event.target.value || null })}
+            onChange={(event) => {
+              const model = event.target.value || null;
+              if (effective?.engine === "codex" && model) {
+                // The catalogue row carries its owning channel; pin both so
+                // a later run cannot pair B's model with A's endpoint.
+                onApply({
+                  model,
+                  providerId: catalog?.sources?.[model] ?? PSEUDO_LOCAL,
+                });
+                return;
+              }
+              onApply({ model });
+            }}
           >
             <option value="">{t("mission.executionModelDefault")}</option>
             {(catalog?.models ?? []).map((model) => (
               <option key={model.id} value={model.id}>
-                {model.name ?? model.id}
+                {modelLabel(model)}
               </option>
             ))}
             {/* 已固定但目录里不存在的模型（例如远端 catalog 变化）仍可选回。 */}

@@ -440,6 +440,13 @@ export interface EngineCatalog {
    * not merge them — only `models` is selectable.
    */
   remote?: boolean;
+  /**
+   * Picker id -> stable channel id for rows served by an in-app relay
+   * channel. The picker groups by this key (a channel rename must not split
+   * or merge sections) and Codex sends this channel with the model so the
+   * backend never has to guess a source from a slash.
+   */
+  sources?: Record<string, string>;
 }
 
 /** Retry cause as the host classified the CLI's own wording

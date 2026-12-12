@@ -183,6 +183,9 @@ export function resolveSessionEffort(
   if (!tab) return engineDefault;
   if (tab.sessionId === null && tab.effort) return tab.effort;
   if (session?.activeEffort) return session.activeEffort;
+  // Same fallback as the channel above: without loaded session state, the
+  // tab is the only record of this conversation's level.
+  if (!session && tab.effort) return tab.effort;
   const messages = session?.messages;
   if (messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -205,6 +208,11 @@ export function resolveSessionProvider(
   if (!tab) return engineDefault;
   if (tab.sessionId === null && tab.provider) return tab.provider;
   if (session?.activeProvider) return session.activeProvider;
+  // The session state has not loaded yet (or the caller is an older test
+  // fixture without bySession). The tab remains the only record of the
+  // session's channel; falling straight through to the engine default would
+  // silently pick the relay configured for new chats.
+  if (!session && tab.provider) return tab.provider;
   return engineDefault;
 }
 

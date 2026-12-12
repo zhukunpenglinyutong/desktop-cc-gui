@@ -1,5 +1,11 @@
 import i18n from "@/lib/i18n";
 import { useChatStore } from "@/features/chat/store";
+import { sessionKey } from "@/features/chat/store/persistence";
+import {
+  resolveSessionEffort,
+  resolveSessionModel,
+  resolveSessionProvider,
+} from "@/features/chat/store/stream";
 import { buildPrReviewDemoFlow, PR_REVIEW_FLOW_ID } from "./builtin/pr-review";
 import { missionAgentNodeRunner } from "./agent-runner";
 import { MissionScheduler, type MissionEngineEvent } from "./engine/scheduler";
@@ -164,13 +170,38 @@ export function resolveMissionExecution(flow?: MissionFlow | null): MissionExecu
     return { execution: { ...stored }, source: "flow" };
   }
   if (chat.active && engineUsable(chat.active.engine, chat.engines)) {
+    // Same precedence the composer sends with: tab pick → session state →
+    // history/default. In particular an existing chat that switched back to
+    // 官方配置 owns the official pseudo id in its session state; reading only
+    // `active.provider` would miss it and let the global relay default win.
+    const key = sessionKey(
+      chat.active.engine,
+      chat.active.sessionId,
+      chat.active.workspacePath,
+    );
+    const session = chat.bySession?.[key];
     return {
       execution: {
         engine: chat.active.engine,
         workspacePath: chat.active.workspacePath,
-        model: chat.active.model ?? null,
-        providerId: chat.active.provider ?? null,
-        effort: chat.active.effort ?? null,
+        model:
+          resolveSessionModel(
+            chat.active,
+            session,
+            chat.models?.[chat.active.engine],
+          ) ?? null,
+        providerId:
+          resolveSessionProvider(
+            chat.active,
+            session,
+            chat.providers?.[chat.active.engine],
+          ) ?? null,
+        effort:
+          resolveSessionEffort(
+            chat.active,
+            session,
+            chat.efforts?.[chat.active.engine],
+          ) ?? null,
       },
       source: "session",
     };

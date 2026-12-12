@@ -581,6 +581,7 @@ pub async fn plugin_model_catalog(
                     models: Vec::new(),
                     authoritative: false,
                     remote: false,
+                    sources: Default::default(),
                 }
             }
         };

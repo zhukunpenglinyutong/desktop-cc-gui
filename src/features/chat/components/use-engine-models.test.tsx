@@ -1,11 +1,18 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CliConfig, EngineCatalog, EngineInfo, ProviderSection } from "@/lib/ipc";
+import type {
+  AppSettings,
+  CliConfig,
+  EngineCatalog,
+  EngineInfo,
+  ProviderSection,
+} from "@/lib/ipc";
 import { ipc } from "@/lib/ipc";
 import "@/lib/i18n";
 import i18n from "@/lib/i18n";
 import { useEngineModels, type EngineModelsState } from "./use-engine-models";
+import { CLI_CONFIG_CHANGED_EVENT } from "@/features/settings/providers";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -219,6 +226,304 @@ describe("useEngineModels channel models", () => {
 });
 
 describe("useEngineModels pin effect", () => {
+  const SEP = "\u001f";
+
+  const codexConfig = (
+    current: string | null,
+    providers: Record<string, unknown>,
+  ) =>
+    ({
+      codex: { current, providers },
+    }) as unknown as CliConfig;
+
+  it("按稳定渠道 id 保留官方/中转同名模型，并使用实时渠道名与去重后缀", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: "openai/gpt-5", name: "official gpt-5", provider: "codex" },
+        {
+          id: `chan-a${SEP}deepseek-flash`,
+          name: "flash",
+          provider: "DeepSeek from Lab",
+        },
+        { id: `chan-b${SEP}common`, name: "common", provider: "Same" },
+        { id: `chan-c${SEP}common`, name: "common", provider: "Same" },
+      ],
+      sources: {
+        [`chan-a${SEP}deepseek-flash`]: "chan-a",
+        [`chan-b${SEP}common`]: "chan-b",
+        [`chan-c${SEP}common`]: "chan-c",
+      },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig("chan-a", {
+        "chan-a": { name: "DeepSeek from Lab" },
+        "chan-b": { name: "Same" },
+        "chan-c": { name: "Same" },
+      }),
+    );
+
+    await show([engineInfo("codex", true)], undefined, { codex: "chan-a" });
+    const rows = latest.modelsByEngine.codex ?? [];
+    const official = rows.find((row) => row.id === "openai/gpt-5");
+    expect(official?.channel).toBe("__local_settings_json__");
+    expect(official?.provider).toBe("codex");
+    const relay = rows.find(
+      (row) => row.id === `chan-a${SEP}deepseek-flash`,
+    );
+    expect(relay?.channel).toBe("chan-a");
+    expect(relay?.provider).toBe("DeepSeek from Lab");
+    // Same display name: the stable id suffix keeps them distinguishable.
+    expect(
+      rows.find((row) => row.id === `chan-b${SEP}common`)?.provider,
+    ).toBe("Same (b)");
+    expect(
+      rows.find((row) => row.id === `chan-c${SEP}common`)?.provider,
+    ).toBe("Same (c)");
+
+    // Rename in settings: the title follows the live config while the group
+    // key stays the stable channel id.
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig("chan-a", {
+        "chan-a": { name: "New Label" },
+        "chan-b": { name: "Same" },
+        "chan-c": { name: "Same" },
+      }),
+    );
+    await act(async () => {
+      window.dispatchEvent(new Event(CLI_CONFIG_CHANGED_EVENT));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      latest.modelsByEngine.codex?.find((row) => row.channel === "chan-a")
+        ?.provider,
+    ).toBe("New Label");
+  });
+
+  it("迁移已保存的 <渠道>/<模型> 选择，而不是把它重置成目录首项", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: "native", name: "Native", provider: "codex" },
+        {
+          id: `chan-a${SEP}flash`,
+          name: "flash",
+          provider: "Relay",
+        },
+      ],
+      sources: { [`chan-a${SEP}flash`]: "chan-a" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig("chan-a", { "chan-a": { name: "Relay" } }),
+    );
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({ models: { codex: "chan-a/flash" }, pinModels: pin });
+    await settle();
+    expect(pin).toHaveBeenCalledWith({ codex: `chan-a${SEP}flash` });
+  });
+
+  it("官方配置未显式指定模型时，把原生目录首项钉为新会话默认值", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: "native-first", name: "Native First", provider: "codex" },
+        {
+          id: `backup${SEP}relay-model`,
+          name: "Relay Model",
+          provider: "Backup",
+        },
+      ],
+      sources: { [`backup${SEP}relay-model`]: "backup" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig(null, { backup: { name: "Backup" } }),
+    );
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({ models: {}, pinModels: pin });
+    await settle();
+    expect(pin).toHaveBeenCalledWith({ codex: "native-first" });
+  });
+
+  it("切换默认渠道后，把上一个渠道的已存模型换成新渠道的模型", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `chan-a${SEP}flash-a`, name: "Flash A", provider: "A" },
+        { id: `chan-b${SEP}flash-b`, name: "Flash B", provider: "B" },
+      ],
+      sources: {
+        [`chan-a${SEP}flash-a`]: "chan-a",
+        [`chan-b${SEP}flash-b`]: "chan-b",
+      },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig("chan-b", {
+        "chan-a": { name: "A", model: "flash-a" },
+        "chan-b": { name: "B", model: "flash-b" },
+      }),
+    );
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({ models: { codex: `chan-a${SEP}flash-a` }, pinModels: pin });
+    await settle();
+    // A's row is still in the catalogue, but the default channel is B now:
+    // keeping A's pick would make the next send fail the backend ownership
+    // check (or, worse before that check, reach A).
+    expect(pin).toHaveBeenCalledWith({ codex: `chan-b${SEP}flash-b` });
+  });
+
+  it("配置尚未加载时不把已存的渠道模型当成官方选择清掉", async () => {
+    vi.mocked(ipc.getCliConfig).mockImplementation(
+      () => new Promise<CliConfig>(() => {}),
+    );
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `chan-a${SEP}flash`, name: "Flash", provider: "A" },
+      ],
+      sources: { [`chan-a${SEP}flash`]: "chan-a" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({ models: { codex: `chan-a${SEP}flash` }, pinModels: pin });
+    await settle();
+    expect(pin).not.toHaveBeenCalled();
+  });
+
+  it("官方配置没有模型且原生目录不可用时，不把备用中转首项钉成默认", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `backup${SEP}relay-model`, name: "Relay Model", provider: "Backup" },
+      ],
+      sources: { [`backup${SEP}relay-model`]: "backup" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig(null, { backup: { name: "Backup" } }),
+    );
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({ models: {}, pinModels: pin });
+    await settle();
+    // No native row: leave the model unset so the CLI keeps deciding it.
+    expect(pin).not.toHaveBeenCalled();
+  });
+
+  it("默认渠道切回官方、原生目录不可用时清掉旧的中转模型选择", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `backup${SEP}relay-model`, name: "Relay Model", provider: "Backup" },
+      ],
+      sources: { [`backup${SEP}relay-model`]: "backup" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig(null, { backup: { name: "Backup" } }),
+    );
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({
+      models: { codex: `backup${SEP}relay-model` },
+      pinModels: pin,
+    });
+    await settle();
+    expect(pin).toHaveBeenCalledWith({ codex: "" });
+  });
+
+  it("手填的带斜杠模型名原样保留，不按旧渠道格式迁移", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `openai${SEP}gpt-5`, name: "GPT-5", provider: "Relay" },
+      ],
+      sources: { [`openai${SEP}gpt-5`]: "openai" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig("openai", { openai: { name: "Relay", model: "gpt-5" } }),
+    );
+    vi.mocked(ipc.getAppSettings).mockResolvedValue({
+      customModels: { codex: ["openai/gpt-5"] },
+    } as never);
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({ models: { codex: "openai/gpt-5" }, pinModels: pin });
+    await settle();
+    expect(pin).not.toHaveBeenCalled();
+    expect(
+      latest.modelsByEngine.codex?.some((row) => row.id === "openai/gpt-5"),
+    ).toBe(true);
+  });
+
+  it("自定义模型列表尚未加载时不迁移带斜杠的手填模型", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `openai${SEP}gpt-5`, name: "GPT-5", provider: "Relay" },
+      ],
+      sources: { [`openai${SEP}gpt-5`]: "openai" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig("openai", { openai: { name: "Relay", model: "gpt-5" } }),
+    );
+    let resolveSettings!: (settings: AppSettings) => void;
+    vi.mocked(ipc.getAppSettings).mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveSettings = resolve;
+      }),
+    );
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({ models: { codex: "openai/gpt-5" }, pinModels: pin });
+    await settle();
+    expect(pin).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSettings({
+        customModels: { codex: ["openai/gpt-5"] },
+      } as unknown as AppSettings);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(pin).not.toHaveBeenCalled();
+    expect(
+      latest.modelsByEngine.codex?.some((row) => row.id === "openai/gpt-5"),
+    ).toBe(true);
+  });
+
+  it("同名渠道按稳定 id 的共同前缀之后的部分区分", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `custom_101${SEP}flash`, name: "Flash", provider: "Relay" },
+        { id: `custom_202${SEP}flash`, name: "Flash", provider: "Relay" },
+      ],
+      sources: {
+        [`custom_101${SEP}flash`]: "custom_101",
+        [`custom_202${SEP}flash`]: "custom_202",
+      },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig("custom_101", {
+        custom_101: { name: "Relay" },
+        custom_202: { name: "Relay" },
+      }),
+    );
+    engines = [engineInfo("codex", true)];
+    await render({ models: {}, pinModels: noopPin });
+    await settle();
+    const labels = latest.modelsByEngine.codex?.map((row) => row.provider);
+    expect(labels?.[0]).toBe("Relay (101)");
+    expect(labels?.[1]).toBe("Relay (202)");
+    expect(latest.channelsByEngine.codex?.map((row) => row.label)).toEqual([
+      i18n.t("settings.cliOfficial"),
+      "Relay (101)",
+      "Relay (202)",
+    ]);
+  });
+
   it("远端(remote)catalog 只做展示:永不触发 pin,不污染全局 models / persisted 默认", async () => {
     vi.mocked(ipc.listEngineModels).mockResolvedValue({
       models: [{ id: "remote-m1", name: "Remote M1" }],

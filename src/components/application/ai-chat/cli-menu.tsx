@@ -65,6 +65,9 @@ export interface ModelOption {
    *  when the catalog entry is missing. Two or more distinct providers turn
    *  the flyout list into labeled sections. */
   provider?: string;
+  /** Stable channel id this row belongs to (Codex relay groups). Grouping
+   *  and selection use this instead of the mutable display name. */
+  channel?: string;
 }
 
 /** Hover-intent delay before a row hover opens its model flyout. */
@@ -448,7 +451,7 @@ export function CliMenu({
   modelsByEngine: Record<string, ModelOption[]>;
   /** Selected model id per engine. */
   models: Record<string, string>;
-  onModelChange: (engine: string, id: string) => void;
+  onModelChange: (engine: string, id: string, channel?: string) => void;
   /** Per-engine reasoning effort, rendered under each flyout's model list. */
   efforts: Record<string, EffortLevel>;
   onEffortChange: (engine: string, level: EffortLevel) => void;
@@ -552,14 +555,26 @@ export function CliMenu({
   // the same panel (Codex desktop behavior). A model on another installed
   // engine still switches the active CLI; the flyout stays on that engine.
   const pickModel = (engine: string, id: string) => {
-    onModelChange(engine, id);
+    // The row carries its channel explicitly; update model and channel in one
+    // store action so a slow channel save can never pair B's model with A's
+    // endpoint. Official Codex rows carry the official pseudo channel.
+    const picked = modelsByEngine[engine]?.find((option) => option.id === id);
+    onModelChange(engine, id, picked?.channel);
     const target = options.find((o) => o.id === engine);
     if (engine !== value && target && !target.disabled) onChange(engine);
     if (!isMobile) setOpenEngine(engine);
   };
 
   const pickChannel = (engine: string, id: string) => {
-    onChannelChange?.(engine, id);
+    if (engine === "codex") {
+      // Switching the channel must also move the model: a channel-scoped
+      // picker id from the previous channel would otherwise be sent to the
+      // new endpoint.
+      const first = modelsByEngine[engine]?.find((option) => option.channel === id);
+      onModelChange(engine, first?.id ?? "", id);
+    } else {
+      onChannelChange?.(engine, id);
+    }
     const target = options.find((o) => o.id === engine);
     if (engine !== value && target && !target.disabled) onChange(engine);
     if (!isMobile) setOpenEngine(engine);

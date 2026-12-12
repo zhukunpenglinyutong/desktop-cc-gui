@@ -270,6 +270,7 @@ function useConversationMenus({
   setActiveEngine,
   setPermission,
   setModel,
+  setModelChannel,
   setEffort,
   setProvider,
   setOmpServiceTier,
@@ -295,6 +296,11 @@ function useConversationMenus({
   setActiveEngine: (engine: string) => void;
   setPermission: (permission: ComposerPermission) => void;
   setModel: (engine: string, model: string) => Promise<void>;
+  setModelChannel: (
+    engine: string,
+    model: string,
+    providerId: string,
+  ) => Promise<void>;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
   setProvider: (engine: string, providerId: string) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
@@ -320,8 +326,18 @@ function useConversationMenus({
   // that deep-links to the CLI config page.
   const noEnabledEngines = engines.length > 0 && cliOptions.length === 0;
   const handleModelChange = useCallback(
-    (engine: string, m: string) => void setModel(engine, m),
-    [setModel],
+    (engine: string, m: string, channel?: string) => {
+      if (
+        engine === "codex" &&
+        channel !== undefined &&
+        channel !== displayProviders[engine]
+      ) {
+        void setModelChannel(engine, m, channel);
+        return;
+      }
+      void setModel(engine, m);
+    },
+    [setModel, setModelChannel, displayProviders],
   );
   const handleEffortChange = useCallback(
     (engine: string, level: EffortLevel) => void setEffort(engine, level),
@@ -471,6 +487,7 @@ export const ChatConversation = memo(function ChatConversation({
     setOmpServiceTier,
     setCodexServiceTier,
     setModel,
+    setModelChannel,
     setProvider,
     pinModels,
     loadEarlier,
@@ -485,6 +502,7 @@ export const ChatConversation = memo(function ChatConversation({
       setOmpServiceTier: s.setOmpServiceTier,
       setCodexServiceTier: s.setCodexServiceTier,
       setModel: s.setModel,
+      setModelChannel: s.setModelChannel,
       setProvider: s.setProvider,
       pinModels: s.pinModels,
       loadEarlier: s.loadEarlier,
@@ -638,6 +656,7 @@ export const ChatConversation = memo(function ChatConversation({
       setActiveEngine,
       setPermission,
       setModel,
+      setModelChannel,
       setEffort,
       setProvider,
       setOmpServiceTier,
