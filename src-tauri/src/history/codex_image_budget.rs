@@ -44,7 +44,13 @@ struct ScanStamp {
     modified: Option<SystemTime>,
 }
 
-static SCANNED: LazyLock<Mutex<HashMap<std::path::PathBuf, ScanStamp>>> =
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScanCacheEntry {
+    stamp: ScanStamp,
+    reserved_chars: usize,
+}
+
+static SCANNED: LazyLock<Mutex<HashMap<std::path::PathBuf, ScanCacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn scan_stamp(metadata: &std::fs::Metadata) -> ScanStamp {
@@ -54,17 +60,26 @@ fn scan_stamp(metadata: &std::fs::Metadata) -> ScanStamp {
     }
 }
 
-fn already_scanned(path: &Path, stamp: ScanStamp) -> bool {
+fn already_scanned(path: &Path, stamp: ScanStamp, reserved_chars: usize) -> bool {
     SCANNED
         .lock()
         .ok()
         .and_then(|scanned| scanned.get(path).copied())
-        == Some(stamp)
+        == Some(ScanCacheEntry {
+            stamp,
+            reserved_chars,
+        })
 }
 
-fn remember_scan(path: &Path, metadata: &std::fs::Metadata) {
+fn remember_scan(path: &Path, metadata: &std::fs::Metadata, reserved_chars: usize) {
     if let Ok(mut scanned) = SCANNED.lock() {
-        scanned.insert(path.to_path_buf(), scan_stamp(metadata));
+        scanned.insert(
+            path.to_path_buf(),
+            ScanCacheEntry {
+                stamp: scan_stamp(metadata),
+                reserved_chars,
+            },
+        );
     }
 }
 
@@ -126,12 +141,12 @@ fn try_limit_rollout(
     let before = std::fs::metadata(&path)
         .ok()
         .map(|metadata| scan_stamp(&metadata));
-    if before.is_some_and(|stamp| already_scanned(&path, stamp)) {
+    if before.is_some_and(|stamp| already_scanned(&path, stamp, reserved_chars)) {
         return Ok(());
     }
     shrink_rollout(home, &path, DEFAULT_BUDGET, reserved_chars)?;
     if let Ok(metadata) = std::fs::metadata(&path) {
-        remember_scan(&path, &metadata);
+        remember_scan(&path, &metadata, reserved_chars);
     }
     Ok(())
 }
@@ -179,68 +194,211 @@ fn is_compaction(line: &Value) -> bool {
 
 struct RolloutScan {
     snapshot_len: u64,
-    /// Images before the last compaction are no longer replayed by Codex.
-    active_start: u64,
+    writable: bool,
+    active_offsets: HashSet<u64>,
     sizes: Vec<usize>,
+}
+
+struct ReplayLine {
+    segment: usize,
+    offset: u64,
+    user_turn: bool,
+    compaction: bool,
+    image_sizes: Vec<usize>,
 }
 
 #[cfg(test)]
 fn scan_rollout(path: &Path) -> Result<RolloutScan, String> {
-    scan_rollout_to(path, None)
+    let owner = session_meta_id(path);
+    let segments = vec![ReplaySegment {
+        path: path.to_path_buf(),
+        limit: None,
+    }];
+    scan_replay_segments(&segments, owner.as_deref()).map(|mut scans| scans.remove(0))
 }
 
-fn scan_rollout_to(path: &Path, limit: Option<u64>) -> Result<RolloutScan, String> {
-    let file = File::open(path)
-        .map_err(|error| format!("open Codex rollout {}: {error}", path.display()))?;
-    let file_len = file
-        .metadata()
-        .map_err(|error| format!("stat Codex rollout {}: {error}", path.display()))?
-        .len();
-    let len = limit.unwrap_or(file_len).min(file_len);
-    let mut reader = BufReader::new(
-        file.try_clone()
-            .map_err(|error| format!("clone Codex rollout reader: {error}"))?,
-    );
-    let mut offset = 0u64;
-    let mut active_start = 0u64;
-    let mut sizes = Vec::new();
-    let mut line = Vec::new();
-    while offset < len {
-        line.clear();
-        let read = (&mut reader)
-            .take(len - offset)
-            .read_until(b'\n', &mut line)
-            .map_err(|error| format!("read Codex rollout {}: {error}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        let line_start = offset;
-        offset = offset.saturating_add(read as u64);
-        let Ok(text) = std::str::from_utf8(&line) else {
-            continue;
-        };
-        if text.contains("compacted") {
-            if let Ok(mut value) = serde_json::from_str::<Value>(text) {
-                if is_compaction(&value) {
-                    sizes.clear();
-                    // The summary's replacement_history is replayed by Codex;
-                    // count and rewrite images in the compaction line too.
-                    active_start = line_start;
-                    visit_image_urls(&mut value, &mut |url| sizes.push(url.len()));
-                    continue;
-                }
+fn scan_replay_segments(
+    segments: &[ReplaySegment],
+    current_owner: Option<&str>,
+) -> Result<Vec<RolloutScan>, String> {
+    let mut lines = Vec::new();
+    let mut segment_meta = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let file = File::open(&segment.path)
+            .map_err(|error| format!("open Codex rollout {}: {error}", segment.path.display()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|error| format!("stat Codex rollout {}: {error}", segment.path.display()))?
+            .len();
+        let len = segment.limit.unwrap_or(file_len).min(file_len);
+        let mut reader = BufReader::new(
+            file.try_clone()
+                .map_err(|error| format!("clone Codex rollout reader: {error}"))?,
+        );
+        let mut owner = None;
+        let mut offset = 0u64;
+        let mut line = Vec::new();
+        while offset < len {
+            line.clear();
+            let read = (&mut reader)
+                .take(len - offset)
+                .read_until(b'\n', &mut line)
+                .map_err(|error| {
+                    format!("read Codex rollout {}: {error}", segment.path.display())
+                })?;
+            if read == 0 {
+                break;
             }
-        }
-        if text.contains("data:") {
-            if let Ok(mut value) = serde_json::from_str::<Value>(text) {
-                visit_image_urls(&mut value, &mut |url| sizes.push(url.len()));
+            let line_start = offset;
+            offset = offset.saturating_add(read as u64);
+            let Ok(text) = std::str::from_utf8(&line) else {
+                continue;
+            };
+            let Ok(mut value) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            if owner.is_none() {
+                owner = line_owner(&value).map(str::to_string);
             }
+            if line_rollback_turns(&value)
+                .is_some_and(|turns| apply_turn_rollback(&mut lines, turns))
+            {
+                continue;
+            }
+            let user_turn = is_user_turn_boundary(&value);
+            let compaction = is_compaction(&value);
+            let mut image_sizes = Vec::new();
+            visit_image_urls(&mut value, &mut |url| image_sizes.push(url.len()));
+            lines.push(ReplayLine {
+                segment: index,
+                offset: line_start,
+                user_turn,
+                compaction,
+                image_sizes,
+            });
+        }
+        segment_meta.push((len, owner));
+    }
+
+    let active_start = lines.iter().rposition(|line| line.compaction).unwrap_or(0);
+    let mut scans = segment_meta
+        .into_iter()
+        .enumerate()
+        .map(|(index, (snapshot_len, owner))| {
+            let writable = if index + 1 == segments.len() {
+                current_owner.is_none() || owner.as_deref() == current_owner
+            } else {
+                current_owner.is_some() && owner.as_deref() == current_owner
+            };
+            RolloutScan {
+                snapshot_len,
+                writable,
+                active_offsets: HashSet::new(),
+                sizes: Vec::new(),
+            }
+        })
+        .collect::<Vec<_>>();
+    for line in lines.into_iter().skip(active_start) {
+        if let Some(scan) = scans.get_mut(line.segment) {
+            scan.active_offsets.insert(line.offset);
+            scan.sizes.extend(line.image_sizes);
         }
     }
-    Ok(RolloutScan {
-        snapshot_len: len,
-        active_start,
-        sizes,
+    Ok(scans)
+}
+
+fn apply_turn_rollback(lines: &mut Vec<ReplayLine>, num_turns: usize) -> bool {
+    if num_turns == 0 {
+        return false;
+    }
+    let positions = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| line.user_turn.then_some(index))
+        .collect::<Vec<_>>();
+    let keep = positions.len().saturating_sub(num_turns);
+    let cut = if keep == 0 {
+        0
+    } else {
+        positions.get(keep).copied().unwrap_or(lines.len())
+    };
+    lines.truncate(cut);
+    true
+}
+
+fn line_rollback_turns(value: &Value) -> Option<usize> {
+    if value.get("type").and_then(Value::as_str) != Some("event_msg")
+        || value.pointer("/payload/type").and_then(Value::as_str) != Some("thread_rolled_back")
+    {
+        return None;
+    }
+    value
+        .pointer("/payload/num_turns")
+        .and_then(Value::as_u64)
+        .map(|turns| usize::try_from(turns).unwrap_or(usize::MAX))
+}
+
+fn line_owner(value: &Value) -> Option<&str> {
+    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    value.pointer("/payload/id").and_then(Value::as_str)
+}
+
+fn session_meta_id(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line).ok()?;
+    let value = serde_json::from_slice::<Value>(&line).ok()?;
+    line_owner(&value).map(str::to_string)
+}
+
+fn is_user_turn_boundary(value: &Value) -> bool {
+    if value.get("type").and_then(Value::as_str) != Some("response_item")
+        || value.pointer("/payload/type").and_then(Value::as_str) != Some("message")
+        || value.pointer("/payload/role").and_then(Value::as_str) != Some("user")
+    {
+        return false;
+    }
+    const CONTEXTUAL_PREFIXES: &[&str] = &[
+        "<environment_context>",
+        "<user_instructions>",
+        "<permissions instructions>",
+        "<model_switch>",
+        "<managed_developer_instructions>",
+        "<persistent_mode>",
+        "<apps_instructions>",
+        "<collaboration_mode>",
+        "<multi_agent_role>",
+        "<environments_instructions>",
+        "<git_attribution>",
+        "<plugins_instructions>",
+        "<realtime_conversation>",
+        "<skills_instructions>",
+        "<tools>",
+        "<personality_spec>",
+        "<token_budget>",
+        "<context_window>",
+        "<context_window_guidance>",
+        "<rollout_budget>",
+    ];
+    let content = value
+        .pointer("/payload/content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    !content.iter().any(|item| {
+        let text = item
+            .get("text")
+            .or_else(|| item.get("input_text"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim_start();
+        CONTEXTUAL_PREFIXES.iter().any(|prefix| {
+            text.get(..prefix.len())
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix))
+        })
     })
 }
 
@@ -589,6 +747,7 @@ fn rewrite_pass_with_limit(
         &mut saved_chars,
         target_savings,
         false,
+        &scan.active_offsets,
     )
 }
 
@@ -603,6 +762,7 @@ fn rewrite_pass_window(
     saved_chars: &mut usize,
     target_savings: usize,
     force_small_jpeg: bool,
+    active_offsets: &HashSet<u64>,
 ) -> Result<Option<RewriteOutcome>, String> {
     let file = File::open(path)
         .map_err(|error| format!("open Codex rollout {}: {error}", path.display()))?;
@@ -632,7 +792,7 @@ fn rewrite_pass_window(
         let line_start = offset;
         offset = offset.saturating_add(read as u64);
         line_number += 1;
-        if line_start < scan.active_start {
+        if !active_offsets.contains(&line_start) {
             continue;
         }
         let Ok(text) = std::str::from_utf8(&line) else {
@@ -821,13 +981,13 @@ fn shrink_rollout(
         );
     }
     let segments = replay_segments(home, selected);
-    for segment in &segments {
-        validate_rewrite_target(&segment.path)?;
+    let current_owner = session_meta_id(selected);
+    let initial = scan_replay_segments(&segments, current_owner.as_deref())?;
+    for (segment, scan) in segments.iter().zip(&initial) {
+        if scan.writable {
+            validate_rewrite_target(&segment.path)?;
+        }
     }
-    let initial = segments
-        .iter()
-        .map(|segment| scan_rollout_to(&segment.path, segment.limit))
-        .collect::<Result<Vec<_>, _>>()?;
     let before_chars = initial.iter().map(scan_total).sum::<usize>();
     let image_count = initial.iter().map(|scan| scan.sizes.len()).sum::<usize>();
     if before_chars <= budget.max_chars || image_count <= 1 {
@@ -836,11 +996,8 @@ fn shrink_rollout(
 
     let mut compressed = 0usize;
     let mut current = budget;
-    for phase in 0..2 {
-        let scans = segments
-            .iter()
-            .map(|segment| scan_rollout_to(&segment.path, segment.limit))
-            .collect::<Result<Vec<_>, _>>()?;
+    for phase in 0..3 {
+        let scans = scan_replay_segments(&segments, current_owner.as_deref())?;
         let total = scans.iter().map(scan_total).sum::<usize>();
         if total <= budget.max_chars {
             break;
@@ -856,6 +1013,10 @@ fn shrink_rollout(
             let mut saved_chars = 0usize;
             let mut image_start = 0usize;
             for (segment, scan) in segments.iter().zip(&scans) {
+                if !scan.writable {
+                    image_start += scan.sizes.len();
+                    continue;
+                }
                 if let Some(outcome) = rewrite_pass_window(
                     &segment.path,
                     scan,
@@ -865,7 +1026,8 @@ fn shrink_rollout(
                     compress_before,
                     &mut saved_chars,
                     target_savings,
-                    phase == 1,
+                    phase >= 1,
+                    &scan.active_offsets,
                 )? {
                     compressed += outcome.compressed;
                     if let Some(backup) = outcome.backup_path {
@@ -887,16 +1049,21 @@ fn shrink_rollout(
                 quality: budget.quality.min(68),
                 ..budget
             };
+        } else if phase == 1 {
+            current = ImageBudget {
+                retained_count: budget.retained_count.clamp(1, 2),
+                retained_chars: budget.retained_chars,
+                max_edge: budget.max_edge.min(384),
+                quality: budget.quality.min(55),
+                ..budget
+            };
         }
     }
 
     if compressed == 0 {
         return Ok(());
     }
-    let after_chars = segments
-        .iter()
-        .map(|segment| scan_rollout_to(&segment.path, segment.limit))
-        .collect::<Result<Vec<_>, _>>()
+    let after_chars = scan_replay_segments(&segments, current_owner.as_deref())
         .map(|scans| scans.iter().map(scan_total).sum::<usize>())
         .unwrap_or(before_chars);
     eprintln!(
@@ -927,9 +1094,17 @@ pub(super) fn original_backup_files(source: &Path) -> Vec<PathBuf> {
                 limit: None,
             }]
         });
+    let owner = session_meta_id(source);
     let prefixes = segments
         .iter()
-        .filter_map(|segment| {
+        .enumerate()
+        .filter(|(index, segment)| {
+            *index + 1 == segments.len()
+                || owner
+                    .as_deref()
+                    .is_some_and(|owner| session_meta_id(&segment.path).as_deref() == Some(owner))
+        })
+        .filter_map(|(_, segment)| {
             segment.path.file_name().map(|name| {
                 (
                     segment.path.clone(),
@@ -1007,6 +1182,37 @@ mod tests {
             rusqlite::params![thread, rollout.to_string_lossy()],
         )
         .unwrap();
+    }
+
+    fn session_meta(thread: &str) -> String {
+        serde_json::json!({
+            "type": "session_meta",
+            "payload": { "id": thread }
+        })
+        .to_string()
+            + "\n"
+    }
+
+    fn user_turn(text: &str) -> String {
+        serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": text }]
+            }
+        })
+        .to_string()
+            + "\n"
+    }
+
+    fn rollback(turns: u32) -> String {
+        serde_json::json!({
+            "type": "event_msg",
+            "payload": { "type": "thread_rolled_back", "num_turns": turns }
+        })
+        .to_string()
+            + "\n"
     }
 
     fn noise_png(seed: u32, width: u32, height: u32) -> Vec<u8> {
@@ -1318,14 +1524,15 @@ mod tests {
         std::fs::write(&path, b"one").unwrap();
         let metadata = std::fs::metadata(&path).unwrap();
         let stamp = scan_stamp(&metadata);
-        assert!(!already_scanned(&path, stamp));
+        assert!(!already_scanned(&path, stamp, 0));
 
-        remember_scan(&path, &metadata);
-        assert!(already_scanned(&path, stamp));
+        remember_scan(&path, &metadata, 0);
+        assert!(already_scanned(&path, stamp, 0));
+        assert!(!already_scanned(&path, stamp, 1));
 
         std::fs::write(&path, b"two-longer").unwrap();
         let changed = std::fs::metadata(&path).unwrap();
-        assert!(!already_scanned(&path, scan_stamp(&changed)));
+        assert!(!already_scanned(&path, scan_stamp(&changed), 0));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1739,7 +1946,7 @@ mod tests {
         let dir = scratch("jpeg-512");
         let path = dir.join("sessions/2026/11/24/rollout-2026-11-24T13-21-15-jpeg512.jsonl");
         let original = jpeg_rollout(
-            &(0..90)
+            &(0..95)
                 .map(|seed| jpeg_photo(seed, 512, 512, 96))
                 .collect::<Vec<_>>(),
         );
@@ -1759,7 +1966,7 @@ mod tests {
         let rewritten_urls = image_urls(&rewritten);
         let after = rewritten_urls.iter().map(String::len).sum::<usize>();
         assert!(after <= DEFAULT_BUDGET.max_chars, "{before} -> {after}");
-        assert_eq!(&rewritten_urls[88..], &original_urls[88..]);
+        assert_eq!(&rewritten_urls[93..], &original_urls[93..]);
         assert_eq!(rewritten.len(), original.len());
         let first = std::fs::read(&path).unwrap();
         shrink_file(&path, DEFAULT_BUDGET).unwrap();
@@ -1797,10 +2004,14 @@ mod tests {
         let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
         let day = dir.join("sessions/2026/11/24");
         let original_path = day.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
-        let prefix = rollout(
-            &(0..4)
-                .map(|seed| noise_png(seed, 640, 480))
-                .collect::<Vec<_>>(),
+        let prefix = format!(
+            "{}{}",
+            session_meta(thread),
+            rollout(
+                &(0..4)
+                    .map(|seed| noise_png(seed, 640, 480))
+                    .collect::<Vec<_>>(),
+            )
         );
         let summary = compaction_with_images(
             &(10..14)
@@ -1851,8 +2062,11 @@ mod tests {
         let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
         let day = dir.join("sessions/2026/11/24");
         let original_path = day.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
-        let prefix =
-            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[]}}\n";
+        let prefix = format!(
+            "{}{}",
+            session_meta(thread),
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[]}}\n"
+        );
         let reverted_turn = rollout(
             &(0..13)
                 .map(|seed| noise_png(seed, 640, 480))
@@ -1884,6 +2098,75 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&original_path).unwrap(), original);
         assert!(original_backup_files(&reverted_path).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn in_file_rollback_of_a_summary_restores_the_pre_summary_images() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let dir = scratch("in-file-rollback-summary");
+        let path = dir.join(format!(
+            "sessions/2026/11/24/rollout-2026-11-24T13-21-15-{thread}.jsonl"
+        ));
+        let old_images = rollout(
+            &(0..4)
+                .map(|seed| noise_png(seed, 640, 480))
+                .collect::<Vec<_>>(),
+        );
+        let summary = compaction_with_images(
+            &(10..14)
+                .map(|seed| noise_png(seed, 640, 480))
+                .collect::<Vec<_>>(),
+        );
+        let text = format!(
+            "{}{}{}{}{}{}",
+            session_meta(thread),
+            user_turn("first"),
+            old_images,
+            user_turn("compact this"),
+            summary,
+            rollback(1),
+        );
+        std::fs::write(&path, &text).unwrap();
+
+        shrink_file(&path, ONE_RETAINED).unwrap();
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert!(rewritten.ends_with(&rollback(1)));
+        assert!(rewritten.contains(&summary), "withdrawn summary changed");
+        let before_summary = rewritten.split(&summary).next().unwrap();
+        let urls = image_urls(before_summary);
+        assert!(urls[..3]
+            .iter()
+            .all(|url| url.starts_with("data:image/jpeg;base64,")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn in_file_rollback_of_an_image_turn_leaves_the_file_unchanged() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let dir = scratch("in-file-rollback-images");
+        let path = dir.join(format!(
+            "sessions/2026/11/24/rollout-2026-11-24T13-21-15-{thread}.jsonl"
+        ));
+        let images = rollout(
+            &(0..13)
+                .map(|seed| noise_png(seed, 640, 480))
+                .collect::<Vec<_>>(),
+        );
+        let text = format!(
+            "{}{}{}{}",
+            session_meta(thread),
+            user_turn("first"),
+            user_turn("with images"),
+            images,
+        ) + &rollback(1);
+        std::fs::write(&path, &text).unwrap();
+
+        shrink_file(&path, ONE_RETAINED).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(original_backup_files(&path).is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1956,6 +2239,150 @@ mod tests {
         for home in homes {
             std::fs::remove_dir_all(home).ok();
         }
+    }
+
+    fn fork_child(
+        parent_id: &str,
+        child_id: &str,
+        parent: &Path,
+        parent_len: usize,
+        suffix: &str,
+    ) -> (PathBuf, String) {
+        let child = parent.parent().unwrap().join(format!(
+            "rollout-2026-11-24T13-22-00-{child_id}_01a20d5d-9999-7000-8000-000000000010.jsonl"
+        ));
+        let meta = serde_json::json!({
+            "type": "session_meta",
+            "payload": {
+                "id": child_id,
+                "history_base": {
+                    "thread_id": parent_id,
+                    "end_ordinal_exclusive": 4,
+                    "end_byte_offset": parent_len,
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        let text = format!("{meta}{suffix}");
+        std::fs::write(&child, &text).unwrap();
+        (child, text)
+    }
+
+    #[test]
+    fn fork_parent_is_read_only_without_a_child_summary() {
+        let parent_id = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let child_id = "01a20d5d-1111-7000-8000-000000000011";
+        let home = scratch("fork-parent");
+        let day = home.join("sessions/2026/11/24");
+        let parent = day.join(format!("rollout-2026-11-24T13-21-15-{parent_id}.jsonl"));
+        let parent_text = format!("{}{}", session_meta(parent_id), four_images(0));
+        std::fs::write(&parent, &parent_text).unwrap();
+        let (child, _) = fork_child(parent_id, child_id, &parent, parent_text.len(), "");
+
+        shrink_rollout(&home, &child, ONE_RETAINED, 0).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&parent).unwrap(), parent_text);
+        assert!(original_backup_files(&parent).is_empty());
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn child_summary_replaces_parent_images_without_rewriting_parent() {
+        let parent_id = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let child_id = "01a20d5d-1111-7000-8000-000000000011";
+        let home = scratch("fork-summary");
+        let day = home.join("sessions/2026/11/24");
+        let parent = day.join(format!("rollout-2026-11-24T13-21-15-{parent_id}.jsonl"));
+        let parent_text = format!("{}{}", session_meta(parent_id), four_images(0));
+        std::fs::write(&parent, &parent_text).unwrap();
+        let summary = compaction_with_images(
+            &(10..14)
+                .map(|seed| noise_png(seed, 640, 480))
+                .collect::<Vec<_>>(),
+        );
+        let (child, child_before) =
+            fork_child(parent_id, child_id, &parent, parent_text.len(), &summary);
+
+        shrink_rollout(&home, &child, ONE_RETAINED, 0).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&parent).unwrap(), parent_text);
+        assert!(original_backup_files(&parent).is_empty());
+        assert_ne!(std::fs::read_to_string(&child).unwrap(), child_before);
+        assert!(!original_backup_files(&child).is_empty());
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn stale_cross_home_pointer_never_rewrites_the_other_home() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let home_a = scratch("stale-home-a");
+        let home_b = scratch("stale-home-b");
+        let day_a = home_a.join("sessions/2026/11/24");
+        let day_b = home_b.join("sessions/2026/11/24");
+        let file_a = day_a.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
+        let file_b = day_b.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
+        let original_a = format!("{}{}", session_meta(thread), four_images(0));
+        let original_b = format!("{}{}", session_meta(thread), four_images(10));
+        std::fs::write(&file_a, &original_a).unwrap();
+        std::fs::write(&file_b, &original_b).unwrap();
+        select_rollout(&home_b, thread, &file_a);
+        let reserved = DEFAULT_BUDGET
+            .max_chars
+            .saturating_sub(ONE_RETAINED.max_chars);
+
+        limit_rollout_blocking(&home_b, Some(thread), reserved);
+
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), original_a);
+        assert_ne!(std::fs::read_to_string(&file_b).unwrap(), original_b);
+        std::fs::remove_dir_all(home_a).ok();
+        std::fs::remove_dir_all(home_b).ok();
+    }
+
+    #[test]
+    fn mismatched_rollout_header_is_left_untouched() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let other = "01a20d5d-9999-7000-8000-000000000099";
+        let home = scratch("wrong-header");
+        let day = home.join("sessions/2026/11/24");
+        let path = day.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
+        let original = format!("{}{}", session_meta(other), four_images(0));
+        std::fs::write(&path, &original).unwrap();
+        select_rollout(&home, thread, &path);
+        let reserved = DEFAULT_BUDGET
+            .max_chars
+            .saturating_sub(ONE_RETAINED.max_chars);
+
+        limit_rollout_blocking(&home, Some(thread), reserved);
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(original_backup_files(&path).is_empty());
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn attachment_budget_change_bypasses_the_scan_cache() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let home = scratch("cache-attachments");
+        let day = home.join("sessions/2026/11/24");
+        let path = day.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
+        let original = format!(
+            "{}{}",
+            session_meta(thread),
+            rollout(
+                &(0..14)
+                    .map(|seed| noise_png(seed, 640, 480))
+                    .collect::<Vec<_>>()
+            )
+        );
+        std::fs::write(&path, &original).unwrap();
+
+        limit_rollout_blocking(&home, Some(thread), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        limit_rollout_blocking(&home, Some(thread), 10 * 1024 * 1024);
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::remove_dir_all(home).ok();
     }
 
     #[test]
