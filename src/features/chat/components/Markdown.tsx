@@ -3,7 +3,9 @@ import {
   memo,
   startTransition,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentProps,
   type ReactNode,
@@ -22,7 +24,7 @@ import {
 } from "./math-delimiters";
 import { RevealText } from "./reveal-text";
 import { useLiveReveal } from "./use-live-reveal";
-import { createRevealPlan } from "./reveal-plan";
+import { planLiveMarkdown, type LiveMarkdown } from "./live-markdown";
 import { createCachedHighlighter, sharedCachedHighlighter } from "./cached-highlight";
 import { splitMarkdown } from "./markdown-chunks";
 import { openExternal } from "@/lib/platform";
@@ -50,7 +52,6 @@ import {
 } from "@/lib/fileLinks";
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkDisplayMath, remarkGithubAlerts];
-// Keep the rendered tree mounted while the next full parse is throttled.
 const MemoMarkdown = memo(ReactMarkdown);
 /** ReactMarkdown's plugin-list prop type, derived here instead of importing
  * `PluggableList` from unified (a transitive dep we don't declare). */
@@ -162,6 +163,29 @@ function FileLink({
   );
 }
 
+type RenderOptions = {
+  remarkPlugins: PluginListProp;
+  rehypePlugins: PluginListProp;
+  components: Components;
+};
+
+// Keep the original DOM hierarchy and skip parsing unchanged parts.
+const LivePart = memo(function LivePart({
+  part,
+  rehypePlugins,
+  ...options
+}: RenderOptions & { part: LiveMarkdown["parts"][number] }) {
+  return (
+    <ReactMarkdown
+      {...options}
+      rehypePlugins={[...rehypePlugins, part.plan.plugin]}
+      urlTransform={transformMarkdownUrl}
+    >
+      {part.source}
+    </ReactMarkdown>
+  );
+});
+
 /** One independently parsed slice of a large document. Memoized so the
  *  transition that mounts later slices never re-parses earlier ones. */
 const MarkdownChunk = memo(function MarkdownChunk({
@@ -169,12 +193,7 @@ const MarkdownChunk = memo(function MarkdownChunk({
   remarkPlugins,
   rehypePlugins,
   components,
-}: {
-  text: string;
-  remarkPlugins: PluginListProp;
-  rehypePlugins: PluginListProp;
-  components: Components;
-}) {
+}: RenderOptions & { text: string }) {
   return (
     <div className="md-chunk">
       <ReactMarkdown
@@ -334,13 +353,20 @@ export default memo(function Markdown({
       cancel();
     };
   }, [streaming, revealEnabled, showMarkdown, large, visibleChunks, chunks.length]);
-  // Reveal spans animate a growing document in place. Splitting would lose
-  // the character offsets, so large documents publish complete text instead.
+  // Only committed snapshots can seed reuse. External plugins may transform
+  // the whole document, so give them a single fresh tree every time.
   const reveal = revealEnabled && !large;
-  const plan = useMemo(createRevealPlan, [mathText, contributions]);
+  const committed = useRef<LiveMarkdown>();
+  const plan = useMemo(
+    () => reveal ? planLiveMarkdown(mathText, contributions.length ? undefined : committed.current) : undefined,
+    [mathText, contributions, reveal],
+  );
+  useLayoutEffect(() => {
+    committed.current = contributions.length ? undefined : plan;
+  }, [plan, contributions]);
   // Show already-received text on mount (including virtualizer remounts);
   // smooth only subsequent arrivals, never replay a paragraph from empty.
-  const controller = useLiveReveal(plan, streaming && reveal);
+  const controller = useLiveReveal(plan ?? "", streaming && reveal);
   // Stable components map: a new reference makes ReactMarkdown discard its
   // HAST tree and re-parse the whole document.
   const hostComponents = useMemo<Components>(
@@ -457,9 +483,8 @@ export default memo(function Markdown({
         rehypeKatex,
         [cachedHighlight, { streaming }],
         ...contributions.flatMap((c) => c.rehypePlugins ?? []),
-        ...(reveal ? [plan.plugin] : []),
       ] as PluginListProp,
-    [contributions, cachedHighlight, streaming, reveal, plan],
+    [contributions, cachedHighlight, streaming],
   );
   // Later wins: plugin component overrides may intentionally shadow host
   // keys, and later registrations shadow earlier ones.
@@ -492,6 +517,16 @@ export default memo(function Markdown({
             </div>
           );
         })
+      ) : plan ? (
+        plan.parts.map(part => (
+          <LivePart
+            key={part.start}
+            part={part}
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={rehypePlugins}
+            components={components}
+          />
+        ))
       ) : (
         <MemoMarkdown
           remarkPlugins={remarkPlugins}

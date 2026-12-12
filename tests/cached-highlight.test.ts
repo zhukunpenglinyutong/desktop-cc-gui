@@ -126,3 +126,64 @@ test("external mutating rehype plugins cannot accumulate changes with caching di
   assert.equal(renderWithPlugin(), first);
   assert.equal((first.match(/plugin suffix/g) ?? []).length, 1);
 });
+
+test("live Markdown parts preserve the full document's markup and reveal offsets after every update", async () => {
+  const { planLiveMarkdown } = await import("../src/features/chat/components/live-markdown.ts");
+  const { createRevealPlan } = await import("../src/features/chat/components/reveal-plan.ts");
+  const renderPart = (source: string, plan: ReturnType<typeof createRevealPlan>) =>
+    renderToStaticMarkup(createElement(Markdown, {
+      remarkPlugins: [remarkGfm],
+      rehypePlugins: [[createCachedHighlighter(), { streaming: true }], plan.plugin],
+    }, source));
+  function compare(...snapshots: string[]) {
+    let previous: ReturnType<typeof planLiveMarkdown> | undefined;
+    for (const source of snapshots) {
+      const next = planLiveMarkdown(source, previous);
+      const html = next.parts.map(part => renderPart(part.source, part.plan)).join("");
+      const whole = createRevealPlan();
+      assert.equal(html, renderPart(source, whole));
+      assert.equal(next.text, whole.text);
+      previous = next;
+    }
+    return previous!;
+  }
+
+  const intro = "文".repeat(1100) + " **👩‍💻 e\u0301**";
+  const table = intro + "\n\n|a|b|\n|-|-|\n|中|`1`|";
+  const code = table + "\n\n" + intro + "\n\n```js\nconst x = 1;\n```";
+  const full = code + "\n\n最后 👋";
+  // Require real splits so the equivalence check cannot pass by always
+  // replaying the whole source. Edit and truncate already published parts.
+  const split = compare(table, code, full);
+  assert.equal(split.parts.length, 3);
+  compare(table, code, full, full.replace("中", "改"), intro, intro + "\n\n续写");
+
+  const refs = intro + " [x y] [link][r] 说明[^note]";
+  // A provisional paragraph can disappear once it becomes a definition.
+  // It must not leave a stray separator at the end of the document.
+  const provisional = intro + "\n\n[late]";
+  compare(intro, provisional, provisional + ": https://example.org", provisional + ": https://example.org\n\n末段");
+  compare(intro, intro + "\n\n[^a]: unreferenced");
+  const pending = refs + "\n\n下一段";
+  for (const definition of ["[x\ny]: https://example.org", "> [r]: https://example.org", "[^note]: 注释"]) {
+    compare(refs, pending, pending + "\n\n" + definition);
+  }
+  for (const [end, continuation] of [
+    ["    one", "    two"], ["- item", "  continuation"], ["<script>", "text\n</script>"],
+    ["````js\none\n```", "two\n````"], ["~~~ts\nx\n~~~\u00a0", "y\n~~~"], ["段落", "\uFEFF# heading"],
+  ]) {
+    const first = intro + "\n\n" + end;
+    compare(first, first + "\n\n" + continuation);
+  }
+  // Packets may cut a CRLF pair or the indentation that turns the next
+  // block into code. The split must not swallow those spaces.
+  fc.assert(fc.property(
+    fc.constantFrom("\n\n", "\r\n\r\n", "\n \n"),
+    fc.constantFrom("    indented", "\tcode", "  - item", "   # heading"),
+    fc.integer({ min: 0, max: 8 }),
+    (gap, tail, cut) => {
+      const suffix = gap + tail;
+      compare(intro, intro + suffix.slice(0, cut), intro + suffix);
+    },
+  ), { seed: 823, numRuns: 16 });
+});

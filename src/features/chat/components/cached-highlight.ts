@@ -8,7 +8,7 @@ type Element = Extract<Tree["children"][number], { type: "element" }>;
 // on every ReactMarkdown processor construction.
 const highlight = rehypeHighlight();
 
-function closedFence(node: Element, source: string): boolean {
+export function closedFence(node: Element, source: string): boolean {
   const start = node.position?.start.offset;
   const end = node.position?.end.offset;
   if (start == null || end == null) return false;
@@ -21,9 +21,8 @@ function closedFence(node: Element, source: string): boolean {
     closing[1].length >= opening[1].length;
 }
 
-/** A bounded cache owned by one Markdown component. Keep parsing the complete
- * Markdown document so later reference definitions, tables and list context
- * remain correct; reuse only syntax-highlighted code children.
+/** Bounded syntax highlighting cache. Block boundaries and reference
+ * resolution belong to the Markdown parser. Reuse only code children.
  */
 export function createCachedHighlighter(
   transform: Highlight = highlight,

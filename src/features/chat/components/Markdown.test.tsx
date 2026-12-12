@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import ReactMarkdown from "react-markdown";
+import { copyText } from "@/lib/clipboard";
 import Markdown from "./Markdown";
 import { markdownRegistry } from "@ccgui/plugin-sdk";
 import type { Disposer } from "@ccgui/plugin-sdk";
@@ -14,6 +16,8 @@ const imageIpc = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/ipc", () => ({ ipc: imageIpc }));
+vi.mock("react-markdown", { spy: true });
+vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(async () => true) }));
 
 
 // React's act() environment flag — a well-known global the runtime can't
@@ -48,28 +52,112 @@ async function renderMarkdown(text: string) {
   });
 }
 
+async function renderStream(text: string, streaming = true) {
+  await act(async () => root.render(<Markdown text={text} workspacePath="/ws" streaming={streaming} />));
+  await act(async () => vi.advanceTimersByTime(350));
+}
+
 describe("Markdown markdownRegistry merge (plan §4.2 #5)", () => {
+  it("reuses completed Markdown without disturbing selection, code copy or the reveal cursor", async () => {
+    vi.useFakeTimers();
+    const prefix = "中文 👩‍💻 e\u0301 **粗体** ".repeat(35) + "$a^2$" +
+      "\n\n|表头|值|\n|---|---|\n|示例|一|\n\n" + FENCE;
+    try {
+      await renderStream(prefix);
+      const paragraph = container.querySelector("p")!;
+      const table = container.querySelector("table")!;
+      const code = container.querySelector("pre")!;
+      const range = document.createRange();
+      range.selectNodeContents(table.querySelector("td")!);
+      window.getSelection()!.addRange(range);
+      vi.mocked(ReactMarkdown).mockClear();
+      const next = prefix + "\n\n尾段 🙂";
+      await renderStream(next);
+      await renderStream(next + " **完成**");
+      const parsed = vi.mocked(ReactMarkdown).mock.calls.map(([options]) => options.children);
+      expect(parsed).toHaveLength(2);
+      expect(parsed.every(text => !text?.includes("表头"))).toBe(true);
+      expect(container.querySelector(".prose-chat > p:last-child")?.textContent).toBe("尾段 🙂 完成");
+      await renderStream(next + " **完成**", false);
+      expect(container.querySelector("p")).toBe(paragraph);
+      expect(container.querySelector("table")).toBe(table);
+      expect(container.querySelector("pre")).toBe(code);
+      expect(window.getSelection()!.toString()).toBe("示例");
+      await act(async () => container.querySelector<HTMLButtonElement>(".md-codeblock-copy")!.click());
+      expect(copyText).toHaveBeenCalledWith("const a = 1;\nconst b = 2;");
+    } finally {
+      window.getSelection()!.removeAllRanges();
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives newly registered plugins the entire live document and resolves late references", async () => {
+    vi.useFakeTimers();
+    const prefix = "前文".repeat(300) + "\n\n```ts\nconst numbers = [1, 2];\n```";
+    const next = prefix + "\n\n**尾段** [说明][ref]";
+    const seen: string[] = [];
+    let dispose: Disposer | undefined;
+    try {
+      await renderStream(prefix);
+      await renderStream(next);
+      expect(vi.mocked(ReactMarkdown).mock.lastCall?.[0].children).toBe("\n\n**尾段** [说明][ref]");
+      const before = container.innerHTML;
+      await act(async () => {
+        dispose = markdownRegistry.register({
+          id: "plugin:test:full-body",
+          remarkPlugins: [() => (_: unknown, file: { value: string }) => { seen.push(file.value); }],
+        });
+      });
+      expect(seen).toEqual([next]);
+      expect(container.innerHTML).toBe(before);
+      await renderStream(next + " 继续");
+      expect(seen.at(-1)).toBe(next + " 继续");
+      await act(async () => { dispose?.(); dispose = undefined; });
+      await renderStream(next + " 继续\n\n新段落");
+      await renderStream(next + " 继续\n\n新段落\n\n[ref]: https://example.org");
+      expect(container.querySelector("a")?.textContent).toBe("说明");
+      expect(container.querySelector("a")?.getAttribute("href")).toBe("https://example.org");
+    } finally {
+      await act(async () => dispose?.());
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the tail selected when a TypeScript index signature arrives after plain prose", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = "正文".repeat(300);
+      const second = first + "\n\n第二段";
+      await renderStream(first);
+      await renderStream(second);
+      const range = document.createRange();
+      range.selectNodeContents(container.querySelector("p:last-child")!);
+      window.getSelection()!.addRange(range);
+      await renderStream(second + "\n\n```ts\ninterface Map { [key: string]: number }");
+      expect(window.getSelection()!.toString()).toBe("第二段");
+    } finally {
+      window.getSelection()!.removeAllRanges();
+      vi.useRealTimers();
+    }
+  });
+
   it("retains the selection across trailing space and the paragraph across formatting and settlement", async () => {
     vi.useFakeTimers();
-    const render = async (text: string, streaming = true) => {
-      await act(async () => root.render(<Markdown text={text} workspacePath="/ws" streaming={streaming} />));
-      await act(async () => vi.advanceTimersByTime(350));
-    };
     try {
-      await render("你好 world");
+      await renderStream("你好 world");
       const paragraph = container.querySelector("p")!;
       const range = document.createRange();
       const node = paragraph.querySelector("span")!.firstChild!;
       range.setStart(node, 0);
       range.setEnd(node, 2);
       window.getSelection()!.addRange(range);
-      await render("你好 world ");
+      await renderStream("你好 world ");
       expect(container.querySelector("p")).toBe(paragraph);
       expect(window.getSelection()!.toString()).toBe("你好");
-      await render("你好 world **bold**");
+      await renderStream("你好 world **bold**");
       expect(container.querySelector("p")).toBe(paragraph);
       expect(container.querySelector("strong")?.textContent).toBe("bold");
-      await render("你好 world **bold**", false);
+      await renderStream("你好 world **bold**", false);
       expect(container.querySelector("p")).toBe(paragraph);
       expect(container.textContent).toBe("你好 world bold");
     } finally {
