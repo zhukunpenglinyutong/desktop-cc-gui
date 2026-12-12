@@ -2787,6 +2787,37 @@ mod tests {
         std::fs::remove_dir_all(&home).ok();
     }
 
+    /// 同一条 rollout 的明文与压缩副本同在时只收明文（Codex 0.174 的读取规则）：
+    /// 两条都收会让同一段对话在列表里翻新旧内容。
+    #[test]
+    fn codex_candidates_prefer_the_plain_rollout() {
+        let home = scratch_dir("codex-candidates-plain-wins");
+        let dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rollout-2026-12-12T00-00-00-both.jsonl"), "").unwrap();
+        std::fs::write(dir.join("rollout-2026-12-12T00-00-00-both.jsonl.zst"), "").unwrap();
+        std::fs::write(dir.join("rollout-2026-12-12T00-00-01-onlyzst.jsonl.zst"), "").unwrap();
+
+        let _guard = HomeGuard::set(&home);
+        let names: Vec<String> = codex_candidates()
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect();
+        assert!(names.contains(&"rollout-2026-12-12T00-00-00-both.jsonl".to_string()));
+        assert!(
+            !names.contains(&"rollout-2026-12-12T00-00-00-both.jsonl.zst".to_string()),
+            "a stale compressed copy must not shadow the plain rollout: {names:?}"
+        );
+        assert!(names.contains(&"rollout-2026-12-12T00-00-01-onlyzst.jsonl.zst".to_string()));
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
     /// A first line past MAX_HEAD_BYTES must terminate the chunked read at
     /// the cap — no full-file read, no hang; identification just comes back
     /// empty and the file is skipped.

@@ -812,7 +812,7 @@ pub(super) fn load_session_page_blocking(
     before_seq: Option<i64>,
     force_reload: bool,
 ) -> Result<SessionPage, String> {
-    let path = session_file_path(db, engine, session_id)?;
+    let path = resolve_session_path(engine, &session_file_path(db, engine, session_id)?);
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
     let cached = cached_session(engine, &path, &accepted_frames, &accepted_signature, force_reload)?;
     Ok(page_from_cached(&cached, limit, before_seq))
@@ -999,6 +999,43 @@ pub async fn load_remote_session_page(
     .await
     .map_err(|e| e.to_string())?
 }
+
+/// codex 的一条 rollout 在磁盘上最多两份：明文 `.jsonl` 与压缩 `.jsonl.zst`。
+/// 明文在前（与 `discovery::codex_candidates` 的偏好一致）。名字不是 Codex 的
+/// rollout 形状时只返回它自己。
+fn codex_rollout_copies(path: &Path) -> Vec<PathBuf> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return vec![path.to_path_buf()];
+    };
+    let Some(stem) = name
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_suffix(".jsonl"))
+    else {
+        return vec![path.to_path_buf()];
+    };
+    if !stem.starts_with("rollout-") {
+        return vec![path.to_path_buf()];
+    }
+    vec![
+        path.with_file_name(format!("{stem}.jsonl")),
+        path.with_file_name(format!("{stem}.jsonl.zst")),
+    ]
+}
+
+/// 索引里的 `file_path` 是**扫描那一刻**的文件名。Codex 会在明文与压缩之间切换
+/// （压缩功能开关、从旧副本还原），换过格式后登记的路径就指向不存在的文件——
+/// 打开时报“文件不存在”，而会话明明还在侧栏里。读之前按实际存在的副本重新
+/// 解析，明文优先；两份都不在就返回登记路径，让解析报出真实错误。
+pub(crate) fn resolve_session_path(engine: &str, path: &Path) -> PathBuf {
+    if engine != "codex" {
+        return path.to_path_buf();
+    }
+    codex_rollout_copies(path)
+        .into_iter()
+        .find(|copy| copy.exists())
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 
 /// Remove the session's on-disk file/dir. kimi/grok/dsh transcripts live
 /// under a per-session dir — validated against the engine's anchor roots
@@ -4401,6 +4438,63 @@ mod tests {
         assert!(error.contains("lookup session codex/missing"), "{error}");
         assert!(error.contains("no such table"), "{error}");
         assert!(!error.contains("session not found"));
+    }
+
+    /// One codex rollout: session_meta + user + assistant.
+    fn write_codex_rollout(path: &Path, session_id: &str, first: &str, reply: &str) {
+        let lines = [
+            serde_json::json!({"type":"session_meta","payload":{"id":session_id,"cwd":"/ws"}})
+                .to_string(),
+            serde_json::json!({"type":"response_item","payload":{"type":"message",
+                "role":"user","content":[{"type":"input_text","text":first}]}})
+            .to_string(),
+            serde_json::json!({"type":"response_item","payload":{"type":"message",
+                "role":"assistant","content":[{"type":"output_text","text":reply}]}})
+            .to_string(),
+        ];
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, format!("{}\n", lines.join("\n"))).unwrap();
+    }
+
+    fn write_compressed_codex_rollout(path: &Path, session_id: &str, first: &str, reply: &str) {
+        let plain = path.with_file_name(format!(
+            "{}.plain.tmp",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        write_codex_rollout(&plain, session_id, first, reply);
+        let bytes = std::fs::read(&plain).unwrap();
+        std::fs::remove_file(&plain).unwrap();
+        std::fs::write(path, zstd::stream::encode_all(bytes.as_slice(), 0).unwrap()).unwrap();
+    }
+
+    /// Codex 会在明文与压缩之间切换存储格式，而索引里的 `file_path` 是扫描那一刻
+    /// 的名字。换过格式后打开必须跟着实际文件走，否则报“文件不存在”（报者实测：
+    /// 压缩版先入库、还原成明文并删掉压缩副本后打不开）。
+    #[test]
+    fn opening_a_codex_session_follows_the_rollout_format_on_disk() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-12T00-00-00-sid.jsonl.zst");
+        write_compressed_codex_rollout(&compressed, "sid", "压缩时的提问", "压缩时的回答");
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+
+        // 还原成明文，并把压缩副本移走（索引还指着压缩路径）。
+        let plain = dir.join("rollout-2026-12-12T00-00-00-sid.jsonl");
+        write_codex_rollout(&plain, "sid", "压缩时的提问", "压缩时的回答");
+        std::fs::remove_file(&compressed).unwrap();
+
+        let page = load_session_page_blocking(&db, "codex", "sid", None, None, false)
+            .expect("opening must follow the rollout to its current format");
+        assert!(
+            page.messages.iter().any(|m| m.text == "压缩时的提问"),
+            "messages: {:?}",
+            page.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -261,7 +261,7 @@ fn ensure_fork_source_within_limit(
     let source = crate::history::reader::session_meta_by_id(db, engine, session_id)?
         .ok_or_else(|| format!("session not found: {engine}/{session_id}"))?;
     let path = std::path::Path::new(&source.file_path);
-    let compressed_bytes = std::fs::metadata(path)
+    let file_bytes = std::fs::metadata(path)
         .map_err(|e| format!("读取源会话大小失败({}): {e}", source.file_path))?
         .len();
     let bytes = if engine == "dsh"
@@ -269,7 +269,7 @@ fn ensure_fork_source_within_limit(
     {
         decompressed_len_bounded(engine, path)?
     } else {
-        compressed_bytes
+        file_bytes
     };
     if bytes > MAX_FORK_SOURCE_BYTES {
         return Err(format!(
