@@ -2,8 +2,11 @@ import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/lib/i18n";
+import { ChatCenterPane } from "./ChatCenterPane";
 import { ChatConversation } from "./components/ChatConversation";
 import { useScopedSession } from "./split/session-scope";
+import { useSplitStore } from "./split/store";
+import { makeBranch, makePane } from "./split/tree";
 import { useChatStore } from "./store";
 import { sessionKey, type ActiveSession } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
@@ -30,6 +33,10 @@ vi.mock("@/lib/events", () => ({
   listenComputerUseEscape: vi.fn(async () => () => {}),
 }));
 vi.mock("react-router-dom", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("@/features/browser/BrowserPane", () => ({ useBrowserNavSync: vi.fn() }));
+vi.mock("@/features/git/DiffView", () => ({ DiffView: () => null }));
+vi.mock("@/features/update/ReleaseNotesPane", () => ({ ReleaseNotesPane: () => null }));
+vi.mock("@/features/mcp/McpCommandPanel", () => ({ McpCommandPanel: () => null }));
 vi.mock("@/features/plugins/runtime/loader", () => ({
   notePluginRenderOk: vi.fn(),
   reportPluginCrash: vi.fn(),
@@ -58,9 +65,11 @@ vi.mock("@/features/chat/components/MessageTimeline", () => ({
   MessageTimeline: ({
     session,
     workspacePath,
+    visible,
   }: {
     session: { messages: { text: string }[] };
     workspacePath: string;
+    visible: boolean;
   }) => {
     const scoped = useScopedSession();
     const id = scoped?.sessionId ?? "none";
@@ -77,6 +86,7 @@ vi.mock("@/features/chat/components/MessageTimeline", () => ({
         data-testid={`timeline-${id}`}
         data-workspace={workspacePath}
         data-scope-workspace={scoped?.workspacePath}
+        data-visible={visible}
       >
         {lastText}
       </div>
@@ -113,10 +123,24 @@ describe("SessionTimeline keep-alive across tab switches", () => {
     );
   }
 
+  function renderCenter(chatVisible: boolean) {
+    act(() => root.render(
+      <ChatCenterPane
+        active={useChatStore.getState().active} engines={[]} workspaces={[]}
+        startNewChat={vi.fn()} composerInputRef={composerRef}
+        openFiles={[]} activeFilePath={null} browserTabs={[]} activeBrowserId={null}
+        pluginTabs={[]} activePluginTabId={null} pluginHubOpen={false} pluginHubActive={false}
+        missionOpen={false} missionActive={false} notesOpen notesActive={!chatVisible}
+        diffView={null} diffStatus={undefined} closeDiff={vi.fn()}
+      />,
+    ));
+  }
+
   beforeEach(() => {
     timelineLifecycle.mounts = [];
     timelineLifecycle.unmounts = [];
     timelineLifecycle.renders = {};
+    useSplitStore.setState({ root: null, focusedPaneId: null });
     const tabs = ["s-1", "s-2", "s-3", "s-4", "s-5"].map(makeTab);
     useChatStore.setState({
       openTabs: tabs,
@@ -250,5 +274,44 @@ describe("SessionTimeline keep-alive across tab switches", () => {
     render(t1);
     expect(timelineLifecycle.renders["s-1"]).toBe(1);
     expect(container.querySelector('[data-testid="timeline-s-1"]')?.textContent).toBe("chunk-10");
+  });
+
+  it("pauses all panes behind another center surface without pausing an unfocused visible split", () => {
+    const [first, second] = useChatStore.getState().openTabs;
+    const left = makePane(first);
+    useSplitStore.setState({ root: makeBranch("row", left, makePane(second)), focusedPaneId: left.id });
+    const key = sessionKey(second.engine, second.sessionId, second.workspacePath);
+    const flush = (text: string) => act(() => useChatStore.setState((s) => ({
+      bySession: {
+        ...s.bySession,
+        [key]: { ...s.bySession[key], streaming: true, messages: [{ seq: 1, role: "assistant", text, ts: null }] },
+      },
+    })));
+    renderCenter(true);
+    const panes = [...container.querySelectorAll<HTMLElement>('[data-testid^="timeline-"]')];
+    expect(panes.map(el => el.dataset.visible)).toEqual(["true", "true"]);
+    flush("visible");
+    expect(panes[1].textContent).toBe("visible");
+    panes[1].scrollTop = 128;
+
+    renderCenter(false);
+    const renders = { ...timelineLifecycle.renders };
+    for (let i = 1; i <= 10; i++) flush("hidden-" + i);
+    expect(timelineLifecycle.renders).toEqual(renders);
+    expect(panes.map(el => el.dataset.visible)).toEqual(["false", "false"]);
+    expect(panes[1].textContent).toBe("visible");
+
+    renderCenter(true);
+    expect(panes.map(el => el.dataset.visible)).toEqual(["true", "true"]);
+    expect(panes[1].textContent).toBe("hidden-10");
+    expect(panes[1].scrollTop).toBe(128);
+    expect(timelineLifecycle.unmounts).toEqual([]);
+  });
+
+  it("defers the first timeline mount when a different surface is already active", () => {
+    renderCenter(false);
+    expect(timelineLifecycle.mounts).toEqual([]);
+    renderCenter(true);
+    expect(timelineLifecycle.mounts).toEqual(["s-1"]);
   });
 });

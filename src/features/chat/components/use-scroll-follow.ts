@@ -36,7 +36,7 @@ export interface ScrollFollow {
 }
 
 /** Smooth edge jumps become instant jumps for motion-sensitive users. */
-function prefersReducedMotion(): boolean {
+export function prefersReducedMotion(): boolean {
   return (
     typeof window !== "undefined"
     && typeof window.matchMedia === "function"
@@ -254,18 +254,28 @@ export function useScrollFollow({
     // Wheel deltas are always user-initiated: up pauses following, down to
     // the bottom resumes it.
     let wheelRaf = 0;
+    const resumeIfNearBottom = () => {
+      if (distanceFromBottom() >= BOTTOM_THRESHOLD_PX) return false;
+      userPausedRef.current = false;
+      atBottomRef.current = true;
+      return true;
+    };
     const handleWheel = (e: WheelEvent) => {
+      if (!e.deltaY) return;
+      if (wheelRaf) {
+        cancelAnimationFrame(wheelRaf);
+        wheelRaf = 0;
+      }
       if (e.deltaY < 0) {
         userPausedRef.current = true;
         atBottomRef.current = false;
-      } else if (e.deltaY > 0) {
-        if (wheelRaf) cancelAnimationFrame(wheelRaf);
+      } else if (!isFollowing() && !resumeIfNearBottom()) {
+        // A passive wheel event may arrive after the browser reached the
+        // tail but before a remounted reply increases scrollHeight. Honor
+        // that position immediately. Check again if scrolling comes later.
         wheelRaf = requestAnimationFrame(() => {
           wheelRaf = 0;
-          if (distanceFromBottom() < BOTTOM_THRESHOLD_PX) {
-            userPausedRef.current = false;
-            atBottomRef.current = true;
-          }
+          resumeIfNearBottom();
         });
       }
     };
@@ -287,7 +297,7 @@ export function useScrollFollow({
       // Invalidate a glide still in flight so its settle cannot pin after unmount.
       cancelSmoothPin();
     };
-  }, [scrollRef, cancelSmoothPin]);
+  }, [scrollRef, cancelSmoothPin, isFollowing]);
 
   return {
     atBottomRef,

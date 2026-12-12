@@ -19,7 +19,7 @@ import { avatarConfig, avatarLabel, normalizeAvatar } from "./bot-avatar-model";
  */
 
 /**
- * One bot avatar at a square size. Every generated avatar animates — the
+ * One bot avatar at a square size. Generated avatars animate by default — the
  * `#` menu's 16px rows blink and glance around exactly like the editor's
  * preview, so a bot reads as the same character wherever it shows up (the
  * engine shares one requestAnimationFrame across instances and skips
@@ -30,6 +30,7 @@ export function BotAvatarView({
   avatar,
   seed,
   size = 24,
+  paused = false,
   className,
   title,
 }: {
@@ -37,6 +38,8 @@ export function BotAvatarView({
   /** Identity the fallback and the engine's rhythm derive from. */
   seed?: string;
   size?: number;
+  /** A hidden keep-alive layer can still intersect the viewport. */
+  paused?: boolean;
   className?: string;
   /** Overrides the derived label (list rows pass the bot's name). */
   title?: string;
@@ -99,7 +102,7 @@ export function BotAvatarView({
       data-testid="bot-avatar"
       data-avatar-type="generated"
     >
-      <AgentAvatar config={config!} size={size} label={label} />
+      <AgentAvatar config={config!} size={size} label={label} paused={paused} />
     </span>
   );
 }

@@ -12,6 +12,7 @@ import { cx } from "@/utils/cx";
 import { creatorChatWorkspace, startCreatorChat } from "@/features/plugins/hub/creator-chat";
 import { ReleaseNotesPane } from "@/features/update/ReleaseNotesPane";
 import { focusComposerWhenVisible } from "@/features/chat/focus-composer";
+import { TimelineVisibleContext } from "./components/timeline-visibility";
 import { SplitLayout } from "./split/SplitLayout";
 import type { ActiveSession } from "./store";
 
@@ -210,12 +211,14 @@ export function ChatCenterPane({
   return (
     <>
       <Surface visible={surfaces.chat}>
-        <SplitLayout
-          active={active}
-          engines={engines}
-          workspaces={workspaces}
-          startNewChat={startNewChat}
-        />
+        <TimelineVisibleContext.Provider value={surfaces.chat}>
+          <SplitLayout
+            active={active}
+            engines={engines}
+            workspaces={workspaces}
+            startNewChat={startNewChat}
+          />
+        </TimelineVisibleContext.Provider>
       </Surface>
 
       {openFiles.length > 0 && (

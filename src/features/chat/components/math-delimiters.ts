@@ -84,6 +84,21 @@ export function prepareMathText(text: string): string {
       i += 1;
       continue;
     }
+    if (ch === "~" && text.startsWith("~~~", i) && /(?:^|\n) {0,3}$/.test(text.slice(Math.max(0, i - 4), i))) {
+      // A tilde fence may contain shorter runs and literal math delimiters.
+      let openEnd = i + 3;
+      while (text[openEnd] === "~") openEnd++;
+      const closing = /\n {0,3}(~{3,})[ \t]*(?=\r?\n|$)/g;
+      closing.lastIndex = openEnd;
+      let close;
+      do {
+        close = closing.exec(text);
+      } while (close && close[1].length < openEnd - i);
+      const end = close ? closing.lastIndex : n;
+      out.push(text.slice(i, end));
+      i = end;
+      continue;
+    }
     if (ch === "`") {
       let run = 0;
       while (i + run < n && text[i + run] === "`") run += 1;

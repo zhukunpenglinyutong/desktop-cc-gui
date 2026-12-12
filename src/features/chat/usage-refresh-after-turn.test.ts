@@ -134,9 +134,14 @@ describe("a settled turn re-reads the live occupancy from session history", () =
 
   it("still re-reads after a /compact turn on any engine", () => {
     const refresh = vi.fn(async () => {});
+    // The other engine shares the native id. Its history and occupancy
+    // must never be used to settle this Codex turn.
+    const codexKey = "codex/sess-1";
+    const other = useChatStore.getState().bySession[KEY];
     useChatStore.setState({
       bySession: {
-        [KEY]: {
+        [KEY]: other,
+        [codexKey]: {
           ...EMPTY_SESSION,
           messages: [
             { seq: 1, role: "user", text: "/compact", ts: "2026-09-16T00:00:00Z" },
@@ -151,6 +156,7 @@ describe("a settled turn re-reads the live occupancy from session history", () =
     );
 
     vi.advanceTimersByTime(400);
-    expect(refresh).toHaveBeenCalledWith(KEY);
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(codexKey);
+    expect(useChatStore.getState().bySession[KEY]).toBe(other);
   });
 });

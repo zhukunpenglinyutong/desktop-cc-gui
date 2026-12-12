@@ -1,4 +1,4 @@
-import { act, type ReactNode } from "react";
+import { act, Profiler, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActiveSession } from "../store/persistence";
@@ -192,7 +192,13 @@ describe("split drag and drop", () => {
 
   it("splits the solo view by dragging a session onto its edge", async () => {
     // 拖拽源必须与布局在同一个 provider 里（真实应用里侧栏与中心区同层）。
-    await render(<DragSourceRow target={session("b")} />);
+    const rowCommit = vi.fn();
+    await render(
+      <Profiler id="sidebar-row" onRender={rowCommit}>
+        <DragSourceRow target={session("b")} />
+      </Profiler>,
+    );
+    expect(rowCommit).toHaveBeenCalledTimes(1);
     const solo = paneElements()[0];
     stubPaneRect(solo, { left: 0, top: 0, width: 800, height: 600 });
     document.elementFromPoint = () => solo;
@@ -202,14 +208,19 @@ describe("split drag and drop", () => {
         new MouseEvent("pointerdown", { bubbles: true, clientX: 0, clientY: 0, button: 0 }),
       );
     });
+    await act(async () => pointer("pointermove", 400, 300));
+    expect(node.querySelector("[data-split-drop-hint]")?.textContent).toBe("拖我");
     await act(async () => pointer("pointermove", 796, 300));
-    expect(node.querySelector("[data-split-drop-hint]")).not.toBeNull();
+    expect(node.querySelector("[data-split-drop-hint]")?.textContent).toBe("");
     await act(async () => pointer("pointerup", 796, 300));
+    expect(node.querySelector("[data-split-drop-hint]")).toBeNull();
     expect(listPanes(useSplitStore.getState().root).map((pane) => pane.session?.sessionId ?? null)).toEqual([
       "a",
       "b",
     ]);
     expect(focusTab).toHaveBeenCalledWith("claude", "b", "/repo");
+    // Hover and release only change the hint layer, never the sidebar source.
+    expect(rowCommit).toHaveBeenCalledTimes(1);
   });
 
   it("swaps pane contents when a pane is dropped on another pane's center", async () => {

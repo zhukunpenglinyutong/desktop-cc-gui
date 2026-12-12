@@ -11,6 +11,9 @@ vi.mock("@/lib/ipc", () => ({
     rescanSessions: vi.fn(async () => {}),
     listPlanReviews: vi.fn(async () => []),
     archiveSession: vi.fn(async () => {}),
+    listEngines: vi.fn(async () => []),
+    listSessions: vi.fn(async () => []),
+    listArchivedSessions: vi.fn(async () => []),
     listWorkspaces: vi.fn(async () => []),
     removeWorkspace: vi.fn(async () => {}),
   },
@@ -95,6 +98,8 @@ describe("composer attachments follow their session key", () => {
       activeEngine: "claude",
       models: {},
       efforts: {},
+      archivedSessionKeys: {},
+      sessions: [],
       bySession: {},
       streamingByKey: {},
       unseen: {},
@@ -297,5 +302,51 @@ describe("composer attachments follow their session key", () => {
     } as never);
 
     expect(useChatStore.getState().composerAttachments[NATIVE]).toBeUndefined();
+    expect(landing(NATIVE, 0)).toBeNull();
   });
+
+  it("keeps the history, draft and outstanding imports shared by another open workspace", async () => {
+    const first = { engine: "claude", sessionId: "s-1", workspacePath: WS };
+    const kept = { ...first, workspacePath: "/other" };
+    const session = { ...EMPTY_SESSION };
+    const pictures = attachments(["/sandbox/a.png"]);
+    useChatStore.setState({
+      openTabs: [first, kept], active: kept,
+      workspaces: [{ id: "w1", name: "ws", path: WS, lastOpenedAt: null, sortOrder: null, groupId: null }],
+      bySession: { [NATIVE]: session },
+      drafts: { [NATIVE]: "keep" },
+      composerAttachments: { [NATIVE]: pictures },
+    });
+    await useChatStore.getState().removeWorkspace("w1");
+    const state = useChatStore.getState();
+    expect(state.openTabs).toEqual([kept]);
+    expect(state.bySession[NATIVE]).toBe(session);
+    expect(state.drafts[NATIVE]).toBe("keep");
+    expect(state.composerAttachments[NATIVE]).toBe(pictures);
+    expect(landing(NATIVE, 0)).toBe(NATIVE);
+  });
+
+  it.each(["refreshEngines", "refreshSessions"] as const)(
+    "retires external archives once during %s without disrupting other uploads",
+    async (refresh) => {
+      const session = {
+        engine: "claude", sessionId: "s-1", workspacePath: WS, filePath: "", fileSize: 0,
+        fileMtimeMs: 0, title: "", preview: "", createdAt: null, updatedAt: null,
+        messageCount: 0, pinned: false, customTitle: null,
+      };
+      vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([session]).mockResolvedValueOnce([session]);
+      useChatStore.setState({ composerAttachments: { [NATIVE]: attachments(["/sandbox/a.png"]) } });
+      await useChatStore.getState()[refresh]();
+      const once = useChatStore.getState().composerAttachmentMoves;
+      expect(useChatStore.getState().composerAttachments[NATIVE]).toBeUndefined();
+      expect(landing(NATIVE, 0)).toBeNull();
+      expect(landing("codex/s-1", 0)).toBe("codex/s-1");
+      await useChatStore.getState()[refresh]();
+      expect(useChatStore.getState().composerAttachmentMoves).toBe(once);
+      vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([]);
+      await useChatStore.getState()[refresh]();
+      expect(landing(NATIVE, 0)).toBeNull();
+      expect(landing(NATIVE, once.seq)).toBe(NATIVE);
+    },
+  );
 });

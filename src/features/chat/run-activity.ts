@@ -1,12 +1,7 @@
 import type { RunActivitySnapshot } from "@/lib/ipc";
 import { isSubagentToolLabel } from "./components/agent-task-steps";
 
-export type {
-  RetryCategory,
-  RunActivitySnapshot,
-  RunRetryActivity,
-  RunToolActivity,
-} from "@/lib/ipc";
+export type { RunActivitySnapshot } from "@/lib/ipc";
 
 /**
  * Run-activity panel model: the host's live facts about a running turn

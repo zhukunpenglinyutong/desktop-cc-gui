@@ -17,6 +17,8 @@
  * runtime cycle back into the store.
  */
 
+import { parseDraftSessionKey } from "./persistence";
+
 /** Chip thumbnail plus the metadata shown beside it: a preview data URL, the
  *  display name, and pixel dimensions / byte size recovered from it. */
 export interface AttachmentPreview {
@@ -103,11 +105,9 @@ export function moveComposerAttachments(
 /** One key change of a conversation (pending tab → native id, engine
  *  retarget, the no-tab composer opening its first chat), numbered in the
  *  order the store applied it. */
-export interface ComposerAttachmentMove {
-  from: string;
-  to: string;
-  seq: number;
-}
+export type ComposerAttachmentMove =
+  | { from: string; to: string; seq: number }
+  | { removed: ReadonlySet<string>; workspace?: string; seq: number };
 
 /**
  * Recent key changes, kept for uploads still in flight. A paste or import
@@ -124,8 +124,7 @@ export interface ComposerAttachmentMoves {
 
 export const NO_ATTACHMENT_MOVES: ComposerAttachmentMoves = { seq: 0, log: [] };
 
-/** An upload lives for one IPC round trip, so it only ever replays the last
- *  few moves; the cap only bounds the record. */
+/** A picker can stay open longer than the log. Never guess across a gap. */
 const ATTACHMENT_MOVE_LOG_LIMIT = 32;
 
 /** Append fromKey → toKey to the move log (a same-key move is no move).
@@ -149,10 +148,16 @@ export function resolveAttachmentKey(
   moves: ComposerAttachmentMoves | undefined,
   key: string,
   since: number,
-): string {
+): string | null {
+  if (!moves) return key;
+  if (since < moves.seq - moves.log.length) return null;
   let current = key;
-  for (const move of moves?.log ?? []) {
-    if (move.seq > since && move.from === current) current = move.to;
+  for (const move of moves.log) {
+    if (move.seq <= since) continue;
+    if ("removed" in move) {
+      if (move.removed.has(current) ||
+          (move.workspace !== undefined && parseDraftSessionKey(current)?.workspacePath === move.workspace)) return null;
+    } else if (move.from === current) current = move.to;
   }
   return current;
 }
@@ -195,4 +200,22 @@ export function withoutComposerAttachments(
     delete next[key];
   }
   return next;
+}
+
+/** Retire even empty keys. The first attachment may still be in a file
+ * picker or IPC when the session disappears. A whole batch is one event. */
+export function dropComposerState(
+  s: ComposerAttachmentState,
+  keys: Iterable<string>,
+  workspace?: string,
+): ComposerAttachmentState {
+  const removed = new Set(keys);
+  const base = s.composerAttachmentMoves;
+  const seq = base.seq + 1;
+  return {
+    composerAttachments: withoutComposerAttachments(s.composerAttachments, removed),
+    composerAttachmentMoves: removed.size || workspace !== undefined
+      ? { seq, log: [...base.log, { removed, workspace, seq }].slice(-ATTACHMENT_MOVE_LOG_LIMIT) }
+      : base,
+  };
 }

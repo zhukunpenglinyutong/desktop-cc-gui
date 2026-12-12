@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Chat timeline stress replay</title></head>
+  <body>
+    <output style="display:block;white-space:pre-wrap">Loading…</output>
+    <main id="fixture" style="display:flex;height:640px;width:960px"></main>
+    <script type="module">
+      // Browsers need a local stub. The isolated native runner already has
+      // Tauri's own internals with no application command handlers.
+      window.__TAURI_INTERNALS__ ??= {
+        transformCallback() { return 1; },
+        unregisterCallback() {},
+        convertFileSrc: path => path,
+        metadata: { currentWebview: { label: "main" }, currentWindow: { label: "main" } },
+        async invoke() { return null; },
+      };
+    </script>
+    <script type="module" src="./chat-replay.ts"></script>
+  </body>
+</html>

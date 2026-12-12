@@ -16,7 +16,6 @@ import { parseUsage } from "../usage";
 import { formatTokens } from "@/utils/format-tokens";
 import { cx } from "@/utils/cx";
 import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
-import { useLiveParseInterval, useThrottled } from "@/hooks/use-throttled";
 import { useCopied } from "@/hooks/use-copied";
 import { sha256Hex } from "@/lib/sha256";
 import { useScopedSession } from "../split/session-scope";
@@ -27,8 +26,9 @@ import { GrantCard } from "./GrantCard";
 import { QuestionRecord } from "./QuestionCard";
 import { PlanReviewCard } from "./PlanReviewCard";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
+import { ConversationToc } from "./ConversationToc";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
-import { buildRows, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
+import { createTimelineRowsBuilder, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
 import { forkUnavailableReason, type ForkUnavailable } from "../fork";
 import { formatDuration } from "./format-duration";
 import { modelDisplayName } from "@/features/chat/model-display-name";
@@ -46,7 +46,7 @@ import { BotAvatarView } from "@/features/bots/bot-avatar";
 import { avatarFromLegacyIcon } from "@/features/bots/bot-avatar-model";
 import { useBotStore } from "@/features/bots/bot-store";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
-import { TimelineVisibleContext } from "./timeline-visibility";
+import { TimelineVisibleContext, useTimelineVisible } from "./timeline-visibility";
 import { FindOnlyPanel } from "@/components/base/find-panel/find-only-panel";
 import {
   clearSearchHighlights,
@@ -56,55 +56,15 @@ import {
   searchHighlightSupported,
 } from "./timeline-search";
 
-/**
- * 分叉点解算：以「该轮的用户消息」为定位键。
- *
- * 为什么不用被点击消息自身的文本：一条 assistant 记录在 `fold_rows` 里会被
- * `claude_flush_text` 拆成多行（遇 thinking / tool_use 先把累积文本单独
- * flush），前端存的那一段与后端那一行**不保证全等**。而用户轮没有这些块，
- * 一条 `user` 记录严格对应一行、文本全等（design §3.3）。
- *
- * 返回 `text` 必须是 store 里的**原始** `message.text`：后端拿它去比对转录本
- * 里的用户文本，显示层 strip 过的文本会对不上。
- *
- * 找不到前置用户消息（列表被裁剪到该轮之后）时返回 null——调用方据此不显示
- * 分叉入口，绝不猜一个位置出来。
- */
-export function resolveForkAnchor(
-  neighbors: readonly Message[],
-  message: Message,
-): { text: string; seq: number } | null {
-  const end = neighbors.indexOf(message);
-  // 用户行**包含它自己**：点用户提问这一轮，分叉点就该是"这一轮结束"，也就是
-  // 分支要**包含**用户点的那一轮（点「请教一个数学题」→ 分支里有这一轮 +
-  // 之前全部）。若从 `from - 1` 起扫，点用户气泡会退到上一轮结束，把用户刚点
-  // 的那一轮排除掉——与点同一轮的助手回复给出不同结果，是错的。
-  // `indexOf` 未命中（含"这条消息不在 neighbors 里"）时从 length 起扫：第一轮取到的
-  // 就是 `neighbors[length] === undefined`，立刻被下面的 `!row` 收口成 null。所以未命中
-  // **不会**退化成"从末尾分叉"，空列表与不在集合里都安全返回 null。
-  const from = end >= 0 ? end : neighbors.length;
-  for (let i = from; i >= 0; i -= 1) {
-    const row = neighbors[i];
-    if (!row) break;
-    // 卡片行（授权 / 问答 / 计划）不是对话轮次，跳过。
-    if (row.role !== "user") continue;
-    // 纯图片轮**照样算定位成功**，只是文本为空：锚点是拿文本摘要去转录本里比对的，
-    // 空文本没有可用的摘要（所有纯图片轮共享同一个 `""` 摘要，无法区分），所以这种
-    // 情况由调用方置灰并说明原因，而**不是**返回 null。返回 null 会让入口直接消失，
-    // 用户分不清"这条消息不支持"还是"功能坏了/记错了位置"。
-    return { text: row.text, seq: row.seq };
-  }
-  return null;
-}
-
 /** 一条消息的分叉锚点：该轮用户消息的原始文本、seq，以及**从尾部数**的同文本序号。 */
 export type ForkAnchorTarget = { text: string; seq: number; tail: number };
 
 /**
  * 一次性算出**每条消息**的锚点（用户行取自己，之后的行取最近的前一条用户行）。
  *
- * 为什么不再逐行调 `resolveForkAnchor`：那样每行都要对自己的 `neighbors` 做一次
- * `indexOf`，长列表里是 O(n²)。改成在这里一趟算完（O(n)），每行只拿自己那一份。
+ * 分叉按转录本里的用户原文定位。助手回答可能被工具或思考切成多段，气泡也可能
+ * 隐去用户的智能体指令，所以直接使用用户行的 message.text。只有图片的提问保留
+ * 空文本锚点，供 UI 置灰。若历史从半轮开始，第一条用户行之前的消息没有锚点。
  *
  * ⚠️ **锚点对象必须跨 render 复用**：`forkAnchor` 是行组件（`memo` 默认浅比较）的
  * prop，如果每次算 map 都新建 `{text, seq}` 字面量，那么引用每轮都变——行级 `memo`
@@ -219,8 +179,9 @@ const TimelineRowView = memo(function TimelineRowView({
     );
   }
   // The compaction command renders in place, not as a bubble: one grey line
-  // that stays after the compaction ends.
-  if (row.kind === "curtain") return <CompactionCurtain />;
+  // that stays after the compaction ends. A reloaded transcript's compaction
+  // summary takes the same line in past tense.
+  if (row.kind === "curtain") return <CompactionCurtain done={row.done} />;
   // Every process run — thinking, tools, or both — folds into the same
   // collapsed summary line ("思考 N 次 工具调用 M 次 >"); expanding shows
   // the per-step details.
@@ -261,13 +222,15 @@ const TimelineRowView = memo(function TimelineRowView({
 /** The one trace host automatic compaction leaves in the transcript: a grey,
  *  right-aligned line where the /compact bubble used to be. It belongs to the
  *  row, so it survives the compaction ending; the engine's own mid-turn
- *  compaction has no row and mounts this component as the tail instead. */
-export function CompactionCurtain() {
+ *  compaction has no row and mounts this component as the tail instead.
+ *  `done` is the past-tense variant: a compaction that already finished, read
+ *  back from the transcript's summary row. */
+export function CompactionCurtain({ done }: { done?: boolean } = {}) {
   const { t } = useTranslation();
   return (
     <div className="flex justify-end py-2 pr-1" data-testid="compaction-curtain">
       <span className="text-caption-1-medium text-text-tertiary">
-        {`< ${t("chat.compactingContext")} >`}
+        {`< ${t(done ? "chat.compactedContext" : "chat.compactingContext")} >`}
       </span>
     </div>
   );
@@ -546,6 +509,7 @@ function AgentBadge({
   botId?: string;
 }) {
   const { t } = useTranslation();
+  const visible = useTimelineVisible();
   const bot = useBotStore((s) =>
     botId ? s.bots.find((entry) => entry.id === botId) : undefined,
   );
@@ -556,7 +520,7 @@ function AgentBadge({
       className="mb-1 flex items-center gap-1 text-caption-1-regular text-text-tertiary"
     >
       <span aria-hidden className="flex">
-        <BotAvatarView avatar={avatar} seed={botId || name} size={14} />
+        <BotAvatarView avatar={avatar} seed={botId || name} size={14} paused={!visible} />
       </span>
       {name}
     </span>
@@ -643,13 +607,6 @@ export const MessageRow = memo(function MessageRow({
   /** 这个来源会话有一次分叉在飞（防重入）；同样由时间线取一次。 */
   forkPending?: boolean;
 }) {
-  // A live row's text grows per store flush; a full markdown reparse per
-  // flush scales linearly with reply length (~30ms at 32KB) and starves the
-  // main thread, so the parse is throttled — and backed off further when the
-  // previous commit overran the frame budget (fast streams need the frames
-  // for the reveal more than they need an extra parse).
-  const parseMs = useLiveParseInterval(message.live === true, message.text.length);
-  const text = useThrottled(message.text, parseMs);
   // Hooks must run before any early return below, or the hook count changes
   // between a card row and a chat row.
   const scoped = useScopedSession();
@@ -714,7 +671,7 @@ export const MessageRow = memo(function MessageRow({
   }
   return (
     <div className="group flex flex-col text-left">
-      <Markdown text={text} workspacePath={workspacePath} streaming={message.live} />
+      <Markdown text={message.text} workspacePath={workspacePath} streaming={message.live} />
       {/* 复制常驻、分叉悬停显形（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">
@@ -739,12 +696,14 @@ function useTimelineSearch({
   virtualizer,
   atBottomRef,
   userPausedRef,
+  clearTurnSelection,
 }: {
   rows: TimelineRow[];
   scrollRef: RefObject<HTMLDivElement | null>;
   virtualizer: Virtualizer<HTMLDivElement, Element>;
   atBottomRef: MutableRefObject<boolean>;
   userPausedRef: MutableRefObject<boolean>;
+  clearTurnSelection: () => void;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -864,10 +823,11 @@ function useTimelineSearch({
   // （回到底部按钮/向下滚到底会恢复跟随）。
   useEffect(() => {
     if (currentSearchRow == null) return;
+    clearTurnSelection();
     userPausedRef.current = true;
     atBottomRef.current = false;
     virtualizer.scrollToIndex(currentSearchRow, { align: "auto" });
-  }, [currentSearchRow, processSearchTarget, virtualizer, userPausedRef, atBottomRef]);
+  }, [currentSearchRow, processSearchTarget, virtualizer, userPausedRef, atBottomRef, clearTurnSelection]);
   // 命中底色：虚拟列表挂载/卸载与流式增改都会触发重绘；rAF 合帧。
   // 仅在“跳到另一处命中”时滚动一次：流式重绘不能反复把视口拽回命中。
   const lastScrolledSearchKeyRef = useRef<string | null>(null);
@@ -1014,11 +974,13 @@ export const MessageTimeline = memo(function MessageTimeline({
     (s) => activeSessionKey !== null && s.forkingByKey[activeSessionKey] === true,
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const items = session.messages;
-  const rows = useMemo(() => buildRows(items), [items]);
-  // 分叉锚点在这里一趟算好（而不是每行各算一次）：`Map` 只在消息列表变化时重建，
-  // 每行拿到的是自己的 `{text, seq}`——行级 memo 因此仍然有效。详见
-  // `resolveForkAnchors` 的注释。
+  const buildTimeline = useMemo(createTimelineRowsBuilder, []);
+  const { layout, rows: currentRows } = useMemo(
+    () => buildTimeline(session.messages), [buildTimeline, session.messages],
+  );
+  // 结构快照里的消息与行成对使用（分叉锚点按消息对象查找）。正文与思考的
+  // 增量不影响用户锚点、行键和分组。渲染、搜索和跟随滚动则始终读取最新内容。
+  const { messages: items, rows } = layout;
   const forkAnchors = useMemo(() => resolveForkAnchors(items), [items]);
   // Anchor rail: one dash per user message (reference: messageAnchors).
   const buildAnchorRows = useMemo(createAnchorRowsBuilder, []);
@@ -1089,16 +1051,25 @@ export const MessageTimeline = memo(function MessageTimeline({
   // blink out in the gap between the compact turn and the resume turn.
   const count = rows.length + (streaming || session.compaction ? 1 : 0);
 
+  // TanStack invalidates measurements when this callback changes identity.
+  const getItemKey = useCallback(
+    (index: number) => index < rows.length ? rowKey(rows[index]) : "streaming-tail",
+    [rows],
+  );
   const virtualizer = useVirtualizer({
     count,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 160,
     overscan: 4,
+    // Keep the visible row by key when an earlier history page arrives.
+    anchorTo: "end",
+    // End anchoring also pins row resizes within this distance. A negative
+    // threshold disables that pin; useTailPin alone owns follow/pause intent.
+    scrollEndThreshold: -1,
     // Start near the estimated tail on cold mounts so the first commit avoids
     // parsing the oldest rows only for useTailPin to discard them.
     initialOffset: () => (count > 0 ? Math.max(0, count * 160 - 800) : 0),
-    getItemKey: (index) =>
-      index < rows.length ? rowKey(rows[index]) : "streaming-tail",
+    getItemKey,
   });
 
   const {
@@ -1109,6 +1080,15 @@ export const MessageTimeline = memo(function MessageTimeline({
     restoreScrollTop,
     scrollToEdge,
   } = useScrollFollow({ scrollRef });
+  const { activeAnchorId, handleScrollToAnchor, clearTurnSelection } = useAnchorRailScroll({
+    scrollRef,
+    anchors,
+    virtualizer,
+    rowCount: rows.length,
+    visible,
+    atBottomRef,
+    userPausedRef,
+  });
   const {
     searchOpen,
     setSearchOpen,
@@ -1127,19 +1107,11 @@ export const MessageTimeline = memo(function MessageTimeline({
     gotoNextMatch,
     gotoPrevMatch,
     searchInputRef,
-  } = useTimelineSearch({ rows, scrollRef, virtualizer, atBottomRef, userPausedRef });
-  const { activeAnchorId, handleScrollToAnchor } = useAnchorRailScroll({
-    scrollRef,
-    anchors,
-    virtualizer,
-    rowCount: rows.length,
-    atBottomRef,
-    userPausedRef,
-  });
+  } = useTimelineSearch({ rows: currentRows, scrollRef, virtualizer, atBottomRef, userPausedRef, clearTurnSelection });
   useTailPin({
     scrollRef,
     count,
-    items,
+    items: session.messages,
     streaming,
     isFollowing,
     scrollToBottom,
@@ -1171,9 +1143,7 @@ export const MessageTimeline = memo(function MessageTimeline({
   }, [visible, isFollowing, scrollToBottom, restoreScrollTop]);
   useLoadEarlier({
     scrollRef,
-    virtualizer,
-    rows,
-    itemCount: items.length,
+    visible,
     nextBefore: session.nextBefore,
     onLoadEarlier,
   });
@@ -1217,148 +1187,157 @@ export const MessageTimeline = memo(function MessageTimeline({
     () => formatUsage(session.turnUsage ?? session.usage),
     [session.turnUsage, session.usage],
   );
+  const getAnchorTitle = useCallback(
+    (index: number) => t("chat.anchorUserTitle", { index: index + 1 }), [t],
+  );
 
   return (
     <TimelineVisibleContext.Provider value={visible}>
-    <div className="relative flex min-h-0 flex-1 flex-col">
-      {session.historyReloadId !== undefined && (
-        <div role="status" className="flex shrink-0 items-center justify-center gap-2 py-2 text-caption-1-regular text-text-tertiary">
-          <RefreshCw className="size-3.5 animate-refresh-spin motion-reduce:animate-none" aria-hidden />
-          {t("chat.sessionRefreshing")}
-        </div>
-      )}
+    <div className="relative flex min-h-0 flex-1">
       <MessageAnchorRail
         activeAnchorId={activeAnchorId}
         anchors={anchors}
         navigationLabel={t("chat.anchorNavigation")}
-        getFallbackTitle={(index) => t("chat.anchorUserTitle", { index: index + 1 })}
+        getFallbackTitle={getAnchorTitle}
         onScrollToAnchor={handleScrollToAnchor}
       />
-      <ScrollControl scrollRef={scrollRef} onJump={scrollToEdge} />
-      {searchOpen && (
-        <FindOnlyPanel
-          inputRef={searchInputRef}
-          placeholder={t("chat.searchPlaceholder")}
-          query={searchQuery}
-          onQueryChange={handleSearchQuery}
-          caseSensitive={searchCaseSensitive}
-          onCaseSensitiveChange={handleSearchCaseSensitive}
-          wholeWord={searchWholeWord}
-          onWholeWordChange={handleSearchWholeWord}
-          useRegex={searchUseRegex}
-          onUseRegexChange={handleSearchRegex}
-          current={matchCount > 0 ? safeCursor + 1 : 0}
-          total={matchCount}
-          onPrev={gotoPrevMatch}
-          onNext={gotoNextMatch}
-          onClose={() => setSearchOpen(false)}
-        />
-      )}
-      {/* The rail is absolutely positioned, so its band must be reserved here or
-          a narrow window slides the centered column under the dashes. Only when
-          the rail actually renders (anchors present) — otherwise the padding
-          would be lopsided for no reason. */}
-      <div
-        ref={scrollRef}
-        className={cx(
-          "min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4",
-          anchors.length > 0 && MESSAGE_ANCHOR_RAIL_BAND_CLASS,
+      <ConversationToc turns={anchors} activeTurnId={activeAnchorId} onJumpToTurn={handleScrollToAnchor} />
+      <ScrollControl scrollRef={scrollRef} onJump={(edge) => {
+        clearTurnSelection();
+        scrollToEdge(edge);
+      }} />
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        {session.historyReloadId !== undefined && (
+          <div role="status" className="flex shrink-0 items-center justify-center gap-2 py-2 text-caption-1-regular text-text-tertiary">
+            <RefreshCw className="size-3.5 animate-refresh-spin motion-reduce:animate-none" aria-hidden />
+            {t("chat.sessionRefreshing")}
+          </div>
         )}
-      >
-        <div data-sentinel className="h-px" />
-        {session.nextBefore && (
-          <button
-            type="button"
-            onClick={onLoadEarlier}
-            className="mx-auto my-2 block rounded-full bg-background-tertiary-default px-3 py-1 text-caption-1-medium text-text-secondary hover:bg-background-secondary-hover"
-          >
-            {t("chat.loadEarlier")}
-          </button>
+        {searchOpen && (
+          <FindOnlyPanel
+            inputRef={searchInputRef}
+            placeholder={t("chat.searchPlaceholder")}
+            query={searchQuery}
+            onQueryChange={handleSearchQuery}
+            caseSensitive={searchCaseSensitive}
+            onCaseSensitiveChange={handleSearchCaseSensitive}
+            wholeWord={searchWholeWord}
+            onWholeWordChange={handleSearchWholeWord}
+            useRegex={searchUseRegex}
+            onUseRegexChange={handleSearchRegex}
+            current={matchCount > 0 ? safeCursor + 1 : 0}
+            total={matchCount}
+            onPrev={gotoPrevMatch}
+            onNext={gotoNextMatch}
+            onClose={() => setSearchOpen(false)}
+          />
         )}
+        {/* The rail is absolutely positioned, so its band must be reserved here or
+            a narrow window slides the centered column under the dashes. Only when
+            the rail actually renders (anchors present) — otherwise the padding
+            would be lopsided for no reason. */}
         <div
-          data-virtual-inner
-          style={{ height: virtualizer.getTotalSize(), position: "relative" }}
-          className={timelineColumnClass(wideLayout)}
+          ref={scrollRef}
+          className={cx(
+            "min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4",
+            anchors.length > 0 && MESSAGE_ANCHOR_RAIL_BAND_CLASS,
+          )}
         >
-          {virtualizer.getVirtualItems().map((item) => {
-            const isTail = item.index >= rows.length;
-            return (
-              <div
-                key={item.key}
-                data-index={item.index}
-                ref={virtualizer.measureElement}
-                style={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  width: "100%",
-                  transform: `translateY(${item.start}px)`,
-                }}
-                className="py-2"
-              >
-                {isTail ? (
-                  // A host-sent compaction already shows in place (its /compact
-                  // row became the grey line), so the tail only carries the
-                  // engine's own mid-turn compaction — a flag with no row.
-                  // That curtain stays inside the same trigger as the status
-                  // line, so an open run-activity panel survives the switch
-                  // and shows the compaction phase.
-                  session.compaction && !session.compaction.automatic ? null : (
-                    <RunActivityTrigger
-                      sessionKey={activeSessionKey}
-                      className={session.compaction ? "ml-auto" : undefined}
-                    >
-                      {session.compaction ? (
-                        <CompactionCurtain />
-                      ) : (
-                        <AgentThinking
-                          variant="wave"
-                          label={t("chat.thinking")}
-                          className="py-2"
-                          paused={!visible}
-                          startedAt={session.turnStartedAt ?? undefined}
-                          durationFormatter={(d) => t("chat.metaDuration", { duration: d })}
-                          model={activeModelFormatted}
-                          effort={activeEffortFormatted}
-                          usage={liveUsage}
-                          metaExtra={<ResponseCheckBadge check={session.responseCheck} />}
-                          retry={
-                            session.retry
-                              ? session.retry.max > 0
-                                ? t("chat.retrying", {
-                                    attempt: session.retry.attempt,
-                                    max: session.retry.max,
-                                  })
-                                : t("chat.retryingNoMax", { attempt: session.retry.attempt })
-                              : null
-                          }
-                          retryDetail={session.retry?.message || null}
-                        />
-                      )}
-                    </RunActivityTrigger>
-                  )
-                ) : (
-                  <TimelineRowView
-                    row={rows[item.index]}
-                    workspacePath={workspacePath}
-                    turnLive={turnLive}
-                    turnStartSeq={turnStartSeq}
-                    autoExpand={
-                      rowKey(rows[item.index]) === lastProcessKey ||
-                      item.index === currentSearchRow
-                    }
-                    answered={processAnswered[item.index]}
-                    thinkingAutoCollapse={thinkingAutoCollapse}
-                    seenTools={seenTools}
-                    searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
-                    forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
-                    sessionRemote={sessionRemote}
-                    forkPending={forkPending}
-                  />
-                )}
-              </div>
-            );
-          })}
+          <div data-sentinel className="h-px" />
+          {session.nextBefore && (
+            <button
+              type="button"
+              onClick={onLoadEarlier}
+              className="mx-auto my-2 block rounded-full bg-background-tertiary-default px-3 py-1 text-caption-1-medium text-text-secondary hover:bg-background-secondary-hover"
+            >
+              {t("chat.loadEarlier")}
+            </button>
+          )}
+          <div
+            data-virtual-inner
+            style={{ height: virtualizer.getTotalSize(), position: "relative" }}
+            className={timelineColumnClass(wideLayout)}
+          >
+            {virtualizer.getVirtualItems().map((item) => {
+              const isTail = item.index >= rows.length;
+              return (
+                <div
+                  key={item.key}
+                  data-index={item.index}
+                  ref={virtualizer.measureElement}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${item.start}px)`,
+                  }}
+                  className="py-2"
+                >
+                  {isTail ? (
+                    // A host-sent compaction already shows in place (its /compact
+                    // row became the grey line), so the tail only carries the
+                    // engine's own mid-turn compaction — a flag with no row.
+                    // That curtain stays inside the same trigger as the status
+                    // line, so an open run-activity panel survives the switch
+                    // and shows the compaction phase.
+                    session.compaction && !session.compaction.automatic ? null : (
+                      <RunActivityTrigger
+                        sessionKey={activeSessionKey}
+                        className={session.compaction ? "ml-auto" : undefined}
+                      >
+                        {session.compaction ? (
+                          <CompactionCurtain />
+                        ) : (
+                          <AgentThinking
+                            variant="wave"
+                            label={t("chat.thinking")}
+                            className="py-2"
+                            paused={!visible}
+                            startedAt={session.turnStartedAt ?? undefined}
+                            durationFormatter={(d) => t("chat.metaDuration", { duration: d })}
+                            model={activeModelFormatted}
+                            effort={activeEffortFormatted}
+                            usage={liveUsage}
+                            metaExtra={<ResponseCheckBadge check={session.responseCheck} />}
+                            retry={
+                              session.retry
+                                ? session.retry.max > 0
+                                  ? t("chat.retrying", {
+                                      attempt: session.retry.attempt,
+                                      max: session.retry.max,
+                                    })
+                                  : t("chat.retryingNoMax", { attempt: session.retry.attempt })
+                                : null
+                            }
+                            retryDetail={session.retry?.message || null}
+                          />
+                        )}
+                      </RunActivityTrigger>
+                    )
+                  ) : (
+                    <TimelineRowView
+                      row={currentRows[item.index]}
+                      workspacePath={workspacePath}
+                      turnLive={turnLive}
+                      turnStartSeq={turnStartSeq}
+                      autoExpand={
+                        rowKey(rows[item.index]) === lastProcessKey ||
+                        item.index === currentSearchRow
+                      }
+                      answered={processAnswered[item.index]}
+                      thinkingAutoCollapse={thinkingAutoCollapse}
+                      seenTools={seenTools}
+                      searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
+                      forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
+                      sessionRemote={sessionRemote}
+                      forkPending={forkPending}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       </div>
     </div>

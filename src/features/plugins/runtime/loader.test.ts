@@ -1,14 +1,26 @@
+import * as fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/lib/i18n";
+import { pluginBus } from "./events";
 import {
   getPluginState,
   loadPlugin,
   reloadPlugin,
   reportPluginCrash,
   unloadPlugin,
+  type LoadablePlugin,
   type LoaderBackend,
 } from "./loader";
 import { commandRegistry, settingsRegistry } from "@ccgui/plugin-sdk";
 import type { PluginInfo } from "@/lib/ipc";
+import { listen } from "@/lib/transport";
+
+// Bootstrap subscribes outside LoaderBackend. A real WebSocket in jsdom
+// would schedule reconnects that outlive this test environment.
+vi.mock(import("@/lib/transport"), async (original) => ({
+  ...await original(),
+  listen: vi.fn(async () => vi.fn()),
+}));
 
 function fakeBackend(files: Record<string, string> = {}) {
   const quarantined: string[] = [];
@@ -157,6 +169,138 @@ describe("loader", () => {
     );
     expect(getPluginState("lp-leak")).toBe("quarantined");
     expect(commandRegistry.get("plugin:lp-leak:leaked")).toBeUndefined();
+  });
+
+  it("delivers only to the latest enabled instance across overlapping loads, reloads and unloads", async () => {
+    const burst = fc.array(fc.constantFrom("load", "reload", "unload"), { minLength: 1, maxLength: 5 });
+    await fc.assert(fc.asyncProperty(fc.array(burst, { minLength: 1, maxLength: 5 }), async (steps) => {
+      const backend = fakeBackend();
+      const id = "lp-subscription";
+      const topic = `plugin:${id}:ping`;
+      let expected: number | undefined;
+      let sequence = 0;
+      const seen: number[] = [];
+      try {
+        for (const actions of steps) {
+          // Issue each burst before appVersion resolves, then observe the bus.
+          await Promise.all(actions.map(action => {
+            if (action === "unload") {
+              expected = undefined;
+              return unloadPlugin(id);
+            }
+            const instance = ++sequence;
+            if (action === "reload" || expected === undefined) expected = instance;
+            const plugin: LoadablePlugin = {
+              info: info(id, { source: "builtin" }),
+              manifest: builtinManifest(id, ["events"]),
+              builtinActivate: ctx => {
+                ctx.events.on(topic, () => seen.push(instance));
+              },
+            };
+            return action === "reload" ? reloadPlugin(plugin, backend) : loadPlugin(plugin, backend);
+          }));
+          pluginBus.emit(topic, null);
+          expect(seen.splice(0)).toEqual(expected === undefined ? [] : [expected]);
+          expect(getPluginState(id) === "active").toBe(expected !== undefined);
+        }
+      } finally {
+        unloadPlugin(id);
+      }
+      pluginBus.emit(topic, null);
+      expect(seen).toEqual([]);
+    }), { seed: 104, numRuns: 64 });
+  });
+
+  it("withdraws pending CSS immediately and ignores a stale failure after re-enable", async () => {
+    const id = "lp-pending";
+    const backend = fakeBackend({
+      [`${id}/manifest.json`]: JSON.stringify(builtinManifest(id)),
+      [`${id}/styles.css`]: ".pending { color: red; }",
+    });
+    const reading = Promise.withResolvers<void>();
+    const script = Promise.withResolvers<string>();
+    const read = backend.readFile;
+    backend.readFile = (pluginId, name) => {
+      if (name !== "main.js") return read(pluginId, name);
+      reading.resolve();
+      return script.promise;
+    };
+    const old = loadPlugin({ info: info(id) }, backend);
+    await reading.promise;
+    const style = () => document.head.querySelector(`style[data-plugin="${id}"]`);
+    expect(style()).not.toBeNull();
+    unloadPlugin(id);
+    expect(style()).toBeNull();
+    const activate = vi.fn();
+    await loadPlugin(builtin(id, activate), backend);
+    script.reject(new Error("old file removed"));
+    await old;
+    expect(backend.quarantined).toEqual([]);
+    expect(getPluginState(id)).toBe("active");
+    expect(activate).toHaveBeenCalledTimes(1);
+    unloadPlugin(id);
+  });
+
+  it("unwinds a synchronous activation cancelled by a registration callback", async () => {
+    const id = "lp-cancel-activation";
+    const cleanup = vi.fn();
+    const onEvent = vi.fn();
+    await loadPlugin({
+      info: info(id, { source: "builtin" }),
+      manifest: builtinManifest(id, ["events"]),
+      builtinActivate: ctx => {
+        ctx.events.on("plugin-cancel", onEvent);
+        unloadPlugin(id);
+        return cleanup;
+      },
+    }, fakeBackend());
+    expect(getPluginState(id)).toBe("installed");
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    pluginBus.emit("plugin-cancel", null);
+    expect(onEvent).not.toHaveBeenCalled();
+  });
+
+  it("isolates subscriptions, commands and translations across reloads of the same id", async () => {
+    const id = "lp-stale-subscription";
+    const topic = `plugin:${id}:ping`;
+    const old = vi.fn(), current = vi.fn();
+    const plugin = {
+      info: info(id, { source: "builtin" }),
+      manifest: builtinManifest(id, ["events", "ui:command", "i18n"]),
+    };
+    const command = { key: "cmd", title: () => "test", run: () => {} };
+    let subscribe!: () => void, replace!: () => void, removeOldBundle!: () => void;
+    await loadPlugin({
+      ...plugin,
+      builtinActivate(ctx) {
+        subscribe = () => ctx.events.on(topic, old);
+        replace = () => ctx.ui.registerCommand(command);
+        removeOldBundle = ctx.i18n.addBundle("en", id, { title: "old" });
+      },
+    }, fakeBackend());
+    await reloadPlugin({
+      ...plugin,
+      builtinActivate(ctx) {
+        ctx.events.on(topic, current);
+        ctx.ui.registerCommand(command);
+        ctx.i18n.addBundle("en", id, { title: "new" });
+      },
+    }, fakeBackend());
+    try {
+      const key = `plugin:${id}:cmd`;
+      const entry = commandRegistry.get(key);
+      expect(entry).toBeDefined();
+      expect(subscribe).toThrow(/unloaded/);
+      expect(replace).toThrow(/unloaded/);
+      expect(commandRegistry.get(key)).toBe(entry);
+      removeOldBundle();
+      expect(i18n.getResource("en", id, "title")).toBe("new");
+      pluginBus.emit(topic, null);
+      expect(old).not.toHaveBeenCalled();
+      expect(current).toHaveBeenCalledOnce();
+    } finally {
+      unloadPlugin(id);
+    }
   });
 
   it("quarantines a plugin whose activate throws; next load is skipped", async () => {
@@ -500,6 +644,26 @@ function builtin(id: string, activate?: () => void) {
 }
 
 describe("bootstrapPlugins", () => {
+  it("does not revive a disabled plugin from an earlier list or after the builtin phase", async () => {
+    const loader = await freshLoader();
+    const backend = fakeBackend();
+    const listed = Promise.withResolvers<PluginInfo[]>();
+    backend.list = () => listed.promise;
+    const read = vi.spyOn(backend, "readFile");
+    const skipped = vi.fn();
+    const started = loader.bootstrapPlugins(backend, [
+      builtin("bp-early", skipped),
+      builtin("bp-middle", () => loader.unloadPlugin("bp-external")),
+    ]);
+    loader.unloadPlugin("bp-early");
+    listed.resolve([info("bp-external")]);
+    await started;
+    expect(skipped).not.toHaveBeenCalled();
+    expect(loader.getPluginState("bp-middle")).toBe("active");
+    expect(read).not.toHaveBeenCalled();
+    expect(backend.quarantined).toEqual([]);
+  });
+
   it("rejects on backend list failure, still loads builtins, and retries cleanly", async () => {
     const loader = await freshLoader();
     const backend = fakeBackend();
@@ -544,6 +708,7 @@ describe("bootstrapPlugins", () => {
 
   it("shares one in-flight pass between concurrent callers", async () => {
     const loader = await freshLoader();
+    vi.mocked(listen).mockClear();
     const backend = fakeBackend();
     let listCalls = 0;
     const { promise: listResult, resolve: resolveList } =
@@ -559,6 +724,9 @@ describe("bootstrapPlugins", () => {
     resolveList([]);
     const [a, b] = await Promise.all([first, second]);
     expect(listCalls).toBe(1);
+    expect(vi.mocked(listen).mock.calls.map(([name]) => name).sort()).toEqual([
+      "engine://event", "plugin-agent://event",
+    ]);
     expect(a).toBe(b);
     expect(loader.getPluginState("bp-c")).toBe("active");
   });
