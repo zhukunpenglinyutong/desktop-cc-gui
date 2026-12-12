@@ -20,6 +20,7 @@ const PENDING_KEY = `new:${ENGINE}:${WORKTREE}`;
 
 function setup() {
   const store = createStore<ChatStore>(() => ({
+    pendingPlanReviewsByKey: {},
     bySession: {
       [PENDING_KEY]: {
         ...EMPTY_SESSION,

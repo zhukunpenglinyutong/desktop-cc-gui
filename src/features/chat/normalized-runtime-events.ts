@@ -140,7 +140,7 @@ export function normalizeEngineEvent(
     // 只有 toolCallId，路径与预览都要在 call 行按 id 暂存（OMP 的 hashline
     // edit 把路径写在 `input` 的 `[path#tag]` 头里）。
     if (Object.hasOwn(MUTATING_TOOLS, toolName) && !data.hasResult && data.toolCallId !== null) {
-      const paths = collectFileChangePaths(args, null);
+      const paths = collectFileChangePaths(args);
       const preview = fileChangePreview(args);
       if (paths.length > 0 || preview !== null) {
         rememberPendingFileChange(event.runId, data.toolCallId, paths, preview);
@@ -181,14 +181,17 @@ export function normalizeEngineEvent(
             }));
           }
         } else {
-          const paths = collectFileChangePaths(args, data.result);
-          if (paths.length === 0 && pending !== null) paths.push(...pending.paths);
+          // 同包和分包使用同一份目标列表。单文件以引擎解析后的路径为准，
+          // 多文件只回报一个路径时仍保留其他目标及其原始顺序。
+          const requested = collectFileChangePaths(args, pending?.paths);
+          const reported = cleanTargetPath(resultDetailsPath(data.result) ?? "");
+          const paths = !reported ? requested
+            : requested.length > 1 ? [...requested, reported] : [reported];
           const relativePaths = dedupeFilePaths(paths, context.workspacePath);
           if (relativePaths.length > 0) {
-            // 只有单文件调用才共用整段 preview；没有 perFileResults 的多文件
-            // 调用无法可靠拆分逐文件预览，宁缺毋滥。
+            // 过滤非文件目标后即使只剩一个文件，整段预览仍会包含其他目标的内容。
             const preview =
-              relativePaths.length === 1
+              relativePaths.length === 1 && !requested.some(path => NON_FILE_SCHEME_RE.test(path))
                 ? (resultDetailsDiff(data.result) ??
                   (args ? fileChangePreview(args) : null) ??
                   pending?.preview ??
@@ -388,7 +391,7 @@ function resultPerFileChanges(
     if (!record || record.isError === true || record.is_error === true) continue;
     const rawPath = firstString(record, [...PATH_ARGS, "resolvedPath"]);
     if (!rawPath) continue;
-    const cleaned = unquotePath(rawPath);
+    const cleaned = cleanTargetPath(rawPath);
     if (!cleaned || NON_FILE_SCHEME_RE.test(cleaned)) continue;
     const relative = workspaceRelative(cleaned, workspacePath);
     const diff = stringArg(record, ["diff", "patch"]);
@@ -407,7 +410,7 @@ function resultPerFileChanges(
 function dedupeFilePaths(paths: readonly string[], workspacePath: string): string[] {
   const relativePaths: string[] = [];
   for (const raw of paths) {
-    const cleaned = unquotePath(raw);
+    const cleaned = cleanTargetPath(raw);
     if (!cleaned || NON_FILE_SCHEME_RE.test(cleaned)) continue;
     const relative = workspaceRelative(cleaned, workspacePath);
     if (!relativePaths.includes(relative)) relativePaths.push(relative);
@@ -590,17 +593,18 @@ function boundedPreview(text: string): string {
   return `${text.slice(0, end)}\n…（预览已截断）`;
 }
 
-/** Strip one pair of wrapping quotes from patch headers (`"my file.txt"`). */
-function unquotePath(value: string): string {
-  const trimmed = value.trim();
+/** Strip header quotes and explicit current-directory prefixes before checking
+ *  for URI targets or matching an argument against an engine-resolved path. */
+function cleanTargetPath(value: string): string {
+  let trimmed = value.trim();
   if (
     trimmed.length >= 2 &&
     ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
       (trimmed.startsWith("'") && trimmed.endsWith("'")))
   ) {
-    return trimmed.slice(1, -1).trim();
+    trimmed = trimmed.slice(1, -1).trim();
   }
-  return trimmed;
+  return trimmed.replace(/^(?:\.[/\\])+/, "");
 }
 
 /**
@@ -648,24 +652,22 @@ function inputFilePaths(args: Record<string, unknown> | null): string[] {
   return paths;
 }
 
-/** Structured path arg → result.details.path → paths inside an `input` patch. */
-function collectFileChangePaths(
-  args: Record<string, unknown> | null,
-  result: unknown,
-): string[] {
+/** Collect requested targets separately from the engine's resolved path. */
+function collectFileChangePaths(args: Record<string, unknown> | null, previous: string[] = []): string[] {
+  if (!args) return previous;
   const paths: string[] = [];
   const seen = new Set<string>();
   const add = (value: string | null | undefined) => {
     if (typeof value !== "string") return;
-    const trimmed = unquotePath(value);
+    const trimmed = cleanTargetPath(value);
     if (!trimmed) return;
     const key = trimmed.replace(/\\/g, "/");
     if (seen.has(key)) return;
     seen.add(key);
     paths.push(trimmed);
   };
-  add(args ? firstString(args, PATH_ARGS) : null);
-  add(resultDetailsPath(result));
+  previous.forEach(add);
+  add(firstString(args, PATH_ARGS));
   for (const path of inputFilePaths(args)) add(path);
   return paths;
 }
@@ -713,15 +715,17 @@ function fileChangePreview(args: Record<string, unknown> | null): string | null 
   return null;
 }
 
-/** Path relative to the workspace root when it sits strictly under it (drive
- *  letters compared case-insensitively); otherwise the path as reported. */
+/** Windows tools can mix relative backslashes and resolved absolute paths.
+ * Keep absolute paths outside the workspace as reported. */
 function workspaceRelative(path: string, workspacePath: string): string {
   const file = path.replace(/\\/g, "/");
   const root = workspacePath.replace(/\\/g, "/").replace(/\/+$/, "");
   if (!root) return path;
+  const windows = /^[a-z]:($|\/)/i.test(root) || root.startsWith("//");
+  if (windows && !/^(?:[a-z]:|\/)/i.test(file)) return file;
   const boundary = `${root}/`;
   const prefix = file.slice(0, boundary.length);
-  const under = /^[a-zA-Z]:\//u.test(root)
+  const under = windows
     ? prefix.toLowerCase() === boundary.toLowerCase()
     : prefix === boundary;
   return under ? file.slice(boundary.length) : path;

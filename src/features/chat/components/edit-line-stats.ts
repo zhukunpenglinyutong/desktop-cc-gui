@@ -56,112 +56,9 @@ export interface DiffLine {
   newLineNo?: number;
 }
 
-/** Compute a simple unified diff line set from old and new strings. */
-export function computeDiffLines(oldStr?: string, newStr?: string): DiffLine[] {
-  const oldLines = oldStr !== undefined ? oldStr.split("\n") : [];
-  const newLines = newStr !== undefined ? newStr.split("\n") : [];
-  const lines: DiffLine[] = [];
-
-  let oldIdx = 1;
-  let newIdx = 1;
-
-  if (oldStr !== undefined && (newStr === undefined || newStr === "")) {
-    // Pure deletion
-    for (const l of oldLines) {
-      lines.push({ type: "del", text: l, oldLineNo: oldIdx++ });
-    }
-    return lines;
-  }
-
-  if (newStr !== undefined && (oldStr === undefined || oldStr === "")) {
-    // Pure addition
-    for (const l of newLines) {
-      lines.push({ type: "add", text: l, newLineNo: newIdx++ });
-    }
-    return lines;
-  }
-
-  // Find common prefix
-  let startCommon = 0;
-  while (
-    startCommon < oldLines.length &&
-    startCommon < newLines.length &&
-    oldLines[startCommon] === newLines[startCommon]
-  ) {
-    lines.push({
-      type: "ctx",
-      text: oldLines[startCommon],
-      oldLineNo: oldIdx++,
-      newLineNo: newIdx++,
-    });
-    startCommon++;
-  }
-
-  // Find common suffix
-  let oldEnd = oldLines.length - 1;
-  let newEnd = newLines.length - 1;
-  const suffixLines: DiffLine[] = [];
-  while (
-    oldEnd >= startCommon &&
-    newEnd >= startCommon &&
-    oldLines[oldEnd] === newLines[newEnd]
-  ) {
-    suffixLines.push({
-      type: "ctx",
-      text: oldLines[oldEnd],
-      oldLineNo: oldEnd + 1,
-      newLineNo: newEnd + 1,
-    });
-    oldEnd--;
-    newEnd--;
-  }
-
-  // Changed lines in the middle
-  for (let i = startCommon; i <= oldEnd; i++) {
-    lines.push({ type: "del", text: oldLines[i], oldLineNo: oldIdx++ });
-  }
-  for (let j = startCommon; j <= newEnd; j++) {
-    lines.push({ type: "add", text: newLines[j], newLineNo: newIdx++ });
-  }
-
-  return [...lines, ...suffixLines.reverse()];
-}
-
-/** Parse unified patch format (e.g. @@ ... @@). */
-export function parsePatchLines(patch: string): DiffLine[] {
-  const rawLines = patch.split("\n");
-  const lines: DiffLine[] = [];
-  let oldLine = 1;
-  let newLine = 1;
-
-  for (const raw of rawLines) {
-    if (raw.startsWith("@@")) {
-      lines.push({ type: "header", text: raw });
-      const m = raw.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-      if (m) {
-        oldLine = parseInt(m[1], 10);
-        newLine = parseInt(m[2], 10);
-      }
-    } else if (raw.startsWith("-")) {
-      lines.push({ type: "del", text: raw.slice(1), oldLineNo: oldLine++ });
-    } else if (raw.startsWith("+")) {
-      lines.push({ type: "add", text: raw.slice(1), newLineNo: newLine++ });
-    } else {
-      const text = raw.startsWith(" ") ? raw.slice(1) : raw;
-      lines.push({
-        type: "ctx",
-        text,
-        oldLineNo: oldLine++,
-        newLineNo: newLine++,
-      });
-    }
-  }
-  return lines;
-}
-
 /** "\n"-separated line count without materializing the lines
  *  (`text.split("\n").length` in O(1) allocations). */
-export function countTextLines(text: string): number {
+function countTextLines(text: string): number {
   let count = 1;
   for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) count++;
   return count;
@@ -170,19 +67,13 @@ export function countTextLines(text: string): number {
 /** Forward line cursor: `text.split("\n")` order without the array. */
 class LineCursor {
   private offset = 0;
-  private exhausted = false;
   constructor(private readonly text: string) {}
   next(): string | undefined {
-    if (this.exhausted) return undefined;
+    if (this.offset > this.text.length) return undefined;
     const at = this.text.indexOf("\n", this.offset);
-    if (at < 0) {
-      this.exhausted = true;
-      const line = this.text.slice(this.offset);
-      this.offset = this.text.length;
-      return line;
-    }
-    const line = this.text.slice(this.offset, at);
-    this.offset = at + 1;
+    const end = at < 0 ? this.text.length : at;
+    const line = this.text.slice(this.offset, end);
+    this.offset = end + 1;
     return line;
   }
 }
@@ -192,24 +83,15 @@ class LineCursor {
  *  from materializing the other 19,999 lines. */
 class ReverseLineCursor {
   private end: number;
-  private exhausted = false;
   constructor(private readonly text: string) {
     this.end = text.length;
   }
   next(): string | undefined {
-    if (this.exhausted) return undefined;
-    if (this.end === 0) {
-      this.exhausted = true;
-      // Only the empty text still owns a (single, empty) line here.
-      return this.text.length === 0 ? "" : undefined;
-    }
-    const at = this.text.lastIndexOf("\n", this.end - 1);
+    if (this.end < 0) return undefined;
+    // A newline at offset zero still has an empty first line before it.
+    // lastIndexOf clamps negative positions to zero, so stop there explicitly.
+    const at = this.end === 0 ? -1 : this.text.lastIndexOf("\n", this.end - 1);
     const line = this.text.slice(at + 1, this.end);
-    if (at < 0) {
-      this.exhausted = true;
-      this.end = 0;
-      return line;
-    }
     this.end = at;
     return line;
   }
@@ -245,16 +127,9 @@ function oneSided(text: string, type: "add" | "del", limit: number): BoundedDiff
   };
 }
 
-/** Bounded equivalent of `content.split("\n").map(add line)`. */
-export function previewContentLines(content: string, limit: number): BoundedDiffLines {
-  return oneSided(content, "add", limit);
-}
-
-/** Bounded equivalent of `parsePatchLines(patch)`; the hunk header numbering
- *  and the +/- classification match the unbounded parser line for line. */
 const PATCH_HUNK = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
-export function previewPatchLines(patch: string, limit: number): BoundedDiffLines {
+function previewPatchLines(patch: string, limit: number): BoundedDiffLines {
   const lines: DiffLine[] = [];
   let addCount = 0;
   let delCount = 0;
@@ -287,26 +162,24 @@ export function previewPatchLines(patch: string, limit: number): BoundedDiffLine
   return { lines, total, addCount, delCount };
 }
 
-/** Bounded equivalent of `computeDiffLines(oldStr, newStr)`: same prefix /
- *  deletion / addition / suffix order and numbering, but at most `limit` lines
- *  are built and the rest are only walked for the counts. */
-export function previewDiffLines(
-  oldStr: string | undefined,
-  newStr: string | undefined,
-  limit: number,
-): BoundedDiffLines {
-  const hasOld = oldStr !== undefined && oldStr !== "";
-  const hasNew = newStr !== undefined && newStr !== "";
-  if (!hasOld && !hasNew) return { lines: [], total: 0, addCount: 0, delCount: 0 };
-  if (!hasNew) return oneSided(oldStr!, "del", limit);
-  if (!hasOld) return oneSided(newStr!, "add", limit);
+/** Stats, the 400-row preview and explicit expansion all use this order:
+ *  a nonempty patch wins over a whole-file write, then an old/new pair.
+ *  Limit zero counts only. Infinity renders all rows on demand. */
+export function previewEditLines(edit: EditArgs, limit: number): BoundedDiffLines {
+  const { patch, content, oldString, newString } = edit;
+  if (patch) return previewPatchLines(patch, limit);
+  if (content !== undefined) return oneSided(content, "add", limit);
+  if (!oldString) {
+    return newString ? oneSided(newString, "add", limit) : { lines: [], total: 0, addCount: 0, delCount: 0 };
+  }
+  if (!newString) return oneSided(oldString, "del", limit);
 
-  const oldCount = countTextLines(oldStr!);
-  const newCount = countTextLines(newStr!);
+  const oldCount = countTextLines(oldString);
+  const newCount = countTextLines(newString);
   const minCount = Math.min(oldCount, newCount);
   const lines: DiffLine[] = [];
-  const oldCursor = new LineCursor(oldStr!);
-  const newCursor = new LineCursor(newStr!);
+  const oldCursor = new LineCursor(oldString);
+  const newCursor = new LineCursor(newString);
   let prefix = 0;
   let oldLine = oldCursor.next();
   let newLine = newCursor.next();
@@ -328,8 +201,8 @@ export function previewDiffLines(
   let suffix = 0;
   const maxSuffix = minCount - prefix;
   if (maxSuffix > 0) {
-    const oldBack = new ReverseLineCursor(oldStr!);
-    const newBack = new ReverseLineCursor(newStr!);
+    const oldBack = new ReverseLineCursor(oldString);
+    const newBack = new ReverseLineCursor(newString);
     while (suffix < maxSuffix) {
       const a = oldBack.next();
       const b = newBack.next();
@@ -376,20 +249,17 @@ export interface EditLineStat {
   deletions: number;
 }
 
-/** Added/removed line tally for one edit-tool call's arguments, or null when
- * the args carry no recognizable edit payload. Walks the payload without
- * materializing lines: a whole-file write or a 20k-line edit costs one pass of
- * counting, not a split plus an object per line. */
+/** Count additions and deletions without building any display rows. */
 export function countEditLines(args: unknown): EditLineStat | null {
   const edit = parseEditArgs(args);
   if (!edit) return null;
-  const counts = edit.patch
-    ? previewPatchLines(edit.patch, 0)
-    : edit.content !== undefined
-      ? previewContentLines(edit.content, 0)
-      : previewDiffLines(edit.oldString, edit.newString, 0);
+  const counts = previewEditLines(edit, 0);
   return { additions: counts.addCount, deletions: counts.delCount };
 }
+
+/** Shared per-message line-count cache across session switches: WeakMap keys
+ *  never retain evicted messages, so switching tabs reuses parsed edit args. */
+const sharedEditLineCache = new WeakMap<Message, EditLineStat | null>();
 
 /**
  * Per-file line stats derived from the session transcript itself, keyed by
@@ -400,14 +270,6 @@ export function countEditLines(args: unknown): EditLineStat | null {
  * Repeated edits of one path accumulate — the session's total churn, not the
  * last call's.
  */
-export function deriveEditLineStats(messages: Message[]): Map<string, EditLineStat> {
-  return createEditLineStatsBuilder()(messages);
-}
-
-/** Shared per-message line-count cache across session switches: WeakMap keys
- *  never retain evicted messages, so switching tabs reuses parsed edit args. */
-const sharedEditLineCache = new WeakMap<Message, EditLineStat | null>();
-
 export function createEditLineStatsBuilder() {
   const cache = sharedEditLineCache;
   let previous: Message[] = [];

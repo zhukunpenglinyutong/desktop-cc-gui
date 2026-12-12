@@ -4,7 +4,7 @@ import type { Message, PlanReviewDecision } from "@/lib/ipc";
 import { useChatStore } from "../store";
 import { centerColumnClass } from "../chat-column";
 import { useScopedSession, useScopedSessionKey } from "../split/session-scope";
-import { isPlanActionable } from "../store/plan-review";
+import { isPlanActionable, isPlanReviewPending } from "../store/plan-review";
 import { memoizeMessageHistory } from "./memoize-message-history";
 import {
   CopyPlanButton,
@@ -29,17 +29,7 @@ export function usePendingPlanReview() {
   const key = useScopedSessionKey();
   const pendingPlan = useMemo(() => memoizeMessageHistory<Message | null, string | null>((messages, resume) => {
     for (let i = messages.length - 1; i >= 0; i--) {
-      const record = messages[i].planReview;
-      if (!record) continue;
-      if (record.status === "awaiting_review" || record.status === "submitting") {
-        return messages[i];
-      }
-      if (
-        record.status === "deferred" &&
-        resume === `${record.planId}:${record.revision}`
-      ) {
-        return messages[i];
-      }
+      if (isPlanReviewPending(messages[i].planReview, resume)) return messages[i];
     }
     return null;
   }), []);

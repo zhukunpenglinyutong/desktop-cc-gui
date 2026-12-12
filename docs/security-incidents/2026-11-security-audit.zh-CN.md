@@ -125,7 +125,7 @@
   - run id 属主用前缀匹配。
   - 本地插件和市场插件重名时会收到「更新」。
   - 自动模式预先批准 WebFetch/WebSearch；授权目录在所有工作区之间共享。
-  - `vite.config.ts` 残留「TEMP DEBUG」的 `/__dbg` 信标。
+  - 已于 2026-12-11 移除 `vite.config.ts` 的临时 `/__dbg` 输入框调试入口。最后一个调用方已在 `4f4e8fa85` 删除，开发服务器不再通过该入口将请求地址写入临时文件。
   - NSIS 以 currentUser 模式安装。
   - CI：`minimumReleaseAgeExclude` 范围过宽，口令和私钥落盘，工具链没有固定，手动构建的产物没有签名。
 

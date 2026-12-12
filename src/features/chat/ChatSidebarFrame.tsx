@@ -9,6 +9,7 @@ import {
 } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { cx } from "@/utils/cx";
 import { sessionKey, type ActiveSession } from "./store";
+import { ChatActiveMonitor } from "./ChatActiveMonitor";
 
 /** Left edge: the session sidebar, its full-height resize strip, and the
  * mobile drawer backdrop. Below the md breakpoint the sidebar floats over
@@ -86,6 +87,7 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
   const { t } = useTranslation();
   const navigate = useNavigate();
   const handleOpenSettings = useCallback(() => navigate("/settings"), [navigate]);
+  const activeThreadId = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : undefined;
   return (
     <>
       <AiChatSidebar
@@ -103,9 +105,8 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
         )}
         repos={repos}
         sections={sections}
-        activeThreadId={
-          active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : undefined
-        }
+        activeThreadId={activeThreadId}
+        workspaceMonitor={<ChatActiveMonitor activeThreadId={activeThreadId} onThreadSelect={onThreadSelect} />}
         onThreadSelect={onThreadSelect}
         onThreadAction={onThreadAction}
         onCopyThreadId={onCopyThreadId}

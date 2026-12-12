@@ -6,10 +6,11 @@ import { ipc, type Message } from "@/lib/ipc";
 import * as notifications from "@/lib/notifications";
 import { QuestionDock } from "./components/QuestionDock";
 import { QuestionCard, QuestionRecord } from "./components/QuestionCard";
+import { SessionScope } from "./split/session-scope";
 import { useChatStore } from "./store";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, runRouting } from "./store/stream";
 import { ASK_OTHER_OPTION, askLoops } from "./store/ask-loop";
 
 vi.mock("@/lib/ipc", () => ({
@@ -463,6 +464,102 @@ describe("QuestionCard free-form Other", () => {
     expect(container.textContent).toContain(QUESTION_TEXT);
   });
 
+  it.each(["session", "turn", "row"])("does not carry an unsubmitted choice into another %s", async (change) => {
+    act(() => root.render(<QuestionDock />));
+    act(() => buttonByText("A")!.click());
+    expect(buttonByText("提交")!.disabled).toBe(false);
+
+    // Each switch changes just one part of the identity. Both cards have
+    // identical prompts, options and, where possible, request IDs.
+    const next = cardMessage();
+    const active = { ...useChatStore.getState().active! };
+    if (change === "session") active.sessionId = "s-2";
+    if (change === "turn") next.question.runId = "run-10";
+    if (change === "row") {
+      next.seq++;
+      next.question.requestId = "req-10";
+    }
+    const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    act(() => useChatStore.setState((s) => ({
+      active, bySession: { ...s.bySession, [key]: { ...EMPTY_SESSION, messages: [next] } },
+    })));
+    expect(buttonByText("A")!.getAttribute("aria-checked")).toBe("false");
+    expect(buttonByText("提交")!.disabled).toBe(true);
+    act(() => buttonByText("B")!.click());
+    await act(async () => buttonByText("提交")!.click());
+    expect(ipc.answerQuestion).toHaveBeenCalledExactlyOnceWith(
+      next.question.runId, next.question.requestId, { [QUESTION_TEXT]: "B" },
+    );
+    expect(useChatStore.getState().bySession[key].messages[0].question?.status).toBe("answered");
+    if (change === "session") expect(cardRows()[0].question?.status).toBe("pending");
+  });
+
+  it("keeps free text across focus changes and history renumbering only in the owning pane", () => {
+    const owner = useChatStore.getState().active!;
+    const other = { ...owner, sessionId: "s-2" };
+    const dock = (session: typeof owner) => <SessionScope session={session}><QuestionDock /></SessionScope>;
+    act(() => root.render(dock(owner)));
+    const input = container.querySelector("input")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "自定义答案🙂");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const moved = { ...cardMessage(), seq: 42, actionSeq: 7 };
+    act(() => useChatStore.setState({
+      active: other,
+      bySession: {
+        [KEY]: { ...EMPTY_SESSION, messages: [moved] },
+        "claude/s-2": { ...EMPTY_SESSION, messages: [cardMessage()] },
+      },
+    }));
+    expect(container.querySelector("input")!.value).toBe("自定义答案🙂");
+    act(() => root.render(dock(other)));
+    expect(container.querySelector("input")!.value).toBe("");
+    expect(ipc.answerQuestion).not.toHaveBeenCalled();
+  });
+
+  it("preserves selected labels when the OMP ask bridge refreshes a request ID in place", () => {
+    const active = { engine: "omp", sessionId: "survey", workspacePath: "/tmp/ws" };
+    const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    const runId = "survey-run";
+    const frame = (id: string) => ({
+      ...selectFrame(id, MULTI_TITLE), engine: active.engine, sessionId: active.sessionId, runId,
+    });
+    try {
+      useChatStore.setState({ active, bySession: { [key]: { ...EMPTY_SESSION, messages: [askToolRow()] } } });
+      handleEngineEvents([frame("first")], deps());
+      act(() => root.render(<QuestionDock />));
+      act(() => buttonByText("前端体验")!.click());
+      act(() => handleEngineEvents([frame("refreshed")], deps()));
+      expect(useChatStore.getState().bySession[key].messages.at(-1)?.question?.requestId).toBe("refreshed");
+      expect(buttonByText("前端体验")!.getAttribute("aria-checked")).toBe("true");
+      expect(buttonByText("提交")!.disabled).toBe(false);
+    } finally {
+      askLoops.delete(key);
+      runRouting.delete(runId);
+    }
+  });
+
+  it("does not borrow a previous turn's in-flight approval state for a reused request ID", async () => {
+    const pending = Promise.withResolvers<void>();
+    vi.mocked(ipc.answerQuestion).mockReturnValueOnce(pending.promise);
+    const show = (runId: string) => {
+      const approval = cardMessage();
+      approval.question.runId = runId;
+      approval.question.permission = { toolName: "Edit", input: {} };
+      useChatStore.setState({ bySession: { [KEY]: { ...EMPTY_SESSION, messages: [approval] } } });
+    };
+    show("old");
+    act(() => root.render(<QuestionDock />));
+    act(() => buttonByText("拒绝")!.click());
+    expect(buttonByText("拒绝")!.disabled).toBe(true);
+    act(() => show("current"));
+    expect(buttonByText("拒绝")!.disabled).toBe(false);
+    await act(async () => pending.resolve());
+    expect(ipc.answerQuestion).toHaveBeenCalledExactlyOnceWith("old", "req-9", null);
+    expect(cardRows()[0].question?.status).toBe("pending");
+  });
+
   it("a single-select question offers the free-form input; a multi-select one does not", () => {
     act(() => root.render(<QuestionCard message={cardMessage() as never} />));
     expect(container.querySelector("input")).toBeTruthy();
@@ -540,6 +637,24 @@ describe("QuestionCard free-form Other", () => {
     act(() => root.render(<QuestionCard message={message as never} />));
     expect(container.querySelector("input")).toBeNull();
     expect(buttonByText("A")).toBeTruthy();
+  });
+
+  it("keeps identically worded fields distinct and omits a blank optional field", async () => {
+    const message = cardMessage();
+    const city = { ...message.question.questions[0], required: true };
+    message.question.questions = [
+      { ...city, answerKey: "start", header: "出发地" },
+      { ...city, answerKey: "end", header: "目的地" },
+      { ...city, answerKey: "note", header: "备注", required: false },
+    ];
+    act(() => root.render(<QuestionCard message={message} />));
+    await act(async () => buttonByText("A")!.click());
+    expect(container.textContent).toContain("目的地");
+    expect(buttonByText("提交")!.disabled).toBe(true);
+    await act(async () => buttonByText("B")!.click());
+    expect(buttonByText("提交")!.disabled).toBe(false);
+    await act(async () => buttonByText("提交")!.click());
+    expect(ipc.answerQuestion).toHaveBeenCalledWith("run-9", "req-9", { start: "A", end: "B" });
   });
 
   it("an option pick replaces the typed answer (single select)", async () => {

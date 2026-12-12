@@ -1,28 +1,147 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { StreamReveal, REVEAL_MAX_LAG_MS, visibleLineWindow, visiblePrefix, visibleWindow, type RevealClock } from "../src/features/chat/components/stream-reveal.ts";
-function clock() {
-  let now = 0, id = 0;
-  const frames = new Map<number, () => void>();
-  const timers = new Map<number, { time: number; callback: () => void }>();
-  const api: RevealClock = {
-    now: () => now,
-    frame: cb => { frames.set(++id, cb); return id; },
-    cancelFrame: id => { frames.delete(id); },
-    timeout: (callback, ms) => { timers.set(++id, {time:now+ms,callback}); return id as unknown as ReturnType<typeof setTimeout>; },
-    clearTimeout: id => { timers.delete(id as unknown as number); },
-  };
-  return {api, pending: () => frames.size + timers.size, advance(ms: number, raf = true) {
-    now += ms;
-    if (raf) { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(cb=>cb()); }
-    for (const [id, timer] of [...timers]) if (timer.time <= now) { timers.delete(id); timer.callback(); }
-  }};
+import { StreamReveal, REVEAL_MAX_LAG_MS, createVisiblePrefixReader } from "../src/features/chat/components/stream-reveal.ts";
+import { clock } from "./helpers/reveal-clock.ts";
+import * as fc from "fast-check";
+
+// Check every prefix on the first frame at or after its own deadline.
+// Count UTF-16 units in the rendered input, before grapheme-safe slicing.
+function replay(batches: [number, number][], frameMs: number, initial = "") {
+  const c = clock(), reveal = new StreamReveal(false, c.api);
+  let text = initial, visible = initial.length, i = 0;
+  if (initial) reveal.update(initial, true);
+  const pending: { end: number; at: number }[] = [];
+  let misses = 0, maxLag = 0;
+  for (let frame = 0; frame * frameMs <= batches.at(-1)![0] + 500; frame++) {
+    const now = frame * frameMs;
+    while (i < batches.length && batches[i][0] <= now) {
+      const [at, length] = batches[i++];
+      c.advance(at - c.api.now(), false);
+      text += "汉".repeat(length);
+      reveal.update(text, true);
+      pending.push({ end: text.length, at });
+    }
+    c.advance(now - c.api.now());
+    const next = reveal.read(0, text.length);
+    assert.ok(visible <= next && next <= text.length);
+    visible = next;
+    while (pending.length && pending[0].end <= visible) {
+      const { at } = pending.shift()!;
+      maxLag = Math.max(maxLag, now - at);
+      if ((frame - 1) * frameMs >= at + REVEAL_MAX_LAG_MS) misses++;
+    }
+  }
+  assert.equal(visible, text.length);
+  assert.equal(c.pending(), 0);
+  return { misses, maxLag };
 }
+
+test("a small follow-up must not postpone a larger batch past 240ms", t => {
+  const sizes = [1, 5, 10, 50, 100, 200];
+  const late: number[][] = [];
+  for (const first of sizes) for (const second of sizes) for (let gap = 16; gap < 240; gap += 16) {
+    const c = clock(), reveal = new StreamReveal(false, c.api);
+    const prefix = "序" + "汉".repeat(first);
+    reveal.update("序", true);
+    reveal.update(prefix, true);
+    for (let elapsed = 16; elapsed <= 240; elapsed += 16) {
+      c.advance(16);
+      if (elapsed === gap) reveal.update(prefix + "字".repeat(second), true);
+    }
+    if (reveal.read(0, prefix.length) < prefix.length) late.push([first, gap, second]);
+    reveal.cancel();
+  }
+  t.diagnostic(`late pairs: ${late.length}/504`);
+  assert.equal(late.length, 0, JSON.stringify(late.slice(0, 3)));
+});
+
+test("each OMP batch reaches the cursor by its own deadline", t => {
+  const { batches } = JSON.parse(readFileSync(new URL("./fixtures/omp-arrival-cadence.json", import.meta.url), "utf8"));
+  for (const hz of [60, 120]) {
+    const { misses, maxLag } = replay(batches, 1000 / hz);
+    t.diagnostic(`${hz}Hz: late batches ${misses}/${batches.length}, longest wait ${maxLag.toFixed(2)}ms`);
+    assert.equal(misses, 0);
+  }
+});
+
+test("dense streams reach the cursor within 64ms at steady state, including sub-frame arrivals", () => {
+  for (const [interval, frameMs, units] of [[32, 8, 64], [32, 16, 64], [8, 8, 16]]) {
+    const c = clock(), reveal = new StreamReveal(false, c.api);
+    let text = "开头", previous = text.length;
+    reveal.update(text, true);
+    const ends: number[] = [];
+    for (let i = 0; i < 40; i++) {
+      text += "字".repeat(units);
+      ends.push(text.length);
+      reveal.update(text, true);
+      for (let j = 0; j < interval; j += frameMs) {
+        c.advance(frameMs);
+        const visible = reveal.read(0, text.length);
+        assert.ok(visible >= previous && visible - previous < 2 * units * frameMs / interval);
+        previous = visible;
+      }
+      const due = i + 1 - 64 / interval;
+      if (i >= 5 && due >= 0) assert.ok(previous >= ends[due], `packet ${due} still pending at 64ms`);
+    }
+    c.advance(64);
+    assert.equal(reveal.read(0, text.length), text.length);
+    assert.equal(c.pending(), 0);
+  }
+});
+
+test("a short follow-up or a sudden large packet cannot dump the previous backlog", () => {
+  const sequences = [[100, 1], [1, 100, 1], [10, 10, 10, 100], [10, 10, 10, 100, 1], [10, 10, 10, 200, 1]];
+  for (const sizes of sequences) for (const burstFrameMs of [16, 8]) {
+    const c = clock(), reveal = new StreamReveal(true, c.api);
+    let text = "", previous = 0;
+    for (const size of sizes) {
+      text += "汉".repeat(size);
+      reveal.update(text, true);
+      c.advance(text.length >= 100 ? burstFrameMs : 16);
+      const visible = reveal.read(0, text.length);
+      assert.ok(visible - previous <= 20, `jumped ${visible - previous} after ${sizes} at ${burstFrameMs}ms`);
+      previous = visible;
+    }
+    for (let i = 0; i < 15; i++) c.advance(16);
+    assert.equal(reveal.read(0, text.length), text.length);
+    assert.equal(c.pending(), 0);
+  }
+});
+
+test("arbitrary append schedules respect all earlier deadlines", () => {
+  const batch = fc.tuple(fc.integer({ min: 0, max: 250 }), fc.integer({ min: 1, max: 650 }));
+  fc.assert(fc.property(
+    fc.array(batch, { minLength: 2, maxLength: 25 }), fc.integer({ min: 7, max: 45 }),
+    (chunks, frameMs) => {
+      let at = 0;
+      const batches = chunks.map(([gap, size]): [number, number] => [at += gap, size]);
+      assert.equal(replay(batches, frameMs, "序").misses, 0);
+    },
+  ), { seed: 240, numRuns: 250 });
+});
+
+test("bounded replacement detection agrees with the full common-prefix rule", () => {
+  // Include odd lengths, both sides of the 24-unit cap, and Markdown reshapes.
+  for (const length of [1, 2, 3, 23, 24, 47, 48, 49, 100_000]) {
+    const original = "汉".repeat(length);
+    for (let shared = 0; shared <= Math.min(length, 25); shared++) {
+      const c = clock(), reveal = new StreamReveal(false, c.api);
+      const next = original.slice(0, shared) + "**" + original.slice(shared);
+      reveal.update(original, true);
+      reveal.update(next, true);
+      const replacement = shared < Math.min(24, length / 2);
+      assert.equal(reveal.read(0, next.length), replacement ? next.length : length);
+      reveal.finish();
+      assert.equal(c.pending(), 0);
+    }
+  }
+});
+
 test("one burst becomes multiple monotonic frames and catches up within 240ms", () => {
   const c=clock(), reveal=new StreamReveal(true,c.api);
   reveal.update("x".repeat(100), true);
-  const sizes=[];
+  const sizes: number[] = [];
   for(let i=0;i<15;i++){c.advance(16); sizes.push(reveal.read(0,100));}
   assert.ok(sizes[0] > 0 && sizes[0] < 20);
   assert.ok(sizes.every((value,i) => i===0 || value>=sizes[i-1]));
@@ -56,6 +175,32 @@ test("history shows instantly; suspended frames catch up via fallback; disposal 
   live.update("stream",true); c.advance(100,false); assert.equal(live.read(0,100),6);
   live.update("stream more",true); live.cancel(); assert.equal(c.pending(),0);
 });
+
+test("mounting an empty live surface animates its first nonempty batch", () => {
+  const c = clock(), reveal = new StreamReveal(false, c.api);
+  reveal.update("", true);
+  reveal.update("汉".repeat(100), true);
+  c.advance(16);
+  assert.ok(reveal.read(0, 100) > 0 && reveal.read(0, 100) < 20);
+  reveal.finish();
+  assert.equal(reveal.read(0, 100), 100);
+  assert.equal(c.pending(), 0);
+});
+
+test("a pause only counts towards text already received before cancellation", () => {
+  const c = clock(), reveal = new StreamReveal(true, c.api);
+  reveal.update("汉".repeat(100), true);
+  c.advance(32);
+  reveal.cancel();
+  c.advance(500);
+  reveal.update("汉".repeat(200), true);
+  c.advance(16);
+  const shown = reveal.read(0, 200);
+  assert.ok(shown >= 100 && shown < 120, `resumed at ${shown}`);
+  c.advance(240);
+  assert.equal(reveal.read(0, 200), 200);
+  assert.equal(c.pending(), 0);
+});
 test("completed text runs are not notified on subsequent reveal frames", () => {
   const c=clock(), reveal=new StreamReveal(true,c.api); let first=0,last=0;
   reveal.subscribe(0,10,()=>first++); const off=reveal.subscribe(10,90,()=>last++);
@@ -67,11 +212,12 @@ test("completed text runs are not notified on subsequent reveal frames", () => {
 });
 test("no intermediate prefix splits CJK, emoji, flags or combining characters", () => {
   for(const text of ["你好世界","A🙂B","👩‍💻完成","🇨🇳🇸🇬","e\u0301clair"]){
+    const prefix = createVisiblePrefixReader(text);
     const boundaries=new Set([0,...[...new Intl.Segmenter(undefined,{granularity:'grapheme'}).segment(text)].map(s=>s.index+s.segment.length)]);
     for(let n=0;n<=text.length;n++){
-      const part=visiblePrefix(text,n);assert.ok(boundaries.has(part.length));assert.ok(text.startsWith(part));assert.ok(part.length<=n);
+      const part=prefix(n);assert.ok(boundaries.has(part.length));assert.ok(text.startsWith(part));assert.ok(part.length<=n);
     }
-    assert.equal(visiblePrefix(text,text.length),text);
+    assert.equal(prefix(text.length),text);
   }
 });
 
@@ -84,14 +230,14 @@ test("continuous arrivals cannot postpone the stalled-frame watchdog forever", (
   assert.equal(c.pending(),0);
 });
 
-test("thinking window follows revealed text and preserves grapheme boundaries", () => {
-  const text="x".repeat(2100)+"👩‍💻"+"y".repeat(2100);
-  assert.equal(visibleWindow(text,100,2000),"x".repeat(100));
-  assert.equal(visibleWindow(text,3000,2000).length,2000);
-  const count=2100+2+2000;
-  const window=visibleWindow(text,count,2000);
-  assert.ok(window.startsWith("👩‍💻"));
-  assert.equal(visibleWindow(text,text.length,2000),"y".repeat(2000));
+test("a long thinking line keeps its beginning and reveals whole emoji", () => {
+  const head = "x".repeat(2100);
+  const text = head + "👩‍💻" + "y".repeat(2100);
+  const prefix = createVisiblePrefixReader(text);
+  assert.equal(prefix(100), head.slice(0, 100));
+  assert.equal(prefix(head.length + 2), head);
+  assert.equal(prefix(3000), text.slice(0, 3000));
+  assert.equal(prefix(text.length), text);
 });
 
 test("virtualized remount shows received text immediately and smooths only new arrivals", () => {
@@ -187,21 +333,12 @@ test("markdown reshaping the rendered text does not dump the unrevealed backlog"
   c.advance(1000);
   assert.equal(reveal.read(0,head.length),head.length);
 });
-test("thinking window drops whole rows from the revealed cursor, not from the received tail", () => {
-  const text="1234567890\n".repeat(300);
-  const end=2000,limit=1000;
-  const windowed=visibleLineWindow(text,end,limit);
-  assert.equal(windowed.truncated,true);
-  // Cut lands on the row boundary after the limit, so the window is a pure
-  // suffix of what has been revealed and never exceeds the limit.
-  assert.equal(windowed.text,text.slice(1001,end));
-  assert.ok(windowed.text.length<=limit);
-  // A burst still being drained cannot push content out before it was shown.
-  const early=visibleLineWindow(text,600,limit);
-  assert.deepEqual(early,{text:text.slice(0,600),truncated:false});
-  const past=visibleLineWindow(text,text.length,limit);
-  assert.ok(past.text.length<=limit);
-  assert.ok(past.text.startsWith("1234567890\n"));
+test("advancing the thinking cursor keeps every revealed line, including the first", () => {
+  const text = "第一行\n" + "1234567890\n".repeat(300);
+  const prefix = createVisiblePrefixReader(text);
+  for (const count of [0, 600, 1999, 2000, 2001, 3000, text.length]) {
+    assert.equal(prefix(count), text.slice(0, count));
+  }
 });
 test("a cancelled drain resumes on the next identical snapshot instead of freezing", () => {
   // Fast Refresh re-running effects (or StrictMode's double effect) cleans up
@@ -223,15 +360,13 @@ test("a cancelled drain resumes on the next identical snapshot instead of freezi
   assert.equal(reveal.read(0,200),200,"cleared by the original deadline");
   assert.equal(c.pending(),0);
 });
-test("reused grapheme reader preserves exact boundaries while the cursor moves both ways", async () => {
-  const { createVisibleTextReader } = await import("../src/features/chat/components/stream-reveal.ts");
+test("reused grapheme reader preserves exact boundaries while the cursor moves both ways", () => {
   const text = "A👩‍💻e\u0301🇨🇳你好".repeat(30);
   const boundaries = [0, ...Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), s => s.index + s.segment.length)];
-  const reader = createVisibleTextReader(text);
-  for (const count of [...Array.from({ length: text.length + 1 }, (_, i) => i)].reverse()) {
+  const prefix = createVisiblePrefixReader(text);
+  const offsets = Array.from({ length: text.length + 1 }, (_, i) => i);
+  for (const count of [...offsets, ...offsets.reverse()]) {
     const end = boundaries.filter(n => n <= count).at(-1)!;
-    const start = boundaries.filter(n => n <= Math.max(0, end - 20)).at(-1)!;
-    assert.equal(reader.prefix(count), text.slice(0, end));
-    assert.equal(reader.window(count, 20), text.slice(start, end));
+    assert.equal(prefix(count), text.slice(0, end));
   }
 });

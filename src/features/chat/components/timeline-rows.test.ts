@@ -1,7 +1,84 @@
+import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { zh } from "@/i18n/zh";
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
-import { buildRows, collectToolKeys, rowKey } from "./timeline-rows";
+import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
+import { buildRows, collectToolKeys, createTimelineRowsBuilder, rowKey } from "./timeline-rows";
+
+describe("incremental timeline rows", () => {
+  const prompt: Message = { seq: 1, role: "user", text: "继续", ts: null };
+  const answer: Message = { seq: 2, role: "assistant", text: "回答", ts: null };
+  const tool: Message = { seq: 3, role: "tool", text: "Read", ts: null };
+
+  it.each([true, false])("preserves the unchanged process after a thinking update (first = %s)", thinkingFirst => {
+    const build = createTimelineRowsBuilder();
+    const thinking = { ...tool, seq: thinkingFirst ? 4 : 5, role: "thinking", text: "思考" };
+    const reply = { ...answer, seq: thinkingFirst ? 5 : 4 };
+    const pair = (thought: Message, text: Message) =>
+      thinkingFirst ? [tool, thought, text] : [tool, text, thought];
+    build(pair(thinking, reply));
+    const finalThought = { ...thinking, text: "思考完毕" };
+    const settled = build(pair(finalThought, reply));
+    const next = build(pair(finalThought, { ...reply, text: "回答中" }));
+    const index = thinkingFirst ? 0 : 2;
+    expect(next.layout).toBe(settled.layout);
+    expect(next.rows[index]).toBe(settled.rows[index]);
+  });
+
+  it("matches a fresh fold when either live channel grows or both change in one flush", () => {
+    const entry = fc.record({
+      role: fc.constantFrom("user", "assistant", "tool", "thinking", "grant", AGENT_STATUS_ROLE, COMPACT_SUMMARY_ROLE),
+      text: fc.constantFrom("继续", "回答🙂", "·", "/compact", zh.chat.autoCompactResume, ""),
+    });
+    fc.assert(fc.property(
+      fc.array(entry, { maxLength: 24 }), fc.boolean(), fc.constantFrom("正文", "思考", "两者"),
+      (history, thinkingFirst, channel) => {
+        const prefix = history.map((m, i) => ({ ...m, seq: i + 1, ts: null }));
+        const roles = thinkingFirst ? ["thinking", "assistant"] : ["assistant", "thinking"];
+        const live = roles.map((role, i) => ({
+          role, seq: prefix.length + i + 1, text: "开始", ts: null, live: true,
+        }));
+        const build = createTimelineRowsBuilder();
+        const original = [...prefix, ...live];
+        const initial = build(original);
+        const updated = [...prefix, ...live.map(m => {
+          if (channel === "正文" && m.role === "thinking" || channel === "思考" && m.role === "assistant") return m;
+          return { ...m, text: m.text + "中文🙂" };
+        })];
+        const next = build(updated);
+        expect(next.layout).toBe(initial.layout);
+        expect(next.rows).toEqual(buildRows(updated));
+        const settled = updated.map(m => "live" in m ? { ...m, live: false } : m);
+        expect(build(settled).rows).toEqual(buildRows(settled));
+        expect(initial.rows).toEqual(buildRows(original));
+        expect(next.rows).toEqual(buildRows(updated));
+      },
+    ), { seed: 20261211, numRuns: 200 });
+  });
+
+  it("rebuilds across placeholder transitions, middle edits, metadata changes and pagination", () => {
+    const build = createTimelineRowsBuilder();
+    const hidden = { ...answer, seq: 4, text: "·" };
+    const visible = { ...hidden, text: "🙂" };
+    const changed = { ...answer, text: "改过的内容" };
+    const model = { ...visible, model: "new-model", effort: "high" };
+    let previous = build([prompt, answer, tool, hidden]);
+    for (const messages of [
+      [prompt, answer, tool, visible],
+      [prompt, changed, tool, visible],
+      [prompt, changed, tool, model],
+      [{ ...prompt, seq: 0 }, prompt, changed, tool, model],
+      [prompt, answer, tool, visible],
+      [prompt, answer, tool, hidden],
+      [],
+    ]) {
+      const next = build(messages);
+      expect(next.layout).not.toBe(previous.layout);
+      expect(next.rows).toEqual(buildRows(messages));
+      previous = next;
+    }
+  });
+});
 
 describe("buildRows hidden agent status deliveries", () => {
   const delivery: Message = {
@@ -108,5 +185,28 @@ describe("buildRows hidden agent status deliveries", () => {
     expect(rows[0]).toMatchObject({ kind: "process", firstSeq: 1 });
     expect(rows[1]).toEqual({ kind: "curtain", seq: 3 });
     expect(rows[2]).toMatchObject({ kind: "process", firstSeq: 4 });
+  });
+
+  it("turns a reloaded compaction summary into the finished curtain line", () => {
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "读一下那个文件", ts: null },
+      {
+        seq: 2,
+        role: COMPACT_SUMMARY_ROLE,
+        text: "This session is being continued from a previous conversation that ran out of context.",
+        ts: null,
+      },
+      { seq: 3, role: "assistant", text: "继续之前的任务。", ts: null },
+    ];
+
+    const rows = buildRows(messages);
+
+    expect(rows).toHaveLength(3);
+    // `done` picks the past-tense label: the compaction already finished.
+    expect(rows[1]).toEqual({ kind: "curtain", seq: 2, done: true });
+    // A curtain is a turn boundary like the user row it replaces: the reply
+    // after the summary starts a fresh turn and keeps its footer slot.
+    expect(rows[2]).toEqual({ kind: "msg", message: messages[2], turnFinal: true });
+    expect(rowKey(rows[1])).toBe("curtain-2");
   });
 });

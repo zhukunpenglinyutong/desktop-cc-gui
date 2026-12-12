@@ -12,17 +12,16 @@ import {
   EMPTY_SESSION,
   applyStreamParts,
   drainPending,
-  moveRetryingFlag,
-  moveStreamingFlag,
+  moveSessionFlag,
   patchSession,
-  resolveSessionModel,
+  resolveLaunchModel,
   resolveSessionEffort,
   resolveSessionProvider,
   routeRun,
   rememberSettledRun,
   runRouting,
-  setRetryingFlag,
-  setStreamingFlag,
+  settledRuns,
+  setSessionFlag,
   settleLiveRows,
   untrackRun,
 } from "./stream";
@@ -50,7 +49,7 @@ import {
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
 import { computerUseRefusalKey } from "../computer-use";
 import type { SendOptions } from "./types";
-import { patchPlanReview } from "./plan-review";
+import { movePendingPlanReviews, patchPlanReview, planReviewsIn, updatePendingPlanReviews } from "./plan-review";
 import { effectivePermission } from "./permissions";
 import {
   buildBotBlock,
@@ -248,12 +247,14 @@ export function createMessagingActions(
       return;
     }
     // Resolve BEFORE the optimistic rows land: the patch below writes
-    // activeModel, and a resolver reading it afterwards would see its own
-    // write instead of the session's history.
+    // requestedModel, and a resolver reading it afterwards would see its own
+    // write instead of the session's own record.
     // The session's own model, not the engine default: continuing a
-    // conversation keeps running the model that conversation uses.
+    // conversation keeps running the model that conversation uses. Only the
+    // request side is read here — what the engine reported running is response
+    // evidence and must never become the next `--model` (#1554).
     const model =
-      resolveSessionModel(tab, get().bySession[key], get().models[engine]) ||
+      resolveLaunchModel(tab, get().bySession[key], get().models[engine]) ||
       null;
     // Remember what this session runs, spelled as the picker spells it: the
     // engine's own transcript keeps only the bare model name, so this record
@@ -309,7 +310,7 @@ export function createMessagingActions(
     // Optimistic user message, right away: the hooks below can take up to
     // their timeout, and the turn must be visible (and stoppable) meanwhile.
     set((s) => ({
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, true),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, true),
     }));
     appendCommittedRows(
       set,
@@ -328,6 +329,8 @@ export function createMessagingActions(
         interrupted: false,
         turnStartedAt: Date.now(),
         activeModel: model,
+        // The launch record: this is what the next send starts from.
+        requestedModel: model,
         activeEffort: effort,
         activeProvider: provider,
         // 电脑操控 is per-send opt-in (never sticky: a later ordinary
@@ -461,16 +464,28 @@ export function createMessagingActions(
       options?.onStarted?.({ runId: result.runId, sessionId: result.sessionId ?? null });
       // A whole turn can finish while invoke is still pending. Its session
       // event has then moved the state and done has removed the routing entry.
-      const knownKey = runRouting.get(result.runId) ?? Object.keys(get().bySession).find(
+      const terminal = settledRuns.get(result.runId);
+      const knownKey = runRouting.get(result.runId) ?? terminal?.evictedKey ?? Object.keys(get().bySession).find(
         (candidate) => get().bySession[candidate]?.settledRunIds?.includes(result.runId),
       );
-      const settled = knownKey && get().bySession[knownKey]?.settledRunIds?.includes(result.runId);
+      const settled = !!terminal || (knownKey && get().bySession[knownKey]?.settledRunIds?.includes(result.runId));
+      // A closed first turn can settle and be evicted before invoke returns.
+      // Its pending key is reusable. Retarget the old follow-up route, but
+      // never move a replacement tab, its draft or its running turn.
+      const evictedPending = terminal?.evictedKey === key && !tab.sessionId;
+      if (evictedPending && result.sessionId) {
+        terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
+      }
+      if (terminal && pendingSends.get(key) !== pendingSend) return;
+      if (evictedPending && get().openTabs.some(t =>
+        sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
+      ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return;
       // A turn that settled while invoke was pending still needs the adoption
       // when its session announcement never arrived (an older backend, or a
       // done that carried the id silently): without it the tab stays pending
       // forever and no one clears its streaming flag. If onSession already
       // migrated the state, bySession[key] is gone and this stays a no-op.
-      const stillPending = get().bySession[key] !== undefined;
+      const stillPending = evictedPending || (get().bySession[key] !== undefined && (!knownKey || knownKey === key));
       if (result.sessionId && !tab.sessionId
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
         // Preassigned native id (grok): adopt immediately.
@@ -496,7 +511,7 @@ export function createMessagingActions(
             .rememberSessionProvider?.(engine, result.sessionId, provider)
             ?.catch(() => {});
         }
-        void reapOrphanedRuns(set, routeRun(result.runId, newKey));
+        if (!settled) void reapOrphanedRuns(set, routeRun(result.runId, newKey));
         // Whether this set is the one that hands the active tab its native
         // id: when the session event beat this response, onSession already
         // adopted it and announced the activation.
@@ -554,15 +569,16 @@ export function createMessagingActions(
           // pull a picture pasted since into the next new chat (same key)
           // over to this session.
           const attachments =
-            s.bySession[key] !== undefined ? moveComposerState(s, key, newKey) : {};
+            evictedPending || s.bySession[key] !== undefined ? moveComposerState(s, key, newKey) : {};
           return {
             bySession,
             openTabs,
             active,
             drafts,
             ...attachments,
-            streamingByKey: moveStreamingFlag(s.streamingByKey, key, newKey),
-            retryingByKey: moveRetryingFlag(s.retryingByKey, key, newKey),
+            pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, key, newKey),
+            streamingByKey: moveSessionFlag(s.streamingByKey, key, newKey),
+            retryingByKey: moveSessionFlag(s.retryingByKey, key, newKey),
           };
         });
         persistTabs(get().openTabs, get().active);
@@ -640,6 +656,9 @@ export function createMessagingActions(
     } catch (error) {
       finishRunLifecycle(hookRunId, "failed", String(error));
       settleLaunch();
+      // An authoritative terminal event already completed this turn. Its
+      // late transport error must not fail another turn using the same key.
+      if (settledRuns.has(requestedRunId)) return;
       const failedKey = runRouting.get(requestedRunId) ?? key;
       runRouting.delete(requestedRunId);
       untrackRun(requestedRunId);
@@ -648,7 +667,7 @@ export function createMessagingActions(
         void ipc.computerUseSetActive?.(false)?.catch(() => {});
       }
       set((s) => ({
-        streamingByKey: setStreamingFlag(s.streamingByKey, failedKey, false),
+        streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false),
       }));
       patchSession(set, failedKey, {
         error: String(error),
@@ -738,8 +757,8 @@ export function createMessagingActions(
             retry: null,
           },
         },
-        streamingByKey: setStreamingFlag(s.streamingByKey, key, false),
-        retryingByKey: setRetryingFlag(s.retryingByKey, key, false),
+        streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+        retryingByKey: setSessionFlag(s.retryingByKey, key, false),
       };
     });
   }
@@ -843,7 +862,7 @@ export function createMessagingActions(
     },
 
     respondToGrant: async (key, seq, accept) => {
-      const message = get().bySession[key]?.messages.find((m) => m.seq === seq);
+      const message = get().bySession[key]?.messages.find((m) => m.grant && (m.actionSeq ?? m.seq) === seq);
       if (!message || message.role !== "grant" || message.grant?.status !== "pending") {
         return;
       }
@@ -902,11 +921,7 @@ export function createMessagingActions(
         // Applied or conflict, the returned record is the backend's truth:
         // a conflict replaces the card with the current state instead of
         // pretending the submit landed.
-        patchPlanReview(set, key, planId, expectedRevision, () => outcome.review);
-        // A landed decision closes a dock the user reopened from the card.
-        if (get().bySession[key]?.planReviewResume === `${planId}:${expectedRevision}`) {
-          patchSession(set, key, { planReviewResume: null });
-        }
+        patchPlanReview(set, key, planId, expectedRevision, () => outcome.review, true);
         return outcome.outcome === "applied"
           ? { kind: "applied", record: outcome.review }
           : { kind: "conflict", record: outcome.review };
@@ -921,11 +936,18 @@ export function createMessagingActions(
     },
 
     resumePlanReview: (key, resume) => {
-      patchSession(set, key, { planReviewResume: resume });
+      set((s) => {
+        const cur = s.bySession[key];
+        if (!cur || cur.planReviewResume === resume) return {};
+        return {
+          bySession: { ...s.bySession, [key]: { ...cur, planReviewResume: resume } },
+          pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(cur.messages), resume),
+        };
+      });
     },
 
     respondToQuestion: async (key, seq, answers) => {
-      const message = get().bySession[key]?.messages.find((m) => m.seq === seq);
+      const message = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq);
       const question = message?.question;
       if (
         !message ||
@@ -939,7 +961,7 @@ export function createMessagingActions(
         try {
           await ipc.answerQuestion(question.runId, question.requestId, answers);
         } catch (error) {
-          const current = get().bySession[key]?.messages.find((m) => m.seq === seq)?.question;
+          const current = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq)?.question;
           if (current?.status === "pending") patchSession(set, key, { error: errorText(error) });
         }
         return;
@@ -956,7 +978,7 @@ export function createMessagingActions(
           question.requestId,
           loop ? { [loop.base]: ASK_OTHER_OPTION } : answers,
         );
-        patchQuestionByRequestId(set, key, question.requestId, (cur) => ({
+        patchQuestionByRequestId(set, key, question.runId, question.requestId, (cur) => ({
           ...cur,
           status: answers ? ("answered" as const) : ("dismissed" as const),
           ...(answers ? { answers } : {}),

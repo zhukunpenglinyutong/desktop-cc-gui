@@ -15,6 +15,9 @@ vi.mock("@/lib/ipc", () => ({
     ),
     readFile: vi.fn(async () => ({ kind: "other" })),
     savePastedImage: vi.fn(async () => "/sandbox/pasted.png"),
+    deleteSession: vi.fn(async () => {}),
+    removeWorkspace: vi.fn(async () => {}),
+    listWorkspaces: vi.fn(async () => []),
   },
 }));
 
@@ -34,6 +37,9 @@ function reset() {
   useChatStore.setState({
     composerAttachments: {},
     composerAttachmentMoves: NO_ATTACHMENT_MOVES,
+    workspaces: [],
+    openTabs: [],
+    active: null,
   });
 }
 
@@ -84,6 +90,16 @@ describe("useComposerImages.importImageFiles", () => {
     expect(latest.images).toEqual([]);
     expect(latest.imageError).toBeTruthy();
     expect(vi.mocked(ipc.importAttachments)).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates repeated paths within one import, including thumbnail reads", async () => {
+    await act(async () => {
+      latest.importImageFiles(["/tmp/a.png", "/tmp/a.png", "/tmp/b.png"], true);
+    });
+    // The native importer assigns a new UUID to each copy.
+    expect(ipc.importAttachments).toHaveBeenCalledWith(["/tmp/a.png", "/tmp/b.png"]);
+    expect(latest.images).toEqual(["/sandbox/a.png", "/sandbox/b.png"]);
+    expect(vi.mocked(ipc.readFile).mock.calls.map(([path]) => path)).toEqual(latest.images);
   });
 
   it("surfaces an import failure instead of attaching", async () => {
@@ -246,6 +262,44 @@ describe("useComposerImages.pasteImages", () => {
 
     expect(latest.images).toEqual(["/sandbox/pasted.png"]);
     expect(useChatStore.getState().composerAttachments[NATIVE]).toBeUndefined();
+  });
+
+  it.each(["success", "failure"])("ignores a late paste %s after adoption and deletion", async (outcome) => {
+    const upload = Promise.withResolvers<string>();
+    vi.mocked(ipc.savePastedImage).mockReturnValueOnce(upload.promise);
+    await show(PENDING);
+    await startPaste();
+    await act(async () => {
+      useChatStore.setState((s) => moveComposerState(s, PENDING, NATIVE));
+      await useChatStore.getState().deleteSession("claude", "s-1");
+    });
+    await show(PENDING);
+    await act(async () => {
+      if (outcome === "success") upload.resolve("/sandbox/late.png");
+      else upload.reject(new Error("late"));
+    });
+    expect(useChatStore.getState().composerAttachments).toEqual({});
+    expect(ipc.readFile).not.toHaveBeenCalled();
+  });
+
+  it("invalidates an open picker when its empty workspace is removed, even after key reuse", async () => {
+    const ws = { id: "w", name: "ws", path: "/tmp/ws", lastOpenedAt: null, sortOrder: null, groupId: null };
+    const tab = { engine: "claude", sessionId: null, workspacePath: ws.path };
+    useChatStore.setState({ workspaces: [ws], openTabs: [tab], active: tab });
+    await show(PENDING);
+    const picker = latest.importImageFiles;
+    await act(async () => {
+      await useChatStore.getState().removeWorkspace(ws.id);
+      useChatStore.setState({ workspaces: [ws], openTabs: [tab], active: tab });
+    });
+    await act(async () => {
+      latest.importImageFiles(["/tmp/current.png"], true);
+      picker(["/tmp/old.png"], true);
+      picker(["/tmp/old.png"], false);
+    });
+    expect(ipc.importAttachments).toHaveBeenCalledTimes(1);
+    expect(latest.images).toEqual(["/sandbox/current.png"]);
+    expect(latest.imageError).toBeNull();
   });
 
   it("keeps a paste made with no tab open under the unbound key", async () => {

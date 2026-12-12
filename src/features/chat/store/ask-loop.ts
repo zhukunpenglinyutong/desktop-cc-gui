@@ -179,9 +179,9 @@ export function revertAskSubmit(key: string, seq: number): void {
  * takes one, and taking it retires the round: an editor frame that belongs to
  * anything else (another plugin, a later ask) renders as its own card.
  */
-export function takeAskEditor(key: string): AskLoop | undefined {
+export function takeAskEditor(key: string, runId: string): AskLoop | undefined {
   const loop = askLoops.get(key);
-  if (!loop || loop.phase !== "sent") return undefined;
+  if (loop?.runId !== runId || loop.phase !== "sent") return undefined;
   askLoops.delete(key);
   return loop;
 }

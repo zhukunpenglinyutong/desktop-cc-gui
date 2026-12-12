@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
+import * as clipboard from "@/lib/clipboard";
 import { ProcessDisclosure } from "./ProcessDisclosure";
 import type { ProcessItem } from "./timeline-rows";
 import { StepRow } from "@/components/application/task-list/task-list";
@@ -346,6 +347,38 @@ describe("ProcessDisclosure tool args", () => {
       showAll!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(container.textContent).toContain("__TAIL_MARKER__");
+  });
+
+  it("reuses edit rows without caching another tool's fallback path", async () => {
+    const args = { old_string: "before", new_string: "after" };
+    await render([
+      { type: "tool", text: "Edit", path: "src/first.ts", args },
+      { type: "tool", text: "Edit", path: "src/second.ts", args },
+    ]);
+    await clickButton("展开工具参数");
+    await clickButton("展开工具参数");
+    const headers = container.querySelectorAll("span.truncate[title]");
+    expect(Array.from(headers, el => el.textContent)).toEqual(["src/first.ts", "src/second.ts"]);
+  });
+
+  it("copies the full edit and retains leading empty context when expanding", async () => {
+    const old_string = "\n" + "行\r\n".repeat(400) + "最后一行";
+    const new_string = "🙂\n" + old_string;
+    await render([{ type: "tool", text: "Edit", args: { old_string, new_string } }]);
+    await clickButton("展开工具参数");
+    expect(container.textContent).toContain("+1");
+    expect(container.textContent).not.toContain("-1");
+    expect(container.textContent).not.toContain("最后一行");
+    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+    try {
+      await clickButton(i18n.t("chat.copy"));
+      expect(copy).toHaveBeenCalledExactlyOnceWith(new_string);
+    } finally {
+      copy.mockRestore();
+    }
+    await clickButton(i18n.t("chat.toolPayloadShowAll"));
+    expect(container.textContent).toContain("最后一行");
+    expect(container.textContent).not.toContain("-1");
   });
 
   it("caps oversized diff previews and expands all lines on click", async () => {

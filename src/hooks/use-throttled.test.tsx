@@ -1,7 +1,50 @@
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useCoalescedValue } from "./use-throttled";
+import { useCoalescedValue, useLiveMarkdownText } from "./use-throttled";
+
+it("backs off after a slow Markdown commit even when the next store updates are cheap", () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  vi.useFakeTimers();
+  let now = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  function Body({ text }: { text: string }) {
+    // Child layout work finishes before the parent's measurement.
+    useLayoutEffect(() => {
+      // A fast commit can finish within a single WebView clock tick.
+      if (text !== "abcde") now += text === "ab" ? 25 : 1;
+    }, [text]);
+    return <p>{text}</p>;
+  }
+  function Probe({ source, live }: { source: string; live: boolean }) {
+    return <Body text={useLiveMarkdownText(source, live, true)} />;
+  }
+  function render(source: string, live = true) {
+    act(() => root.render(<Probe source={source} live={live} />));
+    return container.textContent;
+  }
+  try {
+    expect(render("a")).toBe("a");
+    expect(render("ab")).toBe("ab");
+    expect(render("abc")).toBe("ab");
+    expect(render("abcd")).toBe("ab");
+    now += 49;
+    act(() => vi.advanceTimersByTime(49));
+    expect(container.textContent).toBe("ab");
+    now += 1;
+    act(() => vi.advanceTimersByTime(1));
+    expect(container.textContent).toBe("abcd");
+    expect(render("abcde")).toBe("abcde");
+    expect(render("abcdef")).toBe("abcdef");
+    expect(render("abcdefg", false)).toBe("abcdefg");
+  } finally {
+    act(() => root.unmount());
+    clock.mockRestore();
+    vi.useRealTimers();
+  }
+});
 
 const A = [1];
 const B = [2];
