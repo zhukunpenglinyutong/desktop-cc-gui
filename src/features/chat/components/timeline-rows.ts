@@ -179,6 +179,73 @@ export function buildRows(messages: Message[]): TimelineRow[] {
   return rows;
 }
 
+type TimelineSnapshot = { messages: Message[]; rows: TimelineRow[] };
+
+/** A visible assistant takes one row. Thinking can be the last item of a
+ * longer process group. A hidden or regrouped row needs a fresh fold. */
+function updateStreamRow(
+  row: TimelineRow | undefined,
+  before: Message,
+  after: Message,
+): TimelineRow | null {
+  // These fields also feed row keys and the tail indicator's model fallback.
+  if (
+    before.role !== after.role || before.seq !== after.seq ||
+    before.model !== after.model || before.effort !== after.effort
+  ) return null;
+
+  if (after.role === "assistant" && row?.kind === "msg" && row.message === before) {
+    return isPlaceholderMessage(after) ? null : getMsgRow(after, row.turnFinal);
+  }
+  if (after.role === "thinking" && row?.kind === "process" && row.items.at(-1) === getProcessItem(before)) {
+    if (before === after) return row;
+    const items = row.items.slice();
+    items[items.length - 1] = getProcessItem(after);
+    return { ...row, items };
+  }
+  return null;
+}
+
+/** Streaming may update either or both of the last two channels in one flush.
+ * Reuse the layout only when the entire immutable prefix matches. Checking
+ * length, seq or the two endpoints alone would miss edits in the middle. */
+function updateTail(snapshot: TimelineSnapshot, messages: Message[]): TimelineRow[] | null {
+  const { messages: previous, rows } = snapshot;
+  if (messages.length !== previous.length) return null;
+  let first = 0;
+  while (first < messages.length && messages[first] === previous[first]) first++;
+  if (first === messages.length) return rows;
+  if (messages.length - first > 2) return null;
+
+  const replacements: TimelineRow[] = [];
+  for (let i = messages.length - 1; i >= first; i--) {
+    const row = rows[rows.length - 1 - replacements.length];
+    const replacement = updateStreamRow(row, previous[i], messages[i]);
+    if (!replacement) return null;
+    replacements.push(replacement);
+  }
+  const next = rows.slice();
+  replacements.forEach((row, i) => { next[next.length - 1 - i] = row; });
+  return next;
+}
+
+/** One immutable layout per mounted timeline. Structure-only consumers use
+ * layout, rendering and search always get the current rows. Never patch a
+ * previous render's array: React can still be reading it. */
+export function createTimelineRowsBuilder() {
+  let previous: TimelineSnapshot | undefined;
+  let layout: TimelineSnapshot | undefined;
+  return (messages: Message[]) => {
+    const rows = previous && updateTail(previous, messages);
+    if (rows && layout) {
+      previous = { messages, rows };
+    } else {
+      layout = previous = { messages, rows: buildRows(messages) };
+    }
+    return { layout, rows: previous.rows };
+  };
+}
+
 export function rowKey(row: TimelineRow): string | number {
   if (row.kind === "msg") return row.message.seq;
   return row.kind === "curtain" ? `curtain-${row.seq}` : `process-${row.firstSeq}`;

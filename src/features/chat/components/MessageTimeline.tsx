@@ -29,7 +29,7 @@ import { PlanReviewCard } from "./PlanReviewCard";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
 import { ConversationToc } from "./ConversationToc";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
-import { buildRows, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
+import { createTimelineRowsBuilder, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
 import { forkUnavailableReason, type ForkUnavailable } from "../fork";
 import { formatDuration } from "./format-duration";
 import { modelDisplayName } from "@/features/chat/model-display-name";
@@ -1021,11 +1021,13 @@ export const MessageTimeline = memo(function MessageTimeline({
     (s) => activeSessionKey !== null && s.forkingByKey[activeSessionKey] === true,
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const items = session.messages;
-  const rows = useMemo(() => buildRows(items), [items]);
-  // 分叉锚点在这里一趟算好（而不是每行各算一次）：`Map` 只在消息列表变化时重建，
-  // 每行拿到的是自己的 `{text, seq}`——行级 memo 因此仍然有效。详见
-  // `resolveForkAnchors` 的注释。
+  const buildTimeline = useMemo(createTimelineRowsBuilder, []);
+  const { layout, rows: currentRows } = useMemo(
+    () => buildTimeline(session.messages), [buildTimeline, session.messages],
+  );
+  // 结构快照里的消息与行成对使用（分叉锚点按消息对象查找）。正文与思考的
+  // 增量不影响用户锚点、行键和分组。渲染、搜索和跟随滚动则始终读取最新内容。
+  const { messages: items, rows } = layout;
   const forkAnchors = useMemo(() => resolveForkAnchors(items), [items]);
   // Anchor rail: one dash per user message (reference: messageAnchors).
   const buildAnchorRows = useMemo(createAnchorRowsBuilder, []);
@@ -1096,6 +1098,11 @@ export const MessageTimeline = memo(function MessageTimeline({
   // blink out in the gap between the compact turn and the resume turn.
   const count = rows.length + (streaming || session.compaction ? 1 : 0);
 
+  // TanStack invalidates measurements when this callback changes identity.
+  const getItemKey = useCallback(
+    (index: number) => index < rows.length ? rowKey(rows[index]) : "streaming-tail",
+    [rows],
+  );
   const virtualizer = useVirtualizer({
     count,
     getScrollElement: () => scrollRef.current,
@@ -1109,8 +1116,7 @@ export const MessageTimeline = memo(function MessageTimeline({
     // Start near the estimated tail on cold mounts so the first commit avoids
     // parsing the oldest rows only for useTailPin to discard them.
     initialOffset: () => (count > 0 ? Math.max(0, count * 160 - 800) : 0),
-    getItemKey: (index) =>
-      index < rows.length ? rowKey(rows[index]) : "streaming-tail",
+    getItemKey,
   });
 
   const {
@@ -1148,11 +1154,11 @@ export const MessageTimeline = memo(function MessageTimeline({
     gotoNextMatch,
     gotoPrevMatch,
     searchInputRef,
-  } = useTimelineSearch({ rows, scrollRef, virtualizer, atBottomRef, userPausedRef, clearTurnSelection });
+  } = useTimelineSearch({ rows: currentRows, scrollRef, virtualizer, atBottomRef, userPausedRef, clearTurnSelection });
   useTailPin({
     scrollRef,
     count,
-    items,
+    items: session.messages,
     streaming,
     isFollowing,
     scrollToBottom,
@@ -1228,6 +1234,9 @@ export const MessageTimeline = memo(function MessageTimeline({
     () => formatUsage(session.turnUsage ?? session.usage),
     [session.turnUsage, session.usage],
   );
+  const getAnchorTitle = useCallback(
+    (index: number) => t("chat.anchorUserTitle", { index: index + 1 }), [t],
+  );
 
   return (
     <TimelineVisibleContext.Provider value={visible}>
@@ -1236,7 +1245,7 @@ export const MessageTimeline = memo(function MessageTimeline({
         activeAnchorId={activeAnchorId}
         anchors={anchors}
         navigationLabel={t("chat.anchorNavigation")}
-        getFallbackTitle={(index) => t("chat.anchorUserTitle", { index: index + 1 })}
+        getFallbackTitle={getAnchorTitle}
         onScrollToAnchor={handleScrollToAnchor}
       />
       <ConversationToc turns={anchors} activeTurnId={activeAnchorId} onJumpToTurn={handleScrollToAnchor} />
@@ -1355,7 +1364,7 @@ export const MessageTimeline = memo(function MessageTimeline({
                     )
                   ) : (
                     <TimelineRowView
-                      row={rows[item.index]}
+                      row={currentRows[item.index]}
                       workspacePath={workspacePath}
                       turnLive={turnLive}
                       turnStartSeq={turnStartSeq}

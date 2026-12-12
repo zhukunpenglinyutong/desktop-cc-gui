@@ -1,4 +1,4 @@
-import { useId, useState, type KeyboardEvent } from "react";
+import { memo, useId, useState, type KeyboardEvent } from "react";
 import { cx } from "@/utils/cx";
 
 export type MessageAnchor = {
@@ -86,7 +86,7 @@ const PROXIMITY_WIDTHS = ["w-8", "w-[26px]", "w-[22px]", "w-[18px]"] as const;
  * scroll, click jumps, hover/focus reveals a bounded preview card. The rail
  * never expands into a full conversation outline.
  */
-export function MessageAnchorRail({
+export const MessageAnchorRail = memo(function MessageAnchorRail({
   activeAnchorId,
   anchors,
   navigationLabel,
@@ -192,4 +192,4 @@ export function MessageAnchorRail({
       })}
     </nav>
   );
-}
+});

@@ -480,32 +480,55 @@ export function appendToolMessages<T extends BySessionSlice>(
     let messages = pending
       ? applyStreamParts(prev.messages, pending.parts, pending.model ?? model)
       : prev.messages;
-    messages = settleLiveRows(messages);
+    const writable = () => {
+      if (messages === prev.messages) messages = messages.slice();
+    };
+    const hasResults = tools.some((tool) => tool.patch && tool.result !== undefined);
     const emptyTools = new Map<string, { indices: number[]; cursor: number }>();
     const indicesBySeq = new Map<number, number[]>();
+    let lastSeq = -Infinity;
     const toolIndices: number[] = [];
     const resultTargets = new Map<string, { scanned: number; index: number }>();
     /** tool call id -> row index. An engine that reports ids lets a result
      *  patch land on its own call; the name+watermark scan below is the
      *  fallback for engines that do not. */
     const callRows = new Map<string, number>();
-    const indexMessage = (message: Message, index: number) => {
-      const indices = indicesBySeq.get(message.seq);
+    for (const tool of tools) {
+      if (tool.patch && tool.toolCallId) callRows.set(tool.toolCallId, -1);
+      if (tool.patch && tool.result === undefined) emptyTools.set(tool.text, { indices: [], cursor: 0 });
+    }
+    const hasPatches = hasResults || emptyTools.size > 0;
+    const indexSeq = (seq: number, index: number) => {
+      const indices = indicesBySeq.get(seq);
       if (indices) indices.push(index);
-      else indicesBySeq.set(message.seq, [index]);
-      if (message.role !== "tool") return;
-      toolIndices.push(index);
-      if (message.toolCallId) callRows.set(message.toolCallId, index);
-      if (message.args == null) {
-        const queue = emptyTools.get(message.text);
-        if (queue) queue.indices.push(index);
-        else emptyTools.set(message.text, { indices: [index], cursor: 0 });
+      else indicesBySeq.set(seq, [index]);
+    };
+    const indexMessage = (message: Message, index: number) => {
+      // Strictly increasing seqs make the target unique. Only pay for a
+      // full seq index if we must support legacy patches across equal seqs.
+      const seq = message.seq;
+      if (indicesBySeq.size || !(seq > lastSeq)) {
+        if (!indicesBySeq.size) {
+          for (let i = 0; i < index; i++) indexSeq(messages[i].seq, i);
+        }
+        indexSeq(seq, index);
       }
+      lastSeq = seq;
+      if (message.role !== "tool") return;
+      if (hasResults) toolIndices.push(index);
+      if (message.toolCallId && callRows.has(message.toolCallId)) callRows.set(message.toolCallId, index);
+      if (message.args == null) emptyTools.get(message.text)?.indices.push(index);
     };
-    messages.forEach(indexMessage);
-    const writable = () => {
-      if (messages === prev.messages) messages = messages.slice();
-    };
+    // Settle and index in one pass, reusing the private copy made when a
+    // pending stream was drained. Starts alone need no lookup tables.
+    for (let i = 0; i < messages.length; i++) {
+      const message = messages[i];
+      if (message.live) {
+        writable();
+        messages[i] = { ...message, live: false };
+      }
+      if (hasPatches) indexMessage(message, i);
+    }
     for (const tool of tools) {
       const { text, path, todos, args, patch, result, toolCallId } = tool;
       if (!patch) {
@@ -521,7 +544,7 @@ export function appendToolMessages<T extends BySessionSlice>(
           ...(result !== undefined ? { result } : {}),
         };
         writable();
-        indexMessage(message, messages.length);
+        if (hasPatches) indexMessage(message, messages.length);
         messages.push(message);
         continue;
       }
@@ -548,7 +571,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         }
       }
       if (target < 0) continue;
-      for (const index of indicesBySeq.get(messages[target].seq)!) {
+      for (const index of indicesBySeq.get(messages[target].seq) ?? [target]) {
         const message = messages[index];
         const patchFields = result !== undefined
           ? { result, ...(todos ? { todos } : {}) }

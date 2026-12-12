@@ -1,5 +1,41 @@
 # Chat streaming regression
 
+## Long conversation replay
+
+Run `pnpm bench:chat` at the repository root and open the printed loopback URL.
+Keep the tab in front, use the same viewport and motion settings for each sample,
+and reload to repeat. Stop the preview with Ctrl+C. This builds just
+`chat-stress.html` in a separate cache directory using the production Vite
+settings. The page also works on the dev server, where React development
+checks and HMR can change the results.
+
+Ten sessions start with 100,000 messages each. Their independent arrays
+share the settled history objects. One real `MessageTimeline` mounts in a
+960 × 640 container. After ten warm-up frames, each stream receives 150
+packets on a 20 ms schedule, ten numbered text units per packet. This models
+500 units/s/session for three seconds. There is no tokenizer, engine, native
+IPC, disk load or second visible timeline. A late timer sends overdue packets
+without moving the remaining deadlines. The real store decides when to flush.
+
+The JSON readout reports milliseconds at the 95th percentile.
+
+| Field | Interval |
+|---|---|
+| `storeToLayoutP95Ms` | Foreground store notification to the parent React layout effect, per commit. Excludes earlier buffering and later Markdown reveal. |
+| `scheduledToLayoutP95Ms` | Packet deadline to the commit containing its text in the store. Coalesced packets keep their original deadlines. |
+| `scheduledToDomP95Ms` | Packet deadline to the first sampled animation frame with the full prefix in the foreground DOM, including delayed reveal and settlement. This does not measure screen paint. |
+| `frameGapP95Ms` | Time between animation frame callbacks during streaming, excluding mount and settlement. |
+
+`PASS` requires the expected final text and completed runs in all ten stores,
+all packet endpoints observed, correctly ordered prefixes in sampled mounted
+rows, exact final DOM text and at most 1 px remaining to scroll. For a separate
+interaction check, wheel up far enough to unmount the reply during the run,
+pause, then wheel back to the bottom before the stream ends. The reading
+position should hold during the pause and follow the growing reply on return.
+Exclude that run from timing comparisons. The separate
+`pnpm bench:chat-stream` command times event routing, manual flushes and tool
+updates without mounting React or pacing the input in real time.
+
 Open `/tests/browser/sidebar-loaded-sessions.html` for the session list's
 left-rail collapse control. Load another page of synthetic conversations,
 collapse them from the gutter button, confirm the workspace stays expanded

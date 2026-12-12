@@ -13,6 +13,7 @@ import { sha256Hex } from "@/lib/sha256";
 import i18n from "@/lib/i18n";
 
 const searchHarness = vi.hoisted(() => ({
+  itemKey: undefined as undefined | ((index: number) => string | number),
   handlers: new Map<string, () => void>(),
   scrollToIndex: vi.fn(),
   scrollMatchIntoView: vi.fn(),
@@ -36,12 +37,15 @@ vi.mock("@/features/shortcuts/runtime", () => ({
 }));
 
 vi.mock("@tanstack/react-virtual", () => ({
-  useVirtualizer: (options: { count: number }) => ({
-    getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ index, key: index, start: index * 72 })),
-    getTotalSize: () => options.count * 72,
-    measureElement: () => {},
-    scrollToIndex: searchHarness.scrollToIndex,
-  }),
+  useVirtualizer: (options: { count: number; getItemKey: (index: number) => string | number }) => {
+    searchHarness.itemKey = options.getItemKey;
+    return {
+      getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ index, key: index, start: index * 72 })),
+      getTotalSize: () => options.count * 72,
+      measureElement: () => {},
+      scrollToIndex: searchHarness.scrollToIndex,
+    };
+  },
 }));
 
 // React's act() environment flag — same setup as Markdown.test.tsx.
@@ -102,6 +106,26 @@ describe("timeline search within bounded process history", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
+
+  it("reuses virtual measurements while search and rendering see the current reply", async () => {
+    const prompt: Message = { seq: 1, role: "user", text: "继续", ts: null };
+    async function render(text: string, live: boolean) {
+      const messages = [prompt, { seq: 2, role: "assistant", text, ts: null, live }];
+      await act(async () => {
+        root.render(<MessageTimeline session={{ ...EMPTY_SESSION, messages }} streaming={live} onLoadEarlier={() => {}} workspacePath="/ws" />);
+      });
+    }
+    await render("开头", true);
+    const itemKey = searchHarness.itemKey!;
+    expect(itemKey(1)).toBe(2);
+    await search("新内容");
+    await render("开头新内容🙂", true);
+    expect(container.textContent).toContain("1/1");
+    expect(searchHarness.itemKey).toBe(itemKey);
+    await render("开头新内容🙂新内容", false);
+    expect(container.textContent).toContain("1/2");
+    expect(container.querySelector(".prose-chat")?.textContent).toContain("开头新内容🙂新内容");
+  });
 
   it("opens a manually collapsed group and navigates matches across its pages", async () => {
     await renderTimeline();
@@ -595,6 +619,22 @@ describe("fork entry through the real row build", () => {
       // 从尾部数的同文本序号：这条之后没有同样的文本 ⇒ 0。
       tailOccurrence: 0,
     });
+  });
+
+  it("forks the correct repeated prompt after streaming and settling a replacement row", async () => {
+    const forkSession = spyOnFork();
+    const prefix = [...conversation, { ...conversation[0], seq: 3 }];
+    const tail = { ...conversation[1], seq: 4, live: true };
+    await renderTimeline(true, [...prefix, tail]);
+    await renderTimeline(true, [...prefix, { ...tail, text: "继续作答" }]);
+    await renderTimeline(false, [...prefix, { ...tail, text: "继续作答🙂", live: false }]);
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".message-fork-btn");
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) await act(async () => button.click());
+    expect(forkSession.mock.calls.map(call => call[3])).toEqual([
+      { userTextSha256: sha256Hex(conversation[0].text), seqHint: 1, tailOccurrence: 1 },
+      { userTextSha256: sha256Hex(conversation[0].text), seqHint: 3, tailOccurrence: 0 },
+    ]);
   });
 
   it("offers exactly one fork entry per turn, on its final assistant segment", async () => {

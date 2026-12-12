@@ -67,6 +67,48 @@ afterEach(() => {
 });
 
 describe("ordered tool batches", () => {
+  it("appends starts without indexing the settled history and scans ordered seqs once for patches", () => {
+    let seqReads = 0;
+    const history = Array.from({ length: 256 }, (_, i): Message => ({
+      get seq() { seqReads++; return 2 * i + 1; },
+      role: "tool", text: "Read", ts: null, toolCallId: `old-${i}`,
+    }));
+    const { store, deps } = setup(history);
+    handleEngineEvents([tool("Read", { toolCallId: "a" }), tool("Read", { toolCallId: "b" })], deps);
+    expect.soft(seqReads).toBeLessThanOrEqual(1);
+    const starts = store.getState().bySession[KEY].messages;
+    seqReads = 0;
+    handleEngineEvents([
+      tool("Read", { patch: true, toolCallId: "b", result: "second" }),
+      tool("Read", { patch: true, toolCallId: "a", result: "first" }),
+    ], deps);
+    expect(seqReads).toBeLessThanOrEqual(history.length);
+    const patched = store.getState().bySession[KEY].messages;
+    history.forEach((row, i) => expect(patched[i]).toBe(row));
+    expect(starts.slice(-2).map(m => m.result)).toEqual([undefined, undefined]);
+    expect(patched.slice(-2).map(m => m.result)).toEqual(["first", "second"]);
+  });
+
+  it("keeps patching every row with the target seq when a history is out of order", () => {
+    const history: Message[] = [
+      { seq: 3, role: "tool", text: "Read", ts: null, toolCallId: "old" },
+      { seq: 1, role: "tool", text: "Read", ts: null, toolCallId: "other" },
+      { seq: 3, role: "tool", text: "Read", ts: null, toolCallId: "same" },
+      { seq: 2, role: "user", text: "question", ts: null },
+    ];
+    const { store, deps } = setup(history);
+    handleEngineEvents([
+      tool("Read", { patch: true, toolCallId: "old", args: { path: "a" } }),
+      tool("Write", { toolCallId: "new" }),
+      tool("Write", { patch: true, toolCallId: "new", result: "ok" }),
+    ], deps);
+    const messages = store.getState().bySession[KEY].messages;
+    expect(messages.map(m => m.result)).toEqual(["ok", undefined, "ok", undefined, "ok"]);
+    expect(messages.map(m => m.args)).toEqual([{ path: "a" }, undefined, { path: "a" }, undefined, undefined]);
+    expect(messages[1]).toBe(history[1]);
+    expect(messages[3]).toBe(history[3]);
+  });
+
   it("commits 128 starts, args and results once with bounded history work", () => {
     let reads = 0;
     const history = Array.from({ length: 256 }, (_, index): Message => new Proxy({
