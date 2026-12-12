@@ -2197,6 +2197,12 @@ pub(crate) async fn run_plan_decision(
     }
     if let Some(provider) = provider.as_ref() {
         super::codex::apply_channel(&mut built.command, provider, &channel_env, &req)?;
+        super::codex::apply_custom_provider_collaboration_compat_with_bin(
+            &mut built,
+            provider,
+            &channel_env,
+            &bin,
+        )?;
     }
     super::codex_provider_env::apply(&mut built.command).await;
 
