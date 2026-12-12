@@ -634,4 +634,24 @@ describe("General section rows", () => {
       expect.objectContaining({ chatWideLayout: false }),
     );
   });
+
+  it("始终显示回复明细 switch updates the chat store and persists the app setting", async () => {
+    const toggle = row("alwaysShowReplyDetails").querySelector<HTMLElement>(
+      'input[type="checkbox"]',
+    );
+    expect(toggle).not.toBeNull();
+    expect(useChatStore.getState().alwaysShowReplyDetails).toBe(false);
+
+    await press(toggle!);
+    expect(useChatStore.getState().alwaysShowReplyDetails).toBe(true);
+    expect(updateAppSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ alwaysShowReplyDetails: true }),
+    );
+
+    await press(toggle!);
+    expect(useChatStore.getState().alwaysShowReplyDetails).toBe(false);
+    expect(updateAppSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({ alwaysShowReplyDetails: false }),
+    );
+  });
 });

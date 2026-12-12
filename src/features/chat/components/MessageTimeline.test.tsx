@@ -380,8 +380,8 @@ describe("user bubble copy affordance", () => {
   });
 });
 
-/** design §4.3.1：**助手回复**的操作区里复制与元信息常驻、分叉悬停 / 获焦才显形；
- *  分支图标用 GitFork 而不是 GitBranch（状态栏 git 切换器
+/** design §4.3.1：**助手回复**的操作区里复制常驻、分叉悬停 / 获焦才显形，
+ *  元信息默认走 hover（可在设置中切为常驻）；分支图标用 GitFork 而不是 GitBranch（状态栏 git 切换器
  *  已占用后者）。用户气泡不常驻、也没有分叉入口（见 user bubble copy affordance）。 */
 describe("assistant message actions", () => {
   let container: HTMLDivElement;
@@ -396,6 +396,7 @@ describe("assistant message actions", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    useChatStore.setState({ alwaysShowReplyDetails: false });
   });
 
   const reply: Message = { seq: 2, role: "assistant", text: "答案", ts: null };
@@ -502,22 +503,142 @@ describe("assistant message actions", () => {
     expect(container.textContent ?? "").not.toContain("·");
   });
 
-  it("keeps the meta readout visible without hover on a settled reply", async () => {
+  it("reveals the meta readout on hover by default and keeps it visible when alwaysShowMeta is on", async () => {
+    const settled: Message = {
+      ...reply,
+      ts: "2026-10-21T12:00:00.000Z",
+      model: "gemini-4-neon",
+      effort: "high",
+    };
+    const findMeta = () =>
+      Array.from(container.querySelectorAll("span")).find((s) =>
+        (s.textContent ?? "").includes("gemini-4-neon"),
+      );
+
+    await act(async () => {
+      root.render(
+        <MessageRow message={settled} workspacePath="/ws" turnFinal forkAnchor={null} />,
+      );
+    });
+    const hoverMeta = findMeta();
+    expect(hoverMeta).toBeDefined();
+    expect(hoverMeta!.className).toContain("opacity-0");
+    expect(hoverMeta!.className).toContain("group-hover:opacity-100");
+
     await act(async () => {
       root.render(
         <MessageRow
-          message={{ ...reply, ts: "2026-10-21T12:00:00.000Z", model: "gemini-4-neon", effort: "high" }}
+          message={settled}
           workspacePath="/ws"
           turnFinal
+          alwaysShowMeta
           forkAnchor={null}
         />,
       );
     });
-    const meta = Array.from(container.querySelectorAll("span")).find((s) =>
-      (s.textContent ?? "").includes("gemini-4-neon"),
+    const pinnedMeta = findMeta();
+    expect(pinnedMeta).toBeDefined();
+    expect(pinnedMeta!.className).not.toContain("opacity-0");
+  });
+
+  it("keeps a completed turn's meta visible while a follow-up turn streams", async () => {
+    useChatStore.setState({ alwaysShowReplyDetails: true });
+    const renderTimeline = async (messages: Message[], streaming: boolean) => {
+      await act(async () => {
+        root.render(
+          <MessageTimeline
+            session={{ ...EMPTY_SESSION, messages, streaming }}
+            streaming={streaming}
+            onLoadEarlier={() => {}}
+            workspacePath="/ws"
+          />,
+        );
+      });
+    };
+    // 在对应助手消息的 `.group` 行内查找 MessageMeta，避免命中尾部 AgentThinking
+    // 状态行里的实时模型标签。
+    const findRowMeta = (replyText: string, model: string) => {
+      const row = Array.from(container.querySelectorAll<HTMLElement>(".group")).find((el) =>
+        (el.textContent ?? "").includes(replyText),
+      );
+      expect(row).toBeDefined();
+      return Array.from(row!.querySelectorAll("span")).find((s) =>
+        (s.textContent ?? "").includes(model),
+      );
+    };
+
+    const turn1: Message[] = [
+      { seq: 1, role: "user", text: "第一句", ts: null },
+      {
+        seq: 2,
+        role: "assistant",
+        text: "第一条回复",
+        ts: "2026-10-21T12:00:00.000Z",
+        model: "model-turn-1",
+      },
+    ];
+
+    // 第二句开始流式生成：第一条已完成回复的明细必须留着，正在生成的第二条先不显示。
+    await renderTimeline(
+      [
+        ...turn1,
+        { seq: 3, role: "user", text: "第二句", ts: null },
+        {
+          seq: 4,
+          role: "assistant",
+          text: "正在写第二条…",
+          ts: "2026-10-21T12:01:00.000Z",
+          model: "model-turn-2",
+          live: true,
+        },
+      ],
+      true,
     );
-    expect(meta).toBeDefined();
-    expect(meta!.className).not.toContain("opacity-0");
+    const firstDuringStream = findRowMeta("第一条回复", "model-turn-1");
+    expect(firstDuringStream).toBeDefined();
+    expect(firstDuringStream!.className).not.toContain("opacity-0");
+    expect(findRowMeta("正在写第二条…", "model-turn-2")).toBeUndefined();
+
+    // 第二条刚输出一段、本轮仍在继续（live=false 但 streaming=true）时同样只留第一条。
+    await renderTimeline(
+      [
+        ...turn1,
+        { seq: 3, role: "user", text: "第二句", ts: null },
+        {
+          seq: 4,
+          role: "assistant",
+          text: "先看下日志",
+          ts: "2026-10-21T12:01:00.000Z",
+          model: "model-turn-2",
+        },
+      ],
+      true,
+    );
+    expect(findRowMeta("第一条回复", "model-turn-1")).toBeDefined();
+    expect(findRowMeta("先看下日志", "model-turn-2")).toBeUndefined();
+
+    // 第二条写完：两条回复的明细都常驻显示。
+    await renderTimeline(
+      [
+        ...turn1,
+        { seq: 3, role: "user", text: "第二句", ts: null },
+        {
+          seq: 4,
+          role: "assistant",
+          text: "第二条完成",
+          ts: "2026-10-21T12:01:30.000Z",
+          model: "model-turn-2",
+        },
+      ],
+      false,
+    );
+    expect(findRowMeta("第一条回复", "model-turn-1")!.className).not.toContain("opacity-0");
+    expect(findRowMeta("第二条完成", "model-turn-2")!.className).not.toContain("opacity-0");
+
+    // 切回默认关闭：已挂载的时间线即时切回 hover 显形。
+    await act(async () => useChatStore.setState({ alwaysShowReplyDetails: false }));
+    expect(findRowMeta("第一条回复", "model-turn-1")!.className).toContain("opacity-0");
+    expect(findRowMeta("第二条完成", "model-turn-2")!.className).toContain("opacity-0");
   });
 });
 

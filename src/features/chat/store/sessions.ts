@@ -902,6 +902,7 @@ export function createSessionActions(
           archivedWorkspaces: settings.archivedWorkspaces ?? [],
           sendShortcut: settings.composerSendShortcut ?? "enter",
           thinkingAutoCollapse: settings.thinkingAutoCollapse ?? true,
+          alwaysShowReplyDetails: settings.alwaysShowReplyDetails ?? false,
           wideLayout: settings.chatWideLayout ?? false,
         });
       }

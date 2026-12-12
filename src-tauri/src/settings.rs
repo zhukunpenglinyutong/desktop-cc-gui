@@ -180,6 +180,11 @@ pub struct AppSettings {
     /// until the user folds it (设置 → 通用 → 行为 → 思考过程).
     #[serde(default)]
     pub thinking_auto_collapse: Option<bool>,
+    /// Always show per-reply metadata (time · duration · usage · model · effort)
+    /// under completed assistant replies (设置 → 通用 → 行为 → 始终显示回复明细):
+    /// None/Some(false) = hover to reveal (default), Some(true) = always visible.
+    #[serde(default)]
+    pub always_show_reply_details: Option<bool>,
     /// Notifications master switch (设置 → 通用 → 行为 → 系统通知): None/Some(true) = enabled (default).
     #[serde(default)]
     pub notifications_enabled: Option<bool>,
@@ -449,6 +454,7 @@ impl Default for AppSettings {
             decrease_ui_scale_shortcut: default_decrease_ui_scale_shortcut(),
             reset_ui_scale_shortcut: default_reset_ui_scale_shortcut(),
             thinking_auto_collapse: None,
+            always_show_reply_details: None,
             notifications_enabled: None,
             notification_sound_enabled: None,
             notify_on_completion: None,
@@ -1546,6 +1552,27 @@ mod tests {
             .contains("\"chatWideLayout\":true"));
         let narrow: AppSettings = serde_json::from_str(r#"{"chatWideLayout":false}"#).unwrap();
         assert_eq!(narrow.chat_wide_layout, Some(false));
+    }
+
+    /// 始终显示回复明细（设置 → 通用 → 行为）：缺字段 / false 都是悬停显示，
+    /// true 才常驻显示；camelCase 键名要能往返。
+    #[test]
+    fn always_show_reply_details_defaults_to_hover_and_round_trips() {
+        assert_eq!(AppSettings::default().always_show_reply_details, None);
+        let parsed: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            parsed.always_show_reply_details, None,
+            "旧设置文件没有 alwaysShowReplyDetails → 保持悬停显形，不能崩"
+        );
+        let always: AppSettings =
+            serde_json::from_str(r#"{"alwaysShowReplyDetails":true}"#).unwrap();
+        assert_eq!(always.always_show_reply_details, Some(true));
+        assert!(serde_json::to_string(&always)
+            .unwrap()
+            .contains("\"alwaysShowReplyDetails\":true"));
+        let hover: AppSettings =
+            serde_json::from_str(r#"{"alwaysShowReplyDetails":false}"#).unwrap();
+        assert_eq!(hover.always_show_reply_details, Some(false));
     }
     /// 文件树隐藏 Git 忽略项（设置 → 通用 → 行为）：缺字段 / false 都是照常列出
     /// （浅色显示），true 才隐藏；camelCase 键名要能往返。

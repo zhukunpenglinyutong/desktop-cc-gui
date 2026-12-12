@@ -175,6 +175,7 @@ const TimelineRowView = memo(function TimelineRowView({
   autoExpand,
   answered,
   thinkingAutoCollapse,
+  alwaysShowReplyDetails,
   seenTools,
   searchTarget,
   forkAnchor,
@@ -196,6 +197,8 @@ const TimelineRowView = memo(function TimelineRowView({
   answered: boolean;
   /** False keeps a settled thinking row expanded (设置 → 通用 → 行为). */
   thinkingAutoCollapse: boolean;
+  /** True keeps completed replies' metadata visible without hover (设置 → 通用 → 行为). */
+  alwaysShowReplyDetails: boolean;
   seenTools: Set<string>;
   searchTarget?: ProcessSearchTarget;
   /** 这一行自己的分叉锚点（`resolveForkAnchors` 预先算好）。**不要**改回传整份
@@ -245,16 +248,18 @@ const TimelineRowView = memo(function TimelineRowView({
     <MessageRow
       message={row.message}
       workspacePath={workspacePath}
-      turnFinal={row.turnFinal && !turnLive}
+      turnFinal={row.turnFinal}
       turnLive={turnLive}
       turnStartSeq={turnStartSeq}
+      alwaysShowMeta={alwaysShowReplyDetails}
       sessionRemote={sessionRemote}
       forkPending={forkPending}
       // 一轮里的每个助手分段都解析到**同一个**锚点（`resolveForkAnchors` 按用户
       // 消息分发），把入口摊到每一段只是把同一个操作重复 N 次——真机反馈：一句话
       // 被工具调用拆成几段，每个分段下方都挂一颗分叉图标，长对话看着像刷屏。
-      // 只在 `turnFinal`（该轮最后一个助手分段）上给入口。流式期间 `row.turnFinal`
-      // 仍为真（`!turnLive` 只抑制元信息），入口保留为禁用占位。
+      // 只在 `row.turnFinal`（该轮最后一个助手分段）上给入口；流式期间当前轮的
+      // 入口保留为禁用占位，元信息则在 `MessageRow` 内按 `!messageLive` 抑制，
+      // 避免新一轮开始生成时把历史已完成回复的元信息一并隐藏。
       forkAnchor={row.turnFinal ? forkAnchor : null}
     />
   );
@@ -328,8 +333,9 @@ function formatUsage(usage: unknown): string | null {
   return parts.join(" ");
 }
 
-/** Passive per-message facts, always shown under a settled reply: time · duration · token usage · model · effort. */
-function MessageMeta({ message }: { message: Message }) {
+/** Passive per-message facts under a settled reply: time · duration · token usage · model · effort.
+ *  Revealed on hover by default, or kept always visible when `alwaysVisible` is on. */
+function MessageMeta({ message, alwaysVisible = false }: { message: Message; alwaysVisible?: boolean }) {
   const { t } = useTranslation();
   const effortText = useMemo(() => {
     if (!message.effort) return null;
@@ -360,7 +366,12 @@ function MessageMeta({ message }: { message: Message }) {
   const check = message.responseCheck ?? null;
   if (parts.length === 0 && !check) return null;
   return (
-    <span className="text-caption-1-regular tabular-nums text-text-tertiary">
+    <span
+      className={cx(
+        "text-caption-1-regular tabular-nums text-text-tertiary",
+        !alwaysVisible && "opacity-0 transition-opacity duration-150 group-hover:opacity-100",
+      )}
+    >
       {parts.join(" · ")}
       {/* Recorded at settle: the response check outlives the tail indicator. */}
       {check && (
@@ -373,7 +384,7 @@ function MessageMeta({ message }: { message: Message }) {
 }
 
 /** 消息操作按钮的共用外观。复制常驻；分叉只在该轮最后一个分段、悬停或获焦时
- *  显形（design §4.3.1）。元信息常驻。`focus-visible` 是可达性要求（ui-ux-spec §3：按钮类
+ *  显形（design §4.3.1）。元信息默认走 hover，可在设置中切为常驻。`focus-visible` 是可达性要求（ui-ux-spec §3：按钮类
  *  控件的焦点环只走 focus-visible）——分叉靠 hover 显形，`focus-visible` 让它
  *  在键盘 Tab 到时同样可见，不能只有悬停一条路。
  *  `aria-disabled` 的视觉与 `disabled` 同款：解释性禁用走前者（原生 disabled
@@ -628,6 +639,7 @@ export const MessageRow = memo(function MessageRow({
   forkAnchor,
   turnLive = false,
   turnStartSeq = null,
+  alwaysShowMeta = false,
   sessionRemote = false,
   forkPending = false,
 }: {
@@ -641,6 +653,8 @@ export const MessageRow = memo(function MessageRow({
   turnLive?: boolean;
   /** 当前这一轮起点那条用户消息的 seq；`null` = 不区分轮次（只认 `message.live`）。 */
   turnStartSeq?: number | null;
+  /** 开启「始终显示回复明细」时常驻显示元信息；默认关闭（悬停显形）。 */
+  alwaysShowMeta?: boolean;
   /** 会话目录里的远程标记（远程会话不分叉）；由时间线取一次往下传，避免每行
    *  各自订阅会话目录、在每个流式 flush 里重扫一遍。 */
   sessionRemote?: boolean;
@@ -691,12 +705,12 @@ export const MessageRow = memo(function MessageRow({
   // 可见性只看"能否定位到这一轮"，**不**看这一轮有没有文本：纯图片轮定位得到但没有
   // 可用的文本摘要，那是"不可用"（置灰 + 说明），不是"看不见"。
   const showFork = forkTarget !== null;
-  // 「本轮还在流式」的**唯一**判据：复制与分叉共用它，避免两处各写一份而漂移
-  // （规范要求流式期间两个按钮一起禁用）。
+  // 「本轮还在流式」的**唯一**判据：复制禁用、分叉禁用与元信息抑制共用它，
+  // 避免几处各写一份而漂移。
   // 「本轮还在流式」只对**正在输出的这一轮**成立：`turnLive` 是会话级标志（整段时间
-  // 都为 true），直接拿它判断会把**所有历史轮**的复制/分叉一起禁用——真机反馈：
-  // 回复途中，历史消息的分支与复制也点不动了。所以还要看这一行是否在最后一条用户
-  // 消息之后（即当前轮）。`message.live` 由 store 打在真正增长的那一行上，最准。
+  // 都为 true），直接拿它判断会把**所有历史轮**的复制/分叉一起禁用、也会把历史已完成
+  // 回复的元信息藏掉。所以还要看这一行是否在最后一条用户消息之后（即当前轮）。
+  // `message.live` 由 store 打在真正增长的那一行上，最准。
   const inCurrentTurn = turnStartSeq != null && message.seq >= turnStartSeq;
   const messageLive = message.live === true || (turnLive && inCurrentTurn);
   // 可见 ≠ 可用：流式期间、远程 / 不支持的引擎、纯图片轮、以及这次分叉还在飞，都只
@@ -719,7 +733,7 @@ export const MessageRow = memo(function MessageRow({
   return (
     <div className="group flex flex-col text-left">
       <Markdown text={text} workspacePath={workspacePath} streaming={message.live} />
-      {/* 复制与元信息常驻、分叉悬停显形（design §4.3.1）。分叉入口由 `TimelineRowView`
+      {/* 复制常驻、分叉悬停显形，元信息默认悬停（可切常驻）（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">
         <MessageActions
@@ -729,7 +743,7 @@ export const MessageRow = memo(function MessageRow({
           forkUnavailable={forkUnavailable}
           onFork={onFork}
         />
-        {turnFinal && <MessageMeta message={message} />}
+        {turnFinal && !messageLive && <MessageMeta message={message} alwaysVisible={alwaysShowMeta} />}
       </div>
     </div>
   );
@@ -1001,6 +1015,7 @@ export const MessageTimeline = memo(function MessageTimeline({
 }) {
   const { t } = useTranslation();
   const thinkingAutoCollapse = useChatStore((s) => s.thinkingAutoCollapse);
+  const alwaysShowReplyDetails = useChatStore((s) => s.alwaysShowReplyDetails);
   const wideLayout = useChatStore((s) => s.wideLayout);
   // 分叉入口的可用性在这里取一次再往下传（而不是每行各订阅一次）：会话目录
   // 是长列表，逐行订阅会在每个流式 flush 里重扫一遍。
@@ -1365,6 +1380,7 @@ export const MessageTimeline = memo(function MessageTimeline({
                       }
                       answered={processAnswered[item.index]}
                       thinkingAutoCollapse={thinkingAutoCollapse}
+                      alwaysShowReplyDetails={alwaysShowReplyDetails}
                       seenTools={seenTools}
                       searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
                       forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
