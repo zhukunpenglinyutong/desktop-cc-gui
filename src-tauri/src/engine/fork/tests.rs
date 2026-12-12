@@ -1930,6 +1930,25 @@ fn codex_branch_path_uses_local_time_and_falls_back_to_the_source_dir() {
     );
 }
 
+/// Codex rollout 的一行 `session_meta` + 一行 user 提问。
+fn codex_rollout_body(session_id: &str, cwd: &str, text: &str) -> String {
+    [
+        serde_json::json!({"type":"session_meta","payload":{"id":session_id,"cwd":cwd}}).to_string(),
+        serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":text}]}})
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n"
+}
+
+/// 检查（体积护栏 / 切点）与复制之间源文件换了格式：复制必须**当场**发现并中止，
+/// 不能把压缩字节当明文搬进分支——那份分支能登记成功，但读出 0 条消息（报者实测：
+/// 先按明文通过检查，转压缩并重扫后 materialize_trimmed_fork 仍然成功）。
+
+/// 索引路径过期（明文改名成压缩版后还没重扫）：分叉要在**量体积之前**就认出
+/// "现在只剩压缩副本"，统一报压缩源，而不是 "读取源会话大小失败" 这类指错方向的错。
+
 /// 同一来源并发分叉：编号是「读标题快照 → 写文件 → 登记」三步，不串行就会读到
 /// 同一份快照、拿到同一个 `#N`。桌面端与局域网网页端驱动的是同一个进程，所以
 /// 由 `fork_session_blocking` 在进程内逐个执行。

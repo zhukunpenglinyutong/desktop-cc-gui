@@ -1,15 +1,14 @@
 import i18n from "i18next";
 
-/** 后端错误前缀对应的文案保留原始错误详情，区分失败阶段。 */
-const ERROR_PREFIXES_WITH_DETAIL: [prefix: string, key: string][] = [
+/** Git 打开仓库失败的分类前缀 → i18n key。后端按错误类型分流
+ * （`map_open_repo_error`），所有权问题与「不是仓库」不再混报。 */
+const GIT_ERROR_PREFIXES: [prefix: string, key: string][] = [
   ["GIT_UNSAFE_REPO:", "git.unsafeRepo"],
   ["GIT_OPEN_FAILED:", "git.openFailed"],
-  ["CCGUI_CODEX_RENAME_FAILED:", "chat.codexRenameFailed"],
-  ["CCGUI_CODEX_TITLE_INDEX_FAILED:", "chat.codexTitleIndexFailed"],
 ];
 
-function errorWithDetail(text: string): string | null {
-  for (const [prefix, key] of ERROR_PREFIXES_WITH_DETAIL) {
+function gitErrorText(text: string): string | null {
+  for (const [prefix, key] of GIT_ERROR_PREFIXES) {
     if (!text.startsWith(prefix)) continue;
     const detail = text.slice(prefix.length).trim();
     const localized = i18n.t(key, { message: detail });
@@ -35,6 +34,11 @@ export function errorText(err: unknown): string {
     if (text === "CCGUI_SESSION_NOT_FOUND") {
       return i18n.t("chat.renameSessionMissing") || text;
     }
+    // 压缩转录本也不能当文本编辑：原生编辑器读出来是乱码、存回去会把 zstd 帧覆盖成
+    // 明文。入口已置灰，这里是后端不同意时的一句人话。
+    if (text === "CCGUI_SESSION_EDIT_COMPRESSED") {
+      return i18n.t("chat.sessionEditCompressed") || text;
+    }
     if (text.startsWith("CCGUI_SESSION_NATIVE_BUSY:")) {
       return i18n.t("chat.nativeSessionBusy") || text;
     }
@@ -44,8 +48,8 @@ export function errorText(err: unknown): string {
     if (text.startsWith("CCGUI_SESSION_TITLE_INDEX_FAILED:")) {
       return `${i18n.t("chat.nativeTitleIndexFailed")} (${text.slice("CCGUI_SESSION_TITLE_INDEX_FAILED:".length).trim()})`;
     }
-    const localized = errorWithDetail(text);
-    if (localized !== null) return localized;
+    const git = gitErrorText(text);
+    if (git !== null) return git;
     const prefix = "CCGUI_PROVIDER_MIGRATION_CONFLICT:";
     if (text.startsWith(prefix)) {
       try {

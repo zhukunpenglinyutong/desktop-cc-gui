@@ -17,12 +17,29 @@
 
 /** 分叉入口不可用的原因；`null` = 可用。可见性另算（见 MessageTimeline 的
  *  `ForkButton`）：能当锚点就有入口，不可用只置灰，不隐藏。 */
-export type ForkUnavailable = "remote" | "engine" | "image-only" | "live" | "busy";
+export type ForkUnavailable =
+  | "remote"
+  | "engine"
+  | "image-only"
+  | "live"
+  | "busy";
 
 export const FORK_ENGINES: readonly string[] = ["claude", "codex", "dsh"];
 
 export function engineSupportsFork(engine: string): boolean {
   return FORK_ENGINES.includes(engine);
+}
+
+/**
+ * Codex 把转录本存成了 `.jsonl.zst`。
+ *
+ * 判定只看文件名后缀，与后端 `history::zstd_session_file` 同口径：后端分叉时按
+ * 索引路径判断，这里按同一份 meta 的 `filePath` 判断，两边不会各说一套。
+ * 压缩会话连「编辑会话」也不能开——原生编辑器按 UTF-8 读，打开是乱码，存回去
+ * 会把 zstd 帧覆盖成明文。
+ */
+export function compressedRollout(filePath: string | null | undefined): boolean {
+  return filePath?.endsWith(".jsonl.zst") === true;
 }
 
 /**

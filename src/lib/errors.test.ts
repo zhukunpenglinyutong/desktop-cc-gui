@@ -14,6 +14,16 @@ it("localizes provider migration conflicts from native and web errors", async ()
   expect(errorText(new Error(message))).toContain(backup);
 });
 
+it("localizes a refused edit of a compressed transcript", async () => {
+  // 压缩转录本既不能分叉也不能当文本编辑：两个错误码各说各的，不能都翻成"分叉"。
+  await i18n.changeLanguage("zh");
+  expect(errorText("CCGUI_SESSION_EDIT_COMPRESSED")).toContain("暂不支持编辑");
+  await i18n.changeLanguage("en");
+  expect(errorText(new Error("CCGUI_SESSION_EDIT_COMPRESSED"))).toContain(
+    "cannot be edited",
+  );
+});
+
 it("preserves unknown and malformed errors", () => {
   expect(errorText("CCGUI_PROVIDER_MIGRATION_CONFLICT:invalid")).toBe("CCGUI_PROVIDER_MIGRATION_CONFLICT:invalid");
   expect(errorText(new Error("disk full"))).toBe("disk full");
@@ -60,19 +70,4 @@ it("explains a refused session deletion without claiming success", async () => {
   expect(errorText(refused)).toContain("삭제를 취소");
   await i18n.changeLanguage("en");
   expect(errorText(new Error(refused))).toContain("backups were kept");
-});
-
-it.each([
-  ["zh", "无法确认 Codex 是否已保存新名称", "Codex 已保存新名称"],
-  ["en", "Could not confirm whether Codex saved the new name", "Codex saved the new name"],
-  ["ko", "Codex에 새 이름이 저장되었는지 확인할 수 없습니다", "Codex에 새 이름을 저장했지만"],
-])("distinguishes unconfirmed Codex renames from local index failures in %s", async (language, unknown, saved) => {
-  await i18n.changeLanguage(language);
-  const uncertain = errorText("CCGUI_CODEX_RENAME_FAILED: timed out");
-  expect(uncertain).toContain(unknown);
-  expect(uncertain).toContain("Codex CLI");
-  expect(uncertain).toContain("timed out");
-  const partial = errorText(new Error("CCGUI_CODEX_TITLE_INDEX_FAILED: database locked"));
-  expect(partial).toContain(saved);
-  expect(partial).toContain("database locked");
 });

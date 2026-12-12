@@ -660,6 +660,29 @@ fn definitely_missing(path: &Path, attached: &mut HashMap<PathBuf, bool>) -> boo
             .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Codex 在明文与压缩之间换格式：登记的路径没了，但同一条 rollout 的另一个副本
+/// 还在（哪怕它现在读不出来）——这时**不能**删索引行。
+///
+/// 自定义标题、置顶、评审记录只存在 `sessions` 表里，删掉再扫回来就找不回了
+/// （评审实测：明文设了标题，换成末尾缺 2 字节的压缩版并移走明文后重扫，标题变
+/// NULL）。这里区分三种状态：副本属于**别的**会话 → 这条会话真没了，照常清理；
+/// 副本属于它或读不出归属 → 保留元数据等它恢复。
+fn codex_copy_still_present(engine: &str, session_id: &str, path: &Path) -> bool {
+    if engine != "codex" {
+        return false;
+    }
+    super::reader::codex_rollout_copies(path)
+        .into_iter()
+        .any(|copy| {
+            copy != path
+                && std::fs::symlink_metadata(&copy).is_ok()
+                && !matches!(
+                    super::discovery::codex_rollout_owner(&copy),
+                    Ok(Some(owner)) if owner != session_id
+                )
+        })
+}
+
 /// A detached volume answers NotFound too: Rust maps Windows
 /// ERROR_INVALID_DRIVE / ERROR_BAD_NETPATH / ERROR_BAD_NET_NAME to NotFound,
 /// and an unmounted macOS volume leaves `/Volumes/<name>` absent. Dropping
@@ -815,7 +838,9 @@ fn prune_missing_file_sessions(
             dead.push((engine, session_id));
             continue;
         }
-        if definitely_missing(&path, &mut attached) {
+        if definitely_missing(&path, &mut attached)
+            && !codex_copy_still_present(&engine, &session_id, &path)
+        {
             dead.push((engine, session_id));
         }
     }
@@ -2137,6 +2162,98 @@ pub(super) mod tests {
             )
             .map_err(|e| e.to_string())?;
         assert!(indexed_path.ends_with("same.jsonl"), "indexed path: {indexed_path}");
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 换格式期间另一份暂时读不出来，**不是删除**：索引行连同自定义标题、置顶
+    /// 都只存在 sessions 表里，删掉再扫回来就找不回了（报者实测：明文设了标题，
+    /// 换成末尾缺 2 字节的压缩版并移走明文后重扫，标题变 NULL）。
+    #[test]
+    fn scan_keeps_custom_title_while_the_rollout_copy_is_temporarily_unreadable()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-retitle-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let lines = |id: &str, text: &str| {
+            vec![
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}})
+                    .to_string(),
+                serde_json::json!({"type":"response_item","payload":{"type":"message",
+                    "role":"user","content":[{"type":"input_text","text":text}]}})
+                .to_string(),
+            ]
+        };
+        let plain = rollout_dir.join("rollout-2026-12-12T00-00-06-e.jsonl");
+        let compressed = rollout_dir.join("rollout-2026-12-12T00-00-06-e.jsonl.zst");
+        let body = lines("sid", "标题里的第一句");
+        std::fs::write(&plain, format!("{}\n", body.join("\n"))).map_err(|e| e.to_string())?;
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+        db.0.lock()
+            .execute(
+                "UPDATE sessions SET custom_title='我的自定义名', pinned=1
+                 WHERE engine='codex' AND session_id='sid'",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+
+        // 换成末尾缺 2 字节的压缩版，并移走明文：这张"另一格式暂时读不出来"。
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 0).unwrap();
+        use std::io::Write as _;
+        enc.write_all(format!("{}\n", body.join("\n")).as_bytes())
+            .map_err(|e| e.to_string())?;
+        let bytes = enc.finish().map_err(|e| e.to_string())?;
+        std::fs::write(&compressed, &bytes[..bytes.len() - 2]).map_err(|e| e.to_string())?;
+        std::fs::remove_file(&plain).map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+
+        let (title, pinned): (Option<String>, i64) = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT custom_title, pinned FROM sessions
+                 WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| format!("the row must survive an unreadable other-format copy: {e}"))?;
+        assert_eq!(title.as_deref(), Some("我的自定义名"));
+        assert_eq!(pinned, 1);
+
+        // 修好压缩文件后再扫：会话回到列表，元数据还在。
+        std::fs::write(&compressed, bytes).map_err(|e| e.to_string())?;
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        let (title, path): (Option<String>, String) = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT custom_title, file_path FROM sessions
+                 WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(title.as_deref(), Some("我的自定义名"));
+        assert!(path.ends_with(".jsonl.zst"), "indexed path: {path}");
 
         drop(db);
         std::fs::remove_dir_all(&home).ok();

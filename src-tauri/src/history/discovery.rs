@@ -1647,6 +1647,83 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     None
 }
 
+/// 一个 codex rollout 文件**属于哪条会话**：读文件头的 `session_meta.payload.id`。
+///
+/// 与 `identify_head` 分开是刻意的：那个函数回答的是"要不要在侧栏列出来"，
+/// 于是会把子代理 rollout（`source.subagent`）判成 `None`、读失败也返回 `None`。
+/// 拿它做删除/打开的归属判断，等于把"别人的文件"和"读不出来的文件"都当成
+/// "自己的"——删错会话、读出别人的正文都是这么来的（评审实测）。
+///
+/// 返回值的三种状态都要保留：`Ok(Some(id))`、`Ok(None)`（文件里没有 session_meta）、
+/// `Err`（打不开/读不动）。调用方据此区分"别人的"与"无法确认"。
+pub(super) fn codex_rollout_owner(path: &Path) -> std::io::Result<Option<String>> {
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    /// 文件头最多读这么多压缩字节；解出来另有上限（见 `zstd_prefix`）。
+    const MAX_COMPRESSED_HEAD: u64 = 4 * 1024 * 1024;
+    const MAX_HEAD: usize = 2 * 1024 * 1024;
+    use std::io::Read as _;
+
+    let mut input = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_COMPRESSED_HEAD)
+        .read_to_end(&mut input)?;
+    // 按魔数而不是扩展名判断是否压缩：备份文件（`<name>.ccgui-backup`）装的是
+    // 明文，名字却以 `.zst.ccgui-backup` 结尾，按后缀猜会把明文当压缩读。
+    let head = if input.starts_with(&ZSTD_MAGIC) {
+        zstd_prefix(&input, MAX_HEAD)
+    } else {
+        input
+    };
+    // Codex 的 session_meta 是第一行；留 8 行余量给未来的前置元数据。
+    for line in head.split(|&byte| byte == b'\n').take(8) {
+        let Ok(text) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+            continue;
+        };
+        if value.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
+            continue;
+        }
+        // 身份只看 payload.id：`source.subagent` 是侧栏过滤，与归属无关。
+        return Ok(value
+            .get("payload")
+            .and_then(|payload| payload.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string));
+    }
+    Ok(None)
+}
+
+/// 解出压缩转录本**能解出来的前缀**。
+///
+/// 帧尾被截断（评审给的复现就是"末尾少 2 字节"）时，`zstd::stream::read::Decoder`
+/// 会让整个 `read` 失败、把已经解出来的头部字节一起丢掉；而归属判断只需要文件开头
+/// 的那一行 `session_meta`。所以直接用 zstd-safe 的流式接口：错误发生在帧尾，已产出
+/// 的字节仍然是有效前缀。
+fn zstd_prefix(input: &[u8], max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut decoder = zstd::zstd_safe::DCtx::create();
+    let mut src = zstd::zstd_safe::InBuffer::around(input);
+    while out.len() < max_bytes {
+        let mut chunk = vec![0u8; 64 * 1024];
+        let (produced, failed) = {
+            let mut dst = zstd::zstd_safe::OutBuffer::around(&mut chunk);
+            match decoder.decompress_stream(&mut dst, &mut src) {
+                Ok(_) => (dst.pos(), false),
+                Err(_) => (dst.pos(), true),
+            }
+        };
+        out.extend_from_slice(&chunk[..produced]);
+        if failed || produced == 0 {
+            break;
+        }
+    }
+    out
+}
+
 pub(super) fn codex_homes() -> Vec<PathBuf> {
     // Beyond the active home, every v0.9 managed provider home keeps its
     // own sessions tree.

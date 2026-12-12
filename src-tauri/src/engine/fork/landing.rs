@@ -196,11 +196,10 @@ pub(crate) fn materialize_trimmed_fork(
     // 体积护栏由 `fork_session` 在**解析之前**统一把关
     // （`ensure_fork_source_within_limit`），这里不再重复检查：本函数是它唯一的
     // 调用方，两处判断会变成两个事实来源。
-    (support.copy_prefix)(
-        Path::new(&source.file_path),
-        target_session_id,
-        keep_records,
-    )
+    // 复制前**再解析一次**：检查（体积护栏 / 切点）与复制之间源文件可能换了格式。
+    // 不重查就会把压缩字节当明文搬进分支——那份分支能登记成功，却读出 0 条消息。
+    let source_path = super::fork_source_path(engine, source_session_id, &source.file_path)?;
+    (support.copy_prefix)(&source_path, target_session_id, keep_records)
 }
 
 
