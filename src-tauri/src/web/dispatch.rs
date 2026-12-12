@@ -1195,7 +1195,7 @@ pub(super) async fn dispatch(
         }
         "read_file" => {
             let a: PathArgs = parse_args(&raw)?;
-            ser(crate::files::read_file(app.clone(), app.state(), a.path, a.encoding).await)
+            ser(crate::files::read_file(app.state(), a.path, a.encoding).await)
         }
         "write_file" => {
             let a: WriteFileArgs = parse_args(&raw)?;

@@ -234,11 +234,11 @@ pub(crate) fn canonicalize_lenient(path: &Path) -> Result<PathBuf, String> {
 
 /// Registered workspaces plus user-granted directories: the trees the user
 /// has authorized. This is the one scope definition every consumer reuses —
-/// the IPC file commands (`ensure_allowed`), the desktop asset protocol
-/// (`sync_asset_scope`) and the web bridge's `/file` route
-/// (`web::read_scoped_file`) — so none of them can drift into its own
-/// allow-list. The pasted-image sandbox is deliberately not here: it lives
-/// under the never-served app home.
+/// the IPC file commands (`ensure_allowed`) and the preview image reads
+/// (`read_scoped_image`, therefore the desktop protocol and the web bridge's
+/// `/file` route) — so none of them can drift into its own allow-list. The
+/// pasted-image sandbox is deliberately not here: it lives under the
+/// never-served app home.
 pub(crate) fn content_roots(db: &crate::db::Db) -> Vec<PathBuf> {
     db.workspace_paths()
         .unwrap_or_default()
@@ -260,40 +260,121 @@ fn allowed_roots(db: &crate::db::Db) -> Vec<PathBuf> {
     roots
 }
 
-/// Desktop: let the asset protocol serve the same trees the IPC file boundary
-/// already trusts. Tauri seeds that scope from `tauri.conf.json` (`$HOME/**`
-/// minus the credential dirs) and knows nothing about workspaces, so a
-/// preview of a file in an added workspace computed a correct asset URL that
-/// the protocol then refused with a 403 no frontend code can observe (#1502
-/// review). The URL-only tests stayed green precisely because the refusal
-/// happens after the URL is built.
-///
-/// Called at startup and on every `read_file` (a preview cannot exist before
-/// the markdown itself was read through that gate), so workspaces added later
-/// are picked up without a new IPC command. Idempotent: `allow_directory`
-/// merges into the scope's pattern set. Scope entries cannot be removed again,
-/// so a workspace deleted mid-session keeps serving its images until the next
-/// launch — the app-home tree is denied instead, which matters because
-/// portable mode can move it outside `$HOME` where the static deny list cannot
-/// reach.
-pub(crate) fn sync_asset_scope<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    use tauri::Manager;
+/// One canonical spelling for a request path and for every boundary root:
+/// symlinks and junctions resolved, Windows' verbatim prefix (`\\?\`) dropped.
+/// Two things went wrong when the sides were spelled differently: an app-data
+/// dir linked into a granted tree slipped past the deny list (the configured
+/// spelling never matched the real directory), and a `$HOME` handed out as
+/// `/var/...` while the request canonicalized to `/private/var/...` (macOS)
+/// refused an ordinary home image.
+pub(crate) fn boundary_path(path: &Path) -> Option<PathBuf> {
+    // `canonicalize_lenient` also covers a root that was never created (a
+    // fresh `~/.ssh`): it resolves the deepest existing ancestor and
+    // re-appends the missing names, so the comparison stays meaningful.
+    canonicalize_lenient(path).ok().map(strip_verbatim_prefix)
+}
 
-    let Some(db) = app.try_state::<Arc<crate::db::Db>>() else {
-        return;
-    };
-    let scope = app.asset_protocol_scope();
-    static APP_HOME_DENIED: std::sync::Once = std::sync::Once::new();
-    APP_HOME_DENIED.call_once(|| {
-        let app_home = crate::paths::app_home();
-        let path = dunce::canonicalize(&app_home).unwrap_or(app_home);
-        // Deny beats allow, including an allow entry for a workspace that
-        // happens to contain the app home.
-        let _ = scope.forbid_directory(&path, true);
-    });
-    for root in content_roots(&db) {
-        let _ = scope.allow_directory(&root, true);
+/// Extension → MIME for the images a preview may reference. Everything else is
+/// refused: `/file` used to hand out any file inside an authorized tree, so a
+/// script-free `sample.html` came back as `text/html` on the web app's own
+/// origin, where no script is needed to be same-origin with CC GUI.
+pub(crate) fn image_content_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "apng" => "image/apng",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "jpe" | "jpeg" | "jpg" => "image/jpeg",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        _ => return None,
+    })
+}
+
+/// Headers every preview-image response carries, for both read surfaces
+/// (desktop `ccgui-asset`, web `/file`).
+///
+/// `nosniff` keeps a text file named `x.png` from being sniffed into a
+/// document. An SVG is a *document* when its URL is opened directly and XML can
+/// carry script, so it also gets a CSP that forbids everything and sandboxes
+/// it (`<img>` use ignores response CSP, so previews are unaffected).
+/// `no-store` is what makes a revoked grant stop mattering immediately instead
+/// of after a cache eviction.
+pub(crate) fn image_response_headers(mime: &'static str) -> Vec<(&'static str, &'static str)> {
+    let mut headers = vec![
+        ("x-content-type-options", "nosniff"),
+        ("cache-control", "no-store"),
+    ];
+    if mime == "image/svg+xml" {
+        headers.push((
+            "content-security-policy",
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        ));
     }
+    headers
+}
+
+/// The preview surface's read boundary, resolved for the request in hand:
+/// `$HOME` plus the workspaces and granted directories registered *right now*,
+/// minus the app home and the credential dirs. Deny beats allow.
+pub(crate) struct ImageBoundary {
+    allow: Vec<PathBuf>,
+    deny: Vec<PathBuf>,
+}
+
+impl ImageBoundary {
+    fn current(db: &crate::db::Db) -> Self {
+        let home = boundary_path(&crate::paths::home_dir());
+        let mut allow: Vec<PathBuf> = home.iter().cloned().collect();
+        // `content_roots` already resolved symlinks; only the Windows verbatim
+        // prefix has to be dropped to spell them like a request path.
+        allow.extend(content_roots(db).into_iter().map(strip_verbatim_prefix));
+
+        let mut deny: Vec<PathBuf> = Vec::new();
+        // Portable mode can move the app home outside `$HOME`, where the static
+        // deny list cannot reach it.
+        deny.extend(boundary_path(&crate::paths::app_home()));
+        if let Some(home) = &home {
+            for name in [".ssh", ".aws", ".gnupg", ".ccgui-next"] {
+                deny.extend(boundary_path(&home.join(name)));
+            }
+        }
+        Self { allow, deny }
+    }
+
+    /// `canonical` comes from [`boundary_path`]. Deny roots are tested first: a
+    /// grant that happens to contain the app home (or a link pointing into it)
+    /// must not re-open it.
+    fn allows(&self, canonical: &Path) -> bool {
+        !self.deny.iter().any(|root| canonical.starts_with(root))
+            && self.allow.iter().any(|root| canonical.starts_with(root))
+    }
+}
+
+/// The one authorization step behind every preview image read. Both read
+/// surfaces call it, and it re-reads the database on every call, so revoking a
+/// grant, removing a workspace or granting again takes effect on the next
+/// request instead of the next launch — which is what the settings page
+/// promises and what a session-long asset scope could not do.
+pub(crate) fn read_scoped_image(
+    path: &Path,
+    db: &crate::db::Db,
+) -> Option<(Vec<u8>, &'static str)> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let canonical = boundary_path(path)?;
+    let mime = image_content_type(&canonical)?;
+    // Boundary before existence: nothing outside it may learn whether a file
+    // is there.
+    if !ImageBoundary::current(db).allows(&canonical) || !canonical.is_file() {
+        return None;
+    }
+    if std::fs::metadata(&canonical).ok()?.len() > MAX_BYTES {
+        return None;
+    }
+    Some((std::fs::read(&canonical).ok()?, mime))
 }
 
 pub(crate) fn ensure_allowed(path: &str, db: &crate::db::Db) -> Result<PathBuf, String> {
@@ -314,8 +395,15 @@ pub(crate) fn ensure_allowed(path: &str, db: &crate::db::Db) -> Result<PathBuf, 
 /// Windows `canonicalize` returns verbatim paths (`\\?\C:\...`); strip the
 /// prefix so granted roots are stored and displayed in normal form.
 /// Comparisons re-canonicalize both sides, so stripping is lossless here.
+///
+/// `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`: dropping
+/// only `\\?\` would leave a literal `UNC\server\share` that no request path
+/// ever starts with, so a workspace on a network share stopped matching.
 pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
     match s.strip_prefix(r"\\?\") {
         Some(rest) => PathBuf::from(rest),
         None => path,
@@ -558,14 +646,10 @@ fn read_file_blocking(
 
 #[tauri::command]
 pub async fn read_file(
-    app: tauri::AppHandle,
     db: tauri::State<'_, Arc<crate::db::Db>>,
     path: String,
     encoding: Option<String>,
 ) -> Result<FileContent, String> {
-    // Anything the preview of this file will reference (images beside it) must
-    // already be inside the asset protocol scope when the first frame renders.
-    sync_asset_scope(&app);
     let db = Arc::clone(db.inner());
     tauri::async_runtime::spawn_blocking(move || {
         read_file_blocking(&db, &path, encoding.as_deref())
@@ -1975,45 +2059,83 @@ mod tests {
         assert!(all.iter().any(|e| e.rel == "release/app.exe"));
     }
 
-    /// A workspace the user added outside `$HOME` (`D:\proj` with a README
-    /// next to `pic.png`): the asset protocol must serve that image, not just
-    /// compute a URL for it. Tauri's handler calls `scope.is_allowed(path)`
-    /// before `File::open` (tauri `protocol/asset.rs`), so this asserts the
-    /// request gate the frontend tests could not reach — that gate answered
-    /// 403 before this fix, invisibly to every URL-only assertion (#1502).
+    /// Extension table for the preview surface: the image types a Markdown
+    /// document can reference, and nothing else. `/file` used to answer with
+    /// `text/html` for a page sitting in an authorized tree.
     #[test]
-    fn asset_scope_serves_images_from_workspaces_outside_home() {
-        use tauri::Manager;
-
-        let scratch = Scratch::new();
-        let workspace = Scratch::new();
-        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-        let pic = workspace.0.join("pic.png");
-        std::fs::write(&pic, png).unwrap();
-        std::fs::write(workspace.0.join("README.md"), "![示意图](./pic.png)\n").unwrap();
-
-        // Register it the way `add_workspace` does: the row both
-        // `ensure_allowed` and `content_roots` read.
-        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
-        db.0.lock()
-            .execute(
-                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'proj')",
-                rusqlite::params![workspace.0.to_string_lossy().to_string()],
-            )
-            .unwrap();
-        assert!(ensure_allowed(pic.to_str().unwrap(), &db).is_ok());
-
-        let app = tauri::test::mock_builder()
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
-            .unwrap();
-        app.manage(Arc::new(db));
-        let scope = app.asset_protocol_scope();
-        // `mock_context` seeds the scope from the default config, i.e. the
-        // host-only world the real app starts in: outside `$HOME` is refused.
-        assert!(!scope.is_allowed(&pic));
-        sync_asset_scope(app.handle());
-        assert!(scope.is_allowed(&pic), "workspace image must pass the asset gate");
-        // And the bytes the protocol would stream are really there.
-        assert_eq!(std::fs::read(&pic).unwrap(), png);
+    fn image_content_types_cover_the_preview_and_nothing_else() {
+        for (name, mime) in [
+            ("a.png", "image/png"),
+            ("a.PNG", "image/png"),
+            ("a.jpg", "image/jpeg"),
+            ("a.jpeg", "image/jpeg"),
+            ("a.apng", "image/apng"),
+            ("a.avif", "image/avif"),
+            ("a.bmp", "image/bmp"),
+            ("a.gif", "image/gif"),
+            ("a.ico", "image/x-icon"),
+            ("a.svg", "image/svg+xml"),
+            ("a.webp", "image/webp"),
+        ] {
+            assert_eq!(image_content_type(Path::new(name)), Some(mime), "{name}");
+        }
+        for name in [
+            "sample.html",
+            "notes.txt",
+            "README.md",
+            "plugin.json",
+            "no-extension",
+            "x.png.html",
+            "bundle.zip",
+        ] {
+            assert_eq!(image_content_type(Path::new(name)), None, "{name}");
+        }
     }
+
+    /// An SVG is a document when its URL is opened directly, and XML can carry
+    /// script; `<img>` use ignores response CSP, so the preview is unaffected.
+    #[test]
+    fn svg_responses_forbid_script_when_opened_directly() {
+        let png = image_response_headers("image/png");
+        assert!(png.contains(&("x-content-type-options", "nosniff")));
+        assert!(
+            !png.iter().any(|(name, _)| *name == "content-security-policy"),
+            "a PNG rendered through <img> needs no CSP"
+        );
+
+        let svg = image_response_headers("image/svg+xml");
+        let csp = svg
+            .iter()
+            .find(|(name, _)| *name == "content-security-policy")
+            .map(|(_, value)| *value)
+            .expect("a directly opened SVG needs a CSP");
+        assert!(csp.contains("default-src 'none'"), "{csp}");
+        assert!(csp.contains("sandbox"), "a directly opened SVG must not run script: {csp}");
+    }
+
+    /// `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`.
+    /// Dropping only `\\?\` leaves `UNC\server\share`, which no request path
+    /// and no root ever starts with, so a workspace on a network share stopped
+    /// matching in the web route (it compared the request against that form).
+    #[test]
+    fn strips_the_verbatim_prefix_from_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\D:\proj\pic.png")),
+            PathBuf::from(r"D:\proj\pic.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\pic.png")),
+            PathBuf::from(r"\\srv\share\pic.png")
+        );
+        // Already-normal spellings are untouched.
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"D:\proj\pic.png")),
+            PathBuf::from(r"D:\proj\pic.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\srv\share\pic.png")),
+            PathBuf::from(r"\\srv\share\pic.png")
+        );
+    }
+
 }
