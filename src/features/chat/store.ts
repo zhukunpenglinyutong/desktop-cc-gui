@@ -75,7 +75,7 @@ function loadHistoryPage(
     : ipc.loadSessionPage(engine, sessionId, limit, beforeSeq);
 }
 
-export const useChatStore = create<ChatStore>((set, get) => {
+export const useChatStore = create<ChatStore>((set, get, api) => {
   /** 一轮对话 / 一个会话的复盘上下文：选中了开着重盘的 Bot 才返回。
    *  复盘是记忆的子功能：记忆或复盘任一关着、Bot 已删，都不触发。 */
   function memoryReviewContext(key: string): ReviewContext | null {
@@ -137,8 +137,10 @@ export const useChatStore = create<ChatStore>((set, get) => {
     removeTab,
     forgetClosedTab,
     forgetClosedTabs,
+    onClosedTabChange,
     ...tabActions
   } = createTabActions({ set, get, sessionEnded });
+  eventTeardowns.push(api.subscribe(onClosedTabChange));
   const { drainQueue, markUnseenIfBackground, ...messagingActions } =
     createMessagingActions({
       set,

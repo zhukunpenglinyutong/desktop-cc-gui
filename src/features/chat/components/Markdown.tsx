@@ -24,6 +24,7 @@ import {
 } from "./math-delimiters";
 import { RevealText } from "./reveal-text";
 import { useLiveReveal } from "./use-live-reveal";
+import { useTimelineVisible } from "./timeline-visibility";
 import { planLiveMarkdown, type LiveMarkdown } from "./live-markdown";
 import { codeTokens, createCachedHighlighter, fenceTokens, sharedCachedHighlighter } from "./cached-highlight";
 import { readLongFence } from "./long-fence";
@@ -294,9 +295,10 @@ const FenceCode = memo(function FenceCode({ children, language, className, highl
   const [progress, setProgress] = useState({ groups, count: 1 });
   if (groups !== progress.groups) setProgress({ groups, count: 1 });
   const ref = useRef<HTMLElement>(null);
+  const visible = useTimelineVisible();
   const busy = progress.count < groups.length;
   useEffect(() => {
-    if (!busy) return;
+    if (!visible || !busy) return;
     function advance() {
       // Replacing selected text nodes with spans would collapse the range.
       const selection = window.getSelection();
@@ -312,7 +314,7 @@ const FenceCode = memo(function FenceCode({ children, language, className, highl
       cancel();
       document.removeEventListener("selectionchange", advance);
     };
-  }, [groups, progress.count, busy]);
+  }, [groups, progress.count, busy, visible]);
   return (
     <code ref={ref} className={className} aria-busy={busy || undefined}>
       {groups.length === 0 ? children : groups.map((group, i) => (
@@ -385,7 +387,11 @@ export default memo(function Markdown({
 }) {
   const contributions = useRegistry(markdownRegistry);
   const builtInOnly = contributions.length === 0;
-  const text = useLiveMarkdownText(source, streaming, builtInOnly);
+  // Flush a pending parse on hide. The first visible snapshot can include
+  // background appends and must reach the reveal cursor in the same commit.
+  const visible = useTimelineVisible();
+  const wasVisible = useRef(visible);
+  const text = useLiveMarkdownText(source, streaming && visible && wasVisible.current, builtInOnly);
   // Both rehype plugins and component overrides can mutate highlighted nodes.
   const cachedHighlight = useMemo(
     () =>
@@ -417,7 +423,8 @@ export default memo(function Markdown({
   const [markdownReadyFor, setMarkdownReadyFor] = useState<string | null>(null);
   const [visibleChunks, setVisibleChunks] = useState(0);
   useEffect(() => {
-    if (!large || streaming || revealEnabled) return;
+    // Returning to a kept timeline must continue from the mounted chunks.
+    if (!visible || !large || streaming || revealEnabled || markdownReadyFor === mathText) return;
     let cancelled = false;
     const cancel = afterPaint(() => {
       if (cancelled) return;
@@ -430,11 +437,11 @@ export default memo(function Markdown({
       cancelled = true;
       cancel();
     };
-  }, [large, streaming, revealEnabled, mathText]);
+  }, [visible, large, streaming, revealEnabled, markdownReadyFor, mathText]);
   const showMarkdown = !large || streaming || revealEnabled || markdownReadyFor === mathText;
   const mountedChunks = streaming || revealEnabled ? chunks.length : visibleChunks;
   useEffect(() => {
-    if (streaming || revealEnabled || !showMarkdown || !large || visibleChunks === 0 || visibleChunks >= chunks.length) {
+    if (!visible || streaming || revealEnabled || !showMarkdown || !large || visibleChunks === 0 || visibleChunks >= chunks.length) {
       return;
     }
     let cancelled = false;
@@ -462,7 +469,7 @@ export default memo(function Markdown({
       cancelled = true;
       cancel();
     };
-  }, [streaming, revealEnabled, showMarkdown, large, visibleChunks, chunks.length]);
+  }, [visible, streaming, revealEnabled, showMarkdown, large, visibleChunks, chunks.length]);
   // Only committed snapshots can seed reuse. External plugins may transform
   // the whole document, so give them a single fresh tree every time.
   const reveal = revealEnabled && !large;
@@ -472,8 +479,9 @@ export default memo(function Markdown({
     [mathText, contributions, reveal],
   );
   useLayoutEffect(() => {
+    wasVisible.current = visible;
     committed.current = contributions.length ? undefined : plan;
-  }, [plan, contributions]);
+  }, [plan, contributions, visible]);
   // Show already-received text on mount (including virtualizer remounts);
   // smooth only subsequent arrivals, never replay a paragraph from empty.
   const controller = useLiveReveal(plan ?? "", streaming && reveal);

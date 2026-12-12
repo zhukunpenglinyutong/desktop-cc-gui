@@ -46,7 +46,7 @@ import { BotAvatarView } from "@/features/bots/bot-avatar";
 import { avatarFromLegacyIcon } from "@/features/bots/bot-avatar-model";
 import { useBotStore } from "@/features/bots/bot-store";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
-import { TimelineVisibleContext } from "./timeline-visibility";
+import { TimelineVisibleContext, useTimelineVisible } from "./timeline-visibility";
 import { FindOnlyPanel } from "@/components/base/find-panel/find-only-panel";
 import {
   clearSearchHighlights,
@@ -549,6 +549,7 @@ function AgentBadge({
   botId?: string;
 }) {
   const { t } = useTranslation();
+  const visible = useTimelineVisible();
   const bot = useBotStore((s) =>
     botId ? s.bots.find((entry) => entry.id === botId) : undefined,
   );
@@ -559,7 +560,7 @@ function AgentBadge({
       className="mb-1 flex items-center gap-1 text-caption-1-regular text-text-tertiary"
     >
       <span aria-hidden className="flex">
-        <BotAvatarView avatar={avatar} seed={botId || name} size={14} />
+        <BotAvatarView avatar={avatar} seed={botId || name} size={14} paused={!visible} />
       </span>
       {name}
     </span>

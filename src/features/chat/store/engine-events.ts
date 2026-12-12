@@ -40,6 +40,7 @@ import {
   rememberSettledRun,
   routeRun,
   runRouting,
+  settledRuns,
   scheduleDeltaFlush,
   setRetryingFlag,
   setStreamingFlag,
@@ -1796,7 +1797,9 @@ function updateLiveMessages(
 ) {
   const pending = drainPending(key);
   deps.set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
+    // A plan can arrive after done evicted the transcript. The card
+    // alone cannot stand in for a fully loaded page on the next visit.
+    const cur = s.bySession[key] ?? { ...EMPTY_SESSION, historyEvicted: true };
     const base = pending
       ? applyStreamParts(
           cur.messages,
@@ -2134,22 +2137,27 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
  *  events then flow like any live turn and its own `done` settles it again. */
 function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
   const state = deps.get();
+  const evictedKey = settledRuns.get(event.runId)?.evictedKey;
   const key =
     runRouting.get(event.runId) ??
     Object.keys(state.bySession).find((candidate) =>
       state.bySession[candidate]?.settledRunIds?.includes(event.runId),
-    );
-  if (!key) return;
+    ) ?? evictedKey;
+  if (!key || state.archivedSessionKeys?.[key]) return;
   settledRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
-    if (!cur?.settledRunIds?.includes(event.runId)) return {};
+    // Only the follow-up will be in memory. A later tab selection must
+    // still read the missing transcript, even after new messages arrive.
+    const partial = key === evictedKey && cur?.loading;
+    if (!partial && !cur?.settledRunIds?.includes(event.runId)) return {};
     return {
       bySession: {
         ...s.bySession,
         [key]: {
           ...cur,
-          settledRunIds: cur.settledRunIds.filter((id) => id !== event.runId),
+          ...(partial && { historyEvicted: true, loading: false, historyReadId: undefined }),
+          settledRunIds: cur?.settledRunIds?.filter((id) => id !== event.runId),
         },
       },
     };
@@ -2173,6 +2181,7 @@ function adoptObservedRun(
   const cur = deps.get().bySession[key];
   if (!cur?.streaming) {
     patchSession(deps.set, key, {
+      ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),
     });
@@ -2189,7 +2198,7 @@ function adoptObservedRun(
 // Bound this history; real new turns always carry a fresh runId.
 // Exported like runRouting so tests can reset it — reusing one runId across
 // tests would otherwise leak the previous test's terminal state.
-export const settledRuns = new Map<string, "done" | "error">();
+export { settledRuns };
 const MAX_SETTLED_RUNS = 256;
 
 // 精确停止等待 IPC 回执时暂存终态，避免终态提前清理共享会话键。
@@ -2230,7 +2239,8 @@ export function handleEngineEvents(
       reopenSettledRun(event, deps);
       continue;
     }
-    const settled = settledRuns.get(event.runId);
+    const terminal = settledRuns.get(event.runId);
+    const settled = terminal?.kind;
     // Plans outlive their run's terminal event: expire_parked_plans settles
     // parked approvals after done/error at teardown (either order for a
     // kill), so plan events must reach the switch even then.
@@ -2282,19 +2292,12 @@ export function handleEngineEvents(
       replayBufferedEngineEvents(event.runId, deps);
     }
     const state = deps.get();
-    let key = runRouting.get(event.runId) ?? Object.keys(state.bySession).find(
+    let key = runRouting.get(event.runId) ?? terminal?.evictedKey ?? Object.keys(state.bySession).find(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     );
     if (key) touchRun(event.runId);
     if (!key && event.sessionId) {
       key = sessionKey(event.engine, event.sessionId, "");
-      // sessionId-only key lacks workspace; find active match
-      if (!(key in state.bySession)) {
-        const match = Object.keys(state.bySession).find(
-          (k) => k === key || k.endsWith(`/${event.sessionId}`),
-        );
-        if (match) key = match;
-      }
     }
     if (!key) {
       if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
@@ -2303,8 +2306,8 @@ export function handleEngineEvents(
       continue;
     }
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
-    if (event.kind === "done" || event.kind === "error") {
-      settledRuns.set(event.runId, event.kind);
+    if (!settled && (event.kind === "done" || event.kind === "error")) {
+      settledRuns.set(event.runId, { kind: event.kind });
       if (settledRuns.size > MAX_SETTLED_RUNS) {
         settledRuns.delete(settledRuns.keys().next().value!);
       }
@@ -2314,11 +2317,12 @@ export function handleEngineEvents(
       void ipc.computerUseSetActive?.(false)?.catch(() => {});
     }
     if (!isPlanEvent && !isCardSettlement &&
-      state.bySession[key]?.settledRunIds?.includes(event.runId)) {
+      (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
       // A usage report trailing the terminal event carries the turn's final
       // occupancy. Re-read it from the transcript instead of patching the
       // settled state — the file can lag the event, and refreshSessionUsage
       // retries briefly for exactly that.
+      if (!state.bySession[key]) continue;
       if (event.kind === "usage") {
         void deps.refreshSessionUsage?.(key)?.catch(() => {});
       } else if (

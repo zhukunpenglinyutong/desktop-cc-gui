@@ -54,6 +54,7 @@ function setup(tabs: ActiveSession[], bySession: Record<string, SessionState>) {
     set: store.setState,
     get: store.getState,
   });
+  store.subscribe(actions.onClosedTabChange);
   store.setState(actions);
   return { store, actions };
 }
@@ -106,6 +107,68 @@ describe("closedTabCache eviction", () => {
     ], deps);
     expect(selectActiveMonitorStatuses(store.getState())).toEqual({});
     expect(store.getState().bySession["codex/plan"]).toBeUndefined();
+  });
+
+  it("includes delegation history in the budget, preserving pending input and actionable cards", () => {
+    const question: Message = {
+      seq: 2, role: "question", text: "choose", ts: null,
+      question: { status: "pending", runId: "q", requestId: "1", questions: [] },
+    };
+    const queue = [{ id: "next", text: "next", images: ["image"], queuedAt: 0 }];
+    const session = {
+      ...makeSession(1), subagentHistory: makeSession(8_000_000).messages,
+      interrupted: true, queue, requestedModel: "model",
+    };
+    session.messages.push(question);
+    const { store, actions } = setup([makeTab("s1")], { "omp/s1": session });
+    actions.closeTab("omp", "s1", "/ws");
+    expect(store.getState().bySession["omp/s1"]).toMatchObject({
+      historyEvicted: true, messages: [question], subagentHistory: [],
+      queue, interrupted: true, requestedModel: "model",
+    });
+  });
+
+  it("keeps an unsent queue even without any pending cards", () => {
+    const queue = [{ id: "1", text: "draft", images: [], queuedAt: 0 }];
+    const { store, actions } = setup([makeTab("s1")], { "omp/s1": { ...makeSession(8_000_000), queue } });
+    actions.closeTab("omp", "s1", "/ws");
+    expect(store.getState().bySession["omp/s1"]).toMatchObject({ historyEvicted: true, messages: [], queue });
+  });
+
+  it("keeps shared native history until the last workspace tab closes", () => {
+    const session = makeSession(8_000_000);
+    const { store, actions } = setup([makeTab("s1"), { ...makeTab("s1"), workspacePath: "/other" }],
+      { "omp/s1": session });
+    const cancel = vi.fn();
+    store.setState({ cancelSubagentStatusRefresh: cancel });
+    actions.closeTab("omp", "s1", "/other");
+    expect(store.getState().bySession["omp/s1"]).toBe(session);
+    expect(cancel).not.toHaveBeenCalled();
+    actions.closeTab("omp", "s1", "/ws");
+    expect(store.getState().bySession["omp/s1"]).toBeUndefined();
+    expect(cancel).toHaveBeenCalledExactlyOnceWith("omp/s1");
+  });
+
+  it("does not re-price growing messages per delta and rechecks the count once all turns settle", async () => {
+    const tabs = Array.from({ length: 6 }, (_, i) => makeTab(String(i)));
+    const bySession = Object.fromEntries(tabs.map(({ sessionId }) =>
+      ["omp/" + sessionId, { ...makeSession(10), streaming: true }]));
+    const { store, actions } = setup(tabs, bySession);
+    for (const tab of tabs) actions.closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+    expect(Object.keys(store.getState().bySession)).toHaveLength(6);
+    const toJSON = vi.fn(() => "argument");
+    for (let i = 0; i < 10; i++) {
+      const messages = [{ ...bySession["omp/5"].messages[0], args: { toJSON }, text: String(i) }];
+      store.setState({ bySession: { ...bySession, "omp/5": { ...bySession["omp/5"], messages } } });
+      await Promise.resolve();
+    }
+    expect(toJSON).not.toHaveBeenCalled();
+    for (const key of Object.keys(bySession).reverse()) {
+      store.setState(s => ({ bySession: { ...s.bySession, [key]: { ...s.bySession[key], streaming: false } } }));
+    }
+    await Promise.resolve();
+    expect(Object.keys(store.getState().bySession)).toEqual(["omp/2", "omp/3", "omp/4", "omp/5"]);
+    expect(toJSON).toHaveBeenCalledTimes(1);
   });
 
   it("evicts oversized closed sessions beyond the byte budget even below count limit", () => {

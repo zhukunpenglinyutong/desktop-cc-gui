@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ReactMarkdown from "react-markdown";
 import { copyText } from "@/lib/clipboard";
 import Markdown from "./Markdown";
+import { TimelineVisibleContext } from "./timeline-visibility";
 import { markdownRegistry } from "@ccgui/plugin-sdk";
 import type { Disposer } from "@ccgui/plugin-sdk";
 import { resetMarkdownImageCaches } from "./markdown-image-source";
@@ -56,6 +57,95 @@ async function renderStream(text: string, streaming = true) {
   await act(async () => root.render(<Markdown text={text} workspacePath="/ws" streaming={streaming} />));
   await act(async () => vi.advanceTimersByTime(350));
 }
+
+describe("Markdown visibility and live reveal", () => {
+  it("only listens for document visibility while a visible reply can animate", async () => {
+    vi.useFakeTimers();
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    const listeners = () =>
+      add.mock.calls.filter(([event]) => event === "visibilitychange").length -
+      remove.mock.calls.filter(([event]) => event === "visibilitychange").length;
+    const render = (visible: boolean, streaming: boolean, text: string) =>
+      act(async () => root.render(
+        <TimelineVisibleContext.Provider value={visible}>
+          {Array.from({ length: 10 }, (_, i) => <Markdown key={i} text={String(i)} workspacePath="/ws" />)}
+          <Markdown text={text} workspacePath="/ws" streaming={streaming} />
+        </TimelineVisibleContext.Provider>,
+      ));
+    const tail = "开始 👩‍💻 接收到新内容";
+    try {
+      await render(true, false, "开始");
+      expect(listeners()).toBe(0);
+      await render(true, true, "开始");
+      // Append after the parse throttle window so the only pending work
+      // is the reveal frame and its watchdog.
+      await act(async () => vi.advanceTimersByTime(350));
+      await render(true, true, tail);
+      expect(listeners()).toBe(1);
+      expect(vi.getTimerCount()).toBe(2);
+      await render(false, true, tail);
+      expect(listeners()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(container.textContent).toContain(tail);
+      const restored = tail + " 后台增量";
+      await render(true, true, restored);
+      expect(listeners()).toBe(1);
+      expect(container.textContent).toContain(restored);
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => vi.advanceTimersByTime(350));
+      const next = restored + " 实时增量";
+      await render(true, true, next);
+      expect(container.textContent).toContain(restored);
+      expect(container.textContent).not.toContain(next);
+      expect(vi.getTimerCount()).toBe(2);
+      await render(true, false, next);
+      expect(listeners()).toBe(0);
+      expect(container.textContent).toContain(next);
+      expect(vi.getTimerCount()).toBe(0);
+      await render(true, true, next);
+      await act(async () => root.render(null));
+      expect(listeners()).toBe(0);
+    } finally {
+      add.mockRestore();
+      remove.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("finishes on document hide, keeps animating on blur and resumes after visibility returns", async () => {
+    vi.useFakeTimers();
+    let hidden = false;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    const stream = (text: string) =>
+      act(async () => root.render(<Markdown text={text} workspacePath="/ws" streaming />));
+    try {
+      await renderStream("初始");
+      await stream("初始 👋");
+      act(() => { window.dispatchEvent(new Event("blur")); });
+      expect(vi.getTimerCount()).toBe(2);
+      hidden = true;
+      act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(container.textContent).toBe("初始 👋");
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => vi.advanceTimersByTime(350));
+      await stream("初始 👋 后台");
+      expect(container.textContent).toBe("初始 👋 后台");
+      expect(vi.getTimerCount()).toBe(0);
+      hidden = false;
+      act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      await act(async () => vi.advanceTimersByTime(350));
+      await stream("初始 👋 后台 继续");
+      expect(vi.getTimerCount()).toBe(2);
+      await act(async () => vi.advanceTimersByTime(350));
+      expect(container.textContent).toBe("初始 👋 后台 继续");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      Reflect.deleteProperty(document, "hidden");
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("Markdown markdownRegistry merge (plan §4.2 #5)", () => {
   it("reuses completed Markdown without disturbing selection, code copy or the reveal cursor", async () => {
@@ -254,6 +344,57 @@ describe("Markdown markdownRegistry merge (plan §4.2 #5)", () => {
 });
 
 describe("large document rendering", () => {
+  const renderOnTimeline = (text: string, visible: boolean, streaming = false) =>
+    act(async () => root.render(
+      <TimelineVisibleContext.Provider value={visible}>
+        <Markdown text={text} workspacePath="/ws" streaming={streaming} />
+      </TimelineVisibleContext.Provider>,
+    ));
+
+  it("pauses fence highlights and releases pending selection listeners while hidden", async () => {
+    vi.useFakeTimers();
+    const body = "const value = '原文';\n".repeat(1600);
+    const source = "```ts\n" + body + "```";
+    try {
+      await renderOnTimeline(source, true, true);
+      const code = container.querySelector("pre code")!;
+      const before = code.querySelectorAll(".hljs-keyword").length;
+      expect(before).toBeGreaterThan(0);
+      expect(before).toBeLessThan(1600);
+      await renderOnTimeline(source, false, true);
+      for (let i = 0; i < 4; i++) await act(async () => vi.advanceTimersByTime(32));
+      expect(code.querySelectorAll(".hljs-keyword")).toHaveLength(before);
+      expect(code.textContent).toBe(body);
+      expect(vi.getTimerCount()).toBe(0);
+
+      await renderOnTimeline(source, true, true);
+      const range = document.createRange();
+      range.selectNodeContents(code.children[1]);
+      window.getSelection()!.addRange(range);
+      const selected = range.toString();
+      expect(selected.length).toBeGreaterThan(0);
+      await act(async () => vi.advanceTimersByTime(32));
+      await renderOnTimeline(source, false, true);
+      expect(window.getSelection()!.toString()).toBe(selected);
+      await act(async () => {
+        window.getSelection()!.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+        // Flush the selectionchange event also queued by removeAllRanges.
+        vi.advanceTimersByTime(0);
+      });
+      expect(code.querySelectorAll(".hljs-keyword")).toHaveLength(before);
+      expect(vi.getTimerCount()).toBe(0);
+      await renderOnTimeline(source, true, true);
+      for (let i = 0; i < 4; i++) await act(async () => vi.advanceTimersByTime(32));
+      expect(container.querySelector("pre code")).toBe(code);
+      expect(code.querySelectorAll(".hljs-keyword")).toHaveLength(1600);
+      expect(code.textContent).toBe(body);
+    } finally {
+      window.getSelection()!.removeAllRanges();
+      vi.useRealTimers();
+    }
+  });
+
   it("skips full parses while a standalone long fence grows and rechecks a tentative closing line", async () => {
     vi.useFakeTimers();
     const prefix = "```ts\nconst name = '👩‍💻';\n// " + "长".repeat(18_000);
@@ -418,6 +559,44 @@ describe("large document rendering", () => {
     { length: 320 },
     (_, i) => `## 段${i}\n\n内容 ${"字".repeat(40)} **粗体${i}**`,
   ).join("\n\n");
+
+  it("pauses historical parsing before and between batches and retains completed chunks", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(ReactMarkdown).mockClear();
+      await renderOnTimeline(largeText, true);
+      await renderOnTimeline(largeText, false);
+      for (let i = 0; i < 4; i++) await act(async () => vi.advanceTimersByTime(32));
+      expect(vi.mocked(ReactMarkdown)).not.toHaveBeenCalled();
+      expect(container.textContent).toBe(largeText);
+      expect(vi.getTimerCount()).toBe(0);
+
+      await renderOnTimeline(largeText, true);
+      await act(async () => vi.advanceTimersByTime(16));
+      const before = container.querySelectorAll("strong").length;
+      expect(before).toBeGreaterThan(0);
+      expect(before).toBeLessThan(320);
+      await renderOnTimeline(largeText, false);
+      await act(async () => vi.advanceTimersByTime(128));
+      expect(container.querySelectorAll("strong")).toHaveLength(before);
+      expect(vi.getTimerCount()).toBe(0);
+
+      await renderOnTimeline(largeText, true);
+      for (let i = 0; i < 4; i++) await act(async () => vi.advanceTimersByTime(32));
+      const last = container.querySelectorAll("strong")[319];
+      expect(last.textContent).toBe("粗体319");
+      vi.mocked(ReactMarkdown).mockClear();
+      await renderOnTimeline(largeText, false);
+      await renderOnTimeline(largeText, true);
+      await act(async () => vi.advanceTimersByTime(32));
+      expect(container.querySelectorAll("strong")[319]).toBe(last);
+      expect(vi.mocked(ReactMarkdown)).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   async function settleLargeRender() {
     // The plain snapshot paints first, then a transition mounts the chunks.
     for (let i = 0; i < 5; i += 1) {

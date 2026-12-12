@@ -32,7 +32,7 @@ export interface SessionState {
   historyReloadId?: number;
   /** First-page/pagination read still owned by this particular cached entry. */
   historyReadId?: number;
-  /** Only actionable cards survived closed-tab transcript eviction. */
+  /** Reload history on reopen. Pending controls and unsent input can outlive it. */
   historyEvicted?: boolean;
   streaming: boolean;
   /** Epoch ms when the current streaming turn began; drives the tail
@@ -219,6 +219,10 @@ export type SetFn<T extends BySessionSlice> = (fn: (s: T) => Partial<T>) => void
  * the run settles (done/error) or is interrupted — the map must not grow
  * monotonically over the app's lifetime. */
 export const runRouting = new Map<string, string>();
+
+/** Bounded by engine-events. If a closed transcript is evicted, its run
+ * can still be explicitly resumed without retaining that transcript. */
+export const settledRuns = new Map<string, { kind: "done" | "error"; evictedKey?: string }>();
 
 export function rememberSettledRun(session: SessionState | undefined, runId: string): string[] {
   return [...(session?.settledRunIds ?? []).filter((id) => id !== runId), runId].slice(-32);

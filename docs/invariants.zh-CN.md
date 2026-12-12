@@ -25,6 +25,9 @@ pnpm bench:reveal
 | 滚动跟随 | 上滚阅读时不被拉回。下滚到底后，即使离屏的回复重新挂载时变高也能继续跟随。较新的上滚手势优先 | [滚动时序](../src/features/chat/components/use-scroll-follow.test.ts) 覆盖滚轮事件发生在原生滚动之前和之后，以及相反方向的连续手势 |
 | 工具事件 | 开始调用时无需给历史序号建索引。结果按调用 ID 对应，乱序或重复序号保留原有补丁行为 | [工具批处理](../src/features/chat/store/tool-batching.test.ts) 覆盖反序结果、旧序号、无 ID 回退和历史读取次数 |
 | 会话隔离和终态 | 各会话的正文、思考和工具内容分别有序。普通迟到增量或重试不能复活已完成或出错的运行。显式恢复另有语义 | [双会话交错](../src/features/chat/store/tool-batching.test.ts) 生成分批边界及终态前后事件，检查路由和队列消费次数。历史修复 `009bc643d` |
+| 关闭会话 | 活跃任务不被淘汰。历史晚到、终态和临时键转正后重新核算预算。保留待发队列和可操作卡片。删除后不能通过旧的恢复事件重新挂接 | [真实状态仓库](../src/features/chat/store.test.ts)、[关闭预算](../src/features/chat/store/tabs.test.ts)、[重试生命周期](../src/features/chat/store/subagent-status.test.ts) 覆盖关闭重开、同批与跨批恢复、跨引擎同名会话、发送回执晚到及重试期间关闭 |
+| 隐藏时间线 | 隐藏后停止渐显、分批解析和头像动画。返回保留原位置并显示最新文字。可见的非焦点分屏继续工作 | [分屏切换](../src/features/chat/session-timeline-keepalive.test.tsx)、[Markdown](../src/features/chat/components/Markdown.test.tsx)、[头像](../src/features/bots/bot-avatar-view.test.tsx) |
+| 历史图片 | 共享在途缩略图读取，卸载时解除订阅。跨消息选择只允许最后一次有效点击打开预览 | [图片回归](../src/features/chat/components/MessageImages.test.tsx) 交错读取成功、失败、换图、关闭与快速重挂载 |
 | 启动模型 | 显式选择优先，其次是上次请求和引擎默认值。回报名称和历史模型名不影响下一次请求 | [#1554 回归](../src/features/chat/launch-model.test.ts) 包含无请求记录、只有一条历史模型名和用户主动选择带 `-code` 的名称 |
 | 持久化 | 相同会话 ID 在不同引擎下独立。乱序写入后，重开数据库仍读取时间戳最新的请求模型 | [数据库测试](../src-tauri/src/db.rs) 的 `session_model_survives_reopen_per_engine_and_session_in_any_write_order` 穷举三次写入的六种排列，含无记录的引擎 |
 | 分屏 | 在一致的页签快照下，非空格子只引用已打开的会话，同一会话至多占一格。空格可以重复 | [分屏同步](../src/features/chat/split/store.test.ts) 覆盖关闭活动页签、切换到空格、草稿转正、拖放及冷启动时暂未取得页签列表 |
@@ -170,3 +173,20 @@ pnpm bench:reveal
 | 10 万 | 87.3 → 104.1 | 65.7 → 43.0 | 130.4 → 69.4 | 51.4 → 26.4 | 51.4 → 57.0 |
 
 10 万字符代码生成期间，Chromium 累计流式渲染耗时从 80.1ms 降到 5.5ms，最长帧间隔从 21.8ms 增到 23.0ms。分批高亮缩短了收尾时最长的一帧，代价是全部上色需要更多时间。历史加载时 10 万字符的最长帧间隔仍高于 32ms 的本地挑战目标。两套回放只覆盖单条回复组件，不包括真实引擎、IPC、完整时间线或屏幕绘制。
+
+### 关闭会话与空闲时间线
+
+在 macOS ARM64 的无头 Chromium 148 中，使用同一份[资源回放](../tests/browser/README.md#closed-tabs-and-idle-timelines)对比 `ca2f0e27a` 与本次修改。生产构建，1440 × 960 视口，常规动效。每次使用新的浏览器上下文，交替测量各 5 次，取中位数。使用真实的前端时间线和状态仓库，数据为合成消息，IPC 由桩替代。
+
+| 指标 | 修改前 | 修改后 |
+|---|---:|---:|
+| 切到纯文字会话后，3 条隐藏时间线的 18 个头像重绘次数 | 544 | 0 |
+| 上述空闲场景的渲染主线程 CPU 时间，固定 2 秒 | 218.37 ms | 0.14 ms |
+| 空闲时文档上的 `visibilitychange` 监听数 | 42 | 0 |
+| 10 个生成中的标签关闭并全部结束后保留的完整历史数 | 10 | 3 |
+| 垃圾回收后 V8 外部存储增量 | 22.0 MB | 6.6 MB |
+| 同期 V8 堆内已用空间增量 | 168 kB | 184 kB |
+
+重绘计数包含采样准备，窗口中位数分别为 2038 ms 和 2028 ms。切回带头像的会话后两版都恢复动画。卸载时间线后文档监听数都回到 0。CPU 取自 Chromium 的 `ThreadTime`，没有测量 Tauri 整机占用、GPU 或引擎。
+
+内存数据相对卸载时间线后的空状态计算，单位按十进制换算。每份历史含主消息和子代理各一个独立的 110 万字符 ASCII 工具结果。该环境里这些文本计入 `backingStorageSize`，堆内 `usedSize` 略增。关闭缓存的目标上限为 4 份、合计估算 800 万 UTF-16 单元，按关闭先后顺序淘汰。运行中允许暂时超过预算，结束后同批复查。未发送的队列、待处理卡片和运行标识另行保留。该预算不能用于推断进程的内存上限。

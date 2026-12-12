@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import FileImage from "lucide-react/dist/esm/icons/file-image";
 import { ipc } from "@/lib/ipc";
 import { ImageLightbox } from "@/components/base/image-lightbox";
@@ -21,6 +21,8 @@ function isStoreRef(ref: string): boolean {
 const THUMB_CACHE_MAX_ENTRIES = 48;
 const THUMB_CACHE_MAX_CHARS = 16_000_000;
 const thumbCache = new Map<string, string>();
+type ThumbListener = (url: string | null) => void;
+const pendingThumbs = new Map<string, Set<ThumbListener>>();
 let thumbCacheChars = 0;
 
 function cachedThumb(ref: string): string | undefined {
@@ -48,6 +50,23 @@ function rememberThumb(ref: string, url: string): void {
   }
 }
 
+/** Share a cold read across rows. Listeners can detach on unmount even
+ * when the IPC promise never settles. Cap the tracked references too. */
+function loadThumb(ref: string): Set<ThumbListener> {
+  const pending = pendingThumbs.get(ref);
+  if (pending) return pending;
+  const listeners = new Set<ThumbListener>();
+  if (pendingThumbs.size < THUMB_CACHE_MAX_ENTRIES) pendingThumbs.set(ref, listeners);
+  const settle = (url: string | null) => {
+    if (pendingThumbs.get(ref) === listeners) pendingThumbs.delete(ref);
+    if (url !== null) rememberThumb(ref, url);
+    for (const notify of listeners) notify(url);
+    listeners.clear();
+  };
+  void ipc.loadSessionImage(ref, false).then(settle, () => settle(null));
+  return listeners;
+}
+
 /** URLs known without a request: data URLs, unavailable markers, cached thumbnails. */
 function knownUrls(images: string[]): Record<string, string | null> {
   const known: Record<string, string | null> = {};
@@ -68,6 +87,10 @@ function imageName(ref: string): string {
   return fileName(ref);
 }
 
+// Rows share a modal surface. A new click retires the previous row's
+// pending or open preview, without caching the original in this map.
+const closeActivePreview = new WeakMap<Document, () => void>();
+
 /** Image attachments of one user message. Data URLs render directly; stored
  * history images resolve to a thumbnail through `load_session_image`; file
  * paths resolve through `read_file`. Unreadable files (e.g. pasted images
@@ -77,53 +100,68 @@ export function MessageImages({ images }: { images: string[] }) {
   // ref -> resolved URL; absent = still loading, null = unreadable.
   const [urls, setUrls] = useState<Record<string, string | null>>(() => knownUrls(images));
   const [zoom, setZoom] = useState<{ src: string; name: string } | null>(null);
+  const previewRequest = useRef<{ ref: string; owner: Document } | null>(null);
+  const release = useCallback(() => {
+    const request = previewRequest.current;
+    if (!request) return;
+    closeActivePreview.delete(request.owner);
+    previewRequest.current = null;
+  }, []);
+  const close = useCallback(() => {
+    release();
+    setZoom(null);
+  }, [release]);
   // A kept-alive timeline hides with visibility:hidden; a modal <dialog> left
-  // open in it stays modal but invisible and blocks the whole window.
+  // open in it stays modal but invisible and blocks the whole window. Also
+  // invalidate in-flight originals so returning to the tab cannot reopen it.
   const timelineVisible = useTimelineVisible();
-  useEffect(() => {
-    if (!timelineVisible) setZoom(null);
-  }, [timelineVisible]);
+  useLayoutEffect(() => {
+    if (previewRequest.current && (!timelineVisible || !images.includes(previewRequest.current.ref))) close();
+  }, [images, timelineVisible, close]);
+  useLayoutEffect(() => release, [release]);
 
   useEffect(() => {
     let cancelled = false;
+    const unsubscribe: Array<() => void> = [];
     const initial = knownUrls(images);
     setUrls(initial);
     for (const ref of images) {
       if (Object.hasOwn(initial, ref)) continue;
-      const resolved = isStoreRef(ref)
-        ? ipc.loadSessionImage(ref, false).then((url) => {
-            rememberThumb(ref, url);
-            return url;
-          })
-        : ipc.readFile(ref).then((content) => {
-            if (content.kind !== "image") throw new Error("not an image");
-            return content.dataUrl;
-          });
-      resolved
-        .then((url) => {
-          if (cancelled) return;
-          setUrls((prev) => ({ ...prev, [ref]: url }));
-        })
-        .catch(() => {
-          if (!cancelled) setUrls((prev) => ({ ...prev, [ref]: null }));
-        });
+      const update: ThumbListener = (url) => {
+        if (!cancelled) setUrls((prev) => ({ ...prev, [ref]: url }));
+      };
+      if (isStoreRef(ref)) {
+        const listeners = loadThumb(ref);
+        listeners.add(update);
+        unsubscribe.push(() => listeners.delete(update));
+      } else {
+        void ipc.readFile(ref).then(
+          (content) => update(content.kind === "image" ? content.dataUrl : null),
+          () => update(null),
+        );
+      }
     }
     return () => {
       cancelled = true;
+      for (const detach of unsubscribe) detach();
     };
   }, [images]);
 
-  const open = (ref: string, url: string, name: string) => {
+  const open = (owner: Document, ref: string, url: string, name: string) => {
+    if (!timelineVisible) return;
+    closeActivePreview.get(owner)?.();
+    const request = { ref, owner };
+    previewRequest.current = request;
+    closeActivePreview.set(owner, close);
+    const show = (src: string) => {
+      if (previewRequest.current === request) setZoom({ src, name });
+    };
     if (!isStoreRef(ref)) {
-      setZoom({ src: url, name });
+      show(url);
       return;
     }
-    ipc
-      .loadSessionImage(ref, true)
-      .then((src) => setZoom({ src, name }))
-      // The thumbnail is already in hand; a failed original still lets the
-      // user see the image instead of an empty lightbox.
-      .catch(() => setZoom({ src: url, name }));
+    // Only the latest selection can open the original or its fallback.
+    void ipc.loadSessionImage(ref, true).then(show, () => show(url));
   };
 
   return (
@@ -157,7 +195,7 @@ export function MessageImages({ images }: { images: string[] }) {
             <button
               key={ref}
               type="button"
-              onClick={() => open(ref, url, name)}
+              onClick={(event) => open(event.currentTarget.ownerDocument, ref, url, name)}
               className="cursor-zoom-in overflow-hidden rounded-lg"
               aria-label={name}
             >
@@ -172,7 +210,7 @@ export function MessageImages({ images }: { images: string[] }) {
         })}
       </div>
       {zoom && timelineVisible && (
-        <ImageLightbox src={zoom.src} name={zoom.name} onClose={() => setZoom(null)} />
+        <ImageLightbox src={zoom.src} name={zoom.name} onClose={close} />
       )}
     </>
   );

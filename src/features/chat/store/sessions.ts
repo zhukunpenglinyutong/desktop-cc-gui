@@ -1200,7 +1200,10 @@ export function createSessionActions(
         sessionSelection(get(), engine, sessionId, workspacePath),
       );
       const existing = get().bySession[key];
-      if (existing?.loading) return;
+      // A follow-up can resume after its original transcript was evicted.
+      // Defer the missing page until the next idle selection, so a disk
+      // snapshot cannot overwrite live chunks.
+      if (existing?.loading || (existing?.historyEvicted && existing.streaming)) return;
       if (existing && !existing.historyEvicted && existing.messages.length > 0) {
         void refreshSubagentStatus(key);
         return;

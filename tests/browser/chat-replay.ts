@@ -6,7 +6,19 @@ const mode = ["rich50", "rich100", "code50", "code100", "grow50", "grow100"].fin
 
 // Load only one fixture. The document benchmark should not allocate the ten
 // session histories, and the timeline replay should retain its lazy renderer.
-if (mode) {
+if (params.has("resources") && !params.has("native")) {
+  // closeTab persists the remaining tab list. The synthetic store must
+  // neither read nor overwrite the developer's restored tabs on this origin.
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: { getItem: () => null, setItem() {}, removeItem() {} },
+  });
+  const output = document.querySelector("output")!;
+  void import("./chat-resources").then(({ runResources }) => runResources(output)).catch(error => {
+    output.textContent = JSON.stringify({ status: "ERROR", error: String(error) });
+    output.dataset.phase = "error";
+  });
+} else if (mode) {
   const output = document.querySelector("output")!;
   const native = params.has("native");
   void import("./long-markdown").then(async ({ runLongMarkdown }) => {

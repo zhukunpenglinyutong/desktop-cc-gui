@@ -53,6 +53,37 @@ Exclude that run from timing comparisons. The separate
 `pnpm bench:chat-stream` command times event routing, manual flushes and tool
 updates without mounting React or pacing the input in real time.
 
+### Closed tabs and idle timelines
+
+Append `?resources` to the replay URL in a fresh, foreground browser tab.
+This runs with synthetic sessions, page-local storage stubs and no native
+commands. Four real timelines share the same viewport. Three have six
+generated bot badges each. The fourth has only text. The fixture switches
+to the fourth, waits for layout to settle, counts avatar canvas clears for
+about two seconds, then returns to the first. `PASS` requires all 18 canvases
+to stay mounted with zero idle draws. Motion must run before and after the
+switch unless reduced motion is enabled.
+
+After unmounting, the fixture closes ten running tabs and delivers their
+`done` events in one batch. Each tab has two independent 1.1 million byte
+ASCII tool results, one in each history array. All ten must survive close.
+After settlement only the newest three full histories should remain, with
+no open tabs, routed runs or streaming flags.
+
+For manual profiling use `?resources&step`. Click Next to leave each phase.
+Use a fresh browser context for each run and keep the page visible throughout.
+
+1. At `idle` count document `visibilitychange` listeners and measure the
+   difference in CDP `Performance.getMetrics` ThreadTime over two seconds
+   with `Performance.enable({timeDomain: "threadTicks"})`. This is renderer
+   main-thread CPU time. The draw counter also covers profiler setup until
+   Next, so use `idleMs` for its exact duration.
+2. At `empty` collect garbage with `HeapProfiler.collectGarbage`, then
+   record `Runtime.getHeapUsage`. Click Next and repeat at `done`. Compare
+   `backingStorageSize` and `usedSize` separately. Chromium can keep the
+   decoded strings outside the JS heap. Neither value measures process RSS.
+   Timings are diagnostic only. See the [recorded comparison](../../docs/invariants.zh-CN.md#关闭会话与空闲时间线).
+
 ### Native WebView replay
 
 Run `pnpm bench:chat:native` with the project's Rust and Tauri build tools
