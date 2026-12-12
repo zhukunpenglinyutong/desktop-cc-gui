@@ -187,6 +187,28 @@ describe("buildRows hidden agent status deliveries", () => {
     expect(rows[2]).toMatchObject({ kind: "process", firstSeq: 4 });
   });
 
+  it("keeps one turn end when a compaction summary splits a continued reply", () => {
+    // What pi writes when it auto-compacts mid-turn and then answers: the
+    // summary is a record inside one turn, not a turn boundary.
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "检查一下那个文件", ts: null },
+      { seq: 2, role: "assistant", text: "正在检查。", ts: null },
+      { seq: 3, role: "tool", text: "read · a.ts", ts: null },
+      { seq: 4, role: COMPACT_SUMMARY_ROLE, text: "## 目标", ts: null },
+      { seq: 5, role: "assistant", text: "结果是这样。", ts: null },
+    ];
+
+    const rows = buildRows(messages);
+
+    // The grey line stays where the compaction happened...
+    expect(rows[3]).toEqual({ kind: "curtain", seq: 4, done: true });
+    // ...but it does not reopen the turn: only the last segment of the reply
+    // carries the footer and the fork entry, exactly one per turn.
+    expect(rows[1]).toEqual({ kind: "msg", message: messages[1], turnFinal: false });
+    expect(rows[4]).toEqual({ kind: "msg", message: messages[4], turnFinal: true });
+    expect(rows.filter((row) => row.kind === "msg" && row.turnFinal)).toHaveLength(1);
+  });
+
   it("turns a reloaded compaction summary into the finished curtain line", () => {
     const messages: Message[] = [
       { seq: 1, role: "user", text: "读一下那个文件", ts: null },

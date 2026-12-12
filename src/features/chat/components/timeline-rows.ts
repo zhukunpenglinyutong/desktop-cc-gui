@@ -161,10 +161,14 @@ export function buildRows(messages: Message[]): TimelineRow[] {
   let seenAssistant = false;
   for (let j = rows.length - 1; j >= 0; j--) {
     const row = rows[j];
-    // A curtain row is a turn boundary like the user row it replaces: the
-    // reply before it is final, the one after it starts a fresh turn.
+    // A host `/compact` curtain is a turn boundary like the user row it
+    // replaces: the reply before it is final, the one after it starts a fresh
+    // turn. A reloaded compaction summary (`done`) is not a boundary — pi and
+    // omp auto-compact in the middle of a turn and then continue the same
+    // reply, so resetting here marked both segments final and offered the
+    // fork entry twice in one turn (#1618).
     if (row.kind === "curtain") {
-      seenAssistant = false;
+      if (!row.done) seenAssistant = false;
       continue;
     }
     if (row.kind !== "msg") continue;
