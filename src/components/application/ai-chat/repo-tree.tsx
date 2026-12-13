@@ -767,8 +767,9 @@ export function SidebarDisclosure({
         expanded ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
       )}
     >
-      {/* overflow-clip preserves clipping without becoming the sticky arrow's scroll container. */}
-      <div className="min-h-0 overflow-clip">{mounted ? children : null}</div>
+      {/* Keep the sticky arrow tied to the sidebar scroller. With overflow-clip,
+          the grid item also needs min-w-0 so long titles can't widen the group. */}
+      <div className="min-h-0 min-w-0 overflow-clip">{mounted ? children : null}</div>
     </div>
   );
 }

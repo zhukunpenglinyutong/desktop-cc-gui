@@ -32,17 +32,16 @@ import {
   drainPending,
   dropOrphanRun,
   migratePendingStream,
-  moveRetryingFlag,
-  moveStreamingFlag,
+  moveSessionFlag,
   patchSession,
   resolveSessionEffort,
   resolveSessionModel,
   rememberSettledRun,
   routeRun,
   runRouting,
+  settledRuns,
   scheduleDeltaFlush,
-  setRetryingFlag,
-  setStreamingFlag,
+  setSessionFlag,
   settleLiveRows,
   touchRun,
   untrackRun,
@@ -989,6 +988,7 @@ function onSession(
       sessionKey(t.engine, t.sessionId, t.workspacePath) === pendingKey));
   const ownsTab = (t: ActiveSession) => ownsPendingTab &&
     (!launchId || t.launchId === launchId);
+  const ownsComposer = ownsPendingTab || fromKey.startsWith("launch:");
   const sentModel = launchId && fromKey !== newKey ? state.bySession[fromKey]?.requestedModel : undefined;
   if (sentModel) {
     void ipc
@@ -1054,7 +1054,7 @@ function onSession(
     // must never touch the draft: the user is typing the next message while
     // this event lands. When the keys differ, the pending draft follows the
     // tab, but never over an already-typed native draft.
-    if (ownsPendingTab && fromKey !== newKey && drafts[fromKey] !== undefined) {
+    if (ownsComposer && fromKey !== newKey && drafts[fromKey] !== undefined) {
       if (drafts[newKey] === undefined) drafts[newKey] = drafts[fromKey];
       delete drafts[fromKey];
     }
@@ -1062,12 +1062,12 @@ function onSession(
     // composer reads the native key afterwards, so chips left under `new:`
     // would vanish from the very conversation that sent them. The recorded
     // move also redirects a picture that is still being saved.
-    const attachments = ownsPendingTab ? moveComposerState(s, fromKey, newKey) : {};
+    const attachments = ownsComposer ? moveComposerState(s, fromKey, newKey) : {};
     const sessionContributions = ownsPendingTab
       ? migrateSessionContributions(s.sessionContributions, event.engine, workspacePath, nativeId)
       : undefined;
-    const streamingByKey = moveStreamingFlag(s.streamingByKey, fromKey, newKey);
-    const retryingByKey = moveRetryingFlag(s.retryingByKey, fromKey, newKey);
+    const streamingByKey = moveSessionFlag(s.streamingByKey, fromKey, newKey);
+    const retryingByKey = moveSessionFlag(s.retryingByKey, fromKey, newKey);
     const activeNext =
       s.active && ownsTab(s.active) &&
       s.active.engine === event.engine &&
@@ -1229,8 +1229,8 @@ export function settleOrphanedRuns(
     let retryingByKey = s.retryingByKey;
     let bySession = s.bySession;
     for (const [, key] of orphaned) {
-      streamingByKey = setStreamingFlag(streamingByKey, key, false);
-      retryingByKey = setRetryingFlag(retryingByKey, key, false);
+      streamingByKey = setSessionFlag(streamingByKey, key, false);
+      retryingByKey = setSessionFlag(retryingByKey, key, false);
       const cur = bySession[key];
       if (cur?.streaming || cur?.retry) {
         if (bySession === s.bySession) bySession = { ...s.bySession };
@@ -1355,8 +1355,8 @@ function onError(
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, false),
-      retryingByKey: setRetryingFlag(s.retryingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
   // The run is over: drop its routing entry and usage bookkeeping so the
@@ -1386,6 +1386,10 @@ function onError(
 }
 
 function localizedEngineError(message: string): string {
+  const permissionFailure = "CCGUI_OPENCODE_PERMISSION_REPLY_FAILED: ";
+  if (message.startsWith(permissionFailure)) {
+    return i18n.t("chat.opencodePermissionReplyFailed", { detail: message.slice(permissionFailure.length) });
+  }
   if (message === "CCGUI_QODER_MCP_LOGIN_INCOMPLETE") {
     return i18n.t("chat.qoderMcpLoginIncomplete");
   }
@@ -1493,19 +1497,8 @@ function onPermissionDenied(
   const path = data.path?.trim() || null;
   const message = (data.message ?? "").trim();
   const toolUseId = data.toolUseId?.trim() || null;
-  // Fold unflushed chunks first so the card lands after the streamed text.
-  const pending = drainPending(key);
   let rowSeq = -1;
-  deps.set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
-    const base = pending
-      ? applyStreamParts(
-          cur.messages,
-          pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
-        )
-      : cur.messages;
-    const messages = settleLiveRows(base);
+  updateLiveMessages(deps, key, event, (messages) => {
     // The result line repeats the turn's denials, and its copy can disagree
     // with the mid-turn one on path and text (e.g. a path scraped from the
     // error text vs none in the tool input): the same call id is the same
@@ -1516,31 +1509,16 @@ function onPermissionDenied(
         ((toolUseId !== null && m.grant?.toolUseId === toolUseId) ||
           ((path ? m.path === path : m.text === message) && m.grant?.status !== "declined")),
     );
-    // No new card, but the chunks drained above are out of the buffer now:
-    // keep them (still live, as the scheduled flush would), or the text
-    // streamed before this frame is lost.
-    if (dup) return pending ? { bySession: { ...s.bySession, [key]: { ...cur, messages: base } } } : {};
-    const seq = messages.length ? messages[messages.length - 1].seq + 1 : 1;
-    rowSeq = seq;
-    return {
-      bySession: {
-        ...s.bySession,
-        [key]: {
-          ...cur,
-          messages: [
-            ...messages,
-            {
-              role: "grant",
-              text: message,
-              path,
-              ts: new Date().toISOString(),
-              seq,
-              grant: { status: "pending" as const, toolUseId },
-            },
-          ],
-        },
-      },
-    };
+    if (dup) return null;
+    rowSeq = (messages.at(-1)?.seq ?? 0) + 1;
+    return [...messages, {
+      seq: rowSeq,
+      role: "grant",
+      text: message,
+      path,
+      ts: new Date().toISOString(),
+      grant: { status: "pending", toolUseId },
+    }];
   });
   // Preview the directory a grant would cover; failure is non-fatal — the
   // backend re-resolves inside grant_root.
@@ -1601,7 +1579,7 @@ function onToolPermission(
   let added = false;
   updateLiveMessages(deps, key, event, (messages) => {
     if (messages.some((m) => m.question?.permission &&
-      m.question.runId === event.runId && m.question.requestId === requestId)) return messages;
+      m.question.runId === event.runId && m.question.requestId === requestId)) return null;
     added = true;
     return [...messages, {
       seq: (messages.at(-1)?.seq ?? 0) + 1,
@@ -1688,70 +1666,42 @@ function onQuestion(
     ? frame.selectedCount !== null ||
       declaredMulti(deps.get().bySession[key]?.messages ?? [], frame)
     : spec.multiSelect === true;
-  // Fold unflushed chunks first so the card lands after the streamed text.
-  const pending = drainPending(key);
   let rowSeq = -1;
-  deps.set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
-    const base = pending
-      ? applyStreamParts(
-          cur.messages,
-          pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
-        )
-      : cur.messages;
-    const messages = settleLiveRows(base);
+  updateLiveMessages(deps, key, event, (messages) => {
     // A replayed frame (initialize re-arm) must not double-render the card.
     const dup = messages.some(
       (m) => m.role === "question" && m.question?.runId === event.runId && m.question.requestId === requestId,
     );
-    // No new card, but the chunks drained above are out of the buffer now:
-    // keep them (still live, as the scheduled flush would), or the text
-    // streamed before this frame is lost.
-    if (dup) return pending ? { bySession: { ...s.bySession, [key]: { ...cur, messages: base } } } : {};
-    const seq = messages.length ? messages[messages.length - 1].seq + 1 : 1;
-    rowSeq = seq;
-    return {
-      bySession: {
-        ...s.bySession,
-        [key]: {
-          ...cur,
-          messages: [
-            ...messages,
-            {
-              role: "question",
-              text: questions[0]?.question ?? "",
-              ts: new Date().toISOString(),
-              seq,
-              question: {
-                requestId,
-                runId: event.runId,
-                toolUseId: data.toolUseId ?? null,
-                ...(ompPermission && { kind: "permission" as const }),
-                // The CLI's runtime rows (free-form Other, done) are not the
-                // question's options: the card answers through the round.
-                questions:
-                  rpc && questions.length === 1
-                    ? [{ ...spec, multiSelect: multi, options: frame.options }]
-                    : questions,
-                status: "pending" as const,
-              },
-            },
-          ],
-        },
+    if (dup) return null;
+    rowSeq = (messages.at(-1)?.seq ?? 0) + 1;
+    return [...messages, {
+      seq: rowSeq,
+      role: "question",
+      text: spec.question ?? "",
+      ts: new Date().toISOString(),
+      question: {
+        requestId,
+        runId: event.runId,
+        toolUseId: data.toolUseId ?? null,
+        ...(ompPermission && { kind: "permission" as const }),
+        // The CLI's runtime rows (free-form Other, done) are not the
+        // question's options: the card answers through the round.
+        questions: rpc && questions.length === 1
+          ? [{ ...spec, multiSelect: multi, options: frame.options }]
+          : questions,
+        status: "pending",
       },
-    };
+    }];
   });
   if (rowSeq > 0 && rpc && multi) {
     openAskLoop(key, { base: frame.base, seq: rowSeq, requestId, runId: event.runId });
   }
-  if (rowSeq > 0) {
-    const qText = spec?.question || questions[0]?.question || "";
-    void notifyQuestion(key, qText);
-  }
+  if (rowSeq > 0) void notifyQuestion(key, spec.question || "");
 }
 
-/** Fold unflushed chunks before applying a live card update. */
+/** Fold unflushed chunks before applying a live card update. Returning null
+ * from the transform skips the card and keeps any drained rows live, so a
+ * replay cannot drop buffered text or split the next delta into a new row. */
 function updateLiveMessages(
   deps: EngineEventDeps,
   key: string,
@@ -1761,7 +1711,11 @@ function updateLiveMessages(
 ) {
   const pending = drainPending(key);
   deps.set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
+    // A plan can arrive after done evicted the transcript. The card
+    // alone cannot stand in for a fully loaded page on the next visit.
+    const cur = s.bySession[key] ?? (event.kind === "plan_draft" || event.kind === "plan_review"
+      ? { ...EMPTY_SESSION, historyEvicted: true }
+      : EMPTY_SESSION);
     const base = pending
       ? applyStreamParts(
           cur.messages,
@@ -1770,7 +1724,7 @@ function updateLiveMessages(
         )
       : cur.messages;
     const next = transform(settleLiveRows(base));
-    if (!next && !pending) return {};
+    if (!next && !pending) return s;
     return {
       bySession: { ...s.bySession, [key]: { ...cur, messages: next ?? base } },
       ...(next && review && {
@@ -1916,7 +1870,7 @@ function onRetry(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   }
   retryingKeys.add(key);
   if (!deps.get().retryingByKey[key]) {
-    deps.set((s) => ({ retryingByKey: setRetryingFlag(s.retryingByKey, key, true) }));
+    deps.set((s) => ({ retryingByKey: setSessionFlag(s.retryingByKey, key, true) }));
   }
   patchSession(deps.set, key, {
     retry: {
@@ -1935,7 +1889,7 @@ function clearRetry(key: string, deps: EngineEventDeps) {
   const state = deps.get();
   if (state.bySession[key]?.retry) patchSession(deps.set, key, { retry: null });
   if (state.retryingByKey[key]) {
-    deps.set((s) => ({ retryingByKey: setRetryingFlag(s.retryingByKey, key, false) }));
+    deps.set((s) => ({ retryingByKey: setSessionFlag(s.retryingByKey, key, false) }));
   }
 }
 
@@ -2052,8 +2006,8 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, false),
-      retryingByKey: setRetryingFlag(s.retryingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
   // The run is over: drop its routing entry so the map cannot grow forever.
@@ -2099,22 +2053,27 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
  *  events then flow like any live turn and its own `done` settles it again. */
 function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
   const state = deps.get();
+  const evictedKey = settledRuns.get(event.runId)?.evictedKey;
   const key =
     runRouting.get(event.runId) ??
     Object.keys(state.bySession).find((candidate) =>
       state.bySession[candidate]?.settledRunIds?.includes(event.runId),
-    );
-  if (!key) return;
+    ) ?? evictedKey;
+  if (!key || state.archivedSessionKeys?.[key]) return;
   settledRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
-    if (!cur?.settledRunIds?.includes(event.runId)) return {};
+    // Only the follow-up will be in memory. A later tab selection must
+    // still read the missing transcript, even after new messages arrive.
+    const partial = key === evictedKey && cur?.loading;
+    if (!partial && !cur?.settledRunIds?.includes(event.runId)) return {};
     return {
       bySession: {
         ...s.bySession,
         [key]: {
           ...cur,
-          settledRunIds: cur.settledRunIds.filter((id) => id !== event.runId),
+          ...(partial && { historyEvicted: true, loading: false, historyReadId: undefined }),
+          settledRunIds: cur?.settledRunIds?.filter((id) => id !== event.runId),
         },
       },
     };
@@ -2138,13 +2097,14 @@ function adoptObservedRun(
   const cur = deps.get().bySession[key];
   if (!cur?.streaming) {
     patchSession(deps.set, key, {
+      ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),
     });
   }
   if (!deps.get().streamingByKey[key]) {
     deps.set((s) => ({
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, true),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, true),
     }));
   }
 }
@@ -2154,7 +2114,7 @@ function adoptObservedRun(
 // Bound this history; real new turns always carry a fresh runId.
 // Exported like runRouting so tests can reset it — reusing one runId across
 // tests would otherwise leak the previous test's terminal state.
-export const settledRuns = new Map<string, "done" | "error">();
+export { settledRuns };
 const MAX_SETTLED_RUNS = 256;
 
 // 精确停止等待 IPC 回执时暂存终态，避免终态提前清理共享会话键。
@@ -2195,7 +2155,8 @@ export function handleEngineEvents(
       reopenSettledRun(event, deps);
       continue;
     }
-    const settled = settledRuns.get(event.runId);
+    const terminal = settledRuns.get(event.runId);
+    const settled = terminal?.kind;
     // Plans outlive their run's terminal event: expire_parked_plans settles
     // parked approvals after done/error at teardown (either order for a
     // kill), so plan events must reach the switch even then.
@@ -2253,19 +2214,12 @@ export function handleEngineEvents(
       replayBufferedEngineEvents(event.runId, deps);
     }
     const state = deps.get();
-    let key = runRouting.get(event.runId) ?? Object.keys(state.bySession).find(
+    let key = runRouting.get(event.runId) ?? terminal?.evictedKey ?? Object.keys(state.bySession).find(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     );
     if (key) touchRun(event.runId);
     if (!key && event.sessionId) {
       key = sessionKey(event.engine, event.sessionId, "");
-      // sessionId-only key lacks workspace; find active match
-      if (!(key in state.bySession)) {
-        const match = Object.keys(state.bySession).find(
-          (k) => k === key || k.endsWith(`/${event.sessionId}`),
-        );
-        if (match) key = match;
-      }
     }
     if (!key) {
       if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
@@ -2274,8 +2228,8 @@ export function handleEngineEvents(
       continue;
     }
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
-    if (event.kind === "done" || event.kind === "error") {
-      settledRuns.set(event.runId, event.kind);
+    if (!settled && (event.kind === "done" || event.kind === "error")) {
+      settledRuns.set(event.runId, { kind: event.kind });
       if (settledRuns.size > MAX_SETTLED_RUNS) {
         settledRuns.delete(settledRuns.keys().next().value!);
       }
@@ -2285,11 +2239,12 @@ export function handleEngineEvents(
       void ipc.computerUseSetActive?.(false)?.catch(() => {});
     }
     if (!isPlanEvent && !isCardSettlement &&
-      state.bySession[key]?.settledRunIds?.includes(event.runId)) {
+      (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
       // A usage report trailing the terminal event carries the turn's final
       // occupancy. Re-read it from the transcript instead of patching the
       // settled state — the file can lag the event, and refreshSessionUsage
       // retries briefly for exactly that.
+      if (!state.bySession[key]) continue;
       if (event.kind === "usage") {
         void deps.refreshSessionUsage?.(key)?.catch(() => {});
       } else if (

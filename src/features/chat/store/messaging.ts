@@ -13,15 +13,14 @@ import {
   applyStreamParts,
   drainPending,
   migratePendingStream,
-  moveRetryingFlag,
-  moveStreamingFlag,
+  moveSessionFlag,
   patchSession,
   resolveSessionEffort,
   routeRun,
   rememberSettledRun,
   runRouting,
-  setRetryingFlag,
-  setStreamingFlag,
+  settledRuns,
+  setSessionFlag,
   settleLiveRows,
   untrackRun,
 } from "./stream";
@@ -292,7 +291,7 @@ export function createMessagingActions(
     // Optimistic user message, right away: the hooks below can take up to
     // their timeout, and the turn must be visible (and stoppable) meanwhile.
     set((s) => ({
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, true),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, true),
     }));
     appendCommittedRows(
       set,
@@ -457,10 +456,24 @@ export function createMessagingActions(
       options?.onStarted?.({ runId: result.runId, sessionId: result.sessionId ?? null });
       // A whole turn can finish while invoke is still pending. Its session
       // event has then moved the state and done has removed the routing entry.
-      const knownKey = runRouting.get(result.runId) ?? Object.keys(get().bySession).find(
+      const terminal = settledRuns.get(result.runId);
+      const knownKey = runRouting.get(result.runId) ?? terminal?.evictedKey ?? Object.keys(get().bySession).find(
         (candidate) => get().bySession[candidate]?.settledRunIds?.includes(result.runId),
       );
-      const settled = knownKey && get().bySession[knownKey]?.settledRunIds?.includes(result.runId);
+      const settled = !!terminal || (knownKey && get().bySession[knownKey]?.settledRunIds?.includes(result.runId));
+      // A closed first turn can settle and be evicted before invoke returns.
+      // Its pending key is reusable. Retarget the old follow-up route, but
+      // never move a replacement tab, its draft or its running turn.
+      const detachedKey = `launch:${hookRunId}:${key}`;
+      const evictedPending = !tab.sessionId &&
+        (terminal?.evictedKey === key || terminal?.evictedKey === detachedKey);
+      if (evictedPending && result.sessionId) {
+        terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
+      }
+      if (terminal && pendingSends.get(key) !== pendingSend) return;
+      if (evictedPending && get().openTabs.some(t =>
+        sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
+      ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return;
       // A turn that settled while invoke was pending still needs the adoption
       // when its session announcement never arrived (an older backend, or a
       // done that carried the id silently): without it the tab stays pending
@@ -468,8 +481,9 @@ export function createMessagingActions(
       // migrated the state, bySession[key] is gone and this stays a no-op.
       const sourceKey = knownKey ?? launchKey;
       const ownsPendingTab = sourceKey === key && get().openTabs.some((t) => t.launchId === hookRunId);
+      const ownsComposer = ownsPendingTab || sourceKey === detachedKey;
       const pending = get().bySession[sourceKey];
-      const stillPending = pending !== undefined;
+      const stillPending = evictedPending || pending !== undefined;
       if (result.sessionId && !tab.sessionId
           && sourceKey !== sessionKey(engine, result.sessionId, tab.workspacePath)
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
@@ -496,7 +510,7 @@ export function createMessagingActions(
             .rememberSessionProvider?.(engine, result.sessionId, provider)
             ?.catch(() => {});
         }
-        void reapOrphanedRuns(set, routeRun(result.runId, newKey));
+        if (!settled) void reapOrphanedRuns(set, routeRun(result.runId, newKey));
         // The response can assign the native id before the session event.
         // Move buffered chunks with the state, including detached launches,
         // so the next flush cannot recreate the old launch key.
@@ -548,9 +562,9 @@ export function createMessagingActions(
           // native key: the composer reads the native key afterwards, so a
           // draft left under `new:` would read back as "" and wipe the field.
           const drafts = { ...s.drafts };
-          if (ownsPendingTab && newKey !== key && drafts[key] !== undefined) {
-            if (drafts[newKey] === undefined) drafts[newKey] = drafts[key];
-            delete drafts[key];
+          if (ownsComposer && newKey !== sourceKey && drafts[sourceKey] !== undefined) {
+            if (drafts[newKey] === undefined) drafts[newKey] = drafts[sourceKey];
+            delete drafts[sourceKey];
           }
           // Un-sent attachments ride along too (see the draft note above):
           // a picture attached before the CLI assigned the session id is
@@ -561,7 +575,8 @@ export function createMessagingActions(
           // pull a picture pasted since into the next new chat (same key)
           // over to this session.
           const attachments =
-            ownsPendingTab && s.bySession[key] !== undefined ? moveComposerState(s, key, newKey) : {};
+            ownsComposer && (evictedPending || s.bySession[sourceKey] !== undefined)
+              ? moveComposerState(s, sourceKey, newKey) : {};
           return {
             bySession,
             openTabs,
@@ -569,8 +584,8 @@ export function createMessagingActions(
             drafts,
             ...attachments,
             pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, sourceKey, newKey),
-            streamingByKey: moveStreamingFlag(s.streamingByKey, sourceKey, newKey),
-            retryingByKey: moveRetryingFlag(s.retryingByKey, sourceKey, newKey),
+            streamingByKey: moveSessionFlag(s.streamingByKey, sourceKey, newKey),
+            retryingByKey: moveSessionFlag(s.retryingByKey, sourceKey, newKey),
           };
         });
         persistTabs(get().openTabs, get().active);
@@ -648,6 +663,9 @@ export function createMessagingActions(
     } catch (error) {
       finishRunLifecycle(hookRunId, "failed", String(error));
       settleLaunch();
+      // An authoritative terminal event already completed this turn. Its
+      // late transport error must not fail another turn using the same key.
+      if (settledRuns.has(requestedRunId)) return;
       const failedKey = runRouting.get(requestedRunId) ?? key;
       runRouting.delete(requestedRunId);
       untrackRun(requestedRunId);
@@ -656,7 +674,7 @@ export function createMessagingActions(
         void ipc.computerUseSetActive?.(false)?.catch(() => {});
       }
       set((s) => ({
-        streamingByKey: setStreamingFlag(s.streamingByKey, failedKey, false),
+        streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false),
       }));
       patchSession(set, failedKey, {
         error: errorText(error),
@@ -746,8 +764,8 @@ export function createMessagingActions(
             retry: null,
           },
         },
-        streamingByKey: setStreamingFlag(s.streamingByKey, key, false),
-        retryingByKey: setRetryingFlag(s.retryingByKey, key, false),
+        streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+        retryingByKey: setSessionFlag(s.retryingByKey, key, false),
       };
     });
   }

@@ -85,12 +85,12 @@ export function usesEngineDefaultProvider(
 }
 
 /**
- * Resolve what `engine`/`sessionId` runs right now — the same precedence the
- * composer menus show (tab pick → saved request → workspace/engine default).
+ * Report the current session's selected provider and next-request model to
+ * SDK consumers. Response-side aliases remain attached to the transcript.
  *
  * `provider` is the selected channel id; the pseudo "use the engine's own
  * settings" marker is reported as null so plugins never have to know host
- * sentinels. `model` is the picker's selector (may include a `provider/`
+ * sentinels. `model` is the request selection (may include a `provider/`
  * prefix, e.g. `deepseek/deepseek-flash`) or null for the CLI default.
  */
 export function sessionSelection(

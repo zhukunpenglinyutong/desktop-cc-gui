@@ -168,6 +168,25 @@ it("Enter selects the active row and Escape closes", async () => {
   });
   expect(onClose).toHaveBeenCalled();
 });
+it("无标题的内容命中显示本地化名称，点击仍使用完整会话 ID", async () => {
+  vi.useFakeTimers();
+  try {
+    const sessionId = "01a2682f-ce41";
+    vi.mocked(ipc.searchMessages).mockResolvedValue(
+      page({ hits: [contentHit({ sessionId, title: " ", customTitle: " " })] }),
+    );
+    const { onThreadSelect } = await render(true);
+    await type("命中词");
+    await act(async () => { vi.advanceTimersByTime(350); });
+    const [row] = options();
+    expect(row.textContent).toContain("chat.untitledSession");
+    await act(async () => row.click());
+    expect(onThreadSelect).toHaveBeenCalledWith(`claude/${sessionId}`);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("shows debounced message-content hits with highlighted snippets", async () => {
   vi.useFakeTimers();
   try {

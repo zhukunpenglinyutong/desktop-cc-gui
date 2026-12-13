@@ -21,9 +21,9 @@ function asEffortLevel(value: string | null | undefined): EffortLevel | undefine
  * Two omp sessions in one project therefore show their own models and do
  * not change under each other when the user switches tabs.
  *
- * Subscribed as two narrow slices (strings, Object.is-compared) instead of
- * the bySession record: stream flushes swap that record every frame, and
- * the composer must not re-render with it (SessionTimeline owns that). */
+ * Subscribed to scalar results so stream flushes do not re-render the
+ * composer. Context usage separately follows the model that produced the
+ * transcript, while the picker follows the next request's selector. */
 export function useTabModelDisplay({
   active,
   activeEngine,
@@ -80,6 +80,9 @@ export function useTabModelDisplay({
   const sessionActiveModel = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.activeModel ?? null) : null,
   );
+  // Context usage belongs to the model that produced the transcript.
+  const contextModel = sessionActiveModel || sessionHistoryModel || requestModel ||
+    (remoteWorkspace ? workspaceModels?.[activeEngine] : models[activeEngine]);
   const tabEffort = useMemo(() => {
     if (!active || active.engine !== activeEngine) return undefined;
     return (
@@ -121,5 +124,5 @@ export function useTabModelDisplay({
     () => requestModel !== undefined ? { ...(remoteWorkspace ? workspaceModels : models), [activeEngine]: requestModel } : models,
     [requestModel, remoteWorkspace, workspaceModels, models, activeEngine],
   );
-  return { displayModels, requestModels, displayEfforts, displayProviders };
+  return { displayModels, requestModels, displayEfforts, displayProviders, contextModel };
 }

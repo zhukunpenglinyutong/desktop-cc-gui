@@ -66,6 +66,7 @@ export const zh = {
     notifyInterruptedBody: "API 连接或响应异常中断",
     notifyErrorTitle: "对话异常",
     qoderMcpLoginIncomplete: "Qoder 的 MCP 登录尚未完成。请在 Qoder CLI 中完成登录后重试。",
+    opencodePermissionReplyFailed: "无法发送 OpenCode 权限答复，本轮已在本地结束。请确认会话状态后再重试。{{detail}}",
     qoderModelIdUnsupported: "Qoder 模型标识含有无法安全传给命令行的字符。",
     notifyErrorBodyFallback: "对话执行遇到错误，请查看详情",
     notifyQuestionTitle: "需要你的回复",
@@ -80,6 +81,7 @@ export const zh = {
     ompSpeedSaveError: "保存失败，速度设置未更改，请重试。",
 
     newChat: "新对话",
+    untitledSession: "未命名会话",
     workspaceDefaultEngine: "默认会话引擎",
     workspaceFollowEngine: "跟随当前选择",
     workspaceEngineUnavailable: "{{engine}} 当前不可用，请为这次会话选择其他引擎。",

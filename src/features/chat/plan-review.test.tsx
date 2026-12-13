@@ -9,6 +9,7 @@ import {
   type PlanRespondOutcome,
   type PlanReview,
 } from "@/lib/ipc";
+import { selectActiveMonitorStatuses } from "./active-monitor";
 import { PlanReviewCard } from "./components/PlanReviewCard";
 import { PlanReviewDock, usePlanReviewGateActive } from "./components/PlanReviewDock";
 import { ChatConversation } from "./components/ChatConversation";
@@ -617,6 +618,66 @@ describe("plan review history restore (first-page load)", () => {
       pendingPlanReviewsByKey: {},
       streamingByKey: {},
     });
+  });
+
+  it("does not split a live Markdown row when older reviews arrive between deltas", async () => {
+    settledRuns.clear();
+    runRouting.clear();
+    const event = { engine: "claude", sessionId: "s-1", runId: "markdown-run" };
+    vi.mocked(ipc.listPlanReviews).mockResolvedValueOnce([recordOf({ status: "approved" })]);
+    const loading = useChatStore.getState().selectSession("claude", "s-1", "/tmp/ws");
+    handleEngineEvents([{ ...event, seq: 1, kind: "delta", data: "**前" }], deps());
+    await loading;
+    handleEngineEvents([
+      { ...event, seq: 2, kind: "delta", data: "后**" },
+      { ...event, seq: 3, kind: "done", data: { usage: null } },
+    ], deps());
+    const rows = useChatStore.getState().bySession[KEY].messages;
+    expect(rows.map(m => m.text)).toEqual(["重构方案", "**前后**"]);
+    expect(rows.map(m => m.seq)).toEqual([1, 2]);
+  });
+
+  it.each([false, true])("keeps the newest live plan when history resolves (newest first=%s)", async (reverse) => {
+    settledRuns.clear();
+    runRouting.clear();
+    const latest = recordOf({ revision: 2, reviewKind: "next_turn" });
+    const prior = recordOf({ status: "superseded", supersededBy: 2 });
+    vi.mocked(ipc.listPlanReviews).mockResolvedValueOnce(reverse ? [latest, prior] : [prior, latest]);
+    const loading = useChatStore.getState().selectSession("claude", "s-1", "/tmp/ws");
+    handleEngineEvents([reviewEvent(latest)], deps());
+    await loading;
+    handleEngineEvents([reviewEvent(prior)], deps());
+
+    const state = useChatStore.getState();
+    expect(planRows()).toHaveLength(2);
+    expect(planRows().find((m) => m.planReview?.revision === 2)?.planReview).toEqual(latest);
+    expect(state.pendingPlanReviewsByKey[KEY]).toEqual([latest]);
+    expect(selectActiveMonitorStatuses(state)[KEY]).toBe("plan");
+  });
+
+  it("never reopens an older pending plan after a later revision settled", async () => {
+    settledRuns.clear();
+    runRouting.clear();
+    vi.mocked(ipc.listPlanReviews).mockResolvedValueOnce([recordOf()]);
+    const loading = useChatStore.getState().selectSession("claude", "s-1", "/tmp/ws");
+    handleEngineEvents([reviewEvent({ revision: 2 }), settledEvent("p-1", 2)], deps());
+    await loading;
+    handleEngineEvents([reviewEvent()], deps());
+    expect(planRows().some((m) => m.planReview?.status === "awaiting_review")).toBe(false);
+    expect(useChatStore.getState().pendingPlanReviewsByKey[KEY]).toBeUndefined();
+  });
+
+  it("does not replace a live draft with a previous run's plan history", async () => {
+    settledRuns.clear();
+    runRouting.clear();
+    vi.mocked(ipc.listPlanReviews).mockResolvedValueOnce([recordOf({ runId: "old", status: "approved" })]);
+    const loading = useChatStore.getState().selectSession("claude", "s-1", "/tmp/ws");
+    handleEngineEvents([draftEvent("新计划")], deps());
+    await loading;
+    expect(planRows().map(m => m.planReview?.status)).toContain("draft");
+    handleEngineEvents([reviewEvent({ revision: 2 })], deps());
+    expect(planRows()).toHaveLength(2);
+    expect(planRows().map(m => m.planReview?.status)).toContain("approved");
   });
 
   it("calls listPlanReviews and merges records after the page applies", async () => {

@@ -8,6 +8,7 @@ import type { AiChatRepo } from "../../src/components/application/ai-chat/sideba
 const grouped = new URLSearchParams(location.search).get("grouped") === "true";
 const initialCount = grouped ? 10 : 5;
 const loadedCount = grouped ? 110 : 55;
+const longTitle = "合成会话 1 · " + "这是一个很长的会话标题🚀".repeat(6);
 const repos: AiChatRepo[] = [{
   id: "synthetic",
   label: "合成会话工作区",
@@ -15,7 +16,7 @@ const repos: AiChatRepo[] = [{
   threadLimit: 5,
   threads: Array.from({ length: 120 }, (_, index) => ({
     id: `${index % 2 === 0 ? "codex" : "claude"}/synthetic-${index}`,
-    label: `合成会话 ${index + 1}`,
+    label: index === 0 ? longTitle : `合成会话 ${index + 1}`,
     engine: index % 2 === 0 ? "codex" : "claude",
     time: "1m",
   })),
@@ -23,6 +24,7 @@ const repos: AiChatRepo[] = [{
 
 function Harness() {
   const [result, setResult] = useState("检查中");
+  const [action, setAction] = useState("");
   useEffect(() => {
     const waitFor = (condition: () => boolean) => new Promise<void>((resolve, reject) => {
       const start = performance.now();
@@ -36,7 +38,7 @@ function Harness() {
     const findButton = (label: string) => [...document.querySelectorAll("button")]
       .find((item) => item.getAttribute("aria-label") === label || item.textContent?.trim() === label);
     const countRows = () => [...document.querySelectorAll("button")]
-      .filter((item) => /^合成会话 \d+$/.test(item.textContent?.trim() ?? "")).length;
+      .filter((item) => item.textContent === longTitle || /^合成会话 \d+$/.test(item.textContent?.trim() ?? "")).length;
     const hitButton = (button: HTMLElement, xOffset: number) => {
       button.scrollIntoView({ block: "center", behavior: "instant" });
       const rect = button.getBoundingClientRect();
@@ -48,6 +50,15 @@ function Harness() {
     const run = async () => {
       try {
         await waitFor(() => countRows() === initialCount);
+        const header = findButton("合成会话工作区")?.parentElement;
+        const boundary = grouped ? findButton("工作区分组") : document.querySelector("aside");
+        if (!header || !boundary || header.getBoundingClientRect().right > boundary.getBoundingClientRect().right + 1) {
+          throw new Error("长会话标题把工作区操作区挤出了侧栏");
+        }
+        const title = findButton(longTitle)?.querySelector<HTMLElement>("span[title]");
+        if (!title || !title.clientWidth || title.scrollWidth <= title.clientWidth || getComputedStyle(title).textOverflow !== "ellipsis") {
+          throw new Error("长会话标题未在行内省略");
+        }
         const more = findButton("加载更多");
         if (!more) throw new Error("未显示加载更多");
         if (hitButton(more, 5) !== more) throw new Error("加载更多左侧命中区被收束栏遮挡");
@@ -113,13 +124,22 @@ function Harness() {
   }, []);
   return (
     <main className="flex min-h-dvh bg-background-primary-default">
-      <div className="flex h-dvh w-[360px] shrink-0"><AiChatSidebar repos={repos} /></div>
+      <div className="flex h-dvh shrink-0">
+        <AiChatSidebar
+          repos={repos}
+          sections={grouped ? [{ id: "group", name: "工作区分组", repos }] : undefined}
+          onNewSessionInWorkspace={(id) => setAction(`new ${id}`)}
+          onRemoveWorkspace={(id) => setAction(`remove ${id}`)}
+        />
+      </div>
       <p data-status={result} className="p-6 text-text-secondary">{result}</p>
+      <output>{action}</output>
     </main>
   );
 }
 
 // This isolated fixture owns its origin; seed both modes independently of prior runs.
 localStorage.setItem("ccgui-next.sidebarExpandedWorkspaces:v1", JSON.stringify(["synthetic"]));
+localStorage.setItem("ccgui-next.sidebarCollapsedGroups:v1", "[]");
 localStorage.setItem("ccgui-next.sidebarEngineFilter:v2", JSON.stringify({ hidden: [], grouped }));
 createRoot(document.getElementById("fixture")!).render(<Harness />);

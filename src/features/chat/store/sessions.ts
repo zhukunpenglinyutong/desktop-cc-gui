@@ -28,7 +28,7 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
-import { EMPTY_SESSION, patchSession } from "./stream";
+import { applyStreamParts, drainPending, EMPTY_SESSION, patchSession, sameToolValue } from "./stream";
 import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
 import {
   mergePlanReviewHistory,
@@ -36,7 +36,7 @@ import {
   updatePendingPlanReviews,
   withoutPendingPlanReviews,
 } from "./plan-review";
-import { withoutComposerAttachments } from "./attachments";
+import { dropComposerState } from "./attachments";
 import i18n from "@/lib/i18n";
 import {
   listExternalSessionMetas,
@@ -95,6 +95,15 @@ function archivedKeyMap(sessions: SessionMeta[]): Record<string, true> {
       true as const,
     ]),
   );
+}
+
+// Refresh can return the same archive list repeatedly. Only new removals
+// invalidate outstanding callbacks, otherwise polling would exhaust the log.
+function dropArchivedAttachments(s: ChatStore, archived: Record<string, true>) {
+  const removed = Object.keys(archived).filter(
+    (key) => !s.archivedSessionKeys[key] || s.composerAttachments[key],
+  );
+  return removed.length ? dropComposerState(s, removed) : {};
 }
 
 function withoutArchived(
@@ -159,17 +168,58 @@ function markTranscriptRows(rows: Message[]): void {
   for (const row of rows) transcriptRows.add(row);
 }
 
-/** Preserve actionable controls and their original callback identity across transcript reads. */
-function mergeInteractionCards(history: Message[], live: readonly Message[]): Message[] {
-  const cards = live.filter((m) =>
-    (m.question?.status === "pending") || (m.grant?.status === "pending" && m.path),
-  );
-  if (!cards.length) return history;
-  let tail = history.at(-1)?.seq ?? 0;
-  return [...history, ...cards.map((card) => {
-    tail = Math.max(tail + 1, card.seq);
-    return tail === card.seq ? card : { ...card, seq: tail, actionSeq: card.actionSeq ?? card.seq };
+function pendingControl(row: Message): boolean {
+  return row.question?.status === "pending" || (row.grant?.status === "pending" && !!row.path);
+}
+
+/** Keep the original callback identity even when history occupies its seq. */
+function appendAfterHistory(history: Message[], rows: Message[]): Message[] {
+  if (!rows.length) return history;
+  let seq = history.at(-1)?.seq ?? 0;
+  return [...history, ...rows.map((row) => {
+    seq = Math.max(seq + 1, row.seq);
+    if (seq === row.seq) return row;
+    return pendingControl(row)
+      ? { ...row, seq, actionSeq: row.actionSeq ?? row.seq }
+      : { ...row, seq };
   })];
+}
+
+function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
+  if (saved.role !== incoming.role || saved.text !== incoming.text) return false;
+  if (saved.role === "tool") {
+    if (saved.toolCallId && incoming.toolCallId) return saved.toolCallId === incoming.toolCallId;
+    return (saved.path ?? null) === (incoming.path ?? null) && sameToolValue(saved.args, incoming.args)
+      && (saved.result === undefined || incoming.result === undefined || sameToolValue(saved.result, incoming.result));
+  }
+  return saved.role === "assistant" || saved.role === "thinking" ||
+    (saved.role === "user" && sameToolValue(saved.images, incoming.images));
+}
+
+/** The transcript may already include the beginning of a turn observed while
+ * its first page was in flight. Compare only a contiguous suffix/prefix, never
+ * unrelated equal rows elsewhere in history. Local seq and host clocks differ. */
+function mergeFirstPage(history: Message[], live: Message[], priorCount: number): Message[] {
+  // An evicted window can still contain the tail of a completed run. Only
+  // controls and plans survive from that window; preserve all new arrivals.
+  const tail = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
+  const incoming = tail.filter(m => !m.planReview && !m.question && !m.grant);
+  let overlap = Math.min(history.length, incoming.length);
+  for (; overlap > 0; overlap--) {
+    const start = history.length - overlap;
+    let i = 0;
+    while (i < overlap && matchesTranscriptRow(history[start + i], incoming[i])) i++;
+    if (i === overlap) break;
+  }
+  if (!overlap) return appendAfterHistory(history, tail);
+  let index = history.length - overlap;
+  const merged = tail.map(row => {
+    if (row.planReview || row.question || row.grant || index === history.length) return row;
+    // Keep runtime-only fields (live segments, tool ids) for future patches.
+    const saved = history[index++];
+    return { ...saved, ...row, seq: saved.seq };
+  });
+  return appendAfterHistory(history.slice(0, -overlap), merged);
 }
 
 type StatusRefreshTask = {
@@ -514,6 +564,20 @@ export function createSessionActions(
 
   const statusRefreshes = new Map<string, StatusRefreshTask>();
 
+  function createStatusTask(key: string): StatusRefreshTask {
+    const task: StatusRefreshTask = {
+      retriesScheduled: 0,
+      retriesTotal: 0,
+      timer: null,
+      promise: null,
+      cancelled: false,
+      refreshAfterCancel: false,
+      pendingArm: false,
+    };
+    statusRefreshes.set(key, task);
+    return task;
+  }
+
   const cancelStatusRefresh = (key: string) => {
     const task = statusRefreshes.get(key);
     if (!task) return;
@@ -730,18 +794,7 @@ export function createSessionActions(
       window.clearTimeout(task.timer);
       task.timer = null;
     }
-    if (!task) {
-      task = {
-        retriesScheduled: 0,
-        retriesTotal: 0,
-        timer: null,
-        promise: null,
-        cancelled: false,
-        refreshAfterCancel: false,
-        pendingArm: false,
-      };
-      statusRefreshes.set(key, task);
-    }
+    task ??= createStatusTask(key);
     task.cancelled = false;
     // A fresh signal (turn settled, failure, tab revisit) re-arms the budget.
     task.retriesScheduled = 0;
@@ -776,18 +829,7 @@ export function createSessionActions(
       if (task.cancelled) task.pendingArm = true;
       return;
     }
-    if (!task) {
-      task = {
-        retriesScheduled: 0,
-        retriesTotal: 0,
-        timer: null,
-        promise: null,
-        cancelled: false,
-        refreshAfterCancel: false,
-        pendingArm: false,
-      };
-      statusRefreshes.set(key, task);
-    }
+    task ??= createStatusTask(key);
     task.cancelled = false;
     task.refreshAfterCancel = false;
     task.retriesScheduled = 0;
@@ -996,13 +1038,6 @@ export function createSessionActions(
           delete streamingByKey[key];
           delete retryingByKey[key];
         }
-        // Composer attachments die with their session, same as the draft
-        // above: a hidden conversation must not keep a picture (and its
-        // sandbox file reference) alive.
-        const composerAttachments = withoutComposerAttachments(
-          s.composerAttachments,
-          Object.keys(archivedSessionKeys),
-        );
         for (const meta of merged) {
           const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
           const current = bySession[key];
@@ -1050,7 +1085,7 @@ export function createSessionActions(
           unseen,
           streamingByKey,
           retryingByKey,
-          composerAttachments,
+          ...dropArchivedAttachments(s, archivedSessionKeys),
           openTabs,
           active,
         };
@@ -1073,6 +1108,7 @@ export function createSessionActions(
         return {
           engines,
           archivedSessionKeys: keys,
+          ...dropArchivedAttachments(s, keys),
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(keys)),
           ...(sessions
             ? {
@@ -1198,7 +1234,10 @@ export function createSessionActions(
         sessionSelection(get(), engine, sessionId, workspacePath),
       );
       const existing = get().bySession[key];
-      if (existing?.loading) return;
+      // A follow-up can resume after its original transcript was evicted.
+      // Defer the missing page until the next idle selection, so a disk
+      // snapshot cannot overwrite live chunks.
+      if (existing?.loading || (existing?.historyEvicted && existing.streaming)) return;
       if (existing && !existing.historyEvicted && existing.messages.length > 0) {
         void refreshSubagentStatus(key);
         return;
@@ -1207,6 +1246,7 @@ export function createSessionActions(
       const readId = ++historyReloadId;
       patchSession(set, key, {
         loading: true,
+        error: null,
         historyReadId: readId,
         ...(reopened && { planReviewResume: `${reopened.planId}:${reopened.revision}` }),
       });
@@ -1219,20 +1259,21 @@ export function createSessionActions(
         if (!ownsRead(key, readId)) return;
         markTranscriptRows(page.messages);
         markTranscriptRows(page.subagentHistory);
-        const liveMessages = get().bySession[key]?.messages ?? [];
-        const liveReviews = planReviewsIn(liveMessages);
-        const mergedHistory = mergePlanReviewHistory(page.messages, liveReviews) ?? page.messages;
+        const current = get().bySession[key];
+        const pending = drainPending(key);
+        const liveMessages = pending
+          ? applyStreamParts(current.messages, pending.parts, pending.model, pending.effort)
+          : current.messages;
         patchSession(set, key, {
-          messages: mergeInteractionCards(mergedHistory, liveMessages),
+          messages: mergeFirstPage(page.messages, liveMessages, existing?.messages.length ?? 0),
           historyEvicted: false,
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
           loading: false,
-          error: null,
-          // Live "usage" events only cover fresh turns; a resumed session
-          // adopts the newest usage snapshot carried by its history.
-          usage:
-            [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null,
+          // A late snapshot must not replace a newer live error or usage report.
+          usage: current.usage !== (existing?.usage ?? null)
+            ? current.usage
+            : [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null,
         });
         armStatusRetry(key);
         // 历史页应用后再并入计划卡片(按 planId+revision 去重;活跃等待点
@@ -1243,15 +1284,24 @@ export function createSessionActions(
           const cur = s.bySession[key];
           if (!cur) return {};
           const reviews = [...(plans ?? []), ...(s.pendingPlanReviewsByKey[key] ?? [])];
-          const messages = mergePlanReviewHistory(cur.messages, reviews);
-          if (!messages) return {};
+          if (!reviews.length) return {};
+          // History must not insert a settled card between two deltas of a
+          // growing Markdown row. Both thinking and assistant can be live.
+          let end = cur.messages.length;
+          while (end && cur.messages[end - 1].live) end--;
+          const settled = end === cur.messages.length ? cur.messages : cur.messages.slice(0, end);
+          const merged = mergePlanReviewHistory(settled, reviews);
+          if (!merged) return {};
+          const messages = appendAfterHistory(merged, cur.messages.slice(end));
           return {
             bySession: { ...s.bySession, [key]: { ...cur, messages } },
             pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(messages), cur.planReviewResume),
           };
         });
       } catch (error) {
-        if (ownsRead(key, readId)) patchSession(set, key, { loading: false, error: String(error) });
+        if (ownsRead(key, readId)) {
+          patchSession(set, key, { loading: false, error: get().bySession[key].error ?? String(error) });
+        }
       }
     },
 
@@ -1301,7 +1351,10 @@ export function createSessionActions(
         const plans = await plansPromise;
         if (!unchanged()) return;
         const reviews = plans ?? [...planReviewsIn(snapshot.messages), ...(get().pendingPlanReviewsByKey[key] ?? [])];
-        messages = mergeInteractionCards(mergePlanReviewHistory(messages, reviews) ?? messages, snapshot.messages);
+        messages = appendAfterHistory(
+          mergePlanReviewHistory(messages, reviews) ?? messages,
+          snapshot.messages.filter(pendingControl),
+        );
         let usage: unknown = latestUsage;
         for (let index = messages.length - 1; index >= 0; index--) {
           if (messages[index].usage) {
@@ -1484,7 +1537,7 @@ export function createSessionActions(
           bySession,
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, [key]),
           drafts,
-          composerAttachments: withoutComposerAttachments(s.composerAttachments, [key]),
+          ...dropComposerState(s, [key]),
           unseen: omitKey(s.unseen, key),
           actionError: null,
         };
@@ -1540,7 +1593,7 @@ export function createSessionActions(
           bySession,
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, [key]),
           drafts,
-          composerAttachments: withoutComposerAttachments(s.composerAttachments, [key]),
+          ...dropComposerState(s, [key]),
           streamingByKey,
           retryingByKey,
           unseen: omitKey(s.unseen, key),

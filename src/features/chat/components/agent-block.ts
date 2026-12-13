@@ -4,7 +4,7 @@
  * (so the transcript the CLI sees matches ours), but the user bubble strips
  * it and shows a small badge instead.
  */
-export const AGENT_BLOCK_HEADER = "## Agent Role and Instructions";
+const AGENT_BLOCK_HEADER = "## Agent Role and Instructions";
 
 /** Tail block: two blank-line separated `## Agent Role and Instructions`
  *  through end of text, or the same header opening the whole message. The
