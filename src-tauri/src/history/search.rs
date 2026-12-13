@@ -1184,6 +1184,66 @@ mod tests {
         }
     }
 
+    /// #1631 review: a frame registered as hidden must not come back through the
+    /// compaction summary that only exists to draw the grey line. Codex writes the
+    /// same body into the summary turn and into `compacted.payload.message`, and
+    /// both have to lose it on the way to the index.
+    #[test]
+    fn codex_compacted_summary_drops_only_accepted_internal_frames() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let accepted = r#"<CCGUI_INTERNAL_a>{"note":"hiddenphrase保密"}</CCGUI_INTERNAL_a>"#;
+        let ordinary = r#"<CCGUI_INTERNAL_b>{"note":"visiblephrase"}</CCGUI_INTERNAL_b>"#;
+        let body = format!("summary {accepted} {ordinary}");
+        let lines = vec![
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}).to_string(),
+            serde_json::json!({"type":"response_item","payload":{
+                "type":"message","id":"m2","role":"assistant",
+                "content":[{"type":"output_text","text":body}],
+                "internal_chat_message_metadata_passthrough":{"turn_id":"b"}}}).to_string(),
+            serde_json::json!({"type":"token_usage_record","payload":{"turn_id":"b","response_id":"r2"}}).to_string(),
+            serde_json::json!({"type":"event_msg","payload":{"type":"token_count",
+                "info":{"last_token_usage":{"total_tokens":4200}}}}).to_string(),
+            serde_json::json!({"type":"compacted","payload":{
+                "compaction_response_id":"r2",
+                "message":format!("CLI prefix\n{body}"),
+                "latest_token_usage_record":{"turn_id":"b","response_id":"r2"}}}).to_string(),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"b"}}).to_string(),
+        ];
+        let path = write_session_file(&scratch, "codex-compacted.jsonl", &lines);
+        let (size, mtime) = super::super::stat_signature(&path).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, message_count)
+             VALUES('codex', 'compacted', '/ws', ?1, ?2, ?3, 1)",
+            rusqlite::params![path.to_string_lossy(), size, mtime],
+        ).unwrap();
+        // Nothing recorded yet: the summary is ordinary text and is searchable.
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert_eq!(search(&db, "hiddenphrase", None, None).unwrap().hits.len(), 1);
+        db.record_accepted_internal_frame_hash(
+            "codex",
+            "compacted",
+            &super::super::internal_frame_hash(accepted),
+            "/ws",
+        ).unwrap();
+        // The file itself never changes; the stat bump stands in for the scan
+        // that follows a registration.
+        db.0.lock()
+            .execute("UPDATE sessions SET file_mtime_ms=file_mtime_ms+1", [])
+            .unwrap();
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        for term in ["hiddenphrase", "保密"] {
+            assert!(search(&db, term, None, None).unwrap().hits.is_empty(), "{term}");
+        }
+        // The unregistered frame and the summary that carries it stay
+        // searchable, so the filter drops the recorded frame only.
+        for term in ["summary", "visiblephrase"] {
+            let page = search(&db, term, None, None).unwrap();
+            assert_eq!(page.hits.len(), 1, "{term}");
+            assert_eq!(page.hits[0].role, "__compact_summary__", "{term}");
+        }
+    }
+
     #[test]
     fn index_pending_parses_changed_files_only() {
         let scratch = Scratch::new();

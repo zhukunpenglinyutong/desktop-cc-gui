@@ -178,10 +178,12 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
     }
 }
 
-/// Shared role tag for compaction summaries. The timeline draws it as
-/// one grey line ("Conversation compacted") instead of the user bubble it used
-/// to render as; the frontend mirrors this constant in `internal-rows.ts`, so
-/// the two strings must stay identical.
+/// Shared role tag for compaction summaries. The timeline draws it as one grey
+/// line ("Conversation compacted") instead of the user bubble it used to render
+/// as; the frontend mirrors this constant in `internal-rows.ts`, so the two
+/// strings must stay identical. Claude Code tags the row in the transcript
+/// itself (`isCompactSummary`); Codex writes the summary as an ordinary
+/// assistant turn and `codex_import::Compaction` folds it onto its `compacted`.
 const COMPACT_SUMMARY_ROLE: &str = "__compact_summary__";
 
 /// True for the compaction summary the CLI writes into the transcript after
@@ -398,6 +400,8 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     // parallel calls; the id is what actually names the call.
     let mut call_rows: HashMap<String, usize> = HashMap::new();
     for row in rows {
+        // Usage-only marker (codex token_count or claude compact_boundary): fold
+        // onto the last assistant message instead of creating an empty row.
         // A post-compaction context reading belongs to the marker. Replacing
         // the preceding assistant's usage would change a completed reply.
         if row.role == "__usage__" {
@@ -446,7 +450,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         // must be dropped there, or "the n-th user message" drifts by a turn.
         // Hidden rows are intentionally textless and must survive: the
         // agent-status delivery, and a compaction whose body was empty (the
-        // marker is the information — issue #1618).
+        // marker is the information — issues #1618, #1628).
         if row.role != "__agent_status__"
             && row.role != COMPACT_SUMMARY_ROLE
             && !row.has_content()

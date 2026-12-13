@@ -293,7 +293,7 @@ fn notification(text: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        collect_session, extractor_for, user_row_lines, walk_lines, ImageMode, ScanAcc,
+        collect_session, extractor_for, user_row_lines, walk_lines, ImageMode, ScanAcc, ScanSummary,
         COMPACT_SUMMARY_ROLE,
     };
     use serde_json::{json, Value};
@@ -457,6 +457,195 @@ mod tests {
             assert_eq!(rows[1].role, COMPACT_SUMMARY_ROLE);
             assert_eq!(rows[1].text, text);
             assert_eq!(rows[2].text, "continued");
+        }
+    }
+
+    fn codex_scan(input: &str) -> ScanSummary {
+        let mut acc = ScanAcc::default();
+        walk_lines(
+            input.as_bytes(),
+            &extractor_for("codex", ImageMode::SkipDataUrls),
+            &HashSet::new(),
+            |_, row| acc.accept(row),
+        );
+        acc.finish()
+    }
+
+    fn codex_turn_usage(input: i64, output: i64) -> Value {
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "last_token_usage":{"input_tokens":input,"output_tokens":output,
+                "total_tokens":input + output}}}})
+    }
+
+    /// A model row the CLI stamped with its turn id — the shape that makes a
+    /// row eligible for the summary fold at all.
+    fn codex_turn_message(role: &str, text: &str, turn: &str) -> Value {
+        let mut line = codex_message(role, text);
+        line["payload"]["internal_chat_message_metadata_passthrough"] = json!({"turn_id": turn});
+        line
+    }
+
+    /// 维护者复核 #1631 给出的记录顺序：压缩发生在上一轮 `task_complete` 之后，
+    /// 新一轮没有新的 assistant 正文，CLI 把上一轮的「已完成」写进了
+    /// `compacted.payload.message`。轮次边界必须保住那条回答，压缩后的上下文
+    /// 占用也只能挂在灰线上，不能回头改写已经完成的回答。
+    #[test]
+    fn codex_compaction_keeps_the_previous_turns_answer_and_its_usage() {
+        let input = codex_log(&[
+            codex_event("task_started", "a"),
+            codex_message("user", "举例"),
+            codex_turn_message("assistant", "已完成", "a"),
+            codex_turn_usage(30_000, 20_100),
+            codex_event("task_complete", "a"),
+            codex_event("task_started", "b"),
+            codex_turn_usage(30_000, 20_100),
+            json!({"type":"compacted","timestamp":"2026-12-15T10:20:00Z",
+                "payload":{"message":"CLI prefix\n已完成"}}),
+            codex_turn_usage(5_000, 699),
+            codex_event("task_complete", "b"),
+        ]);
+        let rows = collect_session(
+            input.as_bytes(),
+            &extractor_for("codex", ImageMode::Collect),
+            &HashSet::new(),
+        )
+        .messages;
+
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.role.as_str(), r.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "举例"),
+                ("assistant", "已完成"),
+                (COMPACT_SUMMARY_ROLE, "CLI prefix\n已完成"),
+            ]
+        );
+        // The finished answer keeps its own input/output breakdown...
+        let answer = rows[1].usage.as_ref().expect("the answer keeps its usage");
+        assert_eq!(answer["input_tokens"], 30_000);
+        assert_eq!(answer["output_tokens"], 20_100);
+        assert_eq!(answer["total_tokens"], 50_100);
+        // ...and the post-compaction reading lands on the marker.
+        assert_eq!(rows[2].usage.as_ref().unwrap()["total_tokens"], 5_699);
+    }
+
+    /// 摘要正文里可以**引用**本轮那条普通回答，但被引用的那段不是摘要本身。
+    /// CLI 记的 response id 配对上了也不行：只有正文逐字落在
+    /// `compacted.payload.message` 尾部才是本次压缩的摘要，否则回答原样留下。
+    #[test]
+    fn codex_compaction_keeps_an_answer_the_summary_only_quotes() {
+        let input = codex_log(&[
+            codex_event("task_started", "a"),
+            codex_message("user", "举例"),
+            codex_turn_message("assistant", "已完成", "a"),
+            json!({"type":"token_usage_record","payload":{"turn_id":"a","response_id":"r1"}}),
+            codex_turn_usage(10, 5),
+            json!({"type":"compacted","payload":{
+                "compaction_response_id":"r1",
+                "message":"已完成之后我们继续讨论了别的事情",
+                "latest_token_usage_record":{"turn_id":"a","response_id":"r1"}}}),
+        ]);
+        let rows = collect_session(
+            input.as_bytes(),
+            &extractor_for("codex", ImageMode::Collect),
+            &HashSet::new(),
+        )
+        .messages;
+
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.role.as_str(), r.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "举例"),
+                ("assistant", "已完成"),
+                (
+                    COMPACT_SUMMARY_ROLE,
+                    "已完成之后我们继续讨论了别的事情"
+                ),
+            ]
+        );
+    }
+
+    /// 侧栏扫描与历史解析共用同一份相邻性判断：老的 `/compact` 命令行（#1623
+    /// 之前把它当普通消息发出去）、它对这次命令的回复、随后单独那次压缩，
+    /// 历史 3 条，扫描也必须 3 条，预览留在最后一条真实回答上。会话以压缩结束
+    /// 时同理，预览不能被清空。
+    #[test]
+    fn codex_scan_matches_history_around_a_compaction_command() {
+        let input = codex_log(&[
+            codex_event("task_started", "a"),
+            codex_message("user", "/compact"),
+            codex_message("assistant", "先压缩，再继续。"),
+            codex_event("task_complete", "a"),
+            codex_event("task_started", "b"),
+            json!({"type":"compacted","payload":{"message":"CLI prefix\nsummary"}}),
+            codex_event("task_complete", "b"),
+        ]);
+        let rows = collect_session(
+            input.as_bytes(),
+            &extractor_for("codex", ImageMode::Collect),
+            &HashSet::new(),
+        )
+        .messages;
+        // The `/compact` row stays: a fork cut counts it.
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.role.as_str(), r.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "/compact"),
+                ("assistant", "先压缩，再继续。"),
+                (COMPACT_SUMMARY_ROLE, "CLI prefix\nsummary"),
+            ]
+        );
+        let scan = codex_scan(&input);
+        assert_eq!(scan.message_count, rows.len() as i64);
+        assert_eq!(scan.preview, "先压缩，再继续。");
+
+        // A plain conversation that ends on the compaction keeps the last real
+        // answer as its preview instead of clearing it.
+        let plain = codex_log(&[
+            codex_event("task_started", "a"),
+            codex_message("user", "问题"),
+            codex_message("assistant", "真正的回复"),
+            codex_event("task_complete", "a"),
+            codex_event("task_started", "b"),
+            json!({"type":"compacted","payload":{"message":"CLI prefix\n摘要"}}),
+        ]);
+        let plain_rows = collect_session(
+            plain.as_bytes(),
+            &extractor_for("codex", ImageMode::Collect),
+            &HashSet::new(),
+        )
+        .messages;
+        let scan = codex_scan(&plain);
+        assert_eq!(scan.message_count, plain_rows.len() as i64);
+        assert_eq!(scan.preview, "真正的回复");
+    }
+
+    /// 空会话压缩时没有 assistant 可以挂载最新用量，灰线自己就是那次快照的
+    /// 落点；正文为空也一样——标记本身就是信息。
+    #[test]
+    fn codex_compaction_of_an_empty_session_hangs_usage_on_the_marker() {
+        for summary in ["", "摘要"] {
+            let input = codex_log(&[
+                codex_event("task_started", "a"),
+                json!({"type":"compacted","payload":{"message":summary}}),
+                codex_turn_usage(5_000, 699),
+                codex_event("task_complete", "a"),
+            ]);
+            let rows = collect_session(
+                input.as_bytes(),
+                &extractor_for("codex", ImageMode::Collect),
+                &HashSet::new(),
+            )
+            .messages;
+            assert_eq!(rows.len(), 1, "{summary:?}");
+            assert_eq!(rows[0].role, COMPACT_SUMMARY_ROLE);
+            assert_eq!(rows[0].text, summary);
+            assert_eq!(rows[0].usage.as_ref().unwrap()["total_tokens"], 5_699);
         }
     }
 
