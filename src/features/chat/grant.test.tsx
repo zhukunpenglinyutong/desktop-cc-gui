@@ -134,6 +134,41 @@ describe("permission denial grant flow", () => {
       expect.objectContaining({ prompt: "读一下那个文件" }),
     );
   });
+
+  it("retries with retained paste originals even after the composer drops them", async () => {
+    const tab = { engine: "claude", sessionId: "s-1", workspacePath: "/tmp/ws" };
+    const mention = "@/home/pasted-texts/paste-00000000-0000-0000-0000-000000000001.txt";
+    const pastedTexts = { [mention]: { inserted: mention + " ", original: "中😀".repeat(4001) } };
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    await useChatStore.getState().send(mention + " ", [], { pastedTexts });
+    useChatStore.setState((s) => ({
+      streamingByKey: {}, composerAttachments: {},
+      bySession: { ...s.bySession, [KEY]: { ...s.bySession[KEY], streaming: false } },
+    }));
+    await useChatStore.getState().resendLastUser(KEY);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ pastedTexts }));
+  });
+
+  it.each(["reloaded", "over budget"])("requires reattachment when paste recovery is %s", async (kind) => {
+    await i18n.changeLanguage("en");
+    const tab = { engine: "claude", sessionId: "s-1", workspacePath: "/tmp/ws" };
+    const mention = '@"C:/My Home/pasted-texts/paste-00000000-0000-0000-0000-000000000002.txt"';
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    if (kind === "over budget") {
+      await useChatStore.getState().send(mention, [], { pastedTexts: {
+        [mention]: { inserted: mention, original: "x".repeat(2 * 1024 * 1024 + 1) },
+      } });
+    } else {
+      useChatStore.setState((s) => ({ bySession: { ...s.bySession, [KEY]: {
+        ...EMPTY_SESSION, messages: [{ seq: 1, role: "user", text: mention, ts: null }],
+      } } }));
+    }
+    useChatStore.setState({ streamingByKey: {} });
+    vi.mocked(ipc.sendMessage).mockClear();
+    await useChatStore.getState().resendLastUser(KEY);
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().bySession[KEY].error).toContain("Reattach");
+  });
 });
 
 describe("GrantCard", () => {

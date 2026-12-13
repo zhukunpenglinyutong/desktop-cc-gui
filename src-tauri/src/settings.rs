@@ -626,21 +626,6 @@ pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<
     atomic_replace_with_mode(target, content, #[cfg(unix)] mode, None)
 }
 
-pub(crate) fn atomic_replace_preserving_mode(
-    target: &std::path::Path,
-    content: &str,
-    existing: Option<&std::fs::Metadata>,
-) -> Result<(), String> {
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        existing.map_or(0o600, |meta| meta.permissions().mode() & 0o7777)
-    };
-    #[cfg(not(unix))]
-    let _ = existing;
-    atomic_replace_with_mode(target, content, #[cfg(unix)] mode, existing)
-}
-
 fn atomic_replace_with_mode(
     target: &std::path::Path,
     content: &str,
@@ -660,6 +645,66 @@ fn atomic_replace_with_mode(
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// The save dialog authorizes one target state. Recheck after staging; a new
+/// target is published with hard_link's atomic no-overwrite semantics.
+pub(crate) fn atomic_export_checked(
+    target: &std::path::Path,
+    content: &str,
+    existing: Option<&std::fs::Metadata>,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let expected_hash = if existing.is_some() {
+        Some(export_file_hash(target).map_err(|error| {
+            match std::fs::symlink_metadata(target) {
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
+                    format!("The export target changed after selection; choose the destination again: {metadata_error}")
+                }
+                _ => error,
+            }
+        })?)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        existing.map_or(0o600, |meta| meta.permissions().mode() & 0o7777)
+    };
+    let tmp = target.parent().ok_or("Missing export directory")?
+        .join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let result = write_staged(&tmp, content, #[cfg(unix)] mode, existing).and_then(|()| {
+        check()?;
+        if existing.is_some() {
+            crate::history::edit::replace_existing_if_unchanged(
+                &tmp, target, existing.expect("checked above"), expected_hash.as_deref().expect("checked above"),
+            ).map_err(|e| format!("Replace export: {e}"))
+        } else {
+            std::fs::hard_link(&tmp, target).map_err(|e| format!("Create export without overwrite: {e}"))
+        }
+    });
+    // rename consumes the stage; hard_link and failed publication leave it.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => result,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => result,
+        Err(e) => Err(format!("{}; remove staged export {}: {e}",
+            result.err().unwrap_or_else(|| "Export written".into()), tmp.display())),
+    }
+}
+
+fn export_file_hash(path: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Read export target: {e}"))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|e| format!("Read export target: {e}"))?;
+        if count == 0 { break; }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 /// The file a write to `path` should land in: the symlink's target when
@@ -713,7 +758,7 @@ fn write_staged(tmp: &std::path::Path, content: &str, #[cfg(unix)] mode: u32, ex
         file.set_permissions(std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
     }
-    Ok(())
+    file.sync_all().map_err(|e| format!("flush {}: {e}", tmp.display()))
 }
 
 /// One-time import of the legacy app's sidebar groups. Group definitions

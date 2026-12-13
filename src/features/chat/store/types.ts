@@ -29,6 +29,8 @@ export type PlanReviewRespondResult =
 
 /** Per-send options carried from the composer to the spawn request. */
 export interface SendOptions {
+  /** Internal retry of a host-attested bot prompt. */
+  hostAppendedBot?: boolean;
   pastedTexts?: PastedTextAttachments;
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP
    *  server + virtual pointer overlay) for this turn. Engines that cannot

@@ -15,6 +15,8 @@ use super::*;
 pub struct ForkAnchor {
     /// 该轮用户消息**原始存储文本**的 SHA-256 十六进制（store 里的
     /// `message.text`，不是显示层 strip 过的文本）。
+    /// 该轮用户消息的 SHA-256 十六进制（store 里的 message.text，仅把 CRLF
+    /// 和 bare CR 归一为 LF；不 trim、不折叠正文空白，也不是显示层文本）。
     pub user_text_sha256: String,
     /// 该轮用户消息的 seq；仅在文本命中多处时作就近消歧，不参与权威判定。
     ///
@@ -40,13 +42,11 @@ pub struct ForkAnchor {
 }
 
 
-/// 文本的 SHA-256 十六进制小写。必须与前端 `src/lib/sha256.ts` 逐字节一致：
-/// 前端算的是 store 里那条用户消息的**原始文本**，后端要拿同一个摘要去
-/// 转录本里定位它。两侧各有一份实现（前端不能依赖 `crypto.subtle`——局域网
-/// HTTP 是非安全上下文），所以有一条测试把中文文本的期望值钉死。
+/// 文本的 SHA-256 十六进制小写。前后端都只把 CRLF 和 bare CR 归一为 LF，
+/// 保留其他正文内容，避免 reload 失配或把不同正文合并。
 pub fn text_sha256_hex(text: &str) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(text.as_bytes());
+    let digest = Sha256::digest(crate::history::normalize_text_line_endings(text).as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -413,6 +413,57 @@ mod codex_cut_tests {
         let q1 = msg("user", "input_text", "Q1");
         let lines = [META, START, &q1, ABORT];
         assert_eq!(branch_messages(&lines, "Q1"), ["user:Q1"]);
+    }
+}
+
+#[cfg(test)]
+mod agent_anchor_tests {
+    use super::*;
+
+    #[test]
+    fn line_ending_normalization_preserves_body_identity_and_cut() {
+        for eol in ["\n", "\r\n", "\r"] {
+            let scratch = crate::plugins::test_support::Scratch::new();
+            let path = scratch.path("line-endings.jsonl");
+            let body = format!("first{eol}second");
+            let first = serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":body}]}}).to_string();
+            let answer = serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"answer"}]}}).to_string();
+            let next = serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"next"}]}}).to_string();
+            std::fs::write(&path, [first, answer, next].join("\n")).unwrap();
+            let parsed = crate::history::parse_session_file("claude", &path, &std::collections::HashSet::new()).unwrap();
+            let anchor = ForkAnchor { user_text_sha256: text_sha256_hex(&body), seq_hint: Some(1), tail_occurrence: Some(0) };
+            assert_eq!(anchor_hit_index(&parsed.messages, &anchor), Some(0));
+            assert_eq!(fork_keep_count(&path, &anchor, &parsed.messages, &std::collections::HashSet::new()), Some(2));
+            let changed = ForkAnchor { user_text_sha256: text_sha256_hex("first\nsecond!"), ..anchor };
+            assert_eq!(anchor_hit_index(&parsed.messages, &changed), None);
+        }
+    }
+
+    #[test]
+    fn live_and_reloaded_bot_turn_select_the_same_cut() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let path = scratch.path("bot.jsonl");
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate");
+        let prompt = format!("Question{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let accepted = std::collections::HashSet::from([format!("agent:{}", crate::history::internal_frame_hash(&prompt))]);
+        let lines = [("user", prompt.as_str()), ("assistant", "first answer"),
+            ("user", "Question"), ("assistant", "second answer")]
+            .map(|(role, text)| serde_json::json!({"type":role,"message":{"role":role,"content":[{"type":"text","text":text}]}}).to_string());
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let reloaded = crate::history::parse_session_file("claude", &path, &accepted).unwrap();
+        let live = ForkAnchor { user_text_sha256: text_sha256_hex("Question"), seq_hint: Some(1), tail_occurrence: Some(1) };
+        let after = ForkAnchor { user_text_sha256: text_sha256_hex(&reloaded.messages[0].text), seq_hint: Some(reloaded.messages[0].seq), tail_occurrence: Some(1) };
+        assert_eq!(live.user_text_sha256, after.user_text_sha256);
+        assert_eq!(anchor_hit_index(&reloaded.messages, &live), Some(0));
+        let before_cut = fork_keep_count(&path, &live, &reloaded.messages, &accepted);
+        let after_cut = fork_keep_count(&path, &after, &reloaded.messages, &accepted);
+        assert_eq!(before_cut, Some(2));
+        assert_eq!(before_cut, after_cut);
+        let branch = scratch.path("branch.jsonl");
+        std::fs::write(&branch, lines[..before_cut.unwrap()].join("\n")).unwrap();
+        let branch = crate::history::parse_session_file("claude", &branch, &accepted).unwrap();
+        assert_eq!(branch.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["Question", "first answer"]);
     }
 }
 

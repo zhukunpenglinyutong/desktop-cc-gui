@@ -1,4 +1,4 @@
-import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
+import { clearSelectedBot, freezeSelectedBotBlock, selectSelectedBot } from "@/features/bots/selected-bot";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type PlanReview, type SessionPage, type ForkPlan, type SessionMeta } from "@/lib/ipc";
 import {
@@ -18,10 +18,13 @@ import { startPluginChatRun, interruptPluginChatRun } from "@/features/plugins/r
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
+import { buildBotBlock } from "./components/agent-block";
+import { sha256Hex } from "@/lib/sha256";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
+    recordAcceptedInternalFrames: vi.fn(async () => {}),
     answerQuestion: vi.fn(async () => {}),
     grantRoot: vi.fn(async () => {}),
     interruptSession: vi.fn(async () => true),
@@ -64,6 +67,49 @@ vi.mock("@/lib/events", () => ({
 }));
 
 const WS = "/tmp/ws";
+
+describe("pinned bot preparation", () => {
+  beforeEach(resetStore);
+
+  it("sends on LAN HTTP without crypto.subtle and records the native recovered identity", async () => {
+    const tab = { engine: "claude", sessionId: "lan-bot", workspacePath: WS };
+    const block = buildBotBlock({ name: "Private", body: "private instructions" });
+    selectSelectedBot(WS, tab.sessionId, { id: "bot-lan", name: "Private", avatar: { type: "emoji", value: "🤖" }, block });
+    freezeSelectedBotBlock(WS, tab.sessionId, block);
+    const mention = "@/home/pasted-texts/paste-lan.txt";
+    const pastedTexts = { [mention]: { inserted: `${mention} `, original: "recovered prompt" } };
+    const originalCrypto = globalThis.crypto;
+    vi.stubGlobal("crypto", { randomUUID: () => originalCrypto.randomUUID(), getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto) });
+    const nativeHash = sha256Hex("recovered prompt" + block);
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "run-lan", sessionId: tab.sessionId, agentPromptHash: nativeHash, forkText: "recovered prompt" + block });
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    try {
+      await useChatStore.getState().send(`${mention} `, [], { pastedTexts });
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+        prompt: expect.stringContaining("private instructions"),
+        pastedTexts,
+      }));
+      expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledWith("claude", tab.sessionId,
+        [expect.stringContaining(nativeHash)], WS);
+      expect(useChatStore.getState().bySession["claude/lan-bot"].messages[0].forkText).toBe("recovered prompt");
+    } finally {
+      vi.unstubAllGlobals();
+      clearSelectedBot(WS, tab.sessionId);
+    }
+  });
+
+  it("releases busy and reports a preparation error before sendMessage", async () => {
+    const tab = { engine: "claude", sessionId: "preparation-failure", workspacePath: WS };
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    const clone = vi.spyOn(globalThis, "structuredClone").mockImplementationOnce(() => { throw new Error("paste preparation failed"); });
+    try {
+      await useChatStore.getState().send("@/paste.txt", [], { pastedTexts: { "@/paste.txt": { inserted: "@/paste.txt", original: "long text" } } });
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(useChatStore.getState().streamingByKey["claude/preparation-failure"]).toBeUndefined();
+      expect(useChatStore.getState().bySession["claude/preparation-failure"]).toMatchObject({ streaming: false, turnStartedAt: null, error: "Error: paste preparation failed" });
+    } finally { clone.mockRestore(); }
+  });
+});
 
 function resetStore() {
   localStorage.clear();

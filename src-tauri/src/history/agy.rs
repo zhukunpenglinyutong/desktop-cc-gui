@@ -52,7 +52,7 @@ pub(super) fn parse_agy_session(
                     });
                     if let Some(turn) = turn {
                         seq += 1;
-                        messages.push(user_message(seq, &super::extract::strip_recorded_agent_prompt(&turn.text, accepted_internal_frames), turn.ts_ms));
+                        messages.push(recorded_user_message(seq, &turn.text, turn.ts_ms, accepted_internal_frames));
                     }
                 }
                 STEP_ASSISTANT => {
@@ -86,7 +86,7 @@ pub(super) fn parse_agy_session(
     // Conversation db unreadable / older than the prompt log: still show users.
     for turn in user_iter {
         seq += 1;
-        messages.push(user_message(seq, &super::extract::strip_recorded_agent_prompt(&turn.text, accepted_internal_frames), turn.ts_ms));
+        messages.push(recorded_user_message(seq, &turn.text, turn.ts_ms, accepted_internal_frames));
     }
 
     ParsedSession { messages }
@@ -173,9 +173,8 @@ fn load_user_turns(conversation_id: Option<&str>) -> Vec<UserTurn> {
         let Some(display) = row
             .display
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+            .map(crate::history::normalize_text_line_endings)
+            .filter(|s| !s.trim().is_empty())
         else {
             continue;
         };
@@ -238,9 +237,13 @@ fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Mess
     }
 }
 
+#[cfg(test)]
 fn user_message(seq: i64, raw_text: &str, ts_ms: Option<i64>) -> Message {
-    // Match without the marker's leading blank lines: history.jsonl rows are
-    // trimmed on load, so an image-only prompt starts directly at the marker.
+    recorded_user_message(seq, raw_text, ts_ms, &HashSet::new())
+}
+
+fn recorded_user_message(seq: i64, raw_text: &str, ts_ms: Option<i64>, accepted: &HashSet<String>) -> Message {
+    // Accept older image-only rows whose marker lost its leading blank lines.
     let marker = crate::engine::images::AGY_IMAGE_MARKER.trim_start();
     let (visible_text, images) = match raw_text.find(marker) {
         Some(idx) => (
@@ -249,7 +252,9 @@ fn user_message(seq: i64, raw_text: &str, ts_ms: Option<i64>) -> Message {
         ),
         None => (raw_text, Vec::new()),
     };
-    let visible = super::extract::strip_internal_prompt_tail(visible_text);
+    // The image annotation belongs to the engine, outside the host-sent prompt.
+    let visible = super::extract::strip_recorded_agent_prompt(visible_text, accepted);
+    let visible = super::extract::strip_internal_prompt_tail(&visible);
     let mut msg = plain_message(seq, "user", visible.to_string(), ts_ms);
     msg.images = images;
     msg
@@ -975,6 +980,67 @@ mod tests {
         assert_eq!(msg.text, "请分析这两张截图");
         assert_eq!(msg.ts.as_deref(), Some("1700000000000"));
         assert_eq!(msg.images, vec!["/tmp/a.png", "/tmp/b.jpg"]);
+    }
+
+    #[test]
+    fn agent_provenance_with_image_fixture_is_checked_after_annotation_split() {
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate instructions");
+        let prompt = format!("  请看截图{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let accepted = HashSet::from([format!("agent:{}", super::super::extract::agent_prompt_hash(&prompt))]);
+        let raw = crate::engine::images::agy_prompt_with_images(
+            &format!("{prompt}\n\n[CCGUI internal request-tail]\nplugin private"),
+            &["/tmp/a.png".into()], Path::new("/tmp/ws"));
+        let row = recorded_user_message(1, &raw, None, &accepted);
+        assert_eq!(row.text, "  请看截图");
+        assert_eq!(row.images, ["/tmp/a.png"]);
+        let quoted = recorded_user_message(1, &format!("Example:\n{raw}"), None, &accepted);
+        assert!(quoted.text.contains("private instructions"));
+    }
+
+    #[test]
+    fn recorded_agent_prompt_round_trips_through_persistence_and_agy_loader() {
+        let _guard = crate::paths::HOME_ENV_LOCK.lock();
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
+                    None => std::env::remove_var("ANTIGRAVITY_HOME"),
+                }
+            }
+        }
+        let previous = RestoreHome(std::env::var_os("ANTIGRAVITY_HOME"));
+        let scratch = std::env::temp_dir().join(format!("ccgui-agy-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::env::set_var("ANTIGRAVITY_HOME", &scratch);
+
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate instructions");
+        let prompt = format!("  请看截图{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let with_image = crate::engine::images::agy_prompt_with_images(&prompt, &["/tmp/a.png".into()], Path::new("/tmp/ws"));
+        let history = serde_json::json!({"display":with_image,"timestamp":1,"conversationId":"conv-agent"});
+        std::fs::write(scratch.join("history.jsonl"), format!("{history}\n")).unwrap();
+
+        let registry = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        let identity = format!("agent:{}", super::super::extract::agent_prompt_hash(&prompt));
+        registry.record_accepted_internal_frame_hash("agy", "conv-agent", &identity, "/tmp/ws").unwrap();
+        let (accepted, _) = registry.accepted_internal_frames("agy", "conv-agent").unwrap();
+        assert!(accepted.contains(&identity), "the accepted identity survives the app database round trip");
+
+        let transcript = scratch.join("conv-agent.db");
+        let conn = rusqlite::Connection::open(&transcript).unwrap();
+        conn.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);").unwrap();
+        drop(conn);
+        let parsed = super::parse_agy_session(&transcript, &accepted);
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].text, "  请看截图");
+        assert_eq!(parsed.messages[0].images, ["/tmp/a.png"]);
+        assert!(!parsed.messages[0].text.contains("private instructions"));
+
+        drop(registry);
+        drop(previous);
+        std::fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]

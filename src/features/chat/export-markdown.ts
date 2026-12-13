@@ -104,17 +104,47 @@ function isoTimestamp(session: MarkdownSession, turns: readonly MarkdownTurn[]):
   return "—";
 }
 
-/** Close only an unfinished top-level CommonMark fence at the turn boundary.
- * The user's snippet is preserved byte for byte before the added terminator. */
+/** Respect list and quote containers when containing an unfinished code block.
+ * A list's indented closing fence must never become a top-level opener. */
 function containFence(text: string): string {
   let fence = "";
+  let indent = 0;
+  let quote = "";
   for (const line of text.split("\n")) {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (!marker) continue;
-    if (!fence && !(marker[1][0] === "`" && marker[2].includes("`"))) fence = marker[1];
-    else if (fence && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = "";
+    if (fence) {
+      // Fence contents are opaque. A greater-than after list indentation is
+      // code text, not a newly opened blockquote container.
+      let body = line;
+      if (quote) {
+        if (!body.startsWith(quote)) {
+          if (body.trim()) fence = "";
+          else continue;
+        } else {
+          body = body.slice(quote.length);
+        }
+      }
+      if (!fence) {
+        // Re-parse this line below as a possible new top-level fence.
+      } else if (body.trim() && body.search(/\S/) < indent) {
+        fence = "";
+      } else {
+        body = body.slice(indent);
+        const close = /^ {0,3}(\x60{3,}|~{3,})[ \t]*$/.exec(body);
+        if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = "";
+        continue;
+      }
+    }
+    const quoted = /^(?: {0,3}>[ \t]?)*(.*)$/.exec(line)!;
+    const quotePrefix = line.slice(0, line.length - quoted[1].length);
+    const body = quoted[1];
+    const list = /^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)(.*)$/.exec(body);
+    const marker = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(list ? list[2] : body);
+    if (!marker || (marker[1][0] === "\x60" && marker[2].includes("\x60"))) continue;
+    fence = marker[1];
+    indent = list ? list[1].length : 0;
+    quote = quotePrefix;
   }
-  return fence ? text + "\n" + fence : text;
+  return fence ? text + "\n" + quote + " ".repeat(indent) + fence : text;
 }
 
 export function formatConversationMarkdown(

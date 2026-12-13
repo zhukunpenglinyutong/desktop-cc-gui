@@ -15,6 +15,63 @@ const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 const EXPORT_LIFETIME: Duration = Duration::from_secs(15 * 60);
 const MAX_PENDING_EXPORTS: usize = 8;
 
+struct SelectedTarget {
+    metadata: fs::Metadata,
+    hash: String,
+    #[cfg(windows)]
+    identity: (u32, u32, u32),
+}
+
+#[cfg(windows)]
+fn target_identity(path: &Path) -> Result<(u32, u32, u32), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let file = fs::File::open(path).map_err(|e| format!("Open export identity: {e}"))?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // Only the user-selected destination is inspected; no other process or
+    // system store is involved.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|e| format!("Inspect export identity: {e}"))?;
+    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+fn target_hash(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| format!("Read export target: {e}"))?;
+    let mut digest = Sha256::new();
+    let mut bytes = [0u8; 64 * 1024];
+    loop {
+        let len = file.read(&mut bytes).map_err(|e| format!("Read export target: {e}"))?;
+        if len == 0 { break; }
+        digest.update(&bytes[..len]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn same_target(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev() || before.ino() != after.ino() { return false; }
+        if before.uid() != after.uid() || before.gid() != after.gid()
+            || before.mode() != after.mode() || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec() { return false; }
+    }
+    before.len() == after.len() && before.modified().ok() == after.modified().ok()
+        && before.created().ok() == after.created().ok()
+        && before.permissions().readonly() == after.permissions().readonly()
+}
+
+fn target_changed_error(path: &Path, error: String) -> String {
+    if matches!(fs::symlink_metadata(path), Err(metadata_error) if metadata_error.kind() == io::ErrorKind::NotFound) {
+        "The export target changed after selection; choose the destination again".to_string()
+    } else {
+        error
+    }
+}
+
 fn export_target(path: &Path) -> Result<(PathBuf, Option<fs::Metadata>), String> {
     if !path.is_absolute()
         || !path
@@ -57,6 +114,7 @@ pub struct ExportSource {
 
 struct PendingExport {
     target: PathBuf,
+    selected: Option<SelectedTarget>,
     expires_at: Instant,
     remote: Option<ExportSource>,
     snapshot: OnceCell<Arc<CachedSession>>,
@@ -76,11 +134,28 @@ impl PendingExport {
         if content.len() > MAX_EXPORT_BYTES {
             return Err("Markdown export exceeds 32 MiB".to_string());
         }
-        let (target, existing) = export_target(&self.target)?;
+        let (target, _) = export_target(&self.target)
+            .map_err(|error| target_changed_error(&self.target, error))?;
         if target != self.target {
             return Err("The export directory changed after selection".to_string());
         }
-        crate::settings::atomic_replace_preserving_mode(&target, content, existing.as_ref())
+        crate::settings::atomic_export_checked(&target, content,
+            self.selected.as_ref().map(|selected| &selected.metadata), || {
+                let (_, current) = export_target(&self.target)
+                    .map_err(|error| target_changed_error(&self.target, error))?;
+                match (&self.selected, current) {
+                    (None, None) => Ok(()),
+                    (Some(selected), Some(current)) if same_target(&selected.metadata, &current)
+                        && target_hash(&self.target)? == selected.hash => {
+                            #[cfg(windows)]
+                            if target_identity(&self.target)? != selected.identity {
+                                return Err("The export target changed after selection; choose the destination again".into());
+                            }
+                            Ok(())
+                        },
+                    _ => Err("The export target changed after selection; choose the destination again".into()),
+                }
+            })
     }
 }
 
@@ -100,7 +175,21 @@ impl MarkdownExports {
         let Some(path) = selection else {
             return Ok(None);
         };
-        let (target, _) = export_target(&path)?;
+        let (target, existing) = export_target(&path)?;
+        let selected = existing.map(|metadata| -> Result<_, String> {
+            #[cfg(windows)]
+            let identity = target_identity(&target)?;
+            let hash = target_hash(&target)?;
+            let (_, current) = export_target(&target)?;
+            if !current.as_ref().is_some_and(|current| same_target(&metadata, current)) {
+                return Err("The export target changed during selection".into());
+            }
+            #[cfg(windows)]
+            if target_identity(&target)? != identity {
+                return Err("The export target changed during selection".into());
+            }
+            Ok(SelectedTarget { metadata, hash, #[cfg(windows)] identity })
+        }).transpose()?;
         let now = Instant::now();
         let mut pending = self.0.lock();
         pending.retain(|_, export| export.expires_at > now);
@@ -112,6 +201,7 @@ impl MarkdownExports {
             token.clone(),
             Arc::new(PendingExport {
                 target,
+                selected,
                 expires_at: now + EXPORT_LIFETIME,
                 remote,
                 snapshot: OnceCell::new(),
@@ -215,6 +305,96 @@ pub fn discard_markdown_export(exports: tauri::State<'_, MarkdownExports>, token
 mod tests {
     use super::*;
     use tauri::Manager;
+
+    #[test]
+    fn save_selection_never_overwrites_a_new_or_changed_target() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        for kind in ["new", "modified", "replaced", "deleted"] {
+            let path = scratch.path(&format!("{kind}.md"));
+            if kind != "new" { fs::write(&path, b"original\0bytes").unwrap(); }
+            let exports = MarkdownExports::default();
+            let token = exports.authorize(Some(path.clone()), None).unwrap().unwrap();
+            match kind {
+                "deleted" => fs::remove_file(&path).unwrap(),
+                "replaced" => {
+                    // Keep the old inode alive so a filesystem cannot recycle
+                    // it for a same-byte replacement on this fast test.
+                    fs::rename(&path, scratch.path("old-target.md")).unwrap();
+                    fs::write(&path, b"original\0bytes").unwrap();
+                }
+                _ => fs::write(&path, b"keep these new bytes\0\xff").unwrap(),
+            }
+            let before = fs::read(&path).ok();
+            assert!(exports.take(&token).unwrap().write("export").unwrap_err().contains("changed after selection"));
+            assert_eq!(fs::read(&path).ok(), before);
+        }
+    }
+
+    #[test]
+    fn new_target_publication_is_exclusive_even_after_final_check() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let target = scratch.path("race.md");
+        let result = crate::settings::atomic_export_checked(&target, "export", None, || {
+            fs::write(&target, "racing creator").unwrap();
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "racing creator");
+    }
+
+    #[test]
+    fn replacing_an_existing_target_after_final_check_preserves_competing_bytes() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let target = scratch.path("existing-race.md");
+        let displaced = scratch.path("selected-original.md");
+        let original = b"selected destination";
+        let competitor = b"competing writer bytes\0\xff";
+        fs::write(&target, original).unwrap();
+        let selected = fs::metadata(&target).unwrap();
+        let result = crate::settings::atomic_export_checked(&target, "export", Some(&selected), || {
+            assert_eq!(fs::read(&target).unwrap(), original, "final selection check passed");
+            fs::rename(&target, &displaced).unwrap();
+            fs::write(&target, competitor).unwrap();
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("changed after selection"));
+        assert_eq!(fs::read(&target).unwrap(), competitor);
+    }
+
+    #[tokio::test]
+    async fn opencode_export_read_failure_preserves_destination_bytes() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let target = scratch.path("existing.md");
+        let original = b"existing destination\0\xff\xfe";
+        fs::write(&target, original).unwrap();
+        let exports = MarkdownExports::default();
+        let token = exports.authorize(Some(target.clone()), None).unwrap().unwrap();
+        let export = exports.snapshot_export(&token).unwrap();
+        let broken = scratch.path("opencode.db");
+        let native = rusqlite::Connection::open(&broken).unwrap();
+        native.execute_batch("CREATE TABLE session(id TEXT PRIMARY KEY); INSERT INTO session VALUES('ses_read');
+            CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+            CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+            INSERT INTO message VALUES('msg_read','ses_read',1,'{\"role\":\"assistant\"}');").unwrap();
+        native.execute("INSERT INTO part VALUES('prt_read','msg_read',1,?1)", [r#"{"type":"text"}"#]).unwrap();
+        drop(native);
+        let registry = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        registry.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
+            VALUES('opencode','ses_read',?1,?2,0,0)", rusqlite::params![scratch.0.to_string_lossy(), crate::history::opencode_db_session_path(&broken, "ses_read").to_string_lossy()]).unwrap();
+        let result = export.snapshot_page(None, async {
+            reader::local_markdown_snapshot(&registry, "opencode", "ses_read")
+        }).await;
+        assert!(result.err().unwrap().contains("text part requires a string"));
+        let native = rusqlite::Connection::open(&broken).unwrap();
+        native.execute("UPDATE part SET data=?1 WHERE id='prt_read'", [r#"{"type":"text","text":123}"#]).unwrap();
+        drop(native);
+        let result = export.snapshot_page(None, async {
+            reader::local_markdown_snapshot(&registry, "opencode", "ses_read")
+        }).await;
+        assert!(result.err().unwrap().contains("text part requires a string"));
+        assert!(export.snapshot.get().is_none());
+        assert_eq!(fs::read(&target).unwrap(), original);
+    }
 
     #[test]
     fn an_open_dialog_grant_cannot_authorize_an_export() {

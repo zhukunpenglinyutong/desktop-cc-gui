@@ -725,12 +725,129 @@ fn linux_access_acl(source: &File) -> Result<Option<Vec<u8>>, String> {
 }
 
 #[cfg(not(windows))]
-pub(super) fn replace_existing(temp: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_existing(temp: &Path, path: &Path) -> std::io::Result<()> {
     std::fs::rename(temp, path)
 }
 
+/// Atomically exchange a staged export with the selected file, then verify the
+/// displaced object. A writer that wins after the final path check is put back
+/// byte-for-byte and the staged export is discarded as a conflict.
+#[cfg(target_os = "linux")]
+pub(crate) fn replace_existing_if_unchanged(
+    temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(temp.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("NUL in staged path"))?;
+    let to = CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("NUL in target path"))?;
+    if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let matched = destination_matches(temp, expected, expected_hash);
+    if matches!(&matched, Ok(true)) {
+        std::fs::remove_file(temp)
+    } else {
+        if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE) } != 0 {
+            return Err(std::io::Error::other(format!("export conflict; restore displaced target {}: {}", temp.display(), std::io::Error::last_os_error())));
+        }
+        match matched {
+            Err(error) => Err(error),
+            Ok(false) => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "The export target changed after selection")),
+            Ok(true) => unreachable!(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn replace_existing_if_unchanged(
+    temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(temp.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("NUL in staged path"))?;
+    let to = CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("NUL in target path"))?;
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let matched = destination_matches(temp, expected, expected_hash);
+    if matches!(&matched, Ok(true)) {
+        std::fs::remove_file(temp)
+    } else {
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 {
+            return Err(std::io::Error::other(format!("export conflict; restore displaced target {}: {}", temp.display(), std::io::Error::last_os_error())));
+        }
+        match matched {
+            Err(error) => Err(error),
+            Ok(false) => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "The export target changed after selection")),
+            Ok(true) => unreachable!(),
+        }
+    }
+}
+
 #[cfg(windows)]
-pub(super) fn replace_existing(temp: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_existing_if_unchanged(
+    temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str,
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16,
+            flags: u32, exclude: *mut std::ffi::c_void, reserved: *mut std::ffi::c_void) -> i32;
+    }
+    let displaced = path.with_file_name(format!(".ccgui-displaced-{}.tmp", uuid::Uuid::new_v4()));
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let target_w = wide(path); let staged_w = wide(temp); let backup_w = wide(&displaced);
+    if unsafe { ReplaceFileW(target_w.as_ptr(), staged_w.as_ptr(), backup_w.as_ptr(), 1, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let matched = destination_matches(&displaced, expected, expected_hash);
+    if matches!(&matched, Ok(true)) {
+        std::fs::remove_file(&displaced)
+    } else {
+        let rejected = path.with_file_name(format!(".ccgui-rejected-{}.tmp", uuid::Uuid::new_v4()));
+        let target_w = wide(path); let backup_w = wide(&displaced); let rejected_w = wide(&rejected);
+        if unsafe { ReplaceFileW(target_w.as_ptr(), backup_w.as_ptr(), rejected_w.as_ptr(), 1, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+            return Err(std::io::Error::other(format!("export conflict; displaced target preserved at {}: {}", displaced.display(), std::io::Error::last_os_error())));
+        }
+        let _ = std::fs::remove_file(rejected);
+        match matched {
+            Err(error) => Err(error),
+            Ok(false) => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "The export target changed after selection")),
+            Ok(true) => unreachable!(),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn replace_existing_if_unchanged(
+    _temp: &Path, _path: &Path, _expected: &Metadata, _expected_hash: &str,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "atomic conflict-safe replacement is unavailable"))
+}
+
+fn destination_matches(path: &Path, expected: &Metadata, expected_hash: &str) -> std::io::Result<bool> {
+    let current = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if current.dev() != expected.dev() || current.ino() != expected.ino()
+            || current.uid() != expected.uid() || current.gid() != expected.gid()
+            || current.mode() != expected.mode() || current.ctime() != expected.ctime()
+            || current.ctime_nsec() != expected.ctime_nsec() { return Ok(false); }
+    }
+    if current.len() != expected.len() || current.modified().ok() != expected.modified().ok()
+        || current.created().ok() != expected.created().ok() { return Ok(false); }
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop { let n = file.read(&mut buffer)?; if n == 0 { break; } digest.update(&buffer[..n]); }
+    Ok(format!("{:x}", digest.finalize()) == expected_hash)
+}
+
+#[cfg(windows)]
+pub(crate) fn replace_existing(temp: &Path, path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { resolveForkAnchor, resolveForkAnchors } from "./MessageTimeline";
+import { normalizeForkText, resolveForkAnchor, resolveForkAnchors } from "./MessageTimeline";
 import type { Message } from "@/lib/ipc";
+
+import { buildBotBlock } from "./agent-block";
+import { sha256Hex } from "@/lib/sha256";
 
 const msg = (seq: number, role: string, text: string): Message => ({
   seq,
@@ -78,7 +81,42 @@ describe("resolveForkAnchor", () => {
     expect(resolveForkAnchor([], msg(1, "assistant", "x"))).toBeNull();
   });
 });
+
 describe("resolveForkAnchors", () => {
+  it.each(["LF", "CRLF", "bare CR"])("normalizes only line endings for live/reloaded fork anchors (%s)", (kind) => {
+    const ending = kind === "LF" ? String.fromCharCode(10) : kind === "CRLF" ? String.fromCharCode(13, 10) : String.fromCharCode(13);
+    const liveText = "  first" + ending + "second  ";
+    const reloadText = "  first\nsecond  ";
+    const live = [msg(1, "user", liveText), msg(2, "assistant", "answer")];
+    const reload = [msg(1, "user", reloadText), msg(2, "assistant", "answer")];
+    const before = resolveForkAnchors(live).get(live[0])!;
+    const after = resolveForkAnchors(reload).get(reload[0])!;
+    expect(sha256Hex(normalizeForkText(before.text))).toBe(sha256Hex(after.text));
+    expect(before.text).toBe(liveText);
+    expect(after.text).toBe(reloadText);
+    expect(sha256Hex("  first\nsecond!  ")).not.toBe(sha256Hex(after.text));
+  });
+
+  it("keeps the same bot turn identity and duplicate occurrence before and after reload", () => {
+    const block = buildBotBlock({ name: "Bot", body: "private" });
+    const live = [
+      { ...msg(1, "user", "Question" + block), forkText: "Question" },
+      msg(2, "assistant", "First answer"),
+      { ...msg(3, "user", "Question" + block), forkText: "Question" },
+      msg(4, "assistant", "Second answer"),
+    ];
+    const reload = live.map((row) => row.role === "user" ? msg(row.seq, row.role, "Question") : { ...row });
+    for (const index of [0, 1, 2, 3]) {
+      const before = resolveForkAnchors(live).get(live[index])!;
+      const after = resolveForkAnchors(reload).get(reload[index])!;
+      expect(before).toEqual(after);
+      expect(sha256Hex(before.text)).toBe(sha256Hex(after.text));
+      expect(resolveForkAnchor(live, live[index])).toEqual(resolveForkAnchor(reload, reload[index]));
+    }
+    expect(resolveForkAnchors(live).get(live[1])?.tail).toBe(1);
+    expect(resolveForkAnchors(live).get(live[3])?.tail).toBe(0);
+  });
+
   it("一趟算出每条消息的锚点，与逐条调 resolveForkAnchor 等价", () => {
     const anchors = resolveForkAnchors(convo);
     for (const message of convo) {

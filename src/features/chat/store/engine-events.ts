@@ -177,15 +177,16 @@ function persistAcceptedFrames(lifecycle: RunLifecycle): void {
 export function registerPendingRunLifecycle(
   placeholderId: string,
   lifecycle: RunLifecycle,
-): (sessionId?: string | null) => void {
+): (sessionId?: string | null, acceptedFrames?: string[]) => void {
   lifecycle.acceptedFrames ??= [];
   lifecycle.launchSettled = false;
   runLifecycles.set(placeholderId, lifecycle);
   captureBuffers.set(placeholderId, { lifecycle, text: "" });
   pendingRuns.set(placeholderId, lifecycle);
-  return (sessionId) => {
+  return (sessionId, acceptedFrames) => {
     if (lifecycle.launchSettled) return;
     lifecycle.launchSettled = true;
+    if (acceptedFrames) lifecycle.acceptedFrames!.push(...acceptedFrames);
     if (sessionId && !lifecycle.sessionId) lifecycle.sessionId = sessionId;
     persistAcceptedFrames(lifecycle);
     const terminal = lifecycle.deferredAfterTurn;

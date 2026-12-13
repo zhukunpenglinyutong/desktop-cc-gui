@@ -31,6 +31,32 @@ function row(role: string, text: string, extra?: Partial<Message>): Message {
 }
 
 describe("Markdown conversation", () => {
+  it.each([
+    "- ~~~js\n  const x=1;\n  ~~~",
+    "- ~~~js\n  > literal\n  ~~~",
+    "1. ~~~js\n   const x=1;\n   ~~~",
+    "> ~~~js\n> const x=1;\n> ~~~",
+    "- ~~~js\n  const x=1;",
+  ])("parses the following Assistant reply outside a container fence: %s", (snippet) => {
+    const turns = [row("user", snippet), row("assistant", "Next reply")].map((message) => markdownTurn(message)!);
+    const markdown = formatConversationMarkdown(session, turns, labels);
+    const html = renderToStaticMarkup(createElement(ReactMarkdown, null, markdown));
+    expect(markdown).toContain(snippet);
+    // Exercise the CommonMark parser, not a substring check on Markdown.
+    expect(html).toContain("<h2>Assistant</h2>");
+    expect(html).toContain("<p>Next reply</p>");
+    expect(html).toContain('class="language-js"');
+    if (snippet.includes("> literal")) expect(html).toContain("&gt; literal");
+  });
+
+  it("exports the persisted AGY user row with leading spaces and image count, without its private frame", () => {
+    const turn = markdownTurn(row("user", "  请看截图", { images: ["ccgui-image:/tmp/a.png"] }))!;
+    const output = formatConversationMarkdown(session, [turn], labels);
+    expect(output).toContain("  请看截图");
+    expect(output).toContain("_1 image attachments_");
+    expect(output).not.toContain("private instructions");
+  });
+
   it("keeps user and assistant content in order and preserves Markdown code", () => {
     const code = ["\`\`\`\`md", "\`\`\`ts", "  const word = '한글 😀';", "\`\`\`", "\`\`\`\`"].join("\n");
     const rows = [

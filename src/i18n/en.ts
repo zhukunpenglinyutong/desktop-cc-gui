@@ -202,6 +202,7 @@ export const en: Messages = {
     archiveSession: "Archive session",
     archiveRunning: "Stop the running session before archiving it.",
     renameSession: "Rename session",
+    longPasteReattach: "The pasted text is no longer available for retry. Reattach it and send again.",
     longPasteSaving: "Saving pasted text as an attachment…",
     longPasteSaved: "Long text saved as a .txt attachment",
     longPasteUndo: "Restore plain text",

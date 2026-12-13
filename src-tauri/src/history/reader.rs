@@ -2939,6 +2939,8 @@ mod tests {
         let conn = rusqlite::Connection::open(&file).unwrap();
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE session(id TEXT PRIMARY KEY);
+             INSERT INTO session VALUES('ses_edit'),('ses_keep');
              CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
                  time_created INTEGER NOT NULL, data TEXT NOT NULL);
              CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL,

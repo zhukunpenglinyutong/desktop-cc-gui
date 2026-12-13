@@ -22,6 +22,8 @@ pub(crate) use extract::user_row_lines;
 // `open_line_reader` 同样只给 crate 内部用：分叉复制 dsh 转录本前缀时必须走
 // **同一条**解码路径（多帧 zstd），不能自己再包一层。
 pub(crate) use extract::open_line_reader;
+pub(crate) use extract::strip_recorded_agent_prompt;
+pub(crate) use extract::{agent_prompt_hash, normalize_text_line_endings};
 
 use crate::engine::TodosPayload;
 use serde::{Deserialize, Serialize};

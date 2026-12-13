@@ -102,6 +102,9 @@ export interface QuestionSpec {
 export const AGENT_STATUS_ROLE = "__agent_status__";
 
 export interface Message {
+  /** Live anchor after native paste recovery; reload already returns this text. */
+  forkText?: string;
+  hostAppendedBot?: boolean;
   seq: number;
   role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
   text: string;
@@ -501,6 +504,9 @@ export interface RunActivitySnapshot {
 export interface SendResult {
   runId: string;
   sessionId: string | null;
+  /** Effective prompt identity after native paste recovery, before engine annotations. */
+  agentPromptHash?: string;
+  forkText?: string;
 }
 
 /** 会话分叉：`fork_session` 的返回。命令返回时分叉会话**已经落盘**（前缀转录本

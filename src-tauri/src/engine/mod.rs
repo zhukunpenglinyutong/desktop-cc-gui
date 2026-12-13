@@ -410,6 +410,8 @@ fn fallback_home() -> PathBuf {
 pub struct SendResult {
     pub run_id: String,
     pub session_id: Option<String>,
+    pub agent_prompt_hash: String,
+    pub fork_text: String,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -561,11 +563,17 @@ fn ensure_plan_approval(
 
 /// Resolved launch parameters for one send: request, binary, built command.
 struct Launch {
+    agent_prompt_hash: String,
+    fork_text: String,
     comparison_model: Option<Option<String>>,
     req: SendRequest,
     bin: String,
     built: BuiltCommand,
     engine_impl: Box<dyn Engine>,
+}
+
+fn agent_prompt_hash(prompt: &str) -> String {
+    crate::history::agent_prompt_hash(prompt)
 }
 fn prepare_launch(
     engine: &str,
@@ -586,6 +594,7 @@ fn prepare_launch(
     no_tools: bool,
     wsl: bool,
 ) -> Result<Launch, String> {
+    let agent_prompt_hash = agent_prompt_hash(&prompt);
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
     // 停用 still gates sending. Channel settings apply to this child below;
     // native CLI files remain the official configuration.
@@ -769,6 +778,8 @@ fn prepare_launch(
         )
     });
     Ok(Launch {
+        fork_text: prompt,
+        agent_prompt_hash,
         comparison_model,
         req,
         bin,
@@ -1054,6 +1065,8 @@ async fn send_message_inner_with_sink(
             // Only non-computer-use sends reach this branch.
             computer_use: false,
         };
+        let mut followup_hash = None;
+        let mut followup_text = None;
         if let Some(live_run) = deliver_to_idle_followup(
             &state.processes,
             session_id.as_deref(),
@@ -1062,6 +1075,8 @@ async fn send_message_inner_with_sink(
                 // This already-running process may have different filesystem
                 // visibility. Its stdin can carry the original text directly.
                 let prompt = pasted_text::inline_pasted_texts(prompt.clone(), &pasted_texts);
+                followup_hash = Some(agent_prompt_hash(&prompt));
+                followup_text = Some(prompt.clone());
                 let effective = effective_prompt(&prompt, prompt_contributions.clone());
                 images::claude_stdin_message(&effective, &images, &workspace)
             },
@@ -1069,6 +1084,8 @@ async fn send_message_inner_with_sink(
         .await?
         {
             return Ok(SendResult {
+                fork_text: followup_text.expect("delivered followup prepared its text"),
+                agent_prompt_hash: followup_hash.expect("delivered followup prepared its prompt"),
                 run_id: live_run,
                 session_id,
             });
@@ -1563,6 +1580,8 @@ async fn send_reserved(
                     if resume.send(turn).is_ok() && accepted.await.is_ok() {
                         cleanup_staged_files(&cleanup_files);
                         return Ok(SendResult {
+                            agent_prompt_hash: launch.agent_prompt_hash,
+                            fork_text: launch.fork_text,
                             run_id,
                             session_id: Some(session_id.to_string()),
                         });
@@ -1720,6 +1739,8 @@ async fn send_reserved(
     let _ = reader_abort.set(reader.abort_handle());
 
     Ok(SendResult {
+        agent_prompt_hash: launch.agent_prompt_hash,
+        fork_text: launch.fork_text,
         run_id,
         session_id: launch.built.preassigned_session_id,
     })
@@ -1769,6 +1790,8 @@ async fn send_host_stream(
         followup: None,
     };
     let resume_session_id = launch.req.session_id.clone();
+    let agent_prompt_hash = launch.agent_prompt_hash;
+    let fork_text = launch.fork_text;
     let task = match engine.as_str() {
         "dsh" => tokio::spawn(dsh_session::run_host_turn(
             core,
@@ -1836,6 +1859,8 @@ async fn send_host_stream(
         });
     }
     Ok(SendResult {
+        fork_text,
+        agent_prompt_hash,
         run_id,
         session_id: resume_session_id,
     })
@@ -2431,6 +2456,32 @@ fn frame_to_line(frame: &Value) -> String {
 #[cfg(test)]
 mod prompt_contribution_tests {
     use super::*;
+
+    #[test]
+    fn agent_provenance_uses_claude_4001_character_paste_recovery_fixture() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let original = "中".repeat(4001);
+        let mention = format!("@{}/pasted-texts/paste-00000000-0000-0000-0000-000000000001.txt", scratch.0.display());
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate instructions");
+        let prompt = format!("{mention} {frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let pastes = serde_json::from_value(serde_json::json!({
+            (mention.clone()): { "inserted": format!("{mention} "), "original": original }
+        })).unwrap();
+        // With no file tools (or a failed/pruned file recovery), Claude gets
+        // the original clipboard text rather than an unusable path.
+        let (effective, leases) = pasted_text::prepare_prompt(&scratch.0, prompt.clone(), &pastes, false, std::time::SystemTime::now());
+        assert!(leases.is_empty());
+        assert!(effective.starts_with(&original));
+        assert_ne!(agent_prompt_hash(&effective), agent_prompt_hash(&prompt));
+        let accepted = std::collections::HashSet::from([format!("agent:{}", agent_prompt_hash(&effective))]);
+        let transcript = scratch.path("paste.jsonl");
+        std::fs::write(&transcript, serde_json::json!({"type":"user", "message":{"role":"user", "content":[{"type":"text", "text":effective}]}}).to_string()).unwrap();
+        let parsed = crate::history::parse_session_file("claude", &transcript, &accepted).unwrap();
+        assert_eq!(parsed.messages[0].text, original);
+        let quoted = format!("Example:\n{effective}");
+        assert_eq!(crate::history::strip_recorded_agent_prompt(&quoted, &accepted), quoted);
+    }
 
     #[test]
     fn internal_contributions_append_after_the_visible_prompt_in_stable_order() {

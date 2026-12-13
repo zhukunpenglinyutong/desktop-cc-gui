@@ -192,6 +192,7 @@ export const ko: Messages = {
     archiveSession: "세션 보관",
     archiveRunning: "실행 중인 세션을 중지한 뒤 보관하세요.",
     renameSession: "세션 이름 변경",
+    longPasteReattach: "재시도에 필요한 붙여넣은 텍스트를 복원할 수 없습니다. 다시 첨부한 후 보내세요.",
     longPasteSaving: "긴 텍스트를 첨부 파일로 저장하는 중…",
     longPasteSaved: "긴 텍스트를 .txt 첨부 파일로 저장했습니다",
     longPasteUndo: "일반 텍스트로 되돌리기",

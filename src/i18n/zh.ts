@@ -198,6 +198,7 @@ export const zh = {
     archiveSession: "归档会话",
     archiveRunning: "请先停止正在运行的会话，再归档。",
     renameSession: "重命名会话",
+    longPasteReattach: "无法恢复重试所需的粘贴文本，请重新附加后发送。",
     longPasteSaving: "正在保存长文本附件…",
     longPasteSaved: "已将长文本存为 .txt 附件",
     longPasteUndo: "撤销为纯文本",
