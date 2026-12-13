@@ -200,7 +200,8 @@ export function WorkspaceSection({
   onCreateGroupCancel,
   beforeTree,
   headerActions,
-}: {
+  sectionHeader,
+ }: {
   repos: AiChatRepo[];
   /** Grouped repo tree; absent/empty = legacy flat list. */
   sections?: AiChatRepoSection[];
@@ -236,7 +237,8 @@ export function WorkspaceSection({
   beforeTree?: ReactNode;
   /** Extra header buttons left of 添加工作区 (the session engine filter). */
   headerActions?: ReactNode;
-}) {
+  sectionHeader?: ReactNode;
+ }) {
   const { t } = useTranslation();
   const hasGroups = Boolean(sections?.some((section) => section.id !== null));
 
@@ -308,12 +310,9 @@ export function WorkspaceSection({
   return (
     <div className="flex w-full flex-col gap-2.5">
       {beforeTree}
-      <div className="flex w-full items-center justify-between rounded-2lg border-b border-border-button-default/60 px-2 pb-2">
-        <span className="text-body-2-medium text-text-secondary">
-          {t("chat.workspaces")}
-        </span>
-        <div className="flex items-center gap-0.5">
-          {headerActions}
+      {sectionHeader ? (
+        <div className="flex w-full items-center justify-between rounded-2lg border-b border-border-button-default/60 px-2 pb-2">
+          {sectionHeader}
           {!isWeb && (
             <button
               type="button"
@@ -326,7 +325,21 @@ export function WorkspaceSection({
             </button>
           )}
         </div>
-      </div>
+      ) : (
+        <div className="flex w-full items-center justify-between rounded-2lg border-b border-border-button-default/60 px-2 pb-2">
+          <span className="text-body-2-medium text-text-secondary">
+            {t("chat.workspaces")}
+          </span>
+          <div className="flex items-center gap-0.5">
+            {headerActions}
+            {!isWeb && (
+              <button type="button" aria-label={t("chat.addWorkspace")} title={t("chat.addWorkspaceHint")} onClick={onAddWorkspace} className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary">
+                <FolderPlus className="size-4" aria-hidden />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       {!hasGroups && (
         <div {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }} className={dropTargetClasses}>
           {renderRepoList(repos, null)}

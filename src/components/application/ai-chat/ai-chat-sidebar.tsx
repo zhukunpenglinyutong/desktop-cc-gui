@@ -1,8 +1,10 @@
 "use client";
 
 import type { ReactNode, Ref } from "react";
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { isWeb } from "@/lib/platform";
+import FolderPlus from "lucide-react/dist/esm/icons/folder-plus";
 import {
   ARCHIVED_SECTION_ID,
   useCollapsedGroups,
@@ -38,6 +40,56 @@ export type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/a
  * recipe is unchanged from the template. Chrome (drag strip, nav rows,
  * footer, context menus) lives in sidebar-chrome.tsx.
  */
+
+function WorkspaceSectionSwitcher({
+  count,
+  view,
+  onChange,
+  headerActions,
+  onAddWorkspace,
+}: {
+  count: number;
+  view: "workspaces" | "archived";
+  onChange: (view: "workspaces" | "archived") => void;
+  headerActions?: ReactNode;
+  onAddWorkspace?: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="mb-2 flex h-8 shrink-0 items-center justify-between border-b border-border-button-default/60 px-2 pb-2">
+      <div role="tablist" aria-label={t("chat.workspaces")} className="inline-flex h-8 items-center gap-0.5 rounded-lg bg-background-primary-default p-0.5">
+        {([
+          { id: "workspaces", label: t("chat.workspaces") },
+          { id: "archived", label: t("chat.archivedWorkspaces", { count }) },
+        ] as const).map((item) => (
+          <button key={item.id} type="button" role="tab" id={`sidebar-${item.id}-tab`}
+            aria-selected={view === item.id} aria-controls={`sidebar-${item.id}-panel`}
+            tabIndex={view === item.id ? 0 : -1} onClick={() => onChange(item.id)}
+            onKeyDown={(event) => {
+              if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+              event.preventDefault();
+              const next = item.id === "workspaces" ? "archived" : "workspaces";
+              onChange(next);
+              document.getElementById(`sidebar-${next}-tab`)?.focus();
+            }}
+            className={cx("rounded-md px-2 text-caption-1-medium outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring", view === item.id ? "bg-background-secondary-hover text-text-primary shadow-xs" : "text-text-tertiary hover:text-text-secondary")}
+          >
+            {item.label}
+            {item.id === "archived" && <span aria-label={String(count)} className="ml-1 tabular-nums text-caption-2-medium text-text-tertiary">{count}</span>}
+          </button>
+        ))}
+      </div>
+      <div className="flex items-center gap-0.5">
+        {view === "workspaces" && headerActions}
+        {view === "workspaces" && !isWeb && (
+          <button type="button" aria-label={t("chat.addWorkspace")} title={t("chat.addWorkspaceHint")} onClick={onAddWorkspace} className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary">
+            <FolderPlus className="size-4" aria-hidden />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export const AiChatSidebar = memo(function AiChatSidebar({
   repos = [],
@@ -156,6 +208,17 @@ export const AiChatSidebar = memo(function AiChatSidebar({
   // Mid-drag the sidebar reveals the 已归档 section even when empty so it
   // can accept a dropped workspace row.
   const [workspaceDragging, setWorkspaceDragging] = useState(false);
+  const [workspaceView, setWorkspaceView] = useState<"workspaces" | "archived">("workspaces");
+  const [workspaceScroll, setWorkspaceScroll] = useState(0);
+  const [archivedScroll, setArchivedScroll] = useState(0);
+  const listScrollRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (listScrollRef.current) {
+      listScrollRef.current.scrollTop = workspaceView === "workspaces" ? workspaceScroll : archivedScroll;
+    }
+  }, [workspaceView]);
+
   const handleDropWorkspaceToSection = useCallback(
     (workspaceId: string, target: string | null) => {
       // Landing in a collapsed group expands it so the moved row is visible.
@@ -166,6 +229,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
     },
     [collapsedGroups, toggleGroup, onDropWorkspaceToSection],
   );
+
 
   return (
     <aside
@@ -190,55 +254,67 @@ export const AiChatSidebar = memo(function AiChatSidebar({
           onOpenMission={onOpenMission}
         />
 
-        <div
-          className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain scrollbar-none pb-12"
-          onContextMenu={onCreateGroup ? openBlankMenu : undefined}
-        >
-          <SessionEngineFilterContext.Provider value={engineFilter}>
-            <WorkspaceSection
-              repos={repos}
-              sections={sections}
-              beforeTree={workspaceMonitor}
-              collapsedGroups={collapsedGroups}
-              isRepoExpanded={isRepoExpanded}
-              onToggleRepo={toggleRepoExpanded}
-              activeThreadId={activeThreadId}
-              onThreadSelect={onThreadSelect}
-              onThreadAction={onThreadAction}
-              onThreadContextMenu={openThreadMenu}
-              onAddWorkspace={onAddWorkspace}
-              onRemoveWorkspace={onRemoveWorkspace}
-              onNewSessionInWorkspace={onNewSessionInWorkspace}
-              onNewWorktree={onNewWorktree}
-              onReorderWorkspaces={onReorderWorkspaces}
-              onToggleGroup={toggleGroup}
-              onRepoContextMenu={openWorkspaceMenu}
-              onWorkspaceDragActiveChange={setWorkspaceDragging}
-              onDropWorkspaceToSection={handleDropWorkspaceToSection}
-              creatingGroup={creatingGroup}
-              onCreateGroup={onCreateGroup && handleCreateGroupCommit}
-              onCreateGroupCancel={() => setCreatingGroup(false)}
-              headerActions={
-                <SessionEngineFilterMenu
-                  repos={topLevelRepos}
-                  filter={engineFilter}
-                  onHiddenChange={setHidden}
-                  onGroupedChange={setGrouped}
-                />
+        <div className="flex min-h-0 flex-1 flex-col">
+          <WorkspaceSectionSwitcher count={archivedRepos.length} view={workspaceView} onChange={setWorkspaceView} headerActions={<SessionEngineFilterMenu repos={topLevelRepos} filter={engineFilter} onHiddenChange={setHidden} onGroupedChange={setGrouped} />} onAddWorkspace={onAddWorkspace} />
+          <div
+            ref={listScrollRef}
+            role="tabpanel"
+            id={workspaceView === "workspaces" ? "sidebar-workspaces-panel" : "sidebar-archived-panel"}
+            aria-labelledby={workspaceView === "workspaces" ? "sidebar-workspaces-tab" : "sidebar-archived-tab"}
+            className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain scrollbar-none pb-12"
+            onScroll={() => {
+              if (listScrollRef.current) {
+                if (workspaceView === "workspaces") setWorkspaceScroll(listScrollRef.current.scrollTop);
+                else setArchivedScroll(listScrollRef.current.scrollTop);
               }
-            />
-          </SessionEngineFilterContext.Provider>
-          {(archivedRepos.length > 0 || workspaceDragging) && (
-            <ArchivedSection
-              repos={archivedRepos}
-              collapsed={collapsedGroups.has(ARCHIVED_SECTION_ID)}
-              onToggle={() => toggleGroup(ARCHIVED_SECTION_ID)}
-              onRepoContextMenu={openArchivedMenu}
-            />
-          )}
-          {allRepos.length === 0 && (
-            <p className="px-2 text-body-regular text-text-tertiary">{t("chat.noSessions")}</p>
-          )}
+            }}
+            onContextMenu={workspaceView === "workspaces" && onCreateGroup ? openBlankMenu : undefined}
+          >
+            {workspaceView === "workspaces" ? (
+              <>
+                <SessionEngineFilterContext.Provider value={engineFilter}>
+                  <WorkspaceSection
+                    repos={repos}
+                    sections={sections}
+                    beforeTree={workspaceMonitor}
+                    collapsedGroups={collapsedGroups}
+                    isRepoExpanded={isRepoExpanded}
+                    onToggleRepo={toggleRepoExpanded}
+                    activeThreadId={activeThreadId}
+                    onThreadSelect={onThreadSelect}
+                    onThreadAction={onThreadAction}
+                    onThreadContextMenu={openThreadMenu}
+                    onAddWorkspace={onAddWorkspace}
+                    onRemoveWorkspace={onRemoveWorkspace}
+                    onNewSessionInWorkspace={onNewSessionInWorkspace}
+                    onNewWorktree={onNewWorktree}
+                    onReorderWorkspaces={onReorderWorkspaces}
+                    onToggleGroup={toggleGroup}
+                    onRepoContextMenu={openWorkspaceMenu}
+                    onWorkspaceDragActiveChange={setWorkspaceDragging}
+                    onDropWorkspaceToSection={handleDropWorkspaceToSection}
+                    creatingGroup={creatingGroup}
+                    onCreateGroup={onCreateGroup && handleCreateGroupCommit}
+                    onCreateGroupCancel={() => setCreatingGroup(false)}
+                    sectionHeader={<span className="sr-only">{t("chat.workspaces")}</span>}
+                  />
+                </SessionEngineFilterContext.Provider>
+                {(archivedRepos.length > 0 || workspaceDragging) && (
+                  <div {...{ ["data-workspace-drop-target"]: ARCHIVED_SECTION_ID }} className="min-h-8" />
+                )}
+                {allRepos.length === 0 && (
+                  <p className="px-2 text-body-regular text-text-tertiary">{t("chat.noSessions")}</p>
+                )}
+              </>
+            ) : (
+              <ArchivedSection
+                repos={archivedRepos}
+                collapsed={false}
+                onToggle={() => {}}
+                onRepoContextMenu={openArchivedMenu}
+              />
+            )}
+          </div>
         </div>
         <SidebarFooter onOpenSettings={onOpenSettings} />
       </div>

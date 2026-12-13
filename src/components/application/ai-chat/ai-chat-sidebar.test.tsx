@@ -61,35 +61,66 @@ async function render(repos: AiChatRepo[]) {
   });
 }
 
-it("adds bottom scroll safety for an expanded final worktree before archive", async () => {
+it("workspace / archived tabs filter only the middle list and expose count and keyboard selection", async () => {
+  const workspaces = [repo("workspace-a", true), repo("workspace-b")];
+  const archived = [{ id: "old-a", label: "old-a", threads: [] }];
   await act(async () => {
-    root.render(
-      <AiChatSidebar
-        repos={[
-          {
-            id: "parent",
-            label: "parent",
-            defaultOpen: true,
-            threads: [],
-            worktrees: [{
-              id: "parent::final",
-              label: "final-worktree",
-              worktree: { branch: "final-worktree" },
-              defaultOpen: true,
-              threads: [{ id: "final-thread", label: "final child thread", time: "" }],
-            }],
-          },
-        ]}
-        archivedRepos={[{ id: "archived", label: "archived", threads: [] }]}
-      />,
-    );
+    root.render(<AiChatSidebar repos={workspaces} archivedRepos={archived} />);
   });
-  const scroll = node.querySelector<HTMLElement>('.overflow-y-auto');
-  if (!scroll) throw new Error("sidebar scroll container missing");
-  expect(scroll.className).toContain("pb-12");
-  expect(node.textContent).toContain("chat.archivedWorkspaces");
-  expect(node.querySelector('button[aria-label="final-worktree"]')).toBeTruthy();
+
+  const workspacesTab = node.querySelector<HTMLButtonElement>('#sidebar-workspaces-tab');
+  const archivedTab = node.querySelector<HTMLButtonElement>('#sidebar-archived-tab');
+  if (!workspacesTab || !archivedTab) throw new Error("workspace/archive tabs not rendered");
+  expect(workspacesTab.getAttribute("role")).toBe("tab");
+  expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
+  expect(archivedTab.getAttribute("aria-selected")).toBe("false");
+  expect(archivedTab.textContent).toContain("1");
+  expect(workspacesTab.getAttribute("aria-controls")).toBe("sidebar-workspaces-panel");
+
+  const archiveCountLabel = archivedTab.querySelector<HTMLElement>("[aria-label='1']");
+  if (!archiveCountLabel) throw new Error("archive count badge missing");
+  expect(archiveCountLabel.textContent).toBe("1");
+
+  const scrollPanel = node.querySelector<HTMLElement>('[role="tabpanel"]');
+  if (!scrollPanel) throw new Error("tab panel missing");
+  scrollPanel.scrollTop = 24;
+  await act(async () => scrollPanel.dispatchEvent(new Event("scroll")));
+
+  await act(async () => archivedTab.click());
+  expect(archivedTab.getAttribute("aria-selected")).toBe("true");
+  expect(node.querySelector('[data-workspace-id="workspace-a"]')).toBeNull();
+  expect(node.textContent).toContain("old-a");
+  scrollPanel.scrollTop = 12;
+  await act(async () => scrollPanel.dispatchEvent(new Event("scroll")));
+  expect(scrollPanel.scrollTop).toBe(12);
+
+  await act(async () => workspacesTab.click());
+  expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
+  expect(node.querySelector('[data-workspace-id="workspace-a"]')).toBeTruthy();
+  expect(archivedTab.getAttribute("aria-selected")).toBe("false");
+  expect(scrollPanel.scrollTop).toBe(24);
+  const workspaceArrow = new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true });
+  await act(async () => workspacesTab.dispatchEvent(workspaceArrow));
+  expect(archivedTab.getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(archivedTab);
+  const archiveArrow = new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true });
+  await act(async () => archivedTab.dispatchEvent(archiveArrow));
+  expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(workspacesTab);
 });
+it("adds bottom scroll safety to the V1 middle scroll container", async () => {
+  await act(async () => {
+    root.render(<AiChatSidebar repos={[{ id: "parent", label: "parent", defaultOpen: true, threads: [], worktrees: [{ id: "parent::final", label: "final-worktree", defaultOpen: true, threads: [{ id: "final-thread", label: "final child thread", time: "" }], worktree: { branch: "pr-1865-fix" } }] }]} archivedRepos={[{ id: "archived", label: "archived", threads: [] }]} />);
+  });
+  const tabPanel = node.querySelector<HTMLElement>('[role="tabpanel"]');
+  if (!tabPanel) throw new Error("sidebar tabpanel scroll container missing");
+  expect(tabPanel.className).toContain("pb-12");
+  expect(tabPanel.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+  const archivedTab = node.querySelector<HTMLButtonElement>('#sidebar-archived-tab');
+  if (!archivedTab) throw new Error("archive tab missing");
+  expect(archivedTab.textContent).toContain("1");
+});
+
 it("flat workspace lists remain an ungrouped workspace drop target", async () => {
   await render([repo("flat-a"), repo("flat-b")]);
   expect(node.querySelector('[data-workspace-drop-target=""]')).toBeTruthy();
