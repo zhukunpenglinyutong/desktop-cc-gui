@@ -94,7 +94,7 @@ const LaneNodeItem = memo(function LaneNodeItem({
       <div className="flex min-w-0 items-center gap-1">
         <StarNodeGlyph state={state} accent={accent} />
         <SwimlaneStatusIcon state={state} />
-        <span className="sr-only">{t(`subagents.status.${state}`)}</span>
+        <span className={state === "paused" || state === "stopped" ? "text-caption-2-medium text-text-tertiary" : "sr-only"}>{t(`subagents.status.${state}`)}</span>
         {startedAtMs !== undefined && (endedAtMs !== undefined || state === "active") && (
           <span className="truncate text-caption-2-medium tabular-nums text-text-tertiary">
             <LiveElapsed startedAtMs={startedAtMs} endedAtMs={endedAtMs} active={state === "active"} clock />

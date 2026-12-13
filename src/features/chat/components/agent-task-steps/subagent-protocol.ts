@@ -2,7 +2,7 @@ import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { type Message } from "@/lib/ipc";
 import { argText, parseTimestampMs, resultTextFromRow, runRowsOf } from "./history";
 import { commandArgument, commandHead, commandOutput, COMMAND_TOOLS, resultIndicatesFailure, RIPGREP, SHELLS } from "./shell-commands";
-import type { AgentTaskStep, AgentTaskStepState, BackgroundTaskState, SubagentRef } from "./types";
+import type { AgentTaskStep, AgentTaskStepState, SubagentRef } from "./types";
 
 /**
  * Live subagent/task detection from the message stream.
@@ -397,7 +397,8 @@ export function toolHead(text: string): string | undefined {
 
 type ClaudeTaskReport = {
   id: string;
-  state: BackgroundTaskState;
+  index: number;
+  state: AgentTaskStepState;
   toolCallId?: string;
   type?: string;
   backgrounded?: boolean;
@@ -416,7 +417,16 @@ export function claudeTaskReports(messages: Message[]) {
   const cached = claudeReports.get(messages);
   if (cached) return cached;
   const byId = new Map<string, ClaudeTaskReport>();
-  for (const { row } of runRowsOf(messages).signals) {
+  for (const { row, index } of runRowsOf(messages).signals) {
+    if (row.role === "tool" && /^(?:taskstop|task_stop|kill_shell|stop_background)$/.test(row.text.split("·")[0].trim().toLowerCase().replace(/-/g, "_"))) {
+      const args = recordOf(row.args);
+      const id = argText(args.task_id) ?? argText(args.taskId) ?? argText(args.shell_id) ?? argText(args.id);
+      const previous = id ? byId.get(id) : undefined;
+      if (previous && row.result != null && !resultIndicatesFailure(row.result)) {
+        byId.set(previous.id, { ...previous, state: "stopped", index, endedAtMs: parseTimestampMs(row.ts) });
+      }
+      continue;
+    }
     if (row.role !== AGENT_STATUS_ROLE || !row.result || typeof row.result !== "object") continue;
     const data = (row.result as Record<string, unknown>).claudeTask;
     if (!data || typeof data !== "object") continue;
@@ -435,7 +445,7 @@ export function claudeTaskReports(messages: Message[]) {
       else if (status) activity[activity.length - 1] = { label: lastTool, status };
     }
     byId.set(id, {
-      id, state,
+      id, state, index,
       toolCallId: argText(task.tool_use_id) ?? previous?.toolCallId,
       type: argText(task.task_type) ?? previous?.type,
       backgrounded: typeof task.is_backgrounded === "boolean" ? task.is_backgrounded : previous?.backgrounded,
@@ -447,9 +457,13 @@ export function claudeTaskReports(messages: Message[]) {
     });
   }
   const byToolCall = new Map<string, ClaudeTaskReport>();
+  const ambiguousCalls = new Set<string>();
   for (const report of byId.values()) {
-    if (report.toolCallId) byToolCall.set(report.toolCallId, report);
+    if (!report.toolCallId) continue;
+    if (byToolCall.has(report.toolCallId)) ambiguousCalls.add(report.toolCallId);
+    else byToolCall.set(report.toolCallId, report);
   }
+  for (const call of ambiguousCalls) byToolCall.delete(call);
   const indexed = { byId, byToolCall };
   claudeReports.set(messages, indexed);
   return indexed;

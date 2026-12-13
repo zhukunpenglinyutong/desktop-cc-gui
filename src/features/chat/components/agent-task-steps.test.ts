@@ -20,6 +20,46 @@ function claudeTask(seq: number, task: Record<string, unknown>): Message {
 }
 
 describe("native Claude task reports", () => {
+  it("never authorizes native control using another task id found in command output", () => {
+    const rows = [
+      { ...tool(1, "Bash", { command: "pnpm test", run_in_background: true }, "id: bgB"), toolCallId: "callA" },
+      { ...tool(2, "Bash", { command: "pnpm build", run_in_background: true }), toolCallId: "callB" },
+      claudeTask(3, { id: "bgA", tool_use_id: "callA", status: "running" }),
+      claudeTask(4, { id: "bgB", tool_use_id: "callB", status: "running" }),
+    ];
+    expect(deriveSessionRunGraph(rows, [], false, "claude").backgroundTasks.map((t) => t.nativeTaskId)).toEqual(["bgA", "bgB"]);
+    expect(deriveSessionRunGraph([rows[0], rows[1], rows[3]], [], false, "claude").backgroundTasks[0].nativeTaskId).toBeUndefined();
+  });
+
+  it("replays serialized Claude history with stable failure and background completion", () => {
+    const rows: Message[] = JSON.parse(JSON.stringify([
+      { ...tool(1, "Bash", { command: "exit 2" }, { isError: true, aggregatedOutput: "Exit code 2" }), toolCallId: "failed-call" },
+      { ...tool(2, "Bash", { command: "sleep 120", run_in_background: true }, "Command running in background with ID: bg"), toolCallId: "bg-call" },
+      claudeTask(3, { id: "bg", tool_use_id: "bg-call", status: "running", is_backgrounded: true }),
+      claudeTask(4, { id: "bg", status: "completed" }),
+    ]));
+    const graph = deriveSessionRunGraph(rows, [], false, "claude");
+    expect(graph.mainSteps[0].state).toBe("failed");
+    expect(graph.backgroundTasks[0]).toMatchObject({ state: "complete", nativeTaskId: "bg" });
+    expect(graph.completedCount).toBe(1);
+    const uncertain = deriveSessionRunGraph(rows.slice(0, 2), [], false, "claude");
+    expect(uncertain.backgroundTasks[0]).toMatchObject({ state: "pending", nativeTaskId: undefined });
+    expect(uncertain.activeCount).toBe(0);
+    expect(uncertain.completedCount).toBe(0);
+  });
+
+  it("merges TaskStop, TaskOutput and native reports in event order", () => {
+    const start = { ...tool(1, "Bash", { command: "sleep 120", run_in_background: true }), toolCallId: "call" };
+    const running = claudeTask(2, { id: "bg", tool_use_id: "call", status: "running" });
+    const stop = tool(3, "TaskStop", { task_id: "bg" }, "stopped");
+    const output = tool(4, "TaskOutput", { task_id: "bg" }, { status: "failed", exitCode: 2 });
+    const graph = deriveSessionRunGraph([start, running, stop], [], false, "claude");
+    expect(graph.backgroundTasks[0].state).toBe("stopped");
+    expect(graph.completedCount).toBe(0);
+    expect(deriveSessionRunGraph([start, running, stop, output], [], false, "claude").backgroundTasks[0].state).toBe("failed");
+    expect(deriveSessionRunGraph([start, running, stop, claudeTask(4, { id: "bg", status: "failed" })], [], false, "claude").backgroundTasks[0].state).toBe("failed");
+  });
+
   it("keeps paused and stopped tasks out of successful completion counts", () => {
     const messages = [
       { ...tool(1, "Bash", { command: "sleep 120", run_in_background: true }), toolCallId: "call-paused" },
@@ -60,6 +100,47 @@ describe("native Claude task reports", () => {
       { nativeTaskId: "second", state: "active", endedAtMs: undefined },
     ]);
     expect(graph.activeCount).toBe(1);
+  });
+
+  it("only marks a TaskStop target stopped when its result confirms success", () => {
+    const started = { ...tool(1, "Bash", { command: "sleep 120", run_in_background: true }), toolCallId: "call-a" };
+    const running = claudeTask(2, { id: "task-a", tool_use_id: "call-a", status: "running" });
+    const startedB = { ...tool(2, "Bash", { command: "sleep 180", run_in_background: true }), toolCallId: "call-b" };
+    const runningB = claudeTask(3, { id: "task-b", tool_use_id: "call-b", status: "running" });
+    const stop = (result: unknown) => tool(4, "TaskStop", { task_id: "task-a" }, result);
+
+    const succeeded = deriveSessionRunGraph([started, running, startedB, runningB, stop({ subtype: "success" })], [], false, "claude");
+    expect(succeeded.backgroundTasks.map(({ nativeTaskId, state }) => [nativeTaskId, state])).toEqual([
+      ["task-a", "stopped"], ["task-b", "active"],
+    ]);
+    expect(succeeded.completedCount).toBe(0);
+
+    for (const failedResult of [
+      { isError: true, error: "task not found" },
+      { subtype: "error", error: "permission denied" },
+    ]) {
+      const graph = deriveSessionRunGraph([started, running, startedB, runningB, stop(failedResult)], [], false, "claude");
+      expect(graph.backgroundTasks.map(({ state }) => state)).toEqual(["active", "active"]);
+      expect(graph.completedCount).toBe(0);
+    }
+  });
+
+  it("treats a successful TaskStop as stopped, keeps its sibling active, and ignores a failed stop", () => {
+    const messages = [
+      { ...tool(1, "Bash", { command: "sleep 120", run_in_background: true }), toolCallId: "call-a" },
+      { ...tool(2, "Bash", { command: "sleep 180", run_in_background: true }), toolCallId: "call-b" },
+      claudeTask(3, { id: "task-a", tool_use_id: "call-a", status: "running" }),
+      claudeTask(4, { id: "task-b", tool_use_id: "call-b", status: "running" }),
+      { ...tool(5, "TaskStop", { task_id: "task-a" }, { subtype: "success" }), toolCallId: "stop-a" },
+    ];
+    expect(deriveSessionRunGraph(messages, [], false, "claude").backgroundTasks.map(({ state }) => state))
+      .toEqual(["stopped", "active"]);
+
+    const failedStop = [...messages.slice(0, 4),
+      { ...tool(5, "TaskStop", { task_id: "task-a" }, { isError: true, error: "task could not be stopped" }), toolCallId: "stop-a" },
+    ];
+    expect(deriveSessionRunGraph(failedStop, [], false, "claude").backgroundTasks.map(({ state }) => state))
+      .toEqual(["active", "active"]);
   });
 
   it("moves a command to the background lane when its own call is reported backgrounded", () => {
@@ -164,6 +245,63 @@ describe("subagent models", () => {
 });
 
 describe("subagent counting", () => {
+  it("preserves explicit Codex failures and stops through done, next turn and history reload", () => {
+    const rows = [tool(1, "spawn_agent", { tasks: [{ id: "a" }] }, { details: { progress: [{ id: "a", index: 0, status: "errored" }] } }),
+      tool(2, "spawn_agent", { tasks: [{ id: "b" }] }, { details: { progress: [{ id: "b", index: 0, status: "stopped" }] } })];
+    for (const [messages, streaming] of [[rows, true], [rows, false], [[...rows, { seq: 3, role: "user", text: "next", ts: null }], true]] as const) {
+      const graph = deriveSessionRunGraph([...messages], [], streaming, "codex");
+      expect(graph.subagents.map((s) => s.state)).toEqual(["failed", "stopped"]);
+      expect(graph.completedCount).toBe(0);
+    }
+    expect(deriveAgentTaskSteps(JSON.parse(JSON.stringify(rows)), false, "codex").map((s) => s.state)).toEqual(["failed", "stopped"]);
+  });
+
+  it("does not count a Claude Agent launch error as successful work", () => {
+    const graph = deriveSessionRunGraph([tool(1, "Agent", { prompt: "review" }, { isError: true, output: "launch failed" }),
+      { seq: 2, role: "assistant", text: "Could not launch", ts: null }], [], false, "claude");
+    expect(graph.subagents).toMatchObject([{ state: "failed", result: "launch failed" }]);
+    expect(graph.completedCount).toBe(0);
+  });
+
+  it.each(["failed", "stopped", "completed"])("keeps repeated OMP dispatches separate after %s, including late old receipts", (status) => {
+    const dispatch = (seq: number, call: string, result?: unknown): Message => ({ ...tool(seq, "task", { tasks: [{ name: "Worker", task: call }] }, result), toolCallId: call });
+    const receipt = (seq: number, status: string, ts: string): Message => ({
+      seq, role: AGENT_STATUS_ROLE, text: "", ts,
+      result: { details: { jobs: [{ id: "Worker", status, result: status + " report" }] } },
+    });
+    const rows: Message[] = [dispatch(1, "first"), receipt(2, status, "2026-12-13T00:00:01.000Z"),
+      { seq: 3, role: "user", text: "retry", ts: null }, dispatch(4, "second"), receipt(5, status, "2026-12-13T00:00:09.000Z")];
+    const expected = status === "failed" ? "failed" : status === "stopped" ? "stopped" : "complete";
+    expect(deriveAgentTaskSteps(rows, true, "omp").map((s) => [s.state, s.result])).toEqual([[expected, status + " report"], ["active", undefined]]);
+    const currentResult = { details: { progress: [{ index: 0, id: "Worker", status: "running", result: "new progress" }] } };
+    expect(deriveAgentTaskSteps([...rows.slice(0, 3), dispatch(4, "second", currentResult), rows[4]], true, "omp")
+      .map((s) => [s.state, s.result])).toEqual([[expected, status + " report"], ["active", "new progress"]]);
+    const newFailure = { details: { progress: [{ index: 0, id: "Worker", status: "failed", result: "new failure" }] } };
+    expect(deriveAgentTaskSteps([...rows.slice(0, 3), dispatch(4, "second", newFailure), rows[4]], true, "omp")
+      .map((s) => [s.state, s.result])).toEqual([[expected, status + " report"], ["failed", "new failure"]]);
+    const currentState = tool(6, "hub", { op: "wait", ids: ["Worker"] }, { details: { jobs: [{ id: "Worker", status: "failed" }] } });
+    const three = [...rows, currentState, dispatch(7, "third"), receipt(8, "completed", "2026-12-13T00:00:12.000Z")];
+    expect(deriveAgentTaskSteps(three, true, "omp").map((s) => s.state)).toEqual([expected, "failed", "active"]);
+    const reloaded = [dispatch(1, "first", { details: { progress: [{ index: 0, id: "Worker", status }] } }),
+      dispatch(4, "second", { details: { progress: [{ index: 0, id: "Worker", status: "running" }] } })];
+    expect(deriveAgentTaskSteps(reloaded, false, "omp").map((s) => s.state)).toEqual([expected, "active"]);
+  });
+
+  it("keeps fresh hidden OMP status visible for a retry with a distinct runtime id", () => {
+    const first = tool(1, "task", { tasks: [{ name: "Worker" }] }, {
+      details: { progress: [{ index: 0, id: "Worker", status: "failed" }] },
+    });
+    const retry = tool(2, "task", { tasks: [{ name: "Worker" }] }, {
+      details: { progress: [{ index: 0, id: "Worker-2", status: "running" }] },
+    });
+    const status: Message = {
+      seq: 3, role: AGENT_STATUS_ROLE, text: "", ts: "2026-12-13T00:00:10.000Z",
+      result: { details: { jobs: [{ id: "Worker-2", status: "completed", result: "new result" }] } },
+    };
+    expect(deriveAgentTaskSteps([first, retry, status], true, "omp").map((s) => [s.state, s.result]))
+      .toEqual([["failed", undefined], ["complete", "new result"]]);
+  });
+
   it("counts the agents a call names, not the call", () => {
     const steps = deriveAgentTaskSteps([DISPATCH], true, "omp");
     expect(steps.map((s) => s.label)).toEqual([

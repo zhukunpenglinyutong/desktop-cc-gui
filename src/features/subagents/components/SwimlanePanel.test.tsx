@@ -52,6 +52,131 @@ function disclosure(root: ParentNode, text?: string): HTMLButtonElement {
 }
 
 describe("SwimlanePanel", () => {
+  it.each(["false", "throw"])("allows retry after a session stop is rejected (%s)", async (failure) => {
+    const active = { engine: "claude", sessionId: "stop-retry", workspacePath: "/repo" };
+    const interrupt = vi.spyOn(useChatStore.getState(), "interrupt");
+    const native = vi.spyOn(ipc, "interruptSession");
+    if (failure === "false") native.mockResolvedValueOnce(false);
+    else native.mockRejectedValueOnce(new Error("IPC failed"));
+    native.mockResolvedValueOnce(true);
+    useChatStore.setState({ active, bySession: { "claude/stop-retry": { ...EMPTY_SESSION, streaming: true, messages: [
+      { seq: 1, role: "tool", text: "Bash", args: { command: "sleep 120", run_in_background: true }, ts: null },
+    ] } } });
+    try {
+      renderPanel();
+      act(() => container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:1"]')!.click());
+      const stop = [...drawer().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes(i18n.t("subagents.stopSessionAction")))!;
+      await act(async () => stop.click());
+      expect(drawer().textContent).toContain(i18n.t("subagents.stopUnavailable"));
+      expect(drawer().textContent).not.toContain(i18n.t("subagents.stopRequested"));
+      expect(stop.disabled).toBe(false);
+      expect(useChatStore.getState().bySession["claude/stop-retry"].streaming).toBe(true);
+      await act(async () => stop.click());
+      expect(interrupt).toHaveBeenCalledTimes(2);
+      expect(native.mock.calls).toEqual([["stop-retry"], ["stop-retry"]]);
+      expect(useChatStore.getState().bySession["claude/stop-retry"].streaming).toBe(false);
+    } finally { interrupt.mockRestore(); native.mockRestore(); }
+  });
+
+  it("keeps a sibling background task and foreground turn active after stopping one Claude task", async () => {
+    const active = { engine: "claude", sessionId: "sibling-stop", workspacePath: "/repo" };
+    const control = vi.spyOn(ipc, "controlClaudeTask").mockResolvedValue({});
+    const interrupt = vi.spyOn(useChatStore.getState(), "interrupt");
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "run task A and task B", ts: null },
+      { seq: 2, role: "tool", text: "Bash", ts: null, toolCallId: "call-a", args: { command: "sleep 10", run_in_background: true } },
+      { seq: 3, role: AGENT_STATUS_ROLE, text: "", ts: null, result: { claudeTask: { id: "task-a", tool_use_id: "call-a", status: "running" } } },
+      { seq: 4, role: "tool", text: "Bash", ts: null, toolCallId: "call-b", args: { command: "sleep 20", run_in_background: true } },
+      { seq: 5, role: AGENT_STATUS_ROLE, text: "", ts: null, result: { claudeTask: { id: "task-b", tool_use_id: "call-b", status: "running" } } },
+    ];
+    useChatStore.setState({ active, bySession: { [sessionKey(active.engine, active.sessionId, active.workspacePath)]: { ...EMPTY_SESSION, streaming: true, messages } } });
+    try {
+      renderPanel();
+      act(() => container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:2"]')!.click());
+      const stop = [...drawer().querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes(i18n.t("subagents.stopAction")))!;
+      await act(async () => stop.click());
+
+      const stopCalls = control.mock.calls.filter(([sessionId, _taskId, isOutput]) => sessionId === "sibling-stop" && !isOutput);
+      expect(stopCalls).toEqual([["sibling-stop", "task-a", false]]);
+      expect(interrupt).not.toHaveBeenCalled();
+      const stopped: Message = { seq: 6, role: AGENT_STATUS_ROLE, text: "", ts: null, result: { claudeTask: { id: "task-a", status: "stopped" } } };
+      const graph = runSteps.deriveSessionRunGraph([...messages, stopped], [], true, "claude");
+      expect(graph.backgroundTasks.map(({ nativeTaskId, state }) => [nativeTaskId, state])).toEqual([
+        ["task-a", "stopped"], ["task-b", "active"],
+      ]);
+      expect(graph.mainSteps).toEqual([]);
+    } finally { control.mockRestore(); interrupt.mockRestore(); }
+  });
+
+  it("keeps a Claude task active and retryable when its task-scoped stop fails", async () => {
+    const active = { engine: "claude", sessionId: "task-stop-retry", workspacePath: "/repo" };
+    const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    const control = vi.spyOn(ipc, "controlClaudeTask").mockImplementation((_sessionId, _taskId, stop) => {
+      if (!stop) return Promise.resolve({ output: "" });
+      return control.mock.calls.filter(([, , isStop]) => isStop).length === 1
+        ? Promise.reject(new Error("TaskStop failed"))
+        : Promise.resolve({});
+    });
+    const interrupt = vi.spyOn(useChatStore.getState(), "interrupt");
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "run task A and task B", ts: null },
+      { seq: 2, role: "tool", text: "Bash", ts: null, toolCallId: "call-a", args: { command: "sleep 10", run_in_background: true } },
+      { seq: 3, role: AGENT_STATUS_ROLE, text: "", ts: null, result: { claudeTask: { id: "task-a", tool_use_id: "call-a", status: "running" } } },
+      { seq: 4, role: "tool", text: "Bash", ts: null, toolCallId: "call-b", args: { command: "sleep 20", run_in_background: true } },
+      { seq: 5, role: AGENT_STATUS_ROLE, text: "", ts: null, result: { claudeTask: { id: "task-b", tool_use_id: "call-b", status: "running" } } },
+    ];
+    useChatStore.setState({ active, bySession: { [key]: { ...EMPTY_SESSION, streaming: true, messages } } });
+    try {
+      renderPanel();
+      act(() => container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:2"]')!.click());
+      const stop = [...drawer().querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes(i18n.t("subagents.stopAction")))!;
+
+      await act(async () => stop.click());
+      expect(control.mock.calls.filter(([, , isStop]) => isStop)).toEqual([[
+        "task-stop-retry", "task-a", true,
+      ]]);
+      expect(stop.disabled).toBe(false);
+      expect(useChatStore.getState().bySession[key].streaming).toBe(true);
+      expect(runSteps.deriveSessionRunGraph(useChatStore.getState().bySession[key].messages, [], true, "claude").backgroundTasks.map(({ state }) => state))
+        .toEqual(["active", "active"]);
+
+      await act(async () => stop.click());
+      expect(control.mock.calls.filter(([, , isStop]) => isStop)).toEqual([
+        ["task-stop-retry", "task-a", true],
+        ["task-stop-retry", "task-a", true],
+      ]);
+      expect(interrupt).not.toHaveBeenCalled();
+      expect(stop.disabled).toBe(true);
+      expect(useChatStore.getState().bySession[key].streaming).toBe(true);
+    } finally { control.mockRestore(); interrupt.mockRestore(); }
+  });
+
+  it("never falls back to interrupting the foreground session for an unaddressable lane", async () => {
+    const active = { engine: "codex", sessionId: "foreground-and-bg", workspacePath: "/repo" };
+    const interrupt = vi.spyOn(useChatStore.getState(), "interrupt");
+    const nativeInterrupt = vi.spyOn(ipc, "interruptSession");
+    useChatStore.setState({ active, bySession: {
+      [sessionKey(active.engine, active.sessionId, active.workspacePath)]: {
+        ...EMPTY_SESSION, streaming: true,
+        messages: [
+          { seq: 1, role: "user", text: "run in parallel", ts: null },
+          { seq: 2, role: "tool", text: "Bash", ts: null, args: { command: "sleep 120", run_in_background: true } },
+        ],
+      },
+    } });
+    renderPanel();
+    act(() => container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:2"]')!.click());
+    const stop = [...drawer().querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes(i18n.t("subagents.stopAction")))!;
+    await act(async () => stop.click());
+    expect(interrupt).not.toHaveBeenCalled();
+    expect(nativeInterrupt).not.toHaveBeenCalled();
+    expect(stop.disabled).toBe(true);
+    expect(stop.title).toBe(i18n.t("subagents.stopUnavailable"));
+    interrupt.mockRestore();
+    nativeInterrupt.mockRestore();
+  });
+
   it("renders empty placeholder when session has no tools, subagents, or background tasks", () => {
     const active = { engine: "claude", sessionId: "s-empty", workspacePath: "/repo" };
     useChatStore.setState({
@@ -164,12 +289,15 @@ describe("SwimlanePanel", () => {
       const messages: Message[] = [
         { seq: 1, role: "user", text: "run checks", ts: null },
         { seq: 2, role: "tool", text: "Bash", toolCallId: "call-bash", ts: null,
-          args: { command: "cargo test --lib" }, result: { stderr: "compiler warning" } },
+          args: { command: "cargo test --lib" }, result: "id: native-bash-b" },
         report(3, "native-bash", "call-bash", "running"),
-        { seq: 4, role: "tool", text: "Agent", toolCallId: "call-agent", ts: null,
+        { seq: 4, role: "tool", text: "Bash", toolCallId: "call-bash-b", ts: null,
+          args: { command: "sleep 180", run_in_background: true } },
+        report(5, "native-bash-b", "call-bash-b", "running"),
+        { seq: 6, role: "tool", text: "Agent", toolCallId: "call-agent", ts: null,
           args: { description: "Review", prompt: "Read changed files and report findings in full" } },
-        report(5, "native-agent", "call-agent", "running"),
-        report(6, "native-agent", "call-agent", "running", "Grep"),
+        report(7, "native-agent", "call-agent", "running"),
+        report(8, "native-agent", "call-agent", "running", "Grep"),
       ];
       useChatStore.setState({ active, bySession: { "claude/live": { ...EMPTY_SESSION, messages } } });
       renderPanel();
@@ -177,14 +305,20 @@ describe("SwimlanePanel", () => {
       const drawer = () => container.querySelector('[data-testid="swimlane-node-detail"]');
       await act(async () => (container.querySelector('[data-swimlane-node="bg:2"]') as HTMLButtonElement).click());
       expect(control).toHaveBeenCalledWith("live", "native-bash", false);
+      expect(control).not.toHaveBeenCalledWith("live", "native-bash-b", false);
       act(() => disclosure(drawer()!).click());
       expect(drawer()?.textContent).toContain("cargo test --lib");
       expect(drawer()?.textContent).toContain("live stdout");
-      expect(drawer()?.textContent).toContain("compiler warning");
 
       const stop = () => [...drawer()!.querySelectorAll("button")].find((button) => button.textContent?.includes(i18n.t("subagents.stopAction")))!;
       await act(async () => stop().click());
       expect(control).toHaveBeenCalledWith("live", "native-bash", true);
+      expect(control).not.toHaveBeenCalledWith("live", "native-bash-b", true);
+      expect(control).not.toHaveBeenCalledWith("live", "native-bash-b", false);
+      const stopped: Message = { seq: 9, role: AGENT_STATUS_ROLE, text: "", ts: null,
+        result: { claudeTask: { id: "native-bash", status: "stopped" } } };
+      act(() => useChatStore.setState({ bySession: { "claude/live": { ...EMPTY_SESSION, messages: [...messages, stopped] } } }));
+      expect(runSteps.deriveSessionRunGraph([...messages, stopped], [], false, "claude").backgroundTasks.map((task) => task.state)).toEqual(["stopped", "active"]);
       const agent = [...container.querySelectorAll<HTMLButtonElement>("[data-swimlane-node]")].find((node) => node.textContent?.includes("Review"))!;
       await act(async () => agent.click());
       expect(drawer()?.textContent).toContain("Read changed files and report findings in full");
@@ -348,7 +482,7 @@ describe("SwimlanePanel", () => {
 
   it("renders 3 columns (Main + Subagents + Background) and filters running tasks", () => {
     const active = { engine: "claude", sessionId: "s-multi", workspacePath: "/repo" };
-    const interrupt = vi.fn(async () => {});
+    const interrupt = vi.fn(async () => true);
     const messages: Message[] = [
       { seq: 1, role: "user", text: "refactor and verify", ts: "2026-12-07T06:00:00.000Z" },
       { seq: 2, role: "tool", text: "read_file", path: "/repo/src/lib.rs", ts: "2026-12-07T06:00:01.000Z", result: "ok" },

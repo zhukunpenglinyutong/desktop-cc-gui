@@ -5,7 +5,8 @@ import X from "lucide-react/dist/esm/icons/x";
 import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
 import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 import { LiveElapsed } from "@/features/chat/components/LiveElapsed";
-import type { ActiveSession } from "@/features/chat/store/persistence";
+import { sessionKey, type ActiveSession } from "@/features/chat/store/persistence";
+import { useChatStore } from "@/features/chat/store";
 import { ipc } from "@/lib/ipc";
 import { cx } from "@/utils/cx";
 import { ModelBadge } from "./ModelBadge";
@@ -96,6 +97,7 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const sessionStreaming = useChatStore((s) => s.bySession[sessionKey(target.engine, target.sessionId, target.workspacePath)]?.streaming);
   const [liveOutput, setLiveOutput] = useState<string>();
   const [liveOutputUnavailable, setLiveOutputUnavailable] = useState(false);
   const present = useIsPresent();
@@ -230,6 +232,7 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
         {node.lane !== "main" && node.state === "active" && (
           <div className="ml-auto shrink-0">
             <SwimlaneStopButton stop={stop} nodeKey={node.key} nativeTaskId={nativeTaskId} />
+            {!nativeTaskId && sessionStreaming && <SwimlaneStopButton stop={stop} nodeKey={node.key} wholeSession />}
           </div>
         )}
       </footer>

@@ -502,6 +502,8 @@ impl TurnCore {
                 EngineEvent::SessionId(_)
                     | EngineEvent::TaskControlReply { .. }
                     | EngineEvent::ClaudeTask { .. }
+                    | EngineEvent::QuestionSettled { .. }
+                    | EngineEvent::PlanReviewSettled { .. }
             )
         {
             return;
@@ -2152,6 +2154,28 @@ mod terminal_event_tests {
                 .unwrap()
                 .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_cards_tasks_and_control_replies_coexist_without_reopening_turn() {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".into(), run_id: "late-cards-tasks".into(), db: None, followup: None,
+        };
+        let mut state = TurnState::new(Some("session".into()));
+        core.dispatch_event(&mut state, EngineEvent::Error("failed".into()));
+        core.dispatch_event(&mut state, EngineEvent::QuestionSettled { request_id: "q".into() });
+        core.dispatch_event(&mut state, EngineEvent::PlanReviewSettled { plan_id: "p".into(), revision: 1, status: "expired".into() });
+        core.dispatch_event(&mut state, EngineEvent::ClaudeTask { id: "bg".into(), status: "stopped".into(), details: Default::default() });
+        core.dispatch_event(&mut state, EngineEvent::TaskControlReply { request_id: "stop".into(), result: Ok(serde_json::json!({})) });
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        assert!(events.iter().any(|e| e["kind"] == "question_settled"));
+        assert!(events.iter().any(|e| e["kind"] == "plan_review_settled"));
+        assert!(events.iter().any(|e| e["data"]["result"]["claudeTask"]["status"] == "stopped"));
+        assert!(!events.iter().any(|e| e["kind"] == "turn_resumed"));
     }
 
     #[tokio::test]

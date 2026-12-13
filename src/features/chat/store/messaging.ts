@@ -755,7 +755,7 @@ export function createMessagingActions(
   }
 
   async function interruptOwnedRun(runId: string) {
-    if (!runRouting.has(runId)) return;
+    if (!runRouting.has(runId)) return false;
     if (interruptingRunTerminals.has(runId)) throw new Error("run_stop_pending");
     const terminals: ChatEngineEvent[] = [];
     interruptingRunTerminals.set(runId, terminals);
@@ -769,7 +769,7 @@ export function createMessagingActions(
       }
       if (!stopped && !terminals.length) throw new Error("run_stop_failed");
       const key = runRouting.get(runId);
-      if (!key) return;
+      if (!key) return true;
       const pending = pendingSends.get(key);
       const shared = (pending && pending.runId !== runId)
         || [...runRouting].some(([other, route]) => other !== runId && route === key);
@@ -780,6 +780,7 @@ export function createMessagingActions(
       }
       settleInterruptedRun(key, runId);
       if (!shared) void get().refreshSessionUsage(key);
+      return true;
     } finally {
       interruptingRunTerminals.delete(runId);
       if (terminals.length) {
@@ -810,19 +811,28 @@ export function createMessagingActions(
     for (const [runId, routed] of runRouting) {
       if (routed === key) deadRunIds.push(runId);
     }
-    settleInterruptedSession(key);
+    // Park the queue before awaiting IPC: a racing terminal must never launch
+    // the next queued prompt. Keep live state and routing until acceptance so
+    // failure remains visible and can be retried.
+    patchSession(set, key, { interrupted: true });
     // Registry is keyed by native session id once known; before that the
     // run id routes. Try both.
     const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
-    if (sessionId && !key.startsWith("new:"))
-      await ipc.interruptSession(sessionId).catch(() => false);
-    // Independent kills, one IPC call per routed run — fired together.
-    await Promise.all(
-      deadRunIds.map((runId) => ipc.interruptSession(runId).catch(() => false)),
-    );
+    const ids = [...new Set([...(sessionId && !key.startsWith("new:") ? [sessionId] : []), ...deadRunIds])];
+    const replies = await Promise.allSettled(ids.map((id) => ipc.interruptSession(id)));
+    const acceptedSession = replies.some((reply, index) => ids[index] === sessionId && reply.status === "fulfilled" && reply.value);
+    const acceptedRuns = deadRunIds.filter((runId) => acceptedSession || !runRouting.has(runId) || replies.some(
+      (reply, index) => ids[index] === runId && reply.status === "fulfilled" && reply.value,
+    ));
+    const accepted = Boolean(pendingSend) || acceptedSession || acceptedRuns.length > 0;
+    const complete = accepted && acceptedRuns.length === deadRunIds.length;
+    const pendingSendForKey = pendingSends.get(key);
+    const shared = (pendingSendForKey && pendingSendForKey !== pendingSend)
+      || [...runRouting].some(([runId, routed]) => routed === key && !deadRunIds.includes(runId));
+    if (complete && !shared) settleInterruptedSession(key);
     // The runs are dead: drop their routing and usage entries so the maps
     // cannot grow forever. (A late done event would also remove them.)
-    for (const runId of deadRunIds) {
+    for (const runId of acceptedRuns) {
       // Plugins observing this turn must receive its cancelled terminal state;
       // without it a registered lifecycle never settles.
       settleInterruptedRun(key, runId);
@@ -831,6 +841,11 @@ export function createMessagingActions(
     // backoff, and Stop must complete immediately (every other caller
     // fires and forgets).
     void get().refreshSessionUsage(key);
+    if (!complete) {
+      const failure = replies.find((reply) => reply.status === "rejected");
+      if (failure?.status === "rejected") throw failure.reason;
+    }
+    return complete;
   }
 
   return {
@@ -1099,15 +1114,15 @@ export function createMessagingActions(
           },
         };
       });
-      if (running) await interruptByKey(targetKey);
+      if (running && !await interruptByKey(targetKey)) return;
       drainQueue(targetKey);
     },
 
     interrupt: async (target, runId) => {
       if (runId !== undefined) return interruptOwnedRun(runId);
       const key = keyOfTarget(target === undefined ? get().active : target, null);
-      if (!key) return;
-      await interruptByKey(key);
+      if (!key) return false;
+      return interruptByKey(key);
     },
 
     compactContext: async (key?: string, options?: { trigger?: "manual" | "threshold" }) => {

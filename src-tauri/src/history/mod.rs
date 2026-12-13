@@ -42,6 +42,9 @@ pub struct Message {
     /// expandable tool-call panel. None when the engine only recorded a name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<Value>,
+    /// Preserve the native call identity when reopening or paging history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     /// Tool execution result/output (string / object / array).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,

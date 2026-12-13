@@ -2209,8 +2209,7 @@ export function handleEngineEvents(
       event.kind === "plan_draft" ||
       event.kind === "plan_review" ||
       event.kind === "plan_review_settled";
-    const isToolPermissionDecision = event.kind === "question_settled" &&
-      Boolean((event.data as { decision?: string } | null)?.decision);
+    const isCardSettlement = event.kind === "question_settled" || event.kind === "plan_review_settled";
     // EOF stderr/failure can follow Done, and the turn's final usage report
     // can trail either terminal event. Keep those, but never adopt the run
     // again or drain its queue a second time.
@@ -2220,7 +2219,7 @@ export function handleEngineEvents(
         event.kind === "usage" ||
         event.kind === "plan_review_settled" ||
         isAgentStatus ||
-        isToolPermissionDecision ||
+        isCardSettlement ||
         (settled === "done" &&
           (event.kind === "warn" ||
             event.kind === "error" ||
@@ -2234,7 +2233,7 @@ export function handleEngineEvents(
     // A fast engine's events can land before the send returns its run id:
     // adopt the pre-registered lifecycle (and route the run) so no session,
     // runtime, or afterTurn event is dropped.
-    if (bindUnboundRun(event)) {
+    if (!settled && !isCardSettlement && bindUnboundRun(event)) {
       const lifecycle = runLifecycles.get(event.runId);
       if (lifecycle) {
         void reapOrphanedRuns(
@@ -2302,7 +2301,7 @@ export function handleEngineEvents(
       });
       continue;
     }
-    if (!isPlanEvent && !isToolPermissionDecision &&
+    if (!isPlanEvent && !isCardSettlement &&
       state.bySession[key]?.settledRunIds?.includes(event.runId)) {
       // A usage report trailing the terminal event carries the turn's final
       // occupancy. Re-read it from the transcript instead of patching the
@@ -2330,7 +2329,7 @@ export function handleEngineEvents(
     // adopt any run still talking, let done/error settle it below. A denial
     // is excluded on purpose: the CLI has stopped to ask, and the grant
     // card's resend has to stay available while it waits.
-    if (!settled && event.kind !== "done" && event.kind !== "error" && event.kind !== "permission_denied") {
+    if (!settled && !isCardSettlement && event.kind !== "done" && event.kind !== "error" && event.kind !== "permission_denied") {
       adoptObservedRun(event, key, deps);
     }
 

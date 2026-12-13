@@ -68,6 +68,7 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
   const byTaskId = new Map<string, BackgroundTaskItem>();
   const { turnStart, tools } = runRowsOf(messages);
   const reports = claudeTaskReports(messages);
+  const stateAt = new Map<BackgroundTaskItem, number>();
 
   for (const { row: message, index: i } of tools) {
     const args = message.args && typeof message.args === "object" ? (message.args as Record<string, unknown>) : {};
@@ -78,7 +79,10 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
       const targetId = argText(args.task_id) ?? argText(args.taskId) ?? argText(args.shell_id) ?? argText(args.id);
       if (targetId && byTaskId.has(targetId) && message.result != null && !resultIndicatesFailure(message.result)) {
         const target = byTaskId.get(targetId)!;
-        target.state = "complete";
+        // TaskStop confirms the stop request, not successful completion of
+        // the work. Keep the task out of the success count.
+        target.state = "stopped";
+        stateAt.set(target, i);
         target.endedAtMs = parseTimestampMs(message.ts) ?? target.endedAtMs;
       }
       continue;
@@ -96,10 +100,12 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
         const explicitState = resObj ? agentState(resObj.status) : undefined;
         if (resultIndicatesFailure(message.result, target.command)) {
           target.state = "failed";
+          stateAt.set(target, i);
           target.endedAtMs = parseTimestampMs(message.ts) ?? target.endedAtMs;
-        } else if (explicitState === "complete" || (!explicitState && message.result !== undefined && !resultIndicatesBackgroundRunning(message.result) && args.block !== false)) {
-          target.state = "complete";
-          target.endedAtMs = parseTimestampMs(message.ts) ?? target.endedAtMs;
+        } else if (explicitState || (message.result != null && !resultIndicatesBackgroundRunning(message.result) && args.block !== false)) {
+          target.state = explicitState ?? "complete";
+          stateAt.set(target, i);
+          target.endedAtMs = explicitState === "active" ? undefined : parseTimestampMs(message.ts) ?? target.endedAtMs;
         }
       }
       continue;
@@ -122,8 +128,13 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
       args.persistent === true ||
       (command && persistentCommand(command)),
     );
-    const taskId = backgroundTaskIdFromMessage(message);
-    const report = (taskId ? reports.byId.get(taskId) : undefined) ?? reportByCall;
+    const textTaskId = backgroundTaskIdFromMessage(message);
+    // The engine's tool_use_id binding is authoritative. Result text is
+    // command output and may contain an unrelated `id: ...` string.
+    const taskId = reportByCall?.id ?? textTaskId;
+    // Output text may name another live task. It can label a legacy result,
+    // but cannot authorize native control or supply another call's state.
+    const report = reportByCall;
     const startedAtMs = parseTimestampMs(message.ts);
     const { output, stderr } = commandOutput(message.result);
     const isCurrentTurn = i >= turnStart;
@@ -134,9 +145,9 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
     } else if (message.result != null) {
       const result = typeof message.result === "object" ? message.result as Record<string, unknown> : {};
       const reported = agentState(result.status);
-      state = reported ?? (resultIndicatesBackgroundRunning(message.result) ? "active" : "complete");
+      state = reported ?? (resultIndicatesBackgroundRunning(message.result) ? streaming ? "active" : "pending" : "complete");
     } else if (!isCurrentTurn || !streaming) {
-      state = "complete";
+      state = "pending";
     }
     const endedAtMs = state === "active" ? undefined : parseTimestampMs(messages[i + 1]?.ts) ?? startedAtMs;
 
@@ -159,6 +170,7 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
       seq: message.seq,
     };
     tasks.push(item);
+    stateAt.set(item, i);
     if (taskId) byTaskId.set(taskId, item);
     if (report) byTaskId.set(report.id, item);
   }
@@ -166,8 +178,11 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
   for (const task of tasks) {
     const report = task.nativeTaskId ? reports.byId.get(task.nativeTaskId) : undefined;
     if (!report) continue;
-    task.state = report.state;
-    task.endedAtMs = report.endedAtMs;
+    // Merge native reports and tool receipts by their transcript positions.
+    if (report.index >= (stateAt.get(task) ?? -1)) {
+      task.state = report.state;
+      task.endedAtMs = report.endedAtMs;
+    }
   }
   return tasks;
 }

@@ -215,7 +215,7 @@ export async function interruptPluginChatRun(
   }
   const store = chat.useChatStore.getState();
   const sessions = new Set<string>();
-  const stops: Promise<void>[] = [];
+  const stops: Promise<boolean>[] = [];
   for (const [runId, record] of matched) {
     const target = { engine, workspacePath, sessionId: record.sessionId };
     if (record.sessionId === null) {
@@ -226,5 +226,6 @@ export async function interruptPluginChatRun(
       stops.push(store.interrupt(target));
     }
   }
-  await Promise.all(stops);
+  const accepted = await Promise.all(stops);
+  if (accepted.some((value) => !value)) throw new Error("run_stop_failed");
 }

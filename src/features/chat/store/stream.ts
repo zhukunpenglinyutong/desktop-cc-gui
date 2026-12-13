@@ -486,7 +486,7 @@ export function appendToolMessages<T extends BySessionSlice>(
     let messages = pending
       ? applyStreamParts(prev.messages, pending.parts, pending.model ?? model)
       : prev.messages;
-    messages = settleLiveRows(messages);
+    let liveRowsSettled = false;
     const emptyTools = new Map<string, { indices: number[]; cursor: number }>();
     const indicesBySeq = new Map<number, number[]>();
     const toolIndices: number[] = [];
@@ -515,6 +515,10 @@ export function appendToolMessages<T extends BySessionSlice>(
     for (const tool of tools) {
       const { text, path, todos, args, patch, result, partialResult, toolCallId } = tool;
       if (!patch) {
+        if (!liveRowsSettled) {
+          messages = settleLiveRows(messages);
+          liveRowsSettled = true;
+        }
         const message: Message = {
           role: "tool",
           text,
@@ -532,7 +536,12 @@ export function appendToolMessages<T extends BySessionSlice>(
         continue;
       }
       let target = -1;
-      if (toolCallId) target = callRows.get(toolCallId) ?? -1;
+      if (toolCallId) {
+        target = callRows.get(toolCallId) ?? -1;
+        // An explicit but unknown id is not permission to patch a same-name
+        // call. This can be a late receipt for a row outside loaded history.
+        if (target < 0) continue;
+      }
       // Command output can only update its original call, even if that row
       // is missing from the loaded history.
       if (target < 0 && partialResult) continue;
@@ -557,6 +566,8 @@ export function appendToolMessages<T extends BySessionSlice>(
         }
       }
       if (target < 0) continue;
+      // Updating an existing call is not a conversational boundary. Output
+      // can arrive between chunks of the same Markdown document.
       for (const index of indicesBySeq.get(messages[target].seq)!) {
         const message = messages[index];
         const patchFields = result !== undefined

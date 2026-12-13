@@ -9,7 +9,7 @@ import {
 } from "@/features/plugins/runtime/events";
 import { setPluginSessionEffort, useChatStore } from "./store";
 import { OPEN_TABS_KEY, persistTabs } from "./store/persistence";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, runRouting } from "./store/stream";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { startPluginChatRun, interruptPluginChatRun } from "@/features/plugins/runtime/session-run-bridge";
@@ -253,6 +253,29 @@ describe("closing a CodeBuddy tab", () => {
 
 describe("stop during an in-flight send", () => {
   beforeEach(resetStore);
+
+  it.each(["false", "throw"])("retains the live run and parked queue after a rejected stop (%s), then retries", async (failure) => {
+    const tab = { engine: "claude", sessionId: "rejected-stop", workspacePath: WS };
+    const key = "claude/rejected-stop";
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "stop-run", sessionId: tab.sessionId });
+    await useChatStore.getState().send("run", []);
+    useChatStore.setState((s) => ({ bySession: { ...s.bySession, [key]: { ...s.bySession[key], queue: [{ id: "parked", text: "next", images: [], queuedAt: Date.now() }] } } }));
+    if (failure === "false") vi.mocked(ipc.interruptSession).mockResolvedValue(false);
+    else vi.mocked(ipc.interruptSession).mockRejectedValue(new Error("IPC failed"));
+    try {
+      if (failure === "false") expect(await useChatStore.getState().interrupt(tab)).toBe(false);
+      else await expect(useChatStore.getState().interrupt(tab)).rejects.toThrow("IPC failed");
+      expect(useChatStore.getState().bySession[key]).toMatchObject({ streaming: true, interrupted: true });
+      expect(runRouting.get("stop-run")).toBe(key);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      vi.mocked(ipc.interruptSession).mockResolvedValue(true);
+      expect(await useChatStore.getState().interrupt(tab)).toBe(true);
+      expect(useChatStore.getState().bySession[key].streaming).toBe(false);
+      expect(useChatStore.getState().bySession[key].queue).toHaveLength(1);
+      expect(runRouting.has("stop-run")).toBe(false);
+    } finally { vi.mocked(ipc.interruptSession).mockResolvedValue(true); }
+  });
 
   it("kills the run when Stop is pressed before sendMessage resolves", async () => {
     // Existing resumed session: the tab already carries a native id, so the

@@ -90,6 +90,17 @@ impl ClaudeEngine {
     }
 }
 
+fn task_backgrounded(value: &Value) -> Option<bool> {
+    // Old task lifecycle payloads omit the flag. local_bash is background
+    // shell work; local_agent may run in the foreground. Unknown types need
+    // explicit evidence (the flag or membership in a background roster).
+    value["is_backgrounded"].as_bool().or_else(|| match value["task_type"].as_str() {
+        Some("local_bash") => Some(true),
+        Some("local_agent") => Some(false),
+        _ => None,
+    })
+}
+
 fn push_task_report(value: &Value, status: &str, backgrounded: Option<bool>, out: &mut Vec<EngineEvent>) {
     let Some(task_id) = value.get("task_id").and_then(Value::as_str) else {
         return;
@@ -100,7 +111,7 @@ fn push_task_report(value: &Value, status: &str, backgrounded: Option<bool>, out
             details.insert(key.into(), Value::String(text.to_string()));
         }
     }
-    if let Some(backgrounded) = backgrounded.or_else(|| value["is_backgrounded"].as_bool()) {
+    if let Some(backgrounded) = backgrounded.or_else(|| task_backgrounded(value)) {
         details.insert("is_backgrounded".into(), Value::Bool(backgrounded));
     }
     out.push(EngineEvent::ClaudeTask {
@@ -407,34 +418,31 @@ impl Engine for ClaudeEngine {
                         value.get("task_id").and_then(Value::as_str),
                         self.running_background_tasks.lock(),
                     ) {
-                        running.insert(task_id.to_string());
+                        match task_backgrounded(&value) {
+                            Some(true) => { running.insert(task_id.to_string()); }
+                            Some(false) => { running.remove(task_id); }
+                            None => {}
+                        }
                     }
                     push_task_report(&value, "running", None, out);
                 } else if subtype == Some("task_updated") {
-                    if let (Some(task_id), Some(status)) = (
-                        value.get("task_id").and_then(Value::as_str),
-                        value
-                            .get("patch")
-                            .and_then(|patch| patch.get("status"))
-                            .and_then(Value::as_str),
-                    ) {
-                        if let Ok(mut running) = self.running_background_tasks.lock() {
-                            if status == "running" {
-                                running.insert(task_id.to_string());
-                            } else {
-                                running.remove(task_id);
-                            }
-                        }
+                    if let Some(task_id) = value.get("task_id").and_then(Value::as_str) {
                         let mut report = value.clone();
                         if let (Some(details), Some(patch)) = (
-                            report.as_object_mut(),
-                            value.get("patch").and_then(Value::as_object),
+                            report.as_object_mut(), value.get("patch").and_then(Value::as_object),
                         ) {
-                            for (key, value) in patch {
-                                details.entry(key.clone()).or_insert_with(|| value.clone());
+                            for (key, value) in patch { details.insert(key.clone(), value.clone()); }
+                        }
+                        let status = report.get("status").and_then(Value::as_str);
+                        let backgrounded = task_backgrounded(&report);
+                        if let Ok(mut running) = self.running_background_tasks.lock() {
+                            if backgrounded == Some(false) || status.is_some_and(|s| s != "running") {
+                                running.remove(task_id);
+                            } else if backgrounded == Some(true) {
+                                running.insert(task_id.to_string());
                             }
                         }
-                        push_task_report(&report, status, None, out);
+                        push_task_report(&report, status.unwrap_or("running"), None, out);
                     }
                 } else if subtype == Some("task_notification") {
                     if let Some(status) = value.get("status").and_then(Value::as_str) {
@@ -2132,7 +2140,7 @@ mod tests {
 
         let started = parse(serde_json::json!({
             "type": "system", "subtype": "task_started", "task_id": "bg-1",
-            "description": "long-running command"
+            "description": "long-running command", "is_backgrounded": true
         }));
         assert!(matches!(started.as_slice(), [EngineEvent::ClaudeTask { status, .. }] if status == "running"));
 
@@ -2151,7 +2159,7 @@ mod tests {
         ), "a paused task is already non-running and is not resurrected as stopped: {absent_from_roster:?}");
 
         parse(serde_json::json!({
-            "type": "system", "subtype": "task_started", "task_id": "bg-2"
+            "type": "system", "subtype": "task_started", "task_id": "bg-2", "is_backgrounded": true
         }));
         let ended = parse(serde_json::json!({
             "type": "system", "subtype": "background_tasks_changed", "tasks": []
@@ -2161,6 +2169,58 @@ mod tests {
             [EngineEvent::BackgroundTasks { pending: 0 }, EngineEvent::ClaudeTask { id, status, .. }]
                 if id == "bg-2" && status == "stopped"
         ), "an omitted running task must settle: {ended:?}");
+    }
+
+    #[test]
+    fn background_roster_does_not_stop_foreground_agents_and_tracks_promotion() {
+        let engine = ClaudeEngine::new();
+        let parse = |value: Value| {
+            let mut out = Vec::new();
+            engine.parse_line(&value.to_string(), &mut out);
+            out
+        };
+        parse(serde_json::json!({ "type": "system", "subtype": "task_started", "task_id": "fg",
+            "task_type": "local_agent", "is_backgrounded": false }));
+        let roster = parse(serde_json::json!({ "type": "system", "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "bg" }] }));
+        assert!(!roster.iter().any(|e| matches!(e, EngineEvent::ClaudeTask { id, .. } if id == "fg")));
+        parse(serde_json::json!({ "type": "system", "subtype": "task_updated", "task_id": "fg",
+            "patch": { "is_backgrounded": true } }));
+        let empty = parse(serde_json::json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [] }));
+        for task in ["fg", "bg"] {
+            assert!(empty.iter().any(|e| matches!(e, EngineEvent::ClaudeTask { id, status, .. } if id == task && status == "stopped")));
+        }
+    }
+
+    #[test]
+    fn legacy_task_started_without_background_flag_tracks_known_background_and_not_foreground() {
+        let engine = ClaudeEngine::new();
+        let parse = |value: Value| {
+            let mut out = Vec::new();
+            engine.parse_line(&value.to_string(), &mut out);
+            out
+        };
+        let started = parse(serde_json::json!({ "type": "system", "subtype": "task_started", "task_id": "legacy-bg",
+            "task_type": "local_bash" }));
+        assert!(started.iter().any(|e| matches!(e, EngineEvent::ClaudeTask { id, status, details } if id == "legacy-bg" && status == "running" && details["is_backgrounded"] == true)));
+        let removed = parse(serde_json::json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [] }));
+        assert!(removed.iter().any(|e| matches!(e, EngineEvent::ClaudeTask { id, status, .. } if id == "legacy-bg" && status == "stopped")));
+
+        parse(serde_json::json!({ "type": "system", "subtype": "task_started", "task_id": "legacy-fg",
+            "task_type": "local_agent" }));
+        parse(serde_json::json!({ "type": "system", "subtype": "task_started", "task_id": "explicit-fg",
+            "task_type": "local_bash", "is_backgrounded": false }));
+        parse(serde_json::json!({ "type": "system", "subtype": "task_started", "task_id": "unknown" }));
+        let foreground_removed = parse(serde_json::json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [] }));
+        assert!(!foreground_removed.iter().any(|e| matches!(e, EngineEvent::ClaudeTask { status, .. } if status == "stopped")));
+
+        // Roster membership is sufficient evidence for an otherwise
+        // unclassified legacy task.
+        parse(serde_json::json!({ "type": "system", "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "listed-agent" }] }));
+        parse(serde_json::json!({ "type": "system", "subtype": "task_started", "task_id": "listed-agent" }));
+        let removed = parse(serde_json::json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [] }));
+        assert!(removed.iter().any(|e| matches!(e, EngineEvent::ClaudeTask { id, status, .. } if id == "listed-agent" && status == "stopped")));
     }
 
     #[test]

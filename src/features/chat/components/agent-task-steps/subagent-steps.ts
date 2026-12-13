@@ -16,6 +16,7 @@ import {
   waitIdsFromArgs,
 } from "./subagent-protocol";
 import type { AgentTaskStep, AgentTaskStepState, SubagentRef } from "./types";
+import { resultIndicatesFailure } from "./shell-commands";
 
 /**
  * Fold subagent tool rows across the session into panel steps.
@@ -109,41 +110,101 @@ export function deriveAgentTaskSteps(
   // A fresh dispatch of a name after its recorded terminal state starts a new
   // run; the previous generation's step must keep its own verdict.
   if (!canDelegate) return [];
-  const lastRestart = new Map<string, number>();
+  const owners = new Map<string, SubagentRef>();
+  const waitOwners = new Map<SubagentRef, SubagentRef>();
+  const evidenceTime = new Map<string, number>();
+  const priorTerminalTime = new Map<string, number>();
+  const redispatchTime = new Map<string, number>();
+  // Hidden OMP status rows contain a job name and receipt time, but no dispatch
+  // identity. Once a terminal generation is retried under the same runtime id,
+  // such a row cannot safely be assigned to either generation. The new run's
+  // own tool result (or a hidden copy bound to that dispatch) still updates it.
+  const ambiguousStatusIds = new Set<string>();
+  const archived = new Map<SubagentRef, {
+    state: AgentTaskStepState; result?: string; activity?: AgentTaskStep["activity"]; model?: string;
+  }>();
   for (const { row: message, index: i } of signals) {
-    // A dispatch that has not run yet, appearing after a recorded terminal
-    // state for the same name, is a new run: the previous completion says
-    // nothing about it. A fetched copy of an already-ended dispatch carries
-    // its result and must not reset the state it re-reads.
-    if (message.role === "tool" && message.result == null) {
+    const facts = factsOf(message);
+    if (message.role === "tool") {
+      const refs = dispatchesByMessage.get(message) ?? [];
+      for (const [ref, id] of (facts.progress ??= dispatchIdsFromProgress(refs, message.result))) runtimeIds.set(ref, id);
       for (const ref of dispatchesByMessage.get(message) ?? []) {
-        if (!ref || states.get(ref.id) !== "complete" || !observed.has(ref.id)) continue;
-        states.delete(ref.id);
-        observed.delete(ref.id);
-        lastRestart.set(ref.id, i);
-        const alias = runtimeIds.get(ref);
-        if (alias) lastRestart.set(alias, i);
-        reportedModels.delete(ref.id);
-        if (alias) reportedModels.delete(alias);
+        if (!ref) continue;
+        const id = runtimeIds.get(ref) ?? ref.id;
+        const previous = owners.get(id) ?? (id === ref.id ? owners.get(ref.id) : undefined);
+        const previousId = previous ? runtimeIds.get(previous) ?? previous.id : id;
+        const terminal = states.get(previousId);
+        if (previous && previous !== ref && terminal && terminal !== "active" && observed.has(previousId)) {
+          if (previousId === id) ambiguousStatusIds.add(id);
+          const time = evidenceTime.get(previousId);
+          if (time !== undefined) priorTerminalTime.set(id, time);
+          const dispatchTime = parseTimestampMs(message.ts);
+          if (dispatchTime !== undefined) redispatchTime.set(id, dispatchTime);
+          archived.set(previous, { state: terminal, result: results.get(previousId), activity: reportedSteps.get(previousId), model: reportedModels.get(previousId) });
+          states.delete(previousId);
+          observed.delete(previousId);
+          results.delete(previousId);
+          reportedSteps.delete(previousId);
+          reportedModels.delete(previousId);
+          runtimeDispatches.set(id, ref);
+        }
+        owners.set(id, ref);
       }
     }
-    const facts = factsOf(message);
+    // A late result with an explicit dispatch identity belongs to that run.
+    // Never apply the old generation's terminal/report to its same-name retry.
+    const callId = argText(message.toolCallId);
+    const args = (facts.argsKey ??= JSON.stringify(message.args ?? null));
+    const boundRefs = message.role === AGENT_STATUS_ROLE
+      ? callId ? dispatchesByCall.get(callId) : dispatchArgs.get(args) === 1 ? dispatchesByArgs.get(args) : undefined
+      : undefined;
+    const staleIds = new Set<string>();
+    for (const ref of boundRefs ?? []) {
+      if (ref && archived.has(ref)) staleIds.add(runtimeIds.get(ref) ?? ref.id);
+      if (ref && archived.has(ref)) staleIds.add(ref.id);
+    }
+    const reportTime = parseTimestampMs(message.ts);
+    const accepts = (id: string) => {
+      if (staleIds.has(id) || staleIds.has(runtimeDispatches.get(id)?.id ?? "")) return false;
+      if (message.role !== AGENT_STATUS_ROLE) return true;
+      const boundToCurrentRun = boundRefs?.some((ref) =>
+        ref && !archived.has(ref) && (runtimeIds.get(ref) ?? ref.id) === id,
+      );
+      if (ambiguousStatusIds.has(id) && !boundToCurrentRun) {
+        const previousTerminal = priorTerminalTime.get(id);
+        const currentDispatch = redispatchTime.get(id);
+        if (
+          reportTime === undefined ||
+          previousTerminal === undefined ||
+          currentDispatch === undefined ||
+          reportTime <= previousTerminal ||
+          reportTime >= currentDispatch
+        ) return false;
+      }
+      return !(reportTime !== undefined && priorTerminalTime.has(id) && reportTime <= priorTerminalTime.get(id)!);
+    };
     const snapshot = (facts.jobStates ??= jobStatesFromResult(message.result));
     const roster = (facts.roster ??= isCompleteJobsRoster(message));
     if (roster) {
       for (const id of activeIds) {
-        if (!snapshot.has(id)) {
+        if (accepts(id) && !snapshot.has(id)) {
           setAgentState(id, "complete");
           observed.add(id);
         }
       }
     }
     for (const [id, state] of snapshot) {
+      if (!accepts(id)) continue;
       setAgentState(id, state);
+      if (reportTime !== undefined) {
+        evidenceTime.set(id, reportTime);
+        const owner = runtimeDispatches.get(id);
+        if (owner) evidenceTime.set(owner.id, reportTime);
+      }
       observed.add(id);
     }
     const resultSnapshot = (facts.jobResults ??= jobResultsFromResult(message.result));
-    for (const [id, text] of resultSnapshot) results.set(id, text);
+    for (const [id, text] of resultSnapshot) if (accepts(id)) results.set(id, text);
     const details = message.result && typeof message.result === "object"
       ? (message.result as { details?: Record<string, unknown> }).details : undefined;
     for (const bucket of [details?.jobs, details?.peers, details?.progress]) {
@@ -152,9 +213,9 @@ export function deriveAgentTaskSteps(
         if (!report || typeof report !== "object") continue;
         const id = argText(report.id) ?? argText(report.agentId) ?? argText(report.jobId);
         const steps = reportedActivity(report);
-        if (id && steps) reportedSteps.set(id, steps);
+        if (id && accepts(id) && steps) reportedSteps.set(id, steps);
         const model = reportedModel(report);
-        if (id && model) reportedModels.set(id, model);
+        if (id && accepts(id) && model) reportedModels.set(id, model);
       }
     }
     if (message.role === AGENT_STATUS_ROLE) {
@@ -188,6 +249,10 @@ export function deriveAgentTaskSteps(
       if (!runtimeDispatches.has(id)) runtimeDispatches.set(id, ref);
     }
     for (const id of waitIds) refs.push({ id });
+    for (const ref of refs.slice(dispatchRefs.length)) {
+      const owner = owners.get(ref.id);
+      if (owner) waitOwners.set(ref, owner);
+    }
     refsByMessage.set(message, refs);
     if (i >= turnStart) {
       for (const ref of refs) {
@@ -207,16 +272,9 @@ export function deriveAgentTaskSteps(
     }
   }
 
-  // A runtime id allocated before the restart belongs to the previous run:
-  // carry the boundary over so its step still reads the old verdict.
-  for (const [ref, id] of runtimeIds) {
-    const at = lastRestart.get(ref.id);
-    if (at !== undefined) lastRestart.set(id, at);
-  }
-
   // Pass 2 — display order: one step per agent, first naming wins.
   const steps: AgentTaskStep[] = [];
-  const seen = new Set<string>();
+  const seen = new Set<string | SubagentRef>();
   // The settle checks only ever look forward. Index the next reply/boundary row
   // once so a long session stays linear instead of O(tool rows × messages).
   const nextSettleRow = new Int32Array(messages.length + 1).fill(-1);
@@ -259,7 +317,7 @@ export function deriveAgentTaskSteps(
     const startedAtMs = parseTimestampMs(message.ts);
     const nextRowTs = nextSettleRow[i] !== -1 ? parseTimestampMs(messages[nextSettleRow[i]].ts) : undefined;
     if (refs.length === 0) {
-      const soloState = settledTurn ? "complete" : state;
+      const soloState = resultIndicatesFailure(message.result) ? "failed" : settledTurn ? "complete" : state;
       steps.push({
         key: String(message.seq),
         label: info.label,
@@ -282,23 +340,23 @@ export function deriveAgentTaskSteps(
       const runtimeId = runtimeIds.get(ref) ?? ref.id;
       // A re-dispatch of the same name starts a second run: let its own step
       // through, while the previous one keeps the verdict it ended with.
-      const restartAt = lastRestart.get(runtimeId) ?? lastRestart.get(ref.id);
-      if (restartAt === i) seen.delete(runtimeId);
-      if (seen.has(runtimeId)) continue;
-      seen.add(runtimeId);
-      const source = runtimeDispatches.get(runtimeId) ?? resolveDispatch(ref.id, dispatched);
-      const previousRun = restartAt !== undefined && i < restartAt;
-      const reportedState = previousRun
-        ? "complete"
+      const owner = waitOwners.get(ref) ?? ref;
+      const previous = archived.get(owner);
+      const seenKey = previous ? owner : runtimeId;
+      if (seen.has(seenKey)) continue;
+      seen.add(seenKey);
+      const source = index < dispatchCount ? ref : runtimeDispatches.get(runtimeId) ?? resolveDispatch(ref.id, dispatched);
+      const reportedState = previous
+        ? previous.state
         : observed.has(runtimeId)
           ? states.get(runtimeId)
           // A dispatch with no later reply may still be running after its turn
           // settles; only that fallback outranks the settle inference.
           : !hasLaterAssistant && states.get(runtimeId) === "active" ? "active" : undefined;
-      const finalState = turnScopedAgents && (!isCurrentTurn || !streaming)
+      const finalState = turnScopedAgents && (!isCurrentTurn || !streaming) && reportedState !== "failed" && reportedState !== "stopped"
         ? "complete"
         : reportedState ?? state;
-      const pending = !previousRun && isCurrentTurn && !observed.has(runtimeId);
+      const pending = !previous && isCurrentTurn && !observed.has(runtimeId);
       const dispatchedModel = ref.model ?? source?.model
         // The app-server's synthetic Codex dispatch puts the model in tasks[].agent.
         ?? (engine === "codex" && message.text === "spawn_agent" ? ref.agent : undefined);
@@ -309,16 +367,16 @@ export function deriveAgentTaskSteps(
         label: ref.label && ref.label !== ref.id ? ref.label : runtimeId,
         state: finalState,
         sourceSeq: message.seq,
-        activity: previousRun ? undefined : reportedSteps.get(runtimeId),
+        activity: previous ? previous.activity : reportedSteps.get(runtimeId),
         ...(pending ? { pending } : {}),
         subagentType: ref.agent ?? source?.agent ?? info.subagentType ?? toolHead(message.text),
-        model: (previousRun ? undefined : reportedModels.get(runtimeId)) ?? dispatchedModel ?? info.model,
+        model: (previous ? previous.model : reportedModels.get(runtimeId)) ?? dispatchedModel ?? info.model,
         detail: ref.detail ?? source?.detail ?? info.detail,
         // 优先用按 job id 拆分出来的结果（hub wait/roster 场景，能精确对应
         // 到某一个子智能体）；批量派发里拆不开时，只有只派了一个 agent 的批次
         // 才退回用派发工具自己的 result 兜底，避免把一整批的共享结果
         // 错挂到某一个 agent 名下。
-        result: results.get(runtimeId) ?? (refs.length === 1 ? topLevelResultText(message.result) : undefined),
+        result: (previous ? previous.result : results.get(runtimeId)) ?? (refs.length === 1 ? topLevelResultText(message.result) : undefined),
         ...(startedAtMs !== undefined ? { startedAtMs } : {}),
         ...(finalState === "complete" && nextRowTs !== undefined ? { endedAtMs: nextRowTs } : {}),
       });

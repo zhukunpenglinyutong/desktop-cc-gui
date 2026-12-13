@@ -14,10 +14,17 @@ declare global {
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const focusTab = vi.fn();
+const mockChatState = {
+  focusTab,
+  bySession: {
+    "claude/sess-1": { streaming: false },
+    "new:claude:/repo": { streaming: false },
+  },
+};
 vi.mock("@/features/chat/store", () => ({
   useChatStore: Object.assign((selector: (s: { focusTab: typeof focusTab }) => unknown) =>
-    selector({ focusTab }),
-  { getState: () => ({ focusTab }) }),
+    selector(mockChatState),
+  { getState: () => mockChatState }),
 }));
 
 function graphWithAgents(subagents: AgentTaskStep[]): SessionRunGraph {

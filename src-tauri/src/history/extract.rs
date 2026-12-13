@@ -123,7 +123,11 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
         // Local slash commands span several user lines. `Fn` extractors can't
         // capture `&mut`, so the window lives in a Cell across calls.
         let local_command = std::cell::Cell::new(false);
+        let tasks = crate::engine::claude::ClaudeEngine::new();
         Box::new(move |value| {
+            if type_str(value) == "system" {
+                return claude_system_rows(&tasks, value, images);
+            }
             let mut open = local_command.get();
             let drop_line = claude_drop_local_command(value, &mut open);
             local_command.set(open);
@@ -372,6 +376,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             ts: row.ts,
             path: row.path,
             args: row.args,
+            tool_call_id: call_id.clone(),
             result: row.result,
             todos: row.todos,
             usage: row.usage,
@@ -1494,7 +1499,12 @@ fn claude_block_rows(
             });
         }
         Some("tool_result") => {
-            let res = block.get("content").cloned();
+            let res = if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+                Some(serde_json::json!({
+                    "isError": true,
+                    "aggregatedOutput": content_text(block.get("content")),
+                }))
+            } else { block.get("content").cloned() };
             out.push(LineRow {
                 tool_call_id: block
                     .get("tool_use_id")
@@ -1518,6 +1528,24 @@ fn claude_block_rows(
             }
         }
     }
+}
+
+fn claude_system_rows(engine: &crate::engine::claude::ClaudeEngine, value: &Value, images: ImageMode) -> LineRows {
+    use crate::engine::{Engine, EngineEvent};
+    let mut events = Vec::new();
+    engine.parse_line(&value.to_string(), &mut events);
+    let rows: LineRows = events.into_iter().filter_map(|event| {
+        if let EngineEvent::ClaudeTask { id, status, mut details } = event {
+            details.insert("id".into(), Value::String(id));
+            details.insert("status".into(), Value::String(status));
+            Some(LineRow {
+                result: Some(serde_json::json!({ "claudeTask": details })),
+                ..LineRow::new("__agent_status__", String::new(), ts_string(value, &["timestamp"]))
+            })
+        } else { None }
+    }).collect();
+    if !rows.is_empty() { return rows; }
+    extract_claude_line(value, images)
 }
 
 fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
@@ -3049,6 +3077,31 @@ mod tests {
 
     /// Reading a task back (TaskGet) is not an update: its row carries no todo
     /// patch, so replaying history cannot reset a finished task to pending.
+    #[test]
+    fn claude_history_retains_failures_task_notifications_and_call_bindings() {
+        let lines = [
+            serde_json::json!({ "type": "assistant", "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "failed-call", "name": "Bash", "input": { "command": "exit 2" } },
+                { "type": "tool_use", "id": "bg-call", "name": "Bash", "input": { "command": "sleep 120", "run_in_background": true } }
+            ] } }),
+            serde_json::json!({ "type": "user", "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "failed-call", "is_error": true, "content": "Exit code 2" },
+                { "type": "tool_result", "tool_use_id": "bg-call", "content": "Command running in background with ID: bg" }
+            ] } }),
+            serde_json::json!({ "type": "system", "subtype": "task_started", "task_id": "bg", "tool_use_id": "bg-call", "is_backgrounded": true }),
+            serde_json::json!({ "type": "system", "subtype": "task_notification", "task_id": "bg", "status": "completed" }),
+        ];
+        let body = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let parsed = collect_session(std::io::Cursor::new(body), &extractor_for("claude", ImageMode::Collect), &HashSet::new());
+        assert_eq!(parsed.messages[0].tool_call_id.as_deref(), Some("failed-call"));
+        assert_eq!(parsed.messages[0].result.as_ref().unwrap()["isError"], true);
+        assert_eq!(parsed.messages[0].result.as_ref().unwrap()["aggregatedOutput"], "Exit code 2");
+        assert_eq!(parsed.messages[2].result.as_ref().unwrap()["claudeTask"]["tool_use_id"], "bg-call");
+        assert_eq!(parsed.messages[3].result.as_ref().unwrap()["claudeTask"]["status"], "completed");
+        let json = serde_json::to_value(&parsed.messages).unwrap();
+        assert_eq!(json[1]["toolCallId"], "bg-call");
+    }
+
     #[test]
     fn claude_task_get_row_carries_no_todo_patch() {
         let call = |id: &str, name: &str, input: Value| {
