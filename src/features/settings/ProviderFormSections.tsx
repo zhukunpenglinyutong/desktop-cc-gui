@@ -512,7 +512,8 @@ export function CodexFormSections({
         rows={10}
         spellCheck={false}
         label={t("settings.cliConfigToml")}
-        hint={t("settings.cliConfigTomlHint")}
+        hint={form.tomlError || t("settings.cliConfigTomlHint")}
+        isInvalid={Boolean(form.tomlError)}
         value={value.configToml}
         onChange={(configToml) => patch({ configToml })}
         inputClassName="whitespace-pre"

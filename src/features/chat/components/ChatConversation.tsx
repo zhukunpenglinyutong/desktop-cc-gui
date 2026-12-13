@@ -263,7 +263,7 @@ function useConversationMenus({
   onPickFiles,
   onPickSkills,
   modelsByEngine,
-  displayModels,
+  selectedModels,
   displayEfforts,
   channelsByEngine,
   displayProviders,
@@ -288,7 +288,7 @@ function useConversationMenus({
   /** "Skills" add-menu row: opens the composer's `/` command picker. */
   onPickSkills: () => void;
   modelsByEngine: Record<string, ModelOption[]>;
-  displayModels: Record<string, string>;
+  selectedModels: Record<string, string>;
   displayEfforts: Record<string, EffortLevel>;
   channelsByEngine: Record<string, { id: string; label: string }[]>;
   displayProviders: Record<string, string>;
@@ -360,7 +360,7 @@ function useConversationMenus({
           value={activeEngine}
           onChange={setActiveEngine}
           modelsByEngine={modelsByEngine}
-          models={displayModels}
+          models={selectedModels}
           onModelChange={handleModelChange}
           efforts={displayEfforts}
           onEffortChange={handleEffortChange}
@@ -383,7 +383,7 @@ function useConversationMenus({
       activeEngine,
       setActiveEngine,
       modelsByEngine,
-      displayModels,
+      selectedModels,
       handleModelChange,
       displayEfforts,
       handleEffortChange,
@@ -529,7 +529,7 @@ export const ChatConversation = memo(function ChatConversation({
     dismissImageError,
   } = useComposerImages(key);
 
-  const { displayModels, displayEfforts, displayProviders } = useTabModelDisplay({
+  const { displayModels, requestModels, displayEfforts, displayProviders } = useTabModelDisplay({
     active,
     activeEngine,
     sessionKey: key,
@@ -548,7 +548,7 @@ export const ChatConversation = memo(function ChatConversation({
     refresh: refreshModels,
     pendingEngines,
   } = useEngineModels(
-    engines, models, pinModels, active?.engine, displayProviders, active?.workspacePath, displayModels, providers,
+    engines, models, pinModels, active?.engine, displayProviders, active?.workspacePath, requestModels, providers,
   );
   const resetModel = modelResets[activeEngine];
   const provider = displayProviders[activeEngine];
@@ -653,7 +653,7 @@ export const ChatConversation = memo(function ChatConversation({
       modelsByEngine,
       onPickFiles: handleAddAttachments,
       onPickSkills: handlePickSkills,
-      displayModels: selectedModels,
+      selectedModels,
       displayEfforts,
       channelsByEngine,
       displayProviders: selectedChannels,

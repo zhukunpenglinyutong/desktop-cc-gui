@@ -20,6 +20,8 @@ export interface ActiveSession {
    *  Only a pending (sessionId === null) tab may carry this; native sessions
    *  own the channel in SessionState / session_providers. */
   provider?: string;
+  /** Identity of the first launch this tab owns; cleared on channel change. */
+  launchId?: string;
 }
 
 export function sessionKey(
@@ -61,6 +63,15 @@ const ACTIVE_SESSION_KEY = "ccgui-next.activeSession:v1";
 const LEGACY_OPEN_TABS_KEY = "ccgui-next.openTabs";
 const LEGACY_ACTIVE_SESSION_KEY = "ccgui-next.activeSession";
 export const ENGINE_PREF_KEY = "ccgui-next.enginePref";
+export const WORKSPACE_MODELS_KEY = "ccgui-next.workspaceModels:v1";
+export function readWorkspaceModels(): Record<string, Record<string, string>> {
+  return readStoredJson(WORKSPACE_MODELS_KEY, (raw) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (!Object.values(raw).every((models) => models && typeof models === "object" &&
+        !Array.isArray(models) && Object.values(models).every((model) => typeof model === "string"))) return null;
+    return raw as Record<string, Record<string, string>>;
+  }) ?? {};
+}
 export const PERMISSION_PREF_KEY = "ccgui-next.permissionPref";
 
 export function sameTab(
@@ -128,7 +139,8 @@ function isActiveSession(t: unknown): t is ActiveSession {
     (tab.sessionId === null || typeof tab.sessionId === "string") &&
     (tab.model === undefined || typeof tab.model === "string") &&
     (tab.effort === undefined || typeof tab.effort === "string") &&
-    (tab.provider === undefined || typeof tab.provider === "string")
+    (tab.provider === undefined || typeof tab.provider === "string") &&
+    (tab.launchId === undefined || typeof tab.launchId === "string")
   );
 }
 

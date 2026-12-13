@@ -168,29 +168,94 @@ export function tomlBaseUrl(toml: string): string {
   return typeof url === "string" ? url.trim() : "";
 }
 
-const ROOT_MODEL_LINE = /^([\t ]*model[\t ]*=[\t ]*)("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')/m;
-const firstTomlTable = (toml: string) => toml.search(/^[\t ]*\[/m);
+/** Skip a TOML string, including multiline strings and quoted keys. The
+ * document is validated by the TOML parser before this scanner runs. */
+function tomlStringEnd(source: string, start: number): number {
+  const quote = source[start];
+  const multiline = source.slice(start, start + 3) === quote.repeat(3);
+  let at = start + (multiline ? 3 : 1);
+  while (at < source.length) {
+    if (quote === '"' && source[at] === String.fromCharCode(92)) { at += 2; continue; }
+    if (source[at] === quote) {
+      if (!multiline) return at + 1;
+      let end = at;
+      while (source[end] === quote) end++;
+      if (end - at >= 3) return end;
+      at = end;
+    } else at++;
+  }
+  throw new Error("Unterminated TOML string");
+}
 
-/** Top-level model, before any table fields. */
+/** Locate the value span of the root model assignment. Parsing identifies
+ * the key; scanning preserves all unrelated bytes, comments and line endings. */
+function rootModelSpan(source: string): [number, number] | undefined {
+  let at = 0;
+  while (at < source.length) {
+    while (/\s/.test(source[at] ?? "") && at < source.length) at++;
+    if (source[at] === "#") {
+      const newline = source.indexOf("\n", at);
+      at = newline < 0 ? source.length : newline + 1;
+      continue;
+    }
+    if (at >= source.length || source[at] === "[") return undefined;
+    const keyStart = at;
+    while (at < source.length && source[at] !== "=") {
+      if (source[at] === '"' || source[at] === "'") at = tomlStringEnd(source, at);
+      else at++;
+    }
+    const key = source.slice(keyStart, at).trim();
+    at++;
+    while (source[at] === " " || source[at] === "	") at++;
+    const start = at;
+    let depth = 0;
+    while (at < source.length) {
+      const char = source[at];
+      if (char === '"' || char === "'") { at = tomlStringEnd(source, at); continue; }
+      if (char === "#") {
+        if (!depth) break;
+        const newline = source.indexOf("\n", at);
+        at = newline < 0 ? source.length : newline + 1;
+        continue;
+      }
+      if (!depth && (char === "\n" || char === "\r")) break;
+      if (char === "[" || char === "{") depth++;
+      if (char === "]" || char === "}") depth--;
+      at++;
+    }
+    const parsedKey = parse(`${key} = ""`);
+    if (parsedKey.model === "") {
+      let end = at;
+      while (end > start && /[ 	]/.test(source[end - 1])) end--;
+      return [start, end];
+    }
+    if (source[at] === "#") {
+      const newline = source.indexOf("\n", at);
+      at = newline < 0 ? source.length : newline + 1;
+    }
+  }
+  return undefined;
+}
+
 export function tomlModel(toml: string): string {
-  const table = firstTomlTable(toml);
-  const literal = (table < 0 ? toml : toml.slice(0, table)).match(ROOT_MODEL_LINE)?.[2];
-  if (!literal) return "";
-  if (literal.startsWith("'")) return literal.slice(1, -1).trim();
   try {
-    return (JSON.parse(literal) as string).trim();
+    const model = parse(toml).model;
+    return typeof model === "string" ? model.trim() : "";
   } catch {
     return "";
   }
 }
 
 export function setTomlModel(toml: string, model: string): string {
-  const table = firstTomlTable(toml);
-  const root = table < 0 ? toml : toml.slice(0, table);
-  const line = tomlString(model);
-  if (!ROOT_MODEL_LINE.test(root)) return `model = ${line}\n${toml}`;
-  return root.replace(ROOT_MODEL_LINE, (_match, prefix: string) => prefix + line) +
-    (table < 0 ? "" : toml.slice(table));
+  parse(toml);
+  const span = rootModelSpan(toml);
+  const literal = tomlString(model);
+  const newline = toml.includes("\r\n") ? "\r\n" : "\n";
+  const updated = span
+    ? toml.slice(0, span[0]) + literal + toml.slice(span[1])
+    : `model = ${literal}${newline}${toml}`;
+  parse(updated);
+  return updated;
 }
 
 /** OPENAI_API_KEY out of an auth.json text; "" when unparseable/absent. */

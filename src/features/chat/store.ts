@@ -12,9 +12,10 @@ import {
 import {
   ENGINE_PREF_KEY,
   persistTabs,
+  readWorkspaceModels,
   sessionKey,
 } from "./store/persistence";
-import { patchSession, resolveLaunchModel } from "./store/stream";
+import { patchSession } from "./store/stream";
 import { readPermissionPref } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
 import { createMessagingActions } from "./store/messaging";
@@ -23,7 +24,7 @@ import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
 import { NO_ATTACHMENT_MOVES, NO_COMPOSER_ATTACHMENTS } from "./store/attachments";
-import { watchSessionSelection } from "./store/selection";
+import { sessionProvider, sessionLaunchModel, watchSessionSelection } from "./store/selection";
 import type { ChatStore } from "./store/types";
 
 // Facade re-exports: callers keep importing everything from "../store".
@@ -107,10 +108,10 @@ export const useChatStore = create<ChatStore>((set, get) => {
       key,
       botId: bot.id,
       engine,
-      providerId: session.activeProvider ?? s.providers[engine] ?? null,
+      providerId: sessionProvider(s, tab ?? { engine, sessionId, workspacePath }) ?? null,
       // A background review is a send like any other: launch from the request
       // side, never from the name the engine reported running (#1554).
-      model: resolveLaunchModel(tab ?? { engine }, session, s.models[engine]) ?? null,
+      model: sessionLaunchModel(s, tab ?? { engine, sessionId, workspacePath }) ?? null,
       everyNTurns: schedule.everyNTurns,
       transcript,
     };
@@ -187,6 +188,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     ompServiceTier: null,
     codexServiceTier: null,
     models: {},
+    workspaceModels: readWorkspaceModels(),
     providers: {},
     threadLimit: 10,
     workspaceGroups: [],

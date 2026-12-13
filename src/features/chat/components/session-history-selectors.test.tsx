@@ -106,6 +106,12 @@ function patch(key: string, fields: Partial<SessionState>) {
 function shown() { return JSON.parse(container.querySelector("output")!.textContent!); }
 
 describe("session history selector isolation", () => {
+  it("uses the supplied engine default when an active session has no model memory", () => {
+    act(() => root.render(<Probe />));
+
+    expect(shown()).toMatchObject({ model: "default-model" });
+  });
+
   it("does not rescan 2000 unchanged rows for 100 background stream updates", () => {
     const history = countedHistory(2000);
     patch(KEY, { messages: history.messages, activeModel: "known-model", activeEffort: "high" });

@@ -14,7 +14,7 @@ import {
   moveRetryingFlag,
   moveStreamingFlag,
   resolveSessionEffort,
-  resolveSessionModel,
+  detachPendingLaunch,
 } from "./stream";
 import { effectivePermission } from "./permissions";
 import { getSelectedBot } from "@/features/bots/selected-bot";
@@ -22,7 +22,7 @@ import { botById } from "@/features/bots/bot-store";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { isEmptyAttachments, moveComposerState } from "./attachments";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionProvider, sessionSelection, usesEngineDefaultProvider } from "./selection";
+import { sessionProvider, sessionSelection, sessionLaunchModel } from "./selection";
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
 import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
@@ -87,7 +87,6 @@ export function createTabActions(
     const session = state.bySession[key];
     if (state.streamingByKey[key] || session?.loading) return;
     const provider = sessionProvider(state, tab);
-    const defaultModel = usesEngineDefaultProvider(state, "omp", provider) ? state.models.omp : "";
     const selectedBot = getSelectedBot(tab.workspacePath, tab.sessionId);
     const pinnedBot = selectedBot ? botById(selectedBot.id) : null;
     const memoryBot =
@@ -100,7 +99,7 @@ export function createTabActions(
       .prewarmOmpSession?.({
         workspacePath: tab.workspacePath,
         sessionId: tab.sessionId,
-        model: resolveSessionModel(tab, session, defaultModel) ?? null,
+        model: sessionLaunchModel(state, tab) ?? null,
         effort: resolveSessionEffort(tab, session, get().efforts.omp) ?? null,
         permission: effectivePermission(get().engines, "omp", get().permission),
         providerId: provider ?? null,
@@ -265,7 +264,7 @@ export function createTabActions(
     );
     if (idx < 0) return;
     const openTabs = s.openTabs.filter((_, i) => i !== idx);
-    set({ openTabs });
+    set({ ...(!sessionId ? detachPendingLaunch(s, sessionKey(engine, null, workspacePath)) : {}), openTabs });
     rememberClosedTab(sessionKey(engine, sessionId, workspacePath));
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       // activateTab 会为这个被关掉的会话触发一次 sessionEnded。
@@ -506,6 +505,9 @@ export function createTabActions(
             ...bySession[oldKey],
             activeProvider: undefined,
             activeModel: undefined,
+            requestedModel: undefined,
+            reportedModel: undefined,
+            pendingRunId: undefined,
           };
         }
         delete bySession[oldKey];
@@ -544,6 +546,7 @@ export function createTabActions(
             model: undefined,
             effort: undefined,
             provider: undefined,
+            launchId: undefined,
           };
           openTabs = s.openTabs.map((t) =>
             sameTab(t, active.engine, active.sessionId, active.workspacePath)

@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { EFFORT_LEVELS, type EffortLevel } from "@/components/application/ai-chat/effort-levels";
 import { useChatStore, type ActiveSession } from "../store";
 import { memoizeMessageHistory } from "./memoize-message-history";
-import { sessionProvider, usesEngineDefaultProvider } from "../store/selection";
+import { isRemoteWorkspace, sessionLaunchModel, sessionProvider, sessionSelection } from "../store/selection";
 
 /** Session records and history rows carry plain strings; anything that is not
  *  one of the picker's stops (a hand-edited settings file, an engine that
@@ -13,10 +13,11 @@ function asEffortLevel(value: string | null | undefined): EffortLevel | undefine
     : undefined;
 }
 
-/** Model/effort/channel the composer menus show for the active tab.
+/** Display and request model, effort, and channel for the active tab.
  *
- * The picker follows the SESSION, not the CLI: an explicit pick for this
- * tab, else the model this session actually ran, else the engine default.
+ * Display keeps the session's remembered model when there is no request
+ * selector. The picker separately follows the request selector and default,
+ * so response-side history can never become the next model sent to an engine.
  * Two omp sessions in one project therefore show their own models and do
  * not change under each other when the user switches tabs.
  *
@@ -41,26 +42,18 @@ export function useTabModelDisplay({
   const tabProvider = useChatStore((s) =>
     active?.engine === activeEngine ? sessionProvider(s, active) : undefined,
   );
-  const sessionActiveModel = useChatStore((s) =>
-    sessionKey ? (s.bySession[sessionKey]?.activeModel ?? null) : null,
-  );
-  const historyModel = useMemo(() => memoizeMessageHistory((messages) => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const model = messages[i].model;
-      if (model) return model;
-    }
-    return null;
-  }), []);
-  const sessionHistoryModel = useChatStore((s) =>
-    sessionKey ? historyModel(s.bySession[sessionKey]?.messages) : null,
-  );
-  const tabModel = useMemo(() => {
-    if (!active || active.engine !== activeEngine) return undefined;
-    // tab pick → what the engine reported running → this session's history
-    // → the engine default for a session with nothing recorded yet.
-    const defaultModel = usesEngineDefaultProvider({ providers }, activeEngine, tabProvider) ? models[activeEngine] : "";
-    return active.model ?? sessionActiveModel ?? (sessionHistoryModel || defaultModel);
-  }, [active, activeEngine, sessionActiveModel, sessionHistoryModel, models, providers, tabProvider]);
+  const tabModel = useChatStore((s) => active?.engine === activeEngine
+    ? sessionSelection(s, activeEngine, active.sessionId, active.workspacePath).model ?? ""
+    : undefined);
+  const requestModel = useChatStore((s) => active?.engine === activeEngine
+    ? sessionLaunchModel(s, active) ?? ""
+    : undefined);
+  const explicitRequestModel = useChatStore((s) => sessionKey
+    ? s.bySession[sessionKey]?.requestedModel || ""
+    : "");
+  const workspaceModels = useChatStore((s) => active && isRemoteWorkspace(s, active.workspacePath)
+    ? s.workspaceModels?.[active.workspacePath] : undefined);
+  const remoteWorkspace = useChatStore((s) => active ? isRemoteWorkspace(s, active.workspacePath) : false);
   const sessionActiveEffort = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.activeEffort ?? null) : null,
   );
@@ -73,6 +66,19 @@ export function useTabModelDisplay({
   }), []);
   const sessionHistoryEffort = useChatStore((s) =>
     sessionKey ? historyEffort(s.bySession[sessionKey]?.messages) : null,
+  );
+  const historyModel = useMemo(() => memoizeMessageHistory((messages) => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const model = messages[i].model;
+      if (model) return model;
+    }
+    return null;
+  }), []);
+  const sessionHistoryModel = useChatStore((s) =>
+    sessionKey ? historyModel(s.bySession[sessionKey]?.messages) : null,
+  );
+  const sessionActiveModel = useChatStore((s) =>
+    sessionKey ? (s.bySession[sessionKey]?.activeModel ?? null) : null,
   );
   const tabEffort = useMemo(() => {
     if (!active || active.engine !== activeEngine) return undefined;
@@ -89,11 +95,14 @@ export function useTabModelDisplay({
     sessionHistoryEffort,
     efforts,
   ]);
-  const displayModels = useMemo(
-    () =>
-      tabModel !== undefined ? { ...models, [activeEngine]: tabModel } : models,
-    [tabModel, models, activeEngine],
-  );
+  const displayModels = useMemo(() => {
+    if (tabModel === undefined) return models;
+    const defaultModel = remoteWorkspace ? workspaceModels?.[activeEngine] : models[activeEngine];
+    const rememberedModel = active && active.sessionId !== null
+      ? (explicitRequestModel || active.model || sessionActiveModel || sessionHistoryModel || tabModel || defaultModel || "")
+      : tabModel;
+    return { ...(remoteWorkspace ? workspaceModels : models), [activeEngine]: rememberedModel };
+  }, [tabModel, models, activeEngine, active, remoteWorkspace, workspaceModels, explicitRequestModel, sessionActiveModel, sessionHistoryModel]);
   const displayEfforts = useMemo(
     () =>
       tabEffort !== undefined
@@ -103,10 +112,14 @@ export function useTabModelDisplay({
   );
   const displayProviders = useMemo(
     () =>
-      tabProvider !== undefined
-        ? { ...providers, [activeEngine]: tabProvider }
+      (tabProvider !== undefined || remoteWorkspace)
+        ? { ...(remoteWorkspace ? {} : providers), [activeEngine]: tabProvider ?? "" }
         : providers,
-    [tabProvider, providers, activeEngine],
+    [tabProvider, providers, activeEngine, remoteWorkspace],
   );
-  return { displayModels, displayEfforts, displayProviders };
+  const requestModels = useMemo(
+    () => requestModel !== undefined ? { ...(remoteWorkspace ? workspaceModels : models), [activeEngine]: requestModel } : models,
+    [requestModel, remoteWorkspace, workspaceModels, models, activeEngine],
+  );
+  return { displayModels, requestModels, displayEfforts, displayProviders };
 }

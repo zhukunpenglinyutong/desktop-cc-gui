@@ -11,7 +11,7 @@ import {
 } from "./plan-review";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
-import { pendingWorkspaceOfKey, dedupeTabs, persistTabs, sessionKey } from "./persistence";
+import { pendingWorkspaceOfKey, dedupeTabs, persistTabs, sessionKey, type ActiveSession } from "./persistence";
 import {
   notifyTurnComplete,
   notifyInterrupted,
@@ -278,6 +278,10 @@ export function finishRunLifecycle(
 ): void {
   const lifecycle = runLifecycles.get(runId);
   if (!lifecycle) return;
+  // Preserve an identity-only terminal fence when Stop cancels a run before
+  // its terminal event arrives. A late session/done event must not attach to
+  // a newer run that happens to reuse the pending-chat key.
+  if (status === "cancelled") rememberRunId(runId);
   if (sessionId) lifecycle.sessionId = sessionId;
   unregisterRunLifecycle(runId);
   const terminal: AfterTurnEvent = {
@@ -907,31 +911,6 @@ function onMessage(
   });
 }
 
-/** Model a local send resolved for a session key, held until the run reports
- *  the native session id (`session` event) so the two can be remembered
- *  together — the engine transcript only carries the bare model name, and the
- *  new session's id is not known before that event. Only local sends fill
- *  this: an observer must never write its own (bare) reading of a run. */
-const pendingSessionModels = new Map<string, string>();
-/** Same hand-off for the reasoning level: it is chosen before the first send
- *  of a new session and can only be filed under the id the `session` event
- *  carries. */
-const pendingSessionEfforts = new Map<string, string>();
-
-export function rememberModelForRun(
-  key: string,
-  model: string | null | undefined,
-) {
-  if (model) pendingSessionModels.set(key, model);
-}
-
-export function rememberEffortForRun(
-  key: string,
-  effort: string | null | undefined,
-) {
-  if (effort) pendingSessionEfforts.set(key, effort);
-}
-
 function onSession(
   event: ChatEngineEvent,
   key: string,
@@ -957,18 +936,8 @@ function onSession(
   const owner = state.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
-  const pendingCandidates = state.openTabs.filter(
-    (t) =>
-      t.engine === event.engine &&
-      t.sessionId === null &&
-      state.bySession[sessionKey(t.engine, null, t.workspacePath)] !==
-        undefined,
-  );
-  // With several pending tabs of one engine, guessing would pin the session
-  // onto an unrelated tab's workspace. Adopt only a unique candidate;
-  // otherwise fall back to the active tab's workspace.
-  const tab =
-    owner ?? (pendingCandidates.length === 1 ? pendingCandidates[0] : undefined);
+  // Only the routed owner can adopt the id; another pending tab is unrelated.
+  const tab = owner;
   // 插件轮次（ctx.sessions.startRun）不占标签页：工作区要从轮次路由键
   // （`new:<engine>:<workspacePath>`）取。回落成「当前激活工作区」会让新行
   // 先挂在用户正看着的仓库下（点同步才归位），还可能把前台的待发标签页
@@ -986,6 +955,7 @@ function onSession(
   // emitSessionSelectionChanged matches the retained payload on
   // engine+sessionId — so it needs a fresh activation emit below.
   const activeAdoptsPending =
+    key === sessionKey(event.engine, null, workspacePath) &&
     state.active?.engine === event.engine &&
     state.active.sessionId === null &&
     state.active.workspacePath === workspacePath;
@@ -999,30 +969,39 @@ function onSession(
   // failed pending chat in the same workspace belongs to a different run:
   // folding it in would merge its rows into this session and clobber the
   // draft the user is typing.
-  const fromKey =
+  // A channel switch may have detached this launch before its id arrived.
+  // Find the state owned by this lifecycle, independently of tab adoption:
+  // routing the run to native while leaving its rows detached loses its prefix.
+  const runOwnedKey = lifecycle
+    ? Object.keys(state.bySession).find(
+        (candidate) => state.bySession[candidate]?.pendingRunId === lifecycle.turnId,
+      )
+    : undefined;
+  const fromKey = runOwnedKey ?? (
     pendingKey !== newKey && runRouting.get(event.runId) === pendingKey
       ? pendingKey
-      : key;
+      : key
+  );
 
-  const sentModel =
-    pendingSessionModels.get(fromKey) ?? pendingSessionModels.get(key);
+  const launchId = state.bySession[fromKey]?.pendingRunId;
+  const ownsPendingTab = fromKey === pendingKey &&
+    (!launchId || state.openTabs.some((t) => t.launchId === launchId &&
+      sessionKey(t.engine, t.sessionId, t.workspacePath) === pendingKey));
+  const ownsTab = (t: ActiveSession) => ownsPendingTab &&
+    (!launchId || t.launchId === launchId);
+  const sentModel = launchId && fromKey !== newKey ? state.bySession[fromKey]?.requestedModel : undefined;
   if (sentModel) {
-    pendingSessionModels.delete(fromKey);
-    pendingSessionModels.delete(key);
     void ipc
       .rememberSessionModel?.(event.engine, nativeId, sentModel)
       ?.catch(() => {});
   }
-  const sentEffort =
-    pendingSessionEfforts.get(fromKey) ?? pendingSessionEfforts.get(key);
+  const sentEffort = launchId && fromKey !== newKey ? state.bySession[fromKey]?.activeEffort : undefined;
   if (sentEffort) {
-    pendingSessionEfforts.delete(fromKey);
-    pendingSessionEfforts.delete(key);
     void ipc
       .rememberSessionEffort?.(event.engine, nativeId, sentEffort)
       ?.catch(() => {});
   }
-  const sentProvider = fromKey === pendingKey ? state.bySession[fromKey]?.activeProvider : undefined;
+  const sentProvider = fromKey !== newKey ? state.bySession[fromKey]?.activeProvider : undefined;
   if (sentProvider) {
     void ipc
       .rememberSessionProvider?.(event.engine, nativeId, sentProvider)
@@ -1036,16 +1015,8 @@ function onSession(
   // session contribution still sits under the pending scope. Rekey it onto the
   // native id exactly like the session state (the workspace resolved above is
   // the one sendPrompt remembered under), so later turns re-inject it.
-  deps.set((s) => {
-    const next = migrateSessionContributions(
-      s.sessionContributions,
-      event.engine,
-      workspacePath,
-      nativeId,
-    );
-    return next ? { sessionContributions: next } : {};
-  });
-  // Migrate pending key -> native key.
+  // Run state always follows its native identity. Only tab-owned state
+  // (contributions and composer state) depends on pending-tab ownership.
   deps.set((s) => {
     const prev = s.bySession[fromKey];
     if (!prev) return {};
@@ -1065,6 +1036,7 @@ function onSession(
       [newKey]: {
         ...cur,
         ...prev,
+        pendingRunId: undefined,
         messages,
         usage: cur?.usage ?? prev.usage,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
@@ -1082,7 +1054,7 @@ function onSession(
     // must never touch the draft: the user is typing the next message while
     // this event lands. When the keys differ, the pending draft follows the
     // tab, but never over an already-typed native draft.
-    if (fromKey !== newKey && drafts[fromKey] !== undefined) {
+    if (ownsPendingTab && fromKey !== newKey && drafts[fromKey] !== undefined) {
       if (drafts[newKey] === undefined) drafts[newKey] = drafts[fromKey];
       delete drafts[fromKey];
     }
@@ -1090,11 +1062,14 @@ function onSession(
     // composer reads the native key afterwards, so chips left under `new:`
     // would vanish from the very conversation that sent them. The recorded
     // move also redirects a picture that is still being saved.
-    const attachments = moveComposerState(s, fromKey, newKey);
+    const attachments = ownsPendingTab ? moveComposerState(s, fromKey, newKey) : {};
+    const sessionContributions = ownsPendingTab
+      ? migrateSessionContributions(s.sessionContributions, event.engine, workspacePath, nativeId)
+      : undefined;
     const streamingByKey = moveStreamingFlag(s.streamingByKey, fromKey, newKey);
     const retryingByKey = moveRetryingFlag(s.retryingByKey, fromKey, newKey);
     const activeNext =
-      s.active &&
+      s.active && ownsTab(s.active) &&
       s.active.engine === event.engine &&
       s.active.sessionId === null &&
       s.active.workspacePath === workspacePath
@@ -1102,6 +1077,7 @@ function onSession(
         : s.active;
     return {
       bySession,
+      ...(sessionContributions ? { sessionContributions } : {}),
       drafts,
       ...attachments,
       pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, fromKey, newKey),
@@ -1121,6 +1097,8 @@ function onSession(
       s.openTabs.map((t) => {
         if (
           stamped ||
+          !ownsPendingTab ||
+          !ownsTab(t) ||
           t.engine !== event.engine ||
           t.sessionId !== null ||
           t.workspacePath !== workspacePath
@@ -1162,10 +1140,10 @@ function onSession(
   }
   // The pinned agent followed the draft key; move it onto the native id so
   // the next send in this tab injects it again.
-  migrateSelectedBot(workspacePath, nativeId);
+  if (ownsPendingTab) migrateSelectedBot(workspacePath, nativeId);
   // The auto-compaction threshold/toggle follows the draft too: a value set on
   // a brand-new chat must survive the adoption of the native session id.
-  migrateAutoCompactSettings(
+  if (ownsPendingTab) migrateAutoCompactSettings(
     sessionKey(event.engine, null, workspacePath),
     newKey,
   );
@@ -2254,7 +2232,13 @@ export function handleEngineEvents(
           deps.set,
           routeRun(
             event.runId,
-            sessionKey(
+  runRouting.get(event.runId) ?? Object.keys(deps.get().bySession).find(
+                (candidate) => {
+                  const session = deps.get().bySession[candidate];
+                  return session?.pendingRunId === lifecycle.turnId ||
+                    candidate === `launch:${lifecycle.turnId}:${sessionKey(lifecycle.engine, null, lifecycle.workspace.path)}`;
+                },
+              ) ?? sessionKey(
               lifecycle.engine,
               lifecycle.sessionId,
               lifecycle.workspace.path,

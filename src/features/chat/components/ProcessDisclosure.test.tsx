@@ -46,6 +46,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  vi.useRealTimers();
 });
 
 const ITEMS: ProcessItem[] = [
@@ -568,6 +569,7 @@ describe("ProcessDisclosure thinking expansion", () => {
   });
 
   it("retains the complete revealed thinking prefix beyond 2000 characters", async () => {
+    vi.useFakeTimers();
     const long = "开头必须保留 🙂\n" + "句子与代码 `value`。\n".repeat(300);
     await render([{ type: "thinking", text: long, live: true }], { autoExpand: true, turnLive: true });
     const panel = () => container.querySelector<HTMLElement>(".whitespace-pre-wrap")!;
@@ -577,7 +579,10 @@ describe("ProcessDisclosure thinking expansion", () => {
     const next = long + "新到达的思考内容 👨‍👩‍👧‍👦\n";
     await render([{ type: "thinking", text: next, live: true }], { autoExpand: true, turnLive: true });
     expect(panel().textContent).toBe(long);
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(32); });
+    expect(panel().textContent.length).toBeGreaterThan(long.length);
+    expect(panel().textContent.length).toBeLessThan(next.length);
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
     expect(panel().textContent).toBe(next);
 
     await render([{ type: "thinking", text: next }], { autoExpand: true, turnLive: true });

@@ -39,6 +39,8 @@ export interface SessionState {
    * indicator's elapsed timer so it survives the indicator's unmount/remount
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */
   turnStartedAt: number | null;
+  /** First-launch owner, retained across channel detachment and native adoption. */
+  pendingRunId?: string;
   activeModel?: string | null;
   /** The model id this app last SENT for the session — the request side.
    *  `activeModel` also takes what the engine reported RUNNING, and a gateway
@@ -221,6 +223,27 @@ export type SetFn<T extends BySessionSlice> = (fn: (s: T) => Partial<T>) => void
  * the run settles (done/error) or is interrupted — the map must not grow
  * monotonically over the app's lifetime. */
 export const runRouting = new Map<string, string>();
+
+/** A reusable new-chat key cannot keep owning an old launch after its tab
+ * closes or changes channel. Keep the run and its rows until native adoption. */
+interface LaunchRoutingState extends BySessionSlice {
+  streamingByKey: Record<string, true>; retryingByKey: Record<string, true>;
+}
+export function detachPendingLaunch(state: LaunchRoutingState, key: string): Partial<LaunchRoutingState> {
+  const session = state.bySession[key];
+  if (!session?.pendingRunId) return {};
+  const detachedKey = `launch:${session.pendingRunId}:${key}`;
+  const bySession = { ...state.bySession, [detachedKey]: session };
+  delete bySession[key];
+  for (const [runId, route] of runRouting) {
+    if (route === key) runRouting.set(runId, detachedKey);
+  }
+  migratePendingStream(key, detachedKey);
+  return { bySession,
+    streamingByKey: moveStreamingFlag(state.streamingByKey, key, detachedKey),
+    retryingByKey: moveRetryingFlag(state.retryingByKey, key, detachedKey),
+  };
+}
 
 export function rememberSettledRun(session: SessionState | undefined, runId: string): string[] {
   return [...(session?.settledRunIds ?? []).filter((id) => id !== runId), runId].slice(-32);

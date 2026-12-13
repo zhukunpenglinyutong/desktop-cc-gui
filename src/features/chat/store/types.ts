@@ -63,6 +63,7 @@ export interface ChatStore {
   codexServiceTier: OmpServiceTier;
   /** Per-engine model override ("" = CLI/provider default), persisted in app settings. */
   models: Record<string, string>;
+  workspaceModels: Record<string, Record<string, string>>;
   /** Per-engine default channel (settings `current`). New chats and sessions
    *  that never recorded one fall back to this; spawn injects env, never
    *  writes the CLI's own config file. */

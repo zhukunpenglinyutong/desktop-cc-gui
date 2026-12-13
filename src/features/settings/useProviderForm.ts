@@ -128,6 +128,7 @@ export function useProviderForm({
   );
   const [jsonError, setJsonError] = useState("");
   const [authError, setAuthError] = useState("");
+  const [tomlError, setTomlError] = useState("");
   const baseUrl = isCodex ? tomlBaseUrl(value.configToml) : value.baseUrl.trim();
   const apiKey = isCodex ? authJsonApiKey(value.authJson) : value.apiKey.trim();
   const connection = JSON.stringify([baseUrl, apiKey]);
@@ -141,7 +142,10 @@ export function useProviderForm({
   const currentFetch = fetch?.connection === connection ? fetch : undefined;
 
   const presets = PRESETS[engine] ?? [];
-  const patch = (p: Partial<ProviderFormValue>) => setValue((v) => ({ ...v, ...p }));
+  const patch = (p: Partial<ProviderFormValue>) => {
+    if (p.configToml !== undefined) setTomlError("");
+    setValue((v) => ({ ...v, ...p }));
+  };
 
   // ── claude JSON <-> field sync ────────────────────────────────────────────
 
@@ -317,7 +321,14 @@ export function useProviderForm({
   const setDefaultModel = (model: string) => {
     if (!isChatModelId(model)) return;
     if (isClaude) updateClaudeEnv("ANTHROPIC_MODEL", model);
-    else if (isCodex) patch({ configToml: setTomlModel(value.configToml, model) });
+    else if (isCodex) {
+      try {
+        patch({ configToml: setTomlModel(value.configToml, model) });
+      } catch (error) {
+        setTomlError(error instanceof Error ? error.message : String(error));
+        return;
+      }
+    }
     else patch({ model });
     setValue((v) => ({ ...v, models: normalizeModelIds([...(v.models ?? []), model]) }));
   };
@@ -387,6 +398,7 @@ export function useProviderForm({
     slots,
     setSlots,
     jsonError,
+    tomlError,
     authError,
     setAuthError,
     modelChoices: normalizeModelIds([...(initial?.models ?? []), ...(currentFetch?.models ?? [])]),
@@ -421,6 +433,7 @@ export interface ProviderForm {
   slots: Record<ClaudeModelSlot, string>;
   setSlots: Dispatch<SetStateAction<Record<ClaudeModelSlot, string>>>;
   jsonError: string;
+  tomlError: string;
   authError: string;
   setAuthError: Dispatch<SetStateAction<string>>;
   modelChoices: string[];

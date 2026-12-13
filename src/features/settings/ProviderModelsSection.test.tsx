@@ -8,6 +8,7 @@ import type { ProviderFormValue } from "./ProviderDialog";
 import { ProviderModelsSection } from "./ProviderFormSections";
 import { useCliConfig } from "./useCliConfig";
 import { useProviderForm } from "./useProviderForm";
+import { parse } from "smol-toml";
 import type { EngineId } from "./providers";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -63,6 +64,24 @@ function Harness({ engine, value, onSubmit }: {
     </>
   );
 }
+
+it("preserves invalid TOML and surfaces its parser error when assigning a default model", async () => {
+  function InvalidTomlProbe() {
+    const form = useProviderForm({ engine: "codex", initial: { ...initial, configToml: 'model = "a"\nmodel = "b"' }, onSubmit: () => {} });
+    return <>
+      <button onClick={() => form.setDefaultModel("new-model")}>Assign model</button>
+      <button onClick={() => form.patch({ configToml: 'model = "fixed"' })}>Fix TOML</button>
+      <span data-testid="toml-error">{form.tomlError}</span>
+      <pre>{form.value.configToml}</pre>
+    </>;
+  }
+  await act(async () => root.render(<InvalidTomlProbe />));
+  await clickButton("Assign model");
+  expect(container.querySelector("pre")?.textContent).toBe('model = "a"\nmodel = "b"');
+  expect(container.querySelector("[data-testid='toml-error']")?.textContent).not.toBe("");
+  await clickButton("Fix TOML");
+  expect(container.querySelector("[data-testid='toml-error']")?.textContent).toBe("");
+});
 
 async function clickButton(label: string) {
   const button = [...document.querySelectorAll("button")].find(
@@ -151,6 +170,7 @@ name = "relay"
       else expect(saved.model).toBe(model);
       if (engine === "codex") {
         expect(saved.configToml).toBe(configToml.replace("'old-default'", `"${model}"`));
+        expect(parse(saved.configToml)).toEqual({ ...parse(configToml), model });
       }
     },
   );

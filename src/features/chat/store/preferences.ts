@@ -3,12 +3,13 @@ import { errorText } from "@/lib/errors";
 import { writeStored } from "@/lib/storage";
 import {
   PERMISSION_PREF_KEY,
+  WORKSPACE_MODELS_KEY,
   sessionKey,
   type ActiveSession,
 } from "./persistence";
-import { EMPTY_SESSION, patchSession } from "./stream";
+import { EMPTY_SESSION, patchSession, detachPendingLaunch } from "./stream";
 import { isOfficialProvider, notifyCliConfigChanged, PSEUDO_LOCAL } from "@/features/settings/providers";
-import { sessionProvider, usesEngineDefaultProvider } from "./selection";
+import { isRemoteWorkspace, sessionProvider, usesEngineDefaultProvider } from "./selection";
 import { persistSettings } from "./settings-persist";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
@@ -52,13 +53,6 @@ export function createPreferenceActions(
   // model belonging to the previous channel without touching bound tabs.
   const applyDefaultProvider = async (engine: string, id: string, previousId = get().providers[engine]) => {
     const changed = canonicalProvider(previousId) !== canonicalProvider(id);
-    if (changed) {
-      await persistSettings((settings) => {
-        const defaultModels = { ...settings.defaultModels };
-        delete defaultModels[engine];
-        return { defaultModels };
-      });
-    }
     set((state) => {
       const providers = { ...state.providers, [engine]: id };
       if (!changed) return { providers };
@@ -66,6 +60,13 @@ export function createPreferenceActions(
       delete models[engine];
       return { providers, models };
     });
+    if (changed) {
+      await persistSettings((settings) => {
+        const defaultModels = { ...settings.defaultModels };
+        delete defaultModels[engine];
+        return { defaultModels };
+      });
+    }
   };
 
   return {
@@ -104,7 +105,7 @@ export function createPreferenceActions(
       const provider = active?.engine === engine ? sessionProvider(state, active) : undefined;
       if (active?.engine === engine) {
         stampActiveTab({
-          model: model || undefined,
+          model,
           ...(active.sessionId === null && model && provider ? { provider } : {}),
         });
       }
@@ -112,7 +113,13 @@ export function createPreferenceActions(
       // session must not rewrite the engine-wide default, or a second session
       // of the same CLI would silently switch models with it. Only a pending
       // "new chat" tab on the current default channel edits that default.
-      const remoteWorkspace = active && state.workspaces.some((ws) => ws.path === active.workspacePath && ws.meta?.wsl != null);
+      const remoteWorkspace = active && isRemoteWorkspace(state, active.workspacePath);
+      if (remoteWorkspace && active) {
+        const workspaceModels = { ...state.workspaceModels,
+          [active.workspacePath]: { ...state.workspaceModels?.[active.workspacePath], [engine]: model } };
+        writeStored(WORKSPACE_MODELS_KEY, JSON.stringify(workspaceModels));
+        set({ workspaceModels });
+      }
       if (persistDefault && !remoteWorkspace && (!active || (active.sessionId === null &&
           (active.engine !== engine || usesEngineDefaultProvider(state, engine, provider))))) {
         const models = { ...get().models };
@@ -148,7 +155,7 @@ export function createPreferenceActions(
               [key]: {
                 ...(bySession[key] ?? EMPTY_SESSION),
                 activeProvider: id,
-                ...(changed ? { activeModel: "", requestedModel: "" } : {}),
+                ...(changed ? { activeModel: "", requestedModel: "", reportedModel: null } : {}),
               },
             },
             sessions: sessions.map((meta) => meta.engine === engine && meta.sessionId === sessionId
@@ -157,8 +164,39 @@ export function createPreferenceActions(
           });
         } else {
           await ipc.setCurrentProvider(engine, id);
+          // Its session event may have won the race with the config write.
+          const adopted = active && get().openTabs.find((tab) => tab.engine === engine &&
+            tab.workspacePath === active.workspacePath && tab.sessionId &&
+            active.launchId !== undefined && tab.launchId === active.launchId);
+          if (adopted?.sessionId) {
+            await ipc.rememberSessionProvider(engine, adopted.sessionId, id, changed);
+            const key = sessionKey(engine, adopted.sessionId, adopted.workspacePath);
+            stampTab(adopted, { provider: undefined, ...(changed ? { model: undefined } : {}) }, {
+              bySession: { ...get().bySession, [key]: { ...(get().bySession[key] ?? EMPTY_SESSION),
+                activeProvider: id, ...(changed ? { activeModel: "", requestedModel: "", reportedModel: null } : {}) } },
+              sessions: get().sessions.map((meta) => meta.engine === engine && meta.sessionId === adopted.sessionId
+                ? { ...meta, provider: id, ...(changed ? { model: "" } : {}) } : meta),
+            });
+          } else if (active && get().openTabs.some((tab) => tab.engine === engine &&
+              tab.workspacePath === active.workspacePath && tab.sessionId === null && tab.launchId === active.launchId)) {
+            const key = sessionKey(engine, null, active.workspacePath);
+            // A first launch still owns its old channel, rows and events.
+            // Detach that run before giving the pending tab a new selection.
+            if (changed) set((s) => {
+              const detached = detachPendingLaunch(s, key);
+              const bySession = { ...(detached.bySession ?? s.bySession) };
+              bySession[key] = { ...EMPTY_SESSION, requestedModel: "", activeModel: "" };
+              return { ...detached, bySession };
+            });
+            stampTab(active, { provider: id, ...(changed ? { model: "", launchId: undefined } : {}) });
+          }
+          if (changed && active && isRemoteWorkspace(get(), active.workspacePath)) {
+            const workspaceModels = { ...get().workspaceModels,
+              [active.workspacePath]: { ...get().workspaceModels?.[active.workspacePath], [engine]: "" } };
+            writeStored(WORKSPACE_MODELS_KEY, JSON.stringify(workspaceModels));
+            set({ workspaceModels });
+          }
           await applyDefaultProvider(engine, id);
-          if (active) stampTab(active, { provider: id, ...(changed ? { model: "" } : {}) });
           notifyCliConfigChanged();
         }
         set({ actionError: null });

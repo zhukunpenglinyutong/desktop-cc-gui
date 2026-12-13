@@ -1584,7 +1584,7 @@ describe("session://selection-changed emissions", () => {
     }
   });
 
-  it("publishes the model the loaded history reveals", async () => {
+  it("keeps a history-only reported model out of the request selection", async () => {
     useChatStore.setState({
       activeEngine: "omp",
       sessions: [
@@ -1614,11 +1614,9 @@ describe("session://selection-changed emissions", () => {
     try {
       await useChatStore.getState().selectSession("omp", "s-old", WS);
 
-      expect(changed.seen).toEqual([
-        { engine: "omp", sessionId: "s-old", provider: null, model: "glm-5" },
-      ]);
+      expect(changed.seen).toEqual([]);
       expect(retained()).toEqual([
-        { engine: "omp", sessionId: "s-old", provider: null, model: "glm-5" },
+        { engine: "omp", sessionId: "s-old", provider: null, model: "kimi-k3" },
       ]);
     } finally {
       changed.dispose();
