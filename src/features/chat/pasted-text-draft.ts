@@ -21,6 +21,7 @@ export async function savePastedTextForDraft(
 
   applyWhenReady(() => useChatStore.setState((state) => {
     const key = resolveAttachmentKey(state.composerAttachmentMoves, sessionKey, since);
+    if (key === null) return state;
     const draft = state.drafts[key] ?? "";
     const start = draft.indexOf(pending);
     if (start < 0) return state;

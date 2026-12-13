@@ -75,10 +75,10 @@ export function findPlanMessage(
 }
 
 /** Locate the streaming draft row for a plan (revision 0, status draft). */
-function findDraftMessage(messages: Message[], planId: string): number {
+function findDraftMessage(messages: Message[], planId: string, runId: PlanReview["runId"]): number {
   return messages.findIndex(
     (m) =>
-      m.planReview?.planId === planId && m.planReview.status === "draft",
+      m.planReview?.planId === planId && m.planReview.status === "draft" && m.planReview.runId === runId,
   );
 }
 
@@ -99,8 +99,9 @@ function supersedeOlderRevisions(
 ): Message[] {
   return messages.map((m) => {
     const cur = m.planReview;
-    if (!cur || cur.planId !== planId || cur.revision === revision) return m;
-    if (!isPlanActionable(cur.status) && cur.status !== "draft") return m;
+    if (!cur || cur.planId !== planId || cur.revision >= revision) return m;
+    // Drafts have no revision yet. Only their own run can upgrade them.
+    if (!isPlanActionable(cur.status)) return m;
     return {
       ...m,
       planReview: {
@@ -130,7 +131,7 @@ export function applyPlanDraft(
   messages: Message[],
   input: PlanDraftInput,
 ): Message[] | null {
-  const idx = findDraftMessage(messages, input.planId);
+  const idx = findDraftMessage(messages, input.planId, input.runId);
   if (idx >= 0) {
     const cur = messages[idx].planReview!;
     const content = input.replace ? input.text : cur.content + input.text;
@@ -185,6 +186,11 @@ export function applyPlanReview(
   messages: Message[],
   record: PlanReview,
 ): Message[] | null {
+  // A delayed snapshot or live replay can precede a newer row already on
+  // screen. Keep its terminal history, but never reopen an obsolete decision.
+  if (isPlanActionable(record.status) && messages.some(({ planReview }) =>
+    planReview?.planId === record.planId && planReview.revision > record.revision,
+  )) return null;
   const same = findPlanMessage(messages, record.planId, record.revision);
   if (same >= 0) {
     const cur = messages[same].planReview!;
@@ -199,7 +205,7 @@ export function applyPlanReview(
     next[same] = { ...next[same], text: planRowText(record), planReview: record };
     return next;
   }
-  const draft = findDraftMessage(messages, record.planId);
+  const draft = findDraftMessage(messages, record.planId, record.runId);
   const base = supersedeOlderRevisions(
     messages,
     record.planId,

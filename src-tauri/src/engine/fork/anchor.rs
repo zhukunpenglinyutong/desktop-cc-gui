@@ -242,7 +242,7 @@ pub(super) fn fork_keep_count(
 /// user 记录的行号"会切进某一轮中间，留下没有结束标记的残轮。
 ///
 /// 做法分两步，两步都只认**一份**判据：
-/// 1. 锚点那条 user 消息落在**第几行**——来自 `user_row_lines("codex", …)`，与
+/// 1. 锚点那条 user 消息或它最后一条导入的后台通知落在**第几行**——来自 `codex_fork_lines`，与
 ///    `parse_session_file` 走同一条提取器 + `normalize_extracted_row` 流水线。
 ///    ⚠️ 不能改用 `codex_line_is_visible_user` 直接数原始行：它只判"有没有文本或
 ///    图片"，不经过规范化，于是 `# AGENTS.md instructions` / `<environment_context>` /
@@ -265,7 +265,7 @@ pub(super) fn fork_keep_count_codex(
 
     let file = std::fs::File::open(path).ok()?;
     let user_lines =
-        crate::history::user_row_lines("codex", std::io::BufReader::new(file), accepted_frames);
+        crate::history::codex_fork_lines(std::io::BufReader::new(file), accepted_frames);
     // 锚点那条消息的源行号。哨兵 `usize::MAX` 只有在锚点序号超出可见 user 条数时才
     // 会被取到，而 `anchor_turn` 的序号一定落在范围内，所以这里不会拿到它。
     let anchor_line = *user_lines.get(anchor_user_ordinal)?;
@@ -393,6 +393,22 @@ mod codex_cut_tests {
         assert_eq!(
             branch_messages(&lines, "Q2"),
             ["user:Q1", "assistant:A1", "user:Q2", "assistant:A2"]
+        );
+    }
+
+    #[test]
+    fn codex_import_fork_includes_background_followup_before_next_prompt() {
+        let first = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"external-import-turn-1"}}"#;
+        let followup = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"external-import-turn-2"}}"#;
+        let notice = msg("user", "input_text", "<task-notification><task-id>bg1</task-id><status>completed</status><summary>done</summary></task-notification>");
+        let lines = [
+            META, first, &msg("user", "input_text", "Q1"), &msg("assistant", "output_text", "waiting"), DONE,
+            followup, &notice, &msg("assistant", "output_text", "finished"), DONE,
+            START, &msg("user", "input_text", "Q2"), DONE,
+        ];
+        assert_eq!(
+            branch_messages(&lines, "Q1"),
+            ["user:Q1", "assistant:waiting", "tool:task_notification", "assistant:finished"]
         );
     }
 

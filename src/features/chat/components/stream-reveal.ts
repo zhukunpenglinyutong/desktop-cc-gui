@@ -30,12 +30,13 @@ const browserClock: RevealClock = {
   clearTimeout: id => clearTimeout(id),
 };
 
-/** Upper bound on how long received text may stay hidden. Every burst is
- *  drained by this deadline, so the display never lags more than this. */
+/** Every appended prefix is due on the first frame at or after this age. */
 export const REVEAL_MAX_LAG_MS = 240;
-/** Shortest spread for one burst: below this the drain reads as a jump, not
- *  as flowing text (the old fixed 80ms drain is the floor, not the rule). */
-const MIN_LAG_MS = 80;
+/** Sparse provider bursts need room to animate between arrivals. A continuous
+ * stream already supplies that motion. Keep at least one 60Hz frame of
+ * interpolation even when packets arrive faster than that. */
+const BURST_MS = 80;
+const FAST_SPREAD_MIN_MS = 20;
 /** A backlog this large is a wholesale dump (tab restore, session switch,
  *  first paint of a long snapshot), not a stream: show it at once instead of
  *  animating for seconds. */
@@ -49,11 +50,11 @@ const STALL_MS = 100;
  *  Only the head can diverge during markdown re-parsing (a construct at the
  *  start of the text completing), so a generous head threshold is enough. */
 function isReplacement(previous: string, next: string): boolean {
-  if (!previous || !next) return false;
-  const limit = Math.min(previous.length, next.length);
-  let common = 0;
-  while (common < limit && previous[common] === next[common]) common += 1;
-  return common < Math.min(24, limit * 0.5);
+  // A longer common prefix cannot change the decision. In particular, don't
+  // scan the entire conversation on each one-character append.
+  const threshold = Math.min(24, Math.min(previous.length, next.length) / 2);
+  for (let i = 0; i < threshold; i++) if (previous[i] !== next[i]) return true;
+  return false;
 }
 
 export class StreamReveal {
@@ -63,16 +64,19 @@ export class StreamReveal {
   private visible: number;
   /** Trailing characters already rendered but not published yet. */
   private holdback = 0;
-  /** Wall-clock time by which the current holdback must be fully revealed. */
-  private deadline = 0;
+  private drainRate = 0;
+  private minRate = 0;
+  private lastProgress = 0;
   /** Measured arrival: cadence (ms between text changes) and rate (characters
    *  per ms). A burst is spread over the cadence that produced it, so the
    *  drain finishes as the next burst lands instead of leaving the text
    *  frozen in between; a rate-matching drain keeps a long fast stream from
    *  accumulating unbounded lag. */
-  private cadence = 80;
+  private cadence = BURST_MS;
   private rate = 0;
-  private lastArrival: number | undefined;
+  private sustainedRate = 0;
+  private sampleStart: number | undefined;
+  private sampleSize = 0;
   private frame: number | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private lastTick = 0;
@@ -100,7 +104,9 @@ export class StreamReveal {
   }
   update(text: string, animate: boolean) {
     if (text === this.text) {
-      if (!animate) {
+      // An empty mount is a real initial snapshot. Only existing history
+      // bypasses animation, not the first batch that arrives afterwards.
+      if (!animate || this.visible === Infinity) {
         this.finish();
         return;
       }
@@ -123,34 +129,48 @@ export class StreamReveal {
     // what needs revealing — not the whole snapshot — so track the cursor
     // relative to the end and let a reshape move it with the text.
     const gained = text.length - previous.length;
-    this.holdback = Math.max(0, this.holdback + gained);
+    // Elapsed time belongs to the old backlog, never to a just-arrived batch.
+    this.advance(now);
+    this.holdback += gained;
     if (this.holdback > MAX_HOLDBACK) {
       this.finish();
       return;
     }
-    if (gained > 0 && this.lastArrival !== undefined) {
-      const gap = now - this.lastArrival;
-      // Sub-frame gaps are part of one provider batch, not a cadence.
-      if (gap >= 16) {
-        this.cadence = this.cadence * 0.5 + Math.min(gap, 220) * 0.5;
-        this.rate = this.rate > 0 ? this.rate * 0.5 + (gained / gap) * 0.5 : gained / gap;
-      }
+    const gap = now - (this.sampleStart ?? now);
+    // Combine sub-frame appends into one sample. Resetting the timestamp
+    // on each append would leave a 120Hz stream without a rate estimate.
+    if (this.sampleStart === undefined) this.sampleStart = now;
+    else if (gained > 0) this.sampleSize += gained;
+    if (gap >= 16 && this.sampleSize > 0) {
+      const measured = this.sampleSize / gap;
+      this.cadence = (this.cadence + Math.min(gap, 220)) / 2;
+      // Neither a spike nor the tiny packet immediately after it should
+      // drain a large burst in one frame. Keep the limit for the whole
+      // sample, including any additional appends less than 16ms later.
+      this.sustainedRate = gap < BURST_MS ? Math.min(this.rate, measured) : 0;
+      this.rate = this.rate > 0 ? (this.rate + measured) / 2 : measured;
+      this.sampleStart = now;
+      this.sampleSize = 0;
     }
-    this.lastArrival = now;
-    // Text may only be pulled back by text that actually disappeared.
-    if (this.text.length < this.visible) this.publish(this.text.length);
-    if (this.holdback <= 0) {
-      this.cancel();
+    if (this.holdback < 0.5) {
+      this.finish();
       return;
     }
-    // Never drain faster than the arrival cadence (that would empty the queue
-    // and stall between bursts) nor faster than the measured rate can feed
-    // (that would burn the whole burst in one frame); both are bounded by
-    // MAX_LAG so the display never lags more than that.
-    const spread = this.rate > 0
-      ? Math.max(this.cadence * 1.1, this.holdback / this.rate)
-      : REVEAL_MAX_LAG_MS;
-    this.deadline = now + Math.min(REVEAL_MAX_LAG_MS, Math.max(MIN_LAG_MS, spread));
+    // Each arrival with H units pending needs at least H / MAX_LAG units/ms
+    // until that prefix is visible. Keep the strongest such lower bound
+    // until the queue empties. A later tiny append can change the preferred
+    // pace but can never postpone an older prefix. No per-burst queue.
+    this.minRate = Math.max(this.minRate, this.holdback / REVEAL_MAX_LAG_MS);
+    // At a sustained high cadence, matching the input rate exactly preserves
+    // the initial backlog indefinitely. Leave a little headroom for the next
+    // frame. A pause or a slow provider keeps the longer burst pacing.
+    let spread = REVEAL_MAX_LAG_MS;
+    if (this.sustainedRate > 0 && this.cadence < BURST_MS) {
+      spread = Math.max(FAST_SPREAD_MIN_MS, this.cadence * 0.8, this.holdback / (2 * this.sustainedRate));
+    } else if (this.rate > 0) {
+      spread = Math.max(BURST_MS, this.cadence * 1.1, this.holdback / this.rate);
+    }
+    this.drainRate = Math.max(this.minRate, this.holdback / spread);
     this.run(now);
   }
   /** Start (or keep) the single drain loop plus its stalled-frame watchdog.
@@ -174,31 +194,30 @@ export class StreamReveal {
       this.timer = this.clock.timeout(watchdog, STALL_MS);
     }
   }
-  /** Drain at the rate that clears the holdback exactly at `deadline`. The
-   *  release is fractional, so a small burst still lands one character at a
-   *  time over its whole cadence instead of emptying the queue in one frame. */
+  /** Updates can advance the estimate, but only a frame resets the watchdog. */
+  private advance(now: number) {
+    this.holdback = Math.max(0, this.holdback - this.drainRate * (now - this.lastProgress));
+    this.lastProgress = now;
+    if (this.holdback === 0) this.minRate = 0;
+  }
   private tick() {
     this.frame = undefined;
-    const now = this.clock.now();
-    const remaining = this.deadline - now;
-    if (this.holdback <= 0.5 || remaining <= 0) {
-      this.holdback = 0;
-      this.publish(this.text.length);
-      this.cancel();
+    this.lastTick = this.clock.now();
+    this.advance(this.lastTick);
+    if (this.holdback < 0.5) {
+      this.finish();
       return;
     }
-    const dt = Math.max(0, Math.min(now - this.lastTick, remaining));
-    this.lastTick = now;
-    this.holdback = Math.max(0, this.holdback - (this.holdback * dt) / remaining);
+    this.frame = this.clock.frame(() => this.tick());
     // Never step backwards inside the loop; only shrinking text may do that
     // (handled by update()).
     const target = this.text.length - Math.round(this.holdback);
     if (target > this.visible) this.publish(target);
-    this.frame = this.clock.frame(() => this.tick());
   }
   finish() {
     this.cancel();
     this.holdback = 0;
+    this.minRate = 0;
     this.publish(this.text.length);
   }
   cancel() {
@@ -211,56 +230,15 @@ export class StreamReveal {
 
 const segmenter = typeof Intl.Segmenter === "function"
   ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
-/** Never show half an emoji, combining sequence, or surrogate pair. */
-export function visiblePrefix(text: string, count: number) {
-  return createVisibleTextReader(text).prefix(count);
-}
-
-/** Window follows the revealed cursor, not the received tail, so a large
- * thinking chunk cannot hide all content while the cursor catches up. */
-export function visibleWindow(text: string, count: number, limit: number) {
-  return createVisibleTextReader(text).window(count, limit);
-}
-
-/** Same contract as `visibleWindow`, but the window starts on a LINE boundary.
- * Pre-wrapped thinking text re-wraps when its first character changes, so a
- * character cut makes the whole paragraph shift; dropping whole rows keeps
- * the block's line count stable while the cursor drains a burst. */
-export function visibleLineWindow(text: string, count: number, limit: number) {
-  return createVisibleTextReader(text).lineWindow(count, limit);
-}
-
-/** One segmentation handle per text snapshot, shared by all reveal frames.
- * In particular, long thinking text must not recreate both full-text and
- * prefix segmentation handles on every frame. Boundaries still use the
- * platform grapheme algorithm, including joined emoji and combining marks. */
-export function createVisibleTextReader(text: string) {
+/** Share one lazy segmentation handle across frames for this snapshot.
+ * Both Markdown runs and thinking show the full revealed prefix. */
+export function createVisiblePrefixReader(text: string) {
   let segments: ReturnType<Intl.Segmenter["segment"]> | undefined;
-  const boundary = (count: number) => {
-    if (count >= text.length) return text.length;
-    if (count <= 0) return 0;
+  return (count: number) => {
+    if (count >= text.length) return text;
+    if (count <= 0) return "";
     segments ??= segmenter?.segment(text);
-    return segments?.containing?.(count)?.index ?? text.length;
-  };
-  return {
-    prefix: (count: number) => text.slice(0, boundary(count)),
-    window(count: number, limit: number) {
-      const end = boundary(count);
-      if (end <= limit) return text.slice(0, end);
-      const start = boundary(end - limit);
-      // Without grapheme support, show complete text rather than split emoji.
-      return text.slice(start > end - limit ? 0 : start, end);
-    },
-    lineWindow(count: number, limit: number): { text: string; truncated: boolean } {
-      const end = boundary(count);
-      if (end <= limit) return { text: text.slice(0, end), truncated: false };
-      const cut = end - limit;
-      const newline = text.indexOf("\n", cut);
-      // No line boundary inside the window (one enormous line) or the only
-      // newline after the cut is past the revealed cursor: fall back to a
-      // grapheme-safe character cut — there is no row to drop as a whole.
-      const start = newline === -1 || newline >= end ? boundary(cut) : newline + 1;
-      return { text: text.slice(start, end), truncated: true };
-    },
+    // Without grapheme support, show all text rather than split a cluster.
+    return text.slice(0, segments?.containing?.(count)?.index ?? text.length);
   };
 }

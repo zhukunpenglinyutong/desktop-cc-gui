@@ -6,7 +6,7 @@ import i18n from "@/lib/i18n";
 import { ipc } from "@/lib/ipc";
 import { sessionKey, useChatStore, type ActiveSession } from "@/features/chat/store";
 import { useComposerActions } from "@/features/chat/components/use-composer-actions";
-import { NO_ATTACHMENT_MOVES, moveComposerState } from "@/features/chat/store/attachments";
+import { NO_ATTACHMENT_MOVES, dropComposerState, moveComposerState } from "@/features/chat/store/attachments";
 import { canAttachPastedText } from "@/features/chat/store/permissions";
 import { EMPTY_SESSION } from "@/features/chat/store/stream";
 import { Composer, type ComposerInputHandle } from "./ai-chat-composer";
@@ -191,6 +191,25 @@ it("keeps pasted content when a draft gets its native ID while saving", async ()
   expect(useChatStore.getState().drafts[key]).toBeUndefined();
   expect(extractText(editable)).toBe(mention + " ");
   expect(undoButton()).toBeDefined();
+});
+
+it("discards a pending paste when its session is removed and its draft key is reused", async () => {
+  const writing = Promise.withResolvers<string>();
+  vi.mocked(ipc.savePastedText).mockReturnValueOnce(writing.promise);
+  await render();
+  await paste(original);
+  const pending = useChatStore.getState().drafts[key];
+  await act(async () => useChatStore.setState((s) => ({
+    ...dropComposerState(s, [key]),
+    drafts: { [key]: pending },
+  })));
+  const drafts = useChatStore.getState().drafts;
+  const attachments = useChatStore.getState().composerAttachments;
+  await act(async () => writing.resolve(path));
+
+  expect(useChatStore.getState().drafts).toBe(drafts);
+  expect(useChatStore.getState().composerAttachments).toBe(attachments);
+  expect(useChatStore.getState().drafts).not.toHaveProperty("null");
 });
 
 it("keeps two pastes in clipboard order when the saves finish out of order", async () => {

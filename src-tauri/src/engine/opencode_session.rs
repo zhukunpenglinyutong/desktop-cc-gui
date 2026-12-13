@@ -204,21 +204,44 @@ async fn turn_inner(
             },
             _ = kill_poll.tick() => {
                 if killed.load(Ordering::SeqCst) {
-                    let path = match server.api {
-                        ApiFlavor::V1 => format!("/session/{session_id}/abort"),
-                        ApiFlavor::V2 => format!("/api/session/{session_id}/interrupt"),
-                    };
-                    let _ = server.post(
-                        &path,
-                        &directory,
-                        None,
-                    )
-                    .await;
+                    let _ = interrupt_session(&server, &directory, &session_id).await;
                     return Ok(());
                 }
             }
         }
     }
+}
+
+async fn interrupt_session(
+    server: &ServerHandle,
+    directory: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let path = match server.api {
+        ApiFlavor::V1 => format!("/session/{session_id}/abort"),
+        ApiFlavor::V2 => format!("/api/session/{session_id}/interrupt"),
+    };
+    server.post(&path, directory, None).await
+}
+
+/// No interactive card exists to retry an automatic reply. Do not replay an
+/// ambiguous approval. Abort the waiting execution and settle locally even
+/// when the server also rejects the interrupt.
+async fn fail_waiting_request(
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut TurnView,
+    server: &ServerHandle,
+    directory: &str,
+    mut error: String,
+) {
+    if let Some(id) = &state.native_session_id {
+        if let Err(interrupt) = interrupt_session(server, directory, id).await {
+            error = format!("{error}; {interrupt}");
+        }
+    }
+    view.turn_ended = true;
+    core.dispatch_event(state, EngineEvent::Error(error));
 }
 
 /// OpenCode 2.x event projection. The v2 stream is typed per part
@@ -231,11 +254,9 @@ async fn handle_v2_event(
     value: &Value,
     server: &ServerHandle,
     directory: &str,
-    permission_reply: &str,
 ) {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     let data = value.get("data").cloned().unwrap_or(Value::Null);
-    let session_id = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
     match kind {
         "session.text.delta" => {
             if let Some(delta) = data.get("delta").and_then(Value::as_str) {
@@ -356,37 +377,10 @@ async fn handle_v2_event(
             view.turn_ended = true;
             core.dispatch_event(state, EngineEvent::Error(message));
         }
-        "permission.asked" => {
-            if let Some(request_id) = data.get("id").and_then(Value::as_str) {
-                let path = format!("/api/session/{session_id}/permission/{request_id}/reply");
-                if let Err(error) = server
-                    .post(
-                        &path,
-                        directory,
-                        Some(json!({ "decision": permission_reply })),
-                    )
-                    .await
-                {
-                    core.dispatch_event(state, EngineEvent::Warn(error));
-                }
-            }
-        }
         "form.created" => {
             if let Some(form) = data.get("form") {
                 if let Err(error) = park_form(core, state, form, server, directory).await {
-                    // There is no card to retry. Interrupt the waiting execution
-                    // and settle the local turn even if the server is unreachable.
-                    let mut message = error;
-                    if let Some(id) = &state.native_session_id {
-                        if let Err(interrupt) = server
-                            .post(&format!("/api/session/{id}/interrupt"), directory, None)
-                            .await
-                        {
-                            message = format!("{message}; {interrupt}");
-                        }
-                    }
-                    view.turn_ended = true;
-                    core.dispatch_event(state, EngineEvent::Error(message));
+                    fail_waiting_request(core, state, view, server, directory, error).await;
                 }
             }
         }
@@ -753,26 +747,35 @@ fn spawn_event_stream(
                 return;
             }
         };
-        let response = request.send().await;
+        let response = tokio::select! {
+            _ = tx.closed() => return,
+            response = request.send() => response,
+        };
         let Ok(response) = response else {
             let _ = ready_tx.send(false);
             return;
         };
         let _ = ready_tx.send(response.status().is_success());
-        let mut buffer = String::new();
+        let mut buffer = Vec::new();
         let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let Ok(chunk) = chunk else { break };
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-            // SSE frames are blank-line separated; only `data:` lines matter.
-            while let Some((at, width)) = next_sse_delimiter(&buffer) {
-                let frame = buffer[..at].to_string();
-                buffer.drain(..at + width);
-                for line in frame.lines() {
-                    let Some(data) = line.strip_prefix("data:") else {
+        loop {
+            let chunk = tokio::select! {
+                _ = tx.closed() => return,
+                chunk = stream.next() => chunk,
+            };
+            let Some(Ok(chunk)) = chunk else { break };
+            // HTTP chunks can split a UTF-8 scalar or the blank line itself.
+            // Inspect only the new bytes and decode complete SSE frames.
+            for part in chunk.split_inclusive(|b| *b == b'\n') {
+                buffer.extend_from_slice(part);
+                if !sse_frame_complete(&buffer) {
+                    continue;
+                }
+                for line in buffer.split(|b| *b == b'\n') {
+                    let Some(data) = line.strip_prefix(b"data:") else {
                         continue;
                     };
-                    let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
+                    let Ok(value) = serde_json::from_slice::<Value>(data) else {
                         continue;
                     };
                     // Only this turn's session: the global stream mixes every
@@ -783,22 +786,15 @@ fn spawn_event_stream(
                         return;
                     }
                 }
+                buffer.clear();
             }
         }
     });
     (rx, ready_rx)
 }
 
-/// v1 uses `\n\n`, v2 generally sends `\r\n\r\n`; accept both.
-fn next_sse_delimiter(buffer: &str) -> Option<(usize, usize)> {
-    let crlf = buffer.find("\r\n\r\n").map(|at| (at, 4));
-    let lf = buffer.find("\n\n").map(|at| (at, 2));
-    match (crlf, lf) {
-        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+fn sse_frame_complete(buffer: &[u8]) -> bool {
+    buffer.ends_with(b"\n\n") || buffer.ends_with(b"\r\n\r\n")
 }
 
 fn event_session_id(value: &Value) -> Option<&str> {
@@ -819,6 +815,32 @@ fn permission_reply(api: ApiFlavor, permission: Option<&str>) -> &'static str {
     }
 }
 
+async fn reply_to_permission(
+    server: &ServerHandle,
+    directory: &str,
+    value: &Value,
+    reply: &str,
+) -> Result<(), String> {
+    let (field, body) = match server.api {
+        ApiFlavor::V1 => ("properties", json!({ "reply": reply })),
+        ApiFlavor::V2 => ("data", json!({ "decision": reply })),
+    };
+    let request_id = value[field]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "Missing permission request ID".to_string())?;
+    let path = match server.api {
+        ApiFlavor::V1 => format!("/permission/{request_id}/reply"),
+        ApiFlavor::V2 => {
+            let session_id = value[field]["sessionID"]
+                .as_str()
+                .ok_or_else(|| "Missing permission session ID".to_string())?;
+            format!("/api/session/{session_id}/permission/{request_id}/reply")
+        }
+    };
+    server.post(&path, directory, Some(body)).await
+}
+
 /// One server event for this session, projected to engine events.
 async fn handle_server_event(
     core: &TurnCore,
@@ -829,20 +851,19 @@ async fn handle_server_event(
     directory: &str,
     permission_reply: &str,
 ) {
-    if server.api == ApiFlavor::V2 {
-        handle_v2_event(
-            core,
-            state,
-            view,
-            value,
-            server,
-            directory,
-            permission_reply,
-        )
-        .await;
+    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind == "permission.asked" {
+        let result = reply_to_permission(server, directory, value, permission_reply).await;
+        if let Err(error) = result {
+            let error = format!("CCGUI_OPENCODE_PERMISSION_REPLY_FAILED: {error}");
+            fail_waiting_request(core, state, view, server, directory, error).await;
+        }
         return;
     }
-    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    if server.api == ApiFlavor::V2 {
+        handle_v2_event(core, state, view, value, server, directory).await;
+        return;
+    }
     let properties = value.get("properties").cloned().unwrap_or(Value::Null);
     match kind {
         "message.part.updated" => {
@@ -963,21 +984,6 @@ async fn handle_server_event(
                 .map(str::to_string)
             {
                 core.dispatch_event(state, EngineEvent::QuestionSettled { request_id });
-            }
-        }
-        "permission.asked" => {
-            // The attached client has no approval UI; the old one-shot run
-            // ran under the CLI's own config (allow by default). Auto-allow
-            // instead of parking the turn: "always" under bypass (the
-            // server remembers it for the session), "once" otherwise.
-            if let Some(request_id) = properties.get("id").and_then(Value::as_str) {
-                let _ = server
-                    .post(
-                        &format!("/permission/{request_id}/reply"),
-                        directory,
-                        Some(json!({ "reply": permission_reply })),
-                    )
-                    .await;
             }
         }
         _ => {}
@@ -1317,6 +1323,9 @@ fn extract_error_message(value: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
 }
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1762,13 +1771,13 @@ mod tests {
 
     #[test]
     fn sse_delimiters_accept_lf_and_crlf() {
-        assert_eq!(next_sse_delimiter("a\n\nb"), Some((1, 2)));
-        assert_eq!(next_sse_delimiter("data: x\r\n\r\n"), Some((7, 4)));
-        assert_eq!(next_sse_delimiter("partial"), None);
+        assert!(sse_frame_complete(b"a\n\n"));
+        assert!(sse_frame_complete(b"data: x\r\n\r\n"));
+        assert!(!sse_frame_complete(b"data: partial\r\n\r"));
     }
 
     #[tokio::test]
-    async fn hidden_only_form_cancels_the_nested_session_and_surfaces_failure() {
+    async fn form_and_permission_reply_failures_interrupt_the_session_and_settle() {
         use crate::event_sink::{Emit, EventSink};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -1784,48 +1793,71 @@ mod tests {
             db: None,
             followup: None,
         };
-        let event = json!({"type":"form.created","data":{"form":{
+        let form = json!({"type":"form.created","data":{"form":{
             "id":"frm_1","sessionID":"ses_1","fields":[{"key":"a","type":"string","hidden":true}]
         }}});
-        for fail in [false, true] {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                .await
+        let permission =
+            json!({"type":"permission.asked","data":{"id":"req_1","sessionID":"ses_1"}});
+        let permission_v1 =
+            json!({"type":"permission.asked","properties":{"id":"req_1","sessionID":"ses_1"}});
+        for (event, api, route) in [
+            (&form, "v2", "DELETE /api/session/ses_1/form/frm_1 HTTP/1.1"),
+            (
+                &permission,
+                "v2",
+                "POST /api/session/ses_1/permission/req_1/reply HTTP/1.1",
+            ),
+            (
+                &permission_v1,
+                "v1",
+                "POST /permission/req_1/reply?directory= HTTP/1.1",
+            ),
+        ] {
+            for fail in [false, true] {
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .unwrap();
+                let handle = ServerHandle::from_json(&json!({
+                    "origin":format!("http://{}",listener.local_addr().unwrap()),"api":api
+                }))
                 .unwrap();
-            let handle = ServerHandle::from_json(&json!({
-                "origin":format!("http://{}",listener.local_addr().unwrap()),"api":"v2"
-            }))
-            .unwrap();
-            let responses = tokio::spawn(async move {
-                let mut paths = Vec::new();
-                for index in 0..if fail { 2 } else { 1 } {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    let mut line = String::new();
-                    BufReader::new(&mut socket)
-                        .read_line(&mut line)
-                        .await
-                        .unwrap();
-                    paths.push(line.trim().to_string());
-                    let status = if fail && index == 0 {
-                        "500 Error"
+                let responses = tokio::spawn(async move {
+                    let mut paths = Vec::new();
+                    for index in 0..if fail { 2 } else { 1 } {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let mut line = String::new();
+                        BufReader::new(&mut socket)
+                            .read_line(&mut line)
+                            .await
+                            .unwrap();
+                        paths.push(line.trim().to_string());
+                        let status = if fail && index == 0 {
+                            "500 Error"
+                        } else {
+                            "204 No Content"
+                        };
+                        socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                    }
+                    paths
+                });
+                let mut state = TurnState::new(Some("ses_1".into()));
+                let mut view = TurnView::default();
+                handle_server_event(&core, &mut state, &mut view, event, &handle, "", "once").await;
+                assert_eq!(state.saw_error, fail, "{route}");
+                assert_eq!(view.turn_ended, fail, "{route}");
+                let paths = tokio::time::timeout(Duration::from_secs(3), responses)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(paths[0], route);
+                if fail {
+                    let interrupt = if api == "v2" {
+                        "POST /api/session/ses_1/interrupt HTTP/1.1"
                     } else {
-                        "204 No Content"
+                        "POST /session/ses_1/abort?directory= HTTP/1.1"
                     };
-                    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                    assert_eq!(paths[1], interrupt);
                 }
-                paths
-            });
-            let mut state = TurnState::new(Some("ses_1".into()));
-            let mut view = TurnView::default();
-            handle_server_event(&core, &mut state, &mut view, &event, &handle, "", "once").await;
-            let paths = tokio::time::timeout(Duration::from_secs(3), responses)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(paths[0], "DELETE /api/session/ses_1/form/frm_1 HTTP/1.1");
-            assert_eq!(state.saw_error, fail);
-            assert_eq!(view.turn_ended, fail);
-            if fail {
-                assert_eq!(paths[1], "POST /api/session/ses_1/interrupt HTTP/1.1");
             }
         }
     }

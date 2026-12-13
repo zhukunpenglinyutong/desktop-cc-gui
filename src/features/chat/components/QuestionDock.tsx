@@ -1,10 +1,9 @@
-import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { pendingInteractions } from "../pending-interactions";
 import { useChatStore } from "../store";
 import { centerColumnClass } from "../chat-column";
 import { useScopedSessionKey } from "../split/session-scope";
 import { QuestionCard } from "./QuestionCard";
-import { memoizeMessageHistory } from "./memoize-message-history";
 
 /**
  * The active session's pending AskUserQuestion, or null. The dock takes over
@@ -13,25 +12,10 @@ import { memoizeMessageHistory } from "./memoize-message-history";
  */
 function usePendingQuestionQueue() {
   const key = useScopedSessionKey();
-  const pendingQuestion = useMemo(() => memoizeMessageHistory((messages) => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i];
-      if (m.role !== "question" || m.question?.status !== "pending") continue;
-      let message = m;
-      let count = m.question.permission ? 1 : 0;
-      for (let j = i - 1; j >= 0; j--) {
-        const candidate = messages[j];
-        if (candidate.question?.permission && candidate.question.status === "pending" &&
-          candidate.question.runId === m.question.runId) {
-          message = candidate;
-          count++;
-        }
-      }
-      return { message, count };
-    }
-    return null;
-  }), []);
-  return useChatStore((s) => key ? pendingQuestion(s.bySession[key]?.messages) : null);
+  return useChatStore((s) => {
+    const messages = key && s.bySession[key]?.messages;
+    return messages ? pendingInteractions(messages).question : null;
+  });
 }
 
 export function usePendingQuestion() {

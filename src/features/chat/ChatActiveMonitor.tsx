@@ -33,7 +33,10 @@ export function ChatActiveMonitor({
     pendingPlanReviewsByKey: s.pendingPlanReviewsByKey,
     retryingByKey: s.retryingByKey,
   })));
-  const items = useMemo(() => deriveActiveMonitorItems(metadata, statuses), [metadata, statuses]);
+  const items = useMemo(
+    () => deriveActiveMonitorItems(metadata, statuses, t("chat.untitledSession")),
+    [metadata, statuses, t],
+  );
   if (items.length === 0) return null;
 
   return (

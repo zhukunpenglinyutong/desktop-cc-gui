@@ -6,6 +6,12 @@ import {
 } from "./math-delimiters";
 
 describe("prepareMathText", () => {
+  it("preserves literal delimiters inside a tilde fence, including a partial stream", () => {
+    const code = "  ~~~~ts\nconst c = '\\(literal\\)';\n~~~\n\\[x\\]";
+    expect(prepareMathText(code)).toBe(code);
+    expect(prepareMathText(code + "\n ~~~~\n\\(y\\)")).toBe(code + "\n ~~~~\n$y$");
+  });
+
   it("turns LaTeX display delimiters into the `$$` remark-math knows", () => {
     // The shape gpt/codex actually emits for a display formula.
     const src = "原式：\n\\[\n\\sigma_{\\mathrm{总}}(t,S_t,X_t)\n\\]\n解释在后。";

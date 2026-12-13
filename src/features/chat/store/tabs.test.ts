@@ -5,6 +5,7 @@ import { deriveActiveMonitorItems, selectActiveMonitorStatuses } from "../active
 import { handleEngineEvents, type EngineEventDeps } from "./engine-events";
 import type { ActiveSession } from "./persistence";
 import { EMPTY_SESSION, type SessionState } from "./stream";
+import { dropComposerState, NO_ATTACHMENT_MOVES } from "./attachments";
 import { createTabActions } from "./tabs";
 import type { ChatStore } from "./types";
 
@@ -39,7 +40,7 @@ function setup(tabs: ActiveSession[], bySession: Record<string, SessionState>) {
     retryingByKey: {},
     drafts: {},
     composerAttachments: {},
-    composerAttachmentMoves: [],
+    composerAttachmentMoves: NO_ATTACHMENT_MOVES,
     unseen: {},
     providers: {},
     models: {},
@@ -54,6 +55,7 @@ function setup(tabs: ActiveSession[], bySession: Record<string, SessionState>) {
     set: store.setState,
     get: store.getState,
   });
+  store.subscribe(actions.onClosedTabChange);
   store.setState(actions);
   return { store, actions };
 }
@@ -108,6 +110,78 @@ describe("closedTabCache eviction", () => {
     expect(store.getState().bySession["codex/plan"]).toBeUndefined();
   });
 
+  it("includes delegation history in the budget, preserving pending input and actionable cards", () => {
+    const question: Message = {
+      seq: 2, role: "question", text: "choose", ts: null,
+      question: { status: "pending", runId: "q", requestId: "1", questions: [] },
+    };
+    const queue = [{ id: "next", text: "next", images: ["image"], queuedAt: 0 }];
+    const session = {
+      ...makeSession(1), subagentHistory: makeSession(8_000_000).messages,
+      interrupted: true, queue, requestedModel: "model",
+    };
+    session.messages.push(question);
+    const { store, actions } = setup([makeTab("s1")], { "omp/s1": session });
+    actions.closeTab("omp", "s1", "/ws");
+    expect(store.getState().bySession["omp/s1"]).toMatchObject({
+      historyEvicted: true, messages: [question], subagentHistory: [],
+      queue, interrupted: true, requestedModel: "model",
+    });
+  });
+
+  it("keeps an unsent queue even without any pending cards", () => {
+    const queue = [{ id: "1", text: "draft", images: [], queuedAt: 0 }];
+    const { store, actions } = setup([makeTab("s1")], { "omp/s1": { ...makeSession(8_000_000), queue } });
+    actions.closeTab("omp", "s1", "/ws");
+    expect(store.getState().bySession["omp/s1"]).toMatchObject({ historyEvicted: true, messages: [], queue });
+  });
+
+  it("keeps shared native history until the last workspace tab closes", () => {
+    const session = makeSession(8_000_000);
+    const { store, actions } = setup([makeTab("s1"), { ...makeTab("s1"), workspacePath: "/other" }],
+      { "omp/s1": session });
+    const cancel = vi.fn();
+    store.setState({ cancelSubagentStatusRefresh: cancel });
+    actions.closeTab("omp", "s1", "/other");
+    expect(store.getState().bySession["omp/s1"]).toBe(session);
+    expect(cancel).not.toHaveBeenCalled();
+    actions.closeTab("omp", "s1", "/ws");
+    expect(store.getState().bySession["omp/s1"]).toBeUndefined();
+    expect(cancel).toHaveBeenCalledExactlyOnceWith("omp/s1");
+  });
+
+  it("counts closed histories even when an engine refresh has already retired their attachments", () => {
+    const tabs = ["a", "b", "c", "d", "e"].map(makeTab);
+    const { store, actions } = setup(tabs, Object.fromEntries(tabs.map((tab) =>
+      [`omp/${tab.sessionId}`, makeSession(10)])));
+    actions.closeTab("omp", "a", "/ws");
+    store.setState((s) => ({ ...dropComposerState(s, ["omp/a"]), archivedSessionKeys: { "omp/a": true } }));
+    for (const tab of tabs.slice(1)) actions.closeTab("omp", tab.sessionId, "/ws");
+    expect(Object.keys(store.getState().bySession)).toEqual(["omp/b", "omp/c", "omp/d", "omp/e"]);
+  });
+
+  it("does not re-price growing messages per delta and rechecks the count once all turns settle", async () => {
+    const tabs = Array.from({ length: 6 }, (_, i) => makeTab(String(i)));
+    const bySession = Object.fromEntries(tabs.map(({ sessionId }) =>
+      ["omp/" + sessionId, { ...makeSession(10), streaming: true }]));
+    const { store, actions } = setup(tabs, bySession);
+    for (const tab of tabs) actions.closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+    expect(Object.keys(store.getState().bySession)).toHaveLength(6);
+    const toJSON = vi.fn(() => "argument");
+    for (let i = 0; i < 10; i++) {
+      const messages = [{ ...bySession["omp/5"].messages[0], args: { toJSON }, text: String(i) }];
+      store.setState({ bySession: { ...bySession, "omp/5": { ...bySession["omp/5"], messages } } });
+      await Promise.resolve();
+    }
+    expect(toJSON).not.toHaveBeenCalled();
+    for (const key of Object.keys(bySession).reverse()) {
+      store.setState(s => ({ bySession: { ...s.bySession, [key]: { ...s.bySession[key], streaming: false } } }));
+    }
+    await Promise.resolve();
+    expect(Object.keys(store.getState().bySession)).toEqual(["omp/2", "omp/3", "omp/4", "omp/5"]);
+    expect(toJSON).toHaveBeenCalledTimes(1);
+  });
+
   it("evicts oversized closed sessions beyond the byte budget even below count limit", () => {
     const tabs = [makeTab("s1"), makeTab("s2"), makeTab("s3")];
     const bySession: Record<string, SessionState> = {
@@ -160,11 +234,13 @@ describe("OMP ACP daemon prewarm and close lifecycle", () => {
     const prewarm = vi.spyOn(ipc, "prewarmOmpSession").mockResolvedValue(undefined);
     const closeOmp = vi.spyOn(ipc, "closeOmpSession").mockResolvedValue(undefined);
     const tabs = [makeTab("s1"), makeTab("s2")];
-    const { actions } = setup(tabs, {});
+    const { actions } = setup(tabs, {
+      "omp/s2": { ...EMPTY_SESSION, requestedModel: "relay/model", activeModel: "renamed-code" },
+    });
 
     actions.focusTab("omp", "s2", "/ws");
     expect(prewarm).toHaveBeenCalledWith(
-      expect.objectContaining({ workspacePath: "/ws", sessionId: "s2" }),
+      expect.objectContaining({ workspacePath: "/ws", sessionId: "s2", model: "relay/model" }),
     );
 
     prewarm.mockClear();
