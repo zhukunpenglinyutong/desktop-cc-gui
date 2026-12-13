@@ -460,6 +460,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn changing_mode_after_final_check_preserves_the_competing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let target = scratch.path("mode-race.md");
+        fs::write(&target, "original").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let selected = fs::metadata(&target).unwrap();
+        let result = crate::settings::atomic_export_checked(&target, "export", Some(&selected), || {
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("changed after selection"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn replacing_an_export_preserves_its_mode_and_new_exports_are_private() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let scratch = crate::plugins::test_support::Scratch::new();

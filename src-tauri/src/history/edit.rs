@@ -830,10 +830,11 @@ fn destination_matches(path: &Path, expected: &Metadata, expected_hash: &str) ->
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // The exchange itself can update ctime on the displaced inode. The
+        // pre-exchange check in markdown_export::same_target still checks it.
         if current.dev() != expected.dev() || current.ino() != expected.ino()
             || current.uid() != expected.uid() || current.gid() != expected.gid()
-            || current.mode() != expected.mode() || current.ctime() != expected.ctime()
-            || current.ctime_nsec() != expected.ctime_nsec() { return Ok(false); }
+            || current.mode() != expected.mode() { return Ok(false); }
     }
     if current.len() != expected.len() || current.modified().ok() != expected.modified().ok()
         || current.created().ok() != expected.created().ok() { return Ok(false); }
