@@ -547,6 +547,14 @@ fn ensure_plan_approval(
     Ok(())
 }
 
+/// Engines that run the host's compact entry as a driver-level command instead
+/// of a chat message: omp has a native `compact` rpc, and the codex app-server
+/// has `thread/compact/start`. Every other engine still receives `/compact` as
+/// a prompt and decides for itself what that means.
+fn honors_native_compact(engine: &str) -> bool {
+    matches!(engine, "omp" | "codex")
+}
+
 /// Resolved launch parameters for one send: request, binary, built command.
 struct Launch {
     comparison_model: Option<Option<String>>,
@@ -643,7 +651,7 @@ fn prepare_launch(
         workspace: PathBuf::from(workspace_path),
         prompt: effective_prompt(&prompt, prompt_contributions),
         prompt_contributions: Vec::new(),
-        native_compact: native_compact.unwrap_or(false) && engine == "omp",
+        native_compact: native_compact.unwrap_or(false) && honors_native_compact(engine),
         images: image_paths.unwrap_or_default(),
         model,
         effort,
@@ -4023,6 +4031,22 @@ mod retry_lifecycle_tests {
         );
     }
 }
+#[cfg(test)]
+mod native_compact_tests {
+    use super::*;
+
+    /// Off #1623: the host's compact entry is a driver command only where the
+    /// engine has one. Everything else must keep receiving the user's prompt.
+    #[test]
+    fn only_engines_with_a_native_compact_command_take_the_flag() {
+        assert!(honors_native_compact("omp"));
+        assert!(honors_native_compact("codex"));
+        for engine in ["claude", "pi", "grok", "kimi", "opencode", "qoder"] {
+            assert!(!honors_native_compact(engine), "{engine}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod codex_home_bin_tests {
     use super::*;

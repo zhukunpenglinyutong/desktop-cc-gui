@@ -22,6 +22,12 @@
 //! shapes are terminal so a newer CLI cannot hang the pump until the prompt
 //! timeout.
 //!
+//! Host compaction is the one command outside that turn flow: with
+//! `req.native_compact` the driver sends `thread/compact/start {threadId}`
+//! instead of a `turn/start` carrying "/compact" (#1623). The CLI summarizes
+//! the thread and runs a turn of its own, so everything after the ack streams
+//! and settles exactly like any other turn.
+//!
 //! Approvals are declined, never granted: the CLI runs with
 //! `approvalPolicy: "never"` and the sandbox is the enforced boundary, exactly
 //! as the exec transport's auto-decline behaves, so answering "approve" here
@@ -797,10 +803,23 @@ fn handle_item(
                 collab_agent_call(core, state, view, item);
             }
         }
-        // Review mode, compaction and the collab calls themselves (a wait, a
-        // message to an agent) have no row of their own in this client's
-        // timeline; what they contain is outside what the app renders, not
-        // lost by a missing arm.
+        // A compaction item is the summary swap itself: `item/started` opens
+        // the tail indicator and `item/completed` closes it, whether the
+        // compaction was host-initiated (`thread/compact/start`) or the CLI's
+        // own mid-turn threshold. The post-compaction occupancy arrives as the
+        // thread's next `thread/tokenUsage/updated`, so nothing is read here.
+        "contextCompaction" => {
+            core.dispatch_event(
+                state,
+                EngineEvent::Compaction {
+                    active: !completed,
+                    reason: None,
+                },
+            );
+        }
+        // Review mode and the collab calls themselves (a wait, a message to an
+        // agent) have no row of their own in this client's timeline; what they
+        // contain is outside what the app renders, not lost by a missing arm.
         _ => {}
     }
 }
@@ -1959,6 +1978,37 @@ async fn handshake_and_start(
             },
         );
     }
+    // Host-initiated compaction is a thread command, not a turn: the CLI
+    // summarizes the existing context itself and never receives "/compact" as
+    // a chat message (#1623). The reply is an empty ack (schema:
+    // ThreadCompactStartResponse) and the summarization runs as a turn of the
+    // CLI's own — items, `thread/tokenUsage/updated` and the terminal
+    // `turn/completed` stream through the usual pump below. No turn id is
+    // known from the ack, so a kill before `turn/started` ends the pump
+    // directly instead of asking `turn/interrupt` first, the same contract as
+    // a kill during the open handshake.
+    if req.native_compact && req.images.is_empty() {
+        let key = server
+            .request("thread/compact/start", json!({ "threadId": thread_id }))
+            .await?;
+        let acknowledged = server
+            .pump(
+                "thread/compact/start",
+                Expect::Reply(&key),
+                ack_timeout.map(|limit| Instant::now() + limit),
+                killed,
+                None,
+                &mut |value| route(core, state, view, value),
+            )
+            .await?;
+        if acknowledged.is_none() {
+            return Ok(None);
+        }
+        return Ok(Some(TurnStarted {
+            thread_id,
+            turn_id: None,
+        }));
+    }
     // A decision turn may only start once the reviewed plan is proven live and
     // unchanged: re-fetch the final plan item from the thread and compare id +
     // body hash against the record. Changed or gone → the whole decision fails
@@ -2988,6 +3038,112 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             let started = result.expect(mode).expect("turn must be acknowledged");
             assert_eq!(started.thread_id, "thread-123");
             assert_eq!(started.turn_id.as_deref(), Some("next-turn"));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_compact_sends_the_thread_command_not_a_chat_message() {
+        // #1623: the host's compact entry must reach the app-server as
+        // `thread/compact/start`. A `turn/start` carrying "/compact" as input
+        // makes the model answer a chat message and never compacts, which is
+        // the reported bug.
+        let peer = r#"
+const assert = require('node:assert/strict');
+const methods = ['initialize', 'thread/resume', 'thread/compact/start'];
+let step = 0;
+require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+  const {id, method, params} = JSON.parse(line);
+  assert.equal(method, methods[step++], `unexpected method ${method}`);
+  let result = {};
+  if (method === 'thread/resume') {
+    assert.equal(params.threadId, 'thread-123');
+    result = {thread: {id: 'thread-123'}, model: 'test-model'};
+  } else if (method === 'thread/compact/start') {
+    // The command names the thread and carries no prompt of its own.
+    assert.equal(params.threadId, 'thread-123');
+    assert.equal(params.input, undefined);
+  }
+  process.stdout.write(JSON.stringify({jsonrpc: '2.0', id, result}) + '\n', () => {
+    if (method === 'thread/compact/start') process.exit(0);
+  });
+});
+"#;
+        let mut child = Command::new("node")
+            .args(["-e", peer])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("protocol test requires the project's Node runtime");
+        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+        let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+        let req = SendRequest {
+            session_id: Some("thread-123".into()),
+            workspace: std::env::temp_dir(),
+            prompt: "/compact".into(),
+            prompt_contributions: Vec::new(),
+            native_compact: true,
+            images: Vec::new(),
+            model: None,
+            effort: None,
+            service_tier: None,
+            permission: Some("auto".into()),
+            additional_dirs: Vec::new(),
+            provider_id: None,
+            computer_use: None,
+            memory_bot: None,
+            allowed_tools: None,
+            no_tools: false,
+        };
+        let (core, _registry, _emitter) = test_core();
+        let result = handshake_and_start(
+            &mut server,
+            &core,
+            &mut TurnState::new(req.session_id.clone()),
+            &mut TurnView::default(),
+            &req,
+            &Arc::new(AtomicBool::new(false)),
+            None,
+            Some(Duration::from_secs(5)),
+        )
+        .await;
+        let status = timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("protocol peer must exit")
+            .unwrap();
+        assert!(status.success(), "peer rejected the compaction handshake");
+        let started = result.expect("compaction handshake").expect("the thread must open");
+        assert_eq!(started.thread_id, "thread-123");
+        // The ack carries no turn id: the CLI's own summarization turn is
+        // identified by its `turn/started` frame.
+        assert_eq!(started.turn_id, None);
+    }
+
+    #[tokio::test]
+    async fn compaction_items_drive_the_compaction_indicator() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        view.thread_id = Some("t1".into());
+        for (frame, active) in [("item/started", true), ("item/completed", false)] {
+            route(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({
+                    "method": frame,
+                    "params": {
+                        "threadId": "t1",
+                        "item": { "type": "contextCompaction", "id": "compact-1" },
+                    },
+                }),
+            );
+            let events = flushed(&core, &emitter);
+            assert!(
+                events.iter().any(|(kind, data)| kind == "compaction"
+                    && data.get("active") == Some(&json!(active))),
+                "{frame}: {events:?}"
+            );
         }
     }
 
