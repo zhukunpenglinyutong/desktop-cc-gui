@@ -1,8 +1,8 @@
 import { sha256Hex } from "@/lib/sha256";
 import { REWIND_ATTACHMENTS_ID, REWIND_CONTEXT_ID, promptStringBytes } from "./store/rewind-context";
-import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
+import { clearSelectedBot, freezeSelectedBotBlock, getSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc, type PlanReview, type SessionPage, type ForkPlan, type SessionMeta } from "@/lib/ipc";
+import { ipc, type Message, type PlanReview, type SessionPage, type ForkPlan, type SessionMeta } from "@/lib/ipc";
 import {
   pluginBus,
   resetPluginBusForTests,
@@ -77,6 +77,7 @@ function resetStore() {
   resetPluginBusForTests();
   vi.mocked(ipc.sendMessage).mockClear();
   vi.mocked(ipc.interruptSession).mockClear();
+  vi.mocked(ipc.interruptSession).mockResolvedValue(true);
   vi.mocked(ipc.archiveSession).mockClear();
   vi.mocked(ipc.listArchivedSessions).mockResolvedValue([]);
   useChatStore.setState({
@@ -268,6 +269,79 @@ describe("closing a CodeBuddy tab", () => {
   });
 });
 
+describe("assistant selection during send preparation", () => {
+  const tab = { engine: "omp", sessionId: "preset-thread", workspacePath: WS };
+  const key = sessionKey(tab.engine, tab.sessionId, WS);
+  const assistant = (id: string) => ({ id, name: id, source: "builtIn" as const, avatar: { type: "emoji" as const, value: "🤖" } });
+
+  beforeEach(() => {
+    resetStore();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReset();
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: { [key]: { ...EMPTY_SESSION } } });
+  });
+
+  it.each(["resolve", "reject", "reselect A"])("does not accept a send after assistant A changes to B (%s)", async (outcome) => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    const accepted = vi.fn();
+    const sending = useChatStore.getState().send("prepared for A", [], { onAccepted: accepted });
+    selectSelectedBot(WS, tab.sessionId, assistant("B"));
+    if (outcome === "reselect A") selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    freezeSelectedBotBlock(WS, tab.sessionId, "current selection instructions");
+    const current = getSelectedBot(WS, tab.sessionId);
+    try {
+      if (outcome === "reject") pending.reject(new Error("preset disabled"));
+      else pending.resolve({ id: "A", name: "A", icon: null, prompt: "outdated A instructions", promptHash: "a" });
+      await sending;
+      expect(getSelectedBot(WS, tab.sessionId)).toBe(current);
+      expect(current).toMatchObject({ id: outcome === "reselect A" ? "A" : "B", block: "current selection instructions" });
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(accepted).not.toHaveBeenCalled();
+      expect(useChatStore.getState().bySession[key]).toMatchObject({ messages: [], streaming: false, error: null });
+    } finally { clearSelectedBot(WS, tab.sessionId); }
+  });
+
+  it("keeps the existing bare-send fallback when the unchanged preset is unavailable", async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    const sending = useChatStore.getState().send("bare prompt", []);
+    try {
+      pending.reject(new Error("preset disabled"));
+      await sending;
+      expect(getSelectedBot(WS, tab.sessionId)).toBeNull();
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: tab.sessionId, prompt: "bare prompt" }));
+      expect(useChatStore.getState().bySession[key].error).toBeTruthy();
+    } finally { clearSelectedBot(WS, tab.sessionId); }
+  });
+
+  it("finishes an unchanged selection on its original thread after switching tabs", async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    const sending = useChatStore.getState().send("send on original thread", []);
+    const other = { ...tab, sessionId: "other-preset-thread" };
+    selectSelectedBot(WS, other.sessionId, assistant("B"));
+    freezeSelectedBotBlock(WS, other.sessionId, "B instructions");
+    const selectedB = getSelectedBot(WS, other.sessionId);
+    useChatStore.setState({ active: other, openTabs: [tab, other] });
+    try {
+      pending.resolve({ id: "A", name: "A", icon: null, prompt: "A instructions", promptHash: "a" });
+      await sending;
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: tab.sessionId, prompt: expect.stringContaining("A instructions") }));
+      expect(getSelectedBot(WS, tab.sessionId)?.block).toContain("A instructions");
+      expect(getSelectedBot(WS, other.sessionId)).toBe(selectedB);
+      expect(selectedB).toMatchObject({ id: "B", block: "B instructions" });
+      expect(useChatStore.getState().active).toBe(other);
+      expect(useChatStore.getState().bySession[key].messages[0].text).toContain("A instructions");
+    } finally {
+      clearSelectedBot(WS, tab.sessionId);
+      clearSelectedBot(WS, other.sessionId);
+    }
+  });
+});
+
 describe("stop during an in-flight send", () => {
   beforeEach(resetStore);
 
@@ -300,6 +374,55 @@ describe("stop during an in-flight send", () => {
     // sendPrompt saw the interrupted flag once the ids materialized and
     // killed the run that Stop could not reach.
     expect(vi.mocked(ipc.interruptSession)).toHaveBeenCalledWith("run-9");
+  });
+
+  it.each(["false", "reject"])("keeps the active run and permits retry when session Stop %s", async (failure) => {
+    const tab = { engine: "omp", sessionId: "stop-retry-session", workspacePath: WS };
+    const key = "omp/stop-retry-session";
+    useChatStore.setState({ activeEngine: "omp", openTabs: [tab], active: tab });
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "stop-retry-run", sessionId: tab.sessionId });
+    await useChatStore.getState().send("keep running", []);
+    expect(runRouting.get("stop-retry-run")).toBe(key);
+    expect(useChatStore.getState().streamingByKey[key]).toBe(true);
+
+    vi.mocked(ipc.interruptSession).mockImplementation(async () => failure === "false" ? false : Promise.reject(new Error("stop IPC unavailable")));
+    await expect(useChatStore.getState().interrupt(tab)).rejects.toThrow("run_stop_failed");
+    expect(useChatStore.getState().bySession[key].interrupted).toBe(false);
+    expect(useChatStore.getState().streamingByKey[key]).toBe(true);
+    expect(runRouting.get("stop-retry-run")).toBe(key);
+
+    vi.mocked(ipc.interruptSession).mockReset();
+    vi.mocked(ipc.interruptSession).mockResolvedValue(true);
+    await useChatStore.getState().interrupt(tab);
+    expect(useChatStore.getState().bySession[key].interrupted).toBe(true);
+    expect(useChatStore.getState().streamingByKey[key]).toBeUndefined();
+    expect(runRouting.has("stop-retry-run")).toBe(false);
+  });
+
+  it("surfaces a rejected run stop even when the session stop was accepted", async () => {
+    const tab = { engine: "omp", sessionId: "partial-stop-session", workspacePath: WS };
+    const key = "omp/partial-stop-session";
+    useChatStore.setState({
+      activeEngine: "omp",
+      openTabs: [tab],
+      active: tab,
+      bySession: { [key]: { ...EMPTY_SESSION, streaming: true, interrupted: false } },
+      streamingByKey: { [key]: true },
+    });
+    runRouting.set("accepted-stop-run", key);
+    runRouting.set("rejected-stop-run", key);
+    vi.mocked(ipc.interruptSession).mockImplementation(async (id) => {
+      if (id === tab.sessionId || id === "accepted-stop-run") return true;
+      return false;
+    });
+
+    await expect(useChatStore.getState().interrupt(tab)).rejects.toThrow("run_stop_failed");
+
+    expect(runRouting.has("accepted-stop-run")).toBe(false);
+    expect(runRouting.get("rejected-stop-run")).toBe(key);
+    expect(useChatStore.getState().bySession[key].interrupted).toBe(false);
+    expect(useChatStore.getState().bySession[key].streaming).toBe(true);
+    expect(useChatStore.getState().streamingByKey[key]).toBe(true);
   });
 
   it("does not launch a stopped before-turn generation after a replacement starts", async () => {
@@ -1820,7 +1943,7 @@ describe("revertTurn", () => {
 
     const s = useChatStore.getState();
     // Fork 的截断点必须是「目标这一轮之前」的锚点，不是目标自己的锚点。
-    expect(ipc.forkSession).toHaveBeenCalledWith("claude", SRC, FORK_ANCHOR, true);
+    expect(ipc.forkSession).toHaveBeenCalledWith("claude", SRC, { ...FORK_ANCHOR, rewindBefore: { userTextSha256: TURN_ANCHOR.userTextSha256 } }, true);
     // 原地换页签：标签页数量不变，源会话的位置被新分支顶替，另一条标签页不受影响。
     expect(s.openTabs).toHaveLength(2);
     expect(s.openTabs.some((t) => t.sessionId === SRC)).toBe(false);
@@ -1964,7 +2087,7 @@ describe("universal edit and revert", () => {
     { role: "user", seq: 3, text: "replace this turn", ts: null },
     { role: "assistant", seq: 4, text: "discard this answer", ts: null },
   ];
-  function openSource(engine: string, messages = prompts) {
+  function openSource(engine: string, messages: Message[] = prompts) {
     const tab = { engine, sessionId: "rewind-source", workspacePath: WS };
     const key = sessionKey(engine, tab.sessionId, WS);
     useChatStore.setState({
@@ -1982,6 +2105,9 @@ describe("universal edit and revert", () => {
 
   beforeEach(() => {
     resetStore();
+    vi.mocked(ipc.sendMessage).mockResolvedValue({ runId: "universal-run", sessionId: null });
+    clearSelectedBot(WS, null);
+    clearSelectedBot(WS, "rewind-source");
     vi.mocked(ipc.forkSession).mockClear();
     vi.mocked(ipc.previewRewindFork).mockClear();
     vi.mocked(ipc.previewTurnFiles).mockResolvedValue({
@@ -2023,6 +2149,164 @@ describe("universal edit and revert", () => {
     await useChatStore.getState().send("ordinary question", []);
     expect(ipc.sendMessage).toHaveBeenCalledOnce();
     expect(vi.mocked(ipc.sendMessage).mock.calls[0][0].promptContributions).toEqual([]);
+  });
+
+  it.each(["text and images", "images only"])("parks a closed ordinary draft with %s", async (kind) => {
+    const request = openSource("omp");
+    const key = sessionKey("omp", null, WS);
+    const imageOnly = { images: ["image://ordinary"], previews: {}, error: null };
+    useChatStore.getState().startNewChat(WS, "omp");
+    useChatStore.setState((s) => ({ composerAttachments: { ...s.composerAttachments, [key]: imageOnly } }));
+    if (kind === "text and images") useChatStore.getState().setDraft(key, "ordinary closed text");
+    useChatStore.getState().closeTab("omp", null, WS);
+    expect(useChatStore.getState().openTabs.some((tab) => tab.sessionId === null)).toBe(false);
+    await useChatStore.getState().requestRevert(request);
+    await useChatStore.getState().confirmPendingRevert();
+    expect(useChatStore.getState().parkedPendingChats[key]?.attachments).toEqual(imageOnly);
+    useChatStore.getState().closeTab("omp", null, WS);
+    useChatStore.getState().startNewChat(WS, "omp");
+    expect(useChatStore.getState().composerAttachments[key]).toEqual(imageOnly);
+    expect(useChatStore.getState().drafts[key]).toBe(kind === "text and images" ? "ordinary closed text" : undefined);
+  });
+
+  it("isolates assistant presets between the parked composer draft and a summary edit", async () => {
+    const request = openSource("omp");
+    const sourceBot = { id: "source", name: "Source", avatar: { type: "emoji" as const, value: "🧭" } };
+    const draftBot = { id: "draft", name: "Draft", avatar: { type: "emoji" as const, value: "📝" } };
+    useChatStore.setState((s) => ({ openTabs: s.openTabs.map((tab) => ({ ...tab, model: "provider/model-from-source" })) }));
+    selectSelectedBot(WS, request.sessionId, sourceBot);
+    selectSelectedBot(WS, null, draftBot);
+    freezeSelectedBotBlock(WS, request.sessionId, "source frozen instructions");
+    freezeSelectedBotBlock(WS, null, "draft frozen instructions");
+    await useChatStore.getState().requestRevert(request);
+    expect(useChatStore.getState().revertPreview).toMatchObject({ context: { kind: "summary" } });
+    await useChatStore.getState().confirmPendingRevert();
+    expect(useChatStore.getState().bySession[sessionKey("omp", null, WS)].requestedModel).toBe("provider/model-from-source");
+    expect(getSelectedBot(WS, null)?.id).toBe("source");
+    expect(getSelectedBot(WS, null)?.block).toBe("source frozen instructions");
+    const key = sessionKey("omp", null, WS);
+    expect(useChatStore.getState().parkedPendingChats[key]?.selectedBot?.id).toBe("draft");
+    useChatStore.getState().closeTab("omp", null, WS);
+    useChatStore.getState().startNewChat(WS, "omp");
+    expect(getSelectedBot(WS, null)?.id).toBe("draft");
+    expect(getSelectedBot(WS, null)?.block).toBe("draft frozen instructions");
+    clearSelectedBot(WS, null);
+    clearSelectedBot(WS, request.sessionId);
+  });
+
+  it.each(["acknowledgement", "early event", "late event"])("isolates a plugin task and its %s from the summary composer", async (adoption) => {
+    const request = openSource("omp");
+    await useChatStore.getState().requestRevert(request);
+    await useChatStore.getState().confirmPendingRevert();
+    const key = sessionKey("omp", null, WS);
+    const attachments = { images: ["image://edit"], previews: {}, error: null };
+    useChatStore.setState({ composerAttachments: { [key]: attachments } });
+    selectSelectedBot(WS, null, { id: "private-bot", name: "Private", avatar: { type: "emoji", value: "🔒" } });
+    freezeSelectedBotBlock(WS, null, "private frozen preset");
+    const before = useChatStore.getState();
+    const sessionEvent = (runId: string) => handleEngineEvents([{
+      engine: "omp", runId, sessionId: "plugin-native", seq: 1, kind: "session", data: "plugin-native",
+    }], engineDeps());
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async (sent) => {
+      if (adoption === "early event") sessionEvent(sent.runId!);
+      return { runId: sent.runId!, sessionId: adoption === "acknowledgement" ? "plugin-native" : null };
+    });
+    const handle = await startPluginChatRun("isolation-test", {
+      engine: "omp", workspacePath: WS, prompt: "independent plugin request", providerId: "other-channel", model: "plugin-model",
+    });
+    if (adoption === "late event") sessionEvent(handle.runId);
+    const sent = vi.mocked(ipc.sendMessage).mock.calls.at(-1)?.[0];
+    expect(sent?.prompt).toBe("independent plugin request");
+    expect(sent?.promptContributions).toEqual([]);
+    expect(sent).toMatchObject({ providerId: "other-channel", model: "plugin-model" });
+    const after = useChatStore.getState();
+    expect(after.bySession[key]).toBe(before.bySession[key]);
+    expect(after.bySession["omp/plugin-native"].messages.map((row) => row.text)).toEqual(["independent plugin request"]);
+    expect(after.drafts[key]).toBe(request.text);
+    expect(after.composerAttachments[key]).toBe(attachments);
+    expect(after.active).toEqual(before.active);
+    expect(after.openTabs).toEqual(before.openTabs);
+    expect(getSelectedBot(WS, null)?.block).toBe("private frozen preset");
+    expect(getSelectedBot(WS, "plugin-native")).toBeNull();
+    handleEngineEvents([{ engine: "omp", runId: handle.runId, sessionId: "plugin-native", seq: 2, kind: "done", data: { usage: null } }], engineDeps());
+    await useChatStore.getState().send(request.text, attachments.images);
+    expect(vi.mocked(ipc.sendMessage).mock.calls.at(-1)?.[0].promptContributions).toEqual([
+      expect.objectContaining({ id: REWIND_CONTEXT_ID, content: before.bySession[key].continuation }),
+    ]);
+    clearSelectedBot(WS, null);
+  });
+
+  it.each([false, true])("sends the displayed request model after a summary edit (tab override: %s)", async (override) => {
+    const request = openSource("omp");
+    const sourceKey = sessionKey("omp", request.sessionId, WS);
+    useChatStore.setState((s) => ({
+      models: { omp: "engine-default" },
+      openTabs: s.openTabs.map((tab) => ({ ...tab, ...(override ? { model: "explicit-model" } : {}) })),
+      bySession: { ...s.bySession, [sourceKey]: { ...s.bySession[sourceKey], requestedModel: "picked-model", activeModel: "gateway-alias" } },
+    }));
+    await useChatStore.getState().requestRevert(request);
+    await useChatStore.getState().confirmPendingRevert();
+    const expected = override ? "explicit-model" : "picked-model";
+    const pending = useChatStore.getState().bySession[sessionKey("omp", null, WS)];
+    expect(pending.activeModel).toBe(expected);
+    expect(pending.requestedModel).toBe(expected);
+    await useChatStore.getState().send("edited prompt", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ model: expected }));
+  });
+
+  it("does not inject an ordinary draft's frozen preset when the source has no assistant", async () => {
+    const request = openSource("omp");
+    clearSelectedBot(WS, request.sessionId);
+    selectSelectedBot(WS, null, { id: "ordinary", name: "Ordinary", avatar: { type: "emoji", value: "📝" } });
+    freezeSelectedBotBlock(WS, null, "PRIVATE ORDINARY ROLE");
+    await useChatStore.getState().requestRevert(request);
+    await useChatStore.getState().confirmPendingRevert();
+    expect(getSelectedBot(WS, null)).toBeNull();
+    await useChatStore.getState().send("edited prompt", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "edited prompt" }));
+    const key = sessionKey("omp", null, WS);
+    expect(useChatStore.getState().parkedPendingChats[key]?.selectedBot?.block).toBe("PRIVATE ORDINARY ROLE");
+    useChatStore.setState((s) => ({ streamingByKey: {}, bySession: { ...s.bySession, [key]: { ...s.bySession[key], streaming: false } } }));
+    useChatStore.getState().closeTab("omp", null, WS);
+    useChatStore.getState().startNewChat(WS, "omp");
+    expect(getSelectedBot(WS, null)?.block).toBe("PRIVATE ORDINARY ROLE");
+    clearSelectedBot(WS, null);
+  });
+
+  it("verifies the excluded message identity along with the predecessor during native preview", async () => {
+    const request = { ...openSource("codex"), forkAnchor: nativeAnchor };
+    const own = { ...request.turnAnchor, transcriptTimestamp: "2026-12-12T02:00:00Z" };
+    await useChatStore.getState().requestRevert({ ...request, turnAnchor: own });
+    expect(ipc.previewRewindFork).toHaveBeenCalledWith("codex", request.sessionId, {
+      ...nativeAnchor, rewindBefore: { userTextSha256: own.userTextSha256, transcriptTimestamp: own.transcriptTimestamp },
+    });
+  });
+
+  it("uses the selected message's timestamp for summary isolation when repeated text was appended", async () => {
+    const repeated = [
+      { role: "user", seq: 1, text: "keep UTC", ts: "2026-12-12T00:00:00Z" },
+      { role: "user", seq: 2, text: "continue", ts: "2026-12-12T00:01:00Z" },
+      { role: "assistant", seq: 3, text: "discard old answer", ts: null },
+      { role: "user", seq: 4, text: "continue", ts: "2026-12-12T00:02:00Z" },
+    ];
+    const request = openSource("omp", repeated);
+    await useChatStore.getState().requestRevert({ ...request, turnAnchor: {
+      userTextSha256: sha256Hex("continue"), seqHint: 2, tailOccurrence: 0, transcriptTimestamp: repeated[1].ts!,
+    } });
+    expect(useChatStore.getState().revertPreview).toMatchObject({ context: {
+      kind: "summary", messages: [repeated[0]], continuation: expect.stringContaining("keep UTC"),
+    } });
+  });
+
+  it("refuses native branching if the source starts streaming after the preview", async () => {
+    const request = { ...openSource("codex"), forkAnchor: nativeAnchor };
+    await useChatStore.getState().requestRevert(request);
+    const sourceKey = sessionKey("codex", request.sessionId, WS);
+    useChatStore.setState({ streamingByKey: { [sourceKey]: true } });
+    await useChatStore.getState().confirmPendingRevert();
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+    expect(useChatStore.getState().active?.sessionId).toBe(request.sessionId);
   });
 
   it.each(["rewind_native_context_too_large", "rewind_native_unavailable"])(
@@ -2209,7 +2493,7 @@ describe("pendingRevert 流程（requestRevert / dismissPendingRevert / confirmP
     // 确认框已经关闭。
     expect(s.pendingRevert).toBeNull();
     // Fork 的截断点是前一轮锚点，不是目标自己的锚点。
-    expect(ipc.forkSession).toHaveBeenCalledWith("claude", SRC, { ...FORK_ANCHOR, sourceRevision: "verified-source-revision" }, true);
+    expect(ipc.forkSession).toHaveBeenCalledWith("claude", SRC, { ...FORK_ANCHOR, rewindBefore: { userTextSha256: TURN_ANCHOR.userTextSha256 }, sourceRevision: "verified-source-revision" }, true);
     // 换过去的新会话没有被写入任何草稿/附件——revert 模式天然留空。
     const newKey = sessionKey("claude", "target-session", WS);
     expect(s.drafts[newKey]).toBeUndefined();
@@ -2453,7 +2737,7 @@ describe("插件续接原生会话", () => {
     expect(ipc.sendMessage).not.toHaveBeenCalled();
   });
 
-  it.each([true, false])("待发键共享时只停止插件轮次（终态早于回执：%s）", async (early) => {
+  it.each([true, false])("待发插件与用户隔离且只停止插件轮次（终态早于回执：%s）", async (early) => {
     const pendingKey = `new:${target.engine}:${WS}`;
     vi.mocked(ipc.sendMessage)
       .mockResolvedValueOnce({ runId: "user-pending-run", sessionId: null })
@@ -2462,6 +2746,8 @@ describe("插件续接原生会话", () => {
     await useChatStore.getState().send("用户的新聊天", []);
     const scope = { engine: target.engine, workspacePath: WS };
     await startPluginChatRun("pending-owner", { ...scope, prompt: "插件的新聊天" });
+    expect(runRouting.get("plugin-pending-run")).not.toBe(pendingKey);
+    expect(runRouting.get("user-pending-run")).toBe(pendingKey);
 
     const ack = Promise.withResolvers<boolean>();
     vi.mocked(ipc.interruptSession).mockReturnValueOnce(ack.promise);
@@ -2486,12 +2772,15 @@ describe("插件续接原生会话", () => {
   it("Bot 解析期间开始刷新历史时拒绝续接，不追加消息", async () => {
     const bot = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
     const page = Promise.withResolvers<Awaited<ReturnType<typeof ipc.loadSessionPage>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReset();
     vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(bot.promise);
     selectSelectedBot(WS, target.sessionId, { id: "builtin", name: "内置助手", source: "builtIn", avatar: { type: "emoji", value: "🤖" } });
     try {
       const start = startPluginChatRun("loading-owner", def);
-      await vi.waitFor(() => expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalled());
-      const before = useChatStore.getState().bySession[key].messages;
+      await vi.waitFor(() => expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledTimes(1));
+      const stateBeforeRefresh = useChatStore.getState().bySession[key];
+      expect(stateBeforeRefresh).toBeDefined();
+      const before = stateBeforeRefresh!.messages;
       vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
       const reload = useChatStore.getState().reloadSession(target);
       expect(useChatStore.getState().bySession[key].loading).toBe(true);
@@ -2513,17 +2802,20 @@ describe("插件续接原生会话", () => {
     const scope = { engine: target.engine, workspacePath: WS };
     vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "retry-stop", sessionId: null });
     await startPluginChatRun("retry-stop-owner", { ...scope, prompt: "待发" });
+    const pluginKey = runRouting.get("retry-stop")!;
+    expect(pluginKey).toMatch(/^run:/);
+    expect(useChatStore.getState().bySession[`new:${target.engine}:${WS}`]).toBeUndefined();
     const stop = () => interruptPluginChatRun("retry-stop-owner", scope);
     vi.mocked(ipc.interruptSession).mockRejectedValueOnce(new Error("IPC unavailable"));
     await expect(stop()).rejects.toThrow("IPC unavailable");
     vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false);
     await expect(stop()).rejects.toThrow();
-    expect(useChatStore.getState().streamingByKey[`new:${target.engine}:${WS}`]).toBe(true);
+    expect(useChatStore.getState().streamingByKey[pluginKey]).toBe(true);
     await stop();
     expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([["retry-stop"], ["retry-stop"], ["retry-stop"]]);
   });
 
-  it("停止已知会话期间不停止后发的用户轮次", async () => {
+  it("does not stop a replacement run after session Stop returns", async () => {
     await startPluginChatRun("known-stop-owner", def);
     const ack = Promise.withResolvers<boolean>();
     vi.mocked(ipc.interruptSession).mockReturnValueOnce(ack.promise);
@@ -2531,10 +2823,11 @@ describe("插件续接原生会话", () => {
     await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledWith(target.sessionId));
     vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "replacement-user", sessionId: target.sessionId });
     await useChatStore.getState().send("停止期间发送的新消息", [], undefined, def);
+    expect(runRouting.get("replacement-user")).toBe(key);
     ack.resolve(true);
     await stop;
     expect(ipc.interruptSession).not.toHaveBeenCalledWith("replacement-user");
-    expect(useChatStore.getState().streamingByKey[key]).toBe(true);
+    expect(runRouting.get("replacement-user")).toBe(key);
   });
 });
 

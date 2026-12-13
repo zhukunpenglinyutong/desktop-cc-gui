@@ -551,20 +551,28 @@ describe("ProcessDisclosure thinking expansion", () => {
 
   it("paces a live thinking burst instead of landing it whole", async () => {
     const opening = "先读文件";
-    await render([{ type: "thinking", text: opening, live: true }], { autoExpand: true, turnLive: true });
-    const body = () => container.querySelector(".whitespace-pre-wrap")?.textContent ?? "";
-    // Mount shows what had already arrived — history must never animate in.
-    expect(body()).toBe(opening);
+    vi.useFakeTimers();
+    try {
+      await render([{ type: "thinking", text: opening, live: true }], { autoExpand: true, turnLive: true });
+      const body = () => container.querySelector(".whitespace-pre-wrap")?.textContent ?? "";
+      // Mount shows what had already arrived — history must never animate in.
+      expect(body()).toBe(opening);
 
-    // One provider burst (OMP writes ~100 characters every ~144ms at
-    // 200 tok/s) must not appear in a single commit. The reveal is a layout
-    // effect, so this is deterministic: no frame has run yet.
-    const burst = "汉".repeat(100);
-    await render([{ type: "thinking", text: opening + burst, live: true }], { autoExpand: true, turnLive: true });
-    expect(body()).toBe(opening);
+      // One provider burst (OMP writes ~100 characters every ~144ms at
+      // 200 tok/s) must spread over frames instead of landing in one commit.
+      const burst = "汉".repeat(100);
+      await render([{ type: "thinking", text: opening + burst, live: true }], { autoExpand: true, turnLive: true });
+      expect(body()).toBe(opening);
 
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
-    expect(body()).toBe(opening + burst);
+      await act(async () => { vi.advanceTimersByTime(120); });
+      expect(body().length).toBeGreaterThan(opening.length);
+      expect(body().length).toBeLessThan(opening.length + burst.length);
+
+      await act(async () => { vi.advanceTimersByTime(120); });
+      expect(body()).toBe(opening + burst);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("retains the complete revealed thinking prefix beyond 2000 characters", async () => {

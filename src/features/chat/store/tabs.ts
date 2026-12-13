@@ -18,7 +18,7 @@ import {
   resolveSessionProvider,
 } from "./stream";
 import { effectivePermission } from "./permissions";
-import { getSelectedBot } from "@/features/bots/selected-bot";
+import { clearSelectedBot, getSelectedBot, restoreSelectedBot } from "@/features/bots/selected-bot";
 import { botById } from "@/features/bots/bot-store";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { isEmptyAttachments, moveComposerState } from "./attachments";
@@ -256,6 +256,20 @@ export function createTabActions(
     return { bySession, drafts, composerAttachments };
   }
 
+  function clearNativeRewindDraft(state: ChatStore, key: string): Partial<ChatStore> {
+    const current = state.bySession[key];
+    if (state.streamingByKey[key] || current?.streaming
+      || !(current?.rewindAttachments || current?.continuation)) return {};
+    const bySession = { ...state.bySession };
+    const { rewindAttachments: _rewindAttachments, continuation: _continuation, ...history } = current;
+    bySession[key] = history;
+    const drafts = { ...state.drafts };
+    const composerAttachments = { ...state.composerAttachments };
+    delete drafts[key];
+    delete composerAttachments[key];
+    return { bySession, drafts, composerAttachments };
+  }
+
   /** Remove a tab; when it was active, fall back to its nearest neighbor. */
   function removeTab(
     engine: string,
@@ -270,10 +284,13 @@ export function createTabActions(
     if (idx < 0) return;
     const openTabs = s.openTabs.filter((_, i) => i !== idx);
     const key = sessionKey(engine, sessionId, workspacePath);
-    const rewind = sessionId === null ? clearUnsentRewind(s, key) : {};
+    const rewind = sessionId === null
+      ? clearUnsentRewind(s, key)
+      : clearNativeRewindDraft(s, key);
     const closePreview = s.pendingRevert?.engine === engine && s.pendingRevert.sessionId === sessionId;
     set({ openTabs, ...rewind, ...(closePreview ? { pendingRevert: null, revertPreview: null } : {}) });
-    if (!rewind.bySession) rememberClosedTab(key);
+    if (sessionId === null && rewind.bySession) clearSelectedBot(workspacePath, null);
+    if (sessionId !== null || !rewind.bySession) rememberClosedTab(key);
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       // activateTab 会为这个被关掉的会话触发一次 sessionEnded。
       activateTab(openTabs[Math.min(idx, openTabs.length - 1)] ?? null);
@@ -331,6 +348,7 @@ export function createTabActions(
       const usesWorkspaceEngine = Boolean(engineOverride || preferred);
       const engine = engineOverride ?? (preferred || state.activeEngine);
       const pendingKey = sessionKey(engine, null, workspacePath);
+      let restoredDraft: typeof state.parkedPendingChats[string] | undefined;
       if (state.forkingByKey[pendingKey]) return;
       if (engine !== state.activeEngine) writeStored(ENGINE_PREF_KEY, engine);
       // Before activation: callers clear center surfaces and the /new draft here.
@@ -377,6 +395,7 @@ export function createTabActions(
               : s.pendingRuntimeSwitch;
         persistTabs(openTabs, tab);
         if (saved) {
+          restoredDraft = saved;
           const parkedPendingChats = { ...s.parkedPendingChats };
           delete parkedPendingChats[pendingKey];
           return {
@@ -410,6 +429,7 @@ export function createTabActions(
         delete drafts[UNBOUND_DRAFT_KEY];
         return { ...clean, openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, drafts, ...attachments };
       });
+      if (restoredDraft) restoreSelectedBot(workspacePath, null, restoredDraft.selectedBot ?? null);
       // New-chat entry points (sidebar, ⌘N, workspace plus) skip activateTab,
       // so announce the switch here — otherwise plugins keep the previous
       // session's provider/model (and its sessionId) as the active one.

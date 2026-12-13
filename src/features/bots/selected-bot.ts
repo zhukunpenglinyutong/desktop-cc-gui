@@ -20,6 +20,12 @@ const STORAGE_KEY = "ccgui-next.selectedBotByThread:v1";
 /** v1 key: agent picks. Read once and converted, never written back. */
 const LEGACY_STORAGE_KEY = "ccgui-next.selectedAgentByThread:v1";
 const DRAFT_SESSION = "draft";
+const selectionVersions = new Map<string, number>();
+let nextSelectionVersion = 0;
+
+function bumpSelectionVersion(key: string): void {
+  selectionVersions.set(key, ++nextSelectionVersion);
+}
 
 export interface SelectedBot {
   id: string;
@@ -98,6 +104,7 @@ function loadInitial(): Record<string, SelectedBot> {
 interface SelectedBotState {
   byThread: Record<string, SelectedBot>;
   select(key: string, bot: SelectedBot): void;
+  restore(key: string, bot: SelectedBot): void;
   /** Merge fields into an existing pick (used to freeze the prompt block). */
   patch(key: string, patch: Partial<SelectedBot>): void;
   clear(key: string): void;
@@ -115,8 +122,14 @@ function persist(
 
 const useSelectedBotStore = create<SelectedBotState>((set, get) => ({
   byThread: loadInitial(),
-  select: (key, bot) =>
-    set((s) => persist({ ...s.byThread, [key]: { ...bot, block: undefined } })),
+  select: (key, bot) => {
+    bumpSelectionVersion(key);
+    set((s) => persist({ ...s.byThread, [key]: { ...bot, block: undefined } }));
+  },
+  restore: (key, bot) => {
+    bumpSelectionVersion(key);
+    set((s) => persist({ ...s.byThread, [key]: bot }));
+  },
   patch: (key, patch) =>
     set((s) => {
       const current = s.byThread[key];
@@ -126,6 +139,7 @@ const useSelectedBotStore = create<SelectedBotState>((set, get) => ({
   clear: (key) =>
     set((s) => {
       if (!(key in s.byThread)) return s;
+      bumpSelectionVersion(key);
       const next = { ...s.byThread };
       delete next[key];
       return persist(next);
@@ -136,6 +150,8 @@ const useSelectedBotStore = create<SelectedBotState>((set, get) => ({
       const nextKey = selectedBotKey(root, sessionId);
       const bot = s.byThread[draftKey];
       if (!bot || s.byThread[nextKey]) return s;
+      bumpSelectionVersion(draftKey);
+      bumpSelectionVersion(nextKey);
       const next = { ...s.byThread, [nextKey]: bot };
       delete next[draftKey];
       return persist(next);
@@ -146,6 +162,7 @@ const useSelectedBotStore = create<SelectedBotState>((set, get) => ({
     const next: Record<string, SelectedBot> = {};
     for (const [key, bot] of Object.entries(byThread)) {
       if (bot.id !== botId) next[key] = bot;
+      else bumpSelectionVersion(key);
     }
     set(persist(next));
   },
@@ -175,6 +192,14 @@ export function getSelectedBot(
   return useSelectedBotStore.getState().byThread[selectedBotKey(root, sessionId)] ?? null;
 }
 
+/** Monotonic per-thread pick version; freezing or refreshing the prompt does not change it. */
+export function getSelectedBotSelectionVersion(
+  root: string,
+  sessionId: string | null,
+): number {
+  return selectionVersions.get(selectedBotKey(root, sessionId)) ?? 0;
+}
+
 /** Non-hook select, the write half of getSelectedBot (send path, tests). */
 export function selectSelectedBot(
   root: string,
@@ -182,6 +207,14 @@ export function selectSelectedBot(
   bot: SelectedBot,
 ): void {
   useSelectedBotStore.getState().select(selectedBotKey(root, sessionId), bot);
+}
+
+/** Move a saved draft's exact selection, including its frozen prompt. */
+export function restoreSelectedBot(root: string, sessionId: string | null, bot: SelectedBot | null): void {
+  const store = useSelectedBotStore.getState();
+  const key = selectedBotKey(root, sessionId);
+  if (!bot) { store.clear(key); return; }
+  store.restore(key, bot);
 }
 
 /** Non-hook clear for the send path (e.g. a built-in pick whose catalog

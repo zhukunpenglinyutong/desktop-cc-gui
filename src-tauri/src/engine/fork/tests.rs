@@ -126,6 +126,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("先看一眼仓库结构"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     let cut0 = fork_keep_count(&path, &anchor0, &parsed.messages, &frames).unwrap();
@@ -145,6 +146,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("/aimax:code-review 审查1772"),
         seq_hint: Some(3),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     let cut1 = fork_keep_count(&path, &anchor1, &parsed.messages, &frames).unwrap();
@@ -169,6 +171,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex(""),
         seq_hint: Some(5),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     let cut2 = fork_keep_count(&path, &anchor2, &parsed.messages, &frames).unwrap();
@@ -193,6 +196,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("你能干啥"),
         seq_hint: Some(6),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     let cut = fork_keep_count(&path, &anchor, &parsed.messages, &frames)
@@ -225,6 +229,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("转录本里没有这句话"),
         seq_hint: None,
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     assert_eq!(
@@ -281,6 +286,7 @@ fn claude_fork_cut_keeps_the_whole_file_at_the_last_turn() {
         user_text_sha256: text_sha256_hex("你好"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     let cut = fork_keep_count(&path, &anchor, &parsed.messages, &frames)
@@ -399,6 +405,7 @@ fn codex_anchoring_the_second_user_message_of_a_turn_still_cuts_that_turn() {
         user_text_sha256: text_sha256_hex("第一轮追问"),
         seq_hint: Some(2),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     // 轮 1 的 `task_complete` 在第 4 行（含端点）⇒ 切点 5。
@@ -476,6 +483,7 @@ fn codex_cut_lands_between_complete_turns() {
         user_text_sha256: text_sha256_hex("第二轮提问"),
         seq_hint: Some(2),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     assert_eq!(fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()), Some(usize::MAX), "锚点是最后一轮 ⇒ 整份搬走（与 Claude 的哨兵对齐）");
@@ -485,6 +493,7 @@ fn codex_cut_lands_between_complete_turns() {
         user_text_sha256: text_sha256_hex("第一轮提问"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     assert_eq!(fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()), Some(6));
@@ -494,6 +503,7 @@ fn codex_cut_lands_between_complete_turns() {
         user_text_sha256: text_sha256_hex("不存在的提问"),
         seq_hint: None,
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     assert_eq!(fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()), None);
@@ -1265,6 +1275,7 @@ fn codex_cut_never_lands_inside_a_turn() {
         user_text_sha256: text_sha256_hex("唯一一轮"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     assert_eq!(fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()), None);
@@ -1356,6 +1367,7 @@ fn anchor_locating_survives_extreme_seq_hints() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: hint,
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
 
@@ -1371,6 +1383,7 @@ fn anchor_locating_survives_extreme_seq_hints() {
         user_text_sha256: text_sha256_hex(text).to_ascii_uppercase(),
         seq_hint: Some(3),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     assert_eq!(anchor_hit_index(&parsed, &upper), Some(1));
@@ -1379,6 +1392,7 @@ fn anchor_locating_survives_extreme_seq_hints() {
         user_text_sha256: text_sha256_hex("转录本里没有这句话"),
         seq_hint: Some(i64::MIN),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
     assert_eq!(anchor_hit_index(&parsed, &missing), None);
@@ -1410,6 +1424,7 @@ fn seq_hint_drift_is_what_decides_whether_the_earlier_duplicate_wins() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: Some(hint),
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
 
@@ -1452,6 +1467,7 @@ fn resolve_fork_plan_carries_the_source_workspace_and_honest_tip_flag() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: hint,
         tail_occurrence: None,
+        rewind_before: None,
         source_revision: None,
     };
 
@@ -1752,6 +1768,7 @@ fn tail_occurrence_pins_the_exact_duplicate_regardless_of_seq_drift() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: hint,
         tail_occurrence: tail,
+        rewind_before: None,
         source_revision: None,
     };
 
@@ -1796,6 +1813,7 @@ fn codex_rewind_forks_only_when_the_retained_rollout_is_small() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: None,
         tail_occurrence: Some(0),
+        rewind_before: None,
         source_revision: None,
     };
 
@@ -2047,7 +2065,7 @@ fn rewind_confirmation_rejects_a_duplicate_appended_after_preview() {
         json!({"type":"session_meta","payload":{"id":id,"cwd":"C:/repo"}}), msg("continue"), msg("edit me"));
     let (dir, db, path) = fork_source_fixture("codex", id, "C:/repo", &body);
     let mut anchor = ForkAnchor { user_text_sha256: text_sha256_hex("continue"), seq_hint: None,
-        tail_occurrence: Some(0), source_revision: None };
+        tail_occurrence: Some(0), rewind_before: None, source_revision: None };
     anchor.source_revision = Some(preview_rewind_revision(&db, "codex", id, &anchor).unwrap());
     use std::io::Write;
     writeln!(std::fs::OpenOptions::new().append(true).open(path).unwrap(), "{}\n{end}", msg("continue")).unwrap();
@@ -2055,4 +2073,68 @@ fn rewind_confirmation_rejects_a_duplicate_appended_after_preview() {
     assert!(error.contains("rewind_source_changed"), "{error}");
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rewind_preview_rejects_a_stale_predecessor_before_any_branch_is_written() {
+    use serde_json::json;
+    let id = "01a191b1-7741-71b1-b55b-74b820b5210f";
+    let msg = |text: &str| json!({"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+    let end = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+    let body = format!("{}\n{}\n{end}\n{}\n{end}\n{}\n{end}\n",
+        json!({"type":"session_meta","payload":{"id":id,"cwd":"C:/repo"}}),
+        msg("continue"), msg("edit me"), msg("continue"));
+    let (dir, db, _) = fork_source_fixture("codex", id, "C:/repo", &body);
+    let anchor = ForkAnchor {
+        user_text_sha256: text_sha256_hex("continue"), seq_hint: None, tail_occurrence: Some(0),
+        source_revision: None, rewind_before: Some(anchor::RewindTarget {
+            user_text_sha256: text_sha256_hex("edit me"), transcript_timestamp: None,
+        }),
+    };
+    assert!(preview_rewind_revision(&db, "codex", id, &anchor).unwrap_err().contains("rewind_source_changed"));
+    assert!(fork_session_blocking(&db, "codex", id, Some(&anchor), true).unwrap_err().contains("rewind_source_changed"));
+    let count: i64 = db.0.lock().query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 1);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rewind_same_native_turn_followup_requires_summary_instead_of_retaining_the_edit() {
+    use serde_json::json;
+    let id = "01a191b1-7741-71b1-b55b-74b820b5210f";
+    let msg = |text: &str| json!({"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+    for separate_turns in [false, true] {
+        let mut rows = vec![
+            json!({"type":"session_meta","payload":{"id":id,"cwd":"C:/repo"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started"}}), msg("original question"),
+        ];
+        let end = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+        if separate_turns { rows.push(end.clone()); }
+        rows.push(msg("followup to edit"));
+        rows.push(end);
+        let body: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        let (dir, db, _) = fork_source_fixture("codex", id, "C:/repo", &body);
+        let mut anchor = ForkAnchor {
+            user_text_sha256: text_sha256_hex("original question"), seq_hint: None, tail_occurrence: Some(0),
+            source_revision: None, rewind_before: Some(anchor::RewindTarget {
+                user_text_sha256: text_sha256_hex("followup to edit"), transcript_timestamp: None,
+            }),
+        };
+        if separate_turns {
+            anchor.source_revision = Some(preview_rewind_revision(&db, "codex", id, &anchor).unwrap());
+            let plan = fork_session_blocking(&db, "codex", id, Some(&anchor), true).unwrap();
+            let source = crate::history::reader::session_meta_by_id(&db, "codex", &plan.target_session_id).unwrap().unwrap();
+            let transcript = std::fs::read_to_string(source.file_path).unwrap();
+            assert!(transcript.contains("original question"));
+            assert!(!transcript.contains("followup to edit"));
+        } else {
+            assert_eq!(preview_rewind_revision(&db, "codex", id, &anchor).unwrap_err(), "rewind_native_unavailable");
+            assert_eq!(fork_session_blocking(&db, "codex", id, Some(&anchor), true).unwrap_err(), "rewind_native_unavailable");
+        }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

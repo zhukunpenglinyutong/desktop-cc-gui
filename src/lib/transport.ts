@@ -69,9 +69,9 @@ class WebBridge {
     ) {
       return this.openGate!;
     }
-    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(
-      `${proto}://${location.host}/ws?token=${encodeURIComponent(webToken ?? "")}`,
+      `${proto}://${window.location.host}/ws?token=${encodeURIComponent(webToken ?? "")}`,
     );
     this.ws = ws;
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -150,7 +150,10 @@ class WebBridge {
     // Keep retrying: the desktop may have restarted the bridge.
     const delay = this.retryMs;
     this.retryMs = Math.min(this.retryMs * 2, RETRY_MAX_MS);
-    setTimeout(() => void this.ensure(), delay);
+    setTimeout(() => {
+      if (typeof window === "undefined") return;
+      void this.ensure();
+    }, delay);
   }
 
   async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {

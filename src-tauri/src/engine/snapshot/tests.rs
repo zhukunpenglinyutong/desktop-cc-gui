@@ -363,6 +363,46 @@ fn permission_only_changes_conflict_in_preview_and_restore() {
 }
 
 #[test]
+fn earlier_delete_conflicts_with_later_delete_in_preview_and_confirmation() {
+    for later_session in ["session", "another-session"] {
+        let ws = Workspace::new();
+        let mut first = ws.turn();
+        first.engine = "codex".into();
+        first.codex_turn_id = Some("delete-first".into());
+        let delete = |turn: &mut Turn, bytes: &str| {
+            let item = json!({
+                "id":turn.live_turn_id, "status":"completed",
+                "changes":[{"path":"list.txt","kind":{"type":"delete"},"diff":bytes}]
+            });
+            tools::codex_changes(turn, &item, true);
+        };
+        delete(&mut first, "first version\n");
+        ws.save(&mut first, "session", FIRST);
+        let approved = preview(&first.db, &ws.0, "codex", "session", &ws.0, &anchor(FIRST)).unwrap();
+        assert_eq!(approved.files, ["list.txt"]);
+        fs::write(ws.0.join("list.txt"), "second version\n").unwrap();
+        fs::remove_file(ws.0.join("list.txt")).unwrap();
+        let mut second = ws.turn();
+        second.engine = "codex".into();
+        second.codex_turn_id = Some("delete-second".into());
+        delete(&mut second, "second version\n");
+        ws.save(&mut second, later_session, SECOND);
+        let stale = preview(&first.db, &ws.0, "codex", "session", &ws.0, &anchor(FIRST)).unwrap();
+        assert!(stale.files.is_empty());
+        assert_eq!(stale.conflicts, ["list.txt"]);
+        let report = restore(&first.db, &ws.0, "codex", "session", &ws.0, &anchor(FIRST), &approved.files).unwrap();
+        assert!(report.reverted.is_empty());
+        assert_eq!(report.conflicts, ["list.txt"]);
+        assert!(!ws.0.join("list.txt").exists());
+        let latest = preview(&second.db, &ws.0, "codex", later_session, &ws.0, &anchor(SECOND)).unwrap();
+        assert_eq!(latest.files, ["list.txt"]);
+        let report = restore(&second.db, &ws.0, "codex", later_session, &ws.0, &anchor(SECOND), &latest.files).unwrap();
+        assert_eq!(report.reverted, ["list.txt"]);
+        assert_eq!(fs::read(ws.0.join("list.txt")).unwrap(), b"second version\n");
+    }
+}
+
+#[test]
 fn a_result_that_does_not_match_the_expected_write_is_skipped() {
     let ws = Workspace::new();
     let mut turn = ws.turn();

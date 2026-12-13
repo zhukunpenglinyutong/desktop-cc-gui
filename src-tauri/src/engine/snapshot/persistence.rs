@@ -20,6 +20,10 @@ static STORAGE: Mutex<()> = Mutex::new(());
 #[derive(Deserialize, Serialize)]
 pub(super) struct StoredTurn {
     live_turn_id: String,
+    #[serde(default)]
+    started_at_ms: Option<i64>,
+    #[serde(default)]
+    touched_paths: Vec<String>,
     pub(super) blob_id: Option<String>,
     pub(super) files: BTreeMap<String, StoredFile>,
     pub(super) incomplete: bool,
@@ -179,6 +183,13 @@ pub(super) fn save(turn: &Turn, session_id: &str, home: &Path) -> Result<(), Str
     }
     let data = StoredTurn {
         live_turn_id: turn.live_turn_id.clone(),
+        started_at_ms: Some(turn.started_at_ms),
+        touched_paths: turn
+            .files
+            .keys()
+            .chain(turn.skipped.iter())
+            .cloned()
+            .collect(),
         blob_id,
         files,
         skipped,
@@ -219,13 +230,13 @@ pub(super) fn load(
         (None, Some(timestamp)) => Some(super::transcript_key(timestamp, &prompt_hash)),
         _ => return Ok(None),
     };
-    let (turn_key, json): (String, String) = {
+    let (rowid, turn_key, json): (i64, String, String) = {
         let _storage = STORAGE.lock();
         let conn = db.0.lock();
         migrate(&conn).map_err(|error| error.to_string())?;
         let mut statement = conn
             .prepare(
-                "SELECT anchor_hash, manifest_json FROM turn_snapshots
+                "SELECT rowid, anchor_hash, manifest_json FROM turn_snapshots
              WHERE engine=?1 AND session_id=?2 AND phase=?3 AND created_at>=?4
              AND (anchor_hash=?5 OR json_extract(manifest_json, '$.live_turn_id')=?6)
              LIMIT 2",
@@ -247,6 +258,7 @@ pub(super) fn load(
         let result = (
             row.get(0).map_err(|error| error.to_string())?,
             row.get(1).map_err(|error| error.to_string())?,
+            row.get(2).map_err(|error| error.to_string())?,
         );
         if rows.next().map_err(|error| error.to_string())?.is_some() {
             return Ok(None);
@@ -257,7 +269,56 @@ pub(super) fn load(
     if !super::matching_transcript_turn(&turns, &turn_key, &prompt_hash) {
         return Ok(None);
     }
-    let data: StoredTurn = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    let mut data: StoredTurn = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    // Absence (and even identical bytes) cannot prove that no later turn
+    // touched the path. Check all engines/sessions in the same workspace.
+    let prefix = format!("{}:", hash(root.as_os_str().as_encoded_bytes()));
+    let later = {
+        let _storage = STORAGE.lock();
+        let conn = db.0.lock();
+        let mut statement = conn
+            .prepare(
+                "SELECT rowid, manifest_json FROM turn_snapshots
+             WHERE substr(session_id, 1, length(?1))=?1 AND rowid<>?2
+             AND phase IN (?3, ?4)",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![prefix, rowid, PHASE, LEGACY_TOOL_PHASE], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?
+    };
+    for (other_rowid, json) in later {
+        let other: StoredTurn = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+        let later_or_unknown = match (data.started_at_ms, other.started_at_ms) {
+            (Some(selected), Some(other)) => other >= selected || other_rowid > rowid,
+            _ => true,
+        };
+        if later_or_unknown {
+            let conflicts: Vec<_> = data
+                .files
+                .keys()
+                .filter(|path| {
+                    other
+                        .files
+                        .keys()
+                        .chain(other.skipped.iter())
+                        .chain(other.touched_paths.iter())
+                        .any(|candidate| super::same_path(path, candidate))
+                })
+                .cloned()
+                .collect();
+            for path in conflicts {
+                data.files.remove(&path);
+                if !data.skipped.contains(&path) {
+                    data.skipped.push(path);
+                }
+            }
+        }
+    }
     if let Some(id) = &data.blob_id {
         if !blob_file(home, id, false).is_ok_and(|path| path.is_file()) {
             return Ok(None);

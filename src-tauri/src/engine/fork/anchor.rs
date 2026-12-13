@@ -40,6 +40,60 @@ pub struct ForkAnchor {
     /// Content revision verified by rewind preview; confirmation must match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
+    /// Editing must also verify the excluded message, not just its predecessor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind_before: Option<RewindTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindTarget {
+    pub user_text_sha256: String,
+    pub transcript_timestamp: Option<String>,
+}
+
+pub(super) fn verify_rewind_boundary(
+    engine: &str,
+    path: &Path,
+    anchor: &ForkAnchor,
+    keep: usize,
+    parsed: &[crate::history::Message],
+    accepted: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let Some(target) = &anchor.rewind_before else {
+        return Ok(());
+    };
+    let users: Vec<_> = parsed.iter().filter(|row| row.role == "user").collect();
+    let hits: Vec<_> = users
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            text_sha256_hex(&row.text).eq_ignore_ascii_case(&target.user_text_sha256)
+                && target
+                    .transcript_timestamp
+                    .as_ref()
+                    .is_none_or(|ts| row.ts.as_ref() == Some(ts))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let [target_index] = hits.as_slice() else {
+        return Err("rewind_source_changed: selected message is ambiguous; refresh history".into());
+    };
+    if anchor_turn(parsed, anchor).and_then(|index| index.checked_add(1)) != Some(*target_index) {
+        return Err("rewind_source_changed: selected message boundary changed; refresh history".into());
+    }
+    let reader = crate::history::open_line_reader(engine, path)?;
+    let lines = crate::history::user_row_lines(engine, reader, accepted);
+    let target_line = lines
+        .get(*target_index)
+        .copied()
+        .ok_or("rewind_native_unavailable")?;
+    if keep > target_line {
+        // Codex/dsh may put multiple visible user messages in one native turn.
+        // Its completed-turn cut would retain the message being edited.
+        return Err("rewind_native_unavailable".into());
+    }
+    Ok(())
 }
 
 
@@ -367,6 +421,7 @@ mod codex_cut_tests {
             user_text_sha256: text_sha256_hex(anchor_text),
             seq_hint: None,
             tail_occurrence: None,
+            rewind_before: None,
             source_revision: None,
         };
         let keep = fork_keep_count_codex(&source, &anchor, &parsed, &HashSet::new())

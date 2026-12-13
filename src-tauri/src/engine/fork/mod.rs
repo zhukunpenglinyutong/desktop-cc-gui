@@ -415,6 +415,12 @@ fn checked_fork_plan(
     }
     let source = crate::history::reader::session_meta_by_id(db, engine, session_id)?
         .ok_or(NATIVE_UNAVAILABLE)?;
+    if let Some(anchor) = at.filter(|anchor| anchor.rewind_before.is_some()) {
+        let path = Path::new(&source.file_path);
+        let (accepted, _) = db.accepted_internal_frames(engine, session_id)?;
+        let parsed = crate::history::parse_session_file(engine, path, &accepted)?;
+        anchor::verify_rewind_boundary(engine, path, anchor, keep, &parsed.messages, &accepted)?;
+    }
     let keep = replay::bounded_native_prefix(engine, Path::new(&source.file_path), keep)?;
     if let Some(expected) = expected_revision {
         if source_revision(db, engine, session_id)? != expected {

@@ -60,6 +60,7 @@ import {
   clearSelectedBot,
   freezeSelectedBotBlock,
   getSelectedBot,
+  getSelectedBotSelectionVersion,
   migrateSelectedBot,
 } from "@/features/bots/selected-bot";
 import { buildBotPromptBlock } from "@/features/bots/bot-block";
@@ -186,7 +187,14 @@ export function createMessagingActions(
     // The block is frozen on first send: the rest of this session reuses that
     // exact text, so editing the bot mid-conversation cannot change a prompt
     // the model has already been primed with (and the prefix cache holds).
-    const selectedBot = getSelectedBot(tab.workspacePath, tab.sessionId);
+    const selectedBot = options?.includeSelectedBot === false
+      ? null
+      : getSelectedBot(tab.workspacePath, tab.sessionId);
+    // A pick can change A → B → A while preparation is pending. Compare its
+    // version, not just its id, without treating our own prompt freeze as a pick.
+    const selectionVersion = getSelectedBotSelectionVersion(tab.workspacePath, tab.sessionId);
+    const selectionIsCurrent = () => options?.includeSelectedBot === false ||
+      getSelectedBotSelectionVersion(tab.workspacePath, tab.sessionId) === selectionVersion;
     // 记忆工具每次发送都要重新挂载（每次发送都是一个新进程）；冻结的只是
     // 提示词。能挂的条件：选中了自定义 Bot、它开着记忆、这个引擎支持 MCP。
     const pinnedBot = selectedBot ? botById(selectedBot.id) : null;
@@ -207,6 +215,7 @@ export function createMessagingActions(
         // send the bare text.
         try {
           const resolved = await ipc.resolveEnabledBuiltInAgent(selectedBot.id);
+          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return;
           const block = buildBotBlock({
             name: resolved.name,
             icon: resolved.icon ?? undefined,
@@ -217,6 +226,7 @@ export function createMessagingActions(
           freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
           prompt += `\n\n${block}`;
         } catch {
+          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return;
           clearSelectedBot(tab.workspacePath, tab.sessionId);
           agentResolveError = i18n.t("chat.agentUnavailable");
         }
@@ -224,6 +234,7 @@ export function createMessagingActions(
         const bot = botById(selectedBot.id);
         if (bot) {
           const block = await buildBotPromptBlock(bot, { memoryToolAvailable });
+          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return;
           freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
           prompt += `\n\n${block}`;
         } else {
@@ -234,12 +245,18 @@ export function createMessagingActions(
         }
       }
     }
+    if (options?.isCurrent && !options.isCurrent()) return;
     const engine = tab.engine;
-    const key = sessionKey(engine, tab.sessionId, tab.workspacePath);
+    // A plugin's fresh run must never share the composer's pending state,
+    // even while the backend has not assigned its native id.
+    const independent = tab.sessionId === null && options?.allowRewindContext === false;
+    const isolatedId = independent ? newId() : null;
+    const key = isolatedId ? `run:${isolatedId}` : sessionKey(engine, tab.sessionId, tab.workspacePath);
     const session = get().bySession[key];
     if (get().forkingByKey[key]) return;
-    const continuation = tab.sessionId === null ? session?.continuation : undefined;
-    const rewindAttachments = Boolean(session?.rewindAttachments);
+    const useRewind = options?.allowRewindContext !== false;
+    const continuation = useRewind && tab.sessionId === null ? session?.continuation : undefined;
+    const rewindAttachments = useRewind && Boolean(session?.rewindAttachments);
     const sizeError = !promptFits(prompt) ? "chat.promptTooLarge"
       : rewindAttachments && new Set(images).size > MAX_SEND_IMAGES ? "chat.sendImagesTooLarge" : null;
     if (sizeError) {
@@ -365,7 +382,7 @@ export function createMessagingActions(
     // A pending switch prepares its handoff in beforeSwitch, which must run
     // before the turn's contributions are collected so the first target turn
     // carries the handoff (and not the second one).
-    const pendingSwitch = get().pendingRuntimeSwitch;
+    const pendingSwitch = independent ? null : get().pendingRuntimeSwitch;
     let switchEvent: RuntimeSwitchEvent | null = null;
     if (
       pendingSwitch &&
@@ -384,7 +401,7 @@ export function createMessagingActions(
       await runBeforeSwitch(switchEvent);
       if (pendingSend.cancelled) return;
     }
-    const scope = sessionContributionScope(engine, tab.sessionId, tab.workspacePath);
+    const scope = sessionContributionScope(engine, isolatedId ?? tab.sessionId, tab.workspacePath);
     const beforeTurn = await collectBeforeTurnContributions({
       runId: hookRunId,
       turnId: hookRunId,
@@ -412,6 +429,9 @@ export function createMessagingActions(
       sessionId: tab.sessionId,
       workspace,
       captures: beforeTurn.internalMessageCaptures.filter(isInternalMessageCaptureActive),
+      independent,
+      contributionScope: independent ? scope : undefined,
+      routeKey: key,
     });
     // Refresh independently: a slow history read must not delay sending or Stop.
     void get().refreshSessionUsage(key);
@@ -504,13 +524,13 @@ export function createMessagingActions(
       if (result.sessionId && !tab.sessionId
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
         // Preassigned native id (grok): adopt immediately.
-        migrateSelectedBot(tab.workspacePath, result.sessionId);
+        if (!independent) migrateSelectedBot(tab.workspacePath, result.sessionId);
         const newKey = sessionKey(
           engine,
           result.sessionId,
           tab.workspacePath,
         );
-        adoptNativeContributions(set, engine, tab.workspacePath, result.sessionId);
+        adoptNativeContributions(set, engine, tab.workspacePath, result.sessionId, independent ? scope : undefined);
         if (model) {
           void ipc
             .rememberSessionModel?.(engine, result.sessionId, model)
@@ -532,7 +552,7 @@ export function createMessagingActions(
         // adopted it and announced the activation.
         const before = get().active;
         const activeWasPending =
-          before?.engine === engine &&
+          !independent && before?.engine === engine &&
           before.sessionId === null &&
           before.workspacePath === tab.workspacePath;
         set((s) => {
@@ -547,7 +567,7 @@ export function createMessagingActions(
           const openTabs = dedupeTabs(
             s.openTabs.map((t) => {
               if (
-                stamped ||
+                independent || stamped ||
                 t.engine !== engine ||
                 t.sessionId !== null ||
                 t.workspacePath !== tab.workspacePath
@@ -561,7 +581,7 @@ export function createMessagingActions(
           // Only the active tab adopts the native id on `active`; a
           // background drain leaves the user's current tab untouched.
           const active =
-            s.active &&
+            !independent && s.active &&
             s.active.engine === engine &&
             s.active.sessionId === null &&
             s.active.workspacePath === tab.workspacePath
@@ -571,7 +591,7 @@ export function createMessagingActions(
           // native key: the composer reads the native key afterwards, so a
           // draft left under `new:` would read back as "" and wipe the field.
           const drafts = { ...s.drafts };
-          if (newKey !== key && drafts[key] !== undefined) {
+          if (!independent && newKey !== key && drafts[key] !== undefined) {
             if (drafts[newKey] === undefined) drafts[newKey] = drafts[key];
             delete drafts[key];
           }
@@ -584,7 +604,7 @@ export function createMessagingActions(
           // pull a picture pasted since into the next new chat (same key)
           // over to this session.
           const attachments =
-            s.bySession[key] !== undefined ? moveComposerState(s, key, newKey) : {};
+            !independent && s.bySession[key] !== undefined ? moveComposerState(s, key, newKey) : {};
           return {
             bySession,
             openTabs,
@@ -733,6 +753,15 @@ export function createMessagingActions(
     let accepted = false;
     void sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
+      isCurrent: () => {
+        if (accepted) return true;
+        const current = get().bySession[key];
+        const currentTab = get().openTabs.some((candidate) =>
+          sessionKey(candidate.engine, candidate.sessionId, candidate.workspacePath) === key,
+        );
+        return currentTab && !current?.streaming && !get().streamingByKey[key]
+          && !get().forkingByKey[key] && current?.queue[0]?.id === head.id;
+      },
       onAccepted: () => {
         accepted = true;
         drainingQueue.delete(key);
@@ -858,23 +887,40 @@ export function createMessagingActions(
     for (const [runId, routed] of runRouting) {
       if (routed === key) deadRunIds.push(runId);
     }
-    settleInterruptedSession(key);
+    // Park the queue while Stop is pending, but do not settle the turn or
+    // discard run ownership until the backend accepts a stop. A rejected
+    // request must leave the run active and retryable.
+    patchSession(set, key, { interrupted: true });
     // Registry is keyed by native session id once known; before that the
     // run id routes. Try both.
     const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
-    if (sessionId && !key.startsWith("new:"))
-      await ipc.interruptSession(sessionId).catch(() => false);
+    const hasSessionId = Boolean(sessionId && !key.startsWith("new:"));
+    const sessionStop = hasSessionId
+      ? ipc.interruptSession(sessionId).then((accepted) => accepted, () => false)
+      : Promise.resolve(false);
     // Independent kills, one IPC call per routed run — fired together.
-    await Promise.all(
-      deadRunIds.map((runId) => ipc.interruptSession(runId).catch(() => false)),
+    const runStops = await Promise.all(
+      deadRunIds.map((runId) => ipc.interruptSession(runId).then((accepted) => accepted, () => false)),
     );
-    // The runs are dead: drop their routing and usage entries so the maps
-    // cannot grow forever. (A late done event would also remove them.)
-    for (const runId of deadRunIds) {
-      // Plugins observing this turn must receive its cancelled terminal state;
-      // without it a registered lifecycle never settles.
-      settleInterruptedRun(key, runId);
+    const acceptedSession = await sessionStop;
+    const acceptedRuns = deadRunIds.filter((_runId, index) => runStops[index]);
+    const terminalRuns = deadRunIds.filter((runId) => !runRouting.has(runId));
+    const completedRuns = new Set([...acceptedRuns, ...terminalRuns]);
+    const allRunsComplete = deadRunIds.length > 0 && completedRuns.size === deadRunIds.length;
+    const accepted = deadRunIds.length === 0
+      ? acceptedSession || Boolean(pendingSend)
+      : allRunsComplete || (acceptedSession && deadRunIds.every((runId) => !runRouting.has(runId)));
+    const newerRun = [...runRouting].some(([runId, route]) => route === key && !deadRunIds.includes(runId));
+    for (const runId of acceptedRuns) settleInterruptedRun(key, runId);
+    const stillRunning = deadRunIds.some((runId) => runRouting.has(runId)) || Boolean(pendingSends.get(key));
+    if (accepted && !stillRunning && !newerRun) {
+      settleInterruptedSession(key);
+    } else if (stillRunning) {
+      // At least one run was not accepted (even if the session-level request
+      // succeeded). Preserve the active lifecycle and allow Stop to be retried.
+      patchSession(set, key, { interrupted: false });
     }
+    if (!accepted) throw new Error("run_stop_failed");
     // Refresh without holding Stop: the read can take three loads with
     // backoff, and Stop must complete immediately (every other caller
     // fires and forgets).

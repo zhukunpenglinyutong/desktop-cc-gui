@@ -1,6 +1,8 @@
 pub(crate) mod session_reference;
 pub use session_reference::{resolve_session_reference, ReferenceMessage};
-pub(crate) use session_reference::{prune_session_references, write_session_reference};
+pub(crate) use session_reference::prune_session_references;
+#[cfg(windows)]
+pub(crate) use session_reference::write_session_reference;
 #[cfg(test)]
 use session_reference::resolve_session_reference_blocking;
 

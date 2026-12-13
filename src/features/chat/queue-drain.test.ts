@@ -1,4 +1,4 @@
-import { selectSelectedBot, freezeSelectedBotBlock, clearSelectedBot } from "@/features/bots/selected-bot";
+import { selectSelectedBot, freezeSelectedBotBlock, clearSelectedBot, getSelectedBot } from "@/features/bots/selected-bot";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
@@ -17,6 +17,7 @@ vi.mock("@/lib/ipc", () => ({
     listArchivedSessions: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
     sendMessage: vi.fn(async () => ({ runId: `queued-run-${++runCounter}`, sessionId: null })),
+    resolveEnabledBuiltInAgent: vi.fn(async () => ({ name: "Large", prompt: "preset", icon: null })),
     interruptSession: vi.fn(async () => true),
     rememberSessionModel: vi.fn(async () => {}),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null })),
@@ -84,6 +85,9 @@ describe("queued messages after a turn settles", () => {
       active: TAB,
       activeEngine: "claude",
       openTabs: [TAB],
+      streamingByKey: {},
+      forkingByKey: {},
+      drafts: {},
       models: { claude: "claude-sonnet-4" },
       bySession: {
         [KEY]: {
@@ -133,6 +137,91 @@ describe("queued messages after a turn settles", () => {
       expect(ipc.sendMessage).not.toHaveBeenCalled();
       expect(queueOf()).toEqual([{ id: "large", text, images, queuedAt: 0 }]);
     } finally { clearSelectedBot(WS, TAB.sessionId); }
+  });
+
+  it.each(["remove", "clear", "edit", "reorder", "close", "busy"])("does not send a stale queue head after %s while its assistant preset is loading", async (change) => {
+    let finish!: (value: Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>) => void;
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    selectSelectedBot(WS, TAB.sessionId, { id: "async-bot", name: "Large", avatar: { type: "emoji", value: "🎨" }, source: "builtIn" });
+    useChatStore.setState((s) => ({ bySession: { ...s.bySession, [KEY]: {
+      ...s.bySession[KEY], queue: [{ id: "async-head", text: "old queued prompt", images: [], queuedAt: 0 }],
+    } } }));
+    try {
+      await settle("done");
+      await vi.waitFor(() => expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledOnce());
+      if (change === "clear") useChatStore.getState().clearQueue(KEY);
+      else if (change === "edit") {
+        useChatStore.getState().setDraft(KEY, "old queued prompt");
+        useChatStore.getState().removeQueued("async-head", KEY);
+      } else if (change === "reorder") {
+        useChatStore.getState().queueMessage("replacement head", [], undefined, TAB);
+        useChatStore.getState().moveQueued("async-head", "up", KEY);
+      } else if (change === "close") useChatStore.getState().closeTab(TAB.engine, TAB.sessionId, WS);
+      else if (change === "busy") useChatStore.setState((s) => ({ bySession: { ...s.bySession, [KEY]: { ...s.bySession[KEY], streaming: true } } }));
+      else useChatStore.getState().removeQueued("async-head", KEY);
+      finish({ id: "async-bot", name: "Large", prompt: "preset", promptHash: "hash", icon: null });
+      // Cross a macrotask so every async send continuation has finished.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      if (["remove", "clear", "edit"].includes(change)) expect(queueOf()).toEqual([]);
+      if (change === "edit") expect(useChatStore.getState().drafts[KEY]).toBe("old queued prompt");
+    } finally { clearSelectedBot(WS, TAB.sessionId); }
+  });
+
+  it.each(["resolve", "reject"])("keeps a newly selected assistant intact when the queued preset %s", async (outcome) => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, TAB.sessionId, { id: "assistant-a", name: "A", avatar: { type: "emoji", value: "🅰️" }, source: "builtIn" });
+    useChatStore.setState((s) => ({ bySession: { ...s.bySession, [KEY]: {
+      ...s.bySession[KEY], queue: [{ id: "assistant-head", text: "queued prompt", images: [], queuedAt: 0 }],
+    } } }));
+    try {
+      await settle("done");
+      await vi.waitFor(() => expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledOnce());
+      selectSelectedBot(WS, TAB.sessionId, { id: "assistant-b", name: "B", avatar: { type: "emoji", value: "🅱️" }, source: "builtIn" });
+      freezeSelectedBotBlock(WS, TAB.sessionId, "B frozen instructions");
+      if (outcome === "resolve") {
+        pending.resolve({ id: "assistant-a", name: "A", prompt: "A instructions", promptHash: "a-hash", icon: null });
+      } else {
+        pending.reject(new Error("preset disabled"));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(getSelectedBot(WS, TAB.sessionId)).toMatchObject({ id: "assistant-b", block: "B frozen instructions" });
+      expect(queueOf()).toEqual([{ id: "assistant-head", text: "queued prompt", images: [], queuedAt: 0 }]);
+      await useChatStore.getState().sendQueuedNow("assistant-head", KEY);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        sessionId: TAB.sessionId, prompt: "queued prompt\n\nB frozen instructions",
+      })));
+      expect(getSelectedBot(WS, TAB.sessionId)).toMatchObject({ id: "assistant-b", block: "B frozen instructions" });
+      expect(queueOf()).toEqual([]);
+    } finally { clearSelectedBot(WS, TAB.sessionId); }
+  });
+
+  it("sends the original queued thread in the background after switching tabs", async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, TAB.sessionId, { id: "assistant-a", name: "A", avatar: { type: "emoji", value: "🅰️" }, source: "builtIn" });
+    useChatStore.setState((s) => ({ bySession: { ...s.bySession, [KEY]: {
+      ...s.bySession[KEY], queue: [{ id: "switch-head", text: "queued prompt", images: [], queuedAt: 0 }],
+    } } }));
+    try {
+      await settle("done");
+      await vi.waitFor(() => expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledOnce());
+      const otherTab = { engine: "claude", sessionId: "s-2", workspacePath: WS };
+      selectSelectedBot(WS, otherTab.sessionId, { id: "assistant-b", name: "B", avatar: { type: "emoji", value: "🅱️" }, source: "builtIn" });
+      freezeSelectedBotBlock(WS, otherTab.sessionId, "B thread instructions");
+      useChatStore.setState({ active: otherTab, openTabs: [TAB, otherTab] });
+      pending.resolve({ id: "assistant-a", name: "A", prompt: "A instructions", promptHash: "a-hash", icon: null });
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: TAB.sessionId, prompt: expect.stringContaining("A instructions") })));
+      expect(getSelectedBot(WS, TAB.sessionId)?.block).toContain("A instructions");
+      expect(getSelectedBot(WS, otherTab.sessionId)).toMatchObject({ id: "assistant-b", block: "B thread instructions" });
+      expect(useChatStore.getState().active).toBe(otherTab);
+      expect(queueOf()).toEqual([]);
+    } finally {
+      clearSelectedBot(WS, TAB.sessionId);
+      clearSelectedBot(WS, "s-2");
+    }
   });
 
   it("keeps the queue parked when the user stopped the turn", async () => {

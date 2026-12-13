@@ -256,6 +256,7 @@ pub(super) fn start(
 }
 
 pub(super) fn identify(run_id: &str, session_id: &str) {
+    let _restore = RESTORE.lock();
     let Some(active) = active_turn(run_id) else {
         return;
     };
@@ -267,6 +268,7 @@ pub(super) fn identify(run_id: &str, session_id: &str) {
 }
 
 pub(super) fn finish(run_id: &str, exiting: bool) {
+    let _restore = RESTORE.lock();
     let Some(active) = active_turn(run_id) else {
         return;
     };

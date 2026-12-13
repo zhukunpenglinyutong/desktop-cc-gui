@@ -5,11 +5,12 @@ import { sha256Hex } from "@/lib/sha256";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { engineSupportsFork, revertUnavailableReason } from "../fork";
 import { inspectTurnFiles } from "../turn-snapshots";
+import { getSelectedBot, restoreSelectedBot } from "@/features/bots/selected-bot";
 import type { LoadHistoryPage, StoreGet, StoreSet } from "./context";
 import { persistTabs, sameTab, sessionKey, type ActiveSession } from "./persistence";
 import { buildRewindContext } from "./rewind-context";
 import { sessionSelection } from "./selection";
-import { EMPTY_SESSION, resolveSessionEffort, resolveSessionModel, resolveSessionProvider, type SessionState } from "./stream";
+import { EMPTY_SESSION, resolveLaunchModel, resolveSessionEffort, resolveSessionProvider, type SessionState } from "./stream";
 import type { ChatStore, PendingRevert } from "./types";
 
 const MAX_HISTORY_PAGES = 4;
@@ -40,9 +41,12 @@ async function readPrefix(source: SessionState, anchor: TurnAnchor, load: (befor
     if (prefix === undefined) {
       for (let i = messages.length - 1; i >= 0; i--) {
         const row = messages[i];
-        if (row.role !== "user" || (remaining === undefined && row.seq !== anchor.seqHint)
+        const identified = anchor.liveTurnId ? row.liveTurnId === anchor.liveTurnId
+          : anchor.transcriptTimestamp ? row.ts === anchor.transcriptTimestamp
+          : remaining !== undefined || row.seq === anchor.seqHint;
+        if (row.role !== "user" || !identified
           || sha256Hex(row.text) !== anchor.userTextSha256) continue;
-        if (remaining !== undefined && remaining > 0) {
+        if (!anchor.liveTurnId && !anchor.transcriptTimestamp && remaining !== undefined && remaining > 0) {
           remaining--;
           continue;
         }
@@ -87,8 +91,12 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     const native = !requireSummary && engineSupportsFork(engine);
     async function check(anchor: TurnAnchor): Promise<ContextPlan | undefined> {
       try {
-        const sourceRevision = await ipc.previewRewindFork(engine, sessionId, anchor);
-        return { kind: "native", anchor: { ...anchor, sourceRevision } };
+        const verified = { ...anchor, rewindBefore: {
+          userTextSha256: turnAnchor.userTextSha256,
+          ...(turnAnchor.transcriptTimestamp ? { transcriptTimestamp: turnAnchor.transcriptTimestamp } : {}),
+        } };
+        const sourceRevision = await ipc.previewRewindFork(engine, sessionId, verified);
+        return { kind: "native", anchor: { ...verified, sourceRevision } };
       } catch (error) {
         if (!canUseSummary(error)) throw error;
       }
@@ -148,6 +156,8 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     const { engine, sessionId, workspacePath, turnAnchor } = args;
     const key = sessionKey(engine, sessionId, workspacePath);
     const pendingKey = sessionKey(engine, null, workspacePath);
+    const pendingBot = getSelectedBot(workspacePath, null);
+    const sourceBot = getSelectedBot(workspacePath, sessionId);
     set((s) => ({ actionError: null, forkingByKey: { ...s.forkingByKey, [key]: true } }));
     let lockedPending = false;
     try {
@@ -199,7 +209,8 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
       };
       const targetKey = sessionKey(replacement.engine, replacement.sessionId, replacement.workspacePath);
       set((s) => {
-        const sourceTab = s.openTabs.find((tab) => sameTab(tab, engine, sessionId, workspacePath)) ?? { engine };
+        const sourceTab: ActiveSession = s.openTabs.find((tab) => sameTab(tab, engine, sessionId, workspacePath))
+          ?? { engine, sessionId, workspacePath };
         const source = s.bySession[key];
         const tabs = s.openTabs.filter((tab) => !sameTab(tab, replacement.engine, replacement.sessionId, replacement.workspacePath));
         const index = tabs.findIndex((tab) => sameTab(tab, engine, sessionId, workspacePath));
@@ -211,8 +222,13 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
         const composerAttachments = { ...s.composerAttachments };
         const parkedPendingChats = { ...s.parkedPendingChats };
         const displaced = s.openTabs.find((tab) => sameTab(tab, engine, null, workspacePath));
-        if (isPending && displaced && (drafts[pendingKey] || composerAttachments[pendingKey])) {
-          parkedPendingChats[pendingKey] = { tab: displaced, draft: drafts[pendingKey], attachments: composerAttachments[pendingKey] };
+        if (isPending && (drafts[pendingKey] || composerAttachments[pendingKey] || pendingBot)) {
+          parkedPendingChats[pendingKey] = {
+            tab: displaced ?? { engine, sessionId: null, workspacePath },
+            draft: drafts[pendingKey],
+            attachments: composerAttachments[pendingKey],
+            selectedBot: pendingBot,
+          };
         }
         delete drafts[targetKey];
         delete composerAttachments[targetKey];
@@ -220,11 +236,13 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
           bySession[targetKey] = { ...(bySession[targetKey] ?? EMPTY_SESSION), rewindAttachments: true };
         } else {
           const activeProvider = resolveSessionProvider(sourceTab, source, s.providers[engine]);
+          const requestedModel = resolveLaunchModel(sourceTab, source, s.models[engine]) || null;
           const before = context.kind === "summary" ? context.messages : [];
           bySession[targetKey] = {
             ...EMPTY_SESSION,
             activeProvider,
-            activeModel: resolveSessionModel(sourceTab, source),
+            activeModel: requestedModel,
+            requestedModel,
             activeEffort: resolveSessionEffort(sourceTab, source),
             continuation: context.kind === "summary" ? context.continuation : undefined,
             rewindAttachments: true,
@@ -245,6 +263,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
           pendingRuntimeSwitch: isPending && handoff?.targetEngine === engine && handoff.workspacePath === workspacePath ? null : handoff,
         };
       });
+      restoreSelectedBot(workspacePath, replacement.sessionId, sourceBot);
       if (replacement.sessionId) {
         try {
           await get().selectSession(replacement.engine, replacement.sessionId, replacement.workspacePath);
