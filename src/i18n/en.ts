@@ -54,6 +54,8 @@ export const en: Messages = {
       "Quit CC GUI? All running sessions and terminals will be terminated.",
   },
   chat: {
+    qoderMcpLoginIncomplete: "Qoder did not accept the prompt after an MCP login request. Complete login in Qoder CLI and retry.",
+    qoderModelIdUnsupported: "The Qoder model ID contains characters that cannot be passed safely to the CLI.",
     processHistoryPages: "Process history pages",
     processPreviousPage: "Previous page",
     processNextPage: "Next page",

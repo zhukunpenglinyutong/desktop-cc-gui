@@ -1,4 +1,4 @@
-import { hasReportedCacheRead, parseUsage } from "../usage";
+import { hasReportedCacheRead, hasReportedInput, parseUsage } from "../usage";
 
 export interface TurnPerformance {
   tokensPerSecond: number | null;
@@ -22,7 +22,7 @@ export function turnPerformance(
     : null;
   const hasCacheRead = cacheReadReported ?? hasReportedCacheRead(usage);
   const promptTokens = parsed ? parsed.input + parsed.cacheRead + parsed.cacheWrite : 0;
-  const cacheHitPercent = parsed && hasCacheRead && promptTokens > 0
+  const cacheHitPercent = parsed && hasCacheRead && hasReportedInput(usage) && promptTokens > 0
     ? parsed.cacheRead * 100 / promptTokens
     : null;
   return {

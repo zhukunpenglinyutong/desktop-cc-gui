@@ -53,6 +53,8 @@ export const ko: Messages = {
     confirmCloseApp: "CC GUI를 종료할까요? 실행 중인 모든 세션과 터미널이 종료됩니다."
   },
   chat: {
+    qoderMcpLoginIncomplete: "Qoder MCP 로그인이 완료되지 않았습니다. Qoder CLI에서 로그인한 후 다시 시도하세요.",
+    qoderModelIdUnsupported: "Qoder 모델 ID에 CLI로 안전하게 전달할 수 없는 문자가 포함되어 있습니다.",
     "copied": "복사됨",
     "forkConversation": "대화 분기",
     "forkFailed": "대화 분기에 실패했습니다: {{reason}}",

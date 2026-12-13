@@ -480,10 +480,19 @@ fn handle_notification(
         // review, and it has no timeline row of its own.
         "thread/tokenUsage/updated" => {
             if let Some(usage) = params.get("tokenUsage") {
-                if let Some(payload) = usage_payload(usage, params.get("modelContextWindow")) {
+                let context_window = usage
+                    .get("modelContextWindow")
+                    .filter(|window| !window.is_null())
+                    .or_else(|| params.get("modelContextWindow").filter(|window| !window.is_null()))
+                    .or_else(|| view.last_usage.as_ref()?.get("model_context_window"));
+                if let Some(payload) = usage_payload(usage, context_window) {
                     view.last_usage = Some(payload.clone());
-                    if view.last_usage_report.as_ref() != Some(usage) {
-                        view.last_usage_report = Some(usage.clone());
+                    // Context-window metadata can change while the counters
+                    // remain identical. Keep the newest payload for Done, but
+                    // emit usage only when its token counters change.
+                    let counters = usage_without_context_window(usage);
+                    if view.last_usage_report.as_ref() != Some(&counters) {
+                        view.last_usage_report = Some(counters);
                         core.dispatch_event(state, EngineEvent::Usage(payload));
                     }
                 }
@@ -1298,6 +1307,16 @@ fn usage_payload(usage: &Value, context_window: Option<&Value>) -> Option<Value>
         return None;
     }
     Some(Value::Object(out))
+}
+
+/// Context-window metadata is orthogonal to token counters and must not make
+/// a repeated billing report look new.
+fn usage_without_context_window(usage: &Value) -> Value {
+    let mut counters = usage.clone();
+    if let Some(object) = counters.as_object_mut() {
+        object.remove("modelContextWindow");
+    }
+    counters
 }
 
 /// Tool rows are keyed by name — a result patch updates the newest row with the
@@ -3376,9 +3395,9 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                     "params": {
                         "tokenUsage": {
                             "last": { "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 },
-                            "total": { "totalTokens": 42 }
-                        },
-                        "modelContextWindow": window
+                            "total": { "totalTokens": 42 },
+                            "modelContextWindow": window
+                        }
                     }
                 }),
             );
@@ -3387,6 +3406,39 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].1["model_context_window"], 1000);
         assert_eq!(view.last_usage.as_ref().unwrap()["model_context_window"], 128_000);
+        settle(
+            &core, &mut state, &view, Ok(()),
+            &Arc::new(AtomicBool::new(false)), 4_000_000_099, None,
+        ).await;
+        let events = flushed(&core, &emitter);
+        let done = events.iter().find(|(kind, _)| kind == "done").unwrap();
+        assert_eq!(done.1["usage"]["model_context_window"], 128_000);
+        assert_eq!(done.1["usage"]["output_tokens"], 12);
+    }
+
+    #[tokio::test]
+    async fn nested_context_window_wins_and_survives_a_later_counter_only_report() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for token_usage in [
+            json!({"last":{"inputTokens":30,"outputTokens":12},"total":{"totalTokens":42},"modelContextWindow":128_000}),
+            json!({"last":{"inputTokens":40,"outputTokens":20},"total":{"totalTokens":102}}),
+        ] {
+            route(&core, &mut state, &mut view, &json!({
+                "method":"thread/tokenUsage/updated",
+                "params":{"tokenUsage":token_usage,"modelContextWindow":1000}
+            }));
+        }
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].1["model_context_window"], 128_000);
+        assert_eq!(events[1].1["model_context_window"], 1000);
+        route(&core, &mut state, &mut view, &json!({
+            "method":"thread/tokenUsage/updated",
+            "params":{"tokenUsage":{"last":{"inputTokens":50,"outputTokens":25},"total":{"totalTokens":177}}}
+        }));
+        assert_eq!(view.last_usage.as_ref().unwrap()["model_context_window"], 1000);
     }
 
     #[tokio::test]

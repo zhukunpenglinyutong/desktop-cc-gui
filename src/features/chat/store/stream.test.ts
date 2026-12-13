@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "@/lib/ipc";
-import { appendToolMessage, appendToolMessages, applyStreamParts, settleLiveRows, EMPTY_SESSION, type BySessionSlice } from "./stream";
+import { appendToolMessage, appendToolMessages, applyStreamParts, settleLiveRows, settleLiveRowsForRun, EMPTY_SESSION, type BySessionSlice } from "./stream";
 
 function harness() {
   let state: BySessionSlice = { bySession: { k: { ...EMPTY_SESSION, messages: [] } } };
@@ -94,6 +94,24 @@ describe("appendToolMessage", () => {
 });
 
 describe("applyStreamParts / settleLiveRows contract", () => {
+  it("never merges or settles live history and another run into the current reply", () => {
+    const history: Message = { seq: 1, role: "assistant", text: "history", live: true, ts: null };
+    const other: Message = { seq: 2, role: "assistant", text: "other", live: true, ts: null, runId: "other" };
+    const messages = [history, other];
+    const streamed = applyStreamParts(messages, [
+      { kind: "delta", text: "new", runId: "current" },
+      { kind: "thinking", text: "思考 🙂", runId: "current" },
+      { kind: "delta", text: " reply", runId: "current" },
+    ], null);
+    expect(streamed[0]).toBe(history);
+    expect(streamed[1]).toBe(other);
+    expect(streamed[2]).toMatchObject({ role: "assistant", text: "new reply", runId: "current" });
+    const settled = settleLiveRowsForRun(streamed, "current");
+    expect(settled[0]).toBe(history);
+    expect(settled[1]).toBe(other);
+    expect(settled.slice(2).every(m => m.live === false)).toBe(true);
+    expect(settleLiveRowsForRun(settled, "current")).toBe(settled);
+  });
   it("preserves immutable history, sequence and mixed-role order", () => {
     const original: Message[] = [
       Object.freeze({ seq: 1, role: "user", text: "question", ts: null }),

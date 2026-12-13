@@ -1969,6 +1969,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn minimax_pages_keep_source_usage_and_do_not_stamp_tool_only_replies() {
+        let home = scratch_dir("minimax-usage-pages");
+        let file = home.join("messages.jsonl");
+        let lines = [
+            json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"first"}]}}),
+            json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"reply"}],"usage":{"input":80,"output":20,"cacheRead":20,"totalTokens":120}}}),
+            json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"next"}]}}),
+            json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call","name":"search","arguments":{}}],"usage":{"input":10,"output":5,"cacheRead":90,"totalTokens":105}}}),
+        ];
+        std::fs::write(&file, lines.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let parsed = parse_session_file("minimax", &file, &HashSet::new()).unwrap();
+        let fold = subagent_fold(&parsed.messages);
+        let cached = CachedSession { parsed, fold, footprint: 0 };
+        let latest = page_from_cached(&cached, Some(2), None);
+        assert!(latest.messages.iter().all(|message| message.usage.is_none()));
+        assert_eq!(latest.latest_usage.as_ref().unwrap()["cache_read"], 20);
+        let older = page_from_cached(&cached, Some(2), latest.next_before);
+        let reply = older.messages.iter().find(|message| message.role == "assistant").unwrap();
+        assert_eq!(reply.usage.as_ref().unwrap()["input_tokens"], 80);
+        assert_eq!(reply.usage.as_ref().unwrap()["cache_read"], 20);
+        assert!(older.latest_usage.is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     #[cfg(windows)]
     fn removing_old_windows_agy_workspace_preserves_reassigned_frames() {
         let home = super::super::scanner::tests::scratch_dir("agy-frame-workspace");

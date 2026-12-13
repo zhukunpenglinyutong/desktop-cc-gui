@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import { turnPerformance } from "./turn-performance";
 
 describe("turnPerformance", () => {
+  it("hides cache rate when fresh input is absent instead of fabricating a denominator", () => {
+    expect(turnPerformance({ output_tokens: 20, cache_read: 50 }, 200).cacheHitPercent).toBeNull();
+    expect(turnPerformance({ input_tokens: 0, output_tokens: 20, cache_read: 50 }, 200).cacheHitPercent).toBe(100);
+  });
   it("calculates output speed and cache hit rate from one turn's usage", () => {
     expect(turnPerformance({
       input_tokens: 400,

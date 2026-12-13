@@ -968,12 +968,9 @@ fn extract_minimax_line(value: &Value) -> LineRows {
                     .get("model")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-            }
-            if let Some(usage) = minimax_usage(message.get("usage")) {
-                out.push(LineRow {
-                    usage: Some(usage),
-                    ..LineRow::new("__usage__", String::new(), ts)
-                });
+                // Usage belongs to this source message. A tool-only message
+                // has no reply badge and must not rewrite an earlier reply.
+                row.usage = minimax_usage(message.get("usage"));
             }
             out
         }
@@ -2084,8 +2081,12 @@ fn opencode_usage(part: &Value) -> Option<Value> {
         .and_then(|c| c.get("write"))
         .and_then(Value::as_i64);
     let mut usage = serde_json::Map::new();
-    usage.insert("input_tokens".into(), serde_json::json!(input));
-    usage.insert("output_tokens".into(), serde_json::json!(output));
+    if tokens.get("input").is_some_and(Value::is_number) {
+        usage.insert("input_tokens".into(), serde_json::json!(input));
+    }
+    if tokens.get("output").is_some_and(Value::is_number) {
+        usage.insert("output_tokens".into(), serde_json::json!(output));
+    }
     if let Some(cache_read) = cache_read {
         usage.insert("cache_read_input_tokens".into(), serde_json::json!(cache_read));
     }
@@ -2398,6 +2399,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn minimax_history_usage_stays_with_its_source_reply_across_tools_and_users() {
+        for next_user in [false, true] {
+            let mut lines = vec![
+                serde_json::json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"first"}]}}),
+                serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"first reply"}],"usage":{"input":80,"output":20,"cacheRead":20,"totalTokens":120}}}),
+            ];
+            if next_user {
+                lines.push(serde_json::json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"next"}]}}));
+            }
+            lines.push(serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"thinking","thinking":"searching"},{"type":"toolCall","id":"call","name":"search","arguments":{}}],"usage":{"input":10,"output":5,"cacheRead":90,"totalTokens":105}}}));
+            lines.push(serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"second reply"}],"usage":{"input":30,"output":10,"cacheRead":70,"totalTokens":110}}}));
+            let source = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+            let parsed = collect_session(
+                std::io::Cursor::new(source),
+                &extractor_for("minimax", ImageMode::Collect),
+                &HashSet::new(),
+            );
+            let replies = parsed.messages.iter().filter(|message| message.role == "assistant").collect::<Vec<_>>();
+            assert_eq!(replies.len(), 2);
+            let first = replies[0].usage.as_ref().unwrap();
+            assert_eq!(first["input_tokens"], 80);
+            assert_eq!(first["cache_read"], 20);
+            let second = replies[1].usage.as_ref().unwrap();
+            assert_eq!(second["input_tokens"], 30);
+            assert_eq!(second["cache_read"], 70);
+            assert!(parsed.messages.iter().filter(|message| message.role != "assistant").all(|message| message.usage.is_none()));
+        }
+    }
+
+    #[test]
+    fn minimax_hidden_source_reply_does_not_move_its_usage_to_visible_history() {
+        let frame = "<CCGUI_INTERNAL_hidden>{\"ok\":true}</CCGUI_INTERNAL_hidden>";
+        let lines = [
+            serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"visible"}],"usage":{"input":80,"output":20,"cacheRead":20,"totalTokens":120}}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":frame},{"type":"toolCall","id":"call","name":"search","arguments":{}}],"usage":{"input":10,"output":5,"cacheRead":90,"totalTokens":105}}}),
+        ];
+        let source = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let parsed = collect_session(
+            std::io::Cursor::new(source),
+            &extractor_for("minimax", ImageMode::Collect),
+            &HashSet::from([internal_frame_hash(frame)]),
+        );
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[0].text, "visible");
+        assert_eq!(parsed.messages[0].usage.as_ref().unwrap()["cache_read"], 20);
+        assert_eq!(parsed.messages[1].role, "tool");
+        assert!(parsed.messages[1].usage.is_none());
+    }
+
+    #[test]
+    fn opencode_history_normalizes_nested_cache_for_a_fifty_percent_badge() {
+        let usage = opencode_usage(&serde_json::json!({
+            "tokens": {"input":40,"output":20,"cache":{"read":50,"write":10}}
+        })).unwrap();
+        assert_eq!(usage["input_tokens"], 40);
+        assert_eq!(usage["cache_read_input_tokens"], 50);
+        assert_eq!(usage["cache_creation_input_tokens"], 10);
+        assert_eq!(usage["total_tokens"], 120);
+        let prompt = usage["input_tokens"].as_u64().unwrap()
+            + usage["cache_read_input_tokens"].as_u64().unwrap()
+            + usage["cache_creation_input_tokens"].as_u64().unwrap();
+        assert_eq!(usage["cache_read_input_tokens"].as_u64().unwrap() * 100 / prompt, 50);
+    }
+
+    #[test]
     fn historical_cache_normalizers_preserve_missing_and_explicit_zero() {
         let minimax_missing = minimax_usage(Some(&serde_json::json!(
             { "input": 10, "output": 5, "totalTokens": 15 }
@@ -2412,6 +2478,11 @@ mod tests {
             "tokens": { "input": 10, "output": 5 }
         })).unwrap();
         assert!(opencode_missing.get("cache_read_input_tokens").is_none());
+        let opencode_incomplete = opencode_usage(&serde_json::json!({
+            "tokens": { "cache": { "read": 50 } }
+        })).unwrap();
+        assert!(opencode_incomplete.get("input_tokens").is_none());
+        assert!(opencode_incomplete.get("output_tokens").is_none());
         let opencode_zero = opencode_usage(&serde_json::json!({
             "tokens": { "input": 10, "output": 5, "cache": { "read": 0, "write": 0 } }
         })).unwrap();
@@ -4105,13 +4176,13 @@ mod tests {
         );
         assert_eq!(
             rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(),
-            ["thinking", "assistant", "tool", "__usage__"]
+            ["thinking", "assistant", "tool"]
         );
         assert_eq!(rows[1].text, "答案是 42");
         assert_eq!(rows[1].model.as_deref(), Some("minimax/MiniMax-M2.7"));
         assert_eq!(rows[2].text, "read_file");
         assert_eq!(rows[2].tool_call_id.as_deref(), Some("call-9"));
-        assert_eq!(rows[3].usage.as_ref().unwrap()["total_tokens"], 15);
+        assert_eq!(rows[1].usage.as_ref().unwrap()["total_tokens"], 15);
 
         let rows = extract_line_messages(
             "minimax",

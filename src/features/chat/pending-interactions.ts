@@ -1,0 +1,32 @@
+import type { Message } from "@/lib/ipc";
+
+interface PendingInteractions {
+  question: { message: Message; count: number } | null;
+  hasDirectoryGrant: boolean;
+}
+
+const byHistory = new WeakMap<Message[], PendingInteractions>();
+
+/** Shared by the question dock and active-session status selectors. */
+export function pendingInteractions(messages: Message[]): PendingInteractions {
+  const cached = byHistory.get(messages);
+  if (cached) return cached;
+  let question: PendingInteractions["question"] = null;
+  let hasDirectoryGrant = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === "grant" && message.grant?.status === "pending" && message.path) {
+      hasDirectoryGrant = true;
+    }
+    if (message.role !== "question" || message.question?.status !== "pending") continue;
+    if (!question) {
+      question = { message, count: message.question.permission ? 1 : 0 };
+    } else if (message.question.permission && message.question.runId === question.message.question?.runId) {
+      question.message = message;
+      question.count++;
+    }
+  }
+  const result = { question, hasDirectoryGrant };
+  byHistory.set(messages, result);
+  return result;
+}

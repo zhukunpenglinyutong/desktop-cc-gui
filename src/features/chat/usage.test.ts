@@ -1,8 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { hasReportedCacheRead, mergeUsage, parseUsage, reportedContextWindow } from "./usage";
+import { hasReportedCacheRead, hasReportedInput, hasReportedOutput, mergeUsage, parseUsage, reportedContextWindow } from "./usage";
 import { usageBreakdown } from "./components/usage-breakdown";
 
 describe("parseUsage", () => {
+  it.each([
+    { input_tokens: 0, output_tokens: 0 },
+    { input: 0, output: 0 },
+    { inputTokens: 0, outputTokens: 0 },
+    { info: { last_token_usage: { input_tokens: 0, output_tokens: 0 } } },
+  ])("recognizes reported zero counters without confusing absence with zero: %j", (usage) => {
+    expect(hasReportedInput(usage)).toBe(true);
+    expect(hasReportedOutput(usage)).toBe(true);
+  });
+
+  it.each([undefined, null, -1, NaN, Infinity])("rejects absent or invalid metric counters: %s", (count) => {
+    expect(hasReportedInput({ input_tokens: count })).toBe(false);
+    expect(hasReportedOutput({ output_tokens: count })).toBe(false);
+    expect(hasReportedCacheRead({ cache_read: count })).toBe(false);
+  });
   it("recognizes 1M metadata before tokens arrive and rejects invalid capacities", () => {
     expect(reportedContextWindow({ contextWindow: "1M" })).toBe(1_000_000);
     for (const value of [0, -1, Infinity, "-1M", "unknown"]) {

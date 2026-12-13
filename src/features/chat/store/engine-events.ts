@@ -41,7 +41,7 @@ import {
   scheduleDeltaFlush,
   setRetryingFlag,
   setStreamingFlag,
-  settleLiveRows,
+  settleLiveRowsForRun,
   touchRun,
   untrackRun,
   updatePendingStreamModel,
@@ -59,6 +59,8 @@ import {
 } from "./ask-loop";
 import {
   hasReportedCacheRead,
+  hasReportedInput,
+  hasReportedOutput,
   mergeUsage,
   occupancyUsageOf,
   parseUsage,
@@ -821,6 +823,7 @@ function onDelta(
     text,
     display.model,
     display.effort,
+    event.runId,
   );
   scheduleDeltaFlush(deps.set);
 }
@@ -839,6 +842,7 @@ function onThinking(
     event.data as string,
     display.model,
     display.effort,
+    event.runId,
   );
   scheduleDeltaFlush(deps.set);
 }
@@ -866,7 +870,7 @@ function onMessage(
   // contained only an accepted internal frame.
   deps.set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
-    const settled = settleLiveRows(prev.messages);
+    const settled = settleLiveRowsForRun(prev.messages, event.runId);
     if (!text) {
       return {
         bySession: {
@@ -888,6 +892,7 @@ function onMessage(
             ...settled,
             {
               role: "assistant",
+              runId: event.runId,
               text,
               ts: new Date().toISOString(),
               model: stampedModel(deps, event.engine, key),
@@ -1201,28 +1206,20 @@ type TurnGenerationMetrics = {
   generationMs: number;
   allGenerationMs: number;
   sawOutputWithoutGeneration: boolean;
+  sawGenerationWithoutOutput: boolean;
 };
 const turnGenerationMetrics = new Map<string, TurnGenerationMetrics>();
-const turnCacheReadReported = new Map<string, boolean>();
-const runAssistantBaselines = new Map<string, Set<number>>();
-
-function captureRunAssistantBaseline(runId: string, key: string, deps: EngineEventDeps) {
-  const messages = deps.get().bySession[key]?.messages ?? [];
-  runAssistantBaselines.set(
-    runId,
-    new Set(messages.filter((message) => message.role === "assistant" && !message.live).map((message) => message.seq)),
-  );
+export function hasRunGenerationMetrics(runId: string): boolean {
+  return turnGenerationMetrics.has(runId);
 }
-
+const turnCacheReadComplete = new Map<string, boolean>();
 function assistantRowIndexForRun(
   messages: Message[],
   runId: string,
 ): number {
-  const baseline = runAssistantBaselines.get(runId);
-  if (!baseline) return -1;
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
-    if (message.role === "assistant" && !baseline.has(message.seq)) {
+    if (message.role === "assistant" && message.runId === runId) {
       return index;
     }
   }
@@ -1233,8 +1230,7 @@ function assistantRowIndexForRun(
 export function dropRunUsage(runId: string) {
   turnUsageTotals.delete(runId);
   turnGenerationMetrics.delete(runId);
-  turnCacheReadReported.delete(runId);
-  runAssistantBaselines.delete(runId);
+  turnCacheReadComplete.delete(runId);
   dropStreamDisplayContext(runId);
 }
 
@@ -1313,8 +1309,13 @@ function onUsage(
 ) {
   const parsed = parseUsage(event.data);
   const totals = parsed ? addTurnUsage(event.runId, parsed) : null;
-  recordGenerationMetrics(event.runId, parsed, event.genMs);
-  if (hasReportedCacheRead(event.data)) turnCacheReadReported.set(event.runId, true);
+  recordGenerationMetrics(event.runId, parsed, event.genMs, hasReportedOutput(event.data));
+  if (parsed || (typeof event.genMs === "number" && Number.isFinite(event.genMs) && event.genMs > 0)) {
+    turnCacheReadComplete.set(
+      event.runId,
+      (turnCacheReadComplete.get(event.runId) ?? true) && hasReportedCacheRead(event.data) && hasReportedInput(event.data),
+    );
+  }
   // Context meter reads occupancy, not a multi-step billing sum: when an
   // engine carries both (OMP ACP's `context_usage`), feed only occupancy to
   // `session.usage` while `turnUsage` keeps the billed total for the message
@@ -1325,7 +1326,7 @@ function onUsage(
   patchSession(deps.set, key, {
     usage: mergeUsage(occupancy, prev),
     ...(totals ? {
-      turnUsage: usageSnapshot(totals, turnCacheReadReported.get(event.runId) ?? false),
+      turnUsage: usageSnapshot(totals, turnCacheReadComplete.get(event.runId) ?? false),
     } : {}),
   });
 }
@@ -1337,19 +1338,23 @@ function recordGenerationMetrics(
   runId: string,
   usage: ParsedUsage | null,
   generationMs: number | undefined,
+  outputReported: boolean,
 ) {
+  const hasGenerationMs = typeof generationMs === "number" && Number.isFinite(generationMs) && generationMs > 0;
+  if (!usage && !hasGenerationMs) return;
   const metrics = turnGenerationMetrics.get(runId) ?? {
     outputTokens: 0,
     generationMs: 0,
     allGenerationMs: 0,
     sawOutputWithoutGeneration: false,
+    sawGenerationWithoutOutput: false,
   };
-  const hasGenerationMs = typeof generationMs === "number" && Number.isFinite(generationMs) && generationMs > 0;
   if (hasGenerationMs) metrics.allGenerationMs += generationMs;
-  if (hasGenerationMs && usage && usage.output > 0) {
-    metrics.outputTokens += usage.output;
+  if (!outputReported) metrics.sawGenerationWithoutOutput = true;
+  if (hasGenerationMs && outputReported) {
+    metrics.outputTokens += usage?.output ?? 0;
     metrics.generationMs += generationMs;
-  } else if (usage && usage.output > 0) {
+  } else if (!hasGenerationMs && (usage || outputReported)) {
     metrics.sawOutputWithoutGeneration = true;
   }
   turnGenerationMetrics.set(runId, metrics);
@@ -1378,7 +1383,7 @@ function usageSnapshot(totals: ParsedUsage, cacheReadReported: boolean): Record<
   return {
     input_tokens: totals.input,
     output_tokens: totals.output,
-    ...(cacheReadReported ? { cache_read_input_tokens: totals.cacheRead } : {}),
+    ...(cacheReadReported || totals.cacheRead > 0 ? { cache_read_input_tokens: totals.cacheRead } : {}),
     cache_creation_input_tokens: totals.cacheWrite,
     ...(totals.contextWindow ? { model_context_window: totals.contextWindow } : {}),
   };
@@ -1389,6 +1394,8 @@ function onError(
   key: string,
   deps: EngineEventDeps,
 ) {
+  const rawError = typeof event.data === "string" ? event.data : "";
+  const errorMessage = localizedEngineError(rawError);
   const buffered = flushInternalFrameDelta(event.runId);
   if (buffered) {
     bufferStreamPart(
@@ -1397,6 +1404,7 @@ function onError(
       buffered,
       stampedModel(deps, event.engine, key),
       stampedEffort(deps, event.engine, key),
+      event.runId,
     );
   }
   clearRetry(key, deps);
@@ -1417,7 +1425,7 @@ function onError(
           pending.effort ?? stampedEffort(deps, event.engine, key),
         )
       : cur.messages;
-    messages = settleLiveRows(messages);
+    messages = settleLiveRowsForRun(messages, event.runId);
     const durationMs = cur.turnStartedAt
       ? Math.max(0, Date.now() - cur.turnStartedAt)
       : null;
@@ -1435,7 +1443,7 @@ function onError(
         [key]: {
           ...cur,
           messages,
-          error: event.data as string,
+          error: errorMessage,
           streaming: false,
           turnStartedAt: null,
           turnUsage: null,
@@ -1457,11 +1465,10 @@ function onError(
   dispatchNormalized(event);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
   if (!prev.interrupted) {
-    const errText = typeof event.data === "string" ? event.data : "";
-    if (looksLikeDisconnection(errText)) {
-      void notifyInterrupted(key, errText);
+    if (looksLikeDisconnection(rawError)) {
+      void notifyInterrupted(key, errorMessage);
     } else {
-      void notifyTurnError(key, errText);
+      void notifyTurnError(key, errorMessage);
     }
   }
   void deps.refreshSessionUsage?.(key).catch(() => {});
@@ -1471,6 +1478,12 @@ function onError(
   // own call: that queue stays parked.
   if (!prev.interrupted) deps.drainQueue(key);
   deps.refreshSubagentStatus?.(key);
+}
+
+function localizedEngineError(message: string): string {
+  if (message === "CCGUI_QODER_MCP_LOGIN_INCOMPLETE") return i18n.t("chat.qoderMcpLoginIncomplete");
+  if (message === "CCGUI_QODER_MODEL_ID_UNSUPPORTED") return i18n.t("chat.qoderModelIdUnsupported");
+  return message;
 }
 
 /**
@@ -1507,11 +1520,11 @@ export function patchGrantBySeq(
   });
 }
 
-/** Patch a question card by its control-protocol request id (the settled
- * event carries the request id, not the row seq). */
+/** Control-protocol request ids are scoped to the run that issued them. */
 export function patchQuestionByRequestId(
   set: (fn: (s: ChatStore) => Partial<ChatStore>) => void,
   key: string,
+  runId: string,
   requestId: string,
   patch: (question: NonNullable<Message["question"]>) => NonNullable<Message["question"]>,
 ) {
@@ -1520,9 +1533,11 @@ export function patchQuestionByRequestId(
     if (!cur) return {};
     let changed = false;
     const messages = cur.messages.map((m) => {
-      if (m.role !== "question" || m.question?.requestId !== requestId) return m;
+      if (m.role !== "question" || m.question?.runId !== runId || m.question.requestId !== requestId) return m;
+      const next = patch(m.question);
+      if (next === m.question) return m;
       changed = true;
-      return { ...m, question: patch(m.question) };
+      return { ...m, question: next };
     });
     if (!changed) return {};
     return { bySession: { ...s.bySession, [key]: { ...cur, messages } } };
@@ -1580,7 +1595,7 @@ function onPermissionDenied(
           pending.model ?? (deps.get().models[event.engine] || null),
         )
       : cur.messages;
-    const messages = settleLiveRows(base);
+    const messages = settleLiveRowsForRun(base, event.runId);
     // The result line repeats the turn's denials, and its copy can disagree
     // with the mid-turn one on path and text (e.g. a path scraped from the
     // error text vs none in the tool input): the same call id is the same
@@ -1676,7 +1691,7 @@ function onToolPermission(
   let added = false;
   updateLiveMessages(deps, key, event, (messages) => {
     if (messages.some((m) => m.question?.permission &&
-      m.question.runId === event.runId && m.question.requestId === requestId)) return messages;
+      m.question.runId === event.runId && m.question.requestId === requestId)) return null;
     added = true;
     return [...messages, {
       seq: (messages.at(-1)?.seq ?? 0) + 1,
@@ -1740,7 +1755,7 @@ function onQuestion(
   // The CLI re-asks a multi-select question with a fresh request id after every
   // answer, so those frames resume the card the round already owns.
   const loop = askLoops.get(key);
-  if (loop && loop.base === frame.base) {
+  if (rpc && loop?.runId === event.runId && loop.base === frame.base) {
     if (loop.phase === "sent") {
       // It re-asked because the editor answer was lost: re-arm and re-send.
       loop.requestId = requestId;
@@ -1774,10 +1789,10 @@ function onQuestion(
           pending.model ?? (deps.get().models[event.engine] || null),
         )
       : cur.messages;
-    const messages = settleLiveRows(base);
+    const messages = settleLiveRowsForRun(base, event.runId);
     // A replayed frame (initialize re-arm) must not double-render the card.
     const dup = messages.some(
-      (m) => m.role === "question" && m.question?.requestId === requestId,
+      (m) => m.role === "question" && m.question?.runId === event.runId && m.question.requestId === requestId,
     );
     // No new card, but the chunks drained above are out of the buffer now:
     // keep them (still live, as the scheduled flush would), or the text
@@ -1801,6 +1816,7 @@ function onQuestion(
                 requestId,
                 runId: event.runId,
                 toolUseId: data.toolUseId ?? null,
+                ...(data.input?.ompAcpPermission ? { kind: "permission" as const } : {}),
                 // The CLI's runtime rows (free-form Other, done) are not the
                 // question's options: the card answers through the round.
                 questions:
@@ -1841,9 +1857,9 @@ function updateLiveMessages(
           pending.model ?? (deps.get().models[event.engine] || null),
         )
       : cur.messages;
-    const next = transform(settleLiveRows(base));
-    if (!next) return {};
-    return { bySession: { ...s.bySession, [key]: { ...cur, messages: next } } };
+    const next = transform(settleLiveRowsForRun(base, event.runId));
+    if (!next && !pending) return s;
+    return { bySession: { ...s.bySession, [key]: { ...cur, messages: next ?? base } } };
   });
 }
 
@@ -1933,10 +1949,10 @@ function onQuestionSettled(
   key: string,
   deps: EngineEventDeps,
 ) {
-  const data = event.data as { requestId?: string; decision?: "allow" | "deny" } | null;
+  const data = event.data as { requestId?: string; decision?: "allow" | "deny"; status?: "answered" | "dismissed" } | null;
   const requestId = data?.requestId?.trim();
   if (!requestId) return;
-  patchQuestionByRequestId(deps.set, key, requestId, (question) => {
+  patchQuestionByRequestId(deps.set, key, event.runId, requestId, (question) => {
     if (question.status !== "pending") return question;
     if (question.permission) {
       if (question.runId !== event.runId) return question;
@@ -1947,10 +1963,14 @@ function onQuestionSettled(
         permission: { toolName: question.permission.toolName },
       };
     }
+    if (event.engine === "omp" && (data?.status === "answered" || data?.status === "dismissed")) {
+      return { ...question, status: data.status };
+    }
     return data?.decision ? question : { ...question, status: "cancelled" };
   });
   // A settled frame ends its round: whatever the CLI was waiting on is gone.
-  if (askLoops.get(key)?.requestId === requestId) askLoops.delete(key);
+  const loop = askLoops.get(key);
+  if (loop?.runId === event.runId && loop.requestId === requestId) askLoops.delete(key);
 }
 
 function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
@@ -2047,10 +2067,12 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const hasCompleteResponseMetrics = generationMetrics
     && generationMetrics.outputTokens > 0
     && !generationMetrics.sawOutputWithoutGeneration
+    && !generationMetrics.sawGenerationWithoutOutput
     && doneGenerationMs === 0;
   const canUseDoneReport = !generationMetrics && !usageTotals
     && doneBilling != null && doneBilling.output > 0 && doneGenerationMs > 0;
-  const generationOutputTokens = hasTurnTotalDone
+  const hasCompleteTurnTiming = hasTurnTotalDone && !generationMetrics?.sawOutputWithoutGeneration;
+  const generationOutputTokens = hasCompleteTurnTiming
     ? doneBilling.output
     : hasCompleteResponseMetrics
       ? generationMetrics.outputTokens
@@ -2060,10 +2082,20 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
       ? allGenerationMs
       : hasCompleteResponseMetrics ? generationMetrics.generationMs : doneGenerationMs
     : undefined;
-  const cacheReportedByRun = turnCacheReadReported.get(event.runId) ?? false;
-  const cacheReadReported = cacheReportedByRun || hasReportedCacheRead(data.usage);
+  const cacheCompleteByRun = turnCacheReadComplete.get(event.runId) ?? false;
+  const doneCacheComplete = hasReportedCacheRead(data.usage) && hasReportedInput(data.usage);
+  // Retain a complete mid-turn cache report only when Done repeats the same
+  // scope. A larger turn total cannot borrow one response's cache counter.
+  const canReuseRunCache = cacheCompleteByRun && usageTotals && doneBilling
+    && usageTotals.input === doneBilling.input
+    && usageTotals.output === doneBilling.output
+    && usageTotals.cacheWrite === doneBilling.cacheWrite
+    && doneGenerationMs === 0;
+  const cacheReadReported = hasTurnTotalDone
+    ? doneCacheComplete || Boolean(canReuseRunCache && hasReportedInput(data.usage))
+    : (usageTotals ? cacheCompleteByRun : doneCacheComplete);
   turnGenerationMetrics.delete(event.runId);
-  turnCacheReadReported.delete(event.runId);
+  turnCacheReadComplete.delete(event.runId);
   const buffered = flushInternalFrameDelta(event.runId);
   if (buffered) {
     bufferStreamPart(
@@ -2072,6 +2104,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
       buffered,
       stampedModel(deps, event.engine, key),
       stampedEffort(deps, event.engine, key),
+      event.runId,
     );
   }
   // Occupancy for the context meter: the newest single report (claude's one
@@ -2092,7 +2125,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const doneUsageSnapshot = doneBilling
     ? usageSnapshot(doneBilling, hasReportedCacheRead(data.usage))
     : null;
-  if (doneUsageSnapshot && turnTotals && cacheReportedByRun && !hasReportedCacheRead(data.usage)) {
+  if (doneUsageSnapshot && turnTotals && canReuseRunCache && !hasReportedCacheRead(data.usage)) {
     doneUsageSnapshot.cache_read_input_tokens = turnTotals.cacheRead;
   }
   const finalUsage = hasTurnTotalDone && doneUsageSnapshot
@@ -2103,7 +2136,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
         ? mergeUsage(doneUsageSnapshot, settledUsage)
         : null;
   // Fold the turn's last unflushed chunks (the final sink batch can arrive
-  // in the same frame as done), then settle every live row: the streamed
+  // in the same frame as done), then settle this run's live rows: the streamed
   // text the user watched arrive *is* the final message.
   const pending = drainPending(key);
   deps.set((s) => {
@@ -2116,7 +2149,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           pending.effort ?? stampedEffort(deps, event.engine, key),
         )
       : cur.messages;
-    messages = settleLiveRows(messages);
+    messages = settleLiveRowsForRun(messages, event.runId);
     const turnStart = cur.turnStartedAt ?? prev.turnStartedAt;
     const durationMs = turnStart ? Math.max(0, Date.now() - turnStart) : null;
     const model = stampedModel(deps, event.engine, key);
@@ -2143,7 +2176,6 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
         ...messages.slice(assistantIndex + 1),
       ];
     }
-    runAssistantBaselines.delete(event.runId);
     return {
       bySession: {
         ...s.bySession,
@@ -2209,20 +2241,29 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
   const key =
     runRouting.get(event.runId) ??
     Object.keys(state.bySession).find((candidate) =>
-      state.bySession[candidate]?.settledRunIds?.includes(event.runId),
-    );
+      state.bySession[candidate]?.settledRunIds?.includes(event.runId) ||
+      state.bySession[candidate]?.messages.some((message) => message.runId === event.runId),
+    ) ?? (event.sessionId ? Object.keys(state.bySession).find((candidate) =>
+      candidate === sessionKey(event.engine, event.sessionId, "") ||
+      candidate.endsWith(`/${event.sessionId}`),
+    ) : undefined);
   if (!key) return;
-  captureRunAssistantBaseline(event.runId, key, deps);
+  dropRunUsage(event.runId);
   settledRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
-    if (!cur?.settledRunIds?.includes(event.runId)) return {};
+    if (!cur) return {};
     return {
       bySession: {
         ...s.bySession,
         [key]: {
           ...cur,
-          settledRunIds: cur.settledRunIds.filter((id) => id !== event.runId),
+          settledRunIds: (cur.settledRunIds ?? []).filter((id) => id !== event.runId),
+          messages: cur.messages.map((message) => {
+            if (message.runId !== event.runId) return message;
+            const { runId: _previousRun, ...settledMessage } = message;
+            return settledMessage;
+          }),
         },
       },
     };
@@ -2264,6 +2305,49 @@ function adoptObservedRun(
 // tests would otherwise leak the previous test's terminal state.
 export const settledRuns = new Map<string, "done" | "error">();
 const MAX_SETTLED_RUNS = 256;
+// Keep a fixed-size, no-false-negative history after the detailed terminal
+// registries evict old runs. A Bloom filter bounds memory for the process
+// lifetime; its rare false positives can only suppress an event whose opaque
+// run id collides, while an explicit turn_resumed installs live routing and
+// takes precedence over the tombstone.
+const SETTLED_TOMBSTONE_BITS = 1 << 23;
+const SETTLED_TOMBSTONE_MASK = SETTLED_TOMBSTONE_BITS - 1;
+const settledRunTombstones = new WeakMap<EngineEventDeps["set"], Uint8Array>();
+const SETTLED_TOMBSTONE_HASHES = 7;
+
+function settledTombstoneIndexes(runId: string): number[] {
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let index = 0; index < runId.length; index++) {
+    const code = runId.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193);
+    second = Math.imul(second ^ (code + index), 0x85ebca6b);
+  }
+  first ^= first >>> 16;
+  second ^= second >>> 13;
+  return Array.from({ length: SETTLED_TOMBSTONE_HASHES }, (_, index) =>
+    (first + Math.imul(index, second | 1)) & SETTLED_TOMBSTONE_MASK,
+  );
+}
+
+function rememberSettledRunTombstone(runId: string, deps: EngineEventDeps): void {
+  let tombstones = settledRunTombstones.get(deps.set);
+  if (!tombstones) {
+    tombstones = new Uint8Array(SETTLED_TOMBSTONE_BITS >>> 3);
+    settledRunTombstones.set(deps.set, tombstones);
+  }
+  for (const bit of settledTombstoneIndexes(runId)) {
+    tombstones[bit >>> 3] |= 1 << (bit & 7);
+  }
+}
+
+function hasSettledRunTombstone(runId: string, deps: EngineEventDeps): boolean {
+  const tombstones = settledRunTombstones.get(deps.set);
+  if (!tombstones) return false;
+  return settledTombstoneIndexes(runId).every((bit) =>
+    (tombstones[bit >>> 3] & (1 << (bit & 7))) !== 0,
+  );
+}
 
 // 精确停止等待 IPC 回执时暂存终态，避免终态提前清理共享会话键。
 export const interruptingRunTerminals = new Map<string, ChatEngineEvent[]>();
@@ -2279,7 +2363,7 @@ export function handleEngineEvents(
     if (!toolBatch) return;
     const { event, key, tools } = toolBatch;
     toolBatch = undefined;
-    appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
+    appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key), event.runId);
   };
   for (const event of events) {
     const data = event.kind === "message"
@@ -2303,7 +2387,10 @@ export function handleEngineEvents(
       reopenSettledRun(event, deps);
       continue;
     }
-    const settled = settledRuns.get(event.runId);
+    const settled = settledRuns.get(event.runId) ??
+      (!runRouting.has(event.runId) && hasSettledRunTombstone(event.runId, deps) ? "done" : undefined) ??
+      (!runRouting.has(event.runId) && Object.values(deps.get().bySession).some((session) =>
+        session.settledRunIds?.includes(event.runId)) ? "done" : undefined);
     // Plans outlive their run's terminal event: expire_parked_plans settles
     // parked approvals after done/error at teardown (either order for a
     // kill), so plan events must reach the switch even then.
@@ -2311,8 +2398,6 @@ export function handleEngineEvents(
       event.kind === "plan_draft" ||
       event.kind === "plan_review" ||
       event.kind === "plan_review_settled";
-    const isToolPermissionDecision = event.kind === "question_settled" &&
-      Boolean((event.data as { decision?: string } | null)?.decision);
     // EOF stderr/failure can follow Done, and the turn's final usage report
     // can trail either terminal event. Keep those, but never adopt the run
     // again or drain its queue a second time.
@@ -2321,21 +2406,23 @@ export function handleEngineEvents(
       !(
         event.kind === "usage" ||
         event.kind === "plan_review_settled" ||
-        isToolPermissionDecision ||
+        event.kind === "question_settled" ||
         (settled === "done" &&
           (event.kind === "warn" ||
             event.kind === "error" ||
-            event.kind === "question_settled" ||
             // A next_turn review can arrive after its plan turn's done.
             event.kind === "plan_draft" ||
             event.kind === "plan_review"))
       )
     )
       continue;
+    // A usage event may refresh the session's persisted context occupancy
+    // after settlement, but it must not re-enter onUsage and recreate the
+    // run's in-memory billing/generation tracking.
     // A fast engine's events can land before the send returns its run id:
     // adopt the pre-registered lifecycle (and route the run) so no session,
     // runtime, or afterTurn event is dropped.
-    if (bindUnboundRun(event)) {
+    if (!settled && bindUnboundRun(event)) {
       const lifecycle = runLifecycles.get(event.runId);
       if (lifecycle) {
         void reapOrphanedRuns(
@@ -2358,7 +2445,8 @@ export function handleEngineEvents(
     }
     const state = deps.get();
     let key = runRouting.get(event.runId) ?? Object.keys(state.bySession).find(
-      (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
+      (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId) ||
+        Boolean(settled && state.bySession[candidate]?.messages.some((message) => message.runId === event.runId)),
     );
     if (key) touchRun(event.runId);
     if (!key && event.sessionId) {
@@ -2379,6 +2467,7 @@ export function handleEngineEvents(
     }
     if (event.kind === "done" || event.kind === "error") {
       settledRuns.set(event.runId, event.kind);
+      rememberSettledRunTombstone(event.runId, deps);
       if (settledRuns.size > MAX_SETTLED_RUNS) {
         settledRuns.delete(settledRuns.keys().next().value!);
       }
@@ -2387,8 +2476,8 @@ export function handleEngineEvents(
       // is per computer-use send (messaging.ts); the call is idempotent.
       void ipc.computerUseSetActive?.(false)?.catch(() => {});
     }
-    if (!isPlanEvent && !isToolPermissionDecision &&
-      state.bySession[key]?.settledRunIds?.includes(event.runId)) {
+    if (!isPlanEvent && event.kind !== "question_settled" &&
+      (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
       // A usage report trailing the terminal event carries the turn's final
       // occupancy. Re-read it from the transcript instead of patching the
       // settled state — the file can lag the event, and refreshSessionUsage
@@ -2406,10 +2495,7 @@ export function handleEngineEvents(
       continue;
     }
 
-    if (!runAssistantBaselines.has(event.runId)) {
-      captureRunAssistantBaseline(event.runId, key, deps);
-    }
-    if (event.kind !== "done" && event.kind !== "error") {
+    if (event.kind !== "done" && event.kind !== "error" && !(settled && event.kind === "usage")) {
       dispatchNormalized(event);
     }
     // Engine events reach every attached client, but the running flag is set

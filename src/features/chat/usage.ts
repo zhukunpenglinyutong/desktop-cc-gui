@@ -30,7 +30,27 @@ export function hasReportedCacheRead(usage: unknown): boolean {
   const info = asRecord(raw?.info) ?? raw;
   const counters = asRecord(info?.last_token_usage) ?? info;
   return ["cache_read_input_tokens", "cache_read", "cacheRead", "cached_input_tokens", "cacheReadTokens"]
-    .some((key) => typeof counters?.[key] === "number");
+    .some((key) => typeof counters?.[key] === "number" && Number.isFinite(counters[key]) && counters[key] >= 0);
+}
+
+/** A cache percentage also needs its fresh-input denominator. */
+export function hasReportedInput(usage: unknown): boolean {
+  const raw = asRecord(usage);
+  const info = asRecord(raw?.info) ?? raw;
+  const counters = asRecord(info?.last_token_usage) ?? info;
+  return ["input_tokens", "input", "inputTokens"].some((key) =>
+    typeof counters?.[key] === "number" && Number.isFinite(counters[key]) && counters[key] >= 0,
+  );
+}
+
+/** Zero output is measured; an omitted output counter is unknown. */
+export function hasReportedOutput(usage: unknown): boolean {
+  const raw = asRecord(usage);
+  const info = asRecord(raw?.info) ?? raw;
+  const counters = asRecord(info?.last_token_usage) ?? info;
+  return ["output_tokens", "output", "outputTokens"].some((key) =>
+    typeof counters?.[key] === "number" && Number.isFinite(counters[key]) && counters[key] >= 0,
+  );
 }
 
 function num(u: Record<string, unknown>, k: string): number {

@@ -104,6 +104,8 @@ export const AGENT_STATUS_ROLE = "__agent_status__";
 export interface Message {
   seq: number;
   role: string; // "user" | "assistant" | "tool" | "thinking"
+  /** Runtime owner of a streamed/snapshot row; history rows have no run id. */
+  runId?: string;
   text: string;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
   path?: string | null;
@@ -164,6 +166,7 @@ export interface Message {
     runId: string;
     toolUseId?: string | null;
     questions: QuestionSpec[];
+    kind?: "permission";
     permission?: { toolName: string; input?: Record<string, unknown> };
     status: "pending" | "answered" | "dismissed" | "cancelled";
     answers?: Record<string, string | string[]>;

@@ -51,6 +51,8 @@ export const zh = {
     confirmCloseApp: "确定要退出 CC GUI 吗？退出将结束所有进行中的会话和终端。",
   },
   chat: {
+    qoderMcpLoginIncomplete: "Qoder 的 MCP 登录尚未完成。请在 Qoder CLI 中完成登录后重试。",
+    qoderModelIdUnsupported: "Qoder 模型标识含有无法安全传给命令行的字符。",
     processHistoryPages: "过程历史分页",
     processPreviousPage: "上一页",
     processNextPage: "下一页",

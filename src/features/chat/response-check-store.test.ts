@@ -84,7 +84,7 @@ describe("the response check's engine wiring", () => {
             ...EMPTY_SESSION,
             streaming: true,
             messages: [
-              { seq: 1, role: "assistant", text: "ok", ts: null, live: true },
+              { seq: 1, role: "assistant", text: "ok", ts: null, live: true, runId },
             ],
           },
         },
@@ -116,7 +116,7 @@ describe("the response check's engine wiring", () => {
         [KEY]: {
           ...EMPTY_SESSION,
           streaming: true,
-          messages: [{ seq: 1, role: "assistant", text: "ok", ts: null, live: true }],
+          messages: [{ seq: 1, role: "assistant", text: "ok", ts: null, live: true, runId }],
         },
       },
     });
@@ -217,7 +217,7 @@ describe("the response check's engine wiring", () => {
           turnStartedAt: Date.now() - 5000,
           messages: [
             { seq: 1, role: "user", text: "go", ts: null },
-            { seq: 2, role: "assistant", text: "ok", ts: null, live: true },
+            { seq: 2, role: "assistant", text: "ok", ts: null, live: true, runId },
           ],
         },
       },
