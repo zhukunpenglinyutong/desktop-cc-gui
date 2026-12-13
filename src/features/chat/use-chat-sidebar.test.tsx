@@ -13,6 +13,7 @@ import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { useChatStore } from "./store";
 import { UNBOUND_DRAFT_KEY } from "./store/persistence";
+import { EMPTY_SESSION } from "./store/stream";
 import { sessionFileLocation, useChatSidebar } from "./use-chat-sidebar";
 // 命名空间导入：vi.mocked 必须走属性访问，命名导入会抛错。
 import * as platform from "@/lib/platform";
@@ -108,6 +109,8 @@ describe("useChatSidebar repo mapping", () => {
       archivedWorkspaces: [],
       retryingByKey: {},
       streamingByKey: {},
+      bySession: {},
+      unseen: {},
     });
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -129,6 +132,74 @@ describe("useChatSidebar repo mapping", () => {
     expect(captured).toHaveLength(1);
     expect(captured[0]?.threadLimit).toBe(7);
     expect(captured[0]?.threads.map((t) => t.id)).toEqual(["codex/s-1"]);
+  });
+
+  it("隐藏只有初始化记录的会话，收到首条消息后按完整 ID 恢复，不改动索引", async () => {
+    const empty = { ...SESSION, sessionId: "01a2682f-f99d", title: "", messageCount: 0 };
+    const other = { ...empty, sessionId: "01a2682f-ce41", title: "  " };
+    const sessions = [empty, other, SESSION];
+    await act(async () => useChatStore.setState({ sessions }));
+    expect(captured[0].threads.map((thread) => thread.id)).toEqual(["codex/s-1"]);
+    expect(useChatStore.getState().sessions).toBe(sessions);
+
+    await act(async () => useChatStore.setState({
+      sessions: [empty, { ...other, messageCount: 1, updatedAt: 2 }],
+    }));
+    expect(captured[0].threads).toMatchObject([{ id: "codex/01a2682f-ce41", label: "未命名会话" }]);
+    await act(async () => useChatStore.setState({
+      sessions: [{ ...empty, messageCount: 1, title: "第一条消息" }, { ...other, messageCount: 1, customTitle: "手动命名" }],
+    }));
+    expect(captured[0].threads.map((thread) => thread.label)).toEqual(["第一条消息", "手动命名"]);
+  });
+
+  it("索引计数为零时保留远程会话、置顶项、命名分支和有预览的会话", async () => {
+    const empty = { ...SESSION, messageCount: 0, title: "" };
+    await act(async () => useChatStore.setState({
+      sessions: [
+        { ...empty, sessionId: "r", remote: true },
+        { ...empty, sessionId: "pin", pinned: true },
+        { ...empty, sessionId: "branch", customTitle: "开发 (fork #1)" },
+        { ...empty, sessionId: "reply", preview: "已有回复" },
+      ],
+    }));
+    expect(captured[0].threads).toMatchObject([
+      { id: "codex/pin", label: "未命名会话" },
+      { id: "codex/r", label: "未命名会话" },
+      { id: "codex/branch", label: "开发 (fork #1)" },
+      { id: "codex/reply", label: "未命名会话" },
+    ]);
+  });
+
+  it("首轮发送、结束和重扫交错时，内存里已有消息的会话不消失", async () => {
+    const empty = { ...SESSION, messageCount: 0, title: "" };
+    const key = "codex/s-1";
+    await act(async () => useChatStore.setState({
+      sessions: [empty], streamingByKey: { [key]: true },
+    }));
+    expect(captured[0].threads).toMatchObject([{ id: key, streaming: true }]);
+    await act(async () => useChatStore.setState({
+      streamingByKey: {},
+      bySession: { [key]: { ...EMPTY_SESSION, messages: [{ seq: 1, role: "user", text: "你好", ts: null }] } },
+    }));
+    expect(captured[0].threads).toMatchObject([{ id: key, streaming: false }]);
+    await act(async () => useChatStore.setState({
+      sessions: [SESSION], bySession: {},
+    }));
+    expect(captured[0].threads).toMatchObject([{ id: key, label: SESSION.title }]);
+  });
+
+  it("无标题会话随语言切换，真实标题即使恰好与 ID 前缀相同也保留", async () => {
+    const original = i18n.language;
+    const named = { ...SESSION, sessionId: "01a2682f-f99d", title: "01a2682f" };
+    await act(async () => useChatStore.setState({ sessions: [named, { ...SESSION, title: " " }] }));
+    try {
+      for (const [language, fallback] of [["zh", "未命名会话"], ["en", "Untitled session"], ["ko", "제목 없는 대화"]]) {
+        await act(async () => { await i18n.changeLanguage(language); });
+        expect(captured[0].threads.map((thread) => thread.label)).toEqual([named.title, fallback]);
+      }
+    } finally {
+      await act(async () => { await i18n.changeLanguage(original); });
+    }
   });
 
   it("只在所属分组内把置顶工作区排在普通工作区前", async () => {
@@ -206,7 +277,11 @@ describe("useChatSidebar repo mapping", () => {
     await act(async () => {
       useChatStore.setState({
         workspaces: [WS, WT],
-        sessions: [SESSION, { ...SESSION, sessionId: "s-wt", workspacePath: WT.path }],
+        sessions: [
+          SESSION,
+          { ...SESSION, sessionId: "s-wt", workspacePath: WT.path },
+          { ...SESSION, sessionId: "empty-wt", workspacePath: WT.path, title: "", messageCount: 0 },
+        ],
       });
     });
     // 顶层只剩父行；子行连同自己的会话挂进 worktrees。

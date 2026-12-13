@@ -4,7 +4,7 @@ Thanks for helping make ccgui better. This page covers how a change gets into th
 
 感谢你参与 ccgui。本文说明一个改动怎样进入仓库；环境搭建和代码结构请看 README。
 
-- Setup / 启动教程：[English](README.md#getting-it-running-setup-guide) · [中文](README.zh-CN.md#把项目跑起来启动教程)
+- [Development setup](README.md#development) · [本地开发环境](README.zh-CN.md#开发与贡献)
 - Security issues / 安全问题：do not open a public issue, see [SECURITY.md](SECURITY.md) · 不要公开提 Issue，请看 [SECURITY.md](SECURITY.md)
 
 ---
@@ -45,7 +45,7 @@ When a version is done, the maintainer merges it into `main`, tags `vX.Y.Z` and 
 
 ## Making changes（改代码）
 
-The README's [coding rules](README.md#coding-rules) (i18n, strict TypeScript, no secrets, …) apply. On top of them:
+- **Use strict TypeScript** and keep user-facing strings in sync across the `zh`, `en` and `ko` bundles in `src/i18n`. Never commit API keys or tokens.
 
 - **Put behavior where it belongs.** Features in `src/features/<feature>`, shared UI in `src/components`, native work in `src-tauri/src`, the plugin contract in `packages/plugin-sdk`. Engine differences are handled in the engine adapter layer, not with engine checks scattered through the UI.
 - **Fix the root cause.** If the same cause shows up in several places, fix them together. For bugs, add a test that fails before the fix and passes after it whenever you can.
@@ -55,7 +55,7 @@ The README's [coding rules](README.md#coding-rules) (i18n, strict TypeScript, no
 - **Logs** keep enough context to debug, but never credentials or full user conversations. Remove temporary debug output before pushing.
 - **One topic per PR.** No drive-by refactors or reformatting of unrelated files.
 
-README 里的[开发规范](README.zh-CN.md#开发规范)（i18n、TypeScript 严格模式、不提交密钥等）照常适用，另外：
+- **使用 TypeScript 严格模式**，用户可见的文案同步更新 `src/i18n` 中的 `zh`、`en` 和 `ko` 三套语言包。不要提交 API Key 或令牌。
 
 - **行为放在负责它的模块里。** 功能放 `src/features/<功能>`，通用 UI 放 `src/components`，原生能力放 `src-tauri/src`，插件契约放 `packages/plugin-sdk`。引擎差异在引擎适配层处理，不要在 UI 里到处写引擎特判。
 - **从根因修。** 同一个根因影响多处就一起修。修 Bug 尽量补一个修复前失败、修复后通过的测试。
@@ -97,13 +97,13 @@ Run what your change touches / 按改动范围选择：
 ## Opening a pull request（提 PR）
 
 - **Base branch**: the newest `vX.Y.Z` (see above).
-- **Title**: commit format, `type(scope): summary`. See [Writing commit messages](README.md#writing-commit-messages). Chinese is preferred, English is fine. No emoji, no AI attribution lines.
+- **Titles and commits** follow [Conventional Commits](https://www.conventionalcommits.org/), e.g. `fix(chat): preserve drafts when switching tabs`. Chinese is preferred, English is fine. No emoji or AI attribution lines.
 - **Description** (the PR template has the sections): the problem and why it matters, the linked issue, how you verified it (commands and manual steps), and anything not covered or known limits.
 - **UI changes**: add before/after screenshots or a short recording.
 - **Don't** bump the version or edit the in-app release notes (`src/version/changelog.ts`); the maintainer does that at release time.
 
 - **目标分支**：最新的 `vX.Y.Z`（见上文）。
-- **标题**：按 commit 格式写 `type(scope): 摘要`，详见 [Commit 信息怎么写](README.zh-CN.md#commit-信息怎么写)。优先中文，英文也可以。不加 emoji，不带 AI 署名。
+- **标题和提交信息**遵循 [Conventional Commits](https://www.conventionalcommits.org/)，例如 `fix(chat): 切换标签页时保留草稿`。优先中文，英文也可以。不加 emoji，不带 AI 署名。
 - **描述**（PR 模板里有对应小节）：解决了什么问题、为什么要改、关联的 Issue、怎么验证的（命令和手动步骤）、哪些没覆盖或有什么已知限制。
 - **界面改动**：附改动前后的截图或一段录屏。
 - **不要**改版本号或应用内版本记录（`src/version/changelog.ts`），这些由维护者在发版时处理。

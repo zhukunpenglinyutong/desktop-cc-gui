@@ -1,11 +1,11 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { useChatStore } from "../store";
 import { pendingInteractions } from "../pending-interactions";
+import { useChatStore } from "../store";
+import { memoizeMessageHistory } from "./memoize-message-history";
 import { centerColumnClass } from "../chat-column";
 import { useScopedSessionKey } from "../split/session-scope";
 import { QuestionCard } from "./QuestionCard";
-import { memoizeMessageHistory } from "./memoize-message-history";
 
 /**
  * The active session's pending AskUserQuestion, or null. The dock takes over
@@ -14,10 +14,8 @@ import { memoizeMessageHistory } from "./memoize-message-history";
  */
 function usePendingQuestionQueue() {
   const key = useScopedSessionKey();
-  const pendingQuestion = useMemo(() => memoizeMessageHistory((messages) => {
-    return pendingInteractions(messages).question;
-  }), []);
-  return useChatStore((s) => key ? pendingQuestion(s.bySession[key]?.messages) : null);
+  const selectQuestion = useMemo(() => memoizeMessageHistory((messages) => pendingInteractions(messages).question), []);
+  return useChatStore((s) => key ? selectQuestion(s.bySession[key]?.messages) : null);
 }
 
 export function usePendingQuestion() {

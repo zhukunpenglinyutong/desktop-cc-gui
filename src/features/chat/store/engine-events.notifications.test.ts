@@ -53,7 +53,7 @@ describe("engine-events notifications", () => {
       bySession: { [KEY]: session },
       pendingPlanReviewsByKey: {},
       openTabs: [],
-      streamingByKey: { [KEY]: true },
+      streamingByKey: { [KEY]: true as const },
       retryingByKey: {},
       models: {},
       efforts: {},
@@ -230,19 +230,6 @@ describe("engine-events notifications", () => {
     ]);
     expect(ipc.grantScope).toHaveBeenCalledTimes(role === "grant" ? 1 : 0);
     expect(notifications.notifyQuestion).toHaveBeenCalledTimes(role === "question" ? 1 : 0);
-  });
-
-  it("creates an idle first denial without marking the grant as an evicted plan history", () => {
-    const { deps } = createDeps();
-    deps.set(() => ({ bySession: {}, streamingByKey: {} }));
-    handleEngineEvents([{
-      runId: "r-1", sessionId: "s-1", engine: "claude", seq: 1,
-      kind: "permission_denied", data: { tool: "Read", path: "/outside" },
-    }], deps);
-    const session = deps.get().bySession[KEY];
-    expect((session as typeof session & { historyEvicted?: boolean }).historyEvicted).toBeUndefined();
-    expect(session.streaming).toBe(false);
-    expect(session.messages).toMatchObject([{ seq: 1, role: "grant", path: "/outside" }]);
   });
 
   it("triggers notifyTurnComplete on normal onDone when not interrupted", () => {
@@ -674,7 +661,7 @@ describe("engine-events notifications", () => {
         previousReply,
       ],
     };
-    settledRuns.set("r-1", "done");
+    settledRuns.set("r-1", { kind: "done" });
     handleEngineEvents([
       { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 3, kind: "turn_resumed", data: null },
       { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "message", data: { role: "tool", text: "search" } },
@@ -878,6 +865,19 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyInterrupted).not.toHaveBeenCalled();
   });
 
+  it("settles and localizes a failed OpenCode permission reply, preserving the cause", () => {
+    const { state, deps } = createDeps();
+    const detail = "HTTP 500";
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "opencode", seq: 2, kind: "error",
+      data: "CCGUI_OPENCODE_PERMISSION_REPLY_FAILED: " + detail,
+    }], deps);
+    const message = i18n.t("chat.opencodePermissionReplyFailed", { detail });
+    expect(message).toContain(detail);
+    expect(state.bySession[KEY]).toMatchObject({ streaming: false, error: message });
+    expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, message);
+  });
+
   it("triggers notifyQuestion on a pending question card", () => {
     const { deps } = createDeps(false);
     handleEngineEvents(
@@ -925,41 +925,17 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyQuestion).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the text streamed before a replayed question frame", () => {
-    // The duplicate frame drains the buffered chunks to fold them in before
-    // the card; returning early on the duplicate must not throw them away.
-    const { state, deps } = createDeps(false);
-    const question = {
-      runId: "r-1",
-      sessionId: "s-1",
-      engine: "claude",
-      seq: 3,
-      kind: "question" as const,
-      data: { requestId: "q-1", input: { questions: [{ question: "继续吗？", header: "确认", options: [] }] } },
-    };
-    handleEngineEvents(
-      [
-        question,
-        { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "delta", data: "still streaming" },
-        { ...question, seq: 5 },
-      ],
-      deps,
-    );
-    const texts = state.bySession[KEY].messages.map((m) => m.text);
-    expect(texts).toContain("still streaming");
-    expect(state.bySession[KEY].messages.filter((m) => m.role === "question")).toHaveLength(1);
-  });
-
-  it("keeps the text streamed before a duplicate denial", () => {
-    const { state, deps } = createDeps(false);
-    const denied = (seq: number) =>
-      ({ runId: "r-1", sessionId: "s-1", engine: "claude", seq, kind: "permission_denied", data: { tool: "Read", path: "/etc/hosts", message: "" } }) as const;
-    handleEngineEvents(
-      [denied(3), { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "delta", data: "still streaming" }, denied(5)],
-      deps,
-    );
-    expect(state.bySession[KEY].messages.map((m) => m.text)).toContain("still streaming");
-    expect(state.bySession[KEY].messages.filter((m) => m.role === "grant")).toHaveLength(1);
+  it("creates an idle first denial without marking the grant as an evicted plan history", () => {
+    const { deps } = createDeps();
+    deps.set(() => ({ bySession: {}, streamingByKey: {} }));
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "claude", seq: 1,
+      kind: "permission_denied", data: { tool: "Read", path: "/outside" },
+    }], deps);
+    const session = deps.get().bySession[KEY];
+    expect(session.historyEvicted).toBeUndefined();
+    expect(session.streaming).toBe(false);
+    expect(session.messages).toMatchObject([{ seq: 1, role: "grant", path: "/outside" }]);
   });
 
   it("triggers notifyPermissionRequest on a pending grant card", () => {

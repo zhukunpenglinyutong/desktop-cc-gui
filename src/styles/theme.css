@@ -260,9 +260,9 @@
    * shader's palette is fixed, so the scene it sits in is fixed too. */
   --color-effort-flame-wash: rgb(16 24 40 / 0.62);
 
-  /* Sidebar session status dots (globals.css .sidebar-thread-status-*):
-   * breathing blue while a turn streams, solid green for unseen activity. */
+  /* Sidebar session status dots (globals.css .sidebar-thread-status-*). */
   --color-status-streaming: #2f80ed;
+  --color-status-awaiting:  var(--color-amber-500);
   --color-status-unseen:    var(--color-green-500);
 
   /* Border */
@@ -402,6 +402,7 @@
 
   /* Sidebar status dots read brighter against the dark canvas. */
   --color-status-streaming: var(--color-blue-400);
+  --color-status-awaiting:  var(--color-amber-400);
   --color-status-unseen:    var(--color-green-400);
 
   /* Foreground */

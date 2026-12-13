@@ -62,9 +62,11 @@ export function startApp() {
   void getAppVersion().then(setCrashAppVersion);
 
   // Apply the locally cached theme synchronously, before first paint, so the
-  // window never flashes the wrong color scheme while settings load.
+  // window never flashes the wrong color scheme while settings load. Paint
+  // only: the cache holds a resolved dark/light, and pinning the native
+  // window from it is what used to freeze "跟随系统" to dark on Windows.
   const cachedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
-  if (cachedTheme) applyTheme(cachedTheme);
+  if (cachedTheme) applyTheme(cachedTheme, { syncNative: false });
   // Same for the font preferences: set the root font variables before first
   // paint so custom UI/code fonts don't swap in visibly after settings load.
   applyFontPreferences(readCachedFontPreferences());

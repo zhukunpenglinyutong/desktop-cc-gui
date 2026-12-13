@@ -1,4 +1,4 @@
-import { ipc } from "@/lib/ipc";
+import { ipc, type Message } from "@/lib/ipc";
 import { workspaceEngineOptions } from "../components/engine-options";
 import { writeStored } from "@/lib/storage";
 import {
@@ -10,22 +10,24 @@ import {
   type ActiveSession,
 } from "./persistence";
 import {
-  moveRetryingFlag,
-  moveStreamingFlag,
+  EMPTY_SESSION,
+  moveSessionFlag,
   resolveSessionEffort,
-  resolveSessionModel,
+  resolveLaunchModel,
   resolveSessionProvider,
+  settledRuns,
 } from "./stream";
 import { effectivePermission } from "./permissions";
 import { getSelectedBot } from "@/features/bots/selected-bot";
 import { botById } from "@/features/bots/bot-store";
 import { engineSupportsMemory } from "@/features/bots/memory";
-import { isEmptyAttachments, moveComposerState } from "./attachments";
+import { isEmptyAttachments, moveComposerState, resolveAttachmentKey } from "./attachments";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
 import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
+import { movePendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -46,6 +48,8 @@ export interface TabDeps {
 /** Private tab helpers other action groups use (lifecycle closes tabs on
  * archive/delete, workspaces drop the reopen cache of a removed root). */
 export interface TabHelpers {
+  /** Revisit closed tabs after asynchronous history reads and turn settlement. */
+  onClosedTabChange: (state: ChatStore, prev: ChatStore) => void;
   /** Activate a tab: existing sessions lazy-load via selectSession, pending chats just set. */
   activateTab: (tab: ActiveSession | null) => void;
   /** Stamp a per-tab composer override (model/effort) onto the active tab. */
@@ -91,7 +95,7 @@ export function createTabActions(
       .prewarmOmpSession?.({
         workspacePath: tab.workspacePath,
         sessionId: tab.sessionId,
-        model: resolveSessionModel(tab, session, get().models.omp) ?? null,
+        model: resolveLaunchModel(tab, session, get().models.omp) ?? null,
         effort: resolveSessionEffort(tab, session, get().efforts.omp) ?? null,
         permission: effectivePermission(get().engines, "omp", get().permission),
         providerId:
@@ -125,14 +129,15 @@ export function createTabActions(
     else {
       // A pending tab sends with its own engine, so the picker must follow it
       // — otherwise the chip shows one CLI while sends go to another.
-      const syncEngine = tab.engine !== get().activeEngine;
-      if (syncEngine) writeStored(ENGINE_PREF_KEY, tab.engine);
-      set(
-        syncEngine
-          ? { active: tab, activeEngine: tab.engine }
-          : { active: tab },
-      );
-      persistTabs(get().openTabs, tab);
+      const { activeEngine, openTabs } = get();
+      if (tab.engine !== activeEngine) writeStored(ENGINE_PREF_KEY, tab.engine);
+      // A still-running first turn can be reopened from the sidebar after
+      // its tab was closed. Restore the tab together with its selection.
+      const tabs = openTabs.some((candidate) => sameTab(candidate, tab.engine, null, tab.workspacePath))
+        ? openTabs
+        : [...openTabs, tab];
+      set({ active: tab, activeEngine: tab.engine, openTabs: tabs });
+      persistTabs(tabs, tab);
       prewarmOmpSession(tab);
       emitSessionActivated(
         tab.engine,
@@ -168,43 +173,51 @@ export function createTabActions(
   const CLOSED_CACHE_MAX_CHARS = 8_000_000;
   const closedTabCache: string[] = [];
 
-  function sessionCacheChars(s: Pick<ChatStore, "bySession">, key: string): number {
-    const session = s.bySession[key];
-    if (!session) return 0;
+  // Immutable message arrays often survive several closes. A cached length
+  // must not itself keep the history (or the session) alive.
+  const sizesByRows = new WeakMap<Message[], number>();
+  function historyChars(rows: Message[]): number {
+    const known = sizesByRows.get(rows);
+    if (known !== undefined) return known;
     let chars = 0;
-    for (const m of session.messages) {
-      chars += m.text.length + 128;
-      if (m.args != null) {
-        chars += typeof m.args === "string" ? m.args.length : JSON.stringify(m.args).length;
-      }
-      if (m.result != null) {
-        chars += typeof m.result === "string" ? m.result.length : JSON.stringify(m.result).length;
+    for (const m of rows) {
+      chars += m.text.length + (m.planReview?.content.length ?? 0) + 128;
+      for (const value of [m.args, m.result]) {
+        if (value != null) chars += typeof value === "string" ? value.length : JSON.stringify(value).length;
       }
       if (m.images) {
         for (const img of m.images) chars += img.length;
       }
+      if (chars > CLOSED_CACHE_MAX_CHARS) break;
     }
+    sizesByRows.set(rows, chars);
     return chars;
   }
 
+  function running(state: ChatStore, key: string) {
+    return state.streamingByKey[key] || state.bySession[key]?.streaming;
+  }
+
+  function tabKey(tab: ActiveSession) {
+    return sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+  }
+
   function rememberClosedTab(key: string) {
+    // Two workspace tabs may share one native session.
+    if (!get().bySession[key] || get().openTabs.some(t => tabKey(t) === key)) return;
     const i = closedTabCache.indexOf(key);
     if (i >= 0) closedTabCache.splice(i, 1);
     closedTabCache.push(key);
-    // Keys whose tab is open again are not "closed" anymore.
-    const openKeys = new Set(
-      get().openTabs.map((t) =>
-        sessionKey(t.engine, t.sessionId, t.workspacePath),
-      ),
-    );
-    for (let j = closedTabCache.length - 1; j >= 0; j--) {
-      if (openKeys.has(closedTabCache[j])) closedTabCache.splice(j, 1);
-    }
+    trimClosedTabs();
+  }
+
+  function trimClosedTabs() {
     const state = get();
     const sizes = new Map<string, number>();
     let totalChars = 0;
     for (const cached of closedTabCache) {
-      const size = sessionCacheChars(state, cached);
+      const session = state.bySession[cached];
+      const size = historyChars(session.messages) + historyChars(session.subagentHistory);
       sizes.set(cached, size);
       totalChars += size;
     }
@@ -214,7 +227,7 @@ export function createTabActions(
     for (const cached of closedTabCache) {
       if (overflow <= 0 && totalChars <= CLOSED_CACHE_MAX_CHARS) break;
       // A streaming closed tab still receives events — never evict it.
-      if (state.streamingByKey[cached]) continue;
+      if (running(state, cached)) continue;
       evict.push(cached);
       overflow--;
       totalChars -= sizes.get(cached) ?? 0;
@@ -225,9 +238,78 @@ export function createTabActions(
     }
     set((s) => {
       const bySession = { ...s.bySession };
-      for (const cached of evict) delete bySession[cached];
+      for (const cached of evict) {
+        const current = bySession[cached];
+        for (const id of current.settledRunIds ?? []) {
+          const terminal = settledRuns.get(id);
+          if (terminal?.kind === "done") terminal.evictedKey = cached;
+        }
+        const cards = current.messages.filter((m) =>
+          m.question?.status === "pending" || (m.grant?.status === "pending" && m.path),
+        );
+        if (cards.length || current.queue.length) {
+          bySession[cached] = {
+            ...EMPTY_SESSION, messages: cards, historyEvicted: true,
+            settledRunIds: current.settledRunIds,
+            queue: current.queue, interrupted: current.interrupted,
+            requestedModel: current.requestedModel, reportedModel: current.reportedModel,
+            activeModel: current.activeModel, activeEffort: current.activeEffort,
+            activeProvider: current.activeProvider,
+          };
+        } else delete bySession[cached];
+      }
       return { bySession };
     });
+  }
+
+  let trimScheduled = false;
+  function onClosedTabChange(state: ChatStore, prev: ChatStore) {
+    const moved = state.composerAttachmentMoves !== prev.composerAttachmentMoves;
+    const tabsChanged = state.openTabs !== prev.openTabs;
+    const runsChanged = state.streamingByKey !== prev.streamingByKey;
+    if (!moved && !tabsChanged && !runsChanged && state.bySession === prev.bySession) return;
+    const open = tabsChanged || moved || runsChanged ? new Set(state.openTabs.map(tabKey)) : null;
+    // Also covers external archive and workspace removal, which can filter
+    // the tab list without going through removeTab.
+    if (tabsChanged) {
+      for (const tab of prev.openTabs) {
+        const key = tabKey(tab);
+        if (!open?.has(key)) state.cancelSubagentStatusRefresh?.(key);
+      }
+    }
+    // An observed or explicitly resumed turn can outlive its cache entry.
+    if (runsChanged) {
+      for (const key of Object.keys(state.streamingByKey)) {
+        if (!prev.streamingByKey[key] && state.bySession[key]?.historyEvicted &&
+            !open?.has(key) && !closedTabCache.includes(key)) closedTabCache.push(key);
+      }
+    }
+    for (let i = closedTabCache.length - 1; i >= 0; i--) {
+      const from = closedTabCache[i];
+      // Both the session event and the send response log key migrations,
+      // even without attachments. Follow a first send closed before its id arrived.
+      // A refresh may retire uploads before the history itself is removed.
+      const key = moved
+        ? resolveAttachmentKey(state.composerAttachmentMoves, from, prev.composerAttachmentMoves?.seq ?? 0) ?? from
+        : from;
+      const current = state.bySession[key];
+      if (!current || open?.has(key) || (moved && closedTabCache.lastIndexOf(key) > i)) {
+        closedTabCache.splice(i, 1);
+        continue;
+      }
+      closedTabCache[i] = key;
+      if (trimScheduled || running(state, key)) continue;
+      const before = prev.bySession[from];
+      if (from === key && !running(prev, from) && before?.messages === current.messages &&
+          before.subagentHistory === current.subagentHistory) continue;
+      // Let a whole event batch settle (done → turn_resumed, queue draining,
+      // synchronous reopen). No history walk on each live delta.
+      trimScheduled = true;
+      queueMicrotask(() => {
+        trimScheduled = false;
+        trimClosedTabs();
+      });
+    }
   }
 
   /** Remove a tab; when it was active, fall back to its nearest neighbor. */
@@ -256,12 +338,14 @@ export function createTabActions(
 
   /** Drop a key from the closed-tab reopen cache (session deleted/archived). */
   function forgetClosedTab(key: string) {
-    const cacheIdx = closedTabCache.indexOf(key);
-    if (cacheIdx >= 0) closedTabCache.splice(cacheIdx, 1);
+    forgetClosedTabs(new Set([key]));
   }
 
   /** Drop reopen-cache entries for a removed workspace's dead keys. */
   function forgetClosedTabs(keys: Set<string>) {
+    for (const terminal of settledRuns.values()) {
+      if (terminal.evictedKey && keys.has(terminal.evictedKey)) delete terminal.evictedKey;
+    }
     for (let i = closedTabCache.length - 1; i >= 0; i--) {
       if (keys.has(closedTabCache[i])) closedTabCache.splice(i, 1);
     }
@@ -271,6 +355,7 @@ export function createTabActions(
     activateTab,
     stampActiveTab,
     removeTab,
+    onClosedTabChange,
     forgetClosedTab,
     forgetClosedTabs,
 
@@ -521,7 +606,8 @@ export function createTabActions(
           bySession,
           drafts,
           ...attachments,
-          streamingByKey: moveStreamingFlag(s.streamingByKey, oldKey, newKey),
+          pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, oldKey, newKey),
+          streamingByKey: moveSessionFlag(s.streamingByKey, oldKey, newKey),
           pendingRuntimeSwitch: {
             sourceEngine: active.engine,
             targetEngine: engine,
@@ -529,7 +615,7 @@ export function createTabActions(
             targetSessionId: null,
             workspacePath: active.workspacePath,
           },
-          retryingByKey: moveRetryingFlag(s.retryingByKey, oldKey, newKey),
+          retryingByKey: moveSessionFlag(s.retryingByKey, oldKey, newKey),
         };
       });
       if (retargets) {

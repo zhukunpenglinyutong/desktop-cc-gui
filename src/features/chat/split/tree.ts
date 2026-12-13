@@ -65,10 +65,6 @@ export function makeBranch(
   return { kind: "split", id, direction, ratio: clampRatio(ratio), first, second };
 }
 
-export function isPane(node: LayoutNode): node is PaneNode {
-  return node.kind === "pane";
-}
-
 /** 深度优先展开所有格子（渲染顺序 = 视觉顺序）。 */
 export function listPanes(root: LayoutNode | null): PaneNode[] {
   const out: PaneNode[] = [];

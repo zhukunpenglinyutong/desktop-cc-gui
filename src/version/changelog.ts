@@ -29,6 +29,70 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.2.9",
+    date: "2026-12-12",
+    content: {
+      zh: `✨ 新功能
+- **侧栏顶部新增「进行中」**（#1597）。这里汇总了各工作区正在运行的会话，等你回答问题、授权或确认计划的会话排在最前。即使关掉了页签，也能点回去处理。
+- **长对话新增「轮次目录」**（#1598）。加载到第 3 条用户消息后，悬停在右上角的轮次按钮上即可预览每轮提问。点击摘要跳到对应位置，后续回复不会把你拉回底部。
+- **支持 OpenCode 2.x**（#1593）。可以续聊、切换模型、进入或退出计划模式，也可以直接在对话里填写表单，选填项可留空。仍支持 OpenCode 1.x。
+- **一键收起历史会话列表**（#1616）。点击「加载更多」后，用列表左侧的上箭头即可回到第一页，不影响当前对话和其他工作区。
+
+⚡ 长对话与分屏
+- **流式回复会复用已渲染的 Markdown 表格和代码块**。超长代码块先显示原文，再分批高亮。选中代码时暂停高亮，点击复制仍可得到完整代码。
+- **向上滚动时暂停自动跟随**。加载更早的消息时保留阅读位置，滚回底部附近即可恢复跟随。
+- **切出对话后暂停动画和代码高亮**。关闭页签后会按需释放历史缓存，后台任务继续运行，待发消息和审批仍会保留。
+- **重启后先恢复页签，再还原分屏布局**。新对话首次发送后留在原来的分屏里，关闭页签时也会移除对应的分屏。
+
+🔧 引擎与模型
+- **输入框显示下一条消息要用的模型**（#1605，关联 #1554）。优先使用当前页签所选模型，其次沿用上次请求的模型。只有 CLI 历史时使用引擎默认值。续聊和插件翻译不再误用网关改写的模型名。
+- **Qoder**（#1585、#1592）获取模型列表时不再触发 MCP 登录。新建或恢复会话时会核对模型和推理强度。若 MCP 登录提示出现后 90 秒仍无进展，会提示你在 Qoder CLI 完成登录后重试。
+- **OpenCode** 修复了流式回复中偶发的中文和表情乱码，每轮结束后会关闭事件连接。权限答复发送失败时，本地会结束等待并提醒你先检查会话状态再重试。
+- **重新打开导入的 Codex 会话时**，命令、输出和后台通知会归入可展开的过程组，回复正文不再夹杂日志。分叉时也会保留后台通知之后的回复。
+- **Claude Code 的压缩摘要**（#1604，关联 #1603）在历史记录中显示为「已压缩上下文」，不再被当成你的提问。
+- **OMP 支持多端同步**。在一端回答或跳过问题后，其他已连接的客户端会同步更新这条问题的状态，避免重复作答。
+
+🐛 其他改进与修复
+- **加载历史时保留实时消息**，避免新回复、工具结果和问题卡丢失或重复。旧计划不会盖住新版的审批入口，重启桌面端后仍能在「进行中」找到已保存的待审计划。
+- **切换会话时**，未提交的回答和待发图片不再出现在另一段对话里。快速点击多张图片时，只预览最后点击的那张。
+- **侧栏隐藏本地空会话**，草稿、置顶项和纯图片对话仍然可见。无标题的会话显示为「未命名会话」，长标题也不会挤掉工作区操作按钮。
+- **聊天错误提示**（#1614）显示 10 秒后自动收起。鼠标悬停或键盘焦点移入时会暂停计时。
+- **文件改动预览**能正确统计文件开头有空行时的增删行数，多处编辑共用参数时也能显示各自的文件路径。
+- **Windows「跟随系统」**（#1606，关联 #1553）可随系统切换浅色和深色，重启后也不再卡在深色模式。
+- **加载过程中停用的插件**不会在加载完成后自行启用。
+- **在已归档的仓库下创建 worktree 后**，侧栏会自动恢复父仓库，并将 worktree 列在它下面。`,
+      en: `✨ Features
+- **The new Active section at the top of the sidebar** (#1597) lists running sessions across workspaces. Questions, permission requests and plans awaiting review come first. Click a session to pick up where you left off, even after closing its tab.
+- **Jump to an earlier question** (#1598). Once three of your messages have loaded, the Conversation TOC appears in the upper right. Hover to preview your prompts and click one to jump to it. New replies won’t pull you back to the bottom.
+- **OpenCode 2.x support** (#1593) lets you resume sessions, switch models, enter or leave plan mode and fill out forms in chat. You can leave optional fields blank. OpenCode 1.x remains supported.
+- **Collapse a longer session list in one click** (#1616). After using “Load more”, click the up arrow on the left to restore the initial list without changing the current chat or other workspaces.
+
+⚡ Long conversations and split views
+- **Streaming replies reuse rendered Markdown tables and code blocks**. Very long code blocks appear as plain text first, then gain syntax highlighting in batches. Highlighting pauses while you select code, and the copy button still copies the full block.
+- **Keep your place in the conversation** when loading older messages. Scroll up to pause automatic scrolling and back near the bottom to resume it.
+- **Chat animations and code highlighting pause** when you switch away from chat. Closing a tab frees cached history as needed. Background tasks continue, and queued messages and pending approvals stay available.
+- **Split views restore after tabs reopen** on startup. A new chat stays in its pane after the first send, and closing a tab removes its pane.
+
+🔧 Engines and models
+- **The composer shows the model for your next message** (#1605, #1554). It uses the model you picked in the tab, then the one last requested in that session. Sessions with only CLI history use the engine default. Follow-ups and plugin translations no longer reuse model names rewritten by a gateway.
+- **Qoder** (#1585, #1592) lists models without triggering MCP sign-in and checks the model and reasoning effort when starting or resuming a session. If a turn stalls for 90 seconds after an MCP sign-in prompt, you’ll see instructions to sign in through Qoder CLI and retry.
+- **OpenCode** preserves Chinese characters and emoji across streaming chunks and closes the event connection after each turn. If a permission reply fails, the app stops waiting locally and asks you to check the session before retrying.
+- **Codex** keeps commands, output and background notifications in expandable process groups when you reopen an imported session. Forks also retain replies that follow background notifications.
+- **Claude Code** (#1604, #1603) shows compaction summaries as “Conversation compacted” when you reopen a chat. They no longer count as your prompts.
+- **OMP** syncs answered and skipped questions across connected clients to prevent duplicate replies.
+
+🐛 Other improvements and fixes
+- **Loading history preserves incoming messages** without losing or duplicating replies, tool results or questions. Older plans no longer hide the latest approval controls. Saved plans awaiting review reappear in Active after a desktop restart.
+- **Unsubmitted answers and pending images no longer carry over to another chat** when you switch sessions. If you click several images in quick succession, only the last one opens.
+- **The sidebar** hides empty local records while keeping drafts, pinned sessions and image-only chats visible. Sessions without a title appear as “Untitled session”. Long titles leave room for workspace actions.
+- **Chat error banners** (#1614) close after 10 seconds. Hovering or moving keyboard focus into a banner pauses the timer.
+- **File change previews** now count added and removed lines correctly when a file starts with a blank line and show the right path when edits share arguments.
+- **Windows system theme tracking** (#1606, #1553) now follows light and dark mode changes and no longer gets stuck in dark mode after a restart.
+- **Plugins disabled while loading** stay disabled when loading finishes.
+- **Creating a worktree in an archived repository** automatically restores the parent repository in the sidebar and lists the worktree beneath it.`,
+    },
+  },
+  {
     version: "1.2.8",
     date: "2026-12-05",
     content: {
