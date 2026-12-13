@@ -43,7 +43,9 @@ describe("useScrollFollow touch intent", () => {
       pendingFrames.push(cb);
       return pendingFrames.length;
     });
-    vi.stubGlobal("cancelAnimationFrame", () => {});
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      pendingFrames[id - 1] = () => {};
+    });
 
     geometry = { scrollHeight: 5000, clientHeight: 600, scrollTop: 4400 };
     container = document.createElement("div");
@@ -156,6 +158,38 @@ describe("useScrollFollow touch intent", () => {
     });
     scrollTo(2100);
 
+    expect(follow.isFollowing()).toBe(false);
+  });
+
+  it("remembers reaching the tail before the virtualizer remounts a taller reply", () => {
+    mount();
+    geometry.scrollTop = 3000;
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -1400 }));
+    expect(follow.isFollowing()).toBe(false);
+
+    // Chromium already scrolled when the wheel event arrives. A virtualized
+    // reply can grow between that event and the next animation frame.
+    geometry.scrollTop = 4400;
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: 1500 }));
+    geometry.scrollHeight += 640;
+    flushFrames();
+    expect(follow.isFollowing()).toBe(true);
+  });
+
+  it("handles a wheel before native scrolling and lets a newer upward gesture win", () => {
+    mount();
+    geometry.scrollTop = 3000;
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -1400 }));
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: 1400 }));
+    scrollTo(4400);
+    expect(follow.isFollowing()).toBe(true);
+
+    geometry.scrollTop = 3000;
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -1400 }));
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: 1400 }));
+    geometry.scrollTop = 4390;
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -10 }));
+    flushFrames();
     expect(follow.isFollowing()).toBe(false);
   });
 

@@ -9,6 +9,12 @@ import { getConversationModeState } from "./state";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 import "@/lib/i18n";
 
+// Importing the chat store registers settings://changed. Keep the component
+// test off the real WebSocket bridge and its reconnect timer after teardown.
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/transport")>(),
+  listen: vi.fn(async () => () => {}),
+}));
 vi.mock("react-router-dom", () => ({ useNavigate: () => vi.fn() }));
 vi.mock("../runtime/loader", () => ({ notePluginRenderOk: vi.fn(), reportPluginCrash: vi.fn() }));
 vi.mock("@/components/application/ai-chat/cli-menu", () => ({ CliMenu: () => <span>CLI selector</span> }));

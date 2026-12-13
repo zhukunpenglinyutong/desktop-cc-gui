@@ -484,6 +484,21 @@ impl TurnCore {
         Ok(())
     }
 
+    pub(crate) fn settle_answered_question(&self, state: &mut TurnState, request_id: &str, answered: bool) {
+        if let Some(entry) = self.registry.get(&self.run_id) {
+            if let Ok(mut questions) = entry.questions.lock() {
+                questions.remove(request_id);
+            }
+        }
+        super::activity::observe(&self.run_id, &self.engine_id,
+            &EngineEvent::QuestionSettled { request_id: request_id.to_owned() });
+        state.push(&self.sink, &self.run_id, &self.engine_id, "question_settled",
+            serde_json::json!({
+                "requestId": request_id,
+                "status": if answered { "answered" } else { "dismissed" },
+            }));
+    }
+
     pub(crate) fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
         self.dispatch(state, event, false);
     }
@@ -491,11 +506,10 @@ impl TurnCore {
     fn dispatch(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
         // Terminal state is monotonic, even if a CLI or its usage tail emits
         // more data before exiting: no late retry/content/warn event may
-        // revive a settled run. Control replies and native task updates can
-        // outlive the visible turn without starting another one.
-        // SessionId is still allowed: a done that
-        // raced the CLI's session announcement must still rekey/announce, or
-        // the conversation strands under its provisional key.
+        // revive a settled run. Late identity announcements, card settlements,
+        // control replies and native task updates still belong to this turn and
+        // must reach attached clients without starting another one. SessionId
+        // also handles a done racing the CLI session announcement.
         if (state.saw_done || state.saw_error)
             && !matches!(
                 event,
@@ -2176,6 +2190,42 @@ mod terminal_event_tests {
         assert!(events.iter().any(|e| e["kind"] == "plan_review_settled"));
         assert!(events.iter().any(|e| e["data"]["result"]["claudeTask"]["status"] == "stopped"));
         assert!(!events.iter().any(|e| e["kind"] == "turn_resumed"));
+    }
+
+    #[tokio::test]
+    async fn settled_cards_are_emitted_after_a_terminal_error() {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".into(),
+            run_id: "card-settlement-after-error".into(),
+            db: None,
+            followup: None,
+        };
+        let mut state = TurnState::new(Some("session".into()));
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::Question {
+                request_id: "question".into(),
+                tool_use_id: None,
+                input: serde_json::json!({"questions": [{"question": "Continue?"}]}),
+            },
+        );
+        core.dispatch_event(&mut state, EngineEvent::Error("stream failed".into()));
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::QuestionSettled {
+                request_id: "question".into(),
+            },
+        );
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        let kinds: Vec<_> = events
+            .iter()
+            .filter_map(|event| event["kind"].as_str())
+            .collect();
+        assert_eq!(kinds, ["question", "error", "question_settled"]);
     }
 
     #[tokio::test]

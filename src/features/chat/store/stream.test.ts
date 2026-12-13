@@ -1,6 +1,22 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "@/lib/ipc";
-import { appendToolMessage, appendToolMessages, applyStreamParts, settleLiveRows, EMPTY_SESSION, type BySessionSlice } from "./stream";
+import {
+  appendToolMessages, applyStreamParts, settleLiveRows, EMPTY_SESSION, type BySessionSlice,
+  setSessionFlag, moveSessionFlag,
+} from "./stream";
+
+describe("session flags", () => {
+  it("preserves references on no-ops and leaves old snapshots untouched", () => {
+    const flags = Object.freeze({ pending: true, other: true } as const);
+    expect(setSessionFlag(flags, "pending", true)).toBe(flags);
+    expect(setSessionFlag(flags, "missing", false)).toBe(flags);
+    expect(moveSessionFlag(flags, "missing", "native")).toBe(flags);
+    expect(moveSessionFlag(flags, "pending", "pending")).toBe(flags);
+    expect(moveSessionFlag(flags, "pending", "other")).toEqual({ other: true });
+    expect(moveSessionFlag(flags, "pending", "native")).toEqual({ native: true, other: true });
+    expect(setSessionFlag(setSessionFlag(flags, "pending", false), "native", true)).toEqual({ native: true, other: true });
+  });
+});
 
 function harness() {
   let state: BySessionSlice = { bySession: { k: { ...EMPTY_SESSION, messages: [] } } };
@@ -14,10 +30,10 @@ function harness() {
   };
 }
 
-describe("appendToolMessage", () => {
+describe("single tool events across flushes", () => {
   it("stores args on a new tool row", () => {
     const h = harness();
-    appendToolMessage(h.set, "k", "Read", null, "src/a.ts", null, { file_path: "src/a.ts" });
+    appendToolMessages(h.set, "k", [{ text: "Read", path: "src/a.ts", args: { file_path: "src/a.ts" } }], null);
     expect(h.messages()).toHaveLength(1);
     expect(h.messages()[0]).toMatchObject({
       role: "tool",
@@ -29,9 +45,9 @@ describe("appendToolMessage", () => {
 
   it("patches the oldest args-less tool row of the same name", () => {
     const h = harness();
-    appendToolMessage(h.set, "k", "Read", null);
-    appendToolMessage(h.set, "k", "Read", null);
-    appendToolMessage(h.set, "k", "Read", null, "src/a.ts", null, { file_path: "src/a.ts" }, true);
+    appendToolMessages(h.set, "k", [{ text: "Read" }], null);
+    appendToolMessages(h.set, "k", [{ text: "Read" }], null);
+    appendToolMessages(h.set, "k", [{ text: "Read", path: "src/a.ts", args: { file_path: "src/a.ts" }, patch: true }], null);
     expect(h.messages()).toHaveLength(2);
     expect(h.messages()[0].args).toEqual({ file_path: "src/a.ts" });
     expect(h.messages()[0].path).toBe("src/a.ts");
@@ -40,8 +56,8 @@ describe("appendToolMessage", () => {
 
   it("drops a patch when no matching args-less row exists", () => {
     const h = harness();
-    appendToolMessage(h.set, "k", "Read", null, "src/a.ts", null, { file_path: "src/a.ts" });
-    appendToolMessage(h.set, "k", "Read", null, "src/b.ts", null, { file_path: "src/b.ts" }, true);
+    appendToolMessages(h.set, "k", [{ text: "Read", path: "src/a.ts", args: { file_path: "src/a.ts" } }], null);
+    appendToolMessages(h.set, "k", [{ text: "Read", path: "src/b.ts", args: { file_path: "src/b.ts" }, patch: true }], null);
     expect(h.messages()).toHaveLength(1);
     expect(h.messages()[0].path).toBe("src/a.ts");
   });
@@ -109,6 +125,17 @@ describe("appendToolMessage", () => {
     ], null);
 
     expect(h.messages().map((message) => message.result)).toEqual([undefined, { aggregatedOutput: "B output" }]);
+  });
+
+  it("settles live text only when a new call reaches its ordered position", () => {
+    const h = harness();
+    h.delta("live reply");
+    appendToolMessages(h.set, "k", [
+      { text: "prior result", patch: true, result: "done" },
+      { text: "exec_command", toolCallId: "next" },
+    ], null);
+    expect(h.messages().find(message => message.role === "assistant")?.live).toBe(false);
+    expect(h.messages().at(-1)).toMatchObject({ role: "tool", toolCallId: "next" });
   });
 
   it("keeps Chinese, emoji and Markdown in one live reply across command output and unknown errors", () => {

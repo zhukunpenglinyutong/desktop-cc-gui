@@ -5,6 +5,7 @@ import { deriveAgentTaskSteps } from "../components/agent-task-steps";
 import type { LoadHistoryPage } from "./context";
 import { createSessionActions } from "./sessions";
 import { EMPTY_SESSION } from "./stream";
+import { createTabActions } from "./tabs";
 import type { ChatStore } from "./types";
 
 const KEY = "omp/session-status";
@@ -45,25 +46,29 @@ function page(messages: Message[], subagentHistory: Message[] = []): SessionPage
 
 function setup(messages: Message[] = [dispatch()], subagentHistory: Message[] = []) {
   const store = createStore<ChatStore>(() => ({
+    archivedSessionKeys: {},
+    pendingPlanReviewsByKey: {},
     bySession: { [KEY]: { ...EMPTY_SESSION, messages, subagentHistory, nextBefore: 77 } },
     openTabs: [TAB], active: TAB, activeEngine: "omp", sessions: [], unseen: {}, providers: {}, models: {},
     restoredSessionKeys: { [KEY]: true }, streamingByKey: {}, retryingByKey: {},
   }) as unknown as ChatStore);
   const loadHistoryPage = vi.fn<LoadHistoryPage>(async () => page([]));
+  const tabs = createTabActions({ set: store.setState, get: store.getState });
+  store.subscribe(tabs.onClosedTabChange);
   const actions = createSessionActions({
     set: store.setState,
     get: store.getState,
     loadHistoryPage,
     eventTeardowns: [],
-    activateTab: vi.fn(),
-    removeTab: vi.fn(),
-    forgetClosedTab: vi.fn(),
+    activateTab: tabs.activateTab,
+    removeTab: tabs.removeTab,
+    forgetClosedTab: tabs.forgetClosedTab,
     drainQueue: vi.fn(),
     markUnseenIfBackground: vi.fn(),
     turnSettled: vi.fn(),
   });
   store.setState(actions);
-  return { store, actions, loadHistoryPage };
+  return { store, actions, loadHistoryPage, tabs };
 }
 
 beforeEach(() => vi.useFakeTimers());
@@ -301,6 +306,48 @@ describe("refreshSubagentStatus", () => {
     await request;
 
     expect(store.getState().bySession[KEY].messages).toBe(messages);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    { delay: 2_000, elapsed: 0, reads: 1 },
+    { delay: 10_000, elapsed: 2_000, reads: 2 },
+    { delay: 30_000, elapsed: 12_000, reads: 3 },
+  ])("clears the pending $delay ms retry immediately when the tab closes", async ({ elapsed, reads }) => {
+    const { actions, tabs, loadHistoryPage } = setup();
+    await actions.refreshSubagentStatus(KEY);
+    await vi.advanceTimersByTimeAsync(elapsed);
+    expect(loadHistoryPage).toHaveBeenCalledTimes(reads);
+    expect(vi.getTimerCount()).toBe(1);
+
+    tabs.removeTab(TAB.engine, TAB.sessionId, TAB.workspacePath);
+
+    // Flush the storage event from persisting the tab list, without advancing the retry clock.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(loadHistoryPage).toHaveBeenCalledTimes(reads);
+  });
+
+  it("ignores a pre-close read when the same cached tab reopens before the reply", async () => {
+    const { store, actions, tabs, loadHistoryPage } = setup();
+    const stale = Promise.withResolvers<SessionPage>();
+    const fresh = status(3, [{ id: "Worker", status: "completed" }]);
+    loadHistoryPage.mockReturnValueOnce(stale.promise).mockResolvedValueOnce(page([fresh]));
+    const request = actions.refreshSubagentStatus(KEY);
+    tabs.removeTab(TAB.engine, TAB.sessionId, TAB.workspacePath);
+    expect(store.getState().openTabs).toEqual([]);
+    await actions.selectSession(TAB.engine, TAB.sessionId, TAB.workspacePath);
+    expect(loadHistoryPage).toHaveBeenCalledTimes(1);
+
+    stale.resolve(page([status(2, [{ id: "Worker", status: "failed" }])]));
+    await request;
+    await vi.advanceTimersByTimeAsync(0);
+
+    const messages = store.getState().bySession[KEY].messages;
+    expect(messages).toHaveLength(2);
+    expect(messages[1].result).toEqual(fresh.result);
+    expect(loadHistoryPage).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
   });
 

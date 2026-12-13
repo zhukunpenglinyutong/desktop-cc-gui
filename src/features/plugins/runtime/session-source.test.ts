@@ -76,7 +76,7 @@ describe("session source registry", () => {
     const metas = await listExternalSessionMetas();
     expect(metas[0]).toMatchObject({
       sessionId: "s-9",
-      title: "s-9", // sessionId.slice(0, 8) 回落
+      title: "", // Missing titles are localized by the UI, never filled with an ID.
       updatedAt: null,
       fileMtimeMs: 0,
       remotePath: undefined,

@@ -1,5 +1,8 @@
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { cx } from "@/utils/cx";
+
+const AUTO_DISMISS_MS = 10_000;
 
 /** Keep full upstream errors scrollable without displacing the conversation. */
 export function ErrorBanner({
@@ -12,10 +15,46 @@ export function ErrorBanner({
   className?: string;
 }) {
   const { t } = useTranslation();
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const paused = hovered || focused;
+  const remainingMs = useRef(AUTO_DISMISS_MS);
+  const startedAt = useRef(0);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    remainingMs.current = AUTO_DISMISS_MS;
+  }, [message]);
+
+  useEffect(() => {
+    if (!message || paused) return;
+    startedAt.current = Date.now();
+    const timer = window.setTimeout(() => {
+      remainingMs.current = 0;
+      onDismiss();
+    }, remainingMs.current);
+    return () => {
+      window.clearTimeout(timer);
+      remainingMs.current = Math.max(
+        0,
+        remainingMs.current - (Date.now() - startedAt.current),
+      );
+    };
+  }, [message, onDismiss, paused]);
+
   if (!message) return null;
   return (
     <div
+      ref={rootRef}
       role="alert"
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={(event) => {
+        if (!rootRef.current?.contains(event.relatedTarget as Node | null)) {
+          setFocused(false);
+        }
+      }}
       className={cx(
         "flex min-w-0 shrink-0 items-start gap-2 rounded-lg border border-border-error-default bg-background-tertiary-error px-3 py-2 text-body-regular text-text-error-primary",
         className,

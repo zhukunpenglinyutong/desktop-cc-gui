@@ -1,7 +1,6 @@
-import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
-import { type Message } from "@/lib/ipc";
-import { assistantHasContent, historyBeforeTextGrowth } from "../store/stream";
-import { isCompactCommandRow, isResumeNudgeRow } from "../internal-rows";
+import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
+import { assistantHasContent } from "../store/stream";
+import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "../internal-rows";
 
 export type ProcessItem = {
   type: "tool" | "thinking";
@@ -19,8 +18,10 @@ export type TimelineRow =
   | { kind: "msg"; message: Message; turnFinal: boolean }
   | { kind: "process"; items: ProcessItem[]; firstSeq: number }
   /** Host-sent compaction (/compact): renders as one grey line in place of the
-   *  bubble and stays there, so the compaction is still traceable later. */
-  | { kind: "curtain"; seq: number };
+   *  bubble and stays there, so the compaction is still traceable later.
+   *  `done` switches the line to the past-tense text a reloaded transcript's
+   *  compaction summary (issue #1603) needs — that compaction already ended. */
+  | { kind: "curtain"; seq: number; done?: boolean };
 
 function isPlaceholderMessage(message: Message): boolean {
   return message.role === "assistant" && !assistantHasContent(message);
@@ -53,10 +54,13 @@ function getMsgRow(message: Message, turnFinal: boolean): MsgRow {
   return row;
 }
 
-function getCurtainRow(message: Message): Extract<TimelineRow, { kind: "curtain" }> {
+function getCurtainRow(
+  message: Message,
+  done = false,
+): Extract<TimelineRow, { kind: "curtain" }> {
   let row = curtainRowCache.get(message);
   if (!row) {
-    row = { kind: "curtain", seq: message.seq };
+    row = { kind: "curtain", seq: message.seq, ...(done ? { done: true } : {}) };
     curtainRowCache.set(message, row);
   }
   return row;
@@ -114,6 +118,13 @@ export function buildRows(messages: Message[]): TimelineRow[] {
       i++;
       continue;
     }
+    // A reloaded transcript's compaction summary is the same grey line, in
+    // past tense: what is left of a compaction that already finished.
+    if (isCompactSummaryRow(message)) {
+      rows.push(getCurtainRow(message, true));
+      i++;
+      continue;
+    }
     if (message.role === "tool" || message.role === "thinking") {
       const first = message;
       const items: ProcessItem[] = [];
@@ -163,54 +174,79 @@ export function buildRows(messages: Message[]): TimelineRow[] {
   return rows;
 }
 
-type LiveSlot = { messageIndex: number; rowIndex: number; processIndex?: number };
+type TimelineSnapshot = { messages: Message[]; rows: TimelineRow[] };
 
-/** Stable row topology and live tail values are separate. The virtualizer
- * keeps its measurement keys while the text of an existing row grows. */
+/** A visible assistant takes one row. Thinking can be the last item of a
+ * longer process group. A hidden or regrouped row needs a fresh fold. */
+function updateStreamRow(
+  row: TimelineRow | undefined,
+  before: Message,
+  after: Message,
+): TimelineRow | null {
+  // These fields also feed row keys and the tail indicator's model fallback.
+  if (
+    before.role !== after.role || before.seq !== after.seq ||
+    before.model !== after.model || before.effort !== after.effort
+  ) return null;
+
+  if (after.role === "assistant" && row?.kind === "msg" && row.message === before) {
+    return isPlaceholderMessage(after) ? null : getMsgRow(after, row.turnFinal);
+  }
+  if (after.role === "thinking" && row?.kind === "process" && row.items.at(-1) === getProcessItem(before)) {
+    if (before === after) return row;
+    const items = row.items.slice();
+    items[items.length - 1] = getProcessItem(after);
+    return { ...row, items };
+  }
+  return null;
+}
+
+/** Streaming may update either or both of the last two channels in one flush.
+ * Hidden task telemetry can follow or separate those conversational channels.
+ * Reuse the layout only when the entire immutable prefix matches. Checking
+ * length, seq or the two endpoints alone would miss edits in the middle. */
+function updateTail(snapshot: TimelineSnapshot, messages: Message[]): TimelineRow[] | null {
+  const { messages: previous, rows } = snapshot;
+  if (messages.length !== previous.length) return null;
+  let first = 0;
+  while (first < messages.length && messages[first] === previous[first]) first++;
+  if (first === messages.length) return rows;
+  let channels = 0;
+  for (let i = first; i < messages.length; i++) {
+    if (messages[i].role === AGENT_STATUS_ROLE) {
+      if (messages[i] !== previous[i]) return null;
+    } else if (++channels > 2) {
+      return null;
+    }
+  }
+
+  const replacements: TimelineRow[] = [];
+  for (let i = messages.length - 1; i >= first; i--) {
+    if (messages[i].role === AGENT_STATUS_ROLE) continue;
+    const row = rows[rows.length - 1 - replacements.length];
+    const replacement = updateStreamRow(row, previous[i], messages[i]);
+    if (!replacement) return null;
+    replacements.push(replacement);
+  }
+  const next = rows.slice();
+  replacements.forEach((row, i) => { next[next.length - 1 - i] = row; });
+  return next;
+}
+
+/** One immutable layout per mounted timeline. Structure-only consumers use
+ * layout, rendering and search always get the current rows. Never patch a
+ * previous render's array: React can still be reading it. */
 export function createTimelineRowsBuilder() {
-  let source: Message[] | undefined;
-  let structure: TimelineRow[] = [];
-  let slots: LiveSlot[] = [];
+  let previous: TimelineSnapshot | undefined;
+  let layout: TimelineSnapshot | undefined;
   return (messages: Message[]) => {
-    const base = historyBeforeTextGrowth(messages);
-    if (base !== source) {
-      source = base;
-      structure = buildRows(base);
-      slots = [];
-      // Match the stream store's live suffix, skipping hidden telemetry.
-      for (let i = base.length - 1; i >= 0; i--) {
-        const message = base[i];
-        if (message.role === AGENT_STATUS_ROLE) continue;
-        if (!message.live) break;
-        if (message.role === "thinking") {
-          const item = getProcessItem(message);
-          const rowIndex = structure.findLastIndex((row) => row.kind === "process" && row.items.includes(item));
-          if (rowIndex >= 0) {
-            const row = structure[rowIndex] as Extract<TimelineRow, { kind: "process" }>;
-            slots.push({ messageIndex: i, rowIndex, processIndex: row.items.indexOf(item) });
-          }
-        } else if (message.role === "assistant") {
-          const rowIndex = structure.findLastIndex((row) => row.kind === "msg" && row.message === message);
-          if (rowIndex >= 0) slots.push({ messageIndex: i, rowIndex });
-        }
-      }
+    const rows = previous && updateTail(previous, messages);
+    if (rows && layout) {
+      previous = { messages, rows };
+    } else {
+      layout = previous = { messages, rows: buildRows(messages) };
     }
-
-    let rows = structure;
-    for (const { messageIndex, rowIndex, processIndex } of slots) {
-      const message = messages[messageIndex];
-      if (base[messageIndex] === message) continue;
-      if (rows === structure) rows = structure.slice();
-      const row = rows[rowIndex];
-      if (row.kind === "msg") {
-        rows[rowIndex] = getMsgRow(message, row.turnFinal);
-      } else if (row.kind === "process" && processIndex !== undefined) {
-        const items = row.items.slice();
-        items[processIndex] = getProcessItem(message);
-        rows[rowIndex] = { ...row, items };
-      }
-    }
-    return { structure, rows };
+    return { layout, rows: previous.rows, structure: layout.rows };
   };
 }
 

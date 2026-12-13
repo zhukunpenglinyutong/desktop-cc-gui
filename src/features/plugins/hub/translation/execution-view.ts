@@ -3,7 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 import { useChatStore } from "@/features/chat/store";
 import { sessionKey } from "@/features/chat/store/persistence";
-import { resolveSessionModel, resolveSessionProvider } from "@/features/chat/store/stream";
+import { resolveLaunchModel, resolveSessionProvider } from "@/features/chat/store/stream";
 import type { ChatStore } from "@/features/chat/store/types";
 import {
   resolveTranslationExecution,
@@ -32,7 +32,7 @@ export function engineName(engine: string): string {
 
 /**
  * 当前会话实际在用的模型与渠道，与聊天发送（messaging.ts）同一套解析：
- * 模型 = 标签页所选 > 会话记住的 > 历史消息里的 > 引擎默认；渠道 = 未创建
+ * 模型 = 标签页所选 > 会话记住的 > 引擎默认；渠道 = 未创建
  * 会话的标签页所选 > 会话记住的 > 引擎当前渠道。
  */
 export function selectCurrentSession(
@@ -45,7 +45,7 @@ export function selectCurrentSession(
   const session = s.bySession[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)];
   return {
     engine: tab.engine,
-    model: resolveSessionModel(tab, session, s.models[tab.engine]) || null,
+    model: resolveLaunchModel(tab, session, s.models[tab.engine]) || null,
     provider: resolveSessionProvider(tab, session, s.providers[tab.engine]) ?? null,
   };
 }

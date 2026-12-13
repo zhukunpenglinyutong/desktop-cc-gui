@@ -23,9 +23,8 @@ export const USAGE_DONE_TOPIC = "usage://done";
  *  `{ engine, sessionId, provider, model }`; a pending tab reports sessionId
  *  null, clearing all tabs reports everything null. `provider` is the channel
  *  id the session runs with, or null when the engine uses its own settings;
- *  `model` is what the composer shows — the picker's selector (e.g.
- *  `deepseek/deepseek-flash`) or the model the engine reported — or null for
- *  the CLI default. */
+ *  `model` is the selected or reported model, including transcript evidence,
+ *  or null for the CLI default. It can differ from the next launch selector. */
 export const SESSION_ACTIVATED_TOPIC = "session://activated";
 
 /** Provider/model changed for the session that is already active (SDK 0.3.24),

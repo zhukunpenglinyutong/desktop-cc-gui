@@ -274,6 +274,18 @@ describe("useChatTabs branch tab label", () => {
     workspacePath: "/ws",
   };
 
+  it("distinguishes an indexed chat with no title from a pending tab", () => {
+    useChatStore.setState({
+      openTabs: [BRANCH, { ...BRANCH, sessionId: null }],
+      sessions: [{
+        ...BRANCH, title: "", customTitle: null, preview: "", messageCount: 1,
+        pinned: false, createdAt: null, updatedAt: null, filePath: "", fileSize: 1, fileMtimeMs: 1,
+      }],
+    });
+    render();
+    expect(text("labels")).toBe(`${i18n.t("chat.untitledSession")}|${i18n.t("chat.newChat")}`);
+  });
+
   it("uses the branch title the backend stored, not 新对话", () => {
     useChatStore.setState({
       openTabs: [BRANCH],
