@@ -47,10 +47,6 @@ export interface SplitDropTarget {
 }
 
 interface SplitDragContextValue {
-  /** 指针当前的落点（不在任何格子上时为 null）。 */
-  target: SplitDropTarget | null;
-  /** 拖动中的载荷（提示层文案、测试断言用），未拖动时为 null。 */
-  payload: SplitDragPayload | null;
   composerTarget: HTMLElement | null;
   startDrag: (payload: SplitDragPayload, event: SplitDragStartEvent) => void;
   /** 分隔条拖动中：布局过渡要关掉，否则跟手会滞后。 */
@@ -177,9 +173,10 @@ export function SplitDragProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // 落点与载荷只供提示层使用。放入上下文会在跨区时刷新每一个拖拽源。
   const value = useMemo<SplitDragContextValue>(
-    () => ({ target, payload, composerTarget, startDrag, setResizing, resizing }),
-    [target, payload, composerTarget, startDrag, resizing],
+    () => ({ composerTarget, startDrag, setResizing, resizing }),
+    [composerTarget, startDrag, resizing],
   );
 
   return (

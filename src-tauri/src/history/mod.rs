@@ -18,6 +18,7 @@ pub use extract::{
 // 所以按 crate 可见性单独再导出，而不是并进上面的 `pub use`。
 pub(crate) use extract::user_row_lines;
 pub(crate) use extract::{transcript_turns, TranscriptTurn};
+pub(crate) use extract::codex_fork_lines;
 
 // `open_line_reader` 同样只给 crate 内部用：分叉复制 dsh 转录本前缀时必须走
 // **同一条**解码路径（多帧 zstd），不能自己再包一层。

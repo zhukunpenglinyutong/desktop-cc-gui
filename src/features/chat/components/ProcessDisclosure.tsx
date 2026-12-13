@@ -11,8 +11,7 @@ import { useChatFileOpener, type ChatFileOpener } from "@/features/chat/open-cha
 import { markToolKeys, toolEntranceKey, type ProcessItem } from "./timeline-rows";
 import { ToolPayloadViewer } from "./ToolPayloadViewer";
 import { useLiveReveal } from "./use-live-reveal";
-import { useRevealed } from "./reveal-text";
-import { createVisibleTextReader } from "./stream-reveal";
+import { useRevealedText } from "./reveal-text";
 
 /** Classify a tool-call label (tool name or shell command) into a type chip. */
 function toolTypeKey(text: string): string {
@@ -226,9 +225,8 @@ export function ThinkingSurface({
   itemIndex?: number;
 }) {
   const controller = useLiveReveal(text, Boolean(live));
-  const revealed = useRevealed(controller, 0, text.length);
-  const reader = useMemo(() => createVisibleTextReader(text), [text]);
-  const body = live ? reader.prefix(revealed) : text;
+  const revealed = useRevealedText(controller, 0, text);
+  const body = live ? revealed : text;
   return (
     <div className="flex flex-col gap-1" data-process-item-index={itemIndex}>
       {title && (

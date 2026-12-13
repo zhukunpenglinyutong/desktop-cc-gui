@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import * as fc from "fast-check";
 import {
   EMPTY_ATTACHMENTS,
   NO_ATTACHMENT_MOVES,
+  dropComposerState,
   moveComposerAttachments,
   moveComposerState,
   recordAttachmentMove,
@@ -73,6 +75,9 @@ describe("withoutComposerAttachments", () => {
 
     const untouched = withoutComposerAttachments(rec, ["claude/missing"]);
     expect(untouched).toBe(rec);
+    const idle = dropComposerState({ composerAttachments: rec, composerAttachmentMoves: NO_ATTACHMENT_MOVES }, []);
+    expect(idle.composerAttachments).toBe(rec);
+    expect(idle.composerAttachmentMoves).toBe(NO_ATTACHMENT_MOVES);
   });
 });
 
@@ -131,5 +136,43 @@ describe("attachment key moves (uploads still in flight)", () => {
     );
     expect(next.composerAttachments).toEqual({});
     expect(resolveAttachmentKey(next.composerAttachmentMoves, PENDING, 0)).toBe(NATIVE);
+  });
+
+  it("never guesses an upload target after its first move has expired", () => {
+    let moves = recordAttachmentMove(NO_ATTACHMENT_MOVES, PENDING, NATIVE);
+    for (let i = 0; i < 100; i++) moves = recordAttachmentMove(moves, PENDING, `claude/new-${i}`);
+    expect(resolveAttachmentKey(moves, PENDING, 0)).toBeNull();
+    const since = moves.log[0].seq - 1;
+    expect(resolveAttachmentKey(moves, PENDING, since)).toBe(`claude/new-${since - 1}`);
+  });
+
+  it("lands like an already attached image across moves, removal and key reuse (f8d0d91f0)", () => {
+    const key = fc.constantFrom("", PENDING, NATIVE, "codex/s-1", "new:codex:/tmp/ws");
+    fc.assert(fc.property(
+      fc.array(fc.tuple(key, fc.option(key)), { minLength: 1, maxLength: 30 }),
+      (actions) => {
+        // Track the paths that would already be visible if all saves were instant.
+        // Resolve every delayed save against the same final conversation snapshot.
+        const visible = new Map<string, number[]>();
+        let moves = NO_ATTACHMENT_MOVES;
+        const starts = actions.map(([from, to], id) => {
+          const start = { from, since: moves.seq };
+          const paths = [...(visible.get(from) ?? []), id];
+          visible.delete(from);
+          if (to !== null) {
+            visible.set(to, [...(visible.get(to) ?? []), ...paths]);
+            moves = recordAttachmentMove(moves, from, to);
+          } else {
+            moves = dropComposerState({ composerAttachments: {}, composerAttachmentMoves: moves }, [from]).composerAttachmentMoves;
+          }
+          return start;
+        });
+        const owners = new Map<number, string>();
+        for (const [owner, paths] of visible) for (const id of paths) owners.set(id, owner);
+        starts.forEach(({ from, since }, id) => {
+          expect(resolveAttachmentKey(moves, from, since)).toBe(owners.get(id) ?? null);
+        });
+      },
+    ), { seed: 1463, numRuns: 300 });
   });
 });

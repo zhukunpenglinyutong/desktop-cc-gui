@@ -561,7 +561,7 @@ describe("binding a run that outran the send result", () => {
       expect.objectContaining({ runId: "run-x", status: "failed" }),
     );
     expect(state.bySession[key].streaming).toBe(false);
-    expect(state.streamingByKey[key]).toBeFalsy() /* setStreamingFlag drops the key when the flag clears */;
+    expect(state.streamingByKey[key]).toBeFalsy() /* setSessionFlag drops the key when the flag clears */;
     // The lifecycle is gone: a late internal frame is no longer filtered.
     const frame = '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>';
     expect(filterInternalFrameDelta("run-x", frame)).toBe(frame);
