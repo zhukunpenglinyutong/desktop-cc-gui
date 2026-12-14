@@ -286,7 +286,7 @@ describe("plugin hub translation", () => {
     // Follow the current session: a created Claude session on its own channel and model.
     useChatStore.setState({
       active: { engine: "claude", sessionId: "s1", workspacePath: "/ws", provider: "stale-tab-channel" },
-      bySession: { [sessionKey("claude", "s1", "/ws")]: { activeModel: "opus", activeProvider: "relay", messages: [] } },
+      bySession: { [sessionKey("claude", "s1", "/ws")]: { activeModel: "opus", requestedModel: "opus", activeProvider: "relay", messages: [] } },
       models: { claude: "sonnet" },
       providers: { claude: "official" },
     } as never);

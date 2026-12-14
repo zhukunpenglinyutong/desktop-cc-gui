@@ -34,63 +34,47 @@ export function createRootCacheStore<T>({
   fetch: (root: string) => Promise<T[]>;
   ttlMs: number;
 }) {
-  /** In-flight fetches keyed by root: concurrent ensure() calls share one IPC. */
-  const inFlight = new Map<string, Promise<void>>();
+  // An invalidated read may still feed an open picker, but must neither
+  // delay a new ensure() nor renew the TTL. Only the current read may settle.
+  const inFlight = new Map<string, { stale: boolean }>();
 
   const useStore = create<RootCacheStore<T>>()((set, get) => ({
     byRoot: {},
-    ensure: (root) => {
+    ensure: async (root) => {
       if (!root) return;
       const cur = get().byRoot[root];
-      if (inFlight.has(root)) return;
-      if (cur && cur.status === "ready" && Date.now() - cur.fetchedAt < ttlMs) return;
+      const pending = inFlight.get(root);
+      if (pending && !pending.stale) return;
+      if (cur?.status === "ready" && cur.fetchedAt && Date.now() - cur.fetchedAt < ttlMs) return;
+      const request = { stale: false };
+      inFlight.set(root, request);
       if (!cur) {
         set((s) => ({
           byRoot: { ...s.byRoot, [root]: { entries: [], status: "loading", fetchedAt: 0 } },
         }));
       }
-      const p = fetch(root)
-        .then((entries) => {
-          set((s) => {
-            // Pruned while the fetch was in flight (workspace removed): stay gone.
-            if (!(root in s.byRoot)) return {};
-            return {
-              byRoot: {
-                ...s.byRoot,
-                [root]: { entries, status: "ready", fetchedAt: Date.now() },
-              },
-            };
-          });
-        })
-        .catch(() => {
-          set((s) => {
-            if (!(root in s.byRoot)) return {};
-            const prev = s.byRoot[root];
-            return {
-              byRoot: {
-                ...s.byRoot,
-                // A failed refresh keeps serving the stale entries; only a
-                // failed first fetch leaves the picker empty.
-                [root]: {
-                  entries: prev?.entries ?? [],
-                  status: "error",
-                  fetchedAt: prev?.fetchedAt ?? 0,
-                },
-              },
-            };
-          });
-        })
-        .finally(() => {
-          inFlight.delete(root);
-        });
-      inFlight.set(root, p);
+      let entries: T[] | undefined;
+      try {
+        entries = await fetch(root);
+      } catch {
+        // Keep the last entries visible and allow a retry on the next open.
+      }
+      if (inFlight.get(root) !== request) return;
+      inFlight.delete(root);
+      const prev = get().byRoot[root];
+      if (!prev) return;
+      const next: RootCache<T> = entries
+        ? { entries, status: "ready", fetchedAt: request.stale ? 0 : Date.now() }
+        : { ...prev, status: "error" };
+      set((s) => ({ byRoot: { ...s.byRoot, [root]: next } }));
     },
   }));
 
   /** Drop one workspace root's cache when its workspace is removed. */
   function prune(root: string) {
+    inFlight.delete(root);
     useStore.setState((s) => {
-      if (!(root in s.byRoot)) return {};
+      if (!(root in s.byRoot)) return s;
       const byRoot = { ...s.byRoot };
       delete byRoot[root];
       return { byRoot };
@@ -102,9 +86,10 @@ export function createRootCacheStore<T>({
    *  Used when a mutation changed what the picker would list — installing a
    *  skill must not wait out the TTL. */
   function invalidate() {
+    for (const request of inFlight.values()) request.stale = true;
     useStore.setState((s) => {
       const roots = Object.keys(s.byRoot);
-      if (roots.length === 0) return {};
+      if (roots.length === 0) return s;
       const byRoot: Record<string, RootCache<T>> = {};
       for (const root of roots) {
         byRoot[root] = { ...s.byRoot[root], fetchedAt: 0 };

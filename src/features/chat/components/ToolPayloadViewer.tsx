@@ -8,19 +8,16 @@ import AlertCircle from "lucide-react/dist/esm/icons/alert-circle";
 import CornerDownRight from "lucide-react/dist/esm/icons/corner-down-right";
 import { cx } from "@/utils/cx";
 import { useCopied } from "@/hooks/use-copied";
+import { MessageImages } from "./MessageImages";
+import { SAFE_DATA_IMAGE_URL } from "./markdown-image-source";
 import {
-  computeDiffLines,
   parseEditArgs,
-  parsePatchLines,
-  previewContentLines,
-  previewDiffLines,
-  previewPatchLines,
+  previewEditLines,
   type BoundedDiffLines,
-  type DiffLine,
   type EditArgs,
 } from "./edit-line-stats";
 
-export interface ToolPayloadViewerProps {
+interface ToolPayloadViewerProps {
   toolName: string;
   path?: string | null;
   args?: unknown;
@@ -37,46 +34,17 @@ const TOOL_DIFF_PREVIEW_LINES = 400;
  *  reference survives collapses and re-opening a panel reuses the window
  *  instead of re-materializing a line object per file line. */
 interface DiffPreview extends BoundedDiffLines {
-  filePath?: string;
-  copyText: string;
-  /** Whole line set, built only for the explicit 「显示全部」 click. */
-  expand: () => DiffLine[];
+  edit: EditArgs;
 }
 
 const diffPreviewCache = new WeakMap<object, DiffPreview | null>();
 
-function buildDiffPreview(edit: EditArgs, path: string | null | undefined): DiffPreview {
-  const { patch, content, oldString, newString } = edit;
-  const bounded = patch
-    ? previewPatchLines(patch, TOOL_DIFF_PREVIEW_LINES)
-    : content !== undefined
-      ? previewContentLines(content, TOOL_DIFF_PREVIEW_LINES)
-      : previewDiffLines(oldString, newString, TOOL_DIFF_PREVIEW_LINES);
-  return {
-    ...bounded,
-    filePath: edit.filePath ?? path ?? undefined,
-    copyText: newString ?? content ?? patch ?? oldString ?? "",
-    expand: () =>
-      patch
-        ? parsePatchLines(patch)
-        : content !== undefined
-          ? content.split("\n").map((text, index) => ({
-              type: "add" as const,
-              text,
-              newLineNo: index + 1,
-            }))
-          : computeDiffLines(oldString, newString),
-  };
-}
-
-/** Cached diff window for an edit-class tool call, or null when the args carry
- *  no diffable payload (the generic viewer takes over then). */
-function diffPreviewOf(args: unknown, path: string | null | undefined): DiffPreview | null {
+function diffPreviewOf(args: unknown): DiffPreview | null {
   if (!args || typeof args !== "object") return null;
   const cached = diffPreviewCache.get(args);
   if (cached !== undefined) return cached;
   const edit = parseEditArgs(args);
-  const preview = edit ? buildDiffPreview(edit, path) : null;
+  const preview = edit ? { ...previewEditLines(edit, TOOL_DIFF_PREVIEW_LINES), edit } : null;
   diffPreviewCache.set(args, preview);
   return preview;
 }
@@ -92,7 +60,7 @@ const resultTextCache = new WeakMap<object, { text: string; isError: boolean } |
 
 function formatToolArgs(args: unknown): string | null {
   if (args == null) return null;
-  if (typeof args === "string") return args.trim();
+  if (typeof args === "string") return args;
   if (typeof args !== "object") return JSON.stringify(args, null, 2) ?? null;
   const cached = jsonTextCache.get(args);
   if (cached !== undefined) return cached;
@@ -187,19 +155,23 @@ function isBashTool(name: string): boolean {
 /** Git Diff-style file change viewer. Renders the precomputed window so the
  *  panel opens on the click frame; the unbounded line set is built only when
  *  the user asks for every line. */
-export const FileDiffViewer = memo(function FileDiffViewer({
+const FileDiffViewer = memo(function FileDiffViewer({
   preview,
+  path,
 }: {
   preview: DiffPreview;
+  path?: string | null;
 }) {
   const { t } = useTranslation();
   const { copied, copy } = useCopied();
   const [showAll, setShowAll] = useState(false);
-  const fullLines = useMemo(() => (showAll ? preview.expand() : null), [showAll, preview]);
-  const lines = fullLines ?? preview.lines;
-  const total = fullLines ? fullLines.length : preview.total;
-  const { addCount, delCount, filePath, copyText } = preview;
-  const fileName = filePath ? filePath.split(/[\\/]/).pop() : null;
+  const { edit, total, addCount, delCount } = preview;
+  const lines = useMemo(
+    () => showAll ? previewEditLines(edit, Infinity).lines : preview.lines,
+    [showAll, edit, preview.lines],
+  );
+  const filePath = edit.filePath ?? path ?? undefined;
+  const copyText = edit.newString ?? edit.content ?? edit.patch ?? edit.oldString ?? "";
 
   return (
     <div className="mt-1.5 overflow-hidden rounded-md border border-border-secondary bg-background-primary-default text-[12px] font-mono leading-[1.6]">
@@ -208,7 +180,7 @@ export const FileDiffViewer = memo(function FileDiffViewer({
         <div className="flex items-center gap-1.5 overflow-hidden">
           <FileDiff className="size-3.5 shrink-0 text-text-tertiary" aria-hidden />
           <span className="truncate" title={filePath}>
-            {filePath || fileName || t("chat.editedFiles_one", { count: 1 })}
+            {filePath || t("chat.editedFiles_one", { count: 1 })}
           </span>
           <div className="ml-1.5 flex items-center gap-1 tabular-nums text-[11px]">
             {addCount > 0 && (
@@ -301,26 +273,23 @@ export const FileDiffViewer = memo(function FileDiffViewer({
 interface BashArgs {
   command: string;
   description?: string;
+  parameters?: string;
 }
 
 function parseBashArgs(args: unknown): BashArgs | null {
   if (!args) return null;
   if (typeof args === "string") {
-    const cmd = args.trim();
-    return cmd ? { command: cmd } : null;
+    return args.trim() ? { command: args } : null;
   }
   if (typeof args === "object") {
     const obj = args as Record<string, unknown>;
-    const cmd =
-      typeof obj.command === "string"
-        ? obj.command
-        : typeof obj.cmd === "string"
-          ? obj.cmd
-          : typeof obj.script === "string"
-            ? obj.script
-            : null;
-    const desc = typeof obj.description === "string" ? obj.description : undefined;
-    if (cmd) return { command: cmd.trim(), description: desc };
+    const key = ["command", "cmd", "script"].find((field) => typeof obj[field] === "string");
+    if (key) {
+      const { [key]: command, ...rest } = obj;
+      const description = typeof rest.description === "string" ? rest.description : undefined;
+      if (description !== undefined) delete rest.description;
+      return { command: command as string, description, parameters: formatToolArgs(rest) ?? undefined };
+    }
   }
   return null;
 }
@@ -373,23 +342,86 @@ function executionResultOf(result: unknown): { text: string; isError: boolean } 
   return formatExecutionResult(result);
 }
 
+type ToolResultPart =
+  | { image: string }
+  | { text: string; isError: boolean };
+
+function toolResultParts(result: unknown): ToolResultPart[] | null {
+  if (!Array.isArray(result)) return null;
+  let hasImage = false;
+  const parts: ToolResultPart[] = [];
+  for (const item of result) {
+    const block = item && typeof item === "object" ? item as Record<string, unknown> : null;
+    let image: string | null = null;
+    if (block?.type === "input_image" && typeof block.image_url === "string") {
+      image = block.image_url;
+    } else if (block?.type === "image" && typeof block.ccguiImage === "string") {
+      image = block.ccguiImage;
+    }
+    if (image && (SAFE_DATA_IMAGE_URL.test(image) || image.startsWith("ccgui-image:"))) {
+      hasImage = true;
+      parts.push({ image });
+      continue;
+    }
+    if ((block?.type === "input_text" || block?.type === "text") && typeof block.text === "string") {
+      parts.push({ text: block.text, isError: false });
+      continue;
+    }
+    const formatted = executionResultOf(item);
+    if (formatted) parts.push(formatted);
+  }
+  return hasImage ? parts : null;
+}
+
+function ToolResultImage({ src }: { src: string }) {
+  const images = useMemo(() => [src], [src]);
+  return <MessageImages images={images} />;
+}
+
+function ToolResultContent({
+  parts,
+  formatted,
+  className,
+}: {
+  parts: ToolResultPart[] | null;
+  formatted: { text: string; isError: boolean } | null;
+  className: string;
+}) {
+  const rows = parts ?? (formatted ? [formatted] : []);
+  return rows.map((part, index) =>
+    "image" in part ? (
+      <ToolResultImage key={index} src={part.image} />
+    ) : (
+      <BoundedPre
+        key={index}
+        text={part.text}
+        className={cx(className, part.isError && "text-red-600 dark:text-red-400")}
+      />
+    ),
+  );
+}
+
 /** Terminal-style Bash Command & Result Viewer. */
-export const BashCommandViewer = memo(function BashCommandViewer({
+const BashCommandViewer = memo(function BashCommandViewer({
   toolName,
   command,
   description,
+  parameters,
   result,
 }: {
   toolName: string;
   command: string;
   description?: string;
+  parameters?: string;
   result?: unknown;
 }) {
   const { t } = useTranslation();
   const { copied, copy } = useCopied();
   const [showResult, setShowResult] = useState(true);
 
-  const formattedResult = useMemo(() => executionResultOf(result), [result]);
+  const parts = useMemo(() => toolResultParts(result), [result]);
+  const formattedResult = useMemo(() => parts ? null : executionResultOf(result), [parts, result]);
+  const isError = formattedResult?.isError ?? parts?.some((part) => "isError" in part && part.isError) ?? false;
 
   return (
     <div className="mt-1.5 overflow-hidden rounded-md border border-border-secondary bg-background-primary-default text-[12px] font-mono leading-[1.55]">
@@ -431,8 +463,15 @@ export const BashCommandViewer = memo(function BashCommandViewer({
         </div>
       </div>
 
+      {parameters && (
+        <div className="border-t border-border-secondary px-3 py-2">
+          <div className="mb-1 text-caption-1-medium text-text-tertiary">{t("chat.toolCallArgs")}</div>
+          <BoundedPre text={parameters} className="whitespace-pre-wrap break-all text-text-secondary" />
+        </div>
+      )}
+
       {/* Execution Result Block */}
-      {formattedResult && (
+      {(parts || formattedResult) && (
         <div className="border-t border-border-secondary bg-background-primary-default">
           <div className="flex items-center justify-between px-2.5 py-1 bg-background-secondary-default/30 text-[11px] text-text-tertiary">
             <button
@@ -442,7 +481,7 @@ export const BashCommandViewer = memo(function BashCommandViewer({
             >
               <CornerDownRight className="size-3" aria-hidden />
               <span>{t("chat.toolResult")}</span>
-              {formattedResult.isError && (
+              {isError && (
                 <span className="flex items-center gap-0.5 text-red-600 dark:text-red-400 font-semibold">
                   <AlertCircle className="size-3" aria-hidden />
                   {t("chat.toolFailed")}
@@ -451,11 +490,12 @@ export const BashCommandViewer = memo(function BashCommandViewer({
             </button>
           </div>
           {showResult && (
-            <BoundedPre
-              text={formattedResult.text}
+            <ToolResultContent
+              parts={parts}
+              formatted={formattedResult}
               className={cx(
                 "max-h-60 overflow-auto whitespace-pre-wrap break-all px-3 py-2 text-[11px] leading-[1.5]",
-                formattedResult.isError
+                isError
                   ? "text-red-600 dark:text-red-400 bg-red-500/5"
                   : "text-text-secondary"
               )}
@@ -468,7 +508,7 @@ export const BashCommandViewer = memo(function BashCommandViewer({
 });
 
 /** Generic Fallback Tool Args & Result Viewer. */
-export const GenericToolViewer = memo(function GenericToolViewer({
+const GenericToolViewer = memo(function GenericToolViewer({
   args,
   result,
 }: {
@@ -480,13 +520,14 @@ export const GenericToolViewer = memo(function GenericToolViewer({
 
   const formattedArgs = useMemo(() => formatToolArgs(args), [args]);
 
-  const formattedResult = useMemo(() => executionResultOf(result), [result]);
+  const parts = useMemo(() => toolResultParts(result), [result]);
+  const formattedResult = useMemo(() => parts ? null : executionResultOf(result), [parts, result]);
 
-  if (!formattedArgs && !formattedResult) return null;
+  if (formattedArgs === null && !parts && !formattedResult) return null;
 
   return (
     <div className="mt-1.5 overflow-hidden rounded-md border border-border-secondary bg-background-secondary-default text-[11px] font-mono leading-[1.5]">
-      {formattedArgs && (
+      {formattedArgs !== null && (
         <div className="p-2">
           <div className="mb-1 text-caption-1-medium text-text-tertiary">
             {t("chat.toolCallArgs")}
@@ -497,7 +538,7 @@ export const GenericToolViewer = memo(function GenericToolViewer({
           />
         </div>
       )}
-      {formattedResult && (
+      {(parts || formattedResult) && (
         <div className="border-t border-border-secondary bg-background-primary-default p-2">
           <button
             type="button"
@@ -508,12 +549,10 @@ export const GenericToolViewer = memo(function GenericToolViewer({
             <span>{t("chat.toolResult")}</span>
           </button>
           {showResult && (
-            <BoundedPre
-              text={formattedResult.text}
-              className={cx(
-                "max-h-56 overflow-auto whitespace-pre-wrap break-all text-text-secondary",
-                formattedResult.isError && "text-red-600 dark:text-red-400"
-              )}
+            <ToolResultContent
+              parts={parts}
+              formatted={formattedResult}
+              className="max-h-56 overflow-auto whitespace-pre-wrap break-all text-text-secondary"
             />
           )}
         </div>
@@ -531,8 +570,8 @@ export const ToolPayloadViewer = memo(function ToolPayloadViewer({
 }: ToolPayloadViewerProps) {
   // 1. Check if it is an edit tool with diffable args
   if (isEditTool(toolName)) {
-    const preview = diffPreviewOf(args, path);
-    if (preview) return <FileDiffViewer preview={preview} />;
+    const preview = diffPreviewOf(args);
+    if (preview) return <FileDiffViewer preview={preview} path={path} />;
   }
 
   // 2. Check if it is a bash/terminal command
@@ -544,6 +583,7 @@ export const ToolPayloadViewer = memo(function ToolPayloadViewer({
           toolName={toolName}
           command={bashArgs.command}
           description={bashArgs.description}
+          parameters={bashArgs.parameters}
           result={result}
         />
       );

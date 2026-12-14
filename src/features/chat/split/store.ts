@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { readStoredJson, writeStored } from "@/lib/storage";
 import { useChatStore } from "../store";
-import { sameTab, parseDraftSessionKey, sessionKey, type ActiveSession } from "../store/persistence";
+import { parseDraftSessionKey, sessionKey, type ActiveSession } from "../store/persistence";
 import {
   findPane,
   listPanes,
@@ -251,12 +251,30 @@ export interface ReconcileInput {
   root: LayoutNode | null;
   focusedPaneId: string | null;
   lastActiveKey: string | null;
+  lastOpenTabs?: ActiveSession[] | null;
 }
 
 export interface ReconcileResult {
   root: LayoutNode | null;
   focusedPaneId: string | null;
   lastActiveKey: string | null;
+}
+
+/** 原位替换的草稿（包括后台格）沿用格子。关闭会缩短列表，不能把
+ * 紧随其后的旧页签当成草稿转正，切引擎合并到已有草稿时也一样。 */
+function draftReplacement(
+  draft: ActiveSession,
+  input: ReconcileInput,
+  openTabs: ActiveSession[],
+): ActiveSession | undefined {
+  const before = input.lastOpenTabs;
+  if (!before || before.length !== openTabs.length) return;
+  const index = before.findIndex(tab => keyOf(tab) === keyOf(draft));
+  const candidate = openTabs[index];
+  if (!candidate || candidate.workspacePath !== draft.workspacePath) return;
+  if (candidate.sessionId !== null && candidate.engine !== draft.engine) return;
+  if (before.some(tab => keyOf(tab) === keyOf(candidate))) return;
+  if (!paneHolding(input.root, candidate)) return candidate;
 }
 
 /**
@@ -274,62 +292,36 @@ export function reconcileLayout(
   if (!input.root) {
     return { root: null, focusedPaneId: null, lastActiveKey: activeKey };
   }
+  const tabs = new Map(chat.openTabs.map(tab => [keyOf(tab), tab]));
+  // 关页签先移除 openTabs 再激活邻居；onSession 刚好相反，先给 active
+  // 分配原生 id 再改页签。两个同步写入之间的快照不能用来决定格子的去留。
+  if (activeKey && !tabs.has(activeKey)) return input;
+  if (chat.active) tabs.set(activeKey, chat.active);
+
   let root: LayoutNode | null = input.root;
   for (const pane of listPanes(root)) {
     const session = pane.session;
     if (!session) continue;
-    const paneKey = keyOf(session);
-    if (paneKey === activeKey) continue;
-    // draft 转正：格子里的旧 key 就是这轮对话在激活前的 key，先不当作closed。
-    if (paneKey === input.lastActiveKey) continue;
-    const stillOpen = chat.openTabs.some((tab) =>
-      sameTab(tab, session.engine, session.sessionId, session.workspacePath),
-    );
-    if (stillOpen) continue;
-    root = removePane(root, pane.id);
-    if (!root) return { root: null, focusedPaneId: null, lastActiveKey: activeKey };
-  }
-
-  let focusedPaneId = input.focusedPaneId;
-  const panes = listPanes(root);
-  if (activeKey && activeKey !== input.lastActiveKey) {
-    const holder =
-      panes.find((pane) => keyOf(pane.session) === activeKey) ??
-      // draft 转正：旧 key 指向的那个格子就是这轮对话。
-      (input.lastActiveKey
-        ? panes.find((pane) => keyOf(pane.session) === input.lastActiveKey)
-        : undefined);
-    if (holder) {
-      focusedPaneId = holder.id;
-      if (holder.session !== chat.active) {
-        root = updatePaneSession(root, holder.id, chat.active);
-      }
+    const tab = tabs.get(keyOf(session)) ??
+      (session.sessionId === null ? draftReplacement(session, input, chat.openTabs) : undefined);
+    if (tab) {
+      // 原生会话按引擎和 id 匹配，扫描纠正工作区路径时原格子跟随。
+      if (tab !== session) root = updatePaneSession(root, pane.id, tab);
     } else {
-      const target =
-        focusedPaneId && findPane(root, focusedPaneId)
-          ? focusedPaneId
-          : (panes[0]?.id ?? null);
-      if (target && chat.active) {
-        root = updatePaneSession(root, target, chat.active);
-        focusedPaneId = target;
-      } else {
-        focusedPaneId = target;
-      }
+      root = removePane(root, pane.id);
+      if (!root) return { root: null, focusedPaneId: null, lastActiveKey: activeKey };
     }
-  } else if (activeKey) {
-    const holder = panes.find((pane) => keyOf(pane.session) === activeKey);
-    if (holder && holder.session !== chat.active) {
-      root = updatePaneSession(root, holder.id, chat.active);
-    }
-  }
-
-  if (!focusedPaneId || !findPane(root, focusedPaneId)) {
-    focusedPaneId = listPanes(root)[0]?.id ?? null;
   }
   if (solePane(root)) {
     return { root: null, focusedPaneId: null, lastActiveKey: activeKey };
   }
-  return { root, focusedPaneId, lastActiveKey: activeKey };
+  const panes = listPanes(root);
+  let focused = panes.find(pane => pane.id === input.focusedPaneId) ?? panes[0];
+  if (chat.active && activeKey !== input.lastActiveKey) {
+    focused = panes.find(pane => keyOf(pane.session) === activeKey) ?? focused;
+    root = updatePaneSession(root, focused.id, chat.active);
+  }
+  return { root, focusedPaneId: focused.id, lastActiveKey: activeKey };
 }
 
 /** 会话所在的格子 id；未分屏或不在分屏里时为 null。 */
@@ -379,11 +371,15 @@ export function installSplitSync(): void {
   const sync = () => {
     const chat = useChatStore.getState();
     if (chat.active === lastActive && chat.openTabs === lastOpenTabs) return;
+    // init 一开始即标记 initialized，但 IPC 后才发布 restoredTabs（即使
+    // 为空也是新数组）。初始占位数组不能用来清掉磁盘恢复的分屏。
+    if (!chat.active && chat.openTabs === useChatStore.getInitialState().openTabs) return;
+    const previousTabs = lastOpenTabs;
     lastActive = chat.active;
     lastOpenTabs = chat.openTabs;
     const before = useSplitStore.getState();
     const next = reconcileLayout(
-      { root: before.root, focusedPaneId: before.focusedPaneId, lastActiveKey },
+      { root: before.root, focusedPaneId: before.focusedPaneId, lastActiveKey, lastOpenTabs: previousTabs },
       chat,
     );
     lastActiveKey = next.lastActiveKey;

@@ -1,10 +1,11 @@
+import * as fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
 import type { EngineEventPayload } from "@/lib/events";
 import type { Message } from "@/lib/ipc";
 import type { ChatStore } from "../store";
 import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-events";
-import { appendToolMessage, drainPending, EMPTY_SESSION, flushPendingStreams, runRouting } from "./stream";
+import { appendToolMessages, drainPending, EMPTY_SESSION, flushPendingStreams, runRouting } from "./stream";
 
 vi.mock("@/lib/ipc", () => ({ ipc: { rescanSessions: vi.fn(async () => {}) } }));
 
@@ -13,6 +14,7 @@ const OTHER = "codex/second";
 
 function setup(messages: Message[] = []) {
   const store = createStore<ChatStore>(() => ({
+    pendingPlanReviewsByKey: {},
     bySession: {
       [KEY]: { ...EMPTY_SESSION, streaming: true, messages },
       [OTHER]: { ...EMPTY_SESSION, streaming: true },
@@ -65,6 +67,61 @@ afterEach(() => {
 });
 
 describe("ordered tool batches", () => {
+  it("does not publish a replayed card when there are no pending deltas", () => {
+    const { store, deps, changed } = setup([{
+      role: "question", seq: 1, text: "继续吗？", ts: null,
+      question: { runId: "run-first", requestId: "q", questions: [], status: "pending" },
+    }]);
+    const before = store.getState();
+    handleEngineEvents([event("question", {
+      requestId: "q", input: { questions: [{ question: "继续吗？", options: [] }] },
+    })], deps);
+    expect(store.getState()).toBe(before);
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("appends starts without indexing the settled history and scans ordered seqs once for patches", () => {
+    let seqReads = 0;
+    const history = Array.from({ length: 256 }, (_, i): Message => ({
+      get seq() { seqReads++; return 2 * i + 1; },
+      role: "tool", text: "Read", ts: null, toolCallId: `old-${i}`,
+    }));
+    const { store, deps } = setup(history);
+    handleEngineEvents([tool("Read", { toolCallId: "a" }), tool("Read", { toolCallId: "b" })], deps);
+    expect.soft(seqReads).toBeLessThanOrEqual(1);
+    const starts = store.getState().bySession[KEY].messages;
+    seqReads = 0;
+    handleEngineEvents([
+      tool("Read", { patch: true, toolCallId: "b", result: "second" }),
+      tool("Read", { patch: true, toolCallId: "a", result: "first" }),
+    ], deps);
+    expect(seqReads).toBeLessThanOrEqual(history.length);
+    const patched = store.getState().bySession[KEY].messages;
+    history.forEach((row, i) => expect(patched[i]).toBe(row));
+    expect(starts.slice(-2).map(m => m.result)).toEqual([undefined, undefined]);
+    expect(patched.slice(-2).map(m => m.result)).toEqual(["first", "second"]);
+  });
+
+  it("keeps patching every row with the target seq when a history is out of order", () => {
+    const history: Message[] = [
+      { seq: 3, role: "tool", text: "Read", ts: null, toolCallId: "old" },
+      { seq: 1, role: "tool", text: "Read", ts: null, toolCallId: "other" },
+      { seq: 3, role: "tool", text: "Read", ts: null, toolCallId: "same" },
+      { seq: 2, role: "user", text: "question", ts: null },
+    ];
+    const { store, deps } = setup(history);
+    handleEngineEvents([
+      tool("Read", { patch: true, toolCallId: "old", args: { path: "a" } }),
+      tool("Write", { toolCallId: "new" }),
+      tool("Write", { patch: true, toolCallId: "new", result: "ok" }),
+    ], deps);
+    const messages = store.getState().bySession[KEY].messages;
+    expect(messages.map(m => m.result)).toEqual(["ok", undefined, "ok", undefined, "ok"]);
+    expect(messages.map(m => m.args)).toEqual([{ path: "a" }, undefined, { path: "a" }, undefined, undefined]);
+    expect(messages[1]).toBe(history[1]);
+    expect(messages[3]).toBe(history[3]);
+  });
+
   it("commits 128 starts, args and results once with bounded history work", () => {
     let reads = 0;
     const history = Array.from({ length: 256 }, (_, index): Message => new Proxy({
@@ -116,9 +173,9 @@ describe("ordered tool batches", () => {
     const row: Message = { seq: 1, role: "tool", text: "Read", ts: null, args: {}, result: "ok" };
     const { store, deps, changed } = setup([row]);
     const before = store.getState();
-    appendToolMessage(deps.set, KEY, "Read", null, null, null, undefined, true, "ok");
-    appendToolMessage(deps.set, KEY, "Missing", null, null, null, {}, true);
-    appendToolMessage(deps.set, KEY, "Missing", null, null, null, undefined, true, "absent");
+    appendToolMessages(deps.set, KEY, [{ text: "Read", patch: true, result: "ok" }], null);
+    appendToolMessages(deps.set, KEY, [{ text: "Missing", patch: true, args: {} }], null);
+    appendToolMessages(deps.set, KEY, [{ text: "Missing", patch: true, result: "absent" }], null);
     expect(store.getState()).toBe(before);
     expect(changed).not.toHaveBeenCalled();
   });
@@ -251,6 +308,58 @@ describe("ordered tool batches", () => {
     expect(store.getState().bySession[KEY].messages).toMatchObject([{ text: "Read", args: { first: true } }]);
     expect(store.getState().bySession[OTHER].messages).toMatchObject([{ text: "Write", result: "second" }]);
     expect(store.getState().bySession[OTHER].streaming).toBe(true);
+  });
+
+  it("preserves each channel across batch boundaries and ignores late content and retries", () => {
+    const chunks = fc.array(fc.record({
+      second: fc.boolean(),
+      role: fc.constantFrom("assistant", "thinking", "tool"),
+    }), { minLength: 1, maxLength: 12 });
+    fc.assert(fc.property(
+      chunks, fc.constantFrom("done", "error"), chunks, fc.integer({ min: 1, max: 8 }),
+      (before, terminal, after, batchSize) => {
+        settledRuns.clear();
+        const { store, deps } = setup();
+        const events: EngineEventPayload[] = [];
+        const expected = {
+          [KEY]: { assistant: "", thinking: "", tool: "" },
+          [OTHER]: { assistant: "", thinking: "", tool: "" },
+        };
+        // Thinking and prose can coalesce into separate rows. Compare each
+        // channel's ordered content, independent of how many rows it used.
+        const append = (parts: typeof before, settled: boolean) => {
+          for (const { second, role } of parts) {
+            const text = `字${events.length}🙂`;
+            if (second || !settled) expected[second ? OTHER : KEY][role] += text;
+            events.push(role === "tool" ? tool(text, {}, second)
+              : event(role === "assistant" ? "delta" : "thinking", text, second));
+          }
+        };
+        append(before, false);
+        events.push(event(terminal, terminal === "done" ? { usage: null } : "failure"));
+        append(after, true);
+        // A late retry used to be adopted as a new observed run (009bc643d).
+        events.push(event("retry", { attempt: 2, max: 3, message: "late" }));
+        for (let i = 0; i < events.length; i += batchSize) {
+          handleEngineEvents(events.slice(i, i + batchSize), deps);
+          vi.advanceTimersByTime(8);
+        }
+        vi.runAllTimers();
+        const { bySession, streamingByKey, retryingByKey } = store.getState();
+        for (const key of [KEY, OTHER] as const) {
+          const { messages, streaming } = bySession[key];
+          expect(streaming).toBe(key === OTHER);
+          for (const role of ["assistant", "thinking", "tool"] as const) {
+            const actual = messages.filter(m => m.role === role).map(m => m.text).join("");
+            expect(actual).toBe(expected[key][role]);
+          }
+        }
+        expect(streamingByKey).toEqual({ [OTHER]: true });
+        expect(retryingByKey).toEqual({});
+        expect(runRouting).toEqual(new Map([["run-second", OTHER]]));
+        expect(deps.drainQueue).toHaveBeenCalledExactlyOnceWith(KEY);
+      },
+    ), { seed: 643, numRuns: 128 });
   });
 
   it.each(["done", "error"] as const)("keeps an interrupted queue parked at %s", (terminal) => {

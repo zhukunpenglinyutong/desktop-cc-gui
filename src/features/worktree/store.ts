@@ -265,6 +265,11 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
         // 避免与 chat store 的模块环。
         void import("@/features/chat/store").then((chat) => {
           const store = chat.useChatStore.getState();
+          // 父工作区已归档时侧栏会把子行降级成顶层行（插件自动建的也会）；
+          // 在它下面建出新 worktree 视为恢复使用，取消父的归档让子行挂回原处。
+          if (store.archivedWorkspaces.includes(target.parentWorkspaceId)) {
+            void store.setWorkspaceArchived(target.parentWorkspaceId, false);
+          }
           void store.refreshWorkspaces().then(() => {
             if (!target.openSessionAfter) return;
             void import("@/features/chat/center-surfaces").then((surfaces) => {

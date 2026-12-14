@@ -261,6 +261,13 @@ export function AgentAvatar({ config, size = 64, paused = false, label = "Agent 
       draw();
       syncSubscription();
     };
+    // A kept timeline can still intersect the viewport while CSS hides it.
+    // Until the paused prop changes it needs only its static canvas.
+    if (paused) {
+      start();
+      return;
+    }
+    let disposed = false;
     const observer = new IntersectionObserver(([entry]) => {
       // The callback fires once at observe() time with the current state.
       // start() already subscribed against the initial `visible = true`, so a
@@ -268,7 +275,7 @@ export function AgentAvatar({ config, size = 64, paused = false, label = "Agent 
       // re-ensure the subscription; a no-op for the guard here, but the real
       // double-subscribe risk is start() + observer both arming). Only react to
       // an actual intersection flip.
-      if (visible === entry.isIntersecting) return;
+      if (disposed || visible === entry.isIntersecting) return;
       visible = entry.isIntersecting;
       syncSubscription();
     });
@@ -276,6 +283,7 @@ export function AgentAvatar({ config, size = 64, paused = false, label = "Agent 
     document.addEventListener("visibilitychange", syncSubscription);
     reduced.addEventListener("change", start); start();
     return () => {
+      disposed = true;
       stop?.();
       observer.disconnect();
       document.removeEventListener("visibilitychange", syncSubscription);

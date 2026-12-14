@@ -1166,6 +1166,19 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !has_parent_id {
         conn.execute("ALTER TABLE workspaces ADD COLUMN parent_id TEXT", [])?;
     }
+    // Codex tool rows now contribute to sidebar counts and full-text search.
+    // Invalidate the two derived records together; the scanner reads the
+    // native file again and retains user-managed session metadata.
+    let tx = conn.unchecked_transaction()?;
+    if tx.execute(
+        "INSERT OR IGNORE INTO meta(key,value) VALUES('codex_history_tool_rows_v1','1')",
+        [],
+    )? != 0 {
+        tx.execute("UPDATE sessions SET file_mtime_ms=-1 WHERE engine='codex'", [])?;
+        tx.execute("DELETE FROM fts_state WHERE engine='codex'", [])?;
+        tx.execute("DELETE FROM meta WHERE key='stat_signature'", [])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1363,6 +1376,61 @@ mod tests {
             Some("薄荷/claude-opus-5"),
             "stale stamp is ignored"
         );
+    }
+
+    #[test]
+    fn session_model_survives_reopen_per_engine_and_session_in_any_write_order() {
+        let scratch = Scratch::new();
+        let path = scratch.path("app.db");
+        let db = Db::open_at(&path).unwrap();
+        // Three engines share one session id. OMP changes models, Claude
+        // picks one explicitly, and Codex has no request-side model record.
+        let writes = [
+            ("omp", "old", 10),
+            ("omp", "薄荷", 30),
+            ("claude", "flash-code", 20),
+        ];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for (i, order) in orders.iter().enumerate() {
+            let id = format!("s{i}");
+            for engine in ["omp", "claude", "codex"] {
+                db.0.lock()
+                    .execute(
+                        "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
+                         VALUES(?1, ?2, '/ws', 'f.jsonl', 1, 1)",
+                        [engine, &id],
+                    )
+                    .unwrap();
+            }
+            for &index in order {
+                let (engine, model, stamp) = writes[index];
+                db.remember_session_model(engine, &id, &format!("relay{i}/{model}"), stamp)
+                    .unwrap();
+            }
+        }
+        drop(db);
+
+        let db = Db::open_at(&path).unwrap();
+        for (i, order) in orders.iter().enumerate() {
+            let id = format!("s{i}");
+            for (engine, expected) in [
+                ("omp", Some(format!("relay{i}/薄荷"))),
+                ("claude", Some(format!("relay{i}/flash-code"))),
+                ("codex", None),
+            ] {
+                let session = crate::history::reader::session_meta_by_id(&db, engine, &id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(session.model, expected, "{engine}/{id}, order {order:?}");
+            }
+        }
     }
 
     /// The stamp counter restarts with the process. A row stamped while the
