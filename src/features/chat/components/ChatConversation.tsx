@@ -22,6 +22,7 @@ import {
 import type { SessionState } from "../store/stream";
 
 import { MessageTimeline } from "./MessageTimeline";
+import { useTimelineVisible } from "./timeline-visibility";
 import { ConversationFooter } from "./ConversationFooter";
 import { useComposerActions } from "./use-composer-actions";
 import { filterEngineOptions, orderEngineOptions } from "./engine-options";
@@ -72,15 +73,10 @@ const KeptSessionTimeline = memo(function KeptSessionTimeline({
   const frozenRef = useRef<SessionState | undefined>(undefined);
   const session = useChatStore((s) => {
     const live = s.bySession[entry.key];
-    if (visible) {
-      frozenRef.current = live;
-      return live;
-    }
-    if (!live) {
-      frozenRef.current = undefined;
-      return undefined;
-    }
-    return frozenRef.current ?? live;
+    // A surface may start hidden. Defer the first snapshot until it is
+    // shown, and release a removed session even while hidden.
+    if (visible || !live) frozenRef.current = live;
+    return frozenRef.current;
   });
   const handleLoadEarlier = useCallback(
     () => onLoadEarlier(entry.key),
@@ -122,6 +118,7 @@ const SessionTimeline = memo(function SessionTimeline({
   activeKey: string;
   onLoadEarlier: (sessionKey: string) => void;
 }) {
+  const surfaceVisible = useTimelineVisible();
   const openTabs = useChatStore((s) => s.openTabs);
   const lruTickRef = useRef(0);
   const lruRankRef = useRef(new Map<string, number>());
@@ -193,7 +190,7 @@ const SessionTimeline = memo(function SessionTimeline({
         <KeptSessionTimeline
           key={entry.key}
           entry={entry}
-          visible={entry.key === activeKey}
+          visible={surfaceVisible && entry.key === activeKey}
           onLoadEarlier={onLoadEarlier}
         />
       ))}
@@ -526,7 +523,7 @@ export const ChatConversation = memo(function ChatConversation({
     dismissImageError,
   } = useComposerImages(key);
 
-  const { displayModels, displayEfforts, displayProviders } = useTabModelDisplay({
+  const { displayModels, displayEfforts, displayProviders, contextModel } = useTabModelDisplay({
     active,
     activeEngine,
     sessionKey: key,
@@ -547,7 +544,6 @@ export const ChatConversation = memo(function ChatConversation({
     [pendingEngines],
   );
 
-  const displayModel = displayModels[activeEngine];
   // Conversation-reported window (Codex token_count, Claude's modelUsage)
   // wins; a fresh session starts from the last window this engine+model was
   // seen reporting; the model catalog is the fallback for engines that never
@@ -555,17 +551,17 @@ export const ChatConversation = memo(function ChatConversation({
   const contextMax = resolveContextMax({
     usage: sessionUsage,
     engine: activeEngine,
-    model: displayModel,
+    model: contextModel,
     catalogWindow: (catalogs[activeEngine]?.models ?? []).find(
-      (m) => m.id === displayModel,
+      (m) => m.id === contextModel,
     )?.contextWindow,
   });
   const observedWindow = parseUsage(sessionUsage)?.contextWindow;
   useEffect(() => {
     if (observedWindow) {
-      rememberContextWindow(activeEngine, displayModel, observedWindow);
+      rememberContextWindow(activeEngine, contextModel, observedWindow);
     }
-  }, [observedWindow, activeEngine, displayModel]);
+  }, [observedWindow, activeEngine, contextModel]);
 
   const engineInfo = engines.find((e) => e.id === activeEngine);
   const supportsImages = engineInfo?.supportsImages ?? false;

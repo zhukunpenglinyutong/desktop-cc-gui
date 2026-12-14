@@ -81,6 +81,7 @@ pub(crate) struct RemoteTurnInput {
     session_id: Option<String>,
     prompt: Option<Value>,
     pub(crate) wait_for_resume: bool,
+    ended: bool,
 }
 
 impl RemoteTurnInput {
@@ -100,6 +101,7 @@ impl RemoteTurnInput {
             session_id: session_id.map(str::to_string),
             prompt: Some(serde_json::json!({ "text": text, "images": images, "ts": ts })),
             wait_for_resume: false,
+            ended: false,
         }
     }
 }
@@ -167,6 +169,7 @@ impl ProcessRegistry {
             return;
         };
         let terminal = matches!(kind, "done" | "error");
+        input.ended |= terminal;
         payload["remoteRequestId"] = Value::from(input.request_id.as_str());
         payload["workspacePath"] = Value::from(input.workspace_path.as_str());
         if payload["sessionId"].is_null() {
@@ -175,13 +178,13 @@ impl ProcessRegistry {
             }
         }
         if payload["sessionId"].is_string()
-            && (!input.wait_for_resume || kind == "turn_resumed" || terminal)
+            && (!input.wait_for_resume || kind == "turn_resumed" || input.ended)
         {
             if let Some(prompt) = input.prompt.take() {
                 payload["remotePrompt"] = prompt;
             }
         }
-        if terminal {
+        if input.ended && input.prompt.is_none() {
             turns.remove(run_id);
         }
     }
@@ -595,8 +598,10 @@ impl ProcessRegistry {
     /// entry that now lives under that key.
     pub(crate) fn remove_if_pid(&self, key: &str, pid: u32) {
         if let Ok(mut map) = self.0.lock() {
-            if map.get(key).map(|entry| entry.pid) == Some(pid) {
-                map.remove(key);
+            if map.get(key).is_some_and(|entry| entry.pid == pid) {
+                if map.remove(key).is_some_and(|entry| entry.run_id == key) {
+                    self.take_remote_turn(key);
+                }
             }
         }
     }

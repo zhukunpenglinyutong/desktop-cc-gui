@@ -66,6 +66,49 @@ it("shows an external prompt once before the streamed reply in the same session"
   expect(getState().bySession[key]?.messages.filter((message) => message.role === "user")).toHaveLength(1);
 });
 
+it("appends a distinct same-text remote prompt despite observer clock skew and deduplicates replay", () => {
+  const thread = { engine: "codex", sessionId: "clock-skew-thread", workspacePath: "D:/shared" };
+  const key = sessionKey(thread.engine, thread.sessionId, thread.workspacePath);
+  const hostTime = Date.UTC(2026, 11, 8, 2, 0, 0);
+  const existing = {
+    role: "user",
+    text: "Repeat this request",
+    seq: 1,
+    // The observer clock is one second ahead of the host.
+    ts: new Date(hostTime + 1000).toISOString(),
+  };
+  setState({
+    active: thread,
+    openTabs: [thread],
+    bySession: { [key]: { ...EMPTY_SESSION, messages: [existing] } },
+  });
+
+  const event = (requestId: string): ChatEngineEvent => ({
+    ...thread,
+    runId: `${requestId}-run`,
+    remoteRequestId: requestId,
+    kind: "session",
+    seq: 1,
+    data: thread.sessionId,
+    remotePrompt: { text: existing.text, ts: hostTime },
+  });
+
+  const firstRequest = event("clock-skew-request-1");
+  handleEngineEvents([firstRequest], deps);
+  // Replaying the same request ID must not add a second copy.
+  handleEngineEvents([firstRequest], deps);
+  // A different request ID represents a second, valid prompt with the same text.
+  handleEngineEvents([event("clock-skew-request-2")], deps);
+
+  const userMessages = getState().bySession[key]?.messages.filter((message) => message.role === "user");
+  expect(userMessages).toHaveLength(3);
+  expect(userMessages?.map((message) => message.text)).toEqual([
+    existing.text,
+    existing.text,
+    existing.text,
+  ]);
+});
+
 it("keeps one copy of the user message in the originating store", () => {
   const thread = { engine: "codex", sessionId: "browser-thread", workspacePath: "D:/browser" };
   const key = sessionKey(thread.engine, thread.sessionId, thread.workspacePath);

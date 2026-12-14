@@ -182,10 +182,55 @@ it("收起会话列表时裁切高度而不做透明度淡出", async () => {
   if (!panel) throw new Error("no collapse panel");
   expect(panel.className).toContain("grid-rows-[0fr]");
   expect(panel.className).not.toMatch(/opacity-0/);
-  expect(panel.querySelector(".min-h-0.overflow-hidden")).toBeTruthy();
+  expect(panel.querySelector(".min-h-0.overflow-clip")).toBeTruthy();
   // Still in the DOM so the height can clip shut; the next workspace must
   // not see a faded copy of these rows.
   expect(namedThreadCount()).toBe(3);
+});
+
+it("left rail restores only its own initial page and Load more still works", async () => {
+  const onSelect = vi.fn();
+  const scrollIntoView = vi.fn();
+  const scrollDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+  Element.prototype.scrollIntoView = scrollIntoView;
+  const threads = (prefix: string) => Array.from({ length: 120 }, (_, index) => ({
+    id: `codex/${prefix}-${index}`, label: `${prefix}-${index}`, time: "1m",
+  }));
+  try {
+    await act(async () => root.render(<AiChatSidebar
+      repos={[
+        { id: "a", label: "a", defaultOpen: true, threadLimit: 5, threads: threads("A") },
+        { id: "b", label: "b", defaultOpen: true, threadLimit: 5, threads: threads("B") },
+      ]}
+      onThreadSelect={onSelect}
+    />));
+    const list = (label: string) => rowFor(label).parentElement!.parentElement!;
+    const more = (label: string) => [...list(label).querySelectorAll("button")]
+      .find((button) => button.textContent === "chat.showMoreSessions")!;
+    const rowCount = (label: string, prefix: string) => [...list(label).querySelectorAll("button")]
+      .filter((button) => new RegExp(`^${prefix}-\\d+$`).test(button.textContent ?? "")).length;
+    expect(node.querySelector('[aria-label="chat.collapseLoadedSessions"]')).toBeNull();
+    await act(async () => more("a").click());
+    await act(async () => more("b").click());
+    expect(rowCount("a", "A")).toBe(55);
+    expect(rowCount("b", "B")).toBe(55);
+    await act(async () => more("a").click());
+    expect(rowCount("a", "A")).toBe(120);
+    const rail = list("a").querySelector<HTMLButtonElement>('[aria-label="chat.collapseLoadedSessions"]')!;
+    rail.focus();
+    await act(async () => rail.click());
+    expect(rowCount("a", "A")).toBe(5);
+    expect(rowCount("b", "B")).toBe(55);
+    expect(rowFor("a").getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(more("a"));
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest", behavior: "instant" });
+    expect(onSelect).not.toHaveBeenCalled();
+    await act(async () => more("a").click());
+    expect(rowCount("a", "A")).toBe(55);
+  } finally {
+    if (scrollDescriptor) Object.defineProperty(Element.prototype, "scrollIntoView", scrollDescriptor);
+    else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  }
 });
 /** The session row whose label is inside it (the hover-action div wrapping
  *  the row button). */
@@ -218,6 +263,56 @@ async function rightClick(row: HTMLElement) {
     row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 }));
   });
 }
+
+it("limits the thread hover and selected fill to the selectable button", async () => {
+  const onSelect = vi.fn();
+  const onThreadAction = vi.fn();
+  const repos = [{
+    id: "a",
+    label: "a",
+    defaultOpen: true,
+    threads: [{ id: "codex/target", label: "目标会话", time: "刚刚" }],
+  }];
+
+  await act(async () => root.render(
+    <AiChatSidebar repos={repos} onThreadSelect={onSelect} onThreadAction={onThreadAction} />,
+  ));
+  let row = threadRow("目标会话");
+  let sessionButton = [...row.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("目标会话"),
+  );
+  expect(sessionButton).toBeDefined();
+  expect(row.className).toContain("group");
+  expect(row.className).not.toMatch(/cursor-pointer|bg-background-secondary-hover/);
+  expect(sessionButton!.className).toContain("hover:bg-background-secondary-hover");
+  expect(sessionButton!.className).toContain("py-[5px]");
+  expect(row.querySelector('[aria-label="chat.pin"]')?.parentElement?.className)
+    .toContain("group-hover:inline-flex");
+  expect([...row.querySelectorAll("span")].some((span) =>
+    span.className.includes("group-hover:hidden"),
+  )).toBe(true);
+
+  await act(async () => row.click());
+  expect(onSelect).not.toHaveBeenCalled();
+  await act(async () => sessionButton!.click());
+  expect(onSelect).toHaveBeenCalledWith("codex/target");
+
+  await act(async () => root.render(
+    <AiChatSidebar
+      repos={repos}
+      activeThreadId="codex/target"
+      onThreadSelect={onSelect}
+      onThreadAction={onThreadAction}
+    />,
+  ));
+  row = threadRow("目标会话");
+  sessionButton = [...row.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("目标会话"),
+  );
+  expect(sessionButton?.getAttribute("aria-current")).toBe("page");
+  expect(sessionButton?.className).toContain("bg-background-secondary-hover");
+  expect(row.className).not.toContain("bg-background-secondary-hover");
+});
 
 it("renders a retrying streaming thread with a static status dot", async () => {
   await act(async () => {

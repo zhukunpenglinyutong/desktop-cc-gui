@@ -72,6 +72,52 @@ function loadableFor(plugin: PluginInfo, info: PluginInfo) {
   return { info, manifest: builtin?.manifest, builtinActivate: builtin?.builtinActivate };
 }
 
+// Native writes can start out of order. Serialize only the writes for one
+// plugin, so a slow activation never blocks a later disable or uninstall.
+const writes = new Map<string, { write: Promise<PluginInfo | void>; removing: boolean }>();
+let refreshSequence = 0;
+
+async function changePlugin(
+  plugin: PluginInfo,
+  action: "enable" | "disable" | "retry" | "uninstall",
+  deleteData = false,
+): Promise<void> {
+  const { id } = plugin;
+  const previous = writes.get(id);
+  // plugin_set_enabled is an upsert. A click on the row awaiting removal
+  // must not recreate the record after the uninstall has deleted it.
+  if (previous?.removing) return;
+  const persist = async () => {
+    if (action === "uninstall") {
+      unloadPlugin(id);
+      await ipc.pluginUninstall(id, deleteData);
+      prunePluginRuntimeState(id);
+      return;
+    }
+    // Enabling also clears quarantine and lastError for an explicit retry.
+    const info = await ipc.pluginSetEnabled(id, action !== "disable");
+    if (!info.enabled) return unloadPlugin(id);
+    return info;
+  };
+  const write = (previous?.write ?? Promise.resolve()).then(persist, persist);
+  writes.set(id, { write, removing: action === "uninstall" });
+  const current = () => writes.get(id)?.write === write;
+  try {
+    const info = await write;
+    if (info && current()) {
+      const activate = action === "retry" ? reloadPlugin : loadPlugin;
+      await activate(loadableFor(plugin, info));
+    }
+    if (current()) await usePluginsStore.getState().refresh();
+  } catch (error) {
+    // A superseded write may have persisted without refreshing the row.
+    if (current() && previous) await usePluginsStore.getState().refresh();
+    if (current()) usePluginsStore.setState({ error: String(error) });
+  } finally {
+    if (current()) writes.delete(id);
+  }
+}
+
 export const usePluginsStore = create<PluginsStore>((set, get) => ({
   installed: [],
   loaded: false,
@@ -79,6 +125,7 @@ export const usePluginsStore = create<PluginsStore>((set, get) => ({
   installing: null,
 
   refresh: async () => {
+    const sequence = ++refreshSequence;
     try {
       // Self-heal: if the startup bootstrap gave up (backend lost the
       // startup race), opening 插件管理 re-runs it so enabled plugins
@@ -86,9 +133,10 @@ export const usePluginsStore = create<PluginsStore>((set, get) => ({
       if (!pluginsBootstrapped()) {
         await bootstrapPlugins(ipcBackend, BUILTIN_PLUGINS).catch(() => {});
       }
-      set({ installed: withBuiltins(await ipc.pluginList()), loaded: true, error: null });
+      const installed = await ipc.pluginList();
+      if (sequence === refreshSequence) set({ installed: withBuiltins(installed), loaded: true, error: null });
     } catch (error) {
-      set({ error: String(error), loaded: true });
+      if (sequence === refreshSequence) set({ error: String(error), loaded: true });
     }
   },
 
@@ -115,42 +163,7 @@ export const usePluginsStore = create<PluginsStore>((set, get) => ({
     }
   },
 
-  setEnabled: async (plugin, enabled) => {
-    try {
-      const info = await ipc.pluginSetEnabled(plugin.id, enabled);
-      if (enabled) {
-        await loadPlugin(loadableFor(plugin, info));
-      } else {
-        unloadPlugin(plugin.id);
-      }
-      await get().refresh();
-    } catch (error) {
-      set({ error: String(error) });
-    }
-  },
-
-  retry: async (plugin) => {
-    try {
-      // `plugin_set_enabled(true)` is the backend's "trust it again" upsert:
-      // it clears quarantined + lastError, which is what the loader's sticky
-      // skip keys off. Same recovery as toggling the switch off→on, without
-      // showing a misleading disabled state in between.
-      const info = await ipc.pluginSetEnabled(plugin.id, true);
-      await reloadPlugin(loadableFor(plugin, info));
-      await get().refresh();
-    } catch (error) {
-      set({ error: String(error) });
-    }
-  },
-
-  uninstall: async (plugin, deleteData) => {
-    try {
-      unloadPlugin(plugin.id);
-      await ipc.pluginUninstall(plugin.id, deleteData);
-      prunePluginRuntimeState(plugin.id);
-      await get().refresh();
-    } catch (error) {
-      set({ error: String(error) });
-    }
-  },
+  setEnabled: (plugin, enabled) => changePlugin(plugin, enabled ? "enable" : "disable"),
+  retry: plugin => changePlugin(plugin, "retry"),
+  uninstall: (plugin, deleteData) => changePlugin(plugin, "uninstall", deleteData),
 }));

@@ -472,6 +472,21 @@ impl TurnCore {
         Ok(())
     }
 
+    pub(crate) fn settle_answered_question(&self, state: &mut TurnState, request_id: &str, answered: bool) {
+        if let Some(entry) = self.registry.get(&self.run_id) {
+            if let Ok(mut questions) = entry.questions.lock() {
+                questions.remove(request_id);
+            }
+        }
+        super::activity::observe(&self.run_id, &self.engine_id,
+            &EngineEvent::QuestionSettled { request_id: request_id.to_owned() });
+        state.push(self, "question_settled",
+            serde_json::json!({
+                "requestId": request_id,
+                "status": if answered { "answered" } else { "dismissed" },
+            }));
+    }
+
     pub(crate) fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
         self.dispatch(state, event, false);
     }
@@ -479,10 +494,16 @@ impl TurnCore {
     fn dispatch(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
         // Terminal state is monotonic, even if a CLI or its usage tail emits
         // more data before exiting: no late retry/content/warn event may
-        // revive a settled run. The one exception is SessionId — a done that
-        // raced the CLI's session announcement must still rekey/announce, or
-        // the conversation strands under its provisional key.
-        if (state.saw_done || state.saw_error) && !matches!(event, EngineEvent::SessionId(_)) {
+        // revive a settled run. Late identity announcements and card settlements
+        // still belong to this turn and must reach attached clients.
+        if (state.saw_done || state.saw_error)
+            && !matches!(
+                event,
+                EngineEvent::SessionId(_)
+                    | EngineEvent::QuestionSettled { .. }
+                    | EngineEvent::PlanReviewSettled { .. }
+            )
+        {
             return;
         }
         if matches!(event, EngineEvent::Done { .. } | EngineEvent::Error(_)) {
@@ -2077,6 +2098,115 @@ mod terminal_event_tests {
         }
     }
 
+    fn assert_prompt_after_late_id(terminal: EngineEvent, kind: &str) {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "codex".into(),
+            run_id: format!("remote-late-session-{kind}"),
+            db: None,
+            followup: None,
+        };
+        let images = vec!["D:/shared/screenshot.png".to_string()];
+        core.registry.track_remote_turn(
+            &core.run_id,
+            super::super::registry::RemoteTurnInput::new(
+                &core.run_id,
+                "D:/shared",
+                None,
+                "Describe this screenshot",
+                Some(&images),
+            ),
+        );
+        let mut state = TurnState::new(None);
+        core.dispatch_event(&mut state, EngineEvent::Delta("answer".into()));
+        core.dispatch_event(&mut state, terminal);
+        core.dispatch_event(&mut state, EngineEvent::SessionId("native-thread".into()));
+        core.sink.flush();
+
+        let events = collector.0.lock().unwrap();
+        let prompts: Vec<_> = events
+            .iter()
+            .filter(|event| event.get("remotePrompt").is_some())
+            .collect();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0]["sessionId"], "native-thread");
+        assert_eq!(prompts[0]["remoteRequestId"], core.run_id);
+        assert_eq!(prompts[0]["workspacePath"], "D:/shared");
+        assert_eq!(
+            prompts[0]["remotePrompt"]["text"],
+            "Describe this screenshot"
+        );
+        assert_eq!(
+            prompts[0]["remotePrompt"]["images"],
+            serde_json::json!(images)
+        );
+        assert_eq!(
+            events.iter().filter(|event| event["kind"] == kind).count(),
+            1
+        );
+        assert!(core.registry.take_remote_turn(&core.run_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_turn_publishes_input_when_the_first_session_id_follows_done() {
+        assert_prompt_after_late_id(
+            EngineEvent::Done {
+                session_id: None,
+                usage: None,
+            },
+            "done",
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_turn_publishes_input_when_the_first_session_id_follows_error() {
+        assert_prompt_after_late_id(EngineEvent::Error("turn failed".into()), "error");
+    }
+
+    #[test]
+    fn remote_turn_waiting_for_a_session_id_is_removed_only_by_its_pid() {
+        use super::super::registry::{ChildEntry, RemoteTurnInput};
+        for remove in [
+            ProcessRegistry::remove_if_pid,
+            ProcessRegistry::remove_run_if_pid,
+        ] {
+            let registry = ProcessRegistry::default();
+            let run = "remote-no-session-id";
+            let pid = super::super::registry::next_virtual_pid();
+            registry.insert(
+                run.into(),
+                ChildEntry {
+                    child: None,
+                    pid,
+                    run_id: run.into(),
+                    killed: Default::default(),
+                    reader_abort: Default::default(),
+                    stdin: None,
+                    questions: Default::default(),
+                    plans: Default::default(),
+                },
+            );
+            registry.track_remote_turn(
+                run,
+                RemoteTurnInput::new(run, "D:/shared", None, "Input", None),
+            );
+            let mut terminal = serde_json::json!({ "sessionId": null });
+            registry.project_remote_turn(run, "done", &mut terminal);
+
+            remove(&registry, run, pid - 1);
+            let mut pending = serde_json::json!({ "sessionId": null });
+            registry.project_remote_turn(run, "model", &mut pending);
+            assert_eq!(pending["remoteRequestId"], run);
+            assert!(registry.get(run).is_some());
+
+            remove(&registry, run, pid);
+            assert!(registry.get(run).is_none());
+            assert!(registry.take_remote_turn(run).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn remote_turn_on_parked_claude_run_waits_for_turn_resumed() {
         let collector = Arc::new(Collector::default());
@@ -2106,6 +2236,42 @@ mod terminal_event_tests {
         assert_eq!(events[1]["remoteRequestId"], "new-request");
         assert_eq!(events[1]["remotePrompt"]["text"], "Follow up");
         assert!(events[2].get("remotePrompt").is_none());
+    }
+
+    #[tokio::test]
+    async fn settled_cards_are_emitted_after_a_terminal_error() {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".into(),
+            run_id: "card-settlement-after-error".into(),
+            db: None,
+            followup: None,
+        };
+        let mut state = TurnState::new(Some("session".into()));
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::Question {
+                request_id: "question".into(),
+                tool_use_id: None,
+                input: serde_json::json!({"questions": [{"question": "Continue?"}]}),
+            },
+        );
+        core.dispatch_event(&mut state, EngineEvent::Error("stream failed".into()));
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::QuestionSettled {
+                request_id: "question".into(),
+            },
+        );
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        let kinds: Vec<_> = events
+            .iter()
+            .filter_map(|event| event["kind"].as_str())
+            .collect();
+        assert_eq!(kinds, ["question", "error", "question_settled"]);
     }
 
     #[tokio::test]

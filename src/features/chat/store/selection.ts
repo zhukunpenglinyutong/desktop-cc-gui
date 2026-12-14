@@ -33,12 +33,12 @@ export interface SelectionState {
 }
 
 /**
- * Resolve what `engine`/`sessionId` runs right now — the same precedence the
- * composer menus show (tab pick → session state → history → engine default).
+ * Report the current session to SDK consumers. This includes engine reports
+ * and transcript evidence even when the next request uses a different id.
  *
  * `provider` is the selected channel id; the pseudo "use the engine's own
  * settings" marker is reported as null so plugins never have to know host
- * sentinels. `model` is the picker's selector (may include a `provider/`
+ * sentinels. `model` is the selection or reported model (may include a `provider/`
  * prefix, e.g. `deepseek/deepseek-flash`) or null for the CLI default.
  */
 export function sessionSelection(

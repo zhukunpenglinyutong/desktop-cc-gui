@@ -158,12 +158,13 @@ describe("BotAvatarView animation", () => {
     });
     container.remove();
     HTMLCanvasElement.prototype.getContext = originalGetContext;
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
-  async function mount(size: number) {
+  async function mount(size: number, paused?: boolean) {
     await act(async () => {
-      root.render(<BotAvatarView avatar={AVATAR} seed="bot-1" size={size} />);
+      root.render(<BotAvatarView avatar={AVATAR} seed="bot-1" size={size} paused={paused} />);
     });
   }
 
@@ -178,6 +179,33 @@ describe("BotAvatarView animation", () => {
 
     await runFrames(3);
     expect(cleared).toBeGreaterThan(afterFirstFrames);
+    expect(frames).toHaveLength(1);
+  });
+
+  it("pauses a hidden timeline badge even while intersecting and resumes on the same canvas", async () => {
+    const observe = vi.spyOn(StubIntersectionObserver.prototype, "observe");
+    const listen = vi.spyOn(document, "addEventListener");
+    const visibilityListeners = () => listen.mock.calls.filter(([name]) => name === "visibilitychange");
+    await mount(14);
+    const canvas = container.querySelector("canvas");
+    expect(frames).toHaveLength(1);
+    await mount(14, true);
+    expect(cancelAnimationFrame).toHaveBeenCalledTimes(1);
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(visibilityListeners()).toHaveLength(1);
+    const paused = cleared;
+    await runFrames(3);
+    expect(frames).toHaveLength(0);
+    expect(cleared).toBe(paused);
+
+    await mount(14, false);
+    expect(observe).toHaveBeenCalledTimes(2);
+    expect(visibilityListeners()).toHaveLength(2);
+    expect(container.querySelector("canvas")).toBe(canvas);
+    expect(frames).toHaveLength(1);
+    const resumed = cleared;
+    await runFrames(3);
+    expect(cleared).toBeGreaterThan(resumed);
     expect(frames).toHaveLength(1);
   });
 

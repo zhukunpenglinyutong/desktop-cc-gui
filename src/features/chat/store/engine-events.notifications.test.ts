@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-events";
-import type { Message } from "@/lib/ipc";
+import { ipc, type Message } from "@/lib/ipc";
+import { selectActiveMonitorStatuses } from "../active-monitor";
 import type { ChatStore } from "./types";
 import { EMPTY_SESSION, runRouting } from "./stream";
 import * as notifications from "@/lib/notifications";
+import i18n from "@/lib/i18n";
 
 vi.mock("@/lib/notifications", () => ({
   notifyTurnComplete: vi.fn(),
@@ -45,8 +47,9 @@ describe("engine-events notifications", () => {
     };
     const state = {
       bySession: { [KEY]: session },
+      pendingPlanReviewsByKey: {},
       openTabs: [],
-      streamingByKey: { [KEY]: true },
+      streamingByKey: { [KEY]: true as const },
       retryingByKey: {},
       models: {},
       efforts: {},
@@ -76,6 +79,72 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyTurnComplete).toHaveBeenCalledWith(KEY, "hello world", false);
     expect(notifications.notifyInterrupted).not.toHaveBeenCalled();
     expect(notifications.notifyTurnError).not.toHaveBeenCalled();
+  });
+
+  it.each(["answered", "dismissed"] as const)("clears an observer's OMP permission with the reported status %s", (status) => {
+    const { state, deps } = createDeps(false);
+    const event = { runId: "r-1", sessionId: "s-1", engine: "omp" };
+    handleEngineEvents([{ ...event, seq: 1, kind: "question", data: {
+      requestId: "permission", input: { ompAcpPermission: {}, questions: [{ question: "Proceed?", options: [{ label: "Allow" }] }] },
+    } }], deps);
+    expect(selectActiveMonitorStatuses(state)[KEY]).toBe("permission");
+    handleEngineEvents([{ ...event, seq: 2, kind: "question_settled", data: { requestId: "permission", status } }], deps);
+    expect(state.bySession[KEY].messages.at(-1)?.question?.status).toBe(status);
+    expect(selectActiveMonitorStatuses(state)[KEY]).toBe("running");
+  });
+
+  it("settles a late question by run and request after error without touching a newer run", () => {
+    const { state, deps } = createDeps(false);
+    const event = { sessionId: "s-1", engine: "claude" };
+    const ask = (runId: string, seq: number, requestId: string) => ({
+      ...event, runId, seq, kind: "question" as const,
+      data: { requestId, input: { questions: [{ question: "Which option?", options: [{ label: "A" }] }] } },
+    });
+    const settle = (runId: string, seq: number, requestId: string) => ({
+      ...event, runId, seq, kind: "question_settled" as const, data: { requestId },
+    });
+    handleEngineEvents([
+      ask("r-1", 3, "ask"),
+      ask("r-1", 4, "other"),
+      { ...event, runId: "r-1", seq: 5, kind: "error", data: "stream closed" },
+    ], deps);
+    expect(selectActiveMonitorStatuses(state)).toEqual({ [KEY]: "question" });
+
+    runRouting.set("r-2", KEY);
+    handleEngineEvents([ask("r-2", 1, "ask"), settle("r-1", 6, "ask")], deps);
+    const statuses = () => state.bySession[KEY].messages.flatMap(({ question }) => question
+      ? [[question.runId, question.requestId, question.status]]
+      : []);
+    expect(statuses()).toEqual([
+      ["r-1", "ask", "cancelled"],
+      ["r-1", "other", "pending"],
+      ["r-2", "ask", "pending"],
+    ]);
+    expect(runRouting.has("r-1")).toBe(false);
+
+    handleEngineEvents([settle("r-1", 7, "other"), settle("r-2", 2, "ask")], deps);
+    expect(selectActiveMonitorStatuses(state)).toEqual({ [KEY]: "running" });
+    handleEngineEvents([{ ...event, runId: "r-2", seq: 3, kind: "done", data: { usage: null } }], deps);
+    expect(selectActiveMonitorStatuses(state)).toEqual({});
+  });
+
+  it("keeps only Claude denials with an actionable directory in the approval monitor", () => {
+    const { state, deps } = createDeps(false);
+    const event = { runId: "r-1", sessionId: "s-1", engine: "claude" };
+    handleEngineEvents([
+      { ...event, seq: 3, kind: "permission_denied", data: { tool: "Bash", path: null, message: "Command denied" } },
+      { ...event, seq: 4, kind: "delta", data: "Finished another way" },
+      { ...event, seq: 5, kind: "done", data: { usage: null } },
+    ], deps);
+    expect(state.bySession[KEY].messages).toContainEqual(expect.objectContaining({ role: "grant", path: null }));
+    expect(selectActiveMonitorStatuses(state)).toEqual({});
+
+    runRouting.set("r-2", KEY);
+    handleEngineEvents([
+      { ...event, runId: "r-2", seq: 1, kind: "permission_denied", data: { tool: "Read", path: "/outside/file" } },
+      { ...event, runId: "r-2", seq: 2, kind: "done", data: { usage: null } },
+    ], deps);
+    expect(selectActiveMonitorStatuses(state)).toEqual({ [KEY]: "permission" });
   });
 
   it("does NOT trigger notifyInterrupted onDone when user manually interrupted", () => {
@@ -117,6 +186,39 @@ describe("engine-events notifications", () => {
     );
     expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, "401 Unauthorized");
     expect(notifications.notifyInterrupted).not.toHaveBeenCalled();
+  });
+
+  it("settles and localizes a failed OpenCode permission reply, preserving the cause", () => {
+    const { state, deps } = createDeps();
+    const detail = "HTTP 500";
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "opencode", seq: 2, kind: "error",
+      data: "CCGUI_OPENCODE_PERMISSION_REPLY_FAILED: " + detail,
+    }], deps);
+    const message = i18n.t("chat.opencodePermissionReplyFailed", { detail });
+    expect(message).toContain(detail);
+    expect(state.bySession[KEY]).toMatchObject({ streaming: false, error: message });
+    expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, message);
+  });
+
+  it("localizes Qoder login and unsafe model errors before displaying them", () => {
+    const { state, deps } = createDeps(false);
+    const loginMessage = i18n.t("chat.qoderMcpLoginIncomplete");
+    handleEngineEvents(
+      [{ runId: "r-1", sessionId: "s-1", engine: "qoder-cn", seq: 3, kind: "error", data: "CCGUI_QODER_MCP_LOGIN_INCOMPLETE" }],
+      deps,
+    );
+    expect(state.bySession[KEY].error).toBe(loginMessage);
+    expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, loginMessage);
+
+    vi.clearAllMocks();
+    const modelMessage = i18n.t("chat.qoderModelIdUnsupported");
+    const next = createDeps(false, "r-2");
+    handleEngineEvents(
+      [{ runId: "r-2", sessionId: "s-1", engine: "qoder-cn", seq: 3, kind: "error", data: "CCGUI_QODER_MODEL_ID_UNSUPPORTED" }],
+      next.deps,
+    );
+    expect(next.state.bySession[KEY].error).toBe(modelMessage);
   });
 
   it("triggers notifyQuestion on a pending question card", () => {
@@ -166,41 +268,63 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyQuestion).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the text streamed before a replayed question frame", () => {
-    // The duplicate frame drains the buffered chunks to fold them in before
-    // the card; returning early on the duplicate must not throw them away.
-    const { state, deps } = createDeps(false);
-    const question = {
-      runId: "r-1",
-      sessionId: "s-1",
-      engine: "claude",
-      seq: 3,
-      kind: "question" as const,
+  it.each([
+    {
+      kind: "question" as const, role: "question",
       data: { requestId: "q-1", input: { questions: [{ question: "继续吗？", header: "确认", options: [] }] } },
-    };
-    handleEngineEvents(
-      [
-        question,
-        { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "delta", data: "still streaming" },
-        { ...question, seq: 5 },
-      ],
-      deps,
-    );
-    const texts = state.bySession[KEY].messages.map((m) => m.text);
-    expect(texts).toContain("still streaming");
-    expect(state.bySession[KEY].messages.filter((m) => m.role === "question")).toHaveLength(1);
+    },
+    {
+      kind: "question" as const, role: "question",
+      data: { requestId: "q-permission", permission: { toolName: "Read", input: { file_path: "a" } } },
+    },
+    {
+      kind: "permission_denied" as const, role: "grant",
+      data: { tool: "Read", path: "/etc/hosts", message: "" },
+    },
+  ])("settles text before a new $kind but keeps both channels live across replays (#%#)", ({ kind, role, data }) => {
+    const { state, deps } = createDeps(false);
+    const event = { runId: "r-1", sessionId: "s-1", engine: "claude" };
+    const card = (seq: number) => ({ ...event, seq, kind, data });
+    handleEngineEvents([
+      { ...event, seq: 3, kind: "delta", data: "before" }, card(4),
+      { ...event, seq: 5, kind: "delta", data: "still streaming" },
+      { ...event, seq: 6, kind: "thinking", data: "思" }, card(7),
+    ], deps);
+    const first = state.bySession[KEY].messages;
+    expect(first.slice(2)).toMatchObject([
+      { seq: 3, role: "assistant", text: "before", live: false },
+      { seq: 4, role },
+      { seq: 5, role: "assistant", text: "still streaming", live: true },
+      { seq: 6, role: "thinking", text: "思", live: true },
+    ]);
+    handleEngineEvents([card(8)], deps);
+    expect(state.bySession[KEY].messages).toBe(first);
+    handleEngineEvents([
+      { ...event, seq: 9, kind: "thinking", data: "考" },
+      { ...event, seq: 10, kind: "delta", data: " 🙂" }, card(11),
+    ], deps);
+    const next = state.bySession[KEY].messages;
+    expect(next.filter(m => m.role === role)).toHaveLength(1);
+    expect(next[3]).toBe(first[3]);
+    expect(next.slice(4)).toMatchObject([
+      { seq: 5, role: "assistant", text: "still streaming 🙂", live: true },
+      { seq: 6, role: "thinking", text: "思考", live: true },
+    ]);
+    expect(ipc.grantScope).toHaveBeenCalledTimes(role === "grant" ? 1 : 0);
+    expect(notifications.notifyQuestion).toHaveBeenCalledTimes(role === "question" ? 1 : 0);
   });
 
-  it("keeps the text streamed before a duplicate denial", () => {
-    const { state, deps } = createDeps(false);
-    const denied = (seq: number) =>
-      ({ runId: "r-1", sessionId: "s-1", engine: "claude", seq, kind: "permission_denied", data: { tool: "Read", path: "/etc/hosts", message: "" } }) as const;
-    handleEngineEvents(
-      [denied(3), { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "delta", data: "still streaming" }, denied(5)],
-      deps,
-    );
-    expect(state.bySession[KEY].messages.map((m) => m.text)).toContain("still streaming");
-    expect(state.bySession[KEY].messages.filter((m) => m.role === "grant")).toHaveLength(1);
+  it("creates an idle first denial without marking the grant as an evicted plan history", () => {
+    const { deps } = createDeps();
+    deps.set(() => ({ bySession: {}, streamingByKey: {} }));
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "claude", seq: 1,
+      kind: "permission_denied", data: { tool: "Read", path: "/outside" },
+    }], deps);
+    const session = deps.get().bySession[KEY];
+    expect(session.historyEvicted).toBeUndefined();
+    expect(session.streaming).toBe(false);
+    expect(session.messages).toMatchObject([{ seq: 1, role: "grant", path: "/outside" }]);
   });
 
   it("triggers notifyPermissionRequest on a pending grant card", () => {
