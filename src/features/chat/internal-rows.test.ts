@@ -4,9 +4,14 @@ import { ko } from "@/i18n/ko";
 import { zh } from "@/i18n/zh";
 import {
   COMPACT_COMMAND_TEXT,
+  COMPACT_SUMMARY_ROLE,
   isCompactCommandRow,
+  isCompactSummaryRow,
   isResumeNudgeRow,
 } from "./internal-rows";
+
+const SUMMARY_TEXT =
+  "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.";
 
 describe("host compaction rows", () => {
   it("recognises the compaction command, whatever the session replay spelled", () => {
@@ -37,5 +42,26 @@ describe("host compaction rows", () => {
   it("keeps ordinary user text and non-user rows", () => {
     expect(isResumeNudgeRow({ role: "user", text: "帮我压一下上下文" })).toBe(false);
     expect(isResumeNudgeRow({ role: "assistant", text: zh.chat.autoCompactResume })).toBe(false);
+  });
+});
+
+describe("reloaded compaction summary rows", () => {
+  // The CLI stamps the transcript line; the backend forwards that as a role.
+  // Identity is the tag, never the body (issue #1603).
+  it("recognises the row by the role the transcript parser tagged", () => {
+    expect(isCompactSummaryRow({ role: COMPACT_SUMMARY_ROLE })).toBe(true);
+  });
+
+  it("does not sniff the summary text", () => {
+    // A user message that quotes the header is still user text.
+    expect(isCompactSummaryRow({ role: "user" })).toBe(false);
+    // The marker is what decides, whatever the body looks like.
+    expect(isCompactSummaryRow({ role: COMPACT_SUMMARY_ROLE })).toBe(true);
+  });
+
+  it("leaves the compaction command and the resume nudge to their own predicates", () => {
+    expect(isCompactSummaryRow({ role: "tool" })).toBe(false);
+    expect(isCompactCommandRow({ role: COMPACT_SUMMARY_ROLE, text: SUMMARY_TEXT })).toBe(false);
+    expect(isResumeNudgeRow({ role: COMPACT_SUMMARY_ROLE, text: zh.chat.autoCompactResume })).toBe(false);
   });
 });

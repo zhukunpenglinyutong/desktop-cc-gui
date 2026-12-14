@@ -13,12 +13,10 @@ import { ConfirmDialog } from "@/components/dialogs";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { listenSessionsChanged } from "@/lib/events";
 import { ipc, type SessionMeta } from "@/lib/ipc";
+import { sessionTitle } from "@/lib/session-title";
 import { useChatStore } from "@/features/chat/store";
 
 const ALL_WORKSPACES = "*";
-
-const sessionTitle = (session: SessionMeta) =>
-  session.customTitle || session.title || session.sessionId.slice(0, 8);
 
 const pathName = (path: string) =>
   path.split(/[\\/]/).filter(Boolean).at(-1) || path;
@@ -28,6 +26,7 @@ const pathName = (path: string) =>
  * restorable and deletable even though they have no local history row. */
 export function ArchivedSessionsSection() {
   const { t, i18n } = useTranslation();
+  const untitled = t("chat.untitledSession");
   const workspaces = useChatStore((s) => s.workspaces);
   const [sessions, setSessions] = useState<SessionMeta[]>([]);
   const [workspacePath, setWorkspacePath] = useState(ALL_WORKSPACES);
@@ -172,6 +171,7 @@ export function ArchivedSessionsSection() {
               {rows.map((session) => {
                 const key = `${session.engine}/${session.sessionId}`;
                 const busy = busyKey === key;
+                const title = sessionTitle(session, untitled);
                 const when = session.updatedAt
                   ? dateFormatter.format(new Date(session.updatedAt))
                   : "";
@@ -188,9 +188,9 @@ export function ArchivedSessionsSection() {
                     <div className="min-w-0 flex-1">
                       <p
                         className="truncate text-body-regular text-text-primary"
-                        title={sessionTitle(session)}
+                        title={title}
                       >
-                        {sessionTitle(session)}
+                        {title}
                       </p>
                       <p className="truncate text-body-2-regular text-text-secondary">
                         {session.engine}{when ? ` · ${when}` : ""}
@@ -228,7 +228,7 @@ export function ArchivedSessionsSection() {
         <ConfirmDialog
           danger
           message={t("settings.confirmDeleteArchivedSession", {
-            name: sessionTitle(deleting),
+            name: sessionTitle(deleting, untitled),
           })}
           onCancel={() => setDeleting(null)}
           onConfirm={() => {

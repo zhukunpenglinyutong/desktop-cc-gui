@@ -4,21 +4,31 @@ import { performanceRecorder } from "@/lib/performance-diagnostics";
 
 export { nextParseInterval, streamParseInterval };
 
-/** Parse interval for one live row: cadence from the reply length, backed off
- * by the measured cost of the previous commit. Settled rows pass 0 (no
- * throttle). The measurement spans render + commit, so it includes the
- * markdown parse, highlighting and React's reconciliation. */
-export function useLiveParseInterval(live: boolean, length: number): number {
+/** Base the cadence on the previous displayed Markdown snapshot. While the
+ * timer is pending the parent can render many times without parsing. Those
+ * cheap commits must not overwrite the last real measurement. */
+export function useLiveMarkdownText(source: string, live: boolean, allowFaster: boolean): string {
   const commitMs = useRef(0);
+  const interval = live
+    ? nextParseInterval(streamParseInterval(source.length), commitMs.current, allowFaster)
+    : 0;
+  const text = useThrottled(source, interval);
   // Timestamp taken in render and captured by this render's layout effect:
   // same render + commit measurement, without mutating a ref during render
   // (React may replay or discard render work).
   const renderStartedAt = performance.now();
   useLayoutEffect(() => {
-    commitMs.current = performance.now() - renderStartedAt;
-    if (live) performanceRecorder.duration("liveRenderCommit", commitMs.current);
-  });
-  return live ? nextParseInterval(streamParseInterval(length), commitMs.current) : 0;
+    if (!live) {
+      commitMs.current = 0;
+      return;
+    }
+    const elapsed = performance.now() - renderStartedAt;
+    // Coarse WebView clocks can report 0ms. Keep the last usable sample
+    // for scheduling, but record the actual duration for diagnostics.
+    if (elapsed > 0) commitMs.current = elapsed;
+    performanceRecorder.duration("liveRenderCommit", elapsed);
+  }, [live, text]);
+  return text;
 }
 
 /** Coalesce streaming appends before expensive Markdown parsing. Completion,

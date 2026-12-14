@@ -1,8 +1,5 @@
 import { ipc, type SlashCommandEntry } from "@/lib/ipc";
-import {
-  createRootCacheStore,
-  type RootCache,
-} from "@/components/application/ai-chat/create-root-cache-store";
+import { createRootCacheStore } from "@/components/application/ai-chat/create-root-cache-store";
 
 /**
  * Catalog for the composer's `/` picker, ported from desktop-cc-gui's
@@ -46,8 +43,6 @@ export function findSlashTrigger(text: string, caret: number): SlashTrigger | nu
   if (query.length > 64) return null;
   return { start, query };
 }
-
-export type RootCommands = RootCache<SlashCommandEntry>;
 
 const COMMANDS_TTL_MS = 60_000;
 

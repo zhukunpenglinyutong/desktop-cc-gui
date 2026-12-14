@@ -8,6 +8,7 @@ import type { AiChatRepo } from "@/components/application/ai-chat/sidebar-types"
 import { cx } from "@/utils/cx";
 import { useBrowserOcclusion } from "@/features/browser/occlusion";
 import { ipc, type MessageSearchHit } from "@/lib/ipc";
+import { sessionTitle } from "@/lib/session-title";
 import { relativeTime } from "@/features/chat/time";
 import { formatSearchDuration } from "./session-search-format";
 import { isModalDialogOpen, hideModalDialog, showModalDialog } from "@/lib/engine-compat";
@@ -528,7 +529,7 @@ function PaletteResults({
                 className="size-3 shrink-0 text-foreground-icon-secondary"
               />
               <span className="min-w-0 flex-1 truncate text-body-medium text-text-primary">
-                {hit.customTitle || hit.title || hit.sessionId.slice(0, 8)}
+                {sessionTitle(hit, t("chat.untitledSession"))}
               </span>
               {hit.updatedAt ? (
                 <span className="shrink-0 text-caption-1-medium text-text-tertiary">

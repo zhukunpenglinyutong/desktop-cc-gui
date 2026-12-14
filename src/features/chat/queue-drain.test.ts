@@ -11,6 +11,7 @@ let deliver: ((events: EngineEventPayload[]) => void) | null = null;
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     listWorkspaces: vi.fn(async () => []),
+    listPendingPlanReviews: vi.fn(async () => []),
     listSessions: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),

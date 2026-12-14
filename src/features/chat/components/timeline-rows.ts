@@ -1,7 +1,9 @@
 import { codexCommentaryIndices, isPlaceholderMessage, isProcessRole } from "../codex-turn";
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
-import { isCompactCommandRow, isResumeNudgeRow } from "../internal-rows";
+import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "../internal-rows";
 import { displayMessageText, memoryCitationOf, type MemoryCitation } from "../codex-memory-citation";
+
+type TimelineOptions = { engine?: string; streaming?: boolean };
 
 export type ProcessItem = {
   type: "tool" | "thinking" | "commentary" | "context_summary";
@@ -21,8 +23,10 @@ export type TimelineRow =
   | { kind: "msg"; message: Message; turnFinal: boolean; displayText?: string; citation?: MemoryCitation; citationStats?: Message }
   | { kind: "process"; items: ProcessItem[]; firstSeq: number; identitySeq?: number }
   /** Host-sent compaction (/compact): renders as one grey line in place of the
-   *  bubble and stays there, so the compaction is still traceable later. */
-  | { kind: "curtain"; seq: number };
+   *  bubble and stays there, so the compaction is still traceable later.
+   *  `done` switches the line to the past-tense text a reloaded transcript's
+   *  compaction summary (issue #1603) needs — that compaction already ended. */
+  | { kind: "curtain"; seq: number; done?: boolean };
 
 /** Row wrapper caches keyed by message reference. The store grows rows
  * immutably (spread-copy on change), so a message whose reference survived a
@@ -56,10 +60,13 @@ function getMsgRow(message: Message, turnFinal: boolean, displayText = message.t
   return row;
 }
 
-function getCurtainRow(message: Message): Extract<TimelineRow, { kind: "curtain" }> {
+function getCurtainRow(
+  message: Message,
+  done = false,
+): Extract<TimelineRow, { kind: "curtain" }> {
   let row = curtainRowCache.get(message);
   if (!row) {
-    row = { kind: "curtain", seq: message.seq };
+    row = { kind: "curtain", seq: message.seq, ...(done ? { done: true } : {}) };
     curtainRowCache.set(message, row);
   }
   return row;
@@ -107,7 +114,7 @@ function getProcessRow(first: Message, items: ProcessItem[], identity: Message):
  * collapsed chip, never an alternating stack. Row objects are cached per
  * message reference, so rows unaffected by a flush keep their identity and
  * React.memo bails out on them. */
-export function buildRows(messages: Message[], options?: { engine?: string; streaming?: boolean }): TimelineRow[] {
+export function buildRows(messages: Message[], options?: TimelineOptions): TimelineRow[] {
   const rows: TimelineRow[] = [];
   const visibleText = (message: Message) =>
     displayMessageText(message, options?.engine, options?.streaming === true && message.live === true);
@@ -127,6 +134,13 @@ export function buildRows(messages: Message[], options?: { engine?: string; stre
     // The compaction command keeps its place as a grey line in the transcript.
     if (isCompactCommandRow(message)) {
       rows.push(getCurtainRow(message));
+      i++;
+      continue;
+    }
+    // A reloaded transcript's compaction summary is the same grey line, in
+    // past tense: what is left of a compaction that already finished.
+    if (isCompactSummaryRow(message)) {
+      rows.push(getCurtainRow(message, true));
       i++;
       continue;
     }
@@ -187,6 +201,83 @@ export function buildRows(messages: Message[], options?: { engine?: string; stre
     }
   }
   return rows;
+}
+
+type TimelineSnapshot = { messages: Message[]; rows: TimelineRow[] };
+
+/** A visible assistant takes one row. Thinking can be the last item of a
+ * longer process group. A hidden or regrouped row needs a fresh fold. */
+function updateStreamRow(
+  row: TimelineRow | undefined,
+  before: Message,
+  after: Message,
+  options: TimelineOptions,
+): TimelineRow | null {
+  // These fields also feed row keys and the tail indicator's model fallback.
+  if (
+    before.role !== after.role || before.seq !== after.seq ||
+    before.model !== after.model || before.effort !== after.effort
+  ) return null;
+
+  if (after.role === "assistant" && row?.kind === "msg" && row.message === before) {
+    if (options.engine !== "codex") {
+      return isPlaceholderMessage(after) ? null : getMsgRow(after, row.turnFinal);
+    }
+    if (!options.streaming || before.assistantPhase !== after.assistantPhase || row.citationStats) return null;
+    const text = displayMessageText(after, options.engine, after.live === true);
+    if (!(row.displayText ?? before.text).trim() || isPlaceholderMessage(after, text) || !text.trim()) return null;
+    return getMsgRow(after, row.turnFinal, text, memoryCitationOf(after, options.engine, after.live === true));
+  }
+  if (after.role === "thinking" && row?.kind === "process" && row.items.at(-1) === getProcessItem(before)) {
+    if (before === after) return row;
+    const items = row.items.slice();
+    items[items.length - 1] = getProcessItem(after);
+    return { ...row, items };
+  }
+  return null;
+}
+
+/** Streaming may update either or both of the last two channels in one flush.
+ * Reuse the layout only when the entire immutable prefix matches. Checking
+ * length, seq or the two endpoints alone would miss edits in the middle. */
+function updateTail(snapshot: TimelineSnapshot, messages: Message[], options: TimelineOptions): TimelineRow[] | null {
+  const { messages: previous, rows } = snapshot;
+  if (messages.length !== previous.length) return null;
+  let first = 0;
+  while (first < messages.length && messages[first] === previous[first]) first++;
+  if (first === messages.length) return rows;
+  if (messages.length - first > 2) return null;
+
+  const replacements: TimelineRow[] = [];
+  for (let i = messages.length - 1; i >= first; i--) {
+    const row = rows[rows.length - 1 - replacements.length];
+    const replacement = updateStreamRow(row, previous[i], messages[i], options);
+    if (!replacement) return null;
+    replacements.push(replacement);
+  }
+  const next = rows.slice();
+  replacements.forEach((row, i) => { next[next.length - 1 - i] = row; });
+  return next;
+}
+
+/** One immutable layout per mounted timeline. Structure-only consumers use
+ * layout, rendering and search always get the current rows. Never patch a
+ * previous render's array: React can still be reading it. */
+export function createTimelineRowsBuilder() {
+  let previous: TimelineSnapshot | undefined;
+  let layout: TimelineSnapshot | undefined;
+  let previousOptions: TimelineOptions | undefined;
+  return (messages: Message[], options: TimelineOptions = {}) => {
+    const sameOptions = previousOptions?.engine === options.engine && previousOptions?.streaming === options.streaming;
+    const rows = previous && sameOptions && updateTail(previous, messages, options);
+    if (rows && layout) {
+      previous = { messages, rows };
+    } else {
+      layout = previous = { messages, rows: buildRows(messages, options) };
+    }
+    previousOptions = options;
+    return { layout, rows: previous.rows };
+  };
 }
 
 export function rowKey(row: TimelineRow): string | number {

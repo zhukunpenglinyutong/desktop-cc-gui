@@ -52,6 +52,21 @@ test("parse interval backs off with the measured commit cost, bounded", () => {
   assert.equal(nextParseInterval(32, 0), 32);
   assert.equal(nextParseInterval(32, Number.NaN), 32);
 });
+test("only measured cheap renders can skip the second queue, with immediate backoff on slowdown", () => {
+  for (const base of [32, 64]) {
+    for (const missing of [0, -1, Number.NaN]) assert.equal(nextParseInterval(base, missing, true), base);
+    assert.equal(nextParseInterval(base, 3, true), 0);
+    assert.equal(nextParseInterval(base, 3, false), base);
+    assert.equal(nextParseInterval(base, 3.1, true), base);
+    assert.equal(nextParseInterval(base, 55, true), 110);
+  }
+});
+test("a cheap long document retains a throttle and backs off when it gets expensive", () => {
+  assert.equal(nextParseInterval(128, 2, true), 64);
+  assert.equal(nextParseInterval(128, 0, true), 128);
+  assert.equal(nextParseInterval(128, 8, true), 128);
+  assert.equal(nextParseInterval(128, 2, false), 128);
+});
 test("idle arrivals publish immediately; cancel/remount preserves the pending deadline", () => {
   const c = clock(), t = new ThrottledText("", c.api);
   c.advance(200); t.update("a", 32);
