@@ -123,6 +123,7 @@ struct TurnView {
     streamed_reasoning: Option<String>,
     /// Turn id from the `turn/start` reply — the handle `turn/interrupt` needs.
     turn_id: Option<String>,
+    prediction_eligible: bool,
     /// The thread this run drives, set once `thread/start`/`thread/resume`
     /// answers. Sub-agents the turn spawns are threads of their own on the
     /// same app-server; see [`is_foreign_thread`].
@@ -518,6 +519,7 @@ fn handle_notification(
         // a notification this schema does not know.
         "turn/completed" | "turn/failed" => {
             let turn = params.get("turn");
+            view.prediction_eligible = turn.and_then(|t| t.get("status")).and_then(Value::as_str) == Some("completed");
             let failed = turn
                 .and_then(|turn| turn.get("status"))
                 .and_then(Value::as_str)
@@ -1767,7 +1769,97 @@ async fn handshake_and_turn(
     else {
         return Ok(());
     };
-    pump_turn_to_end(server, core, state, view, &started, killed).await
+    pump_turn_to_end(server, core, state, view, &started, killed).await?;
+    if core.prompt_suggestions
+        && view.prediction_eligible
+        && !state.saw_error
+        && !killed.load(Ordering::SeqCst)
+    {
+        if let Some(turn_id) = started.turn_id.as_deref() {
+            if core.complete_for_prediction(state, view.last_usage.clone()) {
+                let text = request_prediction(server, &started.thread_id, turn_id, killed).await;
+                core.dispatch_event(state, EngineEvent::PromptSuggestion(text));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 请求失败 / 旧 CLI 不支持时只结束辅助阶段，不改变已完成回合。
+async fn request_prediction(
+    server: &mut AppServer,
+    thread: &str,
+    turn: &str,
+    killed: &Arc<AtomicBool>,
+) -> Option<String> {
+    if killed.load(Ordering::SeqCst) {
+        return None;
+    }
+    let deadline = Instant::now() + super::prompt_suggestions::TIMEOUT;
+    let request = timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        server.request("thread/prediction/request", json!({"threadId": thread, "sourceTurnId": turn})),
+    ).await;
+    let Ok(Ok(key)) = request else { return None; };
+    let mut result = None;
+    let mut receive = |value: &Value| {
+        if let Some(text) = super::prompt_suggestions::codex_result(value, thread, turn) {
+            result = Some(text);
+        }
+        Handled::Ignore
+    };
+    match server.pump(
+        "prompt prediction", Expect::Reply(&key), Some(deadline), killed, None, &mut receive,
+    ).await {
+        // 0.175.0 已声明该方法但返回 -32601；只在能力缺失时回退，不对模型错误重试。
+        Err(error) if error.starts_with("rpc:-32601:") => {
+            return request_prediction_sample(server, thread, turn, killed, deadline).await;
+        }
+        Err(_) => return None,
+        Ok(_) => {}
+    }
+    if result.is_none() {
+        let mut receive = |value: &Value| {
+            if let Some(text) = super::prompt_suggestions::codex_result(value, thread, turn) {
+                result = Some(text);
+                Handled::Ended
+            } else { Handled::Ignore }
+        };
+        if server.pump("prompt prediction", Expect::Turn, Some(deadline), killed, None, &mut receive).await.is_err() {
+            return None;
+        }
+    }
+    result.flatten()
+}
+
+/// 原生采样在临时历史副本上捕获响应，Core 尚未执行任何工具就截获结果。
+/// 核对 0.175.0 的 app-server/src/thread_sample.rs：工具输出返回无文本，不触发执行。
+async fn request_prediction_sample(
+    server: &mut AppServer,
+    thread: &str,
+    turn: &str,
+    killed: &Arc<AtomicBool>,
+    deadline: Instant,
+) -> Option<String> {
+    if killed.load(Ordering::SeqCst) {
+        return None;
+    }
+    let params = json!({
+        "threadId": thread, "expectedTurnId": turn, "disableMcp": true, "interruptOnCancel": true,
+        "prompt": "Predict the short next message the user would naturally type in this conversation. Use the user's language. Output only that user message, without quotes, labels, explanations, or tool calls. Do not invent new goals. If there is no clear useful follow-up, output nothing.",
+        "stream": false,
+    });
+    let request = timeout(
+        deadline.saturating_duration_since(Instant::now()), server.request("thread/sample", params),
+    ).await;
+    let Ok(Ok(key)) = request else { return None; };
+    match server.pump(
+        "prompt sample", Expect::Reply(&key), Some(deadline), killed, None, &mut |_| Handled::Ignore,
+    ).await {
+        Ok(Some(result)) => super::prompt_suggestions::normalize(result.get("text").and_then(Value::as_str)),
+        // 包括旧 CLI 不支持、非文本输出、源回合变更或渠道错误：都不影响聊天终态。
+        _ => None,
+    }
 }
 
 /// A turn whose `turn/start` the server has acknowledged.
@@ -1823,7 +1915,7 @@ async fn handshake_and_start(
     // turn — there is no degraded fallback.
     // Codex 0.150 requires this opt-in for `thread/resume.excludeTurns`;
     // the field is stable from 0.151, which also accepts the capability.
-    let experimental = req.session_id.is_some()
+    let experimental = core.prompt_suggestions || req.session_id.is_some()
         || codex_read_only::requested(req)
         || decision.is_some()
         || req.permission.as_deref() == Some("plan");
@@ -2282,6 +2374,7 @@ pub(crate) async fn run_plan_decision(
     }
 
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: Arc::clone(&state.sink),
         registry: Arc::clone(&state.processes),
         engine_id: "codex".to_string(),
@@ -2511,6 +2604,7 @@ mod tests {
             },
         );
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: EventSink::new(emitter.clone()),
             registry: Arc::clone(&registry),
             engine_id: "codex".to_string(),
@@ -4312,4 +4406,82 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         }
         std::fs::read_to_string(path).unwrap_or_default()
     }
+    #[tokio::test]
+    async fn prompt_prediction_handles_notification_before_or_after_ack() {
+        for before in [true, false] {
+            let script = format!(r#"
+                require('readline').createInterface({{ input: process.stdin }}).once('line', line => {{
+                    const request = JSON.parse(line);
+                    const prediction = {{ method: 'thread/prediction/updated', params: {{
+                        threadId: request.params.threadId, sourceTurnId: request.params.sourceTurnId,
+                        result: {{ type: 'completed', text: 'next prompt' }}
+                    }} }};
+                    const ack = {{ id: request.id, result: {{}} }};
+                    for (const value of {order}) console.log(JSON.stringify(value));
+                }});
+            "#, order = if before { "[prediction, ack]" } else { "[ack, prediction]" });
+            let mut child = Command::new("node").arg("-e").arg(script)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+            let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+            let text = request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false))).await;
+            assert_eq!(text.as_deref(), Some("next prompt"));
+            teardown(&mut child).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_prompt_prediction_is_not_a_chat_error() {
+        let script = r#"require('readline').createInterface({ input: process.stdin }).on('line', line => {
+            const request = JSON.parse(line);
+            console.log(JSON.stringify({ id: request.id, error: { code: -32601, message: 'Method not found' } }));
+        });"#;
+        let mut child = Command::new("node").arg("-e").arg(script)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+        let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+        assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false))).await, None);
+        teardown(&mut child).await;
+    }
+
+    #[tokio::test]
+    async fn prompt_prediction_model_errors_do_not_trigger_another_model_call() {
+        let script = r#"require('readline').createInterface({ input: process.stdin }).on('line', line => {
+            const request = JSON.parse(line);
+            if (request.method === 'thread/prediction/request') {
+                console.log(JSON.stringify({ id: request.id, error: { code: -32000, message: 'model error' } }));
+            } else {
+                console.log(JSON.stringify({ id: request.id, result: { text: 'must not retry' } }));
+            }
+        });"#;
+        let mut child = Command::new("node").arg("-e").arg(script)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+        let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+        assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false))).await, None);
+        teardown(&mut child).await;
+    }
+
+    #[tokio::test]
+    async fn unimplemented_prediction_falls_back_to_native_text_sample() {
+        let script = r#"require('readline').createInterface({ input: process.stdin }).on('line', line => {
+            const request = JSON.parse(line);
+            if (request.method === 'thread/prediction/request') {
+                console.log(JSON.stringify({ id: request.id, error: { code: -32601, message: 'not implemented yet' } }));
+            } else if (request.method === 'thread/sample' && request.params.threadId === 's1'
+                && request.params.expectedTurnId === 't1' && request.params.disableMcp === true
+                && request.params.interruptOnCancel === true && request.params.stream === false) {
+                console.log(JSON.stringify({ id: request.id, result: { text: 'next prompt' } }));
+            } else {
+                console.log(JSON.stringify({ id: request.id, error: { code: -32600, message: 'bad request' } }));
+            }
+        });"#;
+        let mut child = Command::new("node").arg("-e").arg(script)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+        let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+        assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false))).await.as_deref(), Some("next prompt"));
+        teardown(&mut child).await;
+    }
+
 }

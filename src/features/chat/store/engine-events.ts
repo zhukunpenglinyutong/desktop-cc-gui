@@ -81,6 +81,8 @@ import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import type { AfterTurnEvent, InternalMessageCapture, WorkspaceMetadata } from "@ccgui/plugin-sdk";
 import { migrateSelectedBot } from "@/features/bots/selected-bot";
+import { beginPromptSuggestionTurn, bindPromptSuggestionRun, invalidatePromptSuggestionRun, observePromptSuggestion } from "../prompt-suggestions";
+
 interface RunLifecycle {
   turnId: string;
   engine: string;
@@ -177,6 +179,7 @@ export function registerPendingRunLifecycle(
   placeholderId: string,
   lifecycle: RunLifecycle,
 ): (sessionId?: string | null) => void {
+  beginPromptSuggestionTurn(sessionKey(lifecycle.engine, lifecycle.sessionId, lifecycle.workspace.path), placeholderId);
   lifecycle.acceptedFrames = [];
   lifecycle.launchSettled = false;
   runLifecycles.set(placeholderId, lifecycle);
@@ -203,6 +206,7 @@ export function bindRunLifecycle(
   runId: string,
   sessionId?: string | null,
 ): void {
+  bindPromptSuggestionRun(placeholderId, runId);
   const pending = pendingRuns.get(placeholderId);
   if (!pending) {
     // An early event already bound it (or the lifecycle is gone). Still record
@@ -275,6 +279,7 @@ export function finishRunLifecycle(
   error?: string,
   sessionId?: string | null,
 ): void {
+  if (status !== "completed") invalidatePromptSuggestionRun(runId);
   const lifecycle = runLifecycles.get(runId);
   if (!lifecycle) return;
   if (sessionId) lifecycle.sessionId = sessionId;
@@ -2168,6 +2173,14 @@ export function handleEngineEvents(
     appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
   };
   for (const event of events) {
+    // 预测是完成后的旁路信息，不重新登记运行、不触发插件回合或消息持久化。
+    if (event.kind === "prompt_suggestion") {
+      if (!interruptingRunTerminals.has(event.runId)) {
+        const key = runRouting.get(event.runId) ?? (event.sessionId ? sessionKey(event.engine, event.sessionId, "") : undefined);
+        if (key) observePromptSuggestion(key, event);
+      }
+      continue;
+    }
     const data = event.kind === "message"
       ? event.data as ToolMessageInput & { role: string }
       : undefined;
@@ -2186,6 +2199,7 @@ export function handleEngineEvents(
       continue;
     }
     if (event.kind === "turn_resumed") {
+      if (event.sessionId) beginPromptSuggestionTurn(sessionKey(event.engine, event.sessionId, ""), event.runId, true);
       reopenSettledRun(event, deps);
       continue;
     }
@@ -2256,6 +2270,8 @@ export function handleEngineEvents(
       continue;
     }
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
+    if (event.kind === "launch") beginPromptSuggestionTurn(key, event.runId);
+    observePromptSuggestion(key, event);
     if (!settled && (event.kind === "done" || event.kind === "error")) {
       settledRuns.set(event.runId, { kind: event.kind });
       if (settledRuns.size > MAX_SETTLED_RUNS) {

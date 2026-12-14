@@ -219,6 +219,9 @@ pub(crate) struct TurnState {
     /// `done` went out while a background task was still running and the CLI
     /// is kept alive: its self-started follow-up turn is still to come.
     awaiting_followup: bool,
+    /// 回复已结束但允许接收预测；使用固定截止时间，不被其它输出无限延长。
+    prompt_suggestion_deadline: Option<tokio::time::Instant>,
+    prompt_suggestion_received: bool,
 }
 impl TurnState {
     pub(crate) fn new(preassigned: Option<String>) -> Self {
@@ -238,6 +241,8 @@ impl TurnState {
             gen_ms: 0,
             pending_background_tasks: 0,
             awaiting_followup: false,
+            prompt_suggestion_deadline: None,
+            prompt_suggestion_received: false,
         }
     }
 
@@ -358,6 +363,7 @@ pub(crate) struct TurnCore {
     /// mission turns, other engines, tests — keeps the old settle behavior:
     /// stdin closes at `done` and the process exits instead of idling.
     pub(crate) followup: Option<FollowupPrefs>,
+    pub(crate) prompt_suggestions: bool,
 }
 /// 停住的计划审批随运行消亡:原生请求不再有效,记录过期并推送
 /// PlanReviewSettled,历史 UI 不得假装还能批准(PRD §8 防线 3)。
@@ -500,6 +506,22 @@ impl TurnCore {
         self.dispatch(state, event, false);
     }
 
+    pub(crate) fn complete_for_prediction(&self, state: &mut TurnState, usage: Option<Value>) -> bool {
+        let parked = self.registry.park_prediction(&self.run_id);
+        let session_id = state.native_session_id.clone();
+        self.dispatch(state, EngineEvent::Done { session_id, usage }, parked);
+        parked
+    }
+
+    fn expire_prompt_suggestion(&self, state: &mut TurnState) {
+        self.dispatch_event(state, EngineEvent::PromptSuggestion(None));
+        // 退出监视器可能一直持有 child 锁；不能 await 这把锁来终止同一个进程。
+        // 复用带 PID 守卫的本应用进程组终止路径，保持 reader 可继续收敛。
+        let registry = Arc::clone(&self.registry);
+        let run_id = self.run_id.clone();
+        tokio::task::spawn_blocking(move || registry.kill(&run_id));
+    }
+
     fn dispatch(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
         // Terminal state is monotonic, even if a CLI or its usage tail emits
         // more data before exiting: no late retry/content/warn event may
@@ -508,6 +530,9 @@ impl TurnCore {
         if (state.saw_done || state.saw_error)
             && !matches!(
                 event,
+                EngineEvent::PromptSuggestion(_) if self.prompt_suggestions && state.saw_done && !state.saw_error
+            )
+            && !matches!(event,
                 EngineEvent::SessionId(_)
                     | EngineEvent::QuestionSettled { .. }
                     | EngineEvent::PlanReviewSettled { .. }
@@ -540,7 +565,9 @@ impl TurnCore {
         }
         // Side record for the run-activity panel (pulled on demand, never
         // streamed): when the CLI last spoke and what the run is doing.
-        super::activity::observe(&self.run_id, &self.engine_id, &event);
+        if !matches!(event, EngineEvent::PromptSuggestion(_)) {
+            super::activity::observe(&self.run_id, &self.engine_id, &event);
+        }
         // The CLI's follow-up turn (after a background task) streams under a
         // run the UI already settled: tell it to reopen the run first.
         if state.awaiting_followup
@@ -560,6 +587,16 @@ impl TurnCore {
             );
         }
         match event {
+            EngineEvent::PromptSuggestion(text) => {
+                if self.prompt_suggestions && state.saw_done && !state.saw_error && !state.prompt_suggestion_received {
+                    state.prompt_suggestion_received = true;
+                    state.push(&self.sink, &self.run_id, &self.engine_id, "prompt_suggestion", serde_json::json!({ "text": text }));
+                    if self.engine_id == "claude" && !state.awaiting_followup {
+                        state.prompt_suggestion_deadline = None;
+                        self.registry.close_stdin(&self.run_id);
+                    }
+                }
+            }
             EngineEvent::Delta(text) => {
                 state.gen_begin(false);
                 state.push(
@@ -1117,7 +1154,11 @@ impl TurnCore {
                     // The turn is over: EOF the interactive stdin so the CLI
                     // exits instead of waiting for a next message forever.
                     if !keep_stdin {
-                        self.registry.close_stdin(&self.run_id);
+                        if self.prompt_suggestions && self.engine_id == "claude" && self.registry.park_prediction(&self.run_id) {
+                            state.prompt_suggestion_deadline = Some(tokio::time::Instant::now() + super::prompt_suggestions::TIMEOUT);
+                        } else {
+                            self.registry.close_stdin(&self.run_id);
+                        }
                     }
                 }
                 state.push_with_gen_ms(
@@ -1481,7 +1522,12 @@ pub(crate) async fn run_process_reader(
             .iter()
             .min_by_key(|(_, deadline)| **deadline)
             .map(|(id, deadline)| (id.clone(), *deadline));
+        let prediction_deadline = state.prompt_suggestion_deadline;
         let read = tokio::select! {
+            _ = async { tokio::time::sleep_until(prediction_deadline.unwrap()).await }, if prediction_deadline.is_some() => {
+                ctx.core.expire_prompt_suggestion(&mut state);
+                continue;
+            }
             line = read_line_capped(&mut reader, &mut line_buf) => line,
             Some(decision) = async { decisions.as_mut()?.recv().await }, if !child_exited => {
                 let verdict = if decision.allow { Ok(()) } else { Err(ToolDenial::User) };
@@ -1551,7 +1597,9 @@ pub(crate) async fn run_process_reader(
             continue;
         }
         state.saw_any_output = true;
-        super::activity::output(&ctx.core.run_id, &ctx.core.engine_id);
+        if !(ctx.core.prompt_suggestions && state.saw_done) {
+            super::activity::output(&ctx.core.run_id, &ctx.core.engine_id);
+        }
         if serde_json::from_str::<Value>(trimmed).is_err() {
             // Every engine protocol here is NDJSON: a non-JSON line is
             // off-protocol diagnostics (clap usage errors, shell wrapper
@@ -1888,6 +1936,7 @@ mod staging_tests {
         let capture = Arc::new(Capture(Mutex::new(Vec::new())));
         let sink = event_sink::EventSink::new(capture.clone());
         let core = TurnCore {
+            prompt_suggestions: false,
             sink,
             registry: Arc::new(ProcessRegistry::default()),
             engine_id: "claude".into(),
@@ -1946,6 +1995,7 @@ mod staging_tests {
             child.wait().await.unwrap();
             let ctx = RunContext {
                 core: TurnCore {
+                    prompt_suggestions: false,
                     sink: event_sink::EventSink::new(Arc::new(Noop)),
                     registry: Arc::new(ProcessRegistry::default()),
                     engine_id: "grok".into(),
@@ -2015,6 +2065,7 @@ mod staging_tests {
         registry.insert_alias("session-abort".into(), entry);
         let ctx = RunContext {
             core: TurnCore {
+                prompt_suggestions: false,
                 sink: event_sink::EventSink::new(Arc::new(Noop)),
                 registry: Arc::clone(&registry),
                 engine_id: "grok".into(),
@@ -2115,9 +2166,54 @@ mod terminal_event_tests {
     }
 
     #[tokio::test]
+    async fn prediction_timeout_stops_its_child_even_while_exit_watcher_holds_lock() {
+        let mut command = Command::new("node");
+        command.args(["-e", "setInterval(() => {}, 1000)"]).kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let child = command.spawn().expect("spawn prediction test child");
+        let pid = child.id().unwrap();
+        let child = Arc::new(TokioMutex::new(child));
+        let registry = Arc::new(ProcessRegistry::default());
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        registry.insert("prediction-timeout".into(), super::super::registry::ChildEntry {
+            child: Some(Arc::clone(&child)), pid, run_id: "prediction-timeout".into(),
+            killed: Arc::clone(&killed), reader_abort: Arc::new(std::sync::OnceLock::new()),
+            stdin: None, questions: Arc::new(Mutex::new(HashMap::new())),
+            plans: Arc::new(Mutex::new(HashMap::new())),
+        });
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            prompt_suggestions: true, registry: Arc::clone(&registry),
+            sink: event_sink::EventSink::new(collector.clone()), engine_id: "claude".into(),
+            run_id: "prediction-timeout".into(), db: None, followup: None,
+        };
+        let mut state = TurnState::new(None);
+        core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+        assert!(state.prompt_suggestion_deadline.is_some());
+        assert_eq!(registry.active_run_count(), 0);
+        let mut watcher_guard = child.lock().await;
+        core.expire_prompt_suggestion(&mut state);
+        tokio::time::timeout(std::time::Duration::from_secs(3), watcher_guard.wait()).await
+            .expect("prediction expiry must not wait for the watcher's child lock")
+            .expect("reap prediction test child");
+        drop(watcher_guard);
+        assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(state.saw_done && state.prompt_suggestion_received);
+        assert!(state.prompt_suggestion_deadline.is_none());
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        assert_eq!(events.iter().map(|event| event["kind"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["done", "prompt_suggestion"]);
+        assert!(events[1]["data"]["text"].is_null());
+        registry.remove_run_if_pid(&core.run_id, pid);
+    }
+
+    #[tokio::test]
     async fn settled_cards_are_emitted_after_a_terminal_error() {
         let collector = Arc::new(Collector::default());
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: event_sink::EventSink::new(collector.clone()),
             registry: Arc::new(ProcessRegistry::default()),
             engine_id: "claude".into(),
@@ -2156,6 +2252,7 @@ mod terminal_event_tests {
             for fail in [false, true] {
                 let collector = Arc::new(Collector::default());
                 let core = TurnCore {
+                    prompt_suggestions: false,
                     sink: event_sink::EventSink::with_name(
                         collector.clone(),
                         event_sink::PLUGIN_AGENT_EVENT_NAME,
@@ -2194,6 +2291,7 @@ mod terminal_event_tests {
     async fn usage_reports_carry_the_measured_generation_window() {
         let collector = Arc::new(Collector::default());
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: event_sink::EventSink::new(collector.clone()),
             registry: Arc::new(ProcessRegistry::default()),
             engine_id: "pi".into(),
@@ -2252,6 +2350,7 @@ mod terminal_event_tests {
     async fn live_tool_result_images_leave_as_store_references() {
         let collector = Arc::new(Collector::default());
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: event_sink::EventSink::new(collector.clone()),
             registry: Arc::new(ProcessRegistry::default()),
             engine_id: "claude".into(),
@@ -2294,6 +2393,7 @@ mod terminal_event_tests {
         for fail in [false, true] {
             let collector = Arc::new(Collector::default());
             let core = TurnCore {
+                prompt_suggestions: false,
                 sink: event_sink::EventSink::new(collector.clone()),
                 registry: Arc::new(ProcessRegistry::default()),
                 engine_id: "codex".into(),
@@ -2392,6 +2492,7 @@ mod terminal_event_tests {
             );
             let context = RunContext {
                 core: TurnCore {
+                    prompt_suggestions: false,
                     sink: sink.clone(),
                     registry: registry.clone(),
                     engine_id: "pi".into(),
@@ -2489,6 +2590,7 @@ mod plan_dispatch_tests {
         }
         let collector = Arc::new(Collector::default());
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: event_sink::EventSink::new(collector.clone()),
             registry: Arc::new(ProcessRegistry::default()),
             engine_id: "dsh".into(),

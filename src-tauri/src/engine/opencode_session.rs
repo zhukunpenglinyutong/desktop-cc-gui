@@ -1510,6 +1510,7 @@ mod tests {
         let emitter = Arc::new(CollectingEmitter(StdMutex::new(Vec::new())));
         let registry = Arc::new(ProcessRegistry::default());
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: EventSink::new(emitter.clone()),
             registry: Arc::clone(&registry),
             engine_id: "opencode".to_string(),
@@ -1786,6 +1787,7 @@ mod tests {
             fn emit_json(&self, _: &str, _: &str) {}
         }
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: EventSink::new(Arc::new(Sink)),
             registry: Arc::default(),
             engine_id: "opencode".into(),

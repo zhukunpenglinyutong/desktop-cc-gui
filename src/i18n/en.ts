@@ -155,6 +155,7 @@ export const en: Messages = {
     sessionLayoutGrouped: "Group by engine",
     removeWorkspace: "Remove workspace",
     newGroup: "New group",
+    promptSuggestionHint: "Tab to accept the next prompt suggestion; Esc to dismiss",
     inputPlaceholder: "Type a message. Enter to send, Shift+Enter for newline, or @ to reference, # for agents",
     inputPlaceholderCmdEnter: "Type a message. Cmd+Enter to send, or @ to reference, # for agents",
     inputPlaceholderCmdEnterCtrl: "Type a message. Ctrl+Enter to send, or @ to reference, # for agents",
@@ -1005,6 +1006,8 @@ export const en: Messages = {
     fileTreeHideIgnored: "Hide Git-ignored files in the file tree",
     fileTreeHideIgnoredDesc:
       "Hide files and folders ignored by .gitignore (including .git); when off they are shown faded",
+    promptSuggestions: "Next prompt suggestions",
+    promptSuggestionsDesc: "Predict the next prompt after Claude / Codex finishes. Tab inserts; Esc dismisses. Requires a supported CLI and provider and may use model quota. Off by default.",
     promptHistory: "History completion",
     promptHistoryDesc:
       "Tab accepts a history suggestion while typing; ↑↓ recall history when the input is empty",

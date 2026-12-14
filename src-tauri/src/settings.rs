@@ -206,6 +206,9 @@ pub struct AppSettings {
     /// docks fill their pane (only the 16px gutter stays).
     #[serde(default)]
     pub chat_wide_layout: Option<bool>,
+    /// 原生下一句预测，缺省关闭；仅用于用户主动发送的聊天回合。
+    #[serde(default)]
+    pub prompt_suggestions: Option<bool>,
     /// File tree entries Git ignores (设置 → 通用 → 行为): None/Some(false) =
     /// listed, drawn faded; Some(true) = hidden from the tree.
     #[serde(default)]
@@ -457,6 +460,7 @@ impl Default for AppSettings {
             notify_on_error: None,
             notify_when_unfocused_only: None,
             chat_wide_layout: None,
+            prompt_suggestions: None,
             file_tree_hide_ignored: None,
             beta_features: HashMap::new(),
             mcp_launch_modes: HashMap::new(),
@@ -1164,6 +1168,15 @@ pub(crate) fn announce_settings(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_suggestions_default_off_and_round_trip() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.prompt_suggestions, None);
+        let settings: AppSettings = serde_json::from_str(r#"{"promptSuggestions":true}"#).unwrap();
+        assert_eq!(settings.prompt_suggestions, Some(true));
+        assert_eq!(serde_json::to_value(settings).unwrap()["promptSuggestions"], true);
+    }
 
     fn write_scratch() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ccgui-atomic-{}", uuid::Uuid::new_v4()));

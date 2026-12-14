@@ -1,3 +1,4 @@
+import { dismissPromptSuggestion, usePromptSuggestion } from "../prompt-suggestions";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -192,10 +193,14 @@ function FooterComposer({
       : undefined;
   // 占位提示用输入框口吻的那句「再在这里输入」；其余情形沿用发送键的原因。
   const blockedPlaceholder = !active ? t("chat.inputBlockedNoSession") : blockedReason;
+  const suggestionKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  const suggestion = usePromptSuggestion(suggestionKey);
   return (
     <Composer
       className={centerColumnClass(wide)}
       value={draft}
+      promptSuggestion={!blockedReason && images.length === 0 ? suggestion : null}
+      onDismissPromptSuggestion={() => dismissPromptSuggestion(suggestionKey)}
       onValueChange={onDraftChange}
       onSubmit={onSubmit}
       sendShortcut={sendShortcut === "cmdEnter" ? "cmdEnter" : "enter"}

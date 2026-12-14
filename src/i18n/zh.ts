@@ -151,6 +151,7 @@ export const zh = {
     sessionLayoutGrouped: "按引擎分组",
     removeWorkspace: "移除工作区",
     newGroup: "新建分组",
+    promptSuggestionHint: "Tab 接受下一句建议，Esc 忽略",
     inputPlaceholder: "输入消息，Enter 发送，Shift+Enter 换行，或 @引用、#智能体",
     inputPlaceholderCmdEnter: "输入消息，Cmd+Enter 发送，或 @引用、#智能体",
     inputPlaceholderCmdEnterCtrl: "输入消息，Ctrl+Enter 发送，或 @引用、#智能体",
@@ -970,6 +971,8 @@ export const zh = {
     fileTreeHideIgnored: "文件树隐藏 Git 忽略的文件",
     fileTreeHideIgnoredDesc:
       "隐藏被 .gitignore 忽略的文件和文件夹（含 .git）；关闭时以浅色显示",
+    promptSuggestions: "下一句预测",
+    promptSuggestionsDesc: "Claude / Codex 回复完成后预测下一句；Tab 填入，Esc 忽略。需要受支持的 CLI 与渠道，可能消耗模型额度。默认关闭。",
     promptHistory: "历史输入补全",
     promptHistoryDesc:
       "输入时按 Tab 接受历史补全建议；输入框为空时按 ↑↓ 翻阅历史",

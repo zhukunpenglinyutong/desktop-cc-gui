@@ -51,6 +51,10 @@ import {
   uiFontStack,
 } from "./font";
 import { GeneralSection } from "./GeneralSection";
+import {
+  beginPromptSuggestionTurn, getPromptSuggestion, observePromptSuggestion,
+  resetPromptSuggestions, setPromptSuggestionsEnabled,
+} from "@/features/chat/prompt-suggestions";
 import { useChatStore } from "@/features/chat/store";
 import { terminalFontFamily } from "@/features/terminal/appearance";
 import { changeZoom, onZoomChange, readZoomPct, ZOOM_KEY } from "@/lib/zoom";
@@ -351,6 +355,7 @@ describe("General section rows", () => {
 
   beforeEach(async () => {
     platform.isWeb = false;
+    resetPromptSuggestions();
     localStorage.clear();
     registeredFaces.clear();
     document.documentElement.style.removeProperty("--font-inter");
@@ -365,6 +370,70 @@ describe("General section rows", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+  });
+
+  function predictionSwitch(): HTMLInputElement {
+    return row("promptSuggestions").querySelector("input")!;
+  }
+
+  function seedSuggestion() {
+    setPromptSuggestionsEnabled(true);
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    const base = { runId: "run-1", engine: "claude", sessionId: "s1", seq: 1, data: { text: "继续测试" } };
+    observePromptSuggestion("claude/s1", { ...base, kind: "done" });
+    observePromptSuggestion("claude/s1", { ...base, kind: "prompt_suggestion" });
+  }
+
+  it("旧设置的下一句开关默认关闭，成功保存后开启预测", async () => {
+    expect(predictionSwitch().checked).toBe(false);
+    await press(predictionSwitch());
+    expect(updateAppSettings).toHaveBeenLastCalledWith(expect.objectContaining({ promptSuggestions: true }));
+    expect(predictionSwitch().checked).toBe(true);
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    const base = { runId: "run-1", engine: "claude", sessionId: "s1", seq: 1, data: { text: "继续测试" } };
+    observePromptSuggestion("claude/s1", { ...base, kind: "done" });
+    observePromptSuggestion("claude/s1", { ...base, kind: "prompt_suggestion" });
+    expect(getPromptSuggestion("claude/s1")).toBe("继续测试");
+  });
+
+  it("下一句开关保存失败时恢复原值，并显示错误", async () => {
+    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    await press(predictionSwitch());
+    expect(predictionSwitch().checked).toBe(false);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("write failed");
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", { runId: "run-1", engine: "claude", sessionId: "s1", seq: 1, kind: "done", data: {} });
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+
+  it("关闭预测只有保存成功后才清除已有建议，保存期间阻断重复点击", async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    await mount({ promptSuggestions: true });
+    seedSuggestion();
+    let resolveSave!: (value: null) => void;
+    updateAppSettings.mockImplementationOnce(() => new Promise<null>((resolve) => { resolveSave = resolve; }));
+    await press(predictionSwitch());
+    expect(predictionSwitch().disabled).toBe(true);
+    expect(getPromptSuggestion("claude/s1")).toBe("继续测试");
+    await press(predictionSwitch());
+    expect(updateAppSettings).toHaveBeenCalledOnce();
+    await act(async () => resolveSave(null));
+    expect(predictionSwitch().disabled).toBe(false);
+    expect(predictionSwitch().checked).toBe(false);
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+
+  it("关闭预测保存失败时保留建议并恢复开关", async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    await mount({ promptSuggestions: true });
+    seedSuggestion();
+    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    await press(predictionSwitch());
+    expect(predictionSwitch().checked).toBe(true);
+    expect(predictionSwitch().disabled).toBe(false);
+    expect(getPromptSuggestion("claude/s1")).toBe("继续测试");
   });
 
   it("independent px sizes and weight persist and restore before paint", async () => {

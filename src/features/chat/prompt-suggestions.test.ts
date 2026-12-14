@@ -1,0 +1,108 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import type { EngineEventPayload } from "@/lib/events";
+import {
+  beginPromptSuggestionTurn, bindPromptSuggestionRun, dismissPromptSuggestion,
+  getPromptSuggestion, observePromptSuggestion, resetPromptSuggestions,
+  setPromptSuggestionsEnabled,
+} from "./prompt-suggestions";
+
+function event(kind: string, runId = "run-1", text: unknown = "继续修复并运行测试😀"): EngineEventPayload {
+  return { kind: kind as EngineEventPayload["kind"], runId, engine: "claude", sessionId: "s1", seq: 1, data: { text } };
+}
+
+describe("原生下一句建议", () => {
+  beforeEach(() => { resetPromptSuggestions(); setPromptSuggestionsEnabled(true); });
+
+  it("完成后接受晚到的建议，不需要重开回合", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("claude/s1")).toBe("继续修复并运行测试😀");
+  });
+  it("完成前的建议不展示，完成后才展示", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+    observePromptSuggestion("claude/s1", event("done"));
+    expect(getPromptSuggestion("claude/s1")).not.toBeNull();
+  });
+  it("新发送立即清除旧建议，并拒绝旧回合晚到的结果", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("done"));
+    beginPromptSuggestionTurn("claude/s1", "pending-2");
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+    bindPromptSuggestionRun("pending-2", "run-2");
+    observePromptSuggestion("claude/s1", event("done", "run-2"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion", "run-2", "检查结果"));
+    expect(getPromptSuggestion("claude/s1")).toBe("检查结果");
+  });
+  it("同一回合的 launch 不重置用户编辑时忽略的建议", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    dismissPromptSuggestion("claude/s1");
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+  it("绑定相同 run id 是幂等操作，不陷入 Map 迭代循环", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    bindPromptSuggestionRun("run-1", "run-1");
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("claude/s1")).not.toBeNull();
+  });
+  it("后台任务显式重开同一 run 时才重置已忽略状态", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    dismissPromptSuggestion("claude/s1");
+    beginPromptSuggestionTurn("claude/s1", "run-1", true);
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("claude/s1")).not.toBeNull();
+  });
+  it("首次发送从临时会话迁移到原生会话", () => {
+    beginPromptSuggestionTurn("new:claude:/workspace", "pending");
+    bindPromptSuggestionRun("pending", "run-1");
+    observePromptSuggestion("claude/s1", event("session"));
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("claude/s1")).not.toBeNull();
+    expect(getPromptSuggestion("new:claude:/workspace")).toBeNull();
+  });
+  it("会话与引擎之间不会串建议", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("claude/s2")).toBeNull();
+    expect(getPromptSuggestion("codex/s1")).toBeNull();
+  });
+  it("用户忽略后，重复消息不重新显示", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("done"));
+    dismissPromptSuggestion("claude/s1");
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+  it("失败回合不显示建议，晚到完成不能复活它", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("error"));
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+  it("关闭设置立即清除建议，重新开启不恢复旧建议", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    setPromptSuggestionsEnabled(false);
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+    setPromptSuggestionsEnabled(true);
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+  it.each([null, 1, "", "   ", "x".repeat(1001), "bad\u0000text"])("拒绝非法建议 %s", (text) => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion", "run-1", text));
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+});

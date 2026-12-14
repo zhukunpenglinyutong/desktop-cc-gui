@@ -46,6 +46,7 @@ pub mod plan_review;
 pub mod qoder;
 mod qoder_session;
 mod reader;
+mod prompt_suggestions;
 mod registry;
 pub mod resolve;
 mod shell_env;
@@ -1389,6 +1390,13 @@ async fn send_reserved(
                 .env("CCGUI_SERVED_MODEL_FILE", path.as_os_str());
         }
     }
+    let prompt_suggestions = wsl_tp.is_none()
+        && prompt_suggestions::enabled_for(&engine, &launch.req, Arc::ptr_eq(&sink, &state.sink));
+    if prompt_suggestions && engine == "claude" {
+        if let Some(payload) = launch.built.stdin_payload.take() {
+            launch.built.stdin_payload = Some(prompt_suggestions::claude_payload(&payload));
+        }
+    }
     // Host-stream engines drive their own transport: no child process — the
     // registry entry only routes interrupts to the transport task. Their
     // drivers spawn locally, so a remote workspace either keeps the CLI
@@ -1639,6 +1647,7 @@ async fn send_reserved(
     crate::mcp::register_run(&run_id, &launch.req.workspace.to_string_lossy());
     let ctx = RunContext {
         core: TurnCore {
+            prompt_suggestions,
             sink: Arc::clone(&sink),
             registry: Arc::clone(&state.processes),
             engine_id: engine.clone(),
@@ -1722,7 +1731,9 @@ async fn send_host_stream(
         state.processes.insert_alias(session_id.to_string(), entry);
     }
 
+    let prompt_suggestions = prompt_suggestions::enabled_for(&engine, &launch.req, Arc::ptr_eq(&sink, &state.sink));
     let core = TurnCore {
+        prompt_suggestions,
         sink,
         registry: Arc::clone(&state.processes),
         engine_id: engine.clone(),
@@ -3294,6 +3305,48 @@ mod retry_lifecycle_tests {
         }
     }
 
+    #[tokio::test]
+    async fn prompt_suggestion_arrives_after_done_without_reopening_the_turn() {
+        let emitter = Arc::new(CollectingEmitter::default());
+        let core = TurnCore {
+            prompt_suggestions: true,
+            sink: event_sink::EventSink::new(emitter.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".into(), run_id: "prediction-run".into(), db: None, followup: None,
+        };
+        let mut state = TurnState::new(Some("s1".into()));
+        core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+        assert!(state.saw_done);
+        core.dispatch_event(&mut state, EngineEvent::PromptSuggestion(Some("继续检查😀".into())));
+        core.dispatch_event(&mut state, EngineEvent::Delta("must not reopen".into()));
+        core.sink.flush();
+        let events = emitter.0.lock().unwrap();
+        let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["done", "prompt_suggestion"]);
+        assert_eq!(events[1]["data"]["text"], "继续检查😀");
+        assert!(state.saw_done);
+    }
+
+    #[tokio::test]
+    async fn prompt_suggestion_is_ignored_when_disabled_or_after_error() {
+        for (enabled, failed) in [(false, false), (true, true)] {
+            let emitter = Arc::new(CollectingEmitter::default());
+            let core = TurnCore {
+                prompt_suggestions: enabled,
+                sink: event_sink::EventSink::new(emitter.clone()),
+                registry: Arc::new(ProcessRegistry::default()),
+                engine_id: "claude".into(), run_id: "prediction-run".into(), db: None, followup: None,
+            };
+            let mut state = TurnState::new(Some("s1".into()));
+            let terminal = if failed { EngineEvent::Error("failed".into()) }
+                else { EngineEvent::Done { session_id: None, usage: None } };
+            core.dispatch_event(&mut state, terminal);
+            core.dispatch_event(&mut state, EngineEvent::PromptSuggestion(Some("ignore".into())));
+            core.sink.flush();
+            assert_eq!(emitter.0.lock().unwrap().len(), 1);
+        }
+    }
+
     fn test_followup_prefs() -> registry::FollowupPrefs {
         registry::FollowupPrefs {
             model: None,
@@ -3314,6 +3367,7 @@ mod retry_lifecycle_tests {
         let emitter = Arc::new(CollectingEmitter::default());
         let registry = Arc::new(ProcessRegistry::default());
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: event_sink::EventSink::new(emitter.clone()),
             registry: Arc::clone(&registry),
             engine_id: "claude".to_string(),
@@ -3357,6 +3411,7 @@ mod retry_lifecycle_tests {
     async fn terminal_error_cannot_be_followed_by_live_retry_events() {
         let emitter = Arc::new(CollectingEmitter::default());
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: event_sink::EventSink::new(emitter.clone()),
             registry: Arc::new(ProcessRegistry::default()),
             engine_id: "omp".to_string(),
@@ -3420,6 +3475,7 @@ mod retry_lifecycle_tests {
         let emitter = Arc::new(CollectingEmitter::default());
         let ctx = RunContext {
             core: TurnCore {
+                prompt_suggestions: false,
                 sink: event_sink::EventSink::new(emitter.clone()),
                 registry: Arc::new(ProcessRegistry::default()),
                 engine_id: engine_id.to_string(),
@@ -3472,6 +3528,7 @@ mod retry_lifecycle_tests {
         let emitter = Arc::new(CollectingEmitter::default());
         let ctx = RunContext {
             core: TurnCore {
+                prompt_suggestions: false,
                 sink: event_sink::EventSink::new(emitter.clone()),
                 registry: Arc::new(ProcessRegistry::default()),
                 engine_id: "codex".to_string(),
@@ -3986,6 +4043,7 @@ mod retry_lifecycle_tests {
         }
         let ctx = RunContext {
             core: TurnCore {
+                prompt_suggestions: false,
                 sink: event_sink::EventSink::new(emitter.clone()),
                 registry: Arc::clone(&registry),
                 engine_id: "omp".to_string(),

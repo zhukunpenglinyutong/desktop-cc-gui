@@ -524,6 +524,11 @@ impl Engine for ClaudeEngine {
                     }
                 }
             }
+            "prompt_suggestion" => {
+                out.push(EngineEvent::PromptSuggestion(super::prompt_suggestions::normalize(
+                    value.get("suggestion").and_then(Value::as_str),
+                )));
+            }
             "result" => {
                 let stopped_task_result = self
                     .stopped_task_result_pending

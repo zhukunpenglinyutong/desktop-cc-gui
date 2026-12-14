@@ -1,3 +1,4 @@
+import { setPromptSuggestionsEnabled } from "../prompt-suggestions";
 import { normalizeOmpServiceTier } from "@/lib/omp-service-tier";
 import {
   AGENT_STATUS_ROLE,
@@ -990,6 +991,7 @@ export function createSessionActions(
           thinkingAutoCollapse: settings.thinkingAutoCollapse ?? true,
           wideLayout: settings.chatWideLayout ?? false,
         });
+        setPromptSuggestionsEnabled(settings.promptSuggestions === true);
       }
       await Promise.resolve(ipc.getCliConfig?.())
         .then((config) => {

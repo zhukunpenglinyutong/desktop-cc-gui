@@ -1,3 +1,4 @@
+import { setPromptSuggestionsEnabled } from "@/features/chat/prompt-suggestions";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
@@ -84,6 +85,7 @@ function fontPreferencesOf(settings: AppSettings): FontPreferences {
 function useGeneralSettingsState() {
   const { t, i18n } = useTranslation();
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [promptSuggestionsBusy, setPromptSuggestionsBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Raw digits while editing the thread limit; null = show the saved value.
   const [limitText, setLimitText] = useState<string | null>(null);
@@ -121,6 +123,7 @@ function useGeneralSettingsState() {
       const latest = await ipc.getAppSettings();
       const next = { ...latest, ...patch };
       await ipc.updateAppSettings(next);
+      setPromptSuggestionsEnabled(next.promptSuggestions === true);
       setSettings(next);
       setError(null);
       return true;
@@ -218,6 +221,15 @@ function useGeneralSettingsState() {
     setSettings({ ...settings, chatWideLayout: wide });
     useChatStore.getState().setWideLayout(wide);
     void save({ chatWideLayout: wide });
+  };
+  const onPromptSuggestionsChange = async (value: boolean) => {
+    if (!settings || promptSuggestionsBusy) return;
+    const previous = settings.promptSuggestions;
+    setPromptSuggestionsBusy(true);
+    setSettings({ ...settings, promptSuggestions: value });
+    const saved = await save({ promptSuggestions: value });
+    if (!saved) setSettings((current) => current ? { ...current, promptSuggestions: previous } : current);
+    setPromptSuggestionsBusy(false);
   };
   const onNotificationPrefChange = (patch: Partial<AppSettings>) => {
     if (!settings) return;
@@ -319,6 +331,8 @@ function useGeneralSettingsState() {
     onFontModeChange,
     onFontFilePick,
     onNotificationPrefChange,
+    onPromptSuggestionsChange,
+    promptSuggestionsBusy,
   };
 }
 
@@ -802,11 +816,15 @@ function BehaviorCard({
   onSendShortcutChange,
   onThinkingAutoCollapseChange,
   onNotificationPrefChange,
+  onPromptSuggestionsChange,
+  promptSuggestionsBusy,
 }: {
   settings: AppSettings;
   onSendShortcutChange: (key: Key | null) => void;
   onThinkingAutoCollapseChange: (autoCollapse: boolean) => void;
   onNotificationPrefChange: (patch: Partial<AppSettings>) => void;
+  onPromptSuggestionsChange: (value: boolean) => Promise<void>;
+  promptSuggestionsBusy: boolean;
 }) {
   const { t } = useTranslation();
   return (
@@ -933,6 +951,10 @@ function BehaviorCard({
             </SettingsRow>
           </>
         )}
+        <SettingsRow anchor="promptSuggestions" label={t("settings.promptSuggestions")} description={t("settings.promptSuggestionsDesc")}>
+          <Switch size="sm" aria-label={t("settings.promptSuggestions")} isSelected={settings.promptSuggestions === true}
+            isDisabled={promptSuggestionsBusy} onChange={(value) => void onPromptSuggestionsChange(value)} />
+        </SettingsRow>
         <PromptHistoryToggleRow />
         <FileTreeHideIgnoredRow />
       </SettingsCard>
@@ -964,6 +986,8 @@ export function GeneralSection() {
     onFontModeChange,
     onFontFilePick,
     onNotificationPrefChange,
+    onPromptSuggestionsChange,
+    promptSuggestionsBusy,
   } = useGeneralSettingsState();
   return (
     <div className="flex w-full flex-col gap-6">
@@ -1000,6 +1024,8 @@ export function GeneralSection() {
           onSendShortcutChange={onSendShortcutChange}
           onThinkingAutoCollapseChange={onThinkingAutoCollapseChange}
           onNotificationPrefChange={onNotificationPrefChange}
+          onPromptSuggestionsChange={onPromptSuggestionsChange}
+          promptSuggestionsBusy={promptSuggestionsBusy}
         />
       )}
       {settings && <PromptHistoryManager />}
