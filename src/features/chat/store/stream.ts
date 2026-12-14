@@ -30,12 +30,27 @@ export interface SessionState {
   loading: boolean;
   /** Ownership of an explicit history reload; live updates retain it until completion. */
   historyReloadId?: number;
+  /** First-page/pagination read still owned by this particular cached entry. */
+  historyReadId?: number;
+  /** Reload history on reopen. Pending controls and unsent input can outlive it. */
+  historyEvicted?: boolean;
   streaming: boolean;
   /** Epoch ms when the current streaming turn began; drives the tail
    * indicator's elapsed timer so it survives the indicator's unmount/remount
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */
   turnStartedAt: number | null;
   activeModel?: string | null;
+  /** The model id this app last SENT for the session — the request side.
+   *  `activeModel` also takes what the engine reported RUNNING, and a gateway
+   *  may rename that id (e.g. a `-code` SKU suffix); the launch model is
+   *  resolved from this record so a served name never becomes a request
+   *  (see resolveLaunchModel, #1554). */
+  requestedModel?: string | null;
+  /** The model id the ENGINE last reported RUNNING. That is response-side
+   *  evidence — a gateway may rename it — so the launch resolver refuses to
+   *  start a turn with it even when it is the only name a session has left
+   *  (see resolveLaunchModel, #1554). */
+  reportedModel?: string | null;
   activeEffort?: string | null;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
@@ -87,6 +102,8 @@ export const EMPTY_SESSION: SessionState = {
   streaming: false,
   turnStartedAt: null,
   activeModel: null,
+  requestedModel: null,
+  reportedModel: null,
   activeEffort: null,
   activeProvider: null,
   responseCheck: null,
@@ -107,9 +124,8 @@ export const EMPTY_SESSION: SessionState = {
  *  3. the model this session's history was written with,
  *  4. the engine default (new chats, sessions with no history yet).
  *
- * Per session on purpose: two omp sessions may run different models, so the
- * picker and send must read the session's choice. Event-stamped rows instead
- * prefer activeModel: the concrete model this turn ran, not its selector.
+ * Used for event-stamped rows and the SDK's session report. The composer
+ * and launch paths share resolveLaunchModel so a served id stays display-only.
  */
 export function resolveSessionModel(
   tab: { engine: string; model?: string } | null | undefined,
@@ -126,6 +142,31 @@ export function resolveSessionModel(
       if (model) return model;
     }
   }
+  return engineDefault;
+}
+
+/** The model id a send launches with: the tab's explicit pick, else the id
+ *  this session actually sent last time, else the engine default.
+ *
+ *  Deliberately not `resolveSessionModel`: that chain falls back to what the
+ *  engine REPORTED running and to the model a history row was stamped with,
+ *  and both are response-side evidence. A gateway that renames the model
+ *  (the `-code` suffix in #1554) would otherwise be fed back as the next
+ *  `--model`, so every turn after the rename asks the relay for an id its
+ *  model list does not have, and the CLI retries until the turn fails.
+ *  Continuing a conversation still keeps that conversation's model — from
+ *  the request-side record, which is spelled the way the picker spells it. */
+export function resolveLaunchModel(
+  tab: { engine: string; model?: string } | null | undefined,
+  session: Pick<SessionState, "requestedModel"> | undefined,
+  engineDefault?: string,
+): string | undefined {
+  if (!tab) return engineDefault;
+  if (tab.model) return tab.model;
+  if (session?.requestedModel) return session.requestedModel;
+  // A historical row and `activeModel` are display-side evidence. They may
+  // contain a gateway's renamed served id, and after a restart there is no
+  // runtime marker left to distinguish it from a request selector.
   return engineDefault;
 }
 
@@ -177,6 +218,10 @@ export type SetFn<T extends BySessionSlice> = (fn: (s: T) => Partial<T>) => void
  * the run settles (done/error) or is interrupted — the map must not grow
  * monotonically over the app's lifetime. */
 export const runRouting = new Map<string, string>();
+
+/** Bounded by engine-events. If a closed transcript is evicted, its run
+ * can still be explicitly resumed without retaining that transcript. */
+export const settledRuns = new Map<string, { kind: "done" | "error"; evictedKey?: string }>();
 
 export function rememberSettledRun(session: SessionState | undefined, runId: string): string[] {
   return [...(session?.settledRunIds ?? []).filter((id) => id !== runId), runId].slice(-32);
@@ -363,24 +408,6 @@ export function migratePendingStream(fromKey: string, toKey: string) {
   );
 }
 
-/** Append a live tool-call row. Buffered stream chunks are folded in first
- * so an interleaved "thinking → text → tool → text" turn keeps chronological
- * order, and the rows they grew settle — the next delta starts a fresh row
- * below the tool call. */
-export function appendToolMessage<T extends BySessionSlice>(
-  set: SetFn<T>,
-  key: string,
-  text: string,
-  model: string | null,
-  path: string | null = null,
-  todos: TodosPayload | null = null,
-  args?: unknown,
-  patch = false,
-  result?: unknown,
-) {
-  appendToolMessages(set, key, [{ text, path, todos, args, patch, result }], model);
-}
-
 export interface ToolMessageInput {
   text: string;
   path?: string | null;
@@ -394,7 +421,7 @@ export interface ToolMessageInput {
   toolCallId?: string | null;
 }
 
-function sameToolValue(left: unknown, right: unknown): boolean {
+export function sameToolValue(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   const pending: Array<[unknown, unknown]> = [[left, right]];
   const seen = new WeakMap<object, object>();
@@ -425,6 +452,8 @@ function sameToolValue(left: unknown, right: unknown): boolean {
   return true;
 }
 
+/** Flush and settle preceding stream chunks first, so even a single tool
+ * between two deltas keeps its own chronological position. */
 export function appendToolMessages<T extends BySessionSlice>(
   set: SetFn<T>,
   key: string,
@@ -438,32 +467,55 @@ export function appendToolMessages<T extends BySessionSlice>(
     let messages = pending
       ? applyStreamParts(prev.messages, pending.parts, pending.model ?? model)
       : prev.messages;
-    messages = settleLiveRows(messages);
+    const writable = () => {
+      if (messages === prev.messages) messages = messages.slice();
+    };
+    const hasResults = tools.some((tool) => tool.patch && tool.result !== undefined);
     const emptyTools = new Map<string, { indices: number[]; cursor: number }>();
     const indicesBySeq = new Map<number, number[]>();
+    let lastSeq = -Infinity;
     const toolIndices: number[] = [];
     const resultTargets = new Map<string, { scanned: number; index: number }>();
     /** tool call id -> row index. An engine that reports ids lets a result
      *  patch land on its own call; the name+watermark scan below is the
      *  fallback for engines that do not. */
     const callRows = new Map<string, number>();
-    const indexMessage = (message: Message, index: number) => {
-      const indices = indicesBySeq.get(message.seq);
+    for (const tool of tools) {
+      if (tool.patch && tool.toolCallId) callRows.set(tool.toolCallId, -1);
+      if (tool.patch && tool.result === undefined) emptyTools.set(tool.text, { indices: [], cursor: 0 });
+    }
+    const hasPatches = hasResults || emptyTools.size > 0;
+    const indexSeq = (seq: number, index: number) => {
+      const indices = indicesBySeq.get(seq);
       if (indices) indices.push(index);
-      else indicesBySeq.set(message.seq, [index]);
-      if (message.role !== "tool") return;
-      toolIndices.push(index);
-      if (message.toolCallId) callRows.set(message.toolCallId, index);
-      if (message.args == null) {
-        const queue = emptyTools.get(message.text);
-        if (queue) queue.indices.push(index);
-        else emptyTools.set(message.text, { indices: [index], cursor: 0 });
+      else indicesBySeq.set(seq, [index]);
+    };
+    const indexMessage = (message: Message, index: number) => {
+      // Strictly increasing seqs make the target unique. Only pay for a
+      // full seq index if we must support legacy patches across equal seqs.
+      const seq = message.seq;
+      if (indicesBySeq.size || !(seq > lastSeq)) {
+        if (!indicesBySeq.size) {
+          for (let i = 0; i < index; i++) indexSeq(messages[i].seq, i);
+        }
+        indexSeq(seq, index);
       }
+      lastSeq = seq;
+      if (message.role !== "tool") return;
+      if (hasResults) toolIndices.push(index);
+      if (message.toolCallId && callRows.has(message.toolCallId)) callRows.set(message.toolCallId, index);
+      if (message.args == null) emptyTools.get(message.text)?.indices.push(index);
     };
-    messages.forEach(indexMessage);
-    const writable = () => {
-      if (messages === prev.messages) messages = messages.slice();
-    };
+    // Settle and index in one pass, reusing the private copy made when a
+    // pending stream was drained. Starts alone need no lookup tables.
+    for (let i = 0; i < messages.length; i++) {
+      const message = messages[i];
+      if (message.live) {
+        writable();
+        messages[i] = { ...message, live: false };
+      }
+      if (hasPatches) indexMessage(message, i);
+    }
     for (const tool of tools) {
       const { text, path, todos, args, patch, result, toolCallId } = tool;
       if (!patch) {
@@ -479,7 +531,7 @@ export function appendToolMessages<T extends BySessionSlice>(
           ...(result !== undefined ? { result } : {}),
         };
         writable();
-        indexMessage(message, messages.length);
+        if (hasPatches) indexMessage(message, messages.length);
         messages.push(message);
         continue;
       }
@@ -506,7 +558,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         }
       }
       if (target < 0) continue;
-      for (const index of indicesBySeq.get(messages[target].seq)!) {
+      for (const index of indicesBySeq.get(messages[target].seq) ?? [target]) {
         const message = messages[index];
         const patchFields = result !== undefined
           ? { result, ...(todos ? { todos } : {}) }
@@ -574,10 +626,9 @@ export function scheduleDeltaFlush<T extends BySessionSlice>(set: SetFn<T>) {
   });
 }
 
-/** Write one session's streaming flag into the flat map ChatPage subscribes.
- * Reference-stable when the flag does not actually flip, so selectors keyed
- * on the map only re-render on real start/stop transitions. */
-export function setStreamingFlag(
+/** Both the streaming and retrying maps drive sidebar selectors. Keep
+ * the original reference when a repeat event leaves the flag unchanged. */
+export function setSessionFlag(
   rec: Record<string, true>,
   key: string,
   on: boolean,
@@ -590,37 +641,8 @@ export function setStreamingFlag(
   return next;
 }
 
-/** Write one session's retrying flag into the flat map consumed by the
- * sidebar. Reference-stable when the flag does not actually flip, so retry
- * progress never makes the sidebar subscribe to per-token session writes. */
-export function setRetryingFlag(
-  rec: Record<string, true>,
-  key: string,
-  on: boolean,
-): Record<string, true> {
-  const has = rec[key] === true;
-  if (has === on) return rec;
-  const next = { ...rec };
-  if (on) next[key] = true;
-  else delete next[key];
-  return next;
-}
-
-/** Carry the retrying flag across a pending-to-native session-key migration. */
-export function moveRetryingFlag(
-  rec: Record<string, true>,
-  fromKey: string,
-  toKey: string,
-): Record<string, true> {
-  if (rec[fromKey] !== true || fromKey === toKey) return rec;
-  const next = { ...rec };
-  delete next[fromKey];
-  next[toKey] = true;
-  return next;
-}
-
-/** Carry the streaming flag across a session-key migration. */
-export function moveStreamingFlag(
+/** Carry a flag across a pending-to-native session key migration. */
+export function moveSessionFlag(
   rec: Record<string, true>,
   fromKey: string,
   toKey: string,

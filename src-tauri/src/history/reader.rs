@@ -2234,7 +2234,7 @@ mod tests {
             vec![1, 0, 0],
             "未入库文件失败不能让健康会话反复重解析"
         );
-        assert_eq!(version.as_deref(), Some("12"));
+        assert_eq!(version.as_deref(), Some(super::super::scanner::TITLE_VERSION));
         assert!(signature.is_some_and(|value| !value.is_empty()));
         assert_eq!(list_sessions_from(&db).unwrap().len(), 1);
         // 文件可读且内容变化后仍能入库，不把跳过状态永久固化。
@@ -2308,7 +2308,7 @@ mod tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-        assert_eq!(completed, "12");
+        assert_eq!(completed, super::super::scanner::TITLE_VERSION);
         assert_eq!(
             list_sessions_from(&db).unwrap()[0].custom_title.as_deref(),
             Some("保留名称")

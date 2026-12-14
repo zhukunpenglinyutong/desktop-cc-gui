@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
+mod codex_import;
+
 pub struct ParsedSession {
     pub messages: Vec<Message>,
 }
@@ -46,9 +48,8 @@ pub struct ScanSummary {
 }
 
 /// The scan-time parse: same line walk as `parse_session_file`, but folds
-/// each row into a bounded accumulator instead of a Vec<Message>. Image-only
-/// user turns (whose data URLs are skipped here) fall out of the count —
-/// the sidebar counts text, and the reader path stays authoritative.
+/// each row into a bounded accumulator instead of a Vec<Message>. Count
+/// image-only turns without constructing data URLs or resolving blob files.
 pub fn scan_summary_file(
     engine: &str,
     path: &Path,
@@ -112,11 +113,42 @@ pub(super) enum ImageMode {
     SkipDataUrls,
 }
 
+/// Image presence affects whether an otherwise empty message is visible.
+/// Only the reader needs its bytes, so keep that work behind a lazy callback.
+#[derive(Default)]
+struct RowImages {
+    urls: Vec<String>,
+    omitted: bool,
+}
+
+impl RowImages {
+    fn record(&mut self, mode: ImageMode, load: impl FnOnce() -> Option<String>) {
+        match mode {
+            ImageMode::SkipDataUrls => self.omitted = true,
+            ImageMode::Collect => self.urls.extend(load()),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.omitted && self.urls.is_empty()
+    }
+
+    fn into_row(self, role: &str, text: String, ts: Option<String>) -> LineRow {
+        LineRow {
+            images: self.urls,
+            images_omitted: self.omitted,
+            ..LineRow::new(role, text, ts)
+        }
+    }
+}
+
 type LineExtractor<'a> = Box<dyn Fn(&Value) -> LineRows + 'a>;
 
 fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
     if engine == "dsh" {
         Box::new(extract_dsh_line)
+    } else if engine == "codex" {
+        codex_import::extractor(images)
     } else if engine == "codebuddy" {
         Box::new(move |value| extract_codebuddy_line(value, images))
     } else if engine == "claude" {
@@ -124,6 +156,14 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
         // capture `&mut`, so the window lives in a Cell across calls.
         let local_command = std::cell::Cell::new(false);
         Box::new(move |value| {
+            // The compaction summary is a `user` line the CLI labels with its
+            // own marker; the model only writes the body (issue #1603). Tag it
+            // before the local-command window runs: a summary that follows a
+            // local command must not be swallowed as CLI chrome, and it is
+            // host bookkeeping rather than a user prompt.
+            if is_claude_compact_summary(value) {
+                return claude_compact_summary_rows(value, images);
+            }
             let mut open = local_command.get();
             let drop_line = claude_drop_local_command(value, &mut open);
             local_command.set(open);
@@ -136,6 +176,33 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
         let engine = engine.to_string();
         Box::new(move |value| extract_line_messages(&engine, value, images))
     }
+}
+
+/// Role tag for Claude Code's compaction summary row. The timeline draws it as
+/// one grey line ("Conversation compacted") instead of the user bubble it used
+/// to render as; the frontend mirrors this constant in `internal-rows.ts`, so
+/// the two strings must stay identical.
+const COMPACT_SUMMARY_ROLE: &str = "__compact_summary__";
+
+/// True for the compaction summary the CLI writes into the transcript after
+/// `compact_boundary`. The marker is the CLI's own (`isCompactSummary: true`,
+/// next to `isVisibleInTranscriptOnly: true`) — model output never carries it —
+/// so it identifies the row by structure, not by its text.
+fn is_claude_compact_summary(value: &Value) -> bool {
+    type_str(value) == "user"
+        && value.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+}
+
+/// Extract a line, then retag its user row. The summary body sits in the
+/// ordinary user content, so the blocks still walk the shared claude path.
+fn claude_compact_summary_rows(value: &Value, images: ImageMode) -> LineRows {
+    let mut rows = extract_claude_line(value, images);
+    for row in &mut rows {
+        if row.role == "user" {
+            row.role = COMPACT_SUMMARY_ROLE.to_string();
+        }
+    }
+    rows
 }
 
 /// Plain text of a Claude user turn, ignoring tool results and images.
@@ -259,6 +326,25 @@ pub(crate) fn user_row_lines(
     reader: impl BufRead,
     accepted_internal_frames: &HashSet<String>,
 ) -> Vec<usize> {
+    fork_lines(engine, reader, accepted_internal_frames, false)
+}
+
+/// Imported background notifications can start a separate Codex turn
+/// continuing the previous prompt. Search for its end after the last such
+/// notification, without adding another user ordinal.
+pub(crate) fn codex_fork_lines(
+    reader: impl BufRead,
+    accepted_internal_frames: &HashSet<String>,
+) -> Vec<usize> {
+    fork_lines("codex", reader, accepted_internal_frames, true)
+}
+
+fn fork_lines(
+    engine: &str,
+    reader: impl BufRead,
+    accepted_internal_frames: &HashSet<String>,
+    include_followups: bool,
+) -> Vec<usize> {
     let mut lines = Vec::new();
     walk_lines(
         reader,
@@ -268,8 +354,12 @@ pub(crate) fn user_row_lines(
             // 丢弃条件走 `user_row_is_visible`（与 `fold_rows` 同一个函数）：少算或多算
             // 几条 user 行，"第 n 条 user 记录"就整体错位，分叉会静默切早或切晚一轮。
             // 两个集合必须由构造保证相同，不能靠"实际数据里不会出现空文本行"。
-            if row.role == "user" && user_row_is_visible(&row.text, !row.images.is_empty()) {
+            if row.role == "user" && row.has_content() {
                 lines.push(line);
+            } else if include_followups && codex_import::is_notification(&row) {
+                if let Some(start) = lines.last_mut() {
+                    *start = line;
+                }
             }
         },
     );
@@ -346,7 +436,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         // Same predicate as the fork cut's `user_row_lines`: a row dropped here
         // must be dropped there, or "the n-th user message" drifts by a turn.
         // Hidden agent-status rows are intentionally textless and must survive.
-        if row.role != "__agent_status__" && !user_row_is_visible(&row.text, !row.images.is_empty()) {
+        if row.role != "__agent_status__" && !row.has_content() {
             continue;
         }
         let parsed_ts = row.ts.as_deref().and_then(super::parse_ts_ms_str);
@@ -403,7 +493,7 @@ impl ScanAcc {
         if row.role == "__usage__" {
             return;
         }
-        if row.text.trim().is_empty() && row.images.is_empty() {
+        if !row.has_content() {
             return;
         }
         if self.count == 0 {
@@ -421,11 +511,11 @@ impl ScanAcc {
                         self.title = Some(super::truncate_chars(&body, 80));
                     }
                 }
-                if self.first_user_text.is_none() {
+                if self.first_user_text.is_none() && !row.text.trim().is_empty() {
                     self.first_user_text = Some(row.text);
                 }
             }
-            "assistant" => self.last_assistant_text = Some(row.text),
+            "assistant" if !row.text.trim().is_empty() => self.last_assistant_text = Some(row.text),
             _ => {}
         }
     }
@@ -537,20 +627,6 @@ pub(crate) fn embedded_image_paths(block: &str) -> Vec<String> {
     out
 }
 
-/// Claude image content block -> data URL for direct WebView rendering.
-fn claude_image_data_url(block: &Value) -> Option<String> {
-    let source = block.get("source")?;
-    let data = source.get("data").and_then(Value::as_str)?;
-    if data.is_empty() {
-        return None;
-    }
-    let mime = source
-        .get("media_type")
-        .and_then(Value::as_str)
-        .unwrap_or("image/png");
-    Some(format!("data:{mime};base64,{data}"))
-}
-
 /// pi/omp image content part (`{type:"image", data, mimeType}`) -> data URL.
 ///
 /// pi stores inline base64, but omp (its fork) writes a content-addressed
@@ -559,14 +635,7 @@ fn claude_image_data_url(block: &Value) -> Option<String> {
 /// blob store. Resolving those is what lets a reopened session render the
 /// picture it sent; without it the reference became a `data:` URL with the
 /// reference as payload, i.e. a broken image.
-fn pi_image_part(part: &Value, engine: &str) -> Option<String> {
-    if part.get("type").and_then(Value::as_str) != Some("image") {
-        return None;
-    }
-    let data = part.get("data").and_then(Value::as_str)?;
-    if data.is_empty() {
-        return None;
-    }
+fn pi_image_part(part: &Value, engine: &str, data: &str) -> Option<String> {
     let mime = part
         .get("mimeType")
         .and_then(Value::as_str)
@@ -648,17 +717,8 @@ fn usage_from_codex_token_info(info: Option<&Value>) -> Option<Value> {
     Some(usage)
 }
 
-/// Codex `input_image` content part -> its `image_url` (data URL or path).
-fn codex_image_part(part: &Value) -> Option<String> {
-    if part.get("type").and_then(Value::as_str) != Some("input_image") {
-        return None;
-    }
-    let url = part.get("image_url").and_then(Value::as_str)?;
-    if url.is_empty() {
-        None
-    } else {
-        Some(url.to_string())
-    }
+fn image_field<'a>(part: &'a Value, key: &str) -> Option<&'a str> {
+    part.get(key)?.as_str().filter(|value| !value.is_empty())
 }
 
 /// `value["type"]` as a string slice, empty when absent.
@@ -700,9 +760,14 @@ struct LineRow {
     effort: Option<String>,
     duration_ms: Option<i64>,
     images: Vec<String>,
+    images_omitted: bool,
 }
 
 impl LineRow {
+    fn has_content(&self) -> bool {
+        user_row_is_visible(&self.text, self.images_omitted || !self.images.is_empty())
+    }
+
     /// A plain row without usage/model metadata.
     fn new(role: &str, text: String, ts: Option<String>) -> Self {
         Self {
@@ -719,6 +784,7 @@ impl LineRow {
             effort: None,
             duration_ms: None,
             images: Vec::new(),
+            images_omitted: false,
         }
     }
 }
@@ -853,7 +919,7 @@ fn normalize_extracted_row(
             return Some(row);
         }
         row.text = strip_recorded_internal_frames(row.text, accepted_internal_frames);
-        return (!row.text.trim().is_empty() || !row.images.is_empty()).then_some(row);
+        return row.has_content().then_some(row);
     }
     if row.role != "user" {
         return Some(row);
@@ -863,11 +929,8 @@ fn normalize_extracted_row(
     if super::is_injected_user_context(&text) {
         return None;
     }
-    if text.trim().is_empty() && row.images.is_empty() {
-        return None;
-    }
     row.text = text;
-    Some(row)
+    row.has_content().then_some(row)
 }
 
 /// Per-engine NDJSON line -> zero or more (role, text, ts, usage, model) tuples.
@@ -877,7 +940,6 @@ fn extract_line_messages(engine: &str, value: &Value, images: ImageMode) -> Line
         "codebuddy" => extract_codebuddy_line(value, images),
         "kimi" => extract_kimi_line(value),
         "grok" => extract_grok_line(value),
-        "codex" => extract_codex_line(value, images),
         "pi" | "omp" => extract_pi_family_line(engine, value, images),
         "qoder" | "qoder-cn" => extract_qoder_line(value, images),
         "minimax" => extract_minimax_line(value),
@@ -1028,7 +1090,7 @@ fn minimax_usage(usage: Option<&Value>) -> Option<Value> {
     }))
 }
 
-// ==================== OpenCode ====================
+// ==================== Codex ====================
 
 /// Codex rollout lines: {timestamp, type, payload}. Messages are
 /// response_item payloads of type "message".
@@ -1070,19 +1132,18 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
                 Some(Value::Array(parts)) => text_of_parts(parts, false, ""),
                 other => content_text(other),
             };
-            let collected = match (images, content) {
-                (ImageMode::Collect, Some(Value::Array(parts))) => {
-                    parts.iter().filter_map(codex_image_part).collect()
+            let mut collected = RowImages::default();
+            if let Some(Value::Array(parts)) = content {
+                for part in parts.iter().filter(|p| type_str(p) == "input_image") {
+                    if let Some(url) = image_field(part, "image_url") {
+                        collected.record(images, || Some(url.to_owned()));
+                    }
                 }
-                _ => Vec::new(),
-            };
+            }
             if !user_row_is_visible(&text, !collected.is_empty()) {
                 Vec::new()
             } else {
-                vec![LineRow {
-                    images: collected,
-                    ..LineRow::new(&role, text, ts)
-                }]
+                vec![collected.into_row(&role, text, ts)]
             }
         }
         "event_msg" => {
@@ -1356,19 +1417,20 @@ fn extract_pi_family_line(engine: &str, value: &Value, images: ImageMode) -> Lin
                 Some(Value::Array(parts)) => text_of_parts(parts, true, ""),
                 other => content_text(other),
             };
-            let collected = match (images, content) {
-                (ImageMode::Collect, Some(Value::Array(parts))) => {
-                    parts.iter().filter_map(|part| pi_image_part(part, engine)).collect()
+            let mut collected = RowImages::default();
+            if let Some(Value::Array(parts)) = content {
+                for part in parts.iter().filter(|p| type_str(p) == "image") {
+                    if let Some(data) = image_field(part, "data") {
+                        collected.record(images, || pi_image_part(part, engine, data));
+                    }
                 }
-                _ => Vec::new(),
-            };
+            }
             if text.trim().is_empty() && collected.is_empty() {
                 Vec::new()
             } else {
                 vec![LineRow {
                     usage,
-                    images: collected,
-                    ..LineRow::new("user", text, ts)
+                    ..collected.into_row("user", text, ts)
                 }]
             }
         }
@@ -1458,7 +1520,7 @@ fn claude_block_rows(
     images: ImageMode,
     out: &mut LineRows,
     text: &mut String,
-    collected_images: &mut Vec<String>,
+    collected_images: &mut RowImages,
     role: &str,
     ts: &Option<String>,
     usage: &Option<Value>,
@@ -1506,9 +1568,12 @@ fn claude_block_rows(
             });
         }
         Some("image") => {
-            if images == ImageMode::Collect {
-                if let Some(url) = claude_image_data_url(block) {
-                    collected_images.push(url);
+            if let Some(source) = block.get("source") {
+                if let Some(data) = image_field(source, "data") {
+                    collected_images.record(images, || {
+                        let mime = source.get("media_type").and_then(Value::as_str).unwrap_or("image/png");
+                        Some(format!("data:{mime};base64,{data}"))
+                    });
                 }
             }
         }
@@ -1576,7 +1641,7 @@ fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
             // Walk content blocks in order so thinking and tool calls land
             // where they actually happened relative to the text.
             let mut text = String::new();
-            let mut collected: Vec<String> = Vec::new();
+            let mut collected = RowImages::default();
             for block in blocks {
                 claude_block_rows(
                     block,
@@ -1596,14 +1661,10 @@ fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
                     usage,
                     model,
                     effort,
-                    images: collected,
-                    ..LineRow::new(&role, text, ts)
+                    ..collected.into_row(&role, text, ts)
                 });
             } else if !collected.is_empty() {
-                out.push(LineRow {
-                    images: collected,
-                    ..LineRow::new(&role, String::new(), ts)
-                });
+                out.push(collected.into_row(&role, String::new(), ts));
             }
         }
         _ => {
@@ -1713,20 +1774,14 @@ fn codebuddy_message_rows(value: &Value, images: ImageMode, ts: Option<String>) 
     };
     let mut out: LineRows = Vec::new();
     let mut text = String::new();
-    let mut collected: Vec<String> = Vec::new();
+    let mut collected = RowImages::default();
     // Flush buffered text/images before every tool row so the transcript keeps
     // its content order (the history view renders rows in emission order).
-    let flush_text = |out: &mut LineRows, text: &mut String, collected: &mut Vec<String>| {
+    let flush_text = |out: &mut LineRows, text: &mut String, collected: &mut RowImages| {
         if !text.trim().is_empty() {
-            out.push(LineRow {
-                images: std::mem::take(collected),
-                ..LineRow::new(role, std::mem::take(text), ts.clone())
-            });
+            out.push(std::mem::take(collected).into_row(role, std::mem::take(text), ts.clone()));
         } else if !collected.is_empty() {
-            out.push(LineRow {
-                images: std::mem::take(collected),
-                ..LineRow::new(role, String::new(), ts.clone())
-            });
+            out.push(std::mem::take(collected).into_row(role, String::new(), ts.clone()));
         }
     };
     for block in blocks {
@@ -1737,10 +1792,8 @@ fn codebuddy_message_rows(value: &Value, images: ImageMode, ts: Option<String>) 
                 }
             }
             Some("input_image") => {
-                if images == ImageMode::Collect {
-                    if let Some(url) = block.get("image_url").and_then(Value::as_str) {
-                        collected.push(url.to_string());
-                    }
+                if let Some(url) = image_field(block, "image_url") {
+                    collected.record(images, || Some(url.to_owned()));
                 }
             }
             Some("function_call") => {
@@ -2251,7 +2304,7 @@ fn opencode_message_rows(
     // text parts land as one row; reasoning/tool parts flush it first,
     // keeping calls where they happened.
     let mut text = String::new();
-    let mut collected_images: Vec<String> = Vec::new();
+    let mut collected_images = RowImages::default();
     let mut message_rows: Vec<LineRow> = Vec::new();
     // step-finish usage lands after the message's own text row exists;
     // buffered here and attached below (a mid-loop __usage__ row would
@@ -2312,14 +2365,14 @@ fn opencode_message_rows(
             }
             // [INFERENCE] shape from upstream opencode: image attachments
             // arrive as `{type:"file", mime, url}` with a data URL.
-            Some("file") if images == ImageMode::Collect => {
+            Some("file") => {
                 let is_image = part
                     .get("mime")
                     .and_then(Value::as_str)
                     .is_some_and(|mime| mime.starts_with("image/"));
                 if is_image {
-                    if let Some(url) = part.get("url").and_then(Value::as_str) {
-                        collected_images.push(url.to_string());
+                    if let Some(url) = image_field(part, "url") {
+                        collected_images.record(images, || Some(url.to_owned()));
                     }
                 }
             }
@@ -2330,8 +2383,7 @@ fn opencode_message_rows(
         message_rows.push(LineRow {
             model,
             duration_ms,
-            images: collected_images,
-            ..LineRow::new(role, text, created)
+            ..collected_images.into_row(role, text, created)
         });
     }
     if let Some(usage) = pending_usage {
@@ -3131,6 +3183,23 @@ mod tests {
             .collect()
     }
 
+    /// The summary line exactly as Claude Code 2.1.337 writes it: an ordinary
+    /// `user` turn (string content) plus the CLI's own marker. The marker is the
+    /// identity; its body is never matched.
+    fn claude_compact_summary(text: &str) -> Value {
+        serde_json::json!({
+            "type": "user",
+            "isCompactSummary": true,
+            "isVisibleInTranscriptOnly": true,
+            "timestamp": "2026-12-11T10:00:00.000Z",
+            "message": {"role": "user", "content": text}
+        })
+    }
+
+    fn claude_summary_body() -> String {
+        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.".to_string()
+    }
+
     #[test]
     fn claude_local_commands_stay_out_of_the_conversation() {
         let caveat = "<local-command-caveat>Caveat: The messages below were generated by the user while running local commands.</local-command-caveat>";
@@ -3351,6 +3420,47 @@ mod tests {
     }
 
     #[test]
+    fn image_only_turns_count_in_summaries_without_loading_the_payload() {
+        use serde_json::json;
+        let claude = json!({"type":"user","message":{"role":"user","content":[
+            {"type":"image","source":{"data":"aGk="}}
+        ]}});
+        let pi = json!({"type":"message","message":{"role":"user","content":[
+            {"type":"image","data":"aGk="}
+        ]}});
+        let buddy = json!({"type":"message","role":"user","content":[
+            {"type":"input_image","image_url":"data:image/png;base64,aGk="}
+        ]});
+        let codex = json!({"type":"response_item","payload":buddy});
+        let check = |engine: &str, rows: LineRows| {
+            assert_eq!(rows.len(), 1, "{engine}");
+            assert!(rows[0].images.is_empty(), "{engine} loaded image data");
+            let mut acc = ScanAcc::default();
+            for row in rows {
+                acc.accept(normalize_extracted_row(row, &HashSet::new()).unwrap());
+            }
+            let summary = acc.finish();
+            assert_eq!(summary.message_count, 1, "{engine}");
+            assert!(summary.title.is_empty() && summary.preview.is_empty(), "{engine}");
+        };
+        for (engine, line) in [
+            ("codex", &codex), ("claude", &claude), ("qoder", &claude),
+            ("pi", &pi), ("omp", &pi), ("codebuddy", &buddy),
+        ] {
+            check(engine, extractor_for(engine, ImageMode::SkipDataUrls)(line));
+        }
+        check("opencode", opencode_message_rows(
+            &json!({"role":"user"}),
+            &[json!({"type":"file","mime":"image/png","url":"data:image/png;base64,aGk="})],
+            ImageMode::SkipDataUrls,
+            &HashSet::new(),
+        ));
+        let mut empty = codex;
+        empty["payload"]["content"][0]["image_url"] = json!("");
+        assert!(extract_codex_line(&empty, ImageMode::SkipDataUrls).is_empty());
+    }
+
+    #[test]
     fn claude_user_image_block_becomes_data_url() {
         let line: Value = serde_json::json!({
             "type": "user",
@@ -3488,7 +3598,7 @@ mod tests {
     }
 
     /// The scan path never builds image payloads, blob refs included: the
-    /// sidebar counts text, and a scan must not read image bytes at all.
+    /// sidebar counts the row without reading any image bytes.
     #[test]
     fn scan_mode_skips_blob_refs_entirely() {
         let agent = blob_scratch("scan");
@@ -3859,6 +3969,85 @@ mod tests {
             usage.get("total_tokens").and_then(Value::as_i64),
             Some(8038)
         );
+    }
+
+    /// Issue #1603: history reload turns the CLI's compaction summary into a
+    /// plain `user` row, so it used to render as a user bubble. The marker
+    /// retags it for the timeline's grey line.
+    #[test]
+    fn claude_compact_summary_row_is_tagged_not_a_user_turn() {
+        let lines = vec![
+            claude_compact_summary(&claude_summary_body()),
+            claude_user("继续之前的任务", false),
+        ];
+        let input = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let extractor = extractor_for("claude", ImageMode::Collect);
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+
+        assert_eq!(parsed.messages[0].role, COMPACT_SUMMARY_ROLE);
+        assert_eq!(parsed.messages[0].text, claude_summary_body());
+        // A user turn without the marker keeps its role and its text.
+        assert_eq!(parsed.messages[1].role, "user");
+        assert_eq!(parsed.messages[1].text, "继续之前的任务");
+    }
+
+    /// The summary is no longer a user turn: the fork cut's row table and the
+    /// anchor's candidate set (`role == "user"`, matched by user-text SHA-256
+    /// in `engine::fork::anchor::anchor_hit_index`) both keep only the real
+    /// prompts, so an ordinary anchor still lands on its own turn.
+    #[test]
+    fn claude_compact_summary_never_counts_as_a_user_turn() {
+        let lines = vec![
+            claude_user("第一轮", false),
+            claude_compact_summary(&claude_summary_body()),
+            claude_user("第二轮", false),
+        ];
+        let input = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+
+        assert_eq!(
+            user_row_lines("claude", std::io::Cursor::new(input.clone()), &HashSet::new()),
+            [0, 2, usize::MAX],
+            "摘要行不占 user 行号，切点仍落在两条真实提问上"
+        );
+
+        let extractor = extractor_for("claude", ImageMode::Collect);
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let anchors: Vec<&str> = parsed
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(anchors, ["第一轮", "第二轮"], "分叉锚点候选集不变");
+    }
+
+    /// `ScanAcc::accept` counts every text-bearing row regardless of role and
+    /// draws titles only from `user` rows: the summary still adds the same 1 to
+    /// the sidebar count, and can no longer become a session title.
+    #[test]
+    fn claude_compact_summary_keeps_the_sidebar_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "ccgui-extract-summary-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("session.jsonl");
+        let lines = vec![
+            claude_user("第一轮", false),
+            claude_compact_summary(&claude_summary_body()),
+            claude_user("第二轮", false),
+        ];
+        std::fs::write(
+            &path,
+            lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .expect("write transcript");
+
+        let scan = scan_summary_file("claude", &path, &HashSet::new()).expect("scan");
+        assert_eq!(scan.message_count, 3, "摘要行文本非空，计数口径不变");
+        assert_eq!(scan.title, "第一轮", "标题仍取第一条真实提问");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

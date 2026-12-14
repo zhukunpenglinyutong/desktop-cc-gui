@@ -1,14 +1,13 @@
+import * as fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { Message } from "@/lib/ipc";
 import {
-  computeDiffLines,
   countEditLines,
   createEditLineStatsBuilder,
-  deriveEditLineStats,
-  parsePatchLines,
-  previewContentLines,
-  previewDiffLines,
-  previewPatchLines,
+  parseEditArgs,
+  previewEditLines,
+  type DiffLine,
+  type EditArgs,
 } from "./edit-line-stats";
 
 function editRow(seq: number, path: string, args: unknown, text = "edit · Applying"): Message {
@@ -55,7 +54,7 @@ describe("countEditLines", () => {
   });
 });
 
-describe("deriveEditLineStats", () => {
+describe("createEditLineStatsBuilder", () => {
   it("reuses unchanged tool statistics and aggregate identity during streaming", () => {
     const build = createEditLineStatsBuilder();
     const readContent = vi.fn(() => "a\nb");
@@ -83,14 +82,14 @@ describe("deriveEditLineStats", () => {
     expect(first.get("a.ts")?.additions).toBe(1);
   });
   it("counts gitignored paths git status never reports", () => {
-    const stats = deriveEditLineStats([
+    const stats = createEditLineStatsBuilder()([
       editRow(1, ".omp/docs/x.md", { old_string: "one\ntwo", new_string: "uno" }),
     ]);
     expect(stats.get(".omp/docs/x.md")).toEqual({ additions: 1, deletions: 2 });
   });
 
   it("accumulates repeated edits of one path instead of the last winning", () => {
-    const stats = deriveEditLineStats([
+    const stats = createEditLineStatsBuilder()([
       editRow(1, "src/a.ts", { content: "a\nb" }),
       editRow(2, "src/a.ts", { old_string: "x\ny\nz", new_string: "" }),
       editRow(3, "src/a.ts", { patch: "@@ -1 +1,2 @@\n+p\n+q" }),
@@ -99,7 +98,7 @@ describe("deriveEditLineStats", () => {
   });
 
   it("ignores non-file targets carrying a URI scheme", () => {
-    const stats = deriveEditLineStats([
+    const stats = createEditLineStatsBuilder()([
       editRow(1, "xd://ast_edit", { content: "a\nb\nc" }),
       editRow(2, "src/a.ts", { content: "a" }),
     ]);
@@ -107,7 +106,7 @@ describe("deriveEditLineStats", () => {
   });
 
   it("skips rows that are not edit-class tools", () => {
-    const stats = deriveEditLineStats([
+    const stats = createEditLineStatsBuilder()([
       editRow(1, "src/a.ts", { content: "a\nb" }, "read · Reading the file"),
       { seq: 2, role: "assistant", text: "write", ts: null } as Message,
     ]);
@@ -115,14 +114,78 @@ describe("deriveEditLineStats", () => {
   });
 });
 
+// Independent split-based references for valid edit arguments. The viewer
+// must return the same prefix and numbering, including trailing empty rows.
+function referenceDiff(oldString?: string, newString?: string): DiffLine[] {
+  const a = oldString ? oldString.split("\n") : [];
+  const b = newString ? newString.split("\n") : [];
+  let start = 0, endA = a.length, endB = b.length;
+  while (start < endA && start < endB && a[start] === b[start]) start++;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  return [
+    ...a.slice(0, start).map((text, i): DiffLine => ({ type: "ctx", text, oldLineNo: i + 1, newLineNo: i + 1 })),
+    ...a.slice(start, endA).map((text, i): DiffLine => ({ type: "del", text, oldLineNo: start + i + 1 })),
+    ...b.slice(start, endB).map((text, i): DiffLine => ({ type: "add", text, newLineNo: start + i + 1 })),
+    ...a.slice(endA).map((text, i): DiffLine => ({ type: "ctx", text, oldLineNo: endA + i + 1, newLineNo: endB + i + 1 })),
+  ];
+}
+
+function referencePatch(patch: string): DiffLine[] {
+  let old = 1, next = 1;
+  return patch.split("\n").map((raw): DiffLine => {
+    if (raw.startsWith("@@")) {
+      const match = raw.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (match) [old, next] = [Number(match[1]), Number(match[2])];
+      return { type: "header", text: raw };
+    }
+    if (raw[0] === "-") return { type: "del", text: raw.slice(1), oldLineNo: old++ };
+    if (raw[0] === "+") return { type: "add", text: raw.slice(1), newLineNo: next++ };
+    return { type: "ctx", text: raw.replace(/^ /, ""), oldLineNo: old++, newLineNo: next++ };
+  });
+}
+
+function checkWindow(edit: EditArgs, full: DiffLine[], limit: number) {
+  expect(previewEditLines(edit, limit)).toEqual({
+    lines: full.slice(0, limit),
+    total: full.length,
+    addCount: full.filter(row => row.type === "add").length,
+    delCount: full.filter(row => row.type === "del").length,
+  });
+}
+
 describe("large edit payloads", () => {
+  it("keeps the shared leading empty line when a prefix is inserted or removed", () => {
+    for (const [oldString, newString] of [["\n", "x\n\n"], ["\nx", "🙂\n\nx"], ["🙂\n\nx", "\nx"]]) {
+      const full = referenceDiff(oldString, newString);
+      expect(previewEditLines({ oldString, newString }, Infinity).lines).toEqual(full);
+      expect(countEditLines({ oldString, newString })).toEqual({
+        additions: oldString.startsWith("\n") ? 1 : 0,
+        deletions: oldString.startsWith("\n") ? 0 : 1,
+      });
+    }
+  });
+
+  it("agrees with the full parser for generated edits and windows", () => {
+    const line = fc.constantFrom("", "a", "b", "中文🙂", " \t", "line\r", "e\u0301");
+    const text = fc.array(line, { maxLength: 10 }).map(lines => lines.join("\n"));
+    fc.assert(fc.property(text, text, fc.nat(14), (oldString, newString, limit) => {
+      if (!oldString && !newString) return;
+      const full = referenceDiff(oldString, newString);
+      checkWindow({ oldString, newString }, full, limit);
+      checkWindow({ oldString, newString }, full, Infinity);
+    }), { seed: 904, numRuns: 500 });
+  });
+
   it("keeps suffix order without quadratic array prepends", () => {
     const suffix = Array.from({ length: 2000 }, (_, index) => `line ${index}`).join("\n");
     const prepend = vi.spyOn(Array.prototype, "unshift");
-    let lines: ReturnType<typeof computeDiffLines>;
+    let lines: DiffLine[];
     let prepends: number;
     try {
-      lines = computeDiffLines(`old\n${suffix}`, `new\n${suffix}`);
+      lines = previewEditLines({ oldString: `old\n${suffix}`, newString: `new\n${suffix}` }, Infinity).lines;
       prepends = prepend.mock.calls.length;
     } finally {
       prepend.mockRestore();
@@ -136,40 +199,39 @@ describe("large edit payloads", () => {
     expect(lines!.at(-1)).toEqual({ type: "ctx", text: "line 1999", oldLineNo: 2001, newLineNo: 2001 });
   });
 
-  it("matches the displayed diff counts for empty, Unicode, prefix and suffix cases", () => {
-    const inputs = [undefined, "", "中文🙂", "a\n", "a\nb", "x\na\nb", "a\nb\nx"];
+  it("matches counts and windows for empty, Unicode, prefix and suffix cases", () => {
+    const inputs = [undefined, "", "中文🙂", "a\n", "a\nb", "x\na\nb", "a\nb\nx", "\n", "a\n\n"];
     for (const oldString of inputs) {
       for (const newString of inputs) {
-        if (!oldString && !newString) continue;
-        const lines = computeDiffLines(oldString, newString);
-        expect(countEditLines({ old_string: oldString, new_string: newString })).toEqual({
-          additions: lines.filter(line => line.type === "add").length,
-          deletions: lines.filter(line => line.type === "del").length,
+        const args = { old_string: oldString, new_string: newString };
+        if (!oldString && !newString) {
+          expect(parseEditArgs(args)).toBeNull();
+          expect(countEditLines(args)).toBeNull();
+          continue;
+        }
+        const full = referenceDiff(oldString, newString);
+        expect(countEditLines(args)).toEqual({
+          additions: full.filter(line => line.type === "add").length,
+          deletions: full.filter(line => line.type === "del").length,
         });
+        for (const limit of [0, 1, 2, 400, Infinity]) checkWindow(parseEditArgs(args)!, full, limit);
       }
     }
   });
 
-  it("bounds the rendered window while keeping whole-diff counts exact", () => {
-    const inputs = [undefined, "", "中文🙂", "a\n", "a\nb", "x\na\nb", "a\nb\nx"];
-    for (const oldString of inputs) {
-      for (const newString of inputs) {
-        if (!oldString && !newString) continue;
-        const full = computeDiffLines(oldString, newString);
-        for (const limit of [0, 1, 2, 400]) {
-          const preview = previewDiffLines(oldString, newString, limit);
-          expect(preview.lines).toEqual(full.slice(0, limit));
-          expect(preview.total).toBe(full.length);
-          expect(preview.addCount).toBe(full.filter((line) => line.type === "add").length);
-          expect(preview.delCount).toBe(full.filter((line) => line.type === "del").length);
-        }
-      }
+  it("preserves write precedence, empty content and trailing newlines", () => {
+    for (const content of ["", "\n", "中文🙂\r\n\n"]) {
+      const edit = { content, oldString: "before", newString: "after" };
+      const full = content.split("\n").map((text, i): DiffLine => ({ type: "add", text, newLineNo: i + 1 }));
+      for (const limit of [0, 1, Infinity]) checkWindow(edit, full, limit);
+      expect(countEditLines(edit)).toEqual({ additions: full.length, deletions: 0 });
     }
+    expect(parseEditArgs({ content: "" })).toBeNull();
   });
 
   it("never materializes a whole-file write", () => {
     const content = Array.from({ length: 20_000 }, (_, index) => `line ${index}`).join("\n");
-    const preview = previewContentLines(content, 400);
+    const preview = previewEditLines({ content }, 400);
     expect(preview.lines).toHaveLength(400);
     expect(preview.lines.at(-1)).toEqual({ type: "add", text: "line 399", newLineNo: 400 });
     expect(preview).toMatchObject({ total: 20_000, addCount: 20_000, delCount: 0 });
@@ -187,11 +249,38 @@ describe("large edit payloads", () => {
       "+new",
       ...Array.from({ length: 500 }, (_, index) => `+added ${index}`),
     ].join("\n");
-    const full = parsePatchLines(patch);
-    const preview = previewPatchLines(patch, 3);
-    expect(preview.lines).toEqual(full.slice(0, 3));
-    expect(preview.total).toBe(full.length);
-    expect(preview.addCount).toBe(full.filter((line) => line.type === "add").length);
-    expect(preview.delCount).toBe(full.filter((line) => line.type === "del").length);
+    const full = referencePatch(patch);
+    for (const limit of [0, 3, 400, Infinity]) checkWindow({ patch, content: "ignored" }, full, limit);
+  });
+
+  it("reads later hunk offsets, empty lines and literal carriage returns", () => {
+    const patch = "@@ -4,2 +7,2 @@\n 中文\r\n-old\n+🙂\n@@ -3 +8 @@ tail\n-\n+\n@@ unknown\n";
+    const full = [
+      { type: "header", text: "@@ -4,2 +7,2 @@" },
+      { type: "ctx", text: "中文\r", oldLineNo: 4, newLineNo: 7 },
+      { type: "del", text: "old", oldLineNo: 5 },
+      { type: "add", text: "🙂", newLineNo: 8 },
+      { type: "header", text: "@@ -3 +8 @@ tail" },
+      { type: "del", text: "", oldLineNo: 3 },
+      { type: "add", text: "", newLineNo: 8 },
+      { type: "header", text: "@@ unknown" },
+      { type: "ctx", text: "", oldLineNo: 4, newLineNo: 9 },
+    ];
+    for (const limit of [0, 3, 6, Infinity]) {
+      expect(previewEditLines({ patch }, limit)).toEqual({
+        lines: full.slice(0, limit), total: full.length, addCount: 2, delCount: 2,
+      });
+    }
+  });
+
+  it("matches split-based parsing of generated patch rows", () => {
+    const line = fc.constantFrom("", "  a", "-a", "+", "+中文🙂", "\t", "@@ broken", "@@ -40,3 +10,3 @@");
+    fc.assert(fc.property(fc.array(line, { maxLength: 24 }), (input) => {
+      const patch = input.join("\n");
+      if (!patch) return;
+      const full = referencePatch(patch);
+      checkWindow({ patch }, full, 3);
+      checkWindow({ patch }, full, Infinity);
+    }), { seed: 902, numRuns: 300 });
   });
 });

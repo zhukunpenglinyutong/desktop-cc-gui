@@ -5,7 +5,9 @@ import type { EngineEventPayload } from "@/lib/events";
 import {
   applyPlanDraft,
   applyPlanReview,
-  applyPlanSettled,
+  movePendingPlanReviews,
+  patchPlanReview,
+  updatePendingPlanReviews,
 } from "./plan-review";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
@@ -30,17 +32,16 @@ import {
   drainPending,
   dropOrphanRun,
   migratePendingStream,
-  moveRetryingFlag,
-  moveStreamingFlag,
+  moveSessionFlag,
   patchSession,
   resolveSessionEffort,
   resolveSessionModel,
   rememberSettledRun,
   routeRun,
   runRouting,
+  settledRuns,
   scheduleDeltaFlush,
-  setRetryingFlag,
-  setStreamingFlag,
+  setSessionFlag,
   settleLiveRows,
   touchRun,
   untrackRun,
@@ -641,6 +642,10 @@ function applyModelDisplay(
         [key]: {
           ...cur,
           activeModel: model,
+          // What the engine says it runs is response-side evidence; the launch
+          // resolver must never start a turn with the name recorded here
+          // (#1554). `model` is the value the rows were just stamped with.
+          reportedModel: model,
           messages,
         },
       },
@@ -1098,8 +1103,8 @@ function onSession(
     // would vanish from the very conversation that sent them. The recorded
     // move also redirects a picture that is still being saved.
     const attachments = moveComposerState(s, fromKey, newKey);
-    const streamingByKey = moveStreamingFlag(s.streamingByKey, fromKey, newKey);
-    const retryingByKey = moveRetryingFlag(s.retryingByKey, fromKey, newKey);
+    const streamingByKey = moveSessionFlag(s.streamingByKey, fromKey, newKey);
+    const retryingByKey = moveSessionFlag(s.retryingByKey, fromKey, newKey);
     const activeNext =
       s.active &&
       s.active.engine === event.engine &&
@@ -1111,6 +1116,7 @@ function onSession(
       bySession,
       drafts,
       ...attachments,
+      pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, fromKey, newKey),
       streamingByKey,
       retryingByKey,
       active: activeNext,
@@ -1257,8 +1263,8 @@ export function settleOrphanedRuns(
     let retryingByKey = s.retryingByKey;
     let bySession = s.bySession;
     for (const [, key] of orphaned) {
-      streamingByKey = setStreamingFlag(streamingByKey, key, false);
-      retryingByKey = setRetryingFlag(retryingByKey, key, false);
+      streamingByKey = setSessionFlag(streamingByKey, key, false);
+      retryingByKey = setSessionFlag(retryingByKey, key, false);
       const cur = bySession[key];
       if (cur?.streaming || cur?.retry) {
         if (bySession === s.bySession) bySession = { ...s.bySession };
@@ -1323,6 +1329,8 @@ function onError(
   key: string,
   deps: EngineEventDeps,
 ) {
+  const rawError = typeof event.data === "string" ? event.data : "";
+  const errorMessage = localizedEngineError(rawError);
   const buffered = flushInternalFrameDelta(event.runId);
   if (buffered) {
     bufferStreamPart(
@@ -1335,7 +1343,7 @@ function onError(
   }
   clearRetry(key, deps);
   // A round cannot outlive its turn: the CLI's question died with it.
-  askLoops.delete(key);
+  if (askLoops.get(key)?.runId === event.runId) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   // Fold unflushed chunks into rows and settle them: the turn stops here,
   // and the scheduled flush must not write them in after the fact.
@@ -1374,15 +1382,15 @@ function onError(
         [key]: {
           ...cur,
           messages,
-          error: event.data as string,
+          error: errorMessage,
           streaming: false,
           turnStartedAt: null,
           turnUsage: null,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, false),
-      retryingByKey: setRetryingFlag(s.retryingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
   // The run is over: drop its routing entry and usage bookkeeping so the
@@ -1396,11 +1404,10 @@ function onError(
   dispatchNormalized(event);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
   if (!prev.interrupted) {
-    const errText = typeof event.data === "string" ? event.data : "";
-    if (looksLikeDisconnection(errText)) {
-      void notifyInterrupted(key, errText);
+    if (looksLikeDisconnection(rawError)) {
+      void notifyInterrupted(key, errorMessage);
     } else {
-      void notifyTurnError(key, errText);
+      void notifyTurnError(key, errorMessage);
     }
   }
   void deps.refreshSessionUsage?.(key).catch(() => {});
@@ -1410,6 +1417,20 @@ function onError(
   // own call: that queue stays parked.
   if (!prev.interrupted) deps.drainQueue(key);
   deps.refreshSubagentStatus?.(key);
+}
+
+function localizedEngineError(message: string): string {
+  const permissionFailure = "CCGUI_OPENCODE_PERMISSION_REPLY_FAILED: ";
+  if (message.startsWith(permissionFailure)) {
+    return i18n.t("chat.opencodePermissionReplyFailed", { detail: message.slice(permissionFailure.length) });
+  }
+  if (message === "CCGUI_QODER_MCP_LOGIN_INCOMPLETE") {
+    return i18n.t("chat.qoderMcpLoginIncomplete");
+  }
+  if (message === "CCGUI_QODER_MODEL_ID_UNSUPPORTED") {
+    return i18n.t("chat.qoderModelIdUnsupported");
+  }
+  return message;
 }
 
 /**
@@ -1437,7 +1458,7 @@ export function patchGrantBySeq(
     if (!cur) return {};
     let changed = false;
     const messages = cur.messages.map((m) => {
-      if (m.seq !== seq || m.role !== "grant" || !m.grant) return m;
+      if ((m.actionSeq ?? m.seq) !== seq || m.role !== "grant" || !m.grant) return m;
       changed = true;
       return { ...m, grant: patch(m.grant) };
     });
@@ -1446,11 +1467,11 @@ export function patchGrantBySeq(
   });
 }
 
-/** Patch a question card by its control-protocol request id (the settled
- * event carries the request id, not the row seq). */
+/** Control-protocol request IDs are scoped to the run that issued them. */
 export function patchQuestionByRequestId(
   set: (fn: (s: ChatStore) => Partial<ChatStore>) => void,
   key: string,
+  runId: string,
   requestId: string,
   patch: (question: NonNullable<Message["question"]>) => NonNullable<Message["question"]>,
 ) {
@@ -1459,9 +1480,12 @@ export function patchQuestionByRequestId(
     if (!cur) return {};
     let changed = false;
     const messages = cur.messages.map((m) => {
-      if (m.role !== "question" || m.question?.requestId !== requestId) return m;
+      const question = m.question;
+      if (m.role !== "question" || question?.runId !== runId || question.requestId !== requestId) return m;
+      const next = patch(question);
+      if (next === question) return m;
       changed = true;
-      return { ...m, question: patch(m.question) };
+      return { ...m, question: next };
     });
     if (!changed) return {};
     return { bySession: { ...s.bySession, [key]: { ...cur, messages } } };
@@ -1481,7 +1505,7 @@ export function patchQuestionBySeq(
     if (!cur) return {};
     let changed = false;
     const messages = cur.messages.map((m) => {
-      if (m.seq !== seq || m.role !== "question" || !m.question) return m;
+      if ((m.actionSeq ?? m.seq) !== seq || m.role !== "question" || !m.question) return m;
       changed = true;
       return { ...m, question: patch(m.question) };
     });
@@ -1507,19 +1531,8 @@ function onPermissionDenied(
   const path = data.path?.trim() || null;
   const message = (data.message ?? "").trim();
   const toolUseId = data.toolUseId?.trim() || null;
-  // Fold unflushed chunks first so the card lands after the streamed text.
-  const pending = drainPending(key);
   let rowSeq = -1;
-  deps.set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
-    const base = pending
-      ? applyStreamParts(
-          cur.messages,
-          pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
-        )
-      : cur.messages;
-    const messages = settleLiveRows(base);
+  updateLiveMessages(deps, key, event, (messages) => {
     // The result line repeats the turn's denials, and its copy can disagree
     // with the mid-turn one on path and text (e.g. a path scraped from the
     // error text vs none in the tool input): the same call id is the same
@@ -1530,31 +1543,16 @@ function onPermissionDenied(
         ((toolUseId !== null && m.grant?.toolUseId === toolUseId) ||
           ((path ? m.path === path : m.text === message) && m.grant?.status !== "declined")),
     );
-    // No new card, but the chunks drained above are out of the buffer now:
-    // keep them (still live, as the scheduled flush would), or the text
-    // streamed before this frame is lost.
-    if (dup) return pending ? { bySession: { ...s.bySession, [key]: { ...cur, messages: base } } } : {};
-    const seq = messages.length ? messages[messages.length - 1].seq + 1 : 1;
-    rowSeq = seq;
-    return {
-      bySession: {
-        ...s.bySession,
-        [key]: {
-          ...cur,
-          messages: [
-            ...messages,
-            {
-              role: "grant",
-              text: message,
-              path,
-              ts: new Date().toISOString(),
-              seq,
-              grant: { status: "pending" as const, toolUseId },
-            },
-          ],
-        },
-      },
-    };
+    if (dup) return null;
+    rowSeq = (messages.at(-1)?.seq ?? 0) + 1;
+    return [...messages, {
+      seq: rowSeq,
+      role: "grant",
+      text: message,
+      path,
+      ts: new Date().toISOString(),
+      grant: { status: "pending", toolUseId },
+    }];
   });
   // Preview the directory a grant would cover; failure is non-fatal — the
   // backend re-resolves inside grant_root.
@@ -1615,7 +1613,7 @@ function onToolPermission(
   let added = false;
   updateLiveMessages(deps, key, event, (messages) => {
     if (messages.some((m) => m.question?.permission &&
-      m.question.runId === event.runId && m.question.requestId === requestId)) return messages;
+      m.question.runId === event.runId && m.question.requestId === requestId)) return null;
     added = true;
     return [...messages, {
       seq: (messages.at(-1)?.seq ?? 0) + 1,
@@ -1659,11 +1657,12 @@ function onQuestion(
   }
   const rawQuestions = data.input?.questions;
   if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return;
-  const questions = localizeOmpPermissionQuestions(rawQuestions, data.input?.ompAcpPermission);
+  const ompPermission = data.input?.ompAcpPermission;
+  const questions = localizeOmpPermissionQuestions(rawQuestions, ompPermission);
   const method = data.input?.extui?.method;
   // The CLI's free-form editor, opened by a multi-select submit: the picked
   // labels travel as its text, so it must not surface as another card.
-  const editing = method === "editor" || method === "input" ? takeAskEditor(key) : undefined;
+  const editing = method === "editor" || method === "input" ? takeAskEditor(key, event.runId) : undefined;
   if (editing) {
     void ipc
       .answerQuestion(editing.runId, requestId, { [editing.base]: editing.text })
@@ -1679,7 +1678,7 @@ function onQuestion(
   // The CLI re-asks a multi-select question with a fresh request id after every
   // answer, so those frames resume the card the round already owns.
   const loop = askLoops.get(key);
-  if (loop && loop.base === frame.base) {
+  if (rpc && loop?.runId === event.runId && loop.base === frame.base) {
     if (loop.phase === "sent") {
       // It re-asked because the editor answer was lost: re-arm and re-send.
       loop.requestId = requestId;
@@ -1701,78 +1700,56 @@ function onQuestion(
     ? frame.selectedCount !== null ||
       declaredMulti(deps.get().bySession[key]?.messages ?? [], frame)
     : spec.multiSelect === true;
-  // Fold unflushed chunks first so the card lands after the streamed text.
-  const pending = drainPending(key);
   let rowSeq = -1;
-  deps.set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
-    const base = pending
-      ? applyStreamParts(
-          cur.messages,
-          pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
-        )
-      : cur.messages;
-    const messages = settleLiveRows(base);
+  updateLiveMessages(deps, key, event, (messages) => {
     // A replayed frame (initialize re-arm) must not double-render the card.
     const dup = messages.some(
-      (m) => m.role === "question" && m.question?.requestId === requestId,
+      (m) => m.role === "question" && m.question?.runId === event.runId && m.question.requestId === requestId,
     );
-    // No new card, but the chunks drained above are out of the buffer now:
-    // keep them (still live, as the scheduled flush would), or the text
-    // streamed before this frame is lost.
-    if (dup) return pending ? { bySession: { ...s.bySession, [key]: { ...cur, messages: base } } } : {};
-    const seq = messages.length ? messages[messages.length - 1].seq + 1 : 1;
-    rowSeq = seq;
-    return {
-      bySession: {
-        ...s.bySession,
-        [key]: {
-          ...cur,
-          messages: [
-            ...messages,
-            {
-              role: "question",
-              text: questions[0]?.question ?? "",
-              ts: new Date().toISOString(),
-              seq,
-              question: {
-                requestId,
-                runId: event.runId,
-                toolUseId: data.toolUseId ?? null,
-                // The CLI's runtime rows (free-form Other, done) are not the
-                // question's options: the card answers through the round.
-                questions:
-                  rpc && questions.length === 1
-                    ? [{ ...spec, multiSelect: multi, options: frame.options }]
-                    : questions,
-                status: "pending" as const,
-              },
-            },
-          ],
-        },
+    if (dup) return null;
+    rowSeq = (messages.at(-1)?.seq ?? 0) + 1;
+    return [...messages, {
+      seq: rowSeq,
+      role: "question",
+      text: spec.question ?? "",
+      ts: new Date().toISOString(),
+      question: {
+        requestId,
+        runId: event.runId,
+        toolUseId: data.toolUseId ?? null,
+        ...(ompPermission && { kind: "permission" as const }),
+        // The CLI's runtime rows (free-form Other, done) are not the
+        // question's options: the card answers through the round.
+        questions: rpc && questions.length === 1
+          ? [{ ...spec, multiSelect: multi, options: frame.options }]
+          : questions,
+        status: "pending",
       },
-    };
+    }];
   });
   if (rowSeq > 0 && rpc && multi) {
     openAskLoop(key, { base: frame.base, seq: rowSeq, requestId, runId: event.runId });
   }
-  if (rowSeq > 0) {
-    const qText = spec?.question || questions[0]?.question || "";
-    void notifyQuestion(key, qText);
-  }
+  if (rowSeq > 0) void notifyQuestion(key, spec.question || "");
 }
 
-/** Fold unflushed chunks before applying a live card update. */
+/** Fold unflushed chunks before applying a live card update. Returning null
+ * from the transform skips the card and keeps any drained rows live, so a
+ * replay cannot drop buffered text or split the next delta into a new row. */
 function updateLiveMessages(
   deps: EngineEventDeps,
   key: string,
   event: ChatEngineEvent,
   transform: (messages: Message[]) => Message[] | null,
+  review?: PlanReview,
 ) {
   const pending = drainPending(key);
   deps.set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
+    // A plan can arrive after done evicted the transcript. The card
+    // alone cannot stand in for a fully loaded page on the next visit.
+    const cur = s.bySession[key] ?? (event.kind === "plan_draft" || event.kind === "plan_review"
+      ? { ...EMPTY_SESSION, historyEvicted: true }
+      : EMPTY_SESSION);
     const base = pending
       ? applyStreamParts(
           cur.messages,
@@ -1781,8 +1758,13 @@ function updateLiveMessages(
         )
       : cur.messages;
     const next = transform(settleLiveRows(base));
-    if (!next) return {};
-    return { bySession: { ...s.bySession, [key]: { ...cur, messages: next } } };
+    if (!next && !pending) return s;
+    return {
+      bySession: { ...s.bySession, [key]: { ...cur, messages: next ?? base } },
+      ...(next && review && {
+        pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, [review], cur.planReviewResume),
+      }),
+    };
   });
 }
 
@@ -1835,10 +1817,10 @@ function onPlanReview(event: ChatEngineEvent, key: string, deps: EngineEventDeps
   }
   const statusOf = () =>
     planRevisionStatus(deps.get().bySession[key]?.messages ?? [], record.planId, record.revision);
-  const before = statusOf();
-  updateLiveMessages(deps, key, event, (messages) =>
-    applyPlanReview(messages, record),
-  );
+  const before = statusOf() ?? deps.get().pendingPlanReviewsByKey[key]?.find(
+    (item) => item.planId === record.planId && item.revision === record.revision,
+  )?.status;
+  updateLiveMessages(deps, key, event, (messages) => applyPlanReview(messages, record), record);
   // Notify a revision once, when it first enters review (new, or upgraded
   // from its draft). A re-broadcast, a replay that moves a deferred or
   // submitting card back, or a stale frame the card rejected stays silent.
@@ -1862,9 +1844,8 @@ function onPlanReviewSettled(
   const revision = typeof data.revision === "number" ? data.revision : -1;
   const status = data.status as PlanReviewStatus;
   if (!planId || revision < 0 || !PLAN_STATUSES.includes(status)) return;
-  updateLiveMessages(deps, key, event, (messages) =>
-    applyPlanSettled(messages, planId, revision, status),
-  );
+  patchPlanReview(deps.set, key, planId, revision, (record) =>
+    record.status === status ? record : { ...record, status }, true);
 }
 
 function onQuestionSettled(
@@ -1872,13 +1853,12 @@ function onQuestionSettled(
   key: string,
   deps: EngineEventDeps,
 ) {
-  const data = event.data as { requestId?: string; decision?: "allow" | "deny" } | null;
+  const data = event.data as { requestId?: string; decision?: "allow" | "deny"; status?: "answered" | "dismissed" } | null;
   const requestId = data?.requestId?.trim();
   if (!requestId) return;
-  patchQuestionByRequestId(deps.set, key, requestId, (question) => {
+  patchQuestionByRequestId(deps.set, key, event.runId, requestId, (question) => {
     if (question.status !== "pending") return question;
     if (question.permission) {
-      if (question.runId !== event.runId) return question;
       return {
         ...question,
         status: data?.decision === "allow" ? "answered" :
@@ -1886,10 +1866,14 @@ function onQuestionSettled(
         permission: { toolName: question.permission.toolName },
       };
     }
+    if (event.engine === "omp" && (data?.status === "answered" || data?.status === "dismissed")) {
+      return { ...question, status: data.status };
+    }
     return data?.decision ? question : { ...question, status: "cancelled" };
   });
   // A settled frame ends its round: whatever the CLI was waiting on is gone.
-  if (askLoops.get(key)?.requestId === requestId) askLoops.delete(key);
+  const loop = askLoops.get(key);
+  if (loop?.runId === event.runId && loop.requestId === requestId) askLoops.delete(key);
 }
 
 function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
@@ -1920,7 +1904,7 @@ function onRetry(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   }
   retryingKeys.add(key);
   if (!deps.get().retryingByKey[key]) {
-    deps.set((s) => ({ retryingByKey: setRetryingFlag(s.retryingByKey, key, true) }));
+    deps.set((s) => ({ retryingByKey: setSessionFlag(s.retryingByKey, key, true) }));
   }
   patchSession(deps.set, key, {
     retry: {
@@ -1939,7 +1923,7 @@ function clearRetry(key: string, deps: EngineEventDeps) {
   const state = deps.get();
   if (state.bySession[key]?.retry) patchSession(deps.set, key, { retry: null });
   if (state.retryingByKey[key]) {
-    deps.set((s) => ({ retryingByKey: setRetryingFlag(s.retryingByKey, key, false) }));
+    deps.set((s) => ({ retryingByKey: setSessionFlag(s.retryingByKey, key, false) }));
   }
 }
 
@@ -1966,7 +1950,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   // full TTL.
   if (event.engine === "claude") invalidateSlashCommandCatalog();
   clearRetry(key, deps);
-  askLoops.delete(key);
+  if (askLoops.get(key)?.runId === event.runId) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
   const data = event.data as { usage: unknown };
@@ -2056,8 +2040,8 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, false),
-      retryingByKey: setRetryingFlag(s.retryingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
   // The run is over: drop its routing entry so the map cannot grow forever.
@@ -2103,22 +2087,27 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
  *  events then flow like any live turn and its own `done` settles it again. */
 function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
   const state = deps.get();
+  const evictedKey = settledRuns.get(event.runId)?.evictedKey;
   const key =
     runRouting.get(event.runId) ??
     Object.keys(state.bySession).find((candidate) =>
       state.bySession[candidate]?.settledRunIds?.includes(event.runId),
-    );
-  if (!key) return;
+    ) ?? evictedKey;
+  if (!key || state.archivedSessionKeys?.[key]) return;
   settledRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
-    if (!cur?.settledRunIds?.includes(event.runId)) return {};
+    // Only the follow-up will be in memory. A later tab selection must
+    // still read the missing transcript, even after new messages arrive.
+    const partial = key === evictedKey && cur?.loading;
+    if (!partial && !cur?.settledRunIds?.includes(event.runId)) return {};
     return {
       bySession: {
         ...s.bySession,
         [key]: {
           ...cur,
-          settledRunIds: cur.settledRunIds.filter((id) => id !== event.runId),
+          ...(partial && { historyEvicted: true, loading: false, historyReadId: undefined }),
+          settledRunIds: cur?.settledRunIds?.filter((id) => id !== event.runId),
         },
       },
     };
@@ -2142,13 +2131,14 @@ function adoptObservedRun(
   const cur = deps.get().bySession[key];
   if (!cur?.streaming) {
     patchSession(deps.set, key, {
+      ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),
     });
   }
   if (!deps.get().streamingByKey[key]) {
     deps.set((s) => ({
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, true),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, true),
     }));
   }
 }
@@ -2158,7 +2148,7 @@ function adoptObservedRun(
 // Bound this history; real new turns always carry a fresh runId.
 // Exported like runRouting so tests can reset it — reusing one runId across
 // tests would otherwise leak the previous test's terminal state.
-export const settledRuns = new Map<string, "done" | "error">();
+export { settledRuns };
 const MAX_SETTLED_RUNS = 256;
 
 // 精确停止等待 IPC 回执时暂存终态，避免终态提前清理共享会话键。
@@ -2199,7 +2189,8 @@ export function handleEngineEvents(
       reopenSettledRun(event, deps);
       continue;
     }
-    const settled = settledRuns.get(event.runId);
+    const terminal = settledRuns.get(event.runId);
+    const settled = terminal?.kind;
     // Plans outlive their run's terminal event: expire_parked_plans settles
     // parked approvals after done/error at teardown (either order for a
     // kill), so plan events must reach the switch even then.
@@ -2207,8 +2198,8 @@ export function handleEngineEvents(
       event.kind === "plan_draft" ||
       event.kind === "plan_review" ||
       event.kind === "plan_review_settled";
-    const isToolPermissionDecision = event.kind === "question_settled" &&
-      Boolean((event.data as { decision?: string } | null)?.decision);
+    const isCardSettlement =
+      event.kind === "question_settled" || event.kind === "plan_review_settled";
     // EOF stderr/failure can follow Done, and the turn's final usage report
     // can trail either terminal event. Keep those, but never adopt the run
     // again or drain its queue a second time.
@@ -2216,12 +2207,10 @@ export function handleEngineEvents(
       settled &&
       !(
         event.kind === "usage" ||
-        event.kind === "plan_review_settled" ||
-        isToolPermissionDecision ||
+        isCardSettlement ||
         (settled === "done" &&
           (event.kind === "warn" ||
             event.kind === "error" ||
-            event.kind === "question_settled" ||
             // A next_turn review can arrive after its plan turn's done.
             event.kind === "plan_draft" ||
             event.kind === "plan_review"))
@@ -2231,7 +2220,7 @@ export function handleEngineEvents(
     // A fast engine's events can land before the send returns its run id:
     // adopt the pre-registered lifecycle (and route the run) so no session,
     // runtime, or afterTurn event is dropped.
-    if (bindUnboundRun(event)) {
+    if (!settled && !isCardSettlement && bindUnboundRun(event)) {
       const lifecycle = runLifecycles.get(event.runId);
       if (lifecycle) {
         void reapOrphanedRuns(
@@ -2253,19 +2242,12 @@ export function handleEngineEvents(
       replayBufferedEngineEvents(event.runId, deps);
     }
     const state = deps.get();
-    let key = runRouting.get(event.runId) ?? Object.keys(state.bySession).find(
+    let key = runRouting.get(event.runId) ?? terminal?.evictedKey ?? Object.keys(state.bySession).find(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     );
     if (key) touchRun(event.runId);
     if (!key && event.sessionId) {
       key = sessionKey(event.engine, event.sessionId, "");
-      // sessionId-only key lacks workspace; find active match
-      if (!(key in state.bySession)) {
-        const match = Object.keys(state.bySession).find(
-          (k) => k === key || k.endsWith(`/${event.sessionId}`),
-        );
-        if (match) key = match;
-      }
     }
     if (!key) {
       if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
@@ -2273,8 +2255,9 @@ export function handleEngineEvents(
       }
       continue;
     }
-    if (event.kind === "done" || event.kind === "error") {
-      settledRuns.set(event.runId, event.kind);
+    if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
+    if (!settled && (event.kind === "done" || event.kind === "error")) {
+      settledRuns.set(event.runId, { kind: event.kind });
       if (settledRuns.size > MAX_SETTLED_RUNS) {
         settledRuns.delete(settledRuns.keys().next().value!);
       }
@@ -2283,12 +2266,13 @@ export function handleEngineEvents(
       // is per computer-use send (messaging.ts); the call is idempotent.
       void ipc.computerUseSetActive?.(false)?.catch(() => {});
     }
-    if (!isPlanEvent && !isToolPermissionDecision &&
-      state.bySession[key]?.settledRunIds?.includes(event.runId)) {
+    if (!isPlanEvent && !isCardSettlement &&
+      (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
       // A usage report trailing the terminal event carries the turn's final
       // occupancy. Re-read it from the transcript instead of patching the
       // settled state — the file can lag the event, and refreshSessionUsage
       // retries briefly for exactly that.
+      if (!state.bySession[key]) continue;
       if (event.kind === "usage") {
         void deps.refreshSessionUsage?.(key)?.catch(() => {});
       } else if (
@@ -2311,7 +2295,7 @@ export function handleEngineEvents(
     // adopt any run still talking, let done/error settle it below. A denial
     // is excluded on purpose: the CLI has stopped to ask, and the grant
     // card's resend has to stay available while it waits.
-    if (!settled && event.kind !== "done" && event.kind !== "error" && event.kind !== "permission_denied") {
+    if (!settled && !isCardSettlement && event.kind !== "done" && event.kind !== "error" && event.kind !== "permission_denied") {
       adoptObservedRun(event, key, deps);
     }
 

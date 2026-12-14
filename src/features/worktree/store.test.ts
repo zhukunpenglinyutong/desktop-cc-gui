@@ -17,11 +17,15 @@ vi.mock("@/lib/transport", () => ({
 
 const refreshWorkspacesMock = vi.fn();
 const startNewChatMock = vi.fn();
+const setWorkspaceArchivedMock = vi.fn();
+let archivedWorkspaces: string[] = [];
 vi.mock("@/features/chat/store", () => ({
   useChatStore: {
     getState: () => ({
       refreshWorkspaces: refreshWorkspacesMock,
       startNewChat: startNewChatMock,
+      setWorkspaceArchived: setWorkspaceArchivedMock,
+      archivedWorkspaces,
     }),
   },
 }));
@@ -68,6 +72,8 @@ describe("worktree store", () => {
     listenMock.mockReset().mockResolvedValue(() => {});
     refreshWorkspacesMock.mockReset().mockResolvedValue(undefined);
     startNewChatMock.mockReset();
+    setWorkspaceArchivedMock.mockReset().mockResolvedValue(undefined);
+    archivedWorkspaces = [];
     dismissCenterSurfacesMock.mockReset();
   });
 
@@ -119,6 +125,23 @@ describe("worktree store", () => {
     await vi.waitFor(() => expect(refreshWorkspacesMock).toHaveBeenCalled());
     expect(startNewChatMock).not.toHaveBeenCalled();
     expect(dismissCenterSurfacesMock).not.toHaveBeenCalled();
+  });
+
+  it("done under an archived parent unarchives it so the worktree nests instead of floating top-level", async () => {
+    archivedWorkspaces = ["ws-parent"];
+    const id = startOne(false);
+    useWorktreeStore.getState().applyProgress(progress(id, "done"));
+
+    await vi.waitFor(() => expect(setWorkspaceArchivedMock).toHaveBeenCalledWith("ws-parent", false));
+  });
+
+  it("done under a visible parent leaves archive state alone", async () => {
+    archivedWorkspaces = ["ws-other"];
+    const id = startOne(false);
+    useWorktreeStore.getState().applyProgress(progress(id, "done"));
+
+    await vi.waitFor(() => expect(refreshWorkspacesMock).toHaveBeenCalled());
+    expect(setWorkspaceArchivedMock).not.toHaveBeenCalled();
   });
 
   it("failed keeps the row with the error kind for retry", () => {

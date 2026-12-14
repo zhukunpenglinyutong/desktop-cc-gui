@@ -13,10 +13,12 @@ import { errorText } from "@/lib/errors";
 import { ipc, worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { isWeb, pickDirectories } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
+import { sessionTitle } from "@/lib/session-title";
 import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups } from "./store";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { dismissCenterSurfaces } from "./center-surfaces";
 import { focusComposerWhenVisible } from "./focus-composer";
+import { sessionFromThreadId } from "./split/store";
 import { relativeTime } from "./time";
 import { useWorkspaceUIHooks, workspaceLabelSuffix } from "./workspace-ui-bridge";
 import type { ChatPageDialog } from "./ChatPageDialogs";
@@ -133,13 +135,32 @@ export function useChatSidebar({
         : [],
     [draftTabsKey],
   );
+  // A scan can see just the transcript header before the first turn lands.
+  // Remote sources don't report counts. Keep named forks and pinned entries.
+  const emptyKeys = useMemo(() => new Set(
+    sessions
+      .filter((s) => !s.remote && s.messageCount === 0 && !s.pinned && !sessionTitle(s, "") && !s.preview?.trim())
+      .map((s) => sessionKey(s.engine, s.sessionId, s.workspacePath)),
+  ), [sessions]);
+  // Check only cached conversations on stream updates. Changes to the message
+  // text must not invalidate the whole sidebar.
+  const populatedKeys = useChatStore(useShallow((state) =>
+    emptyKeys.size === 0 ? [] : Object.keys(state.bySession).filter(
+      (key) => emptyKeys.has(key) && state.bySession[key].messages.length > 0,
+    ),
+  ));
   const repos: AiChatRepo[] = useMemo(() => {
     const groups = sortedWorkspaceGroups(workspaceGroups);
     const groupIds = new Set(groups.map((group) => group.id));
     const firstWorkspace = parentWorkspaces.find((w) => !w.groupId || !groupIds.has(w.groupId))
       ?? groups.map((group) => parentWorkspaces.find((w) => w.groupId === group.id)).find(Boolean)
       ?? parentWorkspaces[0];
-    const sorted = [...sessions].sort((a, b) => {
+    const untitled = t("chat.untitledSession");
+    const hidden = new Set(emptyKeys);
+    for (const key of populatedKeys) hidden.delete(key);
+    const sorted = sessions.filter((s, i) =>
+      threadStreaming[i] || threadRetrying[i] || !hidden.has(sessionKey(s.engine, s.sessionId, s.workspacePath)),
+    ).sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
     });
@@ -186,7 +207,7 @@ export function useChatSidebar({
             return [
               {
                 id: `${s.engine}/${s.sessionId}`,
-                label: s.customTitle || s.title || s.sessionId.slice(0, 8),
+                label: sessionTitle(s, untitled),
                 engine: s.engine,
                 time: relativeTime(s.updatedAt),
                 pinned: s.pinned,
@@ -200,7 +221,7 @@ export function useChatSidebar({
       };
     };
     return parentWorkspaces.map((w) => buildRepo(w, w.id === firstWorkspace?.id));
-  }, [parentWorkspaces, childrenByParent, workspaceGroups, workspaceAliases, sessions, draftTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t]);
+  }, [parentWorkspaces, childrenByParent, workspaceGroups, workspaceAliases, sessions, emptyKeys, populatedKeys, draftTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t]);
   // 工作区二级分类: bucket repos by their workspace's group assignment.
   // Ungrouped repos come first (no header), then groups in settings order.
   // Empty groups stay in the tree — the sidebar renders them like populated
@@ -273,17 +294,15 @@ export function useChatSidebar({
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces();
-      const session = sessionById.get(id);
-      if (session) {
+      const session = sessionById.get(id) ?? sessionFromThreadId(id) ??
+        useChatStore.getState().pendingPlanReviewsByKey[id]?.[0];
+      if (!session) return;
+      if (session.sessionId === null) {
+        focusTab(session.engine, null, session.workspacePath);
+      } else {
         void selectSession(session.engine, session.sessionId, session.workspacePath);
-        collapseSidebarOnMobile();
-        return;
       }
-      const draft = parseDraftSessionKey(id);
-      if (draft) {
-        focusTab(draft.engine, null, draft.workspacePath);
-        collapseSidebarOnMobile();
-      }
+      collapseSidebarOnMobile();
     },
     [sessionById, selectSession, focusTab, collapseSidebarOnMobile],
   );

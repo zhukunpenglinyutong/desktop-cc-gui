@@ -55,6 +55,7 @@ class WebBridge {
   private ws: WebSocket | null = null;
   private openGate: Promise<void> | null = null;
   private openResolve: (() => void) | null = null;
+  private closeGate: Promise<void> | null = null;
   private nextId = 1;
   private pending = new Map<number, PendingReq>();
   private listeners = new Map<string, Set<Listener>>();
@@ -65,11 +66,11 @@ class WebBridge {
 
   /** Connect if needed; resolves once the socket is open. */
   private ensure(): Promise<void> {
-    if (
-      this.ws &&
-      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
-    ) {
-      return this.openGate!;
+    if (this.ws) {
+      if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
+        return this.openGate!;
+      }
+      return this.closeGate!.then(() => this.ensure());
     }
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const params = new URLSearchParams({ token: webToken ?? "" });
@@ -81,8 +82,10 @@ class WebBridge {
     const ws = new WebSocket(`${proto}://${location.host}/ws?${params}`);
     this.ws = ws;
     const { promise, resolve } = Promise.withResolvers<void>();
+    const { promise: closeGate, resolve: resolveClose } = Promise.withResolvers<void>();
     this.openGate = promise;
     this.openResolve = resolve;
+    this.closeGate = closeGate;
     ws.onopen = () => {
       this.retryMs = 1000;
       resolve();
@@ -93,9 +96,10 @@ class WebBridge {
     ws.binaryType = "arraybuffer";
     let received = Promise.resolve();
     let gzip = false;
+    let closed = false;
     ws.onmessage = ({ data }) => {
+      if (closed || this.ws !== ws) return;
       received = received.then(async () => {
-        if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
         let text: string;
         try {
           text = typeof data === "string" ? data : await decodeRemoteFrame(data as ArrayBuffer, gzip);
@@ -104,12 +108,22 @@ class WebBridge {
           ws.close();
           return;
         }
-        if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
         const negotiated = this.onMessage(text);
         if (negotiated !== undefined) gzip = offerGzip && negotiated;
-      }).catch(() => {});
+      }).catch((error: unknown) => {
+        console.error("Failed to process remote message", error);
+      });
     };
-    ws.onclose = () => this.onClose(ws);
+    ws.onclose = () => {
+      closed = true;
+      void received.finally(() => {
+        try {
+          this.onClose(ws);
+        } finally {
+          resolveClose();
+        }
+      });
+    };
     ws.onerror = () => {
       // onclose follows and handles the retry.
     };
@@ -149,7 +163,13 @@ class WebBridge {
     }
     if (msg.type === "event" && typeof msg.name === "string") {
       const subs = this.listeners.get(msg.name);
-      if (subs) for (const cb of subs) cb(msg.payload);
+      if (subs) for (const cb of subs) {
+        try {
+          cb(msg.payload);
+        } catch (error) {
+          console.error("Remote event listener failed", error);
+        }
+      }
     }
   }
 
@@ -157,6 +177,7 @@ class WebBridge {
     if (this.ws !== ws) return;
     this.ws = null;
     this.openGate = null;
+    this.closeGate = null;
     // Release waiters parked in ensure(); invoke re-checks readyState and
     // throws instead of hanging when the socket never opened.
     this.openResolve?.();

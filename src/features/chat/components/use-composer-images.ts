@@ -56,10 +56,9 @@ function withImages(
   paths: string[],
 ): ComposerAttachments {
   if (paths.length === 0) return current;
-  const seen = new Set(current.images);
-  const added = paths.filter((path) => !seen.has(path));
-  if (added.length === 0) return current;
-  return { ...current, images: [...current.images, ...added], error: null };
+  const images = new Set([...current.images, ...paths]);
+  if (images.size === current.images.length && current.error === null) return current;
+  return { ...current, images: [...images], error: null };
 }
 
 export function useComposerImages(sessionKey: string): ComposerImages {
@@ -76,24 +75,24 @@ export function useComposerImages(sessionKey: string): ComposerImages {
    *  Moves are rare, so re-creating the callbacks on each one is cheap. */
   const keySeq = useChatStore((s) => s.composerAttachmentMoves.seq);
 
-  /** Read-modify-write of THIS session's slice. The key is captured per
-   *  call: an async paste/import that resolves after the user switched tabs
-   *  still lands on the conversation it was started for. Async writes pass
-   *  the move-log position they started at (`since`), so a conversation that
-   *  changed key meanwhile (pending tab → native id) is followed to its new
-   *  key instead of leaving the picture under the old one. */
+  // A stale dialog can call even the synchronous error path. Resolve every
+  // callback against its own render and stop before further IPC on removal.
+  const target = useCallback(() => {
+    const state = useChatStore.getState();
+    const key = resolveAttachmentKey(state.composerAttachmentMoves, sessionKey, keySeq);
+    return key !== null && !state.archivedSessionKeys[key] ? key : null;
+  }, [sessionKey, keySeq]);
+
   const update = useCallback(
-    (fn: (current: ComposerAttachments) => ComposerAttachments, since?: number) => {
-      const state = useChatStore.getState();
-      const key =
-        since === undefined
-          ? sessionKey
-          : resolveAttachmentKey(state.composerAttachmentMoves, sessionKey, since);
-      const current = state.composerAttachments[key] ?? EMPTY_ATTACHMENTS;
+    (fn: (current: ComposerAttachments) => ComposerAttachments) => {
+      const key = target();
+      if (key === null) return false;
+      const current = useChatStore.getState().composerAttachments[key] ?? EMPTY_ATTACHMENTS;
       const next = fn(current);
       if (next !== current) setComposerAttachments(key, next);
+      return true;
     },
-    [sessionKey, setComposerAttachments],
+    [target, setComposerAttachments],
   );
 
   /** Drop one attachment and its preview. */
@@ -126,7 +125,7 @@ export function useComposerImages(sessionKey: string): ComposerImages {
    * then fill in size (from the data URL payload) and pixel dimensions (from
    * decoding the image). Unreadable/oversized files simply get no thumbnail —
    * the chip falls back to a plain filename. */
-  const loadPreview = useCallback((path: string, name: string, since: number) => {
+  const loadPreview = useCallback((path: string, name: string) => {
     ipc
       .readFile(path)
       .then(async (content) => {
@@ -153,7 +152,6 @@ export function useComposerImages(sessionKey: string): ComposerImages {
                   },
                 }
               : current,
-          since,
         );
       })
       .catch(() => {});
@@ -161,8 +159,7 @@ export function useComposerImages(sessionKey: string): ComposerImages {
 
   const pasteImages = useCallback(
     (files: File[]) => {
-      const since = keySeq;
-      update((current) => (current.error === null ? current : { ...current, error: null }));
+      if (!update((current) => (current.error === null ? current : { ...current, error: null }))) return;
       for (const file of files) {
         const ext = file.type.split("/")[1]?.toLowerCase() ?? "png";
         if (!IMAGE_EXTENSIONS.includes(ext)) continue;
@@ -171,12 +168,11 @@ export function useComposerImages(sessionKey: string): ComposerImages {
         reader.onload = () => {
           const dataUrl = typeof reader.result === "string" ? reader.result : "";
           const base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
-          if (!base64) return;
+          if (!base64 || target() === null) return;
           ipc
             .savePastedImage(base64, ext)
             .then((path) => {
-              update((current) => withImages(current, [path]), since);
-              loadPreview(path, name, since);
+              if (update((current) => withImages(current, [path]))) loadPreview(path, name);
             })
             .catch((err) =>
               update(
@@ -184,14 +180,13 @@ export function useComposerImages(sessionKey: string): ComposerImages {
                   ...current,
                   error: t("chat.imagePasteFailed", { message: String(err) }),
                 }),
-                since,
               ),
             );
         };
         reader.readAsDataURL(file);
       }
     },
-    [keySeq, t, update, loadPreview],
+    [target, t, update, loadPreview],
   );
 
   /** Import user-picked image files: copy them into the app sandbox (picked
@@ -207,13 +202,13 @@ export function useComposerImages(sessionKey: string): ComposerImages {
         }));
         return;
       }
-      const since = keySeq;
+      if (target() === null) return;
       ipc
-        .importAttachments(paths)
+        .importAttachments([...new Set(paths)])
         .then((imported) => {
-          update((current) => withImages({ ...current, error: null }, imported), since);
-          for (const path of imported) {
-            loadPreview(path, fileName(path), since);
+          if (!update((current) => withImages(current, imported))) return;
+          for (const path of new Set(imported)) {
+            loadPreview(path, fileName(path));
           }
         })
         .catch((err) =>
@@ -222,11 +217,10 @@ export function useComposerImages(sessionKey: string): ComposerImages {
               ...current,
               error: t("chat.imageImportFailed", { message: String(err) }),
             }),
-            since,
           ),
         );
     },
-    [keySeq, t, update, loadPreview],
+    [target, t, update, loadPreview],
   );
 
   return useMemo(

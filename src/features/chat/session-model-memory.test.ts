@@ -100,7 +100,7 @@ describe("a session's provider and model memory", () => {
       sessions: [meta(SENT)],
       active: tab,
       openTabs: [tab],
-      bySession: { [KEY]: { ...EMPTY_SESSION, activeModel: SENT } },
+      bySession: { [KEY]: { ...EMPTY_SESSION, activeModel: SENT, requestedModel: SENT } },
     });
 
     await useChatStore.getState().send("继续", []);

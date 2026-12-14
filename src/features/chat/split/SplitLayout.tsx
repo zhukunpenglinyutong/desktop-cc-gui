@@ -7,6 +7,7 @@ import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-ch
 import { EmptyState } from "@/components/base/empty-state";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import type { EngineInfo, Workspace } from "@/lib/ipc";
+import { sessionTitle } from "@/lib/session-title";
 import { cx } from "@/utils/cx";
 import { ChatConversation } from "../components/ChatConversation";
 import { focusComposerWhenVisible } from "../focus-composer";
@@ -166,7 +167,7 @@ const SplitPaneView = memo(function SplitPaneView({
     const meta = sessions.find(
       (item) => item.engine === session.engine && item.sessionId === session.sessionId,
     );
-    return meta?.customTitle || meta?.title || session.sessionId.slice(0, 8);
+    return meta ? sessionTitle(meta, t("chat.untitledSession")) : t("chat.newChat");
   }, [session, sessions, t]);
   const dragPayload = useMemo(
     () => ({ kind: "pane" as const, paneId: pane.id, label: title }),
