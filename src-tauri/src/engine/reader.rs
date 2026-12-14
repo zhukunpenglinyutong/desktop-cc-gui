@@ -36,6 +36,7 @@ pub(crate) const READER_SETTLE_GRACE: std::time::Duration = std::time::Duration:
 /// of parking on the grandchild forever (which leaked the run's registry
 /// entries — ps shows no process, yet the concurrency gate stays full).
 pub(crate) const POST_EXIT_DRAIN: std::time::Duration = std::time::Duration::from_millis(200);
+const PREDICTION_EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 /// Hard cap on one NDJSON line from an engine. Real events are kilobytes;
 /// `BufReader::lines` has no limit, so a runaway engine writing without
 /// newlines would buffer the line whole and OOM the host.
@@ -222,6 +223,10 @@ pub(crate) struct TurnState {
     /// 回复已结束但允许接收预测；使用固定截止时间，不被其它输出无限延长。
     prompt_suggestion_deadline: Option<tokio::time::Instant>,
     prompt_suggestion_received: bool,
+    /// CLI 拒绝初始化能力或本地无模型回合（num_turns == 0）时置位，Done 后直接关闭 stdin。
+    prompt_suggestion_disabled: bool,
+    /// 预测超时主动收敛时置位，避免把随后终止进程导致的非零退出误报为 engine stderr 警告。
+    prompt_suggestion_expired: bool,
 }
 impl TurnState {
     pub(crate) fn new(preassigned: Option<String>) -> Self {
@@ -243,6 +248,8 @@ impl TurnState {
             awaiting_followup: false,
             prompt_suggestion_deadline: None,
             prompt_suggestion_received: false,
+            prompt_suggestion_disabled: false,
+            prompt_suggestion_expired: false,
         }
     }
 
@@ -507,19 +514,36 @@ impl TurnCore {
     }
 
     pub(crate) fn complete_for_prediction(&self, state: &mut TurnState, usage: Option<Value>) -> bool {
-        let parked = self.registry.park_prediction(&self.run_id);
         let session_id = state.native_session_id.clone();
+        let parked = self.registry.park_prediction(&self.engine_id, &self.run_id, session_id.as_deref());
         self.dispatch(state, EngineEvent::Done { session_id, usage }, parked);
         parked
     }
 
     fn expire_prompt_suggestion(&self, state: &mut TurnState) {
+        state.prompt_suggestion_expired = true;
         self.dispatch_event(state, EngineEvent::PromptSuggestion(None));
-        // 退出监视器可能一直持有 child 锁；不能 await 这把锁来终止同一个进程。
-        // 复用带 PID 守卫的本应用进程组终止路径，保持 reader 可继续收敛。
+    }
+
+    fn finish_claude_prediction(&self) {
+        let Some(entry) = self.registry.prediction(&self.run_id) else { return; };
+        // 退出监视器可能一直持有 child 锁。先发 EOF，若仍未退出再走进程组终止路径。
         let registry = Arc::clone(&self.registry);
-        let run_id = self.run_id.clone();
-        tokio::task::spawn_blocking(move || registry.kill(&run_id));
+        tokio::spawn(async move {
+            if let Some(stdin) = &entry.stdin {
+                let until = tokio::time::Instant::now() + PREDICTION_EXIT_GRACE;
+                if let Ok(mut guard) = tokio::time::timeout_at(until, stdin.lock()).await {
+                    guard.take();
+                }
+                tokio::time::sleep_until(until).await;
+            }
+            if entry.killed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if let Err(error) = tokio::task::spawn_blocking(move || registry.stop_prediction_if_current(entry)).await {
+                eprintln!("[engine] stopping Claude prompt prediction failed: {error}");
+            }
+        });
     }
 
     fn dispatch(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
@@ -588,12 +612,15 @@ impl TurnCore {
         }
         match event {
             EngineEvent::PromptSuggestion(text) => {
-                if self.prompt_suggestions && state.saw_done && !state.saw_error && !state.prompt_suggestion_received {
+                if !state.saw_done && !state.saw_error && text.is_none() {
+                    state.prompt_suggestion_disabled = true;
+                } else if self.prompt_suggestions && state.saw_done && !state.saw_error
+                    && !state.prompt_suggestion_disabled && !state.prompt_suggestion_received
+                {
                     state.prompt_suggestion_received = true;
                     state.push(&self.sink, &self.run_id, &self.engine_id, "prompt_suggestion", serde_json::json!({ "text": text }));
-                    if self.engine_id == "claude" && !state.awaiting_followup {
-                        state.prompt_suggestion_deadline = None;
-                        self.registry.close_stdin(&self.run_id);
+                    if state.prompt_suggestion_deadline.take().is_some() {
+                        self.finish_claude_prediction();
                     }
                 }
             }
@@ -1154,7 +1181,11 @@ impl TurnCore {
                     // The turn is over: EOF the interactive stdin so the CLI
                     // exits instead of waiting for a next message forever.
                     if !keep_stdin {
-                        if self.prompt_suggestions && self.engine_id == "claude" && self.registry.park_prediction(&self.run_id) {
+                        if self.prompt_suggestions
+                            && self.engine_id == "claude"
+                            && !state.prompt_suggestion_disabled
+                            && self.registry.park_prediction(&self.engine_id, &self.run_id, state.native_session_id.as_deref())
+                        {
                             state.prompt_suggestion_deadline = Some(tokio::time::Instant::now() + super::prompt_suggestions::TIMEOUT);
                         } else {
                             self.registry.close_stdin(&self.run_id);
@@ -1742,6 +1773,10 @@ pub(crate) async fn run_process_reader(
         }
     }
 
+    // stdout 提前关闭后不再轮询预测计时器；不能带着打开的 stdin 等待 CLI 退出。
+    if state.prompt_suggestion_deadline.is_some() && !child_exited {
+        ctx.core.expire_prompt_suggestion(&mut state);
+    }
     // Wait for exit
     let status = {
         let mut guard = ctx.child.lock().await;
@@ -1777,18 +1812,11 @@ pub(crate) async fn run_process_reader(
     ));
     // Pending questions die with the run: settle their cards so the UI never
     // leaves an answerable question pointing at a dead process.
-    for key in [
-        state.native_session_id.clone(),
-        Some(ctx.core.run_id.clone()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for request_id in ctx.core.registry.take_questions(&key) {
-            ctx.dispatch_event(&mut state, EngineEvent::QuestionSettled { request_id });
-        }
-        expire_parked_plans(&ctx.core, &mut state, &key);
+    // 会话别名可能已经属于下一轮；run id 始终保留并共享同一份问题及计划。
+    for request_id in ctx.core.registry.take_questions(&ctx.core.run_id) {
+        ctx.dispatch_event(&mut state, EngineEvent::QuestionSettled { request_id });
     }
+    expire_parked_plans(&ctx.core, &mut state, &ctx.core.run_id);
     // Drain this run's registry entries: under the native session id after
     // rekey, and under the run id when the session id never arrived.
     if let Some(key) = state.native_session_id.clone() {
@@ -1812,8 +1840,11 @@ pub(crate) async fn run_process_reader(
         .lock()
         .map(|g| redact_secrets(g.trim()))
         .unwrap_or_default();
+    let killed = ctx.killed.load(std::sync::atomic::Ordering::SeqCst);
     let failed = status.map(|s| !s.success()).unwrap_or(true);
-    if failed && !state.saw_error && !stderr_tail.is_empty() {
+    let post_done_cleanup_kill = state.saw_done && (state.prompt_suggestion_expired
+        || (killed && ctx.core.prompt_suggestions));
+    if failed && !state.saw_error && !post_done_cleanup_kill && !stderr_tail.is_empty() {
         state.push(
             &ctx.core.sink,
             &ctx.core.run_id,
@@ -1824,7 +1855,6 @@ pub(crate) async fn run_process_reader(
     }
 
     if !state.saw_done && !state.saw_error && !state.awaiting_followup {
-        let killed = ctx.killed.load(std::sync::atomic::Ordering::SeqCst);
         if killed {
             // User-initiated stop: commit whatever streamed so far as a
             // normal turn end — a SIGKILL'd child is not a failure.

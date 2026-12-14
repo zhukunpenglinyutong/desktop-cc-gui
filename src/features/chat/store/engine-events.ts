@@ -81,7 +81,10 @@ import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import type { AfterTurnEvent, InternalMessageCapture, WorkspaceMetadata } from "@ccgui/plugin-sdk";
 import { migrateSelectedBot } from "@/features/bots/selected-bot";
-import { beginPromptSuggestionTurn, bindPromptSuggestionRun, invalidatePromptSuggestionRun, observePromptSuggestion } from "../prompt-suggestions";
+import {
+  beginPromptSuggestionTurn, bindPromptSuggestionRun, invalidatePromptSuggestionRun,
+  migratePromptSuggestionRun, observePromptSuggestion,
+} from "../prompt-suggestions";
 
 interface RunLifecycle {
   turnId: string;
@@ -1047,6 +1050,7 @@ function onSession(
   }
 
   void reapOrphanedRuns(deps.set, routeRun(event.runId, newKey));
+  migratePromptSuggestionRun(event.runId, newKey);
   // Unflushed stream chunks sit under the pre-migration key; move them too.
   migratePendingStream(fromKey, newKey);
   // A delta-only engine reports no native id from the send, so a remembered
@@ -2090,7 +2094,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
  *  a follow-up turn on its own. The run was settled at `done`, so reopen it:
  *  forget the terminal fact and re-adopt it as running — the follow-up's
  *  events then flow like any live turn and its own `done` settles it again. */
-function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
+function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): string | undefined {
   const state = deps.get();
   const evictedKey = settledRuns.get(event.runId)?.evictedKey;
   const key =
@@ -2098,7 +2102,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
     Object.keys(state.bySession).find((candidate) =>
       state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     ) ?? evictedKey;
-  if (!key || state.archivedSessionKeys?.[key]) return;
+  if (!key || state.archivedSessionKeys?.[key]) return undefined;
   settledRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
@@ -2118,6 +2122,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
     };
   });
   adoptObservedRun(event, key, deps);
+  return key;
 }
 
 /** Mark a session running off an event of a turn this client never sent: the
@@ -2175,9 +2180,13 @@ export function handleEngineEvents(
   for (const event of events) {
     // 预测是完成后的旁路信息，不重新登记运行、不触发插件回合或消息持久化。
     if (event.kind === "prompt_suggestion") {
-      if (!interruptingRunTerminals.has(event.runId)) {
-        const key = runRouting.get(event.runId) ?? (event.sessionId ? sessionKey(event.engine, event.sessionId, "") : undefined);
-        if (key) observePromptSuggestion(key, event);
+      const settled = settledRuns.get(event.runId);
+      if (!interruptingRunTerminals.has(event.runId) && settled?.kind !== "error") {
+        const key =
+          runRouting.get(event.runId) ??
+          settled?.evictedKey ??
+          (event.sessionId ? sessionKey(event.engine, event.sessionId, "") : undefined);
+        observePromptSuggestion(key, event);
       }
       continue;
     }
@@ -2199,8 +2208,10 @@ export function handleEngineEvents(
       continue;
     }
     if (event.kind === "turn_resumed") {
-      if (event.sessionId) beginPromptSuggestionTurn(sessionKey(event.engine, event.sessionId, ""), event.runId, true);
-      reopenSettledRun(event, deps);
+      const reopenedKey =
+        reopenSettledRun(event, deps) ??
+        (event.sessionId ? sessionKey(event.engine, event.sessionId, "") : undefined);
+      if (reopenedKey) beginPromptSuggestionTurn(reopenedKey, event.runId, true);
       continue;
     }
     const terminal = settledRuns.get(event.runId);

@@ -364,10 +364,20 @@ fn handle_server_request(
             if cards.is_empty() {
                 // A question the card UI cannot render must not wedge the turn:
                 // an empty answer reads as "no answer" and lets the model go on.
-                return Handled::Answer(jsonrpc_result_response(id, json!({ "answers": {} })));
+                return decline_server_request(method, id);
             }
             park_question(core, state, id, params, cards, ids);
             Handled::Parked
+        }
+        _ => decline_server_request(method, id),
+    }
+}
+
+/// 不允许交互的请求统一拒绝或空答，不弹卡片、不授予工具权限。
+fn decline_server_request(method: &str, id: &Value) -> Handled {
+    match method {
+        "item/tool/requestUserInput" => {
+            Handled::Answer(jsonrpc_result_response(id, json!({ "answers": {} })))
         }
         // Always declined: `approvalPolicy` is pinned to "never" and the
         // sandbox is the boundary this app chose, so approving here would be a
@@ -1642,19 +1652,11 @@ async fn settle(
     // terminal dispatch, or the monotonic saw_done/saw_error guard in
     // dispatch_event would drop these and leave answerable cards pointing at a
     // settled turn.
-    for key in [
-        state.native_session_id.clone(),
-        Some(core.run_id.clone()),
-        preassigned_session_id.clone(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for request_id in core.registry.take_questions(&key) {
-            core.dispatch_event(state, EngineEvent::QuestionSettled { request_id });
-        }
-        super::reader::expire_parked_plans(core, state, &key);
+    // 完成后的预测阶段已释放会话别名，不能误清新回合的卡片。
+    for request_id in core.registry.take_questions(&core.run_id) {
+        core.dispatch_event(state, EngineEvent::QuestionSettled { request_id });
     }
+    super::reader::expire_parked_plans(core, state, &core.run_id);
     core.registry.settle_pending_rpc_replies(&core.run_id);
     // A killed turn is not an error: it was interrupted on purpose, and the
     // marker below only exists to end this pump.
@@ -1785,6 +1787,15 @@ async fn handshake_and_turn(
     Ok(())
 }
 
+/// 预测辅助阶段不授予任何权限；若服务端发来带 id 的 JSON-RPC 请求，
+/// 按既有拒绝/空应答契约立即回复，避免 app-server 阻塞到预测超时。
+fn settle_prediction_request(value: &Value) -> Handled {
+    match (value.get("method").and_then(Value::as_str), value.get("id")) {
+        (Some(method), Some(id)) if !id.is_null() => decline_server_request(method, id),
+        _ => Handled::Ignore,
+    }
+}
+
 /// 请求失败 / 旧 CLI 不支持时只结束辅助阶段，不改变已完成回合。
 async fn request_prediction(
     server: &mut AppServer,
@@ -1792,21 +1803,33 @@ async fn request_prediction(
     turn: &str,
     killed: &Arc<AtomicBool>,
 ) -> Option<String> {
+    // 总预算包括请求、拒绝应答写入和采样回退，避免对端不再读 stdin 时卡住。
+    let deadline = Instant::now() + super::prompt_suggestions::TIMEOUT;
+    tokio::time::timeout_at(deadline, predict_until(server, thread, turn, killed, deadline))
+        .await.unwrap_or(None)
+}
+
+async fn predict_until(
+    server: &mut AppServer,
+    thread: &str,
+    turn: &str,
+    killed: &AtomicBool,
+    deadline: Instant,
+) -> Option<String> {
     if killed.load(Ordering::SeqCst) {
         return None;
     }
-    let deadline = Instant::now() + super::prompt_suggestions::TIMEOUT;
-    let request = timeout(
-        deadline.saturating_duration_since(Instant::now()),
-        server.request("thread/prediction/request", json!({"threadId": thread, "sourceTurnId": turn})),
-    ).await;
-    let Ok(Ok(key)) = request else { return None; };
+    let key = server.request(
+        "thread/prediction/request", json!({"threadId": thread, "sourceTurnId": turn}),
+    ).await.ok()?;
     let mut result = None;
     let mut receive = |value: &Value| {
         if let Some(text) = super::prompt_suggestions::codex_result(value, thread, turn) {
             result = Some(text);
+            Handled::Ignore
+        } else {
+            settle_prediction_request(value)
         }
-        Handled::Ignore
     };
     match server.pump(
         "prompt prediction", Expect::Reply(&key), Some(deadline), killed, None, &mut receive,
@@ -1823,7 +1846,9 @@ async fn request_prediction(
             if let Some(text) = super::prompt_suggestions::codex_result(value, thread, turn) {
                 result = Some(text);
                 Handled::Ended
-            } else { Handled::Ignore }
+            } else {
+                settle_prediction_request(value)
+            }
         };
         if server.pump("prompt prediction", Expect::Turn, Some(deadline), killed, None, &mut receive).await.is_err() {
             return None;
@@ -1838,7 +1863,7 @@ async fn request_prediction_sample(
     server: &mut AppServer,
     thread: &str,
     turn: &str,
-    killed: &Arc<AtomicBool>,
+    killed: &AtomicBool,
     deadline: Instant,
 ) -> Option<String> {
     if killed.load(Ordering::SeqCst) {
@@ -1849,12 +1874,9 @@ async fn request_prediction_sample(
         "prompt": "Predict the short next message the user would naturally type in this conversation. Use the user's language. Output only that user message, without quotes, labels, explanations, or tool calls. Do not invent new goals. If there is no clear useful follow-up, output nothing.",
         "stream": false,
     });
-    let request = timeout(
-        deadline.saturating_duration_since(Instant::now()), server.request("thread/sample", params),
-    ).await;
-    let Ok(Ok(key)) = request else { return None; };
+    let key = server.request("thread/sample", params).await.ok()?;
     match server.pump(
-        "prompt sample", Expect::Reply(&key), Some(deadline), killed, None, &mut |_| Handled::Ignore,
+        "prompt sample", Expect::Reply(&key), Some(deadline), killed, None, &mut settle_prediction_request,
     ).await {
         Ok(Some(result)) => super::prompt_suggestions::normalize(result.get("text").and_then(Value::as_str)),
         // 包括旧 CLI 不支持、非文本输出、源回合变更或渠道错误：都不影响聊天终态。
@@ -4481,6 +4503,54 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
         let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
         assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false))).await.as_deref(), Some("next prompt"));
+        teardown(&mut child).await;
+    }
+
+    #[tokio::test]
+    async fn prediction_cleanup_leaves_the_next_turn_questions_intact() {
+        let (mut core, registry, _) = test_core();
+        core.prompt_suggestions = true;
+        let old = registry.get(&core.run_id).unwrap();
+        let mut state = TurnState::new(Some("session".into()));
+        assert!(core.complete_for_prediction(&mut state, None));
+        let next = ChildEntry {
+            run_id: "new-run".into(),
+            pid: old.pid + 1,
+            questions: Arc::new(Mutex::new(HashMap::new())),
+            ..old.clone()
+        };
+        next.questions.lock().unwrap().insert("new-card".into(), json!({}));
+        registry.insert("new-run".into(), next.clone());
+        registry.insert_alias("session".into(), next);
+        settle(
+            &core, &mut state, &TurnView::default(), Ok(()), &old.killed,
+            old.pid, Some("session".into()),
+        ).await;
+        assert_eq!(registry.take_questions("new-run"), ["new-card"]);
+        assert!(registry.get(&core.run_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn prediction_sample_declines_server_requests_without_deadlocking() {
+        let script = r#"
+            let sampleId = null;
+            require('readline').createInterface({ input: process.stdin }).on('line', line => {
+                const msg = JSON.parse(line);
+                if (msg.method === 'thread/prediction/request') {
+                    console.log(JSON.stringify({ id: msg.id, error: { code: -32601, message: 'not implemented yet' } }));
+                } else if (msg.method === 'thread/sample') {
+                    sampleId = msg.id;
+                    console.log(JSON.stringify({ id: 'srv-1', method: 'item/commandExecution/requestApproval', params: {} }));
+                } else if (msg.id === 'srv-1' && msg.result && msg.result.decision === 'decline') {
+                    console.log(JSON.stringify({ id: sampleId, result: { text: 'declined safely' } }));
+                }
+            });
+        "#;
+        let mut child = Command::new("node").arg("-e").arg(script)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+        let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+        assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false))).await.as_deref(), Some("declined safely"));
         teardown(&mut child).await;
     }
 

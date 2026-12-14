@@ -195,12 +195,16 @@ function FooterComposer({
   const blockedPlaceholder = !active ? t("chat.inputBlockedNoSession") : blockedReason;
   const suggestionKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
   const suggestion = usePromptSuggestion(suggestionKey);
+  const handleDismissPromptSuggestion = useCallback(
+    () => dismissPromptSuggestion(suggestionKey),
+    [suggestionKey],
+  );
   return (
     <Composer
       className={centerColumnClass(wide)}
       value={draft}
       promptSuggestion={!blockedReason && images.length === 0 ? suggestion : null}
-      onDismissPromptSuggestion={() => dismissPromptSuggestion(suggestionKey)}
+      onDismissPromptSuggestion={handleDismissPromptSuggestion}
       onValueChange={onDraftChange}
       onSubmit={onSubmit}
       sendShortcut={sendShortcut === "cmdEnter" ? "cmdEnter" : "enter"}

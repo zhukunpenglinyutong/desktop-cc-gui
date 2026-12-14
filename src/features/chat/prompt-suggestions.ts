@@ -22,8 +22,20 @@ function put(key: string, value: SuggestionState): void {
 }
 function suggestionText(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const text = value.trim();
-  return text && [...text].length <= MAX_TEXT_CHARS && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text) ? text : null;
+  const raw = value.trim();
+  if (
+    !raw ||
+    [...raw].length > MAX_TEXT_CHARS ||
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(raw)
+  ) {
+    return null;
+  }
+  const normalized = raw
+    .split(/[\r\n\u2028\u2029]+/u)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(" ");
+  return normalized || null;
 }
 
 /** 只在内存保留当前回合的预测，不写入会话、输入历史或 localStorage。 */
@@ -33,9 +45,22 @@ export function setPromptSuggestionsEnabled(value: boolean): void {
   suggestions.clear();
   notify();
 }
+function findRun(runId: string): [string, SuggestionState] | undefined {
+  for (const pair of suggestions) if (pair[1].runId === runId) return pair;
+}
+/** 原生 id 可能先由 session 事件或发送回执给出，不能等下一条事件才迁移。 */
+export function migratePromptSuggestionRun(runId: string, key: string): void {
+  if (!enabled || suggestions.has(key) || key.startsWith("new:")) return;
+  const source = findRun(runId);
+  if (!source || !source[0].startsWith("new:")) return;
+  suggestions.delete(source[0]);
+  put(key, source[1]);
+}
 /** 重复 launch 幂等；只有原生后台任务重开回合时才显式重置同一 run。 */
 export function beginPromptSuggestionTurn(key: string, runId: string, restarted = false): void {
-  if (!enabled || (!restarted && suggestions.get(key)?.runId === runId)) return;
+  if (!enabled) return;
+  migratePromptSuggestionRun(runId, key);
+  if (!restarted && suggestions.get(key)?.runId === runId) return;
   put(key, { runId, status: "running", text: null, dismissed: false });
 }
 export function bindPromptSuggestionRun(placeholderId: string, runId: string): void {
@@ -44,29 +69,22 @@ export function bindPromptSuggestionRun(placeholderId: string, runId: string): v
     if (entry.runId === placeholderId) put(key, { ...entry, runId });
   }
 }
-export function observePromptSuggestion(key: string, event: EngineEventPayload): void {
+export function observePromptSuggestion(key: string | undefined, event: EngineEventPayload): void {
   if (!enabled) return;
-  let entry = suggestions.get(key);
-  if (!entry) {
-    // 首次发送的临时键在原生 session id 到达时迁移，绝不覆盖该会话的新回合。
-    for (const [oldKey, candidate] of suggestions) {
-      if (candidate.runId !== event.runId) continue;
-      suggestions.delete(oldKey);
-      entry = candidate;
-      break;
-    }
-  }
+  if (event.kind !== "session" && event.kind !== "done" && event.kind !== "error" && event.kind !== "prompt_suggestion") return;
+  const targetKey = key ?? findRun(event.runId)?.[0];
+  if (!targetKey) return;
+  migratePromptSuggestionRun(event.runId, targetKey);
+  const entry = suggestions.get(targetKey);
   if (!entry || entry.runId !== event.runId) return;
   if (event.kind === "done" && entry.status !== "error") {
-    put(key, { ...entry, status: "done" });
+    put(targetKey, { ...entry, status: "done" });
   } else if (event.kind === "error") {
-    put(key, { ...entry, status: "error", text: null });
+    put(targetKey, { ...entry, status: "error", text: null });
   } else if (event.kind === "prompt_suggestion" && entry.status !== "error" && !entry.dismissed) {
     const data = event.data;
     const text = data && typeof data === "object" && "text" in data ? suggestionText(data.text) : null;
-    put(key, { ...entry, text });
-  } else if (!suggestions.has(key)) {
-    put(key, entry);
+    put(targetKey, { ...entry, text });
   }
 }
 /** 取消 / 失败收敛不依赖消息路由是否仍在，晚到终态不得复活建议。 */

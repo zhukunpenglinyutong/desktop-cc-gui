@@ -529,6 +529,21 @@ impl Engine for ClaudeEngine {
                     value.get("suggestion").and_then(Value::as_str),
                 )));
             }
+            "control_response" => {
+                let response = value.get("response");
+                let is_init = response
+                    .and_then(|r| r.get("request_id"))
+                    .and_then(Value::as_str)
+                    == Some(super::prompt_suggestions::CLAUDE_INIT_REQUEST_ID);
+                if is_init
+                    && response
+                        .and_then(|r| r.get("subtype"))
+                        .and_then(Value::as_str)
+                        != Some("success")
+                {
+                    out.push(EngineEvent::PromptSuggestion(None));
+                }
+            }
             "result" => {
                 let stopped_task_result = self
                     .stopped_task_result_pending
@@ -629,6 +644,8 @@ impl Engine for ClaudeEngine {
                                 tool_call_id: None,
                             });
                         }
+                        // 本地命令不触发模型回合，不会有 prompt_suggestion；提前标记以在 Done 时立即关闭 stdin。
+                        out.push(EngineEvent::PromptSuggestion(None));
                     }
                     out.push(EngineEvent::Done { session_id, usage });
                 }
@@ -1157,6 +1174,19 @@ mod tests {
         assert!(!out
             .iter()
             .any(|event| matches!(event, EngineEvent::SlashCommands(_))));
+    }
+
+    #[test]
+    fn only_a_rejected_prediction_initialize_disables_suggestions() {
+        let engine = ClaudeEngine::new();
+        let id = super::super::prompt_suggestions::CLAUDE_INIT_REQUEST_ID;
+        for (request_id, subtype) in [(id, "success"), ("unrelated", "error")] {
+            let mut events = Vec::new();
+            engine.parse_line(&serde_json::json!({
+                "type": "control_response", "response": { "request_id": request_id, "subtype": subtype }
+            }).to_string(), &mut events);
+            assert!(!events.iter().any(|e| matches!(e, EngineEvent::PromptSuggestion(_))));
+        }
     }
 
     #[test]

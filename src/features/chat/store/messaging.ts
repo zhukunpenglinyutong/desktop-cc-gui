@@ -26,6 +26,7 @@ import {
   untrackRun,
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
+import { migratePromptSuggestionRun } from "../prompt-suggestions";
 import { moveComposerState } from "./attachments";
 import {
   bindRunLifecycle,
@@ -512,6 +513,7 @@ export function createMessagingActions(
             ?.catch(() => {});
         }
         if (!settled) void reapOrphanedRuns(set, routeRun(result.runId, newKey));
+        migratePromptSuggestionRun(result.runId, newKey);
         // Whether this set is the one that hands the active tab its native
         // id: when the session event beat this response, onSession already
         // adopted it and announced the activation.

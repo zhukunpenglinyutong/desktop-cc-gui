@@ -4,12 +4,14 @@ use serde_json::{json, Value};
 use super::SendRequest;
 
 pub(super) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const CLAUDE_INIT_REQUEST_ID: &str = "ccgui-prompt-suggestions";
 const MAX_TEXT_CHARS: usize = 1000;
 
 pub(super) fn enabled_for(engine: &str, req: &SendRequest, chat_sink: bool) -> bool {
     if !chat_sink
         || req.no_tools
         || req.native_compact
+        || req.allowed_tools.is_some()
         || req.permission.as_deref() == Some("plan")
         || !matches!(engine, "claude" | "codex")
     {
@@ -23,18 +25,27 @@ pub(super) fn enabled_for(engine: &str, req: &SendRequest, chat_sink: bool) -> b
 }
 
 pub(super) fn normalize(text: Option<&str>) -> Option<String> {
-    let text = text?.trim();
-    if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS
-        || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+    let raw = text?.trim();
+    if raw.is_empty()
+        || raw.chars().count() > MAX_TEXT_CHARS
+        || raw.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
         return None;
     }
-    Some(text.to_string())
+    // 将多行建议折叠为单行，避免空输入框的 ::after 灰字被换行撑高。
+    let normalized = raw
+        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(normalized)
 }
 
 /// SDK 初始化参数：旧 CLI 忽略它不认识的可选字段，不传未知启动参数。
 pub(super) fn claude_payload(user_payload: &str) -> String {
     let init = json!({
-        "type": "control_request", "request_id": "ccgui-prompt-suggestions",
+        "type": "control_request", "request_id": CLAUDE_INIT_REQUEST_ID,
         "request": {"subtype": "initialize", "promptSuggestions": true}
     });
     format!("{init}\n{user_payload}")
@@ -42,7 +53,9 @@ pub(super) fn claude_payload(user_payload: &str) -> String {
 
 /// None = 不属于请求；Some(None) = 本次已结束但无建议（失败 / 主动抑制）。
 pub(super) fn codex_result(value: &Value, thread: &str, turn: &str) -> Option<Option<String>> {
-    if value.get("method").and_then(Value::as_str) != Some("thread/prediction/updated") {
+    if value.get("id").is_some_and(|id| !id.is_null())
+        || value.get("method").and_then(Value::as_str) != Some("thread/prediction/updated")
+    {
         return None;
     }
     let params = value.get("params")?;
@@ -66,6 +79,8 @@ mod tests {
     #[test]
     fn suggestion_text_validates_without_cutting_unicode() {
         assert_eq!(normalize(Some(" 继续检查😀 ")), Some("继续检查😀".into()));
+        assert_eq!(normalize(Some("继续修复\r\n\n  并运行测试😀  ")), Some("继续修复 并运行测试😀".into()));
+        assert_eq!(normalize(Some("检查\u{2028}构建\u{2029}结果")), Some("检查 构建 结果".into()));
         assert_eq!(normalize(Some(&"😀".repeat(1000))), Some("😀".repeat(1000)));
         assert_eq!(normalize(Some(&"😀".repeat(1001))), None);
         assert_eq!(normalize(Some("bad\0text")), None);
@@ -90,6 +105,9 @@ mod tests {
         assert_eq!(codex_result(&notification, "s1", "t1"), Some(Some("继续检查😀".into())));
         assert_eq!(codex_result(&notification, "s2", "t1"), None);
         assert_eq!(codex_result(&notification, "s1", "t2"), None);
+        let mut request = notification.clone();
+        request["id"] = json!(42);
+        assert_eq!(codex_result(&request, "s1", "t1"), None);
         let empty = json!({"method":"thread/prediction/updated","params":{
             "threadId":"s1","sourceTurnId":"t1","result":{"type":"completed","text":null}
         }});

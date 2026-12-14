@@ -1,11 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { finishRunLifecycle, handleEngineEvents, settledRuns } from "./engine-events";
-import { beginPromptSuggestionTurn, observePromptSuggestion, getPromptSuggestion, resetPromptSuggestions, setPromptSuggestionsEnabled } from "../prompt-suggestions";
+import { EMPTY_SESSION, routeRun, runRouting } from "./stream";
+import {
+  beginPromptSuggestionTurn,
+  dismissPromptSuggestion,
+  getPromptSuggestion,
+  observePromptSuggestion,
+  resetPromptSuggestions,
+  setPromptSuggestionsEnabled,
+} from "../prompt-suggestions";
 import type { EngineEventPayload } from "@/lib/events";
-vi.mock("@/lib/ipc", () => ({ ipc: {} }));
+import { ipc } from "@/lib/ipc";
+vi.mock("@/lib/ipc", () => ({ ipc: { sendMessage: vi.fn() } }));
 
 describe("预测旁路与聊天终态隔离", () => {
-  beforeEach(() => { resetPromptSuggestions(); setPromptSuggestionsEnabled(true); settledRuns.clear(); });
+  beforeEach(() => { resetPromptSuggestions(); setPromptSuggestionsEnabled(true); settledRuns.clear(); runRouting.clear(); });
   it.each(["cancelled", "failed"] as const)("%s 收敛使建议失效，晚到完成和预测不能恢复", (status) => {
     const done: EngineEventPayload = { kind: "done", engine: "claude", runId: "r1", sessionId: "s1", seq: 1, data: {} };
     beginPromptSuggestionTurn("claude/s1", "r1");
@@ -52,5 +61,106 @@ describe("预测旁路与聊天终态隔离", () => {
     expect(deps.get).not.toHaveBeenCalled();
     expect(deps.drainQueue).not.toHaveBeenCalled();
     expect(settledRuns.get("r1")).toBe(terminal);
+  });
+  it.each(["session 前", "session 与 launch 之间"])("新会话在 %s 输入时，保留用户已忽略状态", (when) => {
+    beginPromptSuggestionTurn("new:codex:/ws", "r-new");
+    if (when === "session 前") dismissPromptSuggestion("new:codex:/ws");
+    routeRun("r-new", "new:codex:/ws");
+    const state = {
+      bySession: { "new:codex:/ws": { ...EMPTY_SESSION } },
+      createdSessionKeys: { "codex/t1": true },
+      streamingByKey: {},
+      retryingByKey: {},
+      openTabs: [],
+      archivedSessionKeys: {},
+    };
+    const deps = {
+      set: vi.fn(),
+      get: vi.fn(() => state),
+      drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(),
+      upsertSessionMeta: vi.fn(),
+    };
+    handleEngineEvents(
+      [{ kind: "session", engine: "codex", runId: "r-new", sessionId: "t1", seq: 0, data: "t1" }],
+      deps as never,
+    );
+    expect(runRouting.get("r-new")).toBe("codex/t1");
+    if (when === "session 与 launch 之间") dismissPromptSuggestion("codex/t1");
+    handleEngineEvents(
+      [{ kind: "launch", engine: "codex", runId: "r-new", sessionId: "t1", seq: 1, data: { model: "gpt-5" } }],
+      deps as never,
+    );
+    observePromptSuggestion("codex/t1", { kind: "done", engine: "codex", runId: "r-new", sessionId: "t1", seq: 2, data: {} });
+    handleEngineEvents(
+      [{ kind: "prompt_suggestion", engine: "codex", runId: "r-new", sessionId: "t1", seq: 3, data: { text: "不应复活" } }],
+      deps as never,
+    );
+    expect(getPromptSuggestion("codex/t1")).toBeNull();
+  });
+  it("发送回执先给出原生 id 时，下一条事件到达前的编辑也能忽略建议", async () => {
+    const { useChatStore } = await import("../store");
+    const original = useChatStore.getState();
+    const receipt = { runId: "r-receipt", sessionId: "s-receipt" };
+    try {
+      useChatStore.setState({ activeEngine: "claude", active: null, openTabs: [] });
+      useChatStore.getState().startNewChat("/ws");
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce(receipt);
+      await useChatStore.getState().send("hi", []);
+      expect(useChatStore.getState().active?.sessionId).toBe(receipt.sessionId);
+      const key = "claude/s-receipt";
+      dismissPromptSuggestion(key);
+      const done: EngineEventPayload = { ...receipt, kind: "done", engine: "claude", seq: 1, data: {} };
+      observePromptSuggestion(key, done);
+      observePromptSuggestion(key, { ...done, kind: "prompt_suggestion", data: { text: "不应复活" } });
+      expect(getPromptSuggestion(key)).toBeNull();
+    } finally {
+      finishRunLifecycle(receipt.runId, "cancelled");
+      useChatStore.setState(original, true);
+    }
+  });
+  it("settledRuns 为 error 时忽略晚到预测；done 删除路由且无 sessionId 时仍按 runId 命中", () => {
+    beginPromptSuggestionTurn("claude/s-err", "r-err");
+    observePromptSuggestion("claude/s-err", { kind: "done", engine: "claude", runId: "r-err", sessionId: "s-err", seq: 1, data: {} });
+    settledRuns.set("r-err", { kind: "error" });
+    const deps = { set: vi.fn(), get: vi.fn(), drainQueue: vi.fn(), markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn() };
+    handleEngineEvents(
+      [{ kind: "prompt_suggestion", engine: "claude", runId: "r-err", sessionId: "s-err", seq: 2, data: { text: "错误终态不展示" } }],
+      deps as never,
+    );
+    expect(getPromptSuggestion("claude/s-err")).toBeNull();
+
+    beginPromptSuggestionTurn("claude/s-ok", "r-ok");
+    observePromptSuggestion("claude/s-ok", { kind: "done", engine: "claude", runId: "r-ok", sessionId: "s-ok", seq: 1, data: {} });
+    settledRuns.set("r-ok", { kind: "done" });
+    handleEngineEvents(
+      [{ kind: "prompt_suggestion", engine: "claude", runId: "r-ok", sessionId: null, seq: 2, data: { text: "无 sessionId 也可命中" } }],
+      deps as never,
+    );
+    expect(getPromptSuggestion("claude/s-ok")).toBe("无 sessionId 也可命中");
+  });
+  it("turn_resumed 缺少 sessionId 时仍通过 reopenSettledRun 解析键并重置建议", () => {
+    beginPromptSuggestionTurn("claude/s-bg", "r-bg");
+    dismissPromptSuggestion("claude/s-bg");
+    settledRuns.set("r-bg", { kind: "done" });
+    const state = {
+      bySession: { "claude/s-bg": { ...EMPTY_SESSION, settledRunIds: ["r-bg"] } },
+      streamingByKey: {},
+      archivedSessionKeys: {},
+    };
+    const deps = {
+      set: vi.fn(),
+      get: vi.fn(() => state),
+      drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(),
+      upsertSessionMeta: vi.fn(),
+    };
+    handleEngineEvents(
+      [{ kind: "turn_resumed", engine: "claude", runId: "r-bg", sessionId: null, seq: 2, data: null }],
+      deps as never,
+    );
+    observePromptSuggestion("claude/s-bg", { kind: "done", engine: "claude", runId: "r-bg", sessionId: "s-bg", seq: 3, data: {} });
+    observePromptSuggestion("claude/s-bg", { kind: "prompt_suggestion", engine: "claude", runId: "r-bg", sessionId: "s-bg", seq: 4, data: { text: "续回合新建议" } });
+    expect(getPromptSuggestion("claude/s-bg")).toBe("续回合新建议");
   });
 });

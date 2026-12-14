@@ -69,6 +69,28 @@ describe("原生下一句建议", () => {
     expect(getPromptSuggestion("claude/s1")).not.toBeNull();
     expect(getPromptSuggestion("new:claude:/workspace")).toBeNull();
   });
+  it("新会话已忽略后，同 runId 迁移到原生键的 launch 不重置忽略状态也不遗留旧键", () => {
+    beginPromptSuggestionTurn("new:codex:/workspace", "pending");
+    bindPromptSuggestionRun("pending", "run-1");
+    dismissPromptSuggestion("new:codex:/workspace");
+    beginPromptSuggestionTurn("codex/t1", "run-1");
+    observePromptSuggestion("codex/t1", event("done"));
+    observePromptSuggestion("codex/t1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("codex/t1")).toBeNull();
+    expect(getPromptSuggestion("new:codex:/workspace")).toBeNull();
+  });
+  it("多行建议折叠为单行文本，防止撑高空输入框", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion", "run-1", "继续修复\r\n\n  并运行测试😀\u2028检查\u2029结果  "));
+    expect(getPromptSuggestion("claude/s1")).toBe("继续修复 并运行测试😀 检查 结果");
+  });
+  it("key 缺失时按 runId 命中已有建议缓存", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion(undefined, event("prompt_suggestion", "run-1", "检查构建"));
+    expect(getPromptSuggestion("claude/s1")).toBe("检查构建");
+  });
   it("会话与引擎之间不会串建议", () => {
     beginPromptSuggestionTurn("claude/s1", "run-1");
     observePromptSuggestion("claude/s1", event("done"));

@@ -1113,7 +1113,7 @@ fn reserve_chat_run(
     let reader_abort = Arc::new(std::sync::OnceLock::new());
     let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
     state.processes.ensure_session_not_editing(session_id)?;
-    if map.contains_key(run_id) {
+    if map.contains_key(run_id) || state.processes.prediction(run_id).is_some() {
         return Err("run id already active".into());
     }
     if registry::active_run_count(&map) >= MAX_CONCURRENT_RUNS {
@@ -1388,6 +1388,11 @@ async fn send_reserved(
                 .built
                 .command
                 .env("CCGUI_SERVED_MODEL_FILE", path.as_os_str());
+        }
+    }
+    if wsl_tp.is_none() && matches!(engine.as_str(), "claude" | "codex") {
+        if let Some(sid) = launch.req.session_id.as_deref() {
+            state.processes.stop_predictions_for_session(&engine, sid).await;
         }
     }
     let prompt_suggestions = wsl_tp.is_none()
@@ -3325,6 +3330,38 @@ mod retry_lifecycle_tests {
         assert_eq!(kinds, ["done", "prompt_suggestion"]);
         assert_eq!(events[1]["data"]["text"], "继续检查😀");
         assert!(state.saw_done);
+    }
+
+    #[tokio::test]
+    async fn claude_skips_prediction_for_local_commands_and_rejected_initialization() {
+        for line in [
+            serde_json::json!({"type":"result", "num_turns":0, "subtype":"success"}),
+            serde_json::json!({"type":"control_response", "response":{
+                "request_id":prompt_suggestions::CLAUDE_INIT_REQUEST_ID, "subtype":"error"
+            }}),
+        ] {
+            let emitter = Arc::new(CollectingEmitter::default());
+            let core = TurnCore {
+                prompt_suggestions: true,
+                sink: event_sink::EventSink::new(emitter.clone()),
+                registry: Arc::new(ProcessRegistry::default()),
+                engine_id: "claude".into(), run_id: "prediction-run".into(), db: None, followup: None,
+            };
+            let mut state = TurnState::new(Some("s1".into()));
+            let mut events = Vec::new();
+            claude::ClaudeEngine::new().parse_line(&line.to_string(), &mut events);
+            for event in events {
+                core.dispatch_event(&mut state, event);
+            }
+            if !state.saw_done {
+                core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+            }
+            core.dispatch_event(&mut state, EngineEvent::PromptSuggestion(Some("ignore".into())));
+            core.sink.flush();
+            let events = emitter.0.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["kind"], "done");
+        }
     }
 
     #[tokio::test]

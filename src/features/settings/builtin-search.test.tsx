@@ -43,6 +43,8 @@ vi.mock("@/lib/ipc", () => ({
 vi.mock("@/lib/transport", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/transport")>()),
   isWeb: false,
+  // 原始 listen 闭包仍会按 jsdom 环境打开 WebSocket，重连定时器会跨过测试卸载。
+  listen: vi.fn(async () => () => {}),
 }));
 
 import i18n from "@/lib/i18n";
