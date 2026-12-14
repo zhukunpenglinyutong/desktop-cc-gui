@@ -95,11 +95,25 @@ describe("selectCurrentSession", () => {
       selectCurrentSession(
         state(tab({ provider: "stale-tab-channel" }), {
           activeModel: "opus",
+          requestedModel: "opus",
           activeProvider: "session-relay",
           messages: [],
         }),
       ),
     ).toEqual({ engine: "claude", model: "opus", provider: "session-relay" });
+  });
+
+  it("does not pass a served model name to follow-session translation", () => {
+    expect(
+      selectCurrentSession(
+        state(tab({}), {
+          activeModel: "deepseek-v4-1-flash-code",
+          requestedModel: "deepseek-v4-1-flash",
+          reportedModel: "deepseek-v4-1-flash-code",
+          messages: [],
+        }),
+      ),
+    ).toEqual({ engine: "claude", model: "deepseek-v4-1-flash", provider: "global-channel" });
   });
 
   it("a not-yet-created tab keeps its own picks; otherwise the engine defaults apply", () => {

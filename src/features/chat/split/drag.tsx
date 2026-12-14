@@ -43,10 +43,6 @@ export interface SplitDropTarget {
 }
 
 interface SplitDragContextValue {
-  /** 指针当前的落点（不在任何格子上时为 null）。 */
-  target: SplitDropTarget | null;
-  /** 拖动中的载荷（提示层文案、测试断言用），未拖动时为 null。 */
-  payload: SplitDragPayload | null;
   startDrag: (payload: SplitDragPayload, event: SplitDragStartEvent) => void;
   /** 分隔条拖动中：布局过渡要关掉，否则跟手会滞后。 */
   setResizing: (resizing: boolean) => void;
@@ -143,9 +139,10 @@ export function SplitDragProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // 落点与载荷只供提示层使用。放入上下文会在跨区时刷新每一个拖拽源。
   const value = useMemo<SplitDragContextValue>(
-    () => ({ target, payload, startDrag, setResizing, resizing }),
-    [target, payload, startDrag, resizing],
+    () => ({ startDrag, setResizing, resizing }),
+    [startDrag, resizing],
   );
 
   return (
@@ -183,12 +180,6 @@ function DropHintLayer({ target, label }: { target: SplitDropTarget; label: stri
       </div>
     </div>
   );
-}
-
-export function useSplitDrag(): SplitDragContextValue {
-  const context = useContext(SplitDragContext);
-  if (!context) throw new Error("useSplitDrag 必须在 SplitDragProvider 内使用");
-  return context;
 }
 
 /** 可选读法：不在 provider 内时返回 null（独立渲染/单测用）。 */

@@ -1,5 +1,169 @@
 # Chat streaming regression
 
+## Long conversation replay
+
+Run `pnpm bench:chat` at the repository root and open the printed loopback URL.
+Keep the tab in front, use the same viewport and motion settings for each sample,
+and reload to repeat. Stop the preview with Ctrl+C. This builds just
+`chat-stress.html` in a separate cache directory using the production Vite
+settings. The page also works on the dev server, where React development
+checks and HMR can change the results.
+
+Ten sessions start with 100,000 messages each. Their independent arrays
+share the settled history objects. One real `MessageTimeline` mounts in a
+960 × 640 container. After ten warm-up frames, each stream receives 150
+packets on a 20 ms schedule, ten numbered text units per packet. This models
+500 units/s/session for three seconds. There is no tokenizer, engine, native
+IPC, disk load or second visible timeline. A late timer sends overdue packets
+without moving the remaining deadlines. The real store decides when to flush.
+
+Append `?formatted` to the replay URL for a Markdown control. Each reply starts
+with a bold session label. The displayed text is identical to the default run.
+The replay checks the original Markdown in the store, the rendered text and
+the final `strong` element. Compare the two modes separately.
+
+Use `?rich` for a different workload. Five successive packets build a paragraph
+with CJK, combining marks and emoji, a GFM table, a fenced TypeScript example
+and a unique bold checkpoint. The replay sends 30 blocks per session on the
+same 20 ms packet schedule. It checks each raw message and the foreground
+paragraphs, table cells, code text and bold labels after settlement.
+While a table or fence is still open, Markdown may reshape earlier text.
+The live check tracks the last completed checkpoint and waits for the next
+one in order. In this mode only, `scheduledToDomP95Ms` measures 30 samples
+from the scheduled **closing packet** of each block to the first frame where
+its entire label appears in a `strong` element. This input has variable packet
+sizes. Compare it with other rich runs only.
+
+The JSON readout reports milliseconds at the 95th percentile.
+
+| Field | Interval |
+|---|---|
+| `storeToLayoutP95Ms` | Foreground store notification to the parent React layout effect, per commit. Excludes earlier buffering and later Markdown reveal. |
+| `scheduledToLayoutP95Ms` | Packet deadline to the commit containing its text in the store. Coalesced packets keep their original deadlines. |
+| `scheduledToDomP95Ms` | Packet deadline to the first sampled animation frame with the full prefix in the foreground DOM, including delayed reveal and settlement. This does not measure screen paint. |
+| `frameGapP95Ms` | Time between animation frame callbacks during streaming, excluding mount and settlement. |
+
+`PASS` requires the expected final text and completed runs in all ten stores,
+all packet endpoints observed, correctly ordered prefixes in sampled mounted
+rows, exact final DOM text and at most 1 px remaining to scroll. For a separate
+interaction check, wheel up far enough to unmount the reply during the run,
+pause, then wheel back to the bottom before the stream ends. The reading
+position should hold during the pause and follow the growing reply on return.
+Exclude that run from timing comparisons. The separate
+`pnpm bench:chat-stream` command times event routing, manual flushes and tool
+updates without mounting React or pacing the input in real time.
+
+### Closed tabs and idle timelines
+
+Append `?resources` to the replay URL in a fresh, foreground browser tab.
+This runs with synthetic sessions, page-local storage stubs and no native
+commands. Four real timelines share the same viewport. Three have six
+generated bot badges each. The fourth has only text. The fixture switches
+to the fourth, waits for layout to settle, counts avatar canvas clears for
+about two seconds, then returns to the first. `PASS` requires all 18 canvases
+to stay mounted with zero idle draws. Motion must run before and after the
+switch unless reduced motion is enabled.
+
+After unmounting, the fixture closes ten running tabs and delivers their
+`done` events in one batch. Each tab has two independent 1.1 million byte
+ASCII tool results, one in each history array. All ten must survive close.
+After settlement only the newest three full histories should remain, with
+no open tabs, routed runs or streaming flags.
+
+For manual profiling use `?resources&step`. Click Next to leave each phase.
+Use a fresh browser context for each run and keep the page visible throughout.
+
+1. At `idle` count document `visibilitychange` listeners and measure the
+   difference in CDP `Performance.getMetrics` ThreadTime over two seconds
+   with `Performance.enable({timeDomain: "threadTicks"})`. This is renderer
+   main-thread CPU time. The draw counter also covers profiler setup until
+   Next, so use `idleMs` for its exact duration.
+2. At `empty` collect garbage with `HeapProfiler.collectGarbage`, then
+   record `Runtime.getHeapUsage`. Click Next and repeat at `done`. Compare
+   `backingStorageSize` and `usedSize` separately. Chromium can keep the
+   decoded strings outside the JS heap. Neither value measures process RSS.
+   Timings are diagnostic only. See the [recorded comparison](../../docs/invariants.zh-CN.md#关闭会话与空闲时间线).
+
+### Native WebView replay
+
+Run `pnpm bench:chat:native` with the project's Rust and Tauri build tools
+installed. It builds the replay once in a temporary directory and runs
+`plain`, `formatted`, then `rich`. To choose the sequence or repeat a case,
+run e.g. `pnpm bench:chat:native rich plain rich`. Leave each 1024 × 760
+window visible, without scrolling. A fresh window closes and prints a JSON
+record after each run. The first failure stops the sequence. A missing
+report, early close or 30 s timeout fails the command.
+
+The Rust example uses the platform WebView in a private Tauri test window.
+Only the Vite fixture and its assets are served. It does not start a web
+server, initialize the desktop app, read the session database, register
+application IPC commands or run a model. Input still enters the frontend
+event handler directly. The two title changes report synthetic test data.
+
+| Additional field | Scope |
+|---|---|
+| `hostCpuMs`, `hostCpuPct`, `hostWallMs` | Host process CPU time, percentage of one core and elapsed wall time between start and result notifications. Includes settlement, excludes window launch and warm-up. CPU fields are null where the Unix process clock is unavailable. Other processes, including WebKit content and GPU services, are excluded. |
+| `liveRenderCommits`, `liveRenderTotalMs`, `liveRenderMaxMs` | Count, total and longest render-to-layout durations from the live Markdown recorder. Wall time includes React work. These numbers cannot be interpreted as CPU time or time to paint. |
+| `resizeSamples`, `maxResizeGap` | Count of virtual content resize observations and maximum remaining scroll distance in CSS pixels after the follow handler runs. No screen capture. |
+| `hidden`, `reducedMotion` | Whether the document was hidden during sampling, and the system motion preference. Compare like settings. |
+
+Native timeline runs additionally require a visible document, recorded live commits,
+multiple size observations and no more than 1 px left to scroll after any
+observed resize. Performance values are measurements, not CI thresholds.
+
+### Long Markdown replay
+
+Run `pnpm bench:chat:native rich50 rich100 code50 code100` or append one
+mode such as `?code100` to the browser replay URL. These optional cases
+mount one real `Markdown` component in a 960 × 640 container after ten
+warm-up frames. They bypass the timeline, store, engine and IPC. The
+suffix gives the starting length in thousands of UTF-16 units. Each
+`rich` case here contains 125 or 250 paragraphs with GFM tables and
+TypeScript fences. Each `code` case contains one closed TypeScript fence.
+
+The first phase mounts a historical reply. `historyFirstMs` ends at the
+first frame with content, including the initial plain snapshot.
+`historyReadyMs` ends when all placeholders are gone and every code block
+has its highlighted final comment. The second phase appends a paragraph
+to the same reply in 60 packets at 20 ms intervals, settling on packet 60.
+`scheduledToDomP95Ms` includes missed deadlines and settlement, ending at
+the first sampled frame with each complete prefix. `liveRenderTotalMs`
+only sums live commits, excluding settlement. `historyMaxFrameMs` and
+`liveMaxFrameMs` are the longest frame callback gaps in each phase,
+including one extra frame at the end. None of these measures screen paint.
+
+Passing requires a visible document throughout measurement, live commits,
+exact paragraphs, table cells and code before and after appending, and
+complete, ordered packet boundaries in sampled frames. Every live sample
+also checks the code block count and the first and last code elements'
+identity and final highlight. None of the single-reply cases scroll the
+virtual list.
+
+Run `pnpm bench:chat:native grow50 grow100` or use `?grow50` or `?grow100`
+to append **inside** an open TypeScript fence. `openReadyMs` measures
+the initial streaming mount until the complete 50,000 or 100,000 unit
+source renders as code. All 60 comment lines arrive at 20 ms intervals
+while the fence stays open. Each frame checks the original code and
+complete packet boundaries, including Chinese, emoji and combining marks.
+Here `scheduledToDomP95Ms`, `liveRenderTotalMs` and `liveMaxFrameMs` cover
+just this append phase. After packet 60 appears, a separate update closes
+the fence and ends streaming. `settleReadyMs` measures that update until
+the final comment is highlighted and all busy markers are gone.
+`settleMaxFrameMs` includes one extra frame after completion. The full
+code must remain unchanged on every sampled frame during settlement.
+
+Open `/tests/browser/sidebar-loaded-sessions.html` for the session list's
+left-rail collapse control. Load another page of synthetic conversations,
+collapse them from the gutter button, confirm the workspace stays expanded
+and the list returns to its initial page, then load more again. The fixture
+checks `elementFromPoint` over the left edge of both pagination controls and
+the rail itself, and confirms the arrow stays at the visible top while the
+outer sidebar scrolls. Both modes check that a long session title truncates
+within its row. Open `?grouped=true` to also check a named workspace group
+and the engine-group chevron. Hover the workspace header and click ＋ or ×.
+The readout should show `new synthetic` or `remove synthetic` respectively.
+No saved conversation or engine process is used.
+
 Open `/tests/browser/file-tree-features.html?reset=1` for the real file tree
 against a synthetic directory listing. Expand `a` once to reach
 `a/b/c` and show its file. The readout shows every
@@ -104,12 +268,14 @@ Run the deterministic timing, grapheme, Markdown and store regressions with:
 node --experimental-strip-types --test tests/*.test.ts
 ```
 
-The presentation cursor still reveals text per frame. Markdown parses are
-budgeted separately: 32ms up to 4,000 UTF-16 units, 64ms up to 16,000, and 128ms
-above that. Completion bypasses the budget. These limits trade parser work
-against arrival latency; they do not guarantee a frame-time bound for very
-large Markdown documents. A live row that overran the budget extends its own
-interval (up to 160ms) so a 200 tok/s stream cannot starve the reveal frames.
+Markdown parsing has a separate budget from the presentation cursor.
+The base interval is 32 ms up to 4,000 UTF-16 units, 64 ms up to 16,000
+and 128 ms above that. With no Markdown extensions and a last measurable
+live commit of 3 ms or less, short replies skip this wait and replies over
+16,000 units keep a 64 ms interval. A zero clock reading preserves the
+last positive sample for this stream. Slow commits extend the interval
+up to 160 ms. Completion bypasses the budget. These limits cannot guarantee
+a frame-time bound for very large documents.
 
 Open `/tests/browser/thinking-reveal.html` to check the live thinking panel at
 provider speed: the real `ThinkingSurface` replays a 200 tok/s stream (100

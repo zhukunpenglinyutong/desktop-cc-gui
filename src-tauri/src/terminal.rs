@@ -94,6 +94,60 @@ fn resolve_locale() -> String {
     "en_US.UTF-8".to_string()
 }
 
+/// Windows list separator, used when a NUL-separated `REG_MULTI_SZ` value has
+/// to be re-joined into one string.
+const ENV_LIST_SEPARATOR: &str = ";";
+
+/// portable-pty rebuilds the spawn environment from the process env merged with
+/// the HKLM/HKCU `Environment` registry keys on every Windows spawn, and it
+/// converts a `REG_MULTI_SZ` value by trimming only the *trailing* NULs, so the
+/// NUL separators stay embedded in the value (`PSModulePath` is the usual one).
+/// An embedded NUL truncates that `KEY=VALUE` entry inside the block handed to
+/// CreateProcessW, which rejects the whole block with ERROR_INVALID_PARAMETER
+/// (os error 87) and the terminal never starts (#1626). Re-join the list with
+/// the Windows separator; every other value passes through unchanged.
+pub(crate) fn normalize_env_value(value: &str) -> String {
+    if !value.contains('\0') {
+        return value.to_string();
+    }
+    value
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .collect::<Vec<_>>()
+        .join(ENV_LIST_SEPARATOR)
+}
+
+/// portable-pty's base environment is not enumerable as `OsStr` but it is as
+/// `&str`, so rewrite the offending entries in place.
+fn normalize_command_env(cmd: &mut CommandBuilder) {
+    let nul_values: Vec<(String, String)> = cmd
+        .iter_full_env_as_str()
+        .filter(|(_, value)| value.contains('\0'))
+        .map(|(key, value)| (key.to_string(), normalize_env_value(value)))
+        .collect();
+    for (key, value) in nul_values {
+        cmd.env(key, value);
+    }
+}
+
+/// Everything `terminal_open` puts on the shell command line, aside from the
+/// PTY itself. Split out so the spawn path can be exercised without an app.
+fn build_shell_command(shell: &str, cwd: &std::path::Path) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(shell);
+    cmd.cwd(cwd);
+    // `-i` for an interactive shell (aliases, prompt). N/A for cmd.exe.
+    #[cfg(not(windows))]
+    cmd.arg("-i");
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    let locale = resolve_locale();
+    cmd.env("LANG", &locale);
+    cmd.env("LC_ALL", &locale);
+    cmd.env("LC_CTYPE", &locale);
+    normalize_command_env(&mut cmd);
+    cmd
+}
+
 /// Blocking PTY reads run on their own thread; decoded chunks go to the
 /// batching sink. Splits only on UTF-8 boundaries so multibyte characters
 /// straddling two reads survive intact.
@@ -245,17 +299,7 @@ pub async fn terminal_open(
         })
         .map_err(|e| format!("failed to open pty: {e}"))?;
 
-    let mut cmd = CommandBuilder::new(resolve_shell_path());
-    cmd.cwd(cwd_path);
-    // `-i` for an interactive shell (aliases, prompt). N/A for cmd.exe.
-    #[cfg(not(windows))]
-    cmd.arg("-i");
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("COLORTERM", "truecolor");
-    let locale = resolve_locale();
-    cmd.env("LANG", &locale);
-    cmd.env("LC_ALL", &locale);
-    cmd.env("LC_CTYPE", &locale);
+    let cmd = build_shell_command(&resolve_shell_path(), cwd_path);
 
     let child = pair
         .slave
@@ -361,4 +405,65 @@ pub async fn terminal_close(id: String, state: State<'_, AppState>) -> Result<()
         kill_session(session).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `REG_MULTI_SZ` variable handed over by portable-pty keeps its NUL
+    /// separators; they must not reach CreateProcessW (#1626).
+    #[test]
+    fn normalize_env_value_rejoins_reg_multi_sz() {
+        let raw = "C:\\a\0C:\\b\0";
+        let normalized = normalize_env_value(raw);
+        assert!(
+            !normalized.contains('\0'),
+            "NUL survived normalization: {normalized:?}"
+        );
+        assert_eq!(normalized, "C:\\a;C:\\b");
+    }
+
+    #[test]
+    fn normalize_env_value_leaves_ordinary_values_alone() {
+        assert_eq!(normalize_env_value("C:\\a;C:\\b"), "C:\\a;C:\\b");
+        assert_eq!(normalize_env_value(""), "");
+        assert_eq!(normalize_env_value("%USERPROFILE%\\bin"), "%USERPROFILE%\\bin");
+    }
+
+    /// The real spawn path: a command carrying a NUL-separated value must
+    /// still start a shell. Before the fix this failed with
+    /// `CreateProcessW ... failed: 参数错误 (os error 87)`.
+    #[cfg(windows)]
+    #[test]
+    fn spawn_shell_with_nul_env_value() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut cmd = build_shell_command(&default_shell_path(), &cwd);
+        // Stand-in for the `PSModulePath` that portable-pty copies out of the
+        // registry: REG_MULTI_SZ, embedded NULs intact.
+        cmd.env("PSModulePath", "C:\\a\0C:\\b\0");
+        normalize_command_env(&mut cmd);
+        let value = cmd
+            .get_env("PSModulePath")
+            .expect("PSModulePath present")
+            .to_string_lossy()
+            .into_owned();
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 10,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .expect("spawn shell with normalized env");
+        let _ = child.kill();
+
+        assert!(!value.contains('\0'), "NUL survived: {value:?}");
+    }
 }

@@ -847,9 +847,9 @@ export interface PluginContext {
      *  该轮最终用量——claude/grok 等只经 Done 上报用量的引擎由此对插件
      *  可见）；`session://activated`（0.3.8 起，活动会话切换，payload
      *  `{ engine, sessionId, provider, model }`——provider/model 自 0.3.24 起：
-     *  provider 为会话所用渠道 id，引擎使用自身配置时为 null；model 为输入框
-     *  显示的模型（picker 选择器如 `deepseek/deepseek-flash`，或引擎回报的
-     *  实际模型），CLI 默认且无记录时为 null；pending 标签 sessionId 为
+     *  provider 为会话所用渠道 id，引擎使用自身配置时为 null；model 为会话
+     *  选择器（如 `deepseek/deepseek-flash`）或引擎回报的实际模型，可能与输入框
+     *  的下一次请求选择器不同，CLI 默认且无记录时为 null；pending 标签 sessionId 为
      *  null，无活动标签时全为 null）；`session://selection-changed`（0.3.24
      *  起，当前会话的 provider/model 变化时发出，无论来自输入框选择、设置页
      *  改默认渠道、历史加载、其他窗口还是引擎回报；同值不重发，切换会话只发

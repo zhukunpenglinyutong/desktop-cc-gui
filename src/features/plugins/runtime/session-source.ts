@@ -92,7 +92,8 @@ export async function listExternalSessionMetas(): Promise<SessionMeta[]> {
       seen.add(key);
       // 插件输入的字段类型防御:不合规字段回落缺省,不透传进 SessionMeta。
       const updatedAt = typeof row.updatedAt === "number" ? row.updatedAt : null;
-      const title = typeof row.title === "string" && row.title ? row.title : row.sessionId.slice(0, 8);
+      // Leave missing titles empty so the UI can localize them on language changes.
+      const title = typeof row.title === "string" ? row.title : "";
       const remotePath =
         typeof row.remotePath === "string" && row.remotePath ? row.remotePath : undefined;
       out.push({
