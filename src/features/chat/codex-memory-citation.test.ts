@@ -18,6 +18,47 @@ function message(text: string, role = "assistant", live = false): Message {
   return { seq: 1, role, text, ts: null, live };
 }
 
+const legacyEntry = "MEMORY.md:2-4|note=[source]";
+const legacyThreadId = "4fea259a-1b05-4aea-9f78-bbf659fa6e9e";
+
+describe.each([
+  { format: "entries and thread_ids", entries: [legacyEntry], idTag: "thread_ids" },
+  { format: "entries only", entries: [legacyEntry], idTag: null },
+  { format: "rollout_ids only", entries: [], idTag: "rollout_ids" },
+  { format: "thread_ids only", entries: [], idTag: "thread_ids" },
+])("Codex citation with $format", ({ entries, idTag }) => {
+  const footer = [
+    "<oai-mem-citation>",
+    ...(entries.length ? ["<citation_entries>", ...entries, "</citation_entries>"] : []),
+    ...(idTag ? [`<${idTag}>`, legacyThreadId, `</${idTag}>`] : []),
+    "</oai-mem-citation>",
+  ].join("\n");
+  const answer = "答复中有 **格式** 🐎\r\n\r\n";
+
+  it("shows the source and keeps the answer intact for copying", () => {
+    const original = message(answer + footer);
+    expect(memoryCitationOf(original, "codex")).toEqual({ entries, rolloutIds: idTag ? [legacyThreadId] : [] });
+    expect(displayMessageText(original, "codex")).toBe(answer);
+    expect(original.text).toBe(answer + footer);
+  });
+
+  it("suppresses the footer across every streaming split", () => {
+    for (let end = 1; end <= footer.length; end++) {
+      const live = message(answer + footer.slice(0, end), "assistant", true);
+      expect(displayMessageText(live, "codex", true), `prefix length ${end}`).toBe(answer);
+      expect(memoryCitationOf(live, "codex", true)).toBeUndefined();
+    }
+  });
+
+  it("preserves a code example and an unfinished footer in a settled message", () => {
+    for (const literal of [`~~~xml\n${footer}\n~~~`, footer.slice(0, -1)]) {
+      const original = message(answer + literal);
+      expect(memoryCitationOf(original, "codex")).toBeUndefined();
+      expect(displayMessageText(original, "codex")).toBe(answer + literal);
+    }
+  });
+});
+
 describe("Codex memory citation display", () => {
   it("removes only a complete terminal citation and preserves the answer exactly", () => {
     const answer = "完成 **修改** 🐎\n\n- `路径` 已检查\n\n";

@@ -1,10 +1,12 @@
-import type { Message } from "@/lib/ipc";
+import type { CodexMemoryCitation, Message } from "@/lib/ipc";
 
 const OPEN = "<oai-mem-citation>";
 const ENTRY_OPEN = "<citation_entries>";
 const ENTRY_CLOSE = "</citation_entries>";
 const ROLLOUT_OPEN = "<rollout_ids>";
 const ROLLOUT_CLOSE = "</rollout_ids>";
+const THREAD_OPEN = "<thread_ids>";
+const THREAD_CLOSE = "</thread_ids>";
 const CLOSE = "</oai-mem-citation>";
 
 /** Whether a block starts outside Markdown code and at the beginning of a line. */
@@ -43,6 +45,7 @@ function isPlainBlockStart(text: string, index: number): boolean {
 type CitationStatus = "complete" | "partial" | "invalid";
 export type MemoryCitation = { entries: string[]; rolloutIds: string[] };
 type MessageProjection = { visible: string; citation?: MemoryCitation };
+type CitationMessage = Pick<Message, "role" | "text" | "live" | "memoryCitation">;
 
 function citationStatus(text: string): CitationStatus {
   let rest = text;
@@ -56,33 +59,49 @@ function citationStatus(text: string): CitationStatus {
   };
   const first = take(OPEN);
   if (first !== "complete") return first;
-  const entries = take(ENTRY_OPEN);
-  if (entries !== "complete") return entries;
-  let end = rest.indexOf(ENTRY_CLOSE);
-  if (end < 0) return rest.includes(CLOSE) || rest.includes(ROLLOUT_CLOSE) ? "invalid" : "partial";
-  rest = rest.slice(end + ENTRY_CLOSE.length);
-  const rollouts = take(ROLLOUT_OPEN);
-  if (rollouts !== "complete") return rollouts;
-  end = rest.indexOf(ROLLOUT_CLOSE);
-  if (end < 0) return rest.includes(CLOSE) ? "invalid" : "partial";
-  rest = rest.slice(end + ROLLOUT_CLOSE.length);
+  rest = rest.trimStart();
+  let entryText: string | undefined;
+  if (rest.startsWith(ENTRY_OPEN)) {
+    rest = rest.slice(ENTRY_OPEN.length);
+    const end = rest.indexOf(ENTRY_CLOSE);
+    if (end < 0) return [CLOSE, ROLLOUT_CLOSE, THREAD_CLOSE].some(tag => rest.includes(tag)) ? "invalid" : "partial";
+    entryText = rest.slice(0, end);
+    rest = rest.slice(end + ENTRY_CLOSE.length).trimStart();
+  } else if (ENTRY_OPEN.startsWith(rest)) {
+    return "partial";
+  }
+  if (rest.startsWith(ROLLOUT_OPEN) || rest.startsWith(THREAD_OPEN)) {
+    const [open, close] = rest.startsWith(THREAD_OPEN) ? [THREAD_OPEN, THREAD_CLOSE] : [ROLLOUT_OPEN, ROLLOUT_CLOSE];
+    rest = rest.slice(open.length);
+    const end = rest.indexOf(close);
+    if (end < 0) return rest.includes(CLOSE) ? "invalid" : "partial";
+    if (entryText === undefined && !rest.slice(0, end).trim()) return "invalid";
+    rest = rest.slice(end + close.length);
+  } else if (ROLLOUT_OPEN.startsWith(rest) || THREAD_OPEN.startsWith(rest)) {
+    return "partial";
+  } else if (!entryText || !/\S+:\d+-\d+\|note=\[[^\r\n]*\]/.test(entryText)) {
+    return "invalid";
+  }
   const close = take(CLOSE);
   if (close !== "complete") return close;
   return rest.trim() ? "invalid" : "complete";
 }
 
-const projectionCache = new WeakMap<object, { source: string; live: boolean; projection: MessageProjection }>();
+const projectionCache = new WeakMap<object, { source: string; metadata?: CodexMemoryCitation; live: boolean; projection: MessageProjection }>();
 
 function readCitation(text: string): MemoryCitation {
   const lines = (start: string, end: string) => {
-    const from = text.indexOf(start) + start.length;
+    const index = text.indexOf(start);
+    if (index < 0) return [];
+    const from = index + start.length;
     const to = text.indexOf(end, from);
     return text.slice(from, to).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   };
   const entries = lines(ENTRY_OPEN, ENTRY_CLOSE).flatMap((line) =>
     line.split(/(?<=\])\s+(?=\S[^|\r\n]*:\d+-\d+\|note=\[)/),
   );
-  const rolloutIds = lines(ROLLOUT_OPEN, ROLLOUT_CLOSE).flatMap((line) => {
+  const ids = text.includes(ROLLOUT_OPEN) ? lines(ROLLOUT_OPEN, ROLLOUT_CLOSE) : lines(THREAD_OPEN, THREAD_CLOSE);
+  const rolloutIds = ids.flatMap((line) => {
     const values = line.split(/\s+/);
     return values.every((value) => /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value))
       ? values
@@ -110,23 +129,30 @@ function projectCodexText(text: string, live: boolean): MessageProjection {
 }
 
 function messageProjection(
-  message: Pick<Message, "role" | "text" | "live">,
+  message: CitationMessage,
   engine: string | undefined,
   streaming: boolean,
 ): MessageProjection {
   const text = message.text;
-  if (engine !== "codex" || message.role !== "assistant") return { visible: text };
+  if (engine !== "codex" || (message.role !== "assistant" && message.role !== "context_summary")) return { visible: text };
   const live = streaming && message.live === true;
   const cached = projectionCache.get(message);
-  if (cached && cached.source === text && cached.live === live) return cached.projection;
+  const metadata = message.memoryCitation;
+  if (cached && cached.source === text && cached.metadata === metadata && cached.live === live) return cached.projection;
   const projection = projectCodexText(text, live);
-  projectionCache.set(message, { source: text, live, projection });
+  if (metadata) {
+    projection.citation = {
+      entries: metadata.entries.map(entry => `${entry.path}:${entry.lineStart}-${entry.lineEnd}|note=[${entry.note}]`),
+      rolloutIds: metadata.threadIds,
+    };
+  }
+  projectionCache.set(message, { source: text, metadata, live, projection });
   return projection;
 }
 
 /** Project the visible text without changing the message stored by the engine. */
 export function displayMessageText(
-  message: Pick<Message, "role" | "text" | "live">,
+  message: CitationMessage,
   engine?: string,
   streaming = false,
 ): string {
@@ -134,10 +160,10 @@ export function displayMessageText(
 }
 
 export function memoryCitationOf(
-  message: Pick<Message, "role" | "text" | "live">,
+  message: CitationMessage,
   engine?: string,
   streaming = false,
 ): MemoryCitation | undefined {
-  if (streaming && message.live === true) return undefined;
+  if (streaming && message.live === true && !message.memoryCitation) return undefined;
   return messageProjection(message, engine, streaming).citation;
 }

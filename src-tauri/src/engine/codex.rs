@@ -479,14 +479,14 @@ impl Engine for CodexEngine {
                 };
                 match item.get("type").and_then(Value::as_str) {
                     Some("agent_message") => {
-                        if let Some(text) = item.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                out.push(EngineEvent::CodexMessage {
-                                    text: text.to_string(),
-                                    item_id: item.get("id").and_then(Value::as_str).map(str::to_string),
-                                    phase: item.get("phase").and_then(Value::as_str).map(str::to_string),
-                                });
-                            }
+                        let metadata = super::events::CodexAssistantMetadata::from_item(item);
+                        let text = item.get("text").and_then(Value::as_str).unwrap_or_default();
+                        if !text.is_empty() || metadata.memory_citation.is_some() {
+                            out.push(EngineEvent::CodexMessage {
+                                text: text.to_owned(),
+                                item_id: item.get("id").and_then(Value::as_str).map(str::to_owned),
+                                metadata,
+                            });
                         }
                     }
                     Some("reasoning") => {
@@ -1005,6 +1005,33 @@ mod tests {
         let mut out = Vec::new();
         CodexEngine.parse_line(line, &mut out);
         out
+    }
+
+    #[test]
+    fn exec_assistant_item_preserves_structured_citation() {
+        let input = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "id": "answer", "type": "agent_message", "text": "Answer", "phase": "final_answer",
+                "memory_citation": {
+                    "entries": [{ "path": "MEMORY.md", "line_start": 2, "line_end": 4, "note": "source" }],
+                    "rollout_ids": ["abc"]
+                }
+            }
+        });
+        let events = parse(&input.to_string());
+        let [EngineEvent::CodexMessage { text, item_id, metadata }] = events.as_slice() else {
+            panic!("expected one assistant message, got {events:?}");
+        };
+        assert_eq!(text, "Answer");
+        assert_eq!(item_id.as_deref(), Some("answer"));
+        assert_eq!(serde_json::json!(metadata), serde_json::json!({
+            "phase": "final_answer",
+            "memoryCitation": {
+                "entries": [{ "path": "MEMORY.md", "lineStart": 2, "lineEnd": 4, "note": "source" }],
+                "threadIds": ["abc"]
+            }
+        }));
     }
 
     /// Captured live from `codex exec --json` against a mock endpoint that

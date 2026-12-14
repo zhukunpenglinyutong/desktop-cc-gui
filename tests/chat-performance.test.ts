@@ -14,7 +14,7 @@ function reference(rows: TimelineRow[]) {
     const lines = row.message.text.split("\n").map(line => line.trim().replace(/\s+/g, " ")).filter(Boolean);
     const first = lines[0] ?? "";
     const description = lines.length > 1 ? lines.slice(1).join(" ") : first.slice(60).trim();
-    return [{ id: `u-${row.message.seq}`, rowIndex,
+    return [{ id: `u-${row.message.seq}`, rowIndex, text: row.message.text,
       title: first.length > 60 ? `${first.slice(0, 60)}…` : first,
       ...(description ? { description: description.length > 160 ? `${description.slice(0, 160)}…` : description } : {}),
     }];

@@ -168,7 +168,7 @@ impl RunActivity {
                 self.content("text", now);
             }
             EngineEvent::CodexMessage { .. } => self.content("message", now),
-            EngineEvent::CodexPhase { .. } => {}
+            EngineEvent::CodexItemMetadata { .. } => {}
             EngineEvent::Thinking(_) => {
                 self.content("thinking", now);
             }

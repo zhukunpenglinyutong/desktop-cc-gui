@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
-import type { ChatStore } from "../store";
+import { displayMessageText, memoryCitationOf } from "../codex-memory-citation";
+import type { ChatStore, SessionState } from "../store";
 import {
   handleEngineEvents,
   settledRuns,
@@ -21,9 +22,9 @@ type AssistantPhase = "commentary" | "partial_answer" | "final_answer";
 type AssistantFields = { assistantItemId?: string; assistantPhase?: AssistantPhase };
 const KEY = "codex/phase-session";
 
-function setup(engine = "codex") {
+function setup(engine = "codex", session: Partial<SessionState> = {}) {
   const store = createStore<ChatStore>(() => ({
-    bySession: { [KEY]: { ...EMPTY_SESSION, streaming: true, messages: [] } },
+    bySession: { [KEY]: { ...EMPTY_SESSION, streaming: true, messages: [], ...session } },
     streamingByKey: { [KEY]: true },
     retryingByKey: {},
     models: {},
@@ -155,4 +156,91 @@ it("applies a late phase to every fragment of an interleaved assistant item", ()
   const fragments = h.messages().filter((message) => message.assistantItemKey === JSON.stringify(["run-a", "item-a"]));
   expect(fragments.map((message) => message.text).join("")).toBe("甲一甲二");
   expect(fragments.every((message) => message.assistantPhase === "commentary")).toBe(true);
+});
+
+const memoryCitation = {
+  entries: [{ path: "MEMORY.md", lineStart: 2, lineEnd: 4, note: "来源说明" }],
+  threadIds: ["4fea259a-1b05-4aea-9f78-bbf659fa6e9e"],
+};
+const expectedCitation = { entries: ["MEMORY.md:2-4|note=[来源说明]"], rolloutIds: memoryCitation.threadIds };
+
+it("associates a completed item's citation with only its last fragment", () => {
+  const h = setup();
+  h.send([
+    event("run-a", "delta", "第一段", 1, { assistantItemId: "answer" }),
+    event("run-a", "delta", "交错的说明", 2, { assistantItemId: "step", assistantPhase: "commentary" }),
+    event("run-a", "delta", "第二段\n", 3, { assistantItemId: "answer" }),
+    event("run-a", "delta", "其他答复", 4, { assistantItemId: "other", assistantPhase: "partial_answer" }),
+    event("run-a", "assistant_phase", { itemId: "answer", phase: "final_answer", memoryCitation }, 5),
+  ]);
+  expect(memoryCitationOf(h.messages()[2], "codex", true)).toEqual(expectedCitation);
+  h.send([event("run-a", "done", { usage: null }, 6)]);
+
+  expect(h.messages().map((m) => memoryCitationOf(m, "codex"))).toEqual([
+    undefined, undefined, expectedCitation, undefined,
+  ]);
+  expect(h.messages().map((m) => displayMessageText(m, "codex"))).toEqual(["第一段", "交错的说明", "第二段\n", "其他答复"]);
+});
+
+it("accepts citation metadata without a phase for the matching run and item", () => {
+  const h = setup();
+  h.send([
+    event("run-a", "delta", "上一轮", 1, { assistantItemId: "shared" }),
+    event("run-b", "delta", "本轮", 1, { assistantItemId: "shared", assistantPhase: "final_answer" }),
+    event("run-b", "assistant_phase", { itemId: "shared", memoryCitation }, 2),
+    event("run-b", "done", { usage: null }, 3),
+  ]);
+
+  expect(h.messages().map((m) => memoryCitationOf(m, "codex"))).toEqual([undefined, expectedCitation]);
+  expect(h.messages()[1]).toMatchObject({ text: "本轮", assistantPhase: "final_answer" });
+});
+
+it("preserves the citation and exact copy text on a complete assistant message", () => {
+  const h = setup();
+  const text = "完整 **答复** 🐎\r\n";
+  h.send([event("run-a", "message", { role: "assistant", text, memoryCitation }, 1, {
+    assistantItemId: "answer", assistantPhase: "final_answer",
+  })]);
+
+  expect(h.messages()).toHaveLength(1);
+  const [answer] = h.messages();
+  expect(answer.text).toBe(text);
+  expect(displayMessageText(answer, "codex")).toBe(text);
+  expect(memoryCitationOf(answer, "codex")).toEqual(expectedCitation);
+});
+
+const footer = "<oai-mem-citation><citation_entries>MEMORY.md:2-4|note=[来源说明]</citation_entries><rollout_ids></rollout_ids></oai-mem-citation>";
+
+it.each([
+  ["delta", footer],
+  ["message", { role: "assistant", text: "", memoryCitation: { ...memoryCitation, threadIds: [] } }],
+] as const)("assigns final usage and duration to the answer before a standalone citation %s", (kind, data) => {
+  const h = setup("codex", { turnStartedAt: Date.now() - 2000 });
+  h.send([
+    event("run-a", "delta", "最终答复", 1, { assistantItemId: "answer", assistantPhase: "final_answer" }),
+    event("run-a", kind, data, 2, { assistantItemId: "footer" }),
+  ]);
+  vi.advanceTimersByTime(600);
+  h.send([event("run-a", "done", { usage: { output_tokens: 456 } }, 3)]);
+
+  const [answer, citation] = h.messages();
+  expect(answer).toMatchObject({ text: "最终答复", usage: { output_tokens: 456 }, durationMs: 2600 });
+  expect(citation.usage).toBeUndefined();
+  expect(citation.durationMs).toBeUndefined();
+  expect(memoryCitationOf(citation, "codex")).toEqual({ entries: expectedCitation.entries, rolloutIds: [] });
+});
+
+it("keeps a citation-only turn's statistics off the previous user's answer", () => {
+  const previousAnswer = { seq: 1, role: "assistant", text: "上一轮", ts: null, usage: { output_tokens: 12 }, durationMs: 1000 };
+  const h = setup("codex", {
+    turnStartedAt: Date.now() - 2000,
+    messages: [previousAnswer, { seq: 2, role: "user", text: "新问题", ts: null }],
+  });
+  h.send([
+    event("run-a", "delta", footer, 1, { assistantItemId: "footer" }),
+    event("run-a", "done", { usage: { output_tokens: 456 } }, 2),
+  ]);
+
+  expect(h.messages()[0]).toEqual(previousAnswer);
+  expect(memoryCitationOf(h.messages()[2], "codex")).toEqual({ entries: expectedCitation.entries, rolloutIds: [] });
 });

@@ -1,6 +1,6 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { ProcessDisclosure } from "./ProcessDisclosure";
 import type { ProcessItem } from "./timeline-rows";
@@ -89,6 +89,13 @@ async function render(
 
 function headerExpanded(): boolean {
   return container.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded") === "true";
+}
+
+function mockRevealClock() {
+  vi.useFakeTimers({
+    toFake: ["performance", "requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout"],
+  });
+  onTestFinished(() => { vi.useRealTimers(); });
 }
 
 function tools(count: number): ProcessItem[] {
@@ -575,6 +582,7 @@ describe("ProcessDisclosure thinking expansion", () => {
   });
 
   it("paces a live thinking burst instead of landing it whole", async () => {
+    mockRevealClock();
     const opening = "先读文件";
     await render([{ type: "thinking", text: opening, live: true }], { autoExpand: true, turnLive: true });
     const body = () => container.querySelector(".whitespace-pre-wrap")?.textContent ?? "";
@@ -582,17 +590,20 @@ describe("ProcessDisclosure thinking expansion", () => {
     expect(body()).toBe(opening);
 
     // One provider burst (OMP writes ~100 characters every ~144ms at
-    // 200 tok/s) must not appear in a single commit. The reveal is a layout
-    // effect, so this is deterministic: no frame has run yet.
+    // 200 tok/s) is revealed over several animation frames.
     const burst = "汉".repeat(100);
     await render([{ type: "thinking", text: opening + burst, live: true }], { autoExpand: true, turnLive: true });
     expect(body()).toBe(opening);
 
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+    act(() => { vi.advanceTimersToNextFrame(); });
+    expect(body().length).toBeGreaterThan(opening.length);
+    expect(body().length).toBeLessThan(opening.length + burst.length);
+    act(() => { vi.advanceTimersByTime(600); });
     expect(body()).toBe(opening + burst);
   });
 
   it("retains the complete revealed thinking prefix beyond 2000 characters", async () => {
+    mockRevealClock();
     const long = "开头必须保留 🙂\n" + "句子与代码 `value`。\n".repeat(300);
     await render([{ type: "thinking", text: long, live: true }], { autoExpand: true, turnLive: true });
     const panel = () => container.querySelector<HTMLElement>(".whitespace-pre-wrap")!;
@@ -602,7 +613,7 @@ describe("ProcessDisclosure thinking expansion", () => {
     const next = long + "新到达的思考内容 👨‍👩‍👧‍👦\n";
     await render([{ type: "thinking", text: next, live: true }], { autoExpand: true, turnLive: true });
     expect(panel().textContent).toBe(long);
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)); });
+    act(() => { vi.advanceTimersByTime(600); });
     expect(panel().textContent).toBe(next);
 
     await render([{ type: "thinking", text: next }], { autoExpand: true, turnLive: true });

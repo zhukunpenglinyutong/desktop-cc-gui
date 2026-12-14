@@ -3,8 +3,6 @@ import { joinPath, useFilesStore } from "@/features/files/store";
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from "react";
 import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
-import Copy from "lucide-react/dist/esm/icons/copy";
-import Check from "lucide-react/dist/esm/icons/check";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import GitFork from "lucide-react/dist/esm/icons/git-fork";
 import type { Message } from "@/lib/ipc";
@@ -17,7 +15,7 @@ import { formatTokens } from "@/utils/format-tokens";
 import { cx } from "@/utils/cx";
 import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
 import { useLiveParseInterval, useThrottled } from "@/hooks/use-throttled";
-import { useCopied } from "@/hooks/use-copied";
+import { ICON_BTN, ICON_BTN_FROZEN, MessageCopyButton } from "./MessageCopyButton";
 import { sha256Hex } from "@/lib/sha256";
 import { useScopedSession } from "../split/session-scope";
 import { sessionKey } from "../store/persistence";
@@ -27,14 +25,15 @@ import { GrantCard } from "./GrantCard";
 import { QuestionRecord } from "./QuestionCard";
 import { PlanReviewCard } from "./PlanReviewCard";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
+import { ConversationToc } from "./ConversationToc";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
 import { buildRows, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
-import { isResumeNudgeRow } from "../internal-rows";
+import { isTurnBoundary } from "../codex-turn";
 import { displayMessageText, memoryCitationOf, type MemoryCitation } from "../codex-memory-citation";
 import { forkUnavailableReason, type ForkUnavailable } from "../fork";
 import { formatDuration } from "./format-duration";
 import { modelDisplayName } from "@/features/chat/model-display-name";
-import { ProcessDisclosure, type ProcessSearchTarget } from "./ProcessDisclosure";
+import { ProcessDisclosure, type ProcessExpansionChoices, type ProcessSearchTarget } from "./ProcessDisclosure";
 import { MemoryCitationDisclosure } from "./MemoryCitationDisclosure";
 import { ResponseCheckBadge } from "./response-check-badge";
 import { CollapsibleMessage } from "./CollapsibleMessage";
@@ -178,6 +177,7 @@ const TimelineRowView = memo(function TimelineRowView({
   answered,
   thinkingAutoCollapse,
   seenTools,
+  processChoices,
   searchTarget,
   forkAnchor,
   sessionRemote,
@@ -199,6 +199,7 @@ const TimelineRowView = memo(function TimelineRowView({
   /** False keeps a settled thinking row expanded (设置 → 通用 → 行为). */
   thinkingAutoCollapse: boolean;
   seenTools: Set<string>;
+  processChoices?: ProcessExpansionChoices;
   searchTarget?: ProcessSearchTarget;
   /** 这一行自己的分叉锚点（`resolveForkAnchors` 预先算好）。**不要**改回传整份
    *  消息列表：它在每次流式 flush 时都是新数组，行级 `memo` 会全部失效。 */
@@ -237,6 +238,7 @@ const TimelineRowView = memo(function TimelineRowView({
         thinkingAutoCollapse={thinkingAutoCollapse}
         processId={row.identitySeq ?? row.firstSeq}
         seenTools={seenTools}
+        choices={processChoices}
         searchTarget={searchTarget}
         workspacePath={workspacePath}
       />
@@ -247,6 +249,7 @@ const TimelineRowView = memo(function TimelineRowView({
       message={row.message}
       displayText={row.displayText}
       citation={row.citation}
+      citationStats={row.citationStats}
       workspacePath={workspacePath}
       turnFinal={row.turnFinal && !turnLive}
       turnLive={turnLive}
@@ -330,7 +333,7 @@ function formatUsage(usage: unknown): string | null {
 }
 
 /** Passive per-message facts, revealed on message hover: time · duration · token usage · model · effort. */
-function MessageMeta({ message }: { message: Message }) {
+function MessageMeta({ message, citationStats }: { message: Message; citationStats?: Message }) {
   const { t } = useTranslation();
   const effortText = useMemo(() => {
     if (!message.effort) return null;
@@ -340,10 +343,11 @@ function MessageMeta({ message }: { message: Message }) {
     return t("chat.metaEffort", { effort: effortVal });
   }, [message.effort, t]);
 
+  const durationMs = citationStats?.durationMs ?? message.durationMs;
   const durationFormatted = useMemo(() => {
-    const d = formatDuration(message.durationMs);
+    const d = formatDuration(durationMs);
     return d ? t("chat.metaDuration", { duration: d }) : null;
-  }, [message.durationMs, t]);
+  }, [durationMs, t]);
 
   const modelFormatted = useMemo(() => {
     return message.model
@@ -354,7 +358,7 @@ function MessageMeta({ message }: { message: Message }) {
   const parts = [
     formatMessageTime(message.ts),
     durationFormatted,
-    formatUsage(message.usage),
+    formatUsage(citationStats?.usage ?? message.usage),
     modelFormatted,
     effortText,
   ].filter((p): p is string => Boolean(p));
@@ -373,56 +377,7 @@ function MessageMeta({ message }: { message: Message }) {
   );
 }
 
-/** 消息操作按钮的共用外观。复制常驻；分叉只在该轮最后一个分段、悬停或获焦时
- *  显形（design §4.3.1）。元信息也走 hover。`focus-visible` 是可达性要求（ui-ux-spec §3：按钮类
- *  控件的焦点环只走 focus-visible）——分叉靠 hover 显形，`focus-visible` 让它
- *  在键盘 Tab 到时同样可见，不能只有悬停一条路。
- *  `aria-disabled` 的视觉与 `disabled` 同款：解释性禁用走前者（原生 disabled
- *  收不到 hover / focus，挂在它上面的原因读不到）。 */
-const ICON_BTN =
-  "message-action-btn flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors hover:bg-background-tertiary-hover hover:text-foreground-icon-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring focus-visible:outline-none aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:bg-transparent aria-disabled:hover:text-foreground-icon-secondary";
-
-/** 两种禁用分开表达（ui-ux-spec §3「两种禁用分开」）：等待态说"正在做"，
- *  光标是 `wait`；其余（流式期间"还轮不到你"）用 `not-allowed` + 更低的强调。
- *  分两个常量而不是叠加 class，是因为同族的 cursor 工具类会互相覆盖。 */
 const ICON_BTN_BUSY = "disabled:cursor-wait disabled:opacity-70";
-const ICON_BTN_FROZEN =
-  "disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-foreground-icon-secondary";
-
-/** 复制按钮（两侧共用）。
- *
- *  `disabled` 只用于**流式期间**：回复还在增长时点复制只能拿到半句话，而复制成功
- *  会立刻把按钮切成「已复制」——用户以为复制到了完整内容（ui-ux-spec §3「流式期间
- *  保留占位 + 禁用」）。这类原因自明，用原生 `disabled` 即可，不加 tooltip。 */
-function CopyButton({
-  text,
-  className = "",
-  disabled = false,
-}: {
-  text: string;
-  className?: string;
-  disabled?: boolean;
-}) {
-  const { t } = useTranslation();
-  const { copied, copy } = useCopied();
-  return (
-    <button
-      type="button"
-      // ui-ux-spec §4.2：复制没有别的成功信号，可访问名一起改成「已复制」。
-      aria-label={copied ? t("chat.copied") : t("chat.copy")}
-      title={copied ? t("chat.copied") : t("chat.copy")}
-      disabled={disabled}
-      onClick={() => copy(text)}
-      className={`${ICON_BTN} ${ICON_BTN_FROZEN} message-copy-btn ${className}`}
-    >
-      {copied ? (
-        <Check className="size-3.5 text-lime-500" aria-hidden />
-      ) : (
-        <Copy className="size-3.5" aria-hidden />
-      )}
-    </button>
-  );
-}
 
 /** 创建分支按钮（**只出现在助手回复下方**；用户气泡没有入口，见 `UserCopyActions`）。可见性由调用方给（「这条消息能否当分叉锚点」），
  *  不可用时**保留占位**：流式期间禁用而非隐藏，看得见但明确不可用比凭空消失
@@ -497,7 +452,7 @@ function MessageActions({
 }) {
   return (
     <div className="flex items-center gap-0.5">
-      <CopyButton text={text} disabled={live} />
+      <MessageCopyButton text={text} disabled={live} />
       {showFork && (
         <ForkButton
           unavailable={forkUnavailable}
@@ -525,7 +480,7 @@ function UserCopyActions({ text }: { text: string }) {
   if (!text.trim()) return null;
   return (
     <div className="mt-0.5 flex items-center gap-0.5">
-      <CopyButton
+      <MessageCopyButton
         text={text}
         className="opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100"
       />
@@ -626,6 +581,7 @@ export const MessageRow = memo(function MessageRow({
   message,
   displayText,
   citation,
+  citationStats,
   workspacePath,
   turnFinal,
   forkAnchor,
@@ -637,6 +593,7 @@ export const MessageRow = memo(function MessageRow({
   message: Message;
   displayText?: string;
   citation?: MemoryCitation;
+  citationStats?: Message;
   workspacePath: string;
   turnFinal: boolean;
   /** 这条消息的分叉锚点（`resolveForkAnchors` 预先算好）。`null` 表示这条消息
@@ -740,7 +697,7 @@ export const MessageRow = memo(function MessageRow({
           forkUnavailable={forkUnavailable}
           onFork={onFork}
         />
-        {turnFinal && <MessageMeta message={message} />}
+        {turnFinal && <MessageMeta message={message} citationStats={citationStats} />}
       </div>
     </div>
   );
@@ -754,12 +711,14 @@ function useTimelineSearch({
   virtualizer,
   atBottomRef,
   userPausedRef,
+  clearTurnSelection,
 }: {
   rows: TimelineRow[];
   scrollRef: RefObject<HTMLDivElement | null>;
   virtualizer: Virtualizer<HTMLDivElement, Element>;
   atBottomRef: MutableRefObject<boolean>;
   userPausedRef: MutableRefObject<boolean>;
+  clearTurnSelection: () => void;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -879,10 +838,11 @@ function useTimelineSearch({
   // （回到底部按钮/向下滚到底会恢复跟随）。
   useEffect(() => {
     if (currentSearchRow == null) return;
+    clearTurnSelection();
     userPausedRef.current = true;
     atBottomRef.current = false;
     virtualizer.scrollToIndex(currentSearchRow, { align: "auto" });
-  }, [currentSearchRow, processSearchTarget, virtualizer, userPausedRef, atBottomRef]);
+  }, [currentSearchRow, processSearchTarget, virtualizer, userPausedRef, atBottomRef, clearTurnSelection]);
   // 命中底色：虚拟列表挂载/卸载与流式增改都会触发重绘；rAF 合帧。
   // 仅在“跳到另一处命中”时滚动一次：流式重绘不能反复把视口拽回命中。
   const lastScrolledSearchKeyRef = useRef<string | null>(null);
@@ -1048,6 +1008,8 @@ export const MessageTimeline = memo(function MessageTimeline({
   // and load-earlier both flip `session.loading`, and an empty new chat
   // must still animate the first live tools.
   const [seenTools] = useState(() => new Set<string>(collectToolKeys(rows)));
+  const [processChoices] = useState<ProcessExpansionChoices>(() => ({ groups: new Map(), tools: new Set() }));
+  const codex = scoped?.engine === "codex";
   const [primed, setPrimed] = useState(() => rows.length > 0);
   if (!primed && rows.length > 0) {
     for (const key of collectToolKeys(rows)) seenTools.add(key);
@@ -1098,7 +1060,7 @@ export const MessageTimeline = memo(function MessageTimeline({
   const turnStartSeq = useMemo(() => {
     if (!streaming) return null;
     for (let i = items.length - 1; i >= 0; i -= 1) {
-      if (items[i].role === "user" && (scoped?.engine !== "codex" || !isResumeNudgeRow(items[i]))) return items[i].seq;
+      if (isTurnBoundary(items[i], scoped?.engine)) return items[i].seq;
     }
     return null;
   }, [items, streaming, scoped?.engine]);
@@ -1112,6 +1074,11 @@ export const MessageTimeline = memo(function MessageTimeline({
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 160,
     overscan: 4,
+    // Keep the visible row by key when an earlier history page arrives.
+    anchorTo: "end",
+    // End anchoring also pins row resizes within this distance. A negative
+    // threshold disables that pin; useTailPin alone owns follow/pause intent.
+    scrollEndThreshold: -1,
     // Start near the estimated tail on cold mounts so the first commit avoids
     // parsing the oldest rows only for useTailPin to discard them.
     initialOffset: () => (count > 0 ? Math.max(0, count * 160 - 800) : 0),
@@ -1127,6 +1094,15 @@ export const MessageTimeline = memo(function MessageTimeline({
     restoreScrollTop,
     scrollToEdge,
   } = useScrollFollow({ scrollRef });
+  const { activeAnchorId, handleScrollToAnchor, clearTurnSelection } = useAnchorRailScroll({
+    scrollRef,
+    anchors,
+    virtualizer,
+    rowCount: rows.length,
+    visible,
+    atBottomRef,
+    userPausedRef,
+  });
   const {
     searchOpen,
     setSearchOpen,
@@ -1145,15 +1121,7 @@ export const MessageTimeline = memo(function MessageTimeline({
     gotoNextMatch,
     gotoPrevMatch,
     searchInputRef,
-  } = useTimelineSearch({ rows, scrollRef, virtualizer, atBottomRef, userPausedRef });
-  const { activeAnchorId, handleScrollToAnchor } = useAnchorRailScroll({
-    scrollRef,
-    anchors,
-    virtualizer,
-    rowCount: rows.length,
-    atBottomRef,
-    userPausedRef,
-  });
+  } = useTimelineSearch({ rows, scrollRef, virtualizer, atBottomRef, userPausedRef, clearTurnSelection });
   useTailPin({
     scrollRef,
     count,
@@ -1189,9 +1157,7 @@ export const MessageTimeline = memo(function MessageTimeline({
   }, [visible, isFollowing, scrollToBottom, restoreScrollTop]);
   useLoadEarlier({
     scrollRef,
-    virtualizer,
-    rows,
-    itemCount: items.length,
+    visible,
     nextBefore: session.nextBefore,
     onLoadEarlier,
   });
@@ -1238,13 +1204,7 @@ export const MessageTimeline = memo(function MessageTimeline({
 
   return (
     <TimelineVisibleContext.Provider value={visible}>
-    <div className="relative flex min-h-0 flex-1 flex-col">
-      {session.historyReloadId !== undefined && (
-        <div role="status" className="flex shrink-0 items-center justify-center gap-2 py-2 text-caption-1-regular text-text-tertiary">
-          <RefreshCw className="size-3.5 animate-refresh-spin motion-reduce:animate-none" aria-hidden />
-          {t("chat.sessionRefreshing")}
-        </div>
-      )}
+    <div className="relative flex min-h-0 flex-1">
       <MessageAnchorRail
         activeAnchorId={activeAnchorId}
         anchors={anchors}
@@ -1252,138 +1212,152 @@ export const MessageTimeline = memo(function MessageTimeline({
         getFallbackTitle={(index) => t("chat.anchorUserTitle", { index: index + 1 })}
         onScrollToAnchor={handleScrollToAnchor}
       />
-      <ScrollControl scrollRef={scrollRef} onJump={scrollToEdge} />
-      {searchOpen && (
-        <FindOnlyPanel
-          inputRef={searchInputRef}
-          placeholder={t("chat.searchPlaceholder")}
-          query={searchQuery}
-          onQueryChange={handleSearchQuery}
-          caseSensitive={searchCaseSensitive}
-          onCaseSensitiveChange={handleSearchCaseSensitive}
-          wholeWord={searchWholeWord}
-          onWholeWordChange={handleSearchWholeWord}
-          useRegex={searchUseRegex}
-          onUseRegexChange={handleSearchRegex}
-          current={matchCount > 0 ? safeCursor + 1 : 0}
-          total={matchCount}
-          onPrev={gotoPrevMatch}
-          onNext={gotoNextMatch}
-          onClose={() => setSearchOpen(false)}
-        />
-      )}
-      {/* The rail is absolutely positioned, so its band must be reserved here or
-          a narrow window slides the centered column under the dashes. Only when
-          the rail actually renders (anchors present) — otherwise the padding
-          would be lopsided for no reason. */}
-      <div
-        ref={scrollRef}
-        className={cx(
-          "min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4",
-          anchors.length > 0 && MESSAGE_ANCHOR_RAIL_BAND_CLASS,
+      <ConversationToc turns={anchors} activeTurnId={activeAnchorId} onJumpToTurn={handleScrollToAnchor} />
+      <ScrollControl scrollRef={scrollRef} onJump={(edge) => {
+        clearTurnSelection();
+        scrollToEdge(edge);
+      }} />
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        {session.historyReloadId !== undefined && (
+          <div role="status" className="flex shrink-0 items-center justify-center gap-2 py-2 text-caption-1-regular text-text-tertiary">
+            <RefreshCw className="size-3.5 animate-refresh-spin motion-reduce:animate-none" aria-hidden />
+            {t("chat.sessionRefreshing")}
+          </div>
         )}
-      >
-        <div data-sentinel className="h-px" />
-        {session.nextBefore && (
-          <button
-            type="button"
-            onClick={onLoadEarlier}
-            className="mx-auto my-2 block rounded-full bg-background-tertiary-default px-3 py-1 text-caption-1-medium text-text-secondary hover:bg-background-secondary-hover"
-          >
-            {t("chat.loadEarlier")}
-          </button>
+        {searchOpen && (
+          <FindOnlyPanel
+            inputRef={searchInputRef}
+            placeholder={t("chat.searchPlaceholder")}
+            query={searchQuery}
+            onQueryChange={handleSearchQuery}
+            caseSensitive={searchCaseSensitive}
+            onCaseSensitiveChange={handleSearchCaseSensitive}
+            wholeWord={searchWholeWord}
+            onWholeWordChange={handleSearchWholeWord}
+            useRegex={searchUseRegex}
+            onUseRegexChange={handleSearchRegex}
+            current={matchCount > 0 ? safeCursor + 1 : 0}
+            total={matchCount}
+            onPrev={gotoPrevMatch}
+            onNext={gotoNextMatch}
+            onClose={() => setSearchOpen(false)}
+          />
         )}
+        {/* The rail is absolutely positioned, so its band must be reserved here or
+            a narrow window slides the centered column under the dashes. Only when
+            the rail actually renders (anchors present) — otherwise the padding
+            would be lopsided for no reason. */}
         <div
-          data-virtual-inner
-          style={{ height: virtualizer.getTotalSize(), position: "relative" }}
-          className={timelineColumnClass(wideLayout)}
+          ref={scrollRef}
+          className={cx(
+            "min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4",
+            anchors.length > 0 && MESSAGE_ANCHOR_RAIL_BAND_CLASS,
+          )}
         >
-          {virtualizer.getVirtualItems().map((item) => {
-            const isTail = item.index >= rows.length;
-            const row = isTail ? undefined : rows[item.index];
-            const rowTurnLive = scoped?.engine === "codex" && row?.kind === "process"
-              ? turnLive && (turnStartSeq === null || row.firstSeq > turnStartSeq)
-              : turnLive;
-            const activeCodexProcess = scoped?.engine === "codex" && row?.kind === "process" && rowTurnLive;
-            return (
-              <div
-                key={item.key}
-                data-index={item.index}
-                ref={virtualizer.measureElement}
-                style={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  width: "100%",
-                  transform: `translateY(${item.start}px)`,
-                }}
-                className="py-2"
-              >
-                {isTail ? (
-                  // A host-sent compaction already shows in place (its /compact
-                  // row became the grey line), so the tail only carries the
-                  // engine's own mid-turn compaction — a flag with no row.
-                  // That curtain stays inside the same trigger as the status
-                  // line, so an open run-activity panel survives the switch
-                  // and shows the compaction phase.
-                  session.compaction && !session.compaction.automatic ? null : (
-                    <RunActivityTrigger
-                      sessionKey={activeSessionKey}
-                      className={session.compaction ? "ml-auto" : undefined}
-                    >
-                      {session.compaction ? (
-                        <CompactionCurtain />
-                      ) : (
-                        <AgentThinking
-                          variant="wave"
-                          label={t("chat.thinking")}
-                          className="py-2"
-                          paused={!visible}
-                          startedAt={session.turnStartedAt ?? undefined}
-                          durationFormatter={(d) => t("chat.metaDuration", { duration: d })}
-                          model={activeModelFormatted}
-                          effort={activeEffortFormatted}
-                          usage={liveUsage}
-                          metaExtra={<ResponseCheckBadge check={session.responseCheck} />}
-                          retry={
-                            session.retry
-                              ? session.retry.max > 0
-                                ? t("chat.retrying", {
-                                    attempt: session.retry.attempt,
-                                    max: session.retry.max,
-                                  })
-                                : t("chat.retryingNoMax", { attempt: session.retry.attempt })
-                              : null
-                          }
-                          retryDetail={session.retry?.message || null}
-                        />
-                      )}
-                    </RunActivityTrigger>
-                  )
-                ) : (
-                  <TimelineRowView
-                    row={row!}
-                    workspacePath={workspacePath}
-                    turnLive={rowTurnLive}
-                    turnStartSeq={turnStartSeq}
-                    autoExpand={
-                      activeCodexProcess ||
-                      (scoped?.engine === "codex" && !thinkingAutoCollapse) ||
-                      (rowKey(row!) === lastProcessKey && (!turnLive || rowTurnLive)) ||
-                      item.index === currentSearchRow
-                    }
-                    answered={activeCodexProcess ? false : processAnswered[item.index]}
-                    thinkingAutoCollapse={thinkingAutoCollapse}
-                    seenTools={seenTools}
-                    searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
-                    forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
-                    sessionRemote={sessionRemote}
-                    forkPending={forkPending}
-                  />
-                )}
-              </div>
-            );
-          })}
+          <div data-sentinel className="h-px" />
+          {session.nextBefore && (
+            <button
+              type="button"
+              onClick={onLoadEarlier}
+              className="mx-auto my-2 block rounded-full bg-background-tertiary-default px-3 py-1 text-caption-1-medium text-text-secondary hover:bg-background-secondary-hover"
+            >
+              {t("chat.loadEarlier")}
+            </button>
+          )}
+          <div
+            data-virtual-inner
+            style={{ height: virtualizer.getTotalSize(), position: "relative" }}
+            className={timelineColumnClass(wideLayout)}
+          >
+            {virtualizer.getVirtualItems().map((item) => {
+              const isTail = item.index >= rows.length;
+              const row = isTail ? undefined : rows[item.index];
+              const codexProcess = codex && row?.kind === "process";
+              const rowTurnLive = codexProcess
+                ? turnLive && (turnStartSeq === null || row.firstSeq > turnStartSeq)
+                : turnLive;
+              const activeCodexProcess = codexProcess && rowTurnLive;
+              return (
+                <div
+                  key={item.key}
+                  data-index={item.index}
+                  ref={virtualizer.measureElement}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${item.start}px)`,
+                  }}
+                  className="py-2"
+                >
+                  {isTail ? (
+                    // A host-sent compaction already shows in place (its /compact
+                    // row became the grey line), so the tail only carries the
+                    // engine's own mid-turn compaction — a flag with no row.
+                    // That curtain stays inside the same trigger as the status
+                    // line, so an open run-activity panel survives the switch
+                    // and shows the compaction phase.
+                    session.compaction && !session.compaction.automatic ? null : (
+                      <RunActivityTrigger
+                        sessionKey={activeSessionKey}
+                        className={session.compaction ? "ml-auto" : undefined}
+                      >
+                        {session.compaction ? (
+                          <CompactionCurtain />
+                        ) : (
+                          <AgentThinking
+                            variant="wave"
+                            label={t("chat.thinking")}
+                            className="py-2"
+                            paused={!visible}
+                            startedAt={session.turnStartedAt ?? undefined}
+                            durationFormatter={(d) => t("chat.metaDuration", { duration: d })}
+                            model={activeModelFormatted}
+                            effort={activeEffortFormatted}
+                            usage={liveUsage}
+                            metaExtra={<ResponseCheckBadge check={session.responseCheck} />}
+                            retry={
+                              session.retry
+                                ? session.retry.max > 0
+                                  ? t("chat.retrying", {
+                                      attempt: session.retry.attempt,
+                                      max: session.retry.max,
+                                    })
+                                  : t("chat.retryingNoMax", { attempt: session.retry.attempt })
+                                : null
+                            }
+                            retryDetail={session.retry?.message || null}
+                          />
+                        )}
+                      </RunActivityTrigger>
+                    )
+                  ) : (
+                    <TimelineRowView
+                      row={row!}
+                      workspacePath={workspacePath}
+                      turnLive={rowTurnLive}
+                      turnStartSeq={turnStartSeq}
+                      autoExpand={
+                        activeCodexProcess ||
+                        (codexProcess && !thinkingAutoCollapse) ||
+                        (rowKey(row!) === lastProcessKey && (!turnLive || rowTurnLive)) ||
+                        item.index === currentSearchRow
+                      }
+                      answered={activeCodexProcess ? false : processAnswered[item.index]}
+                      thinkingAutoCollapse={thinkingAutoCollapse}
+                      seenTools={seenTools}
+                      processChoices={codexProcess ? processChoices : undefined}
+                      searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
+                      forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
+                      sessionRemote={sessionRemote}
+                      forkPending={forkPending}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       </div>
     </div>

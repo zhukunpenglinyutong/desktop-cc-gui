@@ -245,7 +245,9 @@ interface StreamPart {
   text: string;
   assistantItemKey?: string;
   assistantPhase?: string;
+  memoryCitation?: Message["memoryCitation"];
 }
+export type AssistantItem = { itemKey?: string; phase?: string; memoryCitation?: Message["memoryCitation"] };
 interface PendingStream {
   model: string | null;
   effort?: string | null;
@@ -290,10 +292,24 @@ export function applyStreamParts(
         break;
       }
     }
+    if (part.memoryCitation && part.assistantItemKey) {
+      // A plugin may release an older item's tail after an intervening row.
+      // Move its citation with the tail so only the final fragment shows it.
+      const previous = out.findLastIndex(m => m.assistantItemKey === part.assistantItemKey && m.memoryCitation);
+      if (previous >= 0 && previous !== target) {
+        if (out === messages) out = messages.slice();
+        const { memoryCitation: _, ...earlier } = out[previous];
+        out[previous] = earlier;
+      }
+    }
     if (target >= 0) {
       if (out === messages) out = messages.slice();
       const last = out[target];
-      out[target] = { ...last, text: last.text + part.text, ...(part.assistantPhase ? { assistantPhase: part.assistantPhase } : {}) };
+      out[target] = {
+        ...last, text: last.text + part.text,
+        ...(part.assistantPhase ? { assistantPhase: part.assistantPhase } : {}),
+        ...(part.memoryCitation ? { memoryCitation: part.memoryCitation } : {}),
+      };
       continue;
     }
     const seq = out.length ? out[out.length - 1].seq + 1 : 1;
@@ -307,6 +323,7 @@ export function applyStreamParts(
       ...(role === "assistant" ? { model, effort } : {}),
       ...(part.assistantItemKey ? { assistantItemKey: part.assistantItemKey } : {}),
       ...(part.assistantPhase ? { assistantPhase: part.assistantPhase } : {}),
+      ...(part.memoryCitation ? { memoryCitation: part.memoryCitation } : {}),
     });
   }
   return out;
@@ -325,7 +342,7 @@ export function bufferStreamPart(
   text: string,
   model: string | null,
   effort: string | null = null,
-  assistant?: { itemKey?: string; phase?: string },
+  assistant?: AssistantItem,
 ) {
   const pending = pendingStreams.get(key) ?? { model, effort, parts: [] };
   if (!pending.model && model) pending.model = model;
@@ -334,8 +351,9 @@ export function bufferStreamPart(
   if (last?.kind === kind && last.assistantItemKey === assistant?.itemKey) {
     last.text += text;
     if (assistant?.phase) last.assistantPhase = assistant.phase;
+    if (assistant?.memoryCitation) last.memoryCitation = assistant.memoryCitation;
   } else {
-    pending.parts.push({ kind, text, assistantItemKey: assistant?.itemKey, assistantPhase: assistant?.phase });
+    pending.parts.push({ kind, text, assistantItemKey: assistant?.itemKey, assistantPhase: assistant?.phase, memoryCitation: assistant?.memoryCitation });
   }
   pendingStreams.set(key, pending);
 }

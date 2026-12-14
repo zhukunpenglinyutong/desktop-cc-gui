@@ -26,7 +26,7 @@ use super::{parse_session_file, parse_ts_ms_str};
 
 /// Bump when index derivation changes (what text is indexed, tokenizer) so
 /// every session re-indexes exactly once on upgrade.
-const INDEX_VERSION: &str = "1";
+const INDEX_VERSION: &str = "2";
 
 /// Stamp written when a session's file cannot be parsed. Bound to
 /// INDEX_VERSION, so an index-format upgrade retries every failure once;

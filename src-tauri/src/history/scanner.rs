@@ -24,7 +24,8 @@ pub(super) static SCAN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(()
 /// capture validator recorded their identity, so summaries derived by the
 /// older "any JSON-valid frame" guess are stale.
 /// v12：原生标题状态独立存储；迁移时保留已有 GUI 自定义名。
-const TITLE_VERSION: &str = "12";
+/// v13：Codex 侧栏预览使用可见答复，压缩摘要归入处理过程。
+const TITLE_VERSION: &str = "13";
 
 // ==================== Scan ====================
 

@@ -542,6 +542,24 @@ describe("QuestionCard free-form Other", () => {
     expect(buttonByText("A")).toBeTruthy();
   });
 
+  it("keeps identically worded fields distinct and omits a blank optional field", async () => {
+    const message = cardMessage();
+    const city = { ...message.question.questions[0], required: true };
+    message.question.questions = [
+      { ...city, answerKey: "start", header: "出发地" },
+      { ...city, answerKey: "end", header: "目的地" },
+      { ...city, answerKey: "note", header: "备注", required: false },
+    ];
+    act(() => root.render(<QuestionCard message={message} />));
+    await act(async () => buttonByText("A")!.click());
+    expect(container.textContent).toContain("目的地");
+    expect(buttonByText("提交")!.disabled).toBe(true);
+    await act(async () => buttonByText("B")!.click());
+    expect(buttonByText("提交")!.disabled).toBe(false);
+    await act(async () => buttonByText("提交")!.click());
+    expect(ipc.answerQuestion).toHaveBeenCalledWith("run-9", "req-9", { start: "A", end: "B" });
+  });
+
   it("an option pick replaces the typed answer (single select)", async () => {
     act(() => root.render(<QuestionCard message={cardMessage() as never} />));
     await act(async () => {

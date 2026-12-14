@@ -4,9 +4,7 @@ import type { TFunction } from "i18next";
 import { useReducedMotion } from "motion/react";
 import Brain from "lucide-react/dist/esm/icons/brain";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
-import Copy from "lucide-react/dist/esm/icons/copy";
-import Check from "lucide-react/dist/esm/icons/check";
-import { useCopied } from "@/hooks/use-copied";
+import { MessageCopyButton } from "./MessageCopyButton";
 import { cx } from "@/utils/cx";
 import { StepRow, type TaskListChip } from "@/components/application/task-list/task-list";
 import { getFileTreeIconSvg } from "@/features/files/fileIcons";
@@ -99,7 +97,7 @@ function fileChipFor(
 
 type ProcessSection =
   | { type: "thinking"; text: string; live?: boolean; firstIndex: number }
-  | { type: "commentary"; text: string; live?: boolean; firstIndex: number; citation?: MemoryCitation }
+  | { type: "commentary" | "context_summary"; text: string; live?: boolean; firstIndex: number; citation?: MemoryCitation }
   | {
       type: "tools";
       calls: {
@@ -115,6 +113,7 @@ type ProcessSection =
 const PROCESS_PAGE_SIZE = 40;
 
 export type ProcessSearchTarget = { itemIndex: number; requestKey: string };
+export type ProcessExpansionChoices = { groups: Map<number, boolean>; tools: Set<number> };
 
 function groupProcessSections(items: ProcessItem[], offset: number): ProcessSection[] {
   const sections: ProcessSection[] = [];
@@ -122,8 +121,8 @@ function groupProcessSections(items: ProcessItem[], offset: number): ProcessSect
     const index = offset + localIndex;
     if (item.type === "thinking") {
       sections.push({ type: "thinking", text: item.text, live: item.live, firstIndex: index });
-    } else if (item.type === "commentary") {
-      sections.push({ type: "commentary", text: item.text, live: item.live, firstIndex: index, citation: item.citation });
+    } else if (item.type === "commentary" || item.type === "context_summary") {
+      sections.push({ type: item.type, text: item.text, live: item.live, firstIndex: index, citation: item.citation });
     } else {
       const last = sections[sections.length - 1];
       const call = {
@@ -151,6 +150,8 @@ const FrozenStepRow = memo(function FrozenStepRow({
   first,
   last,
   index,
+  seq,
+  choices,
   fileOpener,
 }: {
   play: boolean;
@@ -161,12 +162,14 @@ const FrozenStepRow = memo(function FrozenStepRow({
   first: boolean;
   last: boolean;
   index: number;
+  seq?: number;
+  choices?: ProcessExpansionChoices;
   /** Opens a tool call's target file; null disables the chip affordance. */
   fileOpener?: ChatFileOpener | null;
 }) {
   const reduceRef = useRef(!play);
   const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(() => seq !== undefined && choices?.tools.has(seq) === true);
   const hasPayload = args != null || result != null;
   const fileChip = fileChipFor(path, text, fileOpener, t);
   const step = {
@@ -193,7 +196,11 @@ const FrozenStepRow = memo(function FrozenStepRow({
             aria-label={open ? t("chat.toolCallCollapse") : t("chat.toolCallExpand")}
             onClick={(e) => {
               e.stopPropagation();
-              setOpen((v) => !v);
+              if (seq !== undefined && choices) {
+                if (open) choices.tools.delete(seq);
+                else choices.tools.add(seq);
+              }
+              setOpen(!open);
             }}
             className="flex cursor-pointer items-center gap-0.5 text-caption-1-regular text-text-tertiary transition-colors hover:text-text-secondary"
           >
@@ -314,43 +321,46 @@ function useProcessExpansion(
   answered: boolean,
   thinkingAutoCollapse: boolean,
   searchRequest?: string,
+  manual?: boolean,
 ) {
   // Mount in the state the transitions below would have reached: a row that
   // remounts (virtualized scroll, keep-alive eviction, revealed after its turn
   // settled in the background) must not reopen a run that already folded.
   const [expanded, setExpanded] = useState(
     searchRequest !== undefined
-      || (autoExpand && !(thinkingAutoCollapse && (answered || !turnLive))),
+      || (manual ?? (autoExpand && !(thinkingAutoCollapse && (answered || !turnLive)))),
   );
   // Once the user clicks the header, their choice wins over the auto
   // expand/collapse driven by streaming state.
-  const [overridden, setOverridden] = useState(searchRequest !== undefined);
+  const [overridden, setOverridden] = useState(searchRequest !== undefined || manual !== undefined);
   // React-blessed adjust-during-render: previous prop values live in state,
   // so a prop change settles in the same commit that observed it — no
   // one-frame paint of the stale expanded value.
-  const [prev, setPrev] = useState({ auto: autoExpand, live: turnLive, thinking: hasLiveThinking, answered, searchRequest });
-  const next = { auto: autoExpand, live: turnLive, thinking: hasLiveThinking, answered, searchRequest };
+  const [prev, setPrev] = useState({ auto: autoExpand, live: turnLive, thinking: hasLiveThinking, answered, searchRequest, manual });
+  const next = { auto: autoExpand, live: turnLive, thinking: hasLiveThinking, answered, searchRequest, manual };
   if (
     prev.auto !== next.auto
     || prev.live !== next.live
     || prev.thinking !== next.thinking
     || prev.answered !== next.answered
     || prev.searchRequest !== next.searchRequest
+    || prev.manual !== manual
   ) {
     setPrev(next);
-    const settled = searchRequest !== undefined && searchRequest !== prev.searchRequest
-      ? { expanded: true, overridden: true }
-      : expansionTransition(prev, next, expanded, overridden, thinkingAutoCollapse);
+    const requested = searchRequest !== undefined && searchRequest !== prev.searchRequest ? true : manual;
+    const settled = requested === undefined
+      ? expansionTransition(prev, next, expanded, overridden, thinkingAutoCollapse)
+      : { expanded: requested, overridden: true };
     // Setting state to its current value bails out without a re-render, so
     // the no-op transitions are free.
     setOverridden(settled.overridden);
     setExpanded(settled.expanded);
   }
-  const toggleExpanded = () => {
+  const setManualExpansion = (open: boolean) => {
     setOverridden(true);
-    setExpanded((v) => !v);
+    setExpanded(open);
   };
-  return { expanded, toggleExpanded };
+  return { expanded, setManualExpansion };
 }
 
 /** Count the first `limit` tool calls the entrance animation has not played for
@@ -377,9 +387,9 @@ function processSummaryLabel(
   singleThinking: boolean,
   thinkingCount: number,
   toolCount: number,
-  commentaryCount: number,
+  hasProcessText: boolean,
 ): string {
-  if (commentaryCount > 0) {
+  if (hasProcessText) {
     let details = "";
     if (thinkingCount > 0 && toolCount > 0) {
       details = t("chat.processSummary", { thinking: thinkingCount, tools: toolCount });
@@ -401,31 +411,27 @@ function processSummaryLabel(
 
 const ProcessMarkdown = lazy(() => import("./Markdown"));
 
-function CommentarySection({ text, live, itemIndex, workspacePath, citation }: {
+function ProcessTextSection({ text, title, live, itemIndex, workspacePath, citation }: {
   text: string;
+  title?: string;
   live?: boolean;
   itemIndex: number;
   workspacePath: string;
   citation?: MemoryCitation;
 }) {
-  const { t } = useTranslation();
-  const { copied, copy } = useCopied();
   return (
     <div data-process-item-index={itemIndex} className="ml-2 text-text-tertiary">
+      {title && (
+        <div className="mb-1 flex items-center gap-1.5 text-body-regular">
+          <Brain className="size-3.5" aria-hidden />
+          <span>{title}</span>
+        </div>
+      )}
       <Suspense fallback={<div className="whitespace-pre-wrap break-words">{text}</div>}>
         <ProcessMarkdown text={text} workspacePath={workspacePath} streaming={live} />
       </Suspense>
       {citation && <MemoryCitationDisclosure citation={citation} />}
-      <button
-        type="button"
-        aria-label={copied ? t("chat.copied") : t("chat.copy")}
-        title={copied ? t("chat.copied") : t("chat.copy")}
-        disabled={live}
-        onClick={() => copy(text)}
-        className="message-action-btn message-copy-btn mt-1 flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors hover:bg-background-tertiary-hover hover:text-foreground-icon-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        {copied ? <Check className="size-3.5 text-lime-500" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
-      </button>
+      <MessageCopyButton text={text} disabled={live} className="mt-1" />
     </div>
   );
 }
@@ -439,6 +445,7 @@ function ProcessDisclosureBody({
   singleThinking,
   processId,
   seenTools,
+  choices,
   searchTarget,
   fileOpener,
   workspacePath,
@@ -449,6 +456,7 @@ function ProcessDisclosureBody({
   singleThinking: boolean;
   processId: number;
   seenTools: Set<string>;
+  choices?: ProcessExpansionChoices;
   searchTarget?: ProcessSearchTarget;
   fileOpener?: ChatFileOpener | null;
   workspacePath: string;
@@ -502,8 +510,16 @@ function ProcessDisclosureBody({
       {sections.map((section) =>
         section.type === "thinking" ? (
           <ThinkingSurface key={section.firstIndex} text={section.text} title={singleThinking ? undefined : t("chat.thinkingProcess")} live={section.live} itemIndex={section.firstIndex} />
-        ) : section.type === "commentary" ? (
-          <CommentarySection key={section.firstIndex} text={section.text} live={section.live} itemIndex={section.firstIndex} workspacePath={workspacePath} citation={section.citation} />
+        ) : section.type !== "tools" ? (
+          <ProcessTextSection
+            key={section.firstIndex}
+            title={section.type === "context_summary" ? t("chat.contextSummary") : undefined}
+            text={section.text}
+            live={section.live}
+            itemIndex={section.firstIndex}
+            workspacePath={workspacePath}
+            citation={section.citation}
+          />
         ) : (
           <ul key={section.firstIndex} className="ml-2 flex flex-col">
             {section.calls.map((call, j) => {
@@ -513,8 +529,10 @@ function ProcessDisclosureBody({
                 !seenTools.has(toolEntranceKey(processId, call.index));
               return (
                 <FrozenStepRow
-                  key={call.index}
+                  key={items[call.index].seq ?? call.index}
                   index={call.index}
+                  seq={items[call.index].seq}
+                  choices={choices}
                   play={play}
                   text={call.text}
                   path={call.path}
@@ -556,6 +574,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   thinkingAutoCollapse = true,
   processId,
   seenTools,
+  choices,
   searchTarget,
   workspacePath = "",
 }: {
@@ -574,6 +593,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   thinkingAutoCollapse?: boolean;
   processId: number;
   seenTools: Set<string>;
+  choices?: ProcessExpansionChoices;
   searchTarget?: ProcessSearchTarget;
   /** Session workspace root, anchoring relative tool paths for the
    *  click-to-open chips. Empty keeps the chips inert. */
@@ -582,14 +602,42 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   const { t } = useTranslation();
   const fileOpener = useChatFileOpener(workspacePath);
   const hasLiveThinking = items.some((item) => item.type === "thinking" && item.live);
-  const { expanded, toggleExpanded } = useProcessExpansion(
+  let manual = choices?.groups.get(processId);
+  let hasOpenDetail = false;
+  if (choices && (choices.groups.size || choices.tools.size)) {
+    for (const item of items) {
+      if (item.seq === undefined) continue;
+      const choice = choices.groups.get(item.seq);
+      if (choice === true) {
+        manual = true;
+        break;
+      }
+      if (choice !== false && choices.tools.has(item.seq)) hasOpenDetail = true;
+      manual ??= choice;
+    }
+  }
+  const { expanded: groupExpanded, setManualExpansion } = useProcessExpansion(
     autoExpand,
     turnLive,
     hasLiveThinking,
     answered,
     thinkingAutoCollapse,
     searchTarget?.requestKey,
+    manual,
   );
+  const expanded = groupExpanded || hasOpenDetail;
+  function toggleGroup() {
+    if (choices) {
+      for (const { seq } of items) {
+        if (seq === undefined) continue;
+        // A header click also controls the visibility of its expanded details after a merge.
+        if (choices.tools.has(seq)) choices.groups.set(seq, !expanded);
+        else choices.groups.delete(seq);
+      }
+      choices.groups.set(processId, !expanded);
+    }
+    setManualExpansion(!expanded);
+  }
   const reduceMotion = useReducedMotion() ?? false;
   const largeProcess = items.length > PROCESS_PAGE_SIZE;
   const unseenToolCount = largeProcess
@@ -604,11 +652,11 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   }, [items, processId, seenTools]);
   const thinkingCount = items.filter((item) => item.type === "thinking").length;
   const toolCount = items.filter((item) => item.type === "tool").length;
-  const commentaryCount = items.length - thinkingCount - toolCount;
+  const hasProcessText = items.length > thinkingCount + toolCount;
   // A lone thinking block skips the "思考 1 次" summary: the header is the
   // "思考过程" title itself, and the expanded body drops the inner repeat.
   const singleThinking = items.length === 1 && items[0].type === "thinking";
-  const label = processSummaryLabel(t, singleThinking, thinkingCount, toolCount, commentaryCount);
+  const label = processSummaryLabel(t, singleThinking, thinkingCount, toolCount, hasProcessText);
   // A folded row does not keep live thinking mounted (or revealing) behind
   // the clipped grid: expanding is the user's explicit request, and a fresh
   // mount publishes everything already received.
@@ -631,7 +679,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
       <button
         type="button"
         aria-expanded={expanded}
-        onClick={toggleExpanded}
+        onClick={toggleGroup}
         className="flex w-full cursor-pointer flex-col text-left"
       >
         <span className="flex items-center gap-1 py-0.5 text-body-regular text-text-secondary transition-colors hover:text-text-primary">
@@ -664,6 +712,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
               singleThinking={singleThinking}
               processId={processId}
               seenTools={seenTools}
+              choices={choices}
               searchTarget={searchTarget}
               fileOpener={fileOpener}
               workspacePath={workspacePath}

@@ -25,11 +25,7 @@ pub fn parse_session_file(
         return Ok(parse_opencode_session(path, accepted_internal_frames));
     }
     let reader = open_line_reader(engine, path)?;
-    Ok(collect_session(
-        reader,
-        &extractor_for(engine, ImageMode::Collect),
-        accepted_internal_frames,
-    ))
+    Ok(collect_session(engine, reader, accepted_internal_frames))
 }
 
 /// Everything the sidebar needs from a scan: title/preview/timestamps/count.
@@ -72,7 +68,9 @@ pub fn scan_summary_file(
         }
         extract(value)
     });
-    walk_lines(reader, &observing, accepted_internal_frames, |_, row| acc.accept(row));
+    walk_lines(engine, reader, &observing, accepted_internal_frames, |_, row| {
+        acc.accept(row)
+    });
     drop(observing);
     let mut summary = acc.finish();
     if engine == "claude" {
@@ -217,21 +215,29 @@ fn claude_drop_local_command(value: &Value, open: &mut bool) -> bool {
 /// 分叉要按"锚点轮结束在第几行"复制前缀，行号只有在这一层拿得到（row 一旦
 /// 折进 `Message` 就与源码位置脱钩了）。
 fn walk_lines(
+    engine: &str,
     reader: impl BufRead,
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
     mut consume: impl FnMut(usize, LineRow),
 ) {
-    for (line, text) in reader.lines().enumerate() {
-        let Ok(text) = text else { continue };
-        let trimmed = text.trim();
-        if trimmed.is_empty() || !trimmed.contains("\"type\"") {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        for row in extract(&value) {
+    let mut records = reader
+        .lines()
+        .enumerate()
+        .filter_map(|(line, text)| {
+            let text = text.ok()?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() || !trimmed.contains("\"type\"") {
+                return None;
+            }
+            Some((line, serde_json::from_str::<Value>(trimmed).ok()?))
+        })
+        .peekable();
+    while let Some((line, value)) = records.next() {
+        for mut row in extract(&value) {
+            if engine == "codex" && row.role == "assistant" {
+                classify_codex_answer(&mut row, &mut records);
+            }
             let Some(row) = normalize_extracted_row(row, accepted_internal_frames) else {
                 continue;
             };
@@ -261,6 +267,7 @@ pub(crate) fn user_row_lines(
 ) -> Vec<usize> {
     let mut lines = Vec::new();
     walk_lines(
+        engine,
         reader,
         &extractor_for(engine, ImageMode::Collect),
         accepted_internal_frames,
@@ -279,12 +286,13 @@ pub(crate) fn user_row_lines(
 }
 
 fn collect_session(
+    engine: &str,
     reader: impl BufRead,
-    extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
 ) -> ParsedSession {
     let mut rows = Vec::new();
-    walk_lines(reader, extract, accepted_internal_frames, |_, row| {
+    let extract = extractor_for(engine, ImageMode::Collect);
+    walk_lines(engine, reader, &extract, accepted_internal_frames, |_, row| {
         rows.push(row)
     });
     fold_rows(rows)
@@ -305,18 +313,11 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         // Usage-only marker (codex token_count or claude compact_boundary): fold
         // onto the last assistant message instead of creating an empty row.
         if row.role == "__usage__" {
-            if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "assistant") {
-                let mut new_usage = row.usage;
-                if let (Some(prev), Some(next)) = (last.usage.as_ref(), new_usage.as_mut()) {
-                    if let (Some(mcw), Some(obj)) =
-                        (prev.get("model_context_window"), next.as_object_mut())
-                    {
-                        if !obj.contains_key("model_context_window") {
-                            obj.insert("model_context_window".to_string(), mcw.clone());
-                        }
-                    }
-                }
-                last.usage = new_usage;
+            if let Some(last) = messages
+                .iter_mut()
+                .rfind(|m| matches!(m.role.as_str(), "assistant" | "context_summary"))
+            {
+                replace_usage(&mut last.usage, row.usage);
             }
             continue;
         }
@@ -630,6 +631,17 @@ fn pi_blob_base64(engine: &str, hash: &str, mime: &str) -> Option<String> {
     }
     let bytes = std::fs::read(&path).ok()?;
     Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn replace_usage(previous: &mut Option<Value>, mut next: Option<Value>) {
+    if let (Some(window), Some(obj)) = (
+        previous.as_ref().and_then(|v| v.get("model_context_window")),
+        next.as_mut().and_then(Value::as_object_mut),
+    ) {
+        obj.entry("model_context_window")
+            .or_insert_with(|| window.clone());
+    }
+    *previous = next;
 }
 
 /// Codex token_count `info` → occupancy + the window the CLI actually used.
@@ -1031,7 +1043,71 @@ fn minimax_usage(usage: Option<&Value>) -> Option<Value> {
     }))
 }
 
-// ==================== OpenCode ====================
+// ==================== Codex ====================
+
+/// Codex can record a compaction summary as a final answer. Only its own
+/// accounting records may intervene before the marker that identifies it.
+fn classify_codex_answer(
+    row: &mut LineRow,
+    records: &mut std::iter::Peekable<impl Iterator<Item = (usize, Value)>>,
+) {
+    let mut response_id = None;
+    while let Some((_, record)) = records.peek() {
+        let payload = &record["payload"];
+        match type_str(record) {
+            "token_usage_record" if response_id.is_none() => {
+                let Some(id) = payload["response_id"].as_str().filter(|id| !id.trim().is_empty())
+                else {
+                    break;
+                };
+                response_id = Some(id.to_owned());
+            }
+            "event_msg" if type_str(payload) == "token_count" => {
+                if let Some(usage) = usage_from_codex_token_info(payload.get("info")) {
+                    replace_usage(&mut row.usage, Some(usage));
+                }
+            }
+            "compacted" => {
+                let same_response = response_id.as_deref().is_some_and(|id| {
+                    payload["compaction_response_id"].as_str() == Some(id)
+                });
+                if same_response && payload["message"].as_str()
+                    .is_some_and(|summary| matches_compaction_text(summary, &row.text))
+                {
+                    row.role = "context_summary".into();
+                    row.assistant_phase = None;
+                }
+                break;
+            }
+            _ => break,
+        }
+        records.next();
+    }
+}
+
+fn matches_compaction_text(summary: &str, answer: &str) -> bool {
+    // The recovery prompt may prepend an introduction and omit the source
+    // block. Keep the original text and sources on the history row.
+    let matches = |body: &str| {
+        !body.is_empty()
+            && summary.trim_end()
+                .strip_suffix(body)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
+    };
+    let answer = answer.trim_end();
+    if matches(answer) {
+        return true;
+    }
+    let Some((before_tag, _)) = answer
+        .strip_suffix("</oai-mem-citation>")
+        .and_then(|text| text.rsplit_once("<oai-mem-citation>"))
+    else {
+        return false;
+    };
+    before_tag.rsplit_once('\n').is_some_and(|(body, indent)| {
+        indent.len() <= 3 && indent.bytes().all(|byte| byte == b' ') && matches(body.trim_end())
+    })
+}
 
 /// Codex rollout lines: {timestamp, type, payload}. Messages are
 /// response_item payloads of type "message".
@@ -2777,9 +2853,7 @@ mod tests {
             "content": "<task-result id='Agent' status='completed'>done</task-result>"
         });
         let input = format!("\nnot json\nnull\n{{}}\n{damaged}\n\n{valid}\n");
-        let extractor: LineExtractor<'_> =
-            Box::new(|value| extract_pi_family_line("omp", value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session("omp", std::io::Cursor::new(input), &HashSet::new());
         assert_eq!(parsed.messages.len(), 1);
         assert_eq!(parsed.messages[0].role, "__agent_status__");
         assert_eq!(parsed.messages[0].seq, 1);
@@ -2824,9 +2898,7 @@ mod tests {
                 "message": {"role": "assistant", "content": "Done"}}),
         ];
         let input = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
-        let extractor: LineExtractor<'_> =
-            Box::new(|value| extract_pi_family_line("omp", value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session("omp", std::io::Cursor::new(input), &HashSet::new());
         assert_eq!(parsed.messages.len(), 4);
         assert_eq!(parsed.messages[1].result, Some(serde_json::json!("Spawned")));
         assert_eq!(parsed.messages[2].role, "__agent_status__");
@@ -2881,9 +2953,7 @@ mod tests {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        let extractor: LineExtractor<'_> =
-            Box::new(|value: &Value| extract_pi_family_line("omp", value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session("omp", std::io::Cursor::new(input), &HashSet::new());
 
         let (first, second) = (&parsed.messages[0], &parsed.messages[1]);
         assert_eq!(
@@ -2925,9 +2995,7 @@ mod tests {
             }
         });
         let input = format!("{}\n{}", call, result);
-        let extractor: LineExtractor<'_> =
-            Box::new(|value: &Value| extract_pi_family_line("omp", value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session("omp", std::io::Cursor::new(input), &HashSet::new());
         assert_eq!(parsed.messages.len(), 1);
         let todos = parsed.messages[0].todos.as_ref().expect("todos must be populated");
         assert_eq!(todos.items.len(), 1);
@@ -3042,9 +3110,7 @@ mod tests {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        let extractor: LineExtractor<'_> =
-            Box::new(|value: &Value| extract_claude_line(value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session("claude", std::io::Cursor::new(input), &HashSet::new());
 
         assert_eq!(parsed.messages.len(), 2);
         let (first, second) = (&parsed.messages[0], &parsed.messages[1]);
@@ -3091,9 +3157,7 @@ mod tests {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        let extractor: LineExtractor<'_> =
-            Box::new(|value: &Value| extract_claude_line(value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session("claude", std::io::Cursor::new(input), &HashSet::new());
 
         assert_eq!(parsed.messages.len(), 3);
         assert_eq!(parsed.messages[0].todos.as_ref().unwrap().items[0].id.as_deref(), Some("1"));
@@ -3134,8 +3198,7 @@ mod tests {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        let extractor = extractor_for("claude", ImageMode::Collect);
-        collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new())
+        collect_session("claude", std::io::Cursor::new(input), &HashSet::new())
             .messages
             .into_iter()
             .map(|m| m.text)
@@ -3175,6 +3238,7 @@ mod tests {
             .join("\n");
         let mut acc = ScanAcc::default();
         walk_lines(
+            "claude",
             std::io::Cursor::new(input),
             &extractor_for("claude", ImageMode::SkipDataUrls),
             &HashSet::new(),
@@ -3244,8 +3308,8 @@ mod tests {
         );
         // 与解析同源：去掉哨兵后的条数必须等于解析出的 user 消息数。
         let parsed = collect_session(
+            "claude",
             cursor(),
-            &extractor_for("claude", ImageMode::Collect),
             &HashSet::new(),
         );
         let texts: Vec<String> = parsed
@@ -3975,9 +4039,7 @@ mod tests {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        let extractor: LineExtractor<'_> =
-            Box::new(|value: &Value| extract_qoder_line(value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor, &HashSet::new());
+        let parsed = collect_session("qoder", std::io::Cursor::new(input), &HashSet::new());
         assert_eq!(parsed.messages.len(), 2);
         assert_eq!(parsed.messages[0].result, Some(serde_json::json!("body a")));
         assert_eq!(parsed.messages[1].result, Some(serde_json::json!("body b")));

@@ -581,28 +581,34 @@ impl TurnCore {
             EngineEvent::CodexMessage {
                 text,
                 item_id,
-                phase,
+                metadata,
             } => {
                 if !state.gen_explicit {
                     state.gen_end();
+                }
+                let mut message = serde_json::json!({"role": "assistant", "text": text});
+                if let Some(citation) = metadata.memory_citation {
+                    message["memoryCitation"] = serde_json::json!(citation);
                 }
                 state.push_meta(
                     &self.sink,
                     &self.run_id,
                     &self.engine_id,
                     "message",
-                    serde_json::json!({"role": "assistant", "text": text}),
+                    message,
                     None,
-                    Some((item_id, phase)),
+                    Some((item_id, metadata.phase)),
                 );
             }
-            EngineEvent::CodexPhase { item_id, phase } => {
+            EngineEvent::CodexItemMetadata { item_id, metadata } => {
+                let mut data = serde_json::json!(metadata);
+                data["itemId"] = Value::String(item_id);
                 state.push(
                     &self.sink,
                     &self.run_id,
                     &self.engine_id,
                     "assistant_phase",
-                    serde_json::json!({"itemId": item_id, "phase": phase}),
+                    data,
                 );
             }
             EngineEvent::Thinking(text) => {

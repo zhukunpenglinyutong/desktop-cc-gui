@@ -1,9 +1,11 @@
+import { codexCommentaryIndices, isPlaceholderMessage, isProcessRole } from "../codex-turn";
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
 import { isCompactCommandRow, isResumeNudgeRow } from "../internal-rows";
 import { displayMessageText, memoryCitationOf, type MemoryCitation } from "../codex-memory-citation";
 
 export type ProcessItem = {
-  type: "tool" | "thinking" | "commentary";
+  type: "tool" | "thinking" | "commentary" | "context_summary";
+  seq?: number;
   text: string;
   citation?: MemoryCitation;
   live?: boolean;
@@ -16,21 +18,11 @@ export type ProcessItem = {
 };
 
 export type TimelineRow =
-  | { kind: "msg"; message: Message; turnFinal: boolean; displayText?: string; citation?: MemoryCitation }
+  | { kind: "msg"; message: Message; turnFinal: boolean; displayText?: string; citation?: MemoryCitation; citationStats?: Message }
   | { kind: "process"; items: ProcessItem[]; firstSeq: number; identitySeq?: number }
   /** Host-sent compaction (/compact): renders as one grey line in place of the
    *  bubble and stays there, so the compaction is still traceable later. */
   | { kind: "curtain"; seq: number };
-
-/** Letters, digits, or emoji make a segment real content. Harnesses emit
- * bare placeholder segments ("·", ".") between tool batches; rendered as a
- * bubble they read as an empty box with a lone dot, and each one splits what
- * should be a single folded tool run into alternating chips. */
-const CONTENT_RE = /[\p{L}\p{N}\p{Extended_Pictographic}]/u;
-
-function isPlaceholderMessage(message: Message, text = message.text): boolean {
-  return message.role === "assistant" && !CONTENT_RE.test(text);
-}
 
 /** Row wrapper caches keyed by message reference. The store grows rows
  * immutably (spread-copy on change), so a message whose reference survived a
@@ -45,18 +37,19 @@ const processRowCache = new WeakMap<
   { items: ProcessItem[]; row: Extract<TimelineRow, { kind: "process" }> }
 >();
 
-function getMsgRow(message: Message, turnFinal: boolean, displayText = message.text, citation?: MemoryCitation): MsgRow {
+function getMsgRow(message: Message, turnFinal: boolean, displayText = message.text, citation?: MemoryCitation, citationStats?: Message): MsgRow {
   let slots = msgRowCache.get(message);
   if (!slots) {
     slots = {};
     msgRowCache.set(message, slots);
   }
   const cached = turnFinal ? slots.final : slots.plain;
-  if (cached && (cached.displayText ?? message.text) === displayText && cached.citation === citation) return cached;
+  if (cached && (cached.displayText ?? message.text) === displayText && cached.citation === citation && cached.citationStats === citationStats) return cached;
   const row: MsgRow = {
     kind: "msg", message, turnFinal,
     ...(displayText !== message.text ? { displayText } : {}),
     ...(citation ? { citation } : {}),
+    ...(citationStats ? { citationStats } : {}),
   };
   if (turnFinal) slots.final = row;
   else slots.plain = row;
@@ -76,7 +69,8 @@ function getProcessItem(message: Message, text = message.text, citation?: Memory
   let item = processItemCache.get(message);
   if (!item || item.text !== text || item.citation !== citation) {
     item = {
-      type: message.role === "tool" ? "tool" : message.role === "thinking" ? "thinking" : "commentary",
+      type: isProcessRole(message.role) ? message.role : "commentary",
+      seq: message.seq,
       text,
       ...(citation ? { citation } : {}),
       live: message.live,
@@ -113,41 +107,6 @@ function getProcessRow(first: Message, items: ProcessItem[], identity: Message):
  * collapsed chip, never an alternating stack. Row objects are cached per
  * message reference, so rows unaffected by a flush keep their identity and
  * React.memo bails out on them. */
-function codexCommentaryIndices(messages: Message[], streaming: boolean): Set<number> {
-  const folded = new Set<number>();
-  let start = 0;
-  while (start < messages.length) {
-    let end = start + 1;
-    while (end < messages.length && !(messages[end].role === "user" && !isResumeNudgeRow(messages[end]))) end++;
-    if (!(streaming && end === messages.length)) {
-      let lastProcess = -1;
-      let lastAssistant = -1;
-      let hasFinalAnswer = false;
-      for (let index = start; index < end; index++) {
-        const message = messages[index];
-        if (message.role === "tool" || message.role === "thinking") lastProcess = index;
-        const text = displayMessageText(message, "codex", streaming && message.live === true);
-        if (message.role === "assistant" && !isPlaceholderMessage(message, text)) {
-          lastAssistant = index;
-          if (message.assistantPhase === "final_answer") {
-            hasFinalAnswer = true;
-          }
-        }
-      }
-      for (let index = start; index < end; index++) {
-        const message = messages[index];
-        const text = displayMessageText(message, "codex", streaming && message.live === true);
-        if (message.role !== "assistant" || isPlaceholderMessage(message, text)) continue;
-        if (!hasFinalAnswer && index === lastAssistant) continue;
-        if (message.assistantPhase === "commentary" ||
-            (!message.assistantPhase && index < lastProcess)) folded.add(index);
-      }
-    }
-    start = end;
-  }
-  return folded;
-}
-
 export function buildRows(messages: Message[], options?: { engine?: string; streaming?: boolean }): TimelineRow[] {
   const rows: TimelineRow[] = [];
   const visibleText = (message: Message) =>
@@ -171,14 +130,14 @@ export function buildRows(messages: Message[], options?: { engine?: string; stre
       i++;
       continue;
     }
-    if (message.role === "tool" || message.role === "thinking" || commentary.has(i)) {
+    if (isProcessRole(message.role) || commentary.has(i)) {
       const first = message;
       let identity: Message | undefined;
       const items: ProcessItem[] = [];
       while (i < messages.length) {
         const step = messages[i];
-        if (step.role === "tool" || step.role === "thinking" || commentary.has(i)) {
-          if (!identity && (step.role === "tool" || step.role === "thinking")) identity = step;
+        if (isProcessRole(step.role) || commentary.has(i)) {
+          if (!identity && isProcessRole(step.role)) identity = step;
           items.push(getProcessItem(step, visibleText(step), citationOf(step)));
         } else if (
           step.role !== AGENT_STATUS_ROLE &&
@@ -202,22 +161,29 @@ export function buildRows(messages: Message[], options?: { engine?: string; stre
   // variants are cached too — a flip swaps in the other cached wrapper, no
   // mutation.
   let seenAssistant = false;
+  let citationStats: Message | undefined;
   for (let j = rows.length - 1; j >= 0; j--) {
     const row = rows[j];
     // A curtain row is a turn boundary like the user row it replaces: the
     // reply before it is final, the one after it starts a fresh turn.
     if (row.kind === "curtain") {
       seenAssistant = false;
+      citationStats = undefined;
       continue;
     }
     if (row.kind !== "msg") continue;
     if (row.message.role === "user") {
       seenAssistant = false;
+      citationStats = undefined;
     } else if (row.message.role === "assistant") {
-      if (row.citation && isPlaceholderMessage(row.message, row.displayText ?? row.message.text)) continue;
+      if (row.citation && !(row.displayText ?? row.message.text).trim()) {
+        if (row.message.usage != null || row.message.durationMs != null) citationStats ??= row.message;
+        continue;
+      }
       const turnFinal = !seenAssistant;
       seenAssistant = true;
-      if (row.turnFinal !== turnFinal) rows[j] = getMsgRow(row.message, turnFinal, row.displayText ?? row.message.text, row.citation);
+      if (turnFinal) rows[j] = getMsgRow(row.message, true, row.displayText ?? row.message.text, row.citation, citationStats);
+      citationStats = undefined;
     }
   }
   return rows;

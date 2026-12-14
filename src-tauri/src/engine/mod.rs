@@ -2006,14 +2006,46 @@ pub async fn answer_question(
     // opencode attached sessions park an answer context: the reply is an HTTP
     // POST to the managed server, not a stdin line.
     if let Some(opencode) = input.get("opencode") {
-        let origin = opencode
-            .get("origin")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "question answer context is missing the server origin".to_string())?;
+        let handle = opencode_server::ServerHandle::from_json(opencode)
+            .ok_or_else(|| "question answer context is missing the server endpoint".to_string())?;
         let directory = opencode
             .get("directory")
             .and_then(Value::as_str)
             .unwrap_or("");
+        // v2 asks through `form.created`, which is answered field-by-field
+        // and cancelled with DELETE; v1 asks through the question routes.
+        if let (Some(form), Some(form_id), Some(native_session_id)) = (
+            opencode.get("form"),
+            opencode.get("formId").and_then(Value::as_str),
+            opencode.get("sessionID").and_then(Value::as_str),
+        ) {
+            let result = match answers.as_ref() {
+                None => {
+                    handle
+                        .delete(
+                            &format!("/api/session/{native_session_id}/form/{form_id}"),
+                            directory,
+                        )
+                        .await
+                }
+                Some(answers) => {
+                    let body = opencode_session::form_reply_body(form, answers)
+                        .ok_or_else(|| "question answer context is malformed".to_string())?;
+                    handle
+                        .post(
+                            &format!("/api/session/{native_session_id}/form/{form_id}/reply"),
+                            directory,
+                            Some(body),
+                        )
+                        .await
+                }
+            };
+            result?;
+            if let Ok(mut questions) = entry.questions.lock() {
+                questions.remove(request_id.as_str());
+            }
+            return Ok(());
+        }
         let request_id = opencode
             .get("requestId")
             .and_then(Value::as_str)
@@ -2023,24 +2055,20 @@ pub async fn answer_question(
         // 回答」并继续);否则 reply,answers 与 questions 同序。
         let result = match answers.as_ref() {
             None => {
-                opencode_server::post(
-                    origin,
-                    &format!("/question/{request_id}/reject"),
-                    directory,
-                    None,
-                )
-                .await
+                handle
+                    .post(&format!("/question/{request_id}/reject"), directory, None)
+                    .await
             }
             Some(answers) => {
                 let answers = opencode_session::reply_answers(&request, answers)
                     .ok_or_else(|| "question answer context is malformed".to_string())?;
-                opencode_server::post(
-                    origin,
-                    &format!("/question/{request_id}/reply"),
-                    directory,
-                    Some(serde_json::json!({ "answers": answers })),
-                )
-                .await
+                handle
+                    .post(
+                        &format!("/question/{request_id}/reply"),
+                        directory,
+                        Some(serde_json::json!({ "answers": answers })),
+                    )
+                    .await
             }
         };
         // A failed post must surface: the frontend keeps the card pending on

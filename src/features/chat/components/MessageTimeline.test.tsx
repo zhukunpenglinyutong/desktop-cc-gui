@@ -1195,6 +1195,46 @@ describe("Codex process disclosure", () => {
     expect(visibleText()).toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
   });
 
+  it("displays the historical citation row's turn totals on its visible answer", async () => {
+    await renderTimeline([
+      { seq: 1, role: "user", text: "上一个问题", ts: null },
+      { seq: 2, role: "assistant", text: "上一次答复", ts: null, usage: { output_tokens: 29 } },
+      { seq: 3, role: "user", text: "当前问题", ts: null },
+      { seq: 4, role: "assistant", text: "本次答复", ts: null, assistantPhase: "final_answer", durationMs: 1100 },
+      { seq: 5, role: "assistant", text: citation, ts: null, usage: { output_tokens: 456 }, durationMs: 12400 },
+    ], false);
+
+    const previous = container.querySelector('[data-index="1"]');
+    const current = container.querySelector('[data-index="3"]');
+    const citationRow = container.querySelector('[data-index="4"]');
+    expect(previous?.textContent).toContain("上一次答复");
+    expect(previous?.textContent).toContain("↓29");
+    expect(previous?.textContent).not.toContain("↓456");
+    expect(current?.textContent).toContain("本次答复");
+    expect(current?.textContent).toContain("↓456");
+    expect(current?.textContent).toContain("耗时 12.4s");
+    expect(citationRow?.textContent).not.toContain("↓456");
+    const button = citationRow?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(button?.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => button!.click());
+    expect(visibleText()).toContain("MEMORY.md:302-302");
+  });
+
+  it("keeps a citation-only turn's totals out of the previous answer", async () => {
+    await renderTimeline([
+      { seq: 1, role: "user", text: "回答问题", ts: null },
+      { seq: 2, role: "assistant", text: "上一轮唯一的答复", ts: null, usage: { output_tokens: 29 } },
+      { seq: 3, role: "user", text: "下一轮", ts: null },
+      { seq: 4, role: "assistant", text: citation, ts: null, usage: { output_tokens: 456 }, durationMs: 12400 },
+    ], false);
+
+    const previous = container.querySelector('[data-index="1"]');
+    expect(previous?.textContent).toContain("上一轮唯一的答复");
+    expect(previous?.textContent).toContain("↓29");
+    expect(previous?.textContent).not.toContain("↓456");
+    expect(previous?.textContent).not.toContain("耗时 12.4s");
+  });
+
   it("does not add a memory reference control to user or quoted code examples", async () => {
     const quoted = `示例：\n\n\`\`\`xml\n${citation}\n\`\`\``;
     await renderTimeline([
@@ -1230,6 +1270,46 @@ describe("Codex process disclosure", () => {
     await act(async () => button!.click());
     expect(visibleText()).toContain("MEMORY.md");
     expect(visibleText()).toContain("installer binary verification");
+  });
+
+  it("shows a Codex context summary and its sources inside the process and copies the final answer", async () => {
+    const body = "The tables now contain the final figures.";
+    const finalAnswer = "Here is the summary of the report.";
+    await renderTimeline([
+      { seq: 1, role: "user", text: "Prepare a report", ts: null },
+      { seq: 2, role: "context_summary", text: `${body}\n\n${citation}`, ts: null },
+      { seq: 3, role: "thinking", text: "Checking the figures", ts: null },
+      { seq: 4, role: "assistant", assistantPhase: "final_answer", text: finalAnswer, ts: null },
+    ], false);
+
+    expect(visibleText()).toContain(finalAnswer);
+    expect(visibleText()).not.toContain(body);
+    expect(visibleText()).not.toContain("记忆引用");
+    const copies = [...container.querySelectorAll<HTMLButtonElement>(".message-copy-btn")];
+    expect(copies).toHaveLength(2);
+    const previousClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      await act(async () => copies[1].click());
+      expect(writeText).toHaveBeenCalledWith(finalAnswer);
+    } finally {
+      if (previousClipboard) Object.defineProperty(navigator, "clipboard", previousClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+
+    const process = container.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(process?.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => process!.click());
+    expect(visibleText()).toContain("上下文摘要");
+    expect(visibleText()).toContain(body);
+    const sources = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+      .find((button) => button.textContent?.includes("记忆引用"));
+    expect(sources?.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => sources!.click());
+    expect(visibleText()).toContain("MEMORY.md:302-302");
+    expect(visibleText()).toContain("installer binary verification");
+    expect(visibleText()).toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
   });
 
   it("does not show Codex memory citation metadata after the final answer", async () => {
@@ -1295,19 +1375,48 @@ describe("Codex process disclosure", () => {
     expect(visibleText()).not.toContain("oai-mem-citation");
   });
 
-  it("copies the Codex answer without its memory citation metadata", async () => {
+  it.each([
+    {
+      source: "legacy text",
+      message: { text: `已完成修复。\n\n${citation}` },
+      body: "已完成修复。\n\n",
+      location: "MEMORY.md:302-302",
+      note: "installer binary verification",
+    },
+    {
+      source: "structured item metadata",
+      message: {
+        text: "已完成修复。",
+        memoryCitation: {
+          entries: [{ path: "MEMORY.md", lineStart: 2, lineEnd: 4, note: "structured source" }],
+          threadIds: ["4fea259a-1b05-4aea-9f78-bbf659fa6e9e"],
+        },
+      },
+      body: "已完成修复。",
+      location: "MEMORY.md:2-4",
+      note: "structured source",
+    },
+  ])("opens a citation from $source and copies only the Codex answer", async ({ message, body, location, note }) => {
     const previousClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
     try {
       await renderTimeline([
         { seq: 1, role: "user", text: "请修复", ts: null },
-        { seq: 2, role: "assistant", text: `已完成修复。\n\n${citation}`, ts: null, assistantPhase: "final_answer" },
+        { seq: 2, role: "assistant", ts: null, assistantPhase: "final_answer", ...message },
       ], false);
+      const citationButton = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+        .find((button) => button.textContent?.includes("记忆引用"));
+      expect(citationButton?.getAttribute("aria-expanded")).toBe("false");
+      expect(visibleText()).not.toContain(location);
+      await act(async () => citationButton!.click());
+      expect(visibleText()).toContain(location);
+      expect(visibleText()).toContain(note);
+      expect(visibleText()).toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
       const buttons = [...container.querySelectorAll<HTMLButtonElement>(".message-copy-btn")];
       expect(buttons).toHaveLength(2);
       await act(async () => buttons[1].click());
-      expect(writeText).toHaveBeenCalledWith("已完成修复。\n\n");
+      expect(writeText).toHaveBeenCalledWith(body);
     } finally {
       if (previousClipboard) Object.defineProperty(navigator, "clipboard", previousClipboard);
       else Reflect.deleteProperty(navigator, "clipboard");
@@ -1453,6 +1562,89 @@ describe("Codex process disclosure", () => {
     expect(visibleText()).toContain("先检查文件");
     expect(visibleText()).toContain("分析依赖");
     expect(visibleText()).toContain("Read");
+    expect(visibleText()).toContain("检查完成");
+  });
+
+  const separateToolGroups: Message[] = [
+    { seq: 1, role: "user", text: "检查项目", ts: null },
+    { seq: 2, role: "tool", text: "Read", ts: null },
+    { seq: 3, role: "assistant", text: "继续搜索", ts: null, assistantPhase: "commentary" },
+    { seq: 4, role: "tool", text: "Search", ts: null, result: "搜索命中配置文件" },
+  ];
+  const finalAnswer: Message = { seq: 5, role: "assistant", text: "检查完成", ts: null, assistantPhase: "final_answer" };
+
+  it("automatically folds a group after the user closes tool details during a live update", async () => {
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "检查项目", ts: null },
+      { seq: 2, role: "tool", text: "Read", ts: null, result: "已读取配置文件" },
+    ];
+    await renderTimeline(messages, true);
+    const detailsButton = (label: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+    await act(async () => detailsButton(i18n.t("chat.toolCallExpand")).click());
+    expect(visibleText()).toContain("已读取配置文件");
+
+    const updated: Message[] = [...messages, { seq: 3, role: "tool", text: "Search", ts: null }];
+    await renderTimeline(updated, true);
+    expect(visibleText()).toContain("Search");
+    await act(async () => detailsButton(i18n.t("chat.toolCallCollapse")).click());
+    expect(visibleText()).not.toContain("已读取配置文件");
+
+    await renderTimeline([...updated, finalAnswer], false);
+    expect(container.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false");
+    expect(visibleText()).toContain("检查完成");
+  });
+
+  it("keeps an explicitly opened second tool group and its result visible after the groups merge", async () => {
+    await renderTimeline(separateToolGroups, true);
+    const searchRow = container.querySelector('[data-index="3"]')!;
+    const group = searchRow.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(group.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => group.click());
+    expect(group.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => group.click());
+    expect(group.getAttribute("aria-expanded")).toBe("true");
+    const details = searchRow.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("chat.toolCallExpand")}"]`)!;
+    await act(async () => details.click());
+    expect(visibleText()).toContain("搜索命中配置文件");
+
+    await renderTimeline([...separateToolGroups, finalAnswer], false);
+    const merged = container.querySelector('[data-index="1"]')!;
+    expect(merged.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("true");
+    expect(visibleText()).toContain("Read");
+    expect(visibleText()).toContain("Search");
+    expect(visibleText()).toContain("搜索命中配置文件");
+    expect(visibleText()).toContain("检查完成");
+  });
+
+  it("automatically folds merged groups when neither group was manually expanded", async () => {
+    await renderTimeline(separateToolGroups, true);
+    expect(visibleText()).toContain("Search");
+    await renderTimeline([...separateToolGroups, finalAnswer], false);
+    const merged = container.querySelector('[data-index="1"]')!;
+    expect(merged.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false");
+    expect(visibleText()).not.toContain("Search");
+    expect(visibleText()).toContain("检查完成");
+  });
+
+  it.each([
+    { action: "keeps the second tool details open", collapseGroup: false, expectedExpanded: "true", resultVisible: true },
+    { action: "honors a later click to collapse the second group", collapseGroup: true, expectedExpanded: "false", resultVisible: false },
+  ])("$action when the tool groups merge", async ({ collapseGroup, expectedExpanded, resultVisible }) => {
+    await renderTimeline(separateToolGroups, true);
+    const searchRow = container.querySelector('[data-index="3"]')!;
+    const details = searchRow.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("chat.toolCallExpand")}"]`)!;
+    await act(async () => details.click());
+    expect(visibleText()).toContain("搜索命中配置文件");
+    if (collapseGroup) {
+      const group = searchRow.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+      await act(async () => group.click());
+      expect(group.getAttribute("aria-expanded")).toBe("false");
+    }
+
+    await renderTimeline([...separateToolGroups, finalAnswer], false);
+    const merged = container.querySelector('[data-index="1"]')!;
+    expect(merged.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe(expectedExpanded);
+    expect(visibleText().includes("搜索命中配置文件")).toBe(resultVisible);
     expect(visibleText()).toContain("检查完成");
   });
 

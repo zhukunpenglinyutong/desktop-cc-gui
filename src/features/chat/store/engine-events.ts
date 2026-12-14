@@ -1,4 +1,4 @@
-import { ipc, type Message, type QuestionSpec, type SessionMeta } from "@/lib/ipc";
+import { ipc, type CodexMemoryCitation, type Message, type QuestionSpec, type SessionMeta } from "@/lib/ipc";
 import type { PlanReview, PlanReviewStatus } from "@/lib/ipc";
 import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
 import type { EngineEventPayload } from "@/lib/events";
@@ -18,7 +18,8 @@ import {
   notifyPlanReview,
   notifyPermissionRequest,
 } from "@/lib/notifications";
-import { planRevisionStatus, turnAwaitsUser, turnReplyText } from "./turn-notice";
+import { planRevisionStatus, turnAwaitsUser, turnReplyText, turnStatsIndex } from "./turn-notice";
+import { displayMessageText } from "../codex-memory-citation";
 import { migrateSessionContributions } from "./session-contributions";
 import { moveComposerState } from "./attachments";
 import { migrateAutoCompactSettings } from "../auto-compact-context";
@@ -45,6 +46,7 @@ import {
   touchRun,
   untrackRun,
   updatePendingStreamModel,
+  type AssistantItem,
   type ToolMessageInput,
 } from "./stream";
 import type { ChatStore } from "../store";
@@ -91,11 +93,13 @@ interface RunLifecycle {
   deferredAfterTurn?: AfterTurnEvent;
 }
 
+type AssistantChunk = { text: string; assistant?: AssistantItem };
+
 interface CaptureBuffer {
   lifecycle: RunLifecycle;
   text: string;
-  pendingAssistantItem?: string;
-  mixedAssistantItems?: boolean;
+  /** End offsets of the assistant items contributing to the unconsumed text. */
+  sources: { end: number; assistant?: AssistantItem }[];
 }
 
 const runLifecycles = new Map<string, RunLifecycle>();
@@ -181,7 +185,7 @@ export function registerPendingRunLifecycle(
   lifecycle.acceptedFrames = [];
   lifecycle.launchSettled = false;
   runLifecycles.set(placeholderId, lifecycle);
-  captureBuffers.set(placeholderId, { lifecycle, text: "" });
+  captureBuffers.set(placeholderId, { lifecycle, text: "", sources: [] });
   pendingRuns.set(placeholderId, lifecycle);
   return (sessionId) => {
     if (lifecycle.launchSettled) return;
@@ -344,20 +348,35 @@ function acceptsCapture(
   }
 }
 
-function processCaptureBuffer(runId: string, flush: boolean): string {
+function filterAssistantChunks(runId: string, text: string, assistant?: AssistantItem, flush = false): AssistantChunk[] {
   const state = captureBuffers.get(runId);
-  if (!state) return "";
-  // No capture registered for this run (the default when no plugin asked for
-  // one): nothing can ever be a hidden frame, so the buffered text is visible
-  // as-is. Returning it here — and clearing it — keeps deltas flowing; the
-  // frame scanner below would otherwise hold the text forever.
-  if (state.lifecycle.captures.length === 0) {
-    const visible = state.text;
-    state.text = "";
-    return visible;
+  if (!state?.lifecycle.captures.length) return text ? [{ text, assistant }] : [];
+  if (text) {
+    state.text += text;
+    const last = state.sources.at(-1);
+    if (last && last.assistant?.itemKey === assistant?.itemKey && last.assistant?.phase === assistant?.phase) {
+      last.end = state.text.length;
+    } else {
+      state.sources.push({ end: state.text.length, assistant });
+    }
   }
-  let visible = "";
+  const visible: AssistantChunk[] = [];
   let rest = state.text;
+  let sourceIndex = 0;
+  // A tag can span messages. Only accepted tag bytes are hidden. Every
+  // visible slice retains its original item, including a flushed partial tag.
+  const emit = (from: number, to: number) => {
+    const offset = state.text.length - rest.length;
+    let pos = offset + from;
+    const limit = offset + to;
+    while (pos < limit) {
+      while (state.sources[sourceIndex].end <= pos) sourceIndex++;
+      const source = state.sources[sourceIndex];
+      const end = Math.min(source.end, limit);
+      visible.push({ text: state.text.slice(pos, end), assistant: source.assistant });
+      pos = end;
+    }
+  };
   while (rest) {
     let selected:
       | { capture: RegisteredInternalMessageCapture; index: number; open: string; close: string }
@@ -374,7 +393,7 @@ function processCaptureBuffer(runId: string, flush: boolean): string {
     }
     if (!selected) {
       if (flush) {
-        visible += rest;
+        emit(0, rest.length);
         rest = "";
       } else {
         // Keep the longest suffix that could still become one of this run's
@@ -395,12 +414,12 @@ function processCaptureBuffer(runId: string, flush: boolean): string {
             }
           }
         }
-        visible += rest.slice(0, split);
+        emit(0, split);
         rest = rest.slice(split);
       }
       break;
     }
-    visible += rest.slice(0, selected.index);
+    emit(0, selected.index);
     const contentStart = selected.index + selected.open.length;
     const closeIndex = rest.indexOf(selected.close, contentStart);
     if (closeIndex < 0) {
@@ -415,7 +434,7 @@ function processCaptureBuffer(runId: string, flush: boolean): string {
       // frame can never be accepted, so release it instead of holding the rest
       // of the turn behind one unterminated tag.
       if (flush || pendingUnits > selected.capture.capture.maxBytes) {
-        visible += rest;
+        emit(0, rest.length);
         rest = "";
       }
       break;
@@ -431,7 +450,7 @@ function processCaptureBuffer(runId: string, flush: boolean): string {
     const frameEnd = closeIndex + selected.close.length;
     const frame = rest.slice(selected.index, frameEnd);
     if (!acceptsCapture(selected.capture.capture, payload, bytes) || !isInternalMessageCaptureActive(selected.capture)) {
-      visible += frame;
+      emit(selected.index, frameEnd);
     } else {
       const lifecycle = state.lifecycle;
       (lifecycle.acceptedFrames ??= []).push(frame);
@@ -450,19 +469,27 @@ function processCaptureBuffer(runId: string, flush: boolean): string {
     }
     rest = rest.slice(frameEnd);
   }
-  state.text = rest;
+  const consumed = state.text.length - rest.length;
+  if (consumed) {
+    state.sources = state.sources.filter(source => source.end > consumed);
+    for (const source of state.sources) source.end -= consumed;
+    state.text = rest;
+  }
   return visible;
 }
 
 export function filterInternalFrameDelta(runId: string, text: string): string {
-  const state = captureBuffers.get(runId);
-  if (!state) return text;
-  state.text += text;
-  return processCaptureBuffer(runId, false);
+  return filterAssistantChunks(runId, text).map(chunk => chunk.text).join("");
 }
 
 export function flushInternalFrameDelta(runId: string): string {
-  return processCaptureBuffer(runId, true);
+  return filterAssistantChunks(runId, "", undefined, true).map(chunk => chunk.text).join("");
+}
+
+function flushCapturedText(runId: string, key: string, model: string | null, effort: string | null = null) {
+  for (const chunk of filterAssistantChunks(runId, "", undefined, true)) {
+    bufferStreamPart(key, "delta", chunk.text, model, effort, chunk.assistant);
+  }
 }
 
 function dispatchNormalized(event: ChatEngineEvent, terminal?: EngineTerminalFact): void {
@@ -804,29 +831,12 @@ function dropStreamDisplayContext(runId: string) {
   streamDisplayContexts.delete(runId);
 }
 
-function assistantMetadata(event: ChatEngineEvent): { itemKey?: string; phase?: string } | undefined {
+function assistantMetadata(event: ChatEngineEvent): AssistantItem | undefined {
   if (event.engine !== "codex") return undefined;
-  if (captureBuffers.get(event.runId)?.mixedAssistantItems) {
-    // A plugin frame can span items, so keep the resulting text visible until history restores its phase.
-    return { phase: "unclassified" };
-  }
   return {
     itemKey: event.assistantItemId ? JSON.stringify([event.runId, event.assistantItemId]) : undefined,
     phase: event.assistantPhase,
   };
-}
-
-function filterAssistantEvent(event: ChatEngineEvent, text: string): string {
-  const buffer = captureBuffers.get(event.runId);
-  const itemKey = event.engine === "codex" && event.assistantItemId
-    ? JSON.stringify([event.runId, event.assistantItemId])
-    : undefined;
-  if (buffer?.lifecycle.captures.length && buffer.text && buffer.pendingAssistantItem !== itemKey) {
-    buffer.mixedAssistantItems = true;
-  }
-  const visible = filterInternalFrameDelta(event.runId, text);
-  if (buffer) buffer.pendingAssistantItem = buffer.text ? itemKey : undefined;
-  return visible;
 }
 
 function onDelta(
@@ -838,17 +848,10 @@ function onDelta(
   // Before the frame filter: a delta that is nothing but an internal frame
   // still proves the retried request is streaming again.
   if (retryingKeys.has(key)) clearRetry(key, deps);
-  const text = filterAssistantEvent(event, event.data as string);
-  if (!text) return;
+  const chunks = filterAssistantChunks(event.runId, event.data as string, assistantMetadata(event));
+  if (!chunks.length) return;
   const display = streamDisplayContext(event.runId, key, event.engine, deps);
-  bufferStreamPart(
-    key,
-    "delta",
-    text,
-    display.model,
-    display.effort,
-    assistantMetadata(event),
-  );
+  for (const chunk of chunks) bufferStreamPart(key, "delta", chunk.text, display.model, display.effort, chunk.assistant);
   scheduleDeltaFlush(deps.set);
 }
 
@@ -880,16 +883,26 @@ function onMessage(
   const data = event.data as {
     role: string;
     text: string;
+    memoryCitation?: CodexMemoryCitation;
   };
   if (data.role !== "assistant") return;
   // Snapshots are a stream boundary: feed them through the same run-scoped
   // capture parser as deltas, then flush any unmatched/incomplete text so it
   // remains visible instead of leaking into a later event.
-  const text =
-    filterAssistantEvent(event, data.text) +
-    flushInternalFrameDelta(event.runId);
-  const pending = drainPending(key);
   const assistant = assistantMetadata(event);
+  const chunks = filterAssistantChunks(event.runId, data.text, assistant, true);
+  let snapshotStart = chunks.length;
+  while (snapshotStart && chunks[snapshotStart - 1].assistant?.itemKey === assistant?.itemKey) snapshotStart--;
+  if (snapshotStart) {
+    const display = streamDisplayContext(event.runId, key, event.engine, deps);
+    for (const chunk of chunks.slice(0, snapshotStart)) {
+      bufferStreamPart(key, "delta", chunk.text, display.model, display.effort, chunk.assistant);
+    }
+  }
+  const text = chunks.slice(snapshotStart).map(chunk => chunk.text).join("");
+  const citation = event.engine === "codex" ? data.memoryCitation : undefined;
+  const hasBody = event.engine !== "codex" || displayMessageText({ role: "assistant", text }, "codex").trim().length > 0;
+  const pending = drainPending(key);
   // Full-snapshot assistant lines (kimi/codex non-delta) append as settled
   // messages; any live row above is finished growing even when the snapshot
   // contained only an accepted internal frame.
@@ -898,7 +911,7 @@ function onMessage(
     const settled = settleLiveRows(pending
       ? applyStreamParts(prev.messages, pending.parts, pending.model, pending.effort)
       : prev.messages);
-    if (!text) {
+    if (!text && !citation) {
       return {
         bySession: {
           ...s.bySession,
@@ -923,10 +936,11 @@ function onMessage(
               ts: new Date().toISOString(),
               model: stampedModel(deps, event.engine, key),
               effort: stampedEffort(deps, event.engine, key),
-              durationMs,
+              ...(hasBody ? { durationMs } : {}),
               seq,
               ...(assistant?.itemKey ? { assistantItemKey: assistant.itemKey } : {}),
               ...(assistant?.phase ? { assistantPhase: assistant.phase } : {}),
+              ...(citation ? { memoryCitation: citation } : {}),
             },
           ],
         },
@@ -935,22 +949,46 @@ function onMessage(
   });
 }
 
-function onAssistantPhase(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
-  if (event.engine !== "codex" || captureBuffers.get(event.runId)?.mixedAssistantItems) return;
-  const data = event.data as { itemId?: unknown; phase?: unknown } | null;
-  if (typeof data?.itemId !== "string" || typeof data.phase !== "string" || !data.itemId || !data.phase) return;
+function onAssistantMetadata(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  if (event.engine !== "codex") return;
+  const data = event.data as { itemId?: unknown; phase?: unknown; memoryCitation?: CodexMemoryCitation } | null;
+  if (typeof data?.itemId !== "string" || !data.itemId) return;
   const itemKey = JSON.stringify([event.runId, data.itemId]);
-  const phase = data.phase;
+  const phase = typeof data.phase === "string" ? data.phase : undefined;
+  const citation = data.memoryCitation;
+  if (!phase && !citation) return;
+  let hasBufferedText = false;
+  for (const source of captureBuffers.get(event.runId)?.sources ?? []) {
+    if (source.assistant?.itemKey !== itemKey) continue;
+    hasBufferedText = true;
+    if (phase) source.assistant.phase = phase;
+    if (citation) source.assistant.memoryCitation = citation;
+  }
   const pending = drainPending(key);
   deps.set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
     const messages = pending ? applyStreamParts(prev.messages, pending.parts, pending.model, pending.effort) : prev.messages;
     let updated = messages;
-    for (let index = 0; index < messages.length; index++) {
+    let lastFragment = true;
+    for (let index = messages.length - 1; index >= 0; index--) {
       const message = messages[index];
-      if (message.role !== "assistant" || message.assistantItemKey !== itemKey || message.assistantPhase === phase) continue;
+      if (message.role !== "assistant" || message.assistantItemKey !== itemKey) continue;
+      const attachCitation = lastFragment && citation;
+      lastFragment = false;
+      if ((!phase || message.assistantPhase === phase) && !attachCitation) continue;
       if (updated === messages) updated = messages.slice();
-      updated[index] = { ...message, assistantPhase: phase };
+      updated[index] = {
+        ...message,
+        ...(phase ? { assistantPhase: phase } : {}),
+        ...(attachCitation ? { memoryCitation: citation } : {}),
+      };
+    }
+    if (lastFragment && !hasBufferedText && citation) {
+      updated = [...updated, {
+        seq: (updated.at(-1)?.seq ?? 0) + 1, role: "assistant", text: "",
+        ts: new Date().toISOString(), live: true, assistantItemKey: itemKey,
+        ...(phase ? { assistantPhase: phase } : {}), memoryCitation: citation,
+      }];
     }
     if (updated === prev.messages) return s;
     return { bySession: { ...s.bySession, [key]: { ...prev, messages: updated } } };
@@ -1303,8 +1341,7 @@ export function settleOrphanedRuns(
     // buffered partial frame back to visible text like onError does, and
     // deliver the terminal afterTurn — otherwise the lifecycle and capture
     // buffer leak and a plugin that saw onTurnStarted waits forever.
-    const buffered = flushInternalFrameDelta(runId);
-    if (buffered) bufferStreamPart(key, "delta", buffered, null);
+    flushCapturedText(runId, key, null);
     finishRunLifecycle(runId, "failed");
   }
   for (const [, key] of orphaned) retryingKeys.delete(key);
@@ -1316,9 +1353,11 @@ export function settleOrphanedRuns(
       streamingByKey = setStreamingFlag(streamingByKey, key, false);
       retryingByKey = setRetryingFlag(retryingByKey, key, false);
       const cur = bySession[key];
-      if (cur?.streaming || cur?.retry) {
+      const pending = drainPending(key);
+      if (cur && (cur.streaming || cur.retry || pending)) {
         if (bySession === s.bySession) bySession = { ...s.bySession };
-        bySession[key] = { ...cur, streaming: false, turnStartedAt: null, retry: null, compaction: null };
+        const messages = pending ? applyStreamParts(cur.messages, pending.parts, pending.model, pending.effort) : cur.messages;
+        bySession[key] = { ...cur, messages: settleLiveRows(messages), streaming: false, turnStartedAt: null, retry: null, compaction: null };
       }
     }
     return { bySession, streamingByKey, retryingByKey };
@@ -1379,16 +1418,7 @@ function onError(
   key: string,
   deps: EngineEventDeps,
 ) {
-  const buffered = flushInternalFrameDelta(event.runId);
-  if (buffered) {
-    bufferStreamPart(
-      key,
-      "delta",
-      buffered,
-      stampedModel(deps, event.engine, key),
-      stampedEffort(deps, event.engine, key),
-    );
-  }
+  flushCapturedText(event.runId, key, stampedModel(deps, event.engine, key), stampedEffort(deps, event.engine, key));
   clearRetry(key, deps);
   // A round cannot outlive its turn: the CLI's question died with it.
   askLoops.delete(key);
@@ -1413,15 +1443,10 @@ function onError(
       ? Math.max(0, Date.now() - cur.turnStartedAt)
       : null;
     if (durationMs != null) {
-      for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].role === "assistant") {
-          messages = [
-            ...messages.slice(0, i),
-            { ...messages[i], durationMs },
-            ...messages.slice(i + 1),
-          ];
-          break;
-        }
+      const index = turnStatsIndex(messages, event.engine);
+      if (index >= 0) {
+        messages = messages.slice();
+        messages[index] = { ...messages[index], durationMs };
       }
     }
     return {
@@ -2026,16 +2051,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
   const data = event.data as { usage: unknown };
-  const buffered = flushInternalFrameDelta(event.runId);
-  if (buffered) {
-    bufferStreamPart(
-      key,
-      "delta",
-      buffered,
-      stampedModel(deps, event.engine, key),
-      stampedEffort(deps, event.engine, key),
-    );
-  }
+  flushCapturedText(event.runId, key, stampedModel(deps, event.engine, key), stampedEffort(deps, event.engine, key));
   // Occupancy for the context meter: the newest single report (claude's one
   // payload carries the turn's totals; OMP ACP separates `context_usage` from
   // the top-level multi-step billing sum).
@@ -2080,22 +2096,17 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     // The response check rides along so the settled row keeps the record
     // after the tail indicator (and its badge) unmounts.
     const settledCheck = cur.responseCheck ?? null;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "assistant") {
-        messages = [
-          ...messages.slice(0, i),
-          {
-            ...messages[i],
-            ...(finalUsage ? { usage: finalUsage } : {}),
-            ...(durationMs != null ? { durationMs } : {}),
-            ...(effort ? { effort } : {}),
-            ...(model ? { model } : {}),
-            ...(settledCheck ? { responseCheck: settledCheck } : {}),
-          },
-          ...messages.slice(i + 1),
-        ];
-        break;
-      }
+    const index = turnStatsIndex(messages, event.engine);
+    if (index >= 0) {
+      messages = messages.slice();
+      messages[index] = {
+        ...messages[index],
+        ...(finalUsage ? { usage: finalUsage } : {}),
+        ...(durationMs != null ? { durationMs } : {}),
+        ...(effort ? { effort } : {}),
+        ...(model ? { model } : {}),
+        ...(settledCheck ? { responseCheck: settledCheck } : {}),
+      };
     }
     return {
       bySession: {
@@ -2388,7 +2399,7 @@ export function handleEngineEvents(
         }
         break;
       case "assistant_phase":
-        onAssistantPhase(event, key, deps);
+        onAssistantMetadata(event, key, deps);
         break;
       case "session":
         onSession(event, key, deps);
