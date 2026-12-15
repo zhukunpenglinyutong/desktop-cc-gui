@@ -1669,6 +1669,7 @@ export const en: Messages = {
     openFailed: "Could not open the git repository: {{message}}",
     retryStatus: "Try again",
     diffTooLarge: "Diff too large, truncated",
+    diffUnavailable: "The diff is unavailable. Click the file in Changes to try again.",
     noChanges: "No changes",
     uncommittedChanges: "uncommitted changes",
     newFile: "New",

@@ -376,6 +376,8 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 
 ## 5. 加载、空状态与错误
 
+- **变更列表中的文件与差异预览保持一致**。点击文件时，`DiffView.tsx` 读取所选分组的差异。若列表仍有该文件，但 Git 返回空文本，每次点击最多强制核对一次仓库状态。文件移到另一组时，预览和页头一起切换。两组都有改动时保留用户点选的分组。文件已无变更时显示「没有变更」，状态读取失败时显示原因，仍有变更却读不到差异时提示重新点击文件。再次点击同一行会重新读取差异，增删行数相同也能重试。切换文件后，旧请求的返回值不能覆盖当前预览。回归用例见 `DiffView.test.tsx`。
+
 - **聊天操作错误横幅自动收起**：`ErrorBanner` 保留手动关闭；错误在未被鼠标悬停、键盘聚焦时累计显示 10 秒后自动关闭。鼠标进入或键盘焦点进入横幅会暂停倒计时，离开后从剩余时间继续；错误内容变化时重新计时。卸载时清理计时器。长错误可滚动查看；自动收起不替代重试/恢复操作，仅用于避免已读错误长期占据聊天区。回归：`ErrorBanner.test.tsx`。
 
 - 整块区域加载：`CenteredSpinner`；有内容但空：`EmptyState`（都来自 `src/components/base/empty-state.tsx`）。列表局部加载用行内文字或 `Loader2`，不要动辄整屏转圈。
@@ -412,6 +414,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 | 入口 | 文件 | 反馈接入 | 备注 |
 |---|---|---|---|
 | 变更（git）刷新 | `src/features/git/ChangesPanelHeader.tsx` | `useActionFeedback({ spin: true })` | **参考实现**；pull/push 只做 click → 对号 |
+| 点击变更文件重新读取差异 | `src/features/git/DiffView.tsx` | 预览区显示加载文字 | 列表有记录但文本差异为空时核对一次状态，见 §5 |
 | 文件树刷新 | `src/features/files/FileTreeRow.tsx` | `useRunningFeedback(filesStore.refreshing)` | 入口在工作区根行（合成根节点），随该行悬停出现（同该行「添加到聊天」加号）；刷新可能由别处触发，故走状态驱动 |
 | 插件市场索引 | `src/features/plugins/hub/PluginMarketView.tsx` | `useActionFeedback` | 图标按钮位于筛选工具条（分类 chips + 排序 + 搜索）右侧；`isFailure` 读 `marketplaceStore.error`。一次刷新同时重读索引与 `featured.json`（精选是软依赖：拉不到只清空轮播，不写 `error`） |
 | 插件重新加载 | `src/features/plugins/hub/PluginInstalledRow.tsx` | `useActionFeedback` | 成功后该行转为健康态、按钮消失 |
@@ -455,6 +458,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 
 | 版本 | 时间 | 内容 |
 |---|---|---|
+| v1.57 | 2026-12-15 | §5、§7 补充 Git 差异预览在分组变动、空结果和读取失败时的反馈与重试行为。 |
 | v1.56 | 2026-12-15 | §3 补充跨端历史回填、压缩标记、编辑统计和 Windows Antigravity 授权变更时的会话归属。 |
 | v1.55 | 2026-12-15 | §3 补充 Markdown 文件切换、窗口调整、查找和编辑时的阅读位置规则。 |
 | v1.54 | 2026-12-12 | §3 补充历史加载期间的实时消息与审批顺序、下一轮模型选择和 OpenCode 权限答复失败反馈。 |

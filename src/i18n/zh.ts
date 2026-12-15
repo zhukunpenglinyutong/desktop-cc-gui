@@ -1600,6 +1600,7 @@ export const zh = {
     openFailed: "无法打开 Git 仓库：{{message}}",
     retryStatus: "重试",
     diffTooLarge: "Diff 过大，已截断",
+    diffUnavailable: "暂时无法显示差异，请重新点击变更列表中的文件。",
     noChanges: "没有变更",
     uncommittedChanges: "个未提交变更",
     newFile: "新文件",

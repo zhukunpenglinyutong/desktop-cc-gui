@@ -1546,6 +1546,7 @@ export const ko: Messages = {
     openFailed: "Git 저장소를 열 수 없습니다: {{message}}",
     retryStatus: "다시 시도",
     diffTooLarge: "차이가 너무 커서 일부만 표시합니다",
+    diffUnavailable: "변경 내용을 표시할 수 없습니다. 변경 목록에서 파일을 다시 클릭하세요.",
     noChanges: "변경 사항 없음",
     uncommittedChanges: "커밋하지 않은 변경 사항",
     newFile: "새 파일",
