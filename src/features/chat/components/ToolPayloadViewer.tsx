@@ -7,6 +7,7 @@ import Check from "lucide-react/dist/esm/icons/check";
 import AlertCircle from "lucide-react/dist/esm/icons/alert-circle";
 import CornerDownRight from "lucide-react/dist/esm/icons/corner-down-right";
 import { cx } from "@/utils/cx";
+import { resultFailed } from "../edit-results";
 import { useCopied } from "@/hooks/use-copied";
 import {
   parseEditArgs,
@@ -310,13 +311,16 @@ function formatExecutionResult(result: unknown): {
     // Check for standard stdout/stderr wrapper
     const stdout = typeof obj.stdout === "string" ? obj.stdout.trim() : "";
     const stderr = typeof obj.stderr === "string" ? obj.stderr.trim() : "";
-    const isError = Boolean(obj.is_error || obj.isError || (stderr && !stdout));
+    const isError = resultFailed(obj) || Boolean(stderr && !stdout);
 
     if (stdout && stderr) {
       return { text: `${stdout}\n--- stderr ---\n${stderr}`, isError };
     }
     if (stderr) return { text: stderr, isError: true };
-    if (stdout) return { text: stdout, isError: false };
+    if (stdout) {
+      const diagnostic = isError && typeof obj.text === "string" ? obj.text.trim() : "";
+      return { text: diagnostic && diagnostic !== stdout ? `${stdout}\n${diagnostic}` : stdout, isError };
+    }
 
     // Fallback to JSON serialization
     try {
@@ -499,6 +503,10 @@ export const ToolPayloadViewer = memo(function ToolPayloadViewer({
   args,
   result,
 }: ToolPayloadViewerProps) {
+  // A rejected edit's arguments are a proposal. Show the receipt too.
+  if (resultFailed(result) && isEditTool(toolName)) {
+    return <GenericToolViewer args={args} result={result} />;
+  }
   // 1. Check if it is an edit tool with diffable args
   if (isEditTool(toolName)) {
     const preview = diffPreviewOf(args);

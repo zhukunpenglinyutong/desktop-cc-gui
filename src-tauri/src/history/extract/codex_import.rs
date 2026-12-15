@@ -2,10 +2,13 @@
 //! The same rollout can continue with native turns where those strings are
 //! literal user/model text. Never infer an import from the message body.
 
-use super::{extract_codex_line, type_str, wrapped_tag_only, ImageMode, LineExtractor, LineRow};
+use super::{
+    extract_codex_line, type_str, wrapped_tag_only, ImageMode, LineExtractor, LineRow, LineRows,
+    COMPACT_SUMMARY_ROLE,
+};
 use crate::history::tagged_body;
 use serde_json::{json, Value};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 const NOTIFICATION: &str = "task_notification";
 
@@ -23,6 +26,7 @@ enum Turn {
 
 pub(super) fn extractor(images: ImageMode) -> LineExtractor<'static> {
     let turn = Cell::new(Turn::Native);
+    let compact = RefCell::new(Compaction::default());
     Box::new(move |value| {
         let payload = &value["payload"];
         match type_str(value) {
@@ -48,8 +52,120 @@ pub(super) fn extractor(images: ImageMode) -> LineExtractor<'static> {
             }
             _ => {}
         }
-        extract_codex_line(value, images)
+        compact
+            .borrow_mut()
+            .observe(value, extract_codex_line(value, images), turn.get())
     })
+}
+
+/// A local summarizer writes an ordinary assistant response immediately
+/// before its usage record and the structural `compacted` entry. Hold at most
+/// one possible summary. A different record, abort or EOF releases it intact.
+#[derive(Default)]
+struct Compaction {
+    turn_id: Option<String>,
+    public_message: bool,
+    pending: Option<LineRow>,
+    response_id: Option<String>,
+}
+
+impl Compaction {
+    fn observe(&mut self, value: &Value, mut rows: LineRows, turn: Turn) -> LineRows {
+        let payload = &value["payload"];
+        let kind = type_str(value);
+        let event = if kind == "event_msg" {
+            type_str(payload)
+        } else {
+            ""
+        };
+        if self.pending.is_some()
+            && kind == "token_usage_record"
+            && self.response_id.is_none()
+            && payload["turn_id"].as_str() == self.turn_id.as_deref()
+        {
+            self.response_id = record_id(&payload["response_id"]);
+            return rows;
+        }
+        if let (Some(row), "token_count") = (self.pending.as_mut(), event) {
+            if let Some(usage) = rows.pop().and_then(|r| r.usage) {
+                row.usage = Some(usage);
+            }
+            return rows;
+        }
+        if kind == "compacted" && payload.is_object() {
+            return self.marker(value);
+        }
+
+        let previous = self.pending.take();
+        self.response_id = None;
+        if event == "task_started" {
+            self.turn_id = record_id(&payload["turn_id"]);
+            self.public_message = false;
+        } else if value.is_null()
+            || kind == "session_meta"
+            || matches!(event, "task_complete" | "turn_aborted")
+        {
+            *self = Self::default();
+        } else if event == "item_completed" && type_str(&payload["item"]) == "AgentMessage" {
+            // Explicitly visible replies must survive even if quoted verbatim
+            // by the summary or followed by a compaction without its own text.
+            self.public_message = true;
+        } else if kind == "response_item" && turn == Turn::Native {
+            let public = std::mem::take(&mut self.public_message);
+            let metadata = &payload["internal_chat_message_metadata_passthrough"];
+            if !public
+                && self.turn_id.is_some()
+                && metadata["turn_id"].as_str() == self.turn_id.as_deref()
+                && matches!(rows.as_slice(), [r] if r.role == "assistant" && r.images.is_empty() && !r.images_omitted)
+            {
+                self.pending = rows.pop();
+            }
+        }
+        if let Some(row) = previous {
+            rows.insert(0, row);
+        }
+        rows
+    }
+
+    /// Only collapse a response positively paired by the CLI. The CLI's
+    /// wrapper text can change, but the summary itself must match exactly.
+    /// Missing or contradictory evidence leaves the original answer intact.
+    fn marker(&mut self, value: &Value) -> LineRows {
+        let payload = &value["payload"];
+        let message = payload["message"].as_str().unwrap_or_default();
+        let ts = value["timestamp"].as_str().map(str::to_owned);
+        let response_id = self.response_id.take();
+        let mut rows = Vec::new();
+        if let Some(mut row) = self.pending.take() {
+            let latest = &payload["latest_token_usage_record"];
+            if response_id.is_some()
+                && response_id.as_deref() == payload["compaction_response_id"].as_str()
+                && latest["turn_id"]
+                    .as_str()
+                    .is_none_or(|id| Some(id) == self.turn_id.as_deref())
+                && latest["response_id"]
+                    .as_str()
+                    .is_none_or(|id| Some(id) == response_id.as_deref())
+                && message
+                    .strip_suffix(&row.text)
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
+            {
+                row.role = COMPACT_SUMMARY_ROLE.into();
+                row.ts = ts.or(row.ts);
+                return vec![row];
+            }
+            rows.push(row);
+        }
+        rows.push(LineRow::new(COMPACT_SUMMARY_ROLE, message.to_owned(), ts));
+        rows
+    }
+}
+
+fn record_id(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
 }
 
 fn imported_row(payload: &Value, ts: Option<&str>, turn: &Cell<Turn>) -> Option<LineRow> {
@@ -178,8 +294,9 @@ fn notification(text: &str) -> Option<Value> {
 mod tests {
     use super::super::{
         collect_session, extractor_for, user_row_lines, walk_lines, ImageMode, ScanAcc,
+        COMPACT_SUMMARY_ROLE,
     };
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use std::collections::HashSet;
 
     fn codex_message(role: &str, text: &str) -> Value {
@@ -203,6 +320,167 @@ mod tests {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    // codex-cli 0.177.1 with a local Responses provider writes the summary as
+    // a message *and* a compacted record. There is no /compact user prompt.
+    fn compact_turn() -> Vec<Value> {
+        let mut summary = codex_message("assistant", "摘要🙂");
+        summary["payload"]["id"] = json!("m2");
+        summary["payload"]["internal_chat_message_metadata_passthrough"] = json!({"turn_id":"b"});
+        vec![
+            codex_event("task_started", "b"),
+            summary,
+            json!({"type":"token_usage_record","payload":{"turn_id":"b","response_id":"r2"}}),
+            json!({"type":"event_msg","payload":{"type":"token_count",
+                "info":{"last_token_usage":{"total_tokens":4200}}}}),
+            json!({"type":"compacted","timestamp":"2026-12-15T10:20:00Z","payload":{
+                "compaction_response_id":"r2","message":"CLI prefix\n摘要🙂",
+                "latest_token_usage_record":{"turn_id":"b","response_id":"r2"}}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"b",
+                "item":{"type":"ContextCompaction","id":"compact-1"}}}),
+            codex_event("task_complete", "b"),
+        ]
+    }
+
+    #[test]
+    fn codex_compaction_is_one_marker_and_never_the_previous_answer_or_preview() {
+        let mut lines = vec![
+            codex_event("task_started", "a"),
+            codex_message("user", "问题"),
+            codex_message("assistant", "真正的回复"),
+            codex_event("task_complete", "a"),
+        ];
+        lines.extend(compact_turn());
+        let next_line = lines.len();
+        lines.push(codex_message("user", "继续"));
+        let input = codex_log(&lines);
+        let frames = HashSet::new();
+        let rows = collect_session(
+            input.as_bytes(),
+            &extractor_for("codex", ImageMode::Collect),
+            &frames,
+        )
+        .messages;
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.role.as_str(), r.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "问题"),
+                ("assistant", "真正的回复"),
+                (COMPACT_SUMMARY_ROLE, "摘要🙂"),
+                ("user", "继续"),
+            ]
+        );
+        assert_eq!(rows[2].ts.as_deref(), Some("2026-12-15T10:20:00Z"));
+        assert_eq!(rows[2].usage.as_ref().unwrap()["total_tokens"], 4200);
+        assert!(rows[1].usage.is_none());
+        assert_eq!(
+            user_row_lines("codex", input.as_bytes(), &frames),
+            [1, next_line, usize::MAX]
+        );
+        let mut acc = ScanAcc::default();
+        walk_lines(
+            input.as_bytes(),
+            &extractor_for("codex", ImageMode::SkipDataUrls),
+            &frames,
+            |_, row| acc.accept(row),
+        );
+        let scan = acc.finish();
+        assert_eq!(scan.preview, "真正的回复");
+        assert_eq!(scan.message_count, 4);
+    }
+
+    #[test]
+    fn codex_compaction_preserves_a_real_answer_even_with_identical_text() {
+        for case in [
+            "visible",
+            "wrong_response",
+            "wrong_turn",
+            "conflict",
+            "new_task",
+            "no_summary",
+            "missing_usage",
+            "reordered",
+        ] {
+            let mut lines = compact_turn();
+            match case {
+                "visible" => lines.insert(1, json!({"type":"event_msg","payload":{
+                    "type":"item_completed","turn_id":"b","item":{"type":"AgentMessage","id":"m2"}}})),
+                "wrong_response" => lines[2]["payload"]["response_id"] = json!("other"),
+                "wrong_turn" => lines[2]["payload"]["turn_id"] = json!("other"),
+                "conflict" => lines[4]["payload"]["latest_token_usage_record"]["response_id"] = json!("other"),
+                "new_task" => lines.insert(4, codex_event("task_started", "c")),
+                "no_summary" => lines[4]["payload"]["message"] = json!(""),
+                "missing_usage" => { lines.remove(2); },
+                "reordered" => lines.swap(2, 4),
+                _ => unreachable!(),
+            }
+            let rows = collect_session(
+                codex_log(&lines).as_bytes(),
+                &extractor_for("codex", ImageMode::Collect),
+                &HashSet::new(),
+            )
+            .messages;
+            assert_eq!(rows.len(), 2, "{case}");
+            assert_eq!(rows[0].role, "assistant", "{case}");
+            assert_eq!(rows[0].text, "摘要🙂");
+            assert_eq!(rows[1].role, COMPACT_SUMMARY_ROLE);
+            assert_eq!(
+                rows[1].text,
+                if case == "no_summary" {
+                    ""
+                } else {
+                    "CLI prefix\n摘要🙂"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn codex_compaction_without_a_summary_response_still_has_a_marker() {
+        for text in ["", "summary without an assistant row"] {
+            let input = codex_log(&[
+                codex_message("assistant", "answer"),
+                json!({"type":"compacted","payload":{"message":text}}),
+                codex_message("assistant", "continued"),
+            ]);
+            let rows = collect_session(
+                input.as_bytes(),
+                &extractor_for("codex", ImageMode::Collect),
+                &HashSet::new(),
+            )
+            .messages;
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].text, "answer");
+            assert_eq!(rows[1].role, COMPACT_SUMMARY_ROLE);
+            assert_eq!(rows[1].text, text);
+            assert_eq!(rows[2].text, "continued");
+        }
+    }
+
+    #[test]
+    fn codex_compaction_preserves_unconfirmed_output_on_abort_failure_or_eof() {
+        for end in [None, Some("turn_aborted"), Some("task_complete")] {
+            let mut lines = compact_turn();
+            lines.truncate(4);
+            if let Some(kind) = end {
+                let mut terminal = codex_event(kind, "b");
+                terminal["payload"]["error"] = json!({"message":"failed"});
+                lines.push(terminal);
+            }
+            let rows = collect_session(
+                codex_log(&lines).as_bytes(),
+                &extractor_for("codex", ImageMode::Collect),
+                &HashSet::new(),
+            )
+            .messages;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].role, "assistant");
+            assert_eq!(rows[0].text, "摘要🙂");
+            assert_eq!(rows[0].usage.as_ref().unwrap()["total_tokens"], 4200);
+        }
     }
 
     const IMPORT_CALL: &str = "[external_agent_tool_call: Bash]\ndescription: 测试\ncommand: echo $X\n# 二行\n[/external_agent_tool_call]";

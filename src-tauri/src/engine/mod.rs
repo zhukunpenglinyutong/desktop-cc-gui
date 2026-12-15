@@ -56,7 +56,7 @@ pub(crate) use resolve::command_for_binary;
 // Event types and tool-call/todo payload helpers (events.rs).
 pub(crate) use events::{
     assistant_message, parse_todo_args, parse_todo_result, parse_tool_args_value, push_session_id, safe_prompt_arg,
-    tool_call_message, tool_call_message_with_id, tool_call_patch_with_id,
+    tool_call_identity, tool_call_message, tool_call_message_with_id, tool_call_patch_with_id,
     tool_path_arg, tool_result_patch, tool_result_patch_with_id, tool_settled,
 };
 pub use events::{EngineEvent, TodoItem, TodosPayload};
@@ -547,6 +547,14 @@ fn ensure_plan_approval(
     Ok(())
 }
 
+/// Engines that run the host's compact entry as a driver-level command instead
+/// of a chat message: omp has a native `compact` rpc, and the codex app-server
+/// has `thread/compact/start`. Every other engine still receives `/compact` as
+/// a prompt and decides for itself what that means.
+fn honors_native_compact(engine: &str) -> bool {
+    matches!(engine, "omp" | "codex")
+}
+
 /// Resolved launch parameters for one send: request, binary, built command.
 struct Launch {
     comparison_model: Option<Option<String>>,
@@ -643,7 +651,7 @@ fn prepare_launch(
         workspace: PathBuf::from(workspace_path),
         prompt: effective_prompt(&prompt, prompt_contributions),
         prompt_contributions: Vec::new(),
-        native_compact: native_compact.unwrap_or(false) && engine == "omp",
+        native_compact: native_compact.unwrap_or(false) && honors_native_compact(engine),
         images: image_paths.unwrap_or_default(),
         model,
         effort,
@@ -1670,6 +1678,8 @@ async fn send_reserved(
         ctx,
         signature.map(|signature| (signature, workspace_path)),
         stderr_reset,
+        #[cfg(windows)]
+        agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
     ));
     // Registration order is unchanged (entries land before the task can
     // settle); the OnceLock just hands kill()/kill_all() the handle.
@@ -4023,6 +4033,22 @@ mod retry_lifecycle_tests {
         );
     }
 }
+#[cfg(test)]
+mod native_compact_tests {
+    use super::*;
+
+    /// Off #1623: the host's compact entry is a driver command only where the
+    /// engine has one. Everything else must keep receiving the user's prompt.
+    #[test]
+    fn only_engines_with_a_native_compact_command_take_the_flag() {
+        assert!(honors_native_compact("omp"));
+        assert!(honors_native_compact("codex"));
+        for engine in ["claude", "pi", "grok", "kimi", "opencode", "qoder"] {
+            assert!(!honors_native_compact(engine), "{engine}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod codex_home_bin_tests {
     use super::*;
