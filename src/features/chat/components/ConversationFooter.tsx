@@ -199,6 +199,9 @@ function FooterComposer({
     () => dismissPromptSuggestion(suggestionKey),
     [suggestionKey],
   );
+  useEffect(() => {
+    if (images.length > 0) handleDismissPromptSuggestion();
+  }, [images.length, handleDismissPromptSuggestion]);
   return (
     <Composer
       className={centerColumnClass(wide)}
@@ -217,8 +220,14 @@ function FooterComposer({
       addMenu={<>{addMenu}<ComposerSlotExtras slot="addMenu" /></>}
       cliMenu={<>{cliMenu}<ComposerSlotExtras slot="cliMenu" /></>}
       permissionMenu={<>{permissionMenu}<ComposerSlotExtras slot="permissionMenu" /></>}
-      onPasteImages={supportsImages ? onPasteImages : undefined}
-      onPastePaths={onPastePaths}
+      onPasteImages={supportsImages ? (files) => {
+        if (files.length) handleDismissPromptSuggestion();
+        onPasteImages(files);
+      } : undefined}
+      onPastePaths={onPastePaths && ((paths) => {
+        if (paths.length) handleDismissPromptSuggestion();
+        onPastePaths(paths);
+      })}
       workspacePath={active?.workspacePath}
       engine={active?.engine}
     />
@@ -319,7 +328,7 @@ function FooterStatusBar({
         .send(
           t("chat.autoCompactResume"),
           [],
-          {},
+          { sendSource: "autoResume" },
           {
             engine: tab.engine,
             sessionId: tab.sessionId,

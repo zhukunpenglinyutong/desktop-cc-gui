@@ -7,8 +7,13 @@ pub(super) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 pub(super) const CLAUDE_INIT_REQUEST_ID: &str = "ccgui-prompt-suggestions";
 const MAX_TEXT_CHARS: usize = 1000;
 
-pub(super) fn enabled_for(engine: &str, req: &SendRequest, chat_sink: bool) -> bool {
-    if !chat_sink
+// 在 prepare_launch 对 native_compact 做引擎适配之前判断，Claude 也会收到应用内 /compact。
+pub(super) fn user_chat(source: Option<&str>, native_compact: Option<bool>) -> bool {
+    source == Some("user") && native_compact != Some(true)
+}
+
+pub(super) fn enabled_for(engine: &str, req: &SendRequest, user_chat: bool) -> bool {
+    if !user_chat
         || req.no_tools
         || req.native_compact
         || req.allowed_tools.is_some()
@@ -17,6 +22,10 @@ pub(super) fn enabled_for(engine: &str, req: &SendRequest, chat_sink: bool) -> b
     {
         return false;
     }
+    enabled()
+}
+
+pub(super) fn enabled() -> bool {
     match crate::settings::read_settings() {
         Ok(settings) => settings.prompt_suggestions == Some(true),
         // 设置不可读时关闭辅助功能，正常聊天仍可继续；不输出路径或配置内容。
@@ -75,6 +84,15 @@ pub(super) fn codex_result(value: &Value, thread: &str, turn: &str) -> Option<Op
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn prompt_suggestions_require_an_explicit_user_chat() {
+        assert!(user_chat(Some("user"), Some(false)));
+        assert!(!user_chat(Some("user"), Some(true)));
+        for source in [None, Some("plugin"), Some("compact"), Some("autoResume"), Some("unknown")] {
+            assert!(!user_chat(source, None));
+        }
+    }
 
     #[test]
     fn suggestion_text_validates_without_cutting_unicode() {

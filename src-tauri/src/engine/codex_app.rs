@@ -1779,7 +1779,9 @@ async fn handshake_and_turn(
     {
         if let Some(turn_id) = started.turn_id.as_deref() {
             if core.complete_for_prediction(state, view.last_usage.clone()) {
-                let text = request_prediction(server, &started.thread_id, turn_id, killed).await;
+                let text = request_prediction(
+                    server, &started.thread_id, turn_id, killed, super::prompt_suggestions::enabled,
+                ).await;
                 core.dispatch_event(state, EngineEvent::PromptSuggestion(text));
             }
         }
@@ -1802,11 +1804,13 @@ async fn request_prediction(
     thread: &str,
     turn: &str,
     killed: &Arc<AtomicBool>,
+    enabled: impl Fn() -> bool,
 ) -> Option<String> {
     // 总预算包括请求、拒绝应答写入和采样回退，避免对端不再读 stdin 时卡住。
     let deadline = Instant::now() + super::prompt_suggestions::TIMEOUT;
-    tokio::time::timeout_at(deadline, predict_until(server, thread, turn, killed, deadline))
-        .await.unwrap_or(None)
+    let prediction = predict_until(server, thread, turn, killed, deadline, enabled);
+    let text = tokio::time::timeout_at(deadline, prediction).await.ok()??;
+    (!killed.load(Ordering::SeqCst)).then_some(text)
 }
 
 async fn predict_until(
@@ -1815,8 +1819,10 @@ async fn predict_until(
     turn: &str,
     killed: &AtomicBool,
     deadline: Instant,
+    enabled: impl Fn() -> bool,
 ) -> Option<String> {
-    if killed.load(Ordering::SeqCst) {
+    // 启动时的设置只决定本轮是否有资格。回复途中、等待 RPC 时都可能关闭预测。
+    if !enabled() || killed.load(Ordering::SeqCst) {
         return None;
     }
     let key = server.request(
@@ -1835,7 +1841,7 @@ async fn predict_until(
         "prompt prediction", Expect::Reply(&key), Some(deadline), killed, None, &mut receive,
     ).await {
         // 0.175.0 已声明该方法但返回 -32601；只在能力缺失时回退，不对模型错误重试。
-        Err(error) if error.starts_with("rpc:-32601:") => {
+        Err(error) if error.starts_with("rpc:-32601:") && enabled() => {
             return request_prediction_sample(server, thread, turn, killed, deadline).await;
         }
         Err(_) => return None,
@@ -1878,7 +1884,9 @@ async fn request_prediction_sample(
     match server.pump(
         "prompt sample", Expect::Reply(&key), Some(deadline), killed, None, &mut settle_prediction_request,
     ).await {
-        Ok(Some(result)) => super::prompt_suggestions::normalize(result.get("text").and_then(Value::as_str)),
+        Ok(Some(result)) if result.get("sourceTurnId").and_then(Value::as_str) == Some(turn) => {
+            super::prompt_suggestions::normalize(result.get("text").and_then(Value::as_str))
+        }
         // 包括旧 CLI 不支持、非文本输出、源回合变更或渠道错误：都不影响聊天终态。
         _ => None,
     }
@@ -4446,7 +4454,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
             let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
             let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
-            let text = request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false))).await;
+            let text = request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false)), || true).await;
             assert_eq!(text.as_deref(), Some("next prompt"));
             teardown(&mut child).await;
         }
@@ -4462,7 +4470,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
         let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
-        assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false))).await, None);
+        assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false)), || true).await, None);
         teardown(&mut child).await;
     }
 
@@ -4473,19 +4481,44 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             if (request.method === 'thread/prediction/request') {
                 console.log(JSON.stringify({ id: request.id, error: { code: -32000, message: 'model error' } }));
             } else {
-                console.log(JSON.stringify({ id: request.id, result: { text: 'must not retry' } }));
+                console.log(JSON.stringify({ id: request.id, result: { sourceTurnId: 't1', text: 'must not retry' } }));
             }
         });"#;
         let mut child = Command::new("node").arg("-e").arg(script)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
         let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
-        assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false))).await, None);
+        assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false)), || true).await, None);
         teardown(&mut child).await;
     }
 
     #[tokio::test]
-    async fn unimplemented_prediction_falls_back_to_native_text_sample() {
+    async fn prompt_prediction_rechecks_settings_before_request_and_fallback() {
+        let script = r#"require('readline').createInterface({ input: process.stdin }).on('line', line => {
+            const request = JSON.parse(line);
+            console.log(JSON.stringify({ id: request.id, error: { code: -32601, message: 'not implemented yet' } }));
+        });"#;
+        // 关闭发生在回复结束前，或发生在主请求与备用采样之间。
+        for initially_enabled in [false, true] {
+            let mut child = Command::new("node").arg("-e").arg(script)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+            let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+            let enabled = AtomicBool::new(initially_enabled);
+            let killed = Arc::new(AtomicBool::new(false));
+            let first_id = server.next_id;
+            let text = request_prediction(&mut server, "s1", "t1", &killed, || {
+                enabled.swap(false, Ordering::SeqCst)
+            }).await;
+            assert_eq!(server.next_id - first_id, u64::from(initially_enabled));
+            assert_eq!(text, None);
+            assert!(!killed.load(Ordering::SeqCst));
+            teardown(&mut child).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_prediction_fallback_requires_matching_source_turn() {
         let script = r#"require('readline').createInterface({ input: process.stdin }).on('line', line => {
             const request = JSON.parse(line);
             if (request.method === 'thread/prediction/request') {
@@ -4493,17 +4526,23 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             } else if (request.method === 'thread/sample' && request.params.threadId === 's1'
                 && request.params.expectedTurnId === 't1' && request.params.disableMcp === true
                 && request.params.interruptOnCancel === true && request.params.stream === false) {
-                console.log(JSON.stringify({ id: request.id, result: { text: 'next prompt' } }));
+                console.log(JSON.stringify({ id: request.id, result: {
+                    sourceTurnId: process.argv[1] || undefined, text: 'next prompt'
+                } }));
             } else {
                 console.log(JSON.stringify({ id: request.id, error: { code: -32600, message: 'bad request' } }));
             }
         });"#;
-        let mut child = Command::new("node").arg("-e").arg(script)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
-        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
-        let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
-        assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false))).await.as_deref(), Some("next prompt"));
-        teardown(&mut child).await;
+        for (source, expected) in [("t1", Some("next prompt")), ("other", None), ("", None)] {
+            let mut child = Command::new("node").arg("-e").arg(script).arg(source)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+            let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+            let killed = Arc::new(AtomicBool::new(false));
+            let text = request_prediction(&mut server, "s1", "t1", &killed, || true).await;
+            assert_eq!(text.as_deref(), expected);
+            teardown(&mut child).await;
+        }
     }
 
     #[tokio::test]
@@ -4542,7 +4581,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                     sampleId = msg.id;
                     console.log(JSON.stringify({ id: 'srv-1', method: 'item/commandExecution/requestApproval', params: {} }));
                 } else if (msg.id === 'srv-1' && msg.result && msg.result.decision === 'decline') {
-                    console.log(JSON.stringify({ id: sampleId, result: { text: 'declined safely' } }));
+                    console.log(JSON.stringify({ id: sampleId, result: { sourceTurnId: 't1', text: 'declined safely' } }));
                 }
             });
         "#;
@@ -4550,7 +4589,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
         let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
-        assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false))).await.as_deref(), Some("declined safely"));
+        assert_eq!(request_prediction(&mut server, "s1", "t1", &Arc::new(AtomicBool::new(false)), || true).await.as_deref(), Some("declined safely"));
         teardown(&mut child).await;
     }
 

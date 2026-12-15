@@ -11,7 +11,7 @@ import {
 } from "../prompt-suggestions";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
-vi.mock("@/lib/ipc", () => ({ ipc: { sendMessage: vi.fn() } }));
+vi.mock("@/lib/ipc", () => ({ ipc: { sendMessage: vi.fn(), rescanSessions: vi.fn(async () => {}) } }));
 
 describe("预测旁路与聊天终态隔离", () => {
   beforeEach(() => { resetPromptSuggestions(); setPromptSuggestionsEnabled(true); settledRuns.clear(); runRouting.clear(); });
@@ -97,6 +97,84 @@ describe("预测旁路与聊天终态隔离", () => {
       deps as never,
     );
     expect(getPromptSuggestion("codex/t1")).toBeNull();
+  });
+  it.each([false, true])("另一端无 launch 的新回合取代旧建议，重复事件保留忽略状态 (%s)", (dismiss) => {
+    const key = "codex/s1";
+    const delta: EngineEventPayload = { engine: "codex", sessionId: "s1", runId: "remote", kind: "delta", seq: 1, data: "hi" };
+    beginPromptSuggestionTurn(key, "old");
+    observePromptSuggestion(key, { ...delta, runId: "old", kind: "done" });
+    observePromptSuggestion(key, { ...delta, runId: "old", kind: "prompt_suggestion", data: { text: "旧建议" } });
+    expect(getPromptSuggestion(key)).toBe("旧建议");
+    const state = {
+      bySession: { [key]: { ...EMPTY_SESSION } }, models: {}, efforts: {}, providers: {},
+      streamingByKey: {}, retryingByKey: {}, openTabs: [], archivedSessionKeys: {},
+    };
+    const deps = { set: vi.fn(), get: () => state, drainQueue: vi.fn(), markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn() };
+    handleEngineEvents([delta], deps as never);
+    expect(getPromptSuggestion(key)).toBeNull();
+    if (dismiss) dismissPromptSuggestion(key);
+    handleEngineEvents([
+      delta,
+      { ...delta, kind: "done", seq: 2, data: {} },
+      { ...delta, kind: "prompt_suggestion", seq: 3, data: { text: "新建议" } },
+    ], deps as never);
+    expect(getPromptSuggestion(key)).toBe(dismiss ? null : "新建议");
+  });
+  it.each(["claude", "codex"])("%s 同样的聊天内容保留手动和插件来源", async (engine) => {
+    const { useChatStore } = await import("../store");
+    const original = useChatStore.getState();
+    try {
+      for (const source of ["user", "plugin"] as const) {
+        useChatStore.setState({ activeEngine: engine, active: null, openTabs: [] });
+        useChatStore.getState().startNewChat("/ws");
+        const runId = `r-${engine}-${source}`;
+        vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: null });
+        await useChatStore.getState().send("hi", [], source === "plugin" ? { sendSource: source } : undefined);
+        expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ engine, sendSource: source }));
+        finishRunLifecycle(runId, "completed");
+      }
+    } finally {
+      useChatStore.setState(original, true);
+    }
+  });
+  it("插件发送因会话忙被拒绝时不替换用户回合", async () => {
+    const { useChatStore } = await import("../store");
+    const original = useChatStore.getState();
+    const tab = { engine: "claude", sessionId: "s1", workspacePath: "/ws" };
+    const key = "claude/s1";
+    try {
+      useChatStore.setState({ active: tab, streamingByKey: { [key]: true } });
+      beginPromptSuggestionTurn(key, "user-run");
+      await expect(useChatStore.getState().send("hi", [], { sendSource: "plugin", onStarted: vi.fn() }))
+        .rejects.toThrow("session_busy");
+      const event = { ...tab, runId: "user-run", seq: 1, data: { text: "继续" } };
+      observePromptSuggestion(key, { ...event, kind: "done" });
+      observePromptSuggestion(key, { ...event, kind: "prompt_suggestion" });
+      expect(getPromptSuggestion(key)).toBe("继续");
+    } finally {
+      useChatStore.setState(original, true);
+    }
+  });
+  it("等待 beforeTurn 时编辑再清空，发送回执不恢复建议", async () => {
+    const { useChatStore } = await import("../store");
+    const original = useChatStore.getState();
+    const receipt = { runId: "r-hook", sessionId: "s-hook" };
+    try {
+      useChatStore.setState({ activeEngine: "claude", active: null, openTabs: [] });
+      useChatStore.getState().startNewChat("/ws");
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce(receipt);
+      const sending = useChatStore.getState().send("hi", []);
+      expect(useChatStore.getState().streamingByKey["new:claude:/ws"]).toBe(true);
+      dismissPromptSuggestion("new:claude:/ws");
+      await sending;
+      const done: EngineEventPayload = { ...receipt, kind: "done", engine: "claude", seq: 1, data: {} };
+      observePromptSuggestion("claude/s-hook", done);
+      observePromptSuggestion("claude/s-hook", { ...done, kind: "prompt_suggestion", data: { text: "不应复活" } });
+      expect(getPromptSuggestion("claude/s-hook")).toBeNull();
+    } finally {
+      finishRunLifecycle(receipt.runId, "cancelled");
+      useChatStore.setState(original, true);
+    }
   });
   it("发送回执先给出原生 id 时，下一条事件到达前的编辑也能忽略建议", async () => {
     const { useChatStore } = await import("../store");

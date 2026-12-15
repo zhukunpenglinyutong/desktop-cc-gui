@@ -5,16 +5,17 @@ import type { AppSettings } from "@/lib/ipc";
 
 // GeneralSection reads settings on mount; updateAppSettings is the
 // persistence assertion point; readFontFile delivers the uploaded bytes.
-const { getAppSettings, updateAppSettings, readFontFile, pickFile, platform } = vi.hoisted(() => ({
+const { getAppSettings, refreshAppSettings, updateAppSettings, readFontFile, pickFile, platform } = vi.hoisted(() => ({
   platform: { isWeb: false },
   getAppSettings: vi.fn(),
+  refreshAppSettings: vi.fn(),
   updateAppSettings: vi.fn(async () => null),
   readFontFile: vi.fn(async () => btoa("\x00\x01\x00\x00fake-font-bytes")),
   pickFile: vi.fn(async () => null as string | null),
 }));
 vi.mock("@/lib/ipc", () => ({
   ipc: new Proxy(
-    { getAppSettings, updateAppSettings, readFontFile },
+    { getAppSettings, refreshAppSettings, updateAppSettings, readFontFile },
     {
       get: (target, prop) =>
         prop in target ? Reflect.get(target, prop) : async () => null,
@@ -345,6 +346,7 @@ describe("General section rows", () => {
 
   async function mount(settings: Partial<AppSettings> = {}) {
     getAppSettings.mockResolvedValue({ ...structuredClone(SETTINGS), ...settings });
+    refreshAppSettings.mockImplementation(() => getAppSettings());
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -394,6 +396,37 @@ describe("General section rows", () => {
     observePromptSuggestion("claude/s1", { ...base, kind: "done" });
     observePromptSuggestion("claude/s1", { ...base, kind: "prompt_suggestion" });
     expect(getPromptSuggestion("claude/s1")).toBe("继续测试");
+  });
+
+  it.each([true, false])("写入预测开关 %s 后返回警告，按磁盘值同步开关和建议", async (enabled) => {
+    if (!enabled) {
+      await act(async () => root.unmount());
+      container.remove();
+      await mount({ promptSuggestions: true });
+      seedSuggestion();
+    }
+    updateAppSettings.mockRejectedValueOnce(new Error("rejected settings: terminalShellPath"));
+    refreshAppSettings.mockResolvedValueOnce({ ...SETTINGS, promptSuggestions: enabled });
+    await press(predictionSwitch());
+    expect(predictionSwitch().checked).toBe(enabled);
+    expect(predictionSwitch().disabled).toBe(false);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("terminalShellPath");
+    if (enabled) {
+      beginPromptSuggestionTurn("claude/s1", "run-1");
+      const base = { runId: "run-1", engine: "claude", sessionId: "s1", seq: 1, data: { text: "继续" } };
+      observePromptSuggestion("claude/s1", { ...base, kind: "done" });
+      observePromptSuggestion("claude/s1", { ...base, kind: "prompt_suggestion" });
+    }
+    expect(getPromptSuggestion("claude/s1")).toBe(enabled ? "继续" : null);
+  });
+
+  it("写入与回读都失败时解除禁用并保留原始错误", async () => {
+    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    refreshAppSettings.mockRejectedValueOnce(new Error("read failed"));
+    await press(predictionSwitch());
+    expect(predictionSwitch().checked).toBe(false);
+    expect(predictionSwitch().disabled).toBe(false);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("write failed");
   });
 
   it("下一句开关保存失败时恢复原值，并显示错误", async () => {

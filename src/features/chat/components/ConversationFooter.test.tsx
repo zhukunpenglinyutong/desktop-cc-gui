@@ -11,6 +11,10 @@ import {
   setAutoCompactThreshold,
 } from "../auto-compact-context";
 import { ConversationFooter } from "./ConversationFooter";
+import {
+  beginPromptSuggestionTurn, getPromptSuggestion, observePromptSuggestion,
+  resetPromptSuggestions, setPromptSuggestionsEnabled,
+} from "../prompt-suggestions";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -41,7 +45,9 @@ vi.mock("@/lib/events", () => ({
 // orchestration and the props handed to StatusBar are under test.
 const statusBarProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
 vi.mock("@/components/application/ai-chat/ai-chat-composer", () => ({
-  Composer: () => null,
+  Composer: ({ onPasteImages }: { onPasteImages?: (files: File[]) => void }) => (
+    <button data-paste onClick={() => onPasteImages?.([new File(["image"], "clip.png")])} />
+  ),
   StatusBar: (props: Record<string, unknown>) => {
     statusBarProps.current = props;
     return null;
@@ -143,11 +149,43 @@ afterEach(async () => {
     root.unmount();
   });
   container.remove();
+  resetPromptSuggestions();
   useChatStore.setState({ compactContext: originalCompactContext });
   vi.restoreAllMocks();
 });
 
+describe("ConversationFooter 附件编辑", () => {
+  it.each(["粘贴", "附件加入"])("%s 后删除图片不恢复建议", async (action) => {
+    setAutoCompactEnabled(KEY_A, false);
+    setPromptSuggestionsEnabled(true);
+    beginPromptSuggestionTurn(KEY_A, "run-image");
+    const event = { ...TAB_A, runId: "run-image", seq: 1, data: { text: "继续" } };
+    observePromptSuggestion(KEY_A, { ...event, kind: "done" });
+    observePromptSuggestion(KEY_A, { ...event, kind: "prompt_suggestion" });
+    expect(getPromptSuggestion(KEY_A)).toBe("继续");
+    const props = { ...footerProps(), supportsImages: true, onPasteImages: vi.fn() };
+    await act(async () => root.render(<ConversationFooter {...props} />));
+    if (action === "粘贴") {
+      await act(async () => container.querySelector<HTMLButtonElement>("[data-paste]")!.click());
+      expect(props.onPasteImages).toHaveBeenCalledOnce();
+      expect(getPromptSuggestion(KEY_A)).toBeNull();
+    }
+    await act(async () => root.render(<ConversationFooter {...props} images={["clip.png"]} />));
+    await act(async () => root.render(<ConversationFooter {...props} />));
+    expect(getPromptSuggestion(KEY_A)).toBeNull();
+  });
+});
+
 describe("ConversationFooter 自动压缩续接", () => {
+  it("阈值压缩后的继续消息明确标记为自动发送", async () => {
+    useChatStore.setState({ compactContext: vi.fn(async () => {}) });
+    const sendSpy = vi.spyOn(useChatStore.getState(), "send").mockResolvedValue(undefined);
+    await act(async () => root.render(<ConversationFooter {...footerProps()} />));
+    expect(sendSpy).toHaveBeenCalledWith(
+      i18n.t("chat.autoCompactResume"), [], { sendSource: "autoResume" }, TAB_A,
+    );
+  });
+
   it("压缩进行中关掉标签页后不发送续接消息，也不落到当前活动会话", async () => {
     // Hold the compaction turn open so the tab can be closed in between.
     const deferred = Promise.withResolvers<void>();

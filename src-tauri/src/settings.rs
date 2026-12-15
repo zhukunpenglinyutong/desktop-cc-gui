@@ -945,7 +945,15 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
             keep_unset_dedicated_fields(&mut settings, current);
             settings.workspace_default_engines = current.workspace_default_engines.clone();
         }
-        let result = match persist_settings_committed(&mut settings) {
+        let committed = persist_settings_committed(&mut settings);
+        // 写盘成功但有警告仍算关闭。只取消已完成聊天的预测，不中断正在生成的回复。
+        if committed.is_ok() && settings.prompt_suggestions != Some(true) {
+            use tauri::Manager;
+            if let Some(state) = app.try_state::<crate::AppState>() {
+                state.processes.cancel_predictions();
+            }
+        }
+        let result = match committed {
             Ok(Some(warning)) => Err(warning),
             Ok(None) => Ok(()),
             Err(error) => Err(error),

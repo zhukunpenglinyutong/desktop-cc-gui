@@ -56,6 +56,7 @@ pub struct ChildEntry {
 /// differ must not be written into it — it falls back to a fresh process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FollowupPrefs {
+    pub prompt_suggestions: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission: Option<String>,
@@ -255,6 +256,26 @@ impl ProcessRegistry {
         });
         active.retain(|_, entry| entry.run_id != run_id);
         true
+    }
+
+    /// 保存关闭开关时同步标记取消，进程清理在锁外处理，不能按会话别名误停新回合。
+    pub(crate) fn cancel_predictions(self: &Arc<Self>) {
+        let entries: Vec<_> = self.6.lock().unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|parked| {
+                parked.entry.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+                parked.entry.clone()
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let registry = Arc::clone(self);
+        tauri::async_runtime::spawn_blocking(move || {
+            for entry in entries {
+                registry.stop_prediction_if_current(entry);
+            }
+        });
     }
 
     /// 只快照同引擎同会话的旧预测，不按可能已被复用的会话别名终止活跃运行。
@@ -866,6 +887,7 @@ mod registry_tests {
     fn awaiting_followup_is_taken_once_per_session_and_cleared_by_run() {
         let registry = ProcessRegistry::default();
         let prefs = || FollowupPrefs {
+            prompt_suggestions: false,
             model: None,
             effort: None,
             permission: None,
@@ -1182,6 +1204,7 @@ mod registry_tests {
         // Parked for a background follow-up: the process lives on, but its
         // turn already sent done — an observer that missed it must recover.
         let prefs = FollowupPrefs {
+            prompt_suggestions: false,
             model: None,
             effort: None,
             permission: None,
@@ -1358,6 +1381,25 @@ mod registry_tests {
         assert!(registry.park_prediction("codex", "predicting-2", Some("session-2")));
         assert!(registry.kill("session-2"));
         assert!(parked2_killed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn disabling_prediction_cancels_only_parked_tails() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let claude = stub_entry("claude-tail", 21);
+        let codex = stub_entry("codex-tail", 22);
+        let active = stub_entry("active", 23);
+        for (engine, entry) in [("claude", &claude), ("codex", &codex)] {
+            registry.insert(entry.run_id.clone(), entry.clone());
+            assert!(registry.park_prediction(engine, &entry.run_id, Some("session")));
+        }
+        registry.insert(active.run_id.clone(), active.clone());
+        registry.insert_alias("session".into(), active.clone());
+        registry.cancel_predictions();
+        assert!(claude.killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(codex.killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!active.killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(registry.active_run_count(), 1);
     }
 
     #[test]

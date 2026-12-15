@@ -144,6 +144,7 @@ struct UpdateSettingsArgs {
 #[serde(rename_all = "camelCase")]
 struct SendMessageArgs {
     run_id: Option<String>,
+    send_source: Option<String>,
     engine: String,
     workspace_path: String,
     session_id: Option<String>,
@@ -829,6 +830,7 @@ pub(super) async fn dispatch(
                 a.run_id,
                 remote_computer_use(a.computer_use),
                 a.memory_bot,
+                a.send_source,
             )
             .await)
         }

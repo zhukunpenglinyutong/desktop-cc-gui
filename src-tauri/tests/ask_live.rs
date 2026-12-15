@@ -189,6 +189,7 @@ async fn send(
         Some(run_id.to_string()),
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap_or_else(|error| panic!("{engine_id}: send_message failed: {error}"));
@@ -439,6 +440,7 @@ async fn send_with_images(
         Some(run_id.to_string()),
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap_or_else(|error| panic!("{engine_id}: send_message failed: {error}"));
@@ -522,6 +524,7 @@ async fn kimi_explicit_k3_256k_medium_official_channel() {
         Some("run-kimi-explicit-model".into()),
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();
@@ -628,6 +631,7 @@ async fn kimi_invalid_model_exposes_the_setup_error() {
         Some("run-kimi-invalid-model".into()),
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();

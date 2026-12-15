@@ -791,6 +791,7 @@ pub async fn send_message(
     run_id: Option<String>,
     computer_use: Option<bool>,
     memory_bot: Option<String>,
+    send_source: Option<String>,
 ) -> Result<SendResult, String> {
     send_message_inner(
         &state,
@@ -808,6 +809,7 @@ pub async fn send_message(
         run_id,
         computer_use,
         memory_bot,
+        send_source,
     )
     .await
 }
@@ -854,6 +856,7 @@ pub(crate) async fn plugin_agent_send(
         None,
         None,
         allowed_tools,
+        false,
         false,
     )
     .await
@@ -918,6 +921,7 @@ pub(crate) async fn mission_agent_send(
         None,
         allowed_tools,
         false,
+        false,
     )
     .await
 }
@@ -956,6 +960,7 @@ pub(crate) async fn translate_text_send(
         None,
         None,
         true,
+        false,
     )
     .await
 }
@@ -977,6 +982,7 @@ pub async fn send_message_inner(
     run_id: Option<String>,
     computer_use: Option<bool>,
     memory_bot: Option<String>,
+    send_source: Option<String>,
 ) -> Result<SendResult, String> {
     send_message_inner_with_sink(
         state,
@@ -997,6 +1003,7 @@ pub async fn send_message_inner(
         memory_bot,
         None,
         false,
+        prompt_suggestions::user_chat(send_source.as_deref(), native_compact),
     )
     .await
 }
@@ -1021,6 +1028,7 @@ async fn send_message_inner_with_sink(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    user_chat: bool,
 ) -> Result<SendResult, String> {
     // A claude process may still be alive for a background task's follow-up
     // turn on this very session. A new process would stop that task, so the
@@ -1033,6 +1041,8 @@ async fn send_message_inner_with_sink(
         let images = image_paths.clone().unwrap_or_default();
         let effective = effective_prompt(&prompt, prompt_contributions.clone());
         let prefs = registry::FollowupPrefs {
+            prompt_suggestions: user_chat && permission.as_deref() != Some("plan")
+                && prompt_suggestions::enabled(),
             model: model.clone(),
             effort: effort.clone(),
             permission: permission.clone(),
@@ -1088,6 +1098,7 @@ async fn send_message_inner_with_sink(
         memory_bot,
         allowed_tools,
         no_tools,
+        user_chat,
     )
     .await;
     if result.is_err() {
@@ -1293,6 +1304,7 @@ async fn send_reserved(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    user_chat: bool,
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
     // 工作区探测、路径解析、配置读取与临时文件落盘都是同步 I/O(Windows 上
@@ -1364,6 +1376,7 @@ async fn send_reserved(
             killed,
             reader_abort,
             Some(spec),
+            false,
         )
         .await;
     }
@@ -1396,7 +1409,7 @@ async fn send_reserved(
         }
     }
     let prompt_suggestions = wsl_tp.is_none()
-        && prompt_suggestions::enabled_for(&engine, &launch.req, Arc::ptr_eq(&sink, &state.sink));
+        && prompt_suggestions::enabled_for(&engine, &launch.req, user_chat && Arc::ptr_eq(&sink, &state.sink));
     if prompt_suggestions && engine == "claude" {
         if let Some(payload) = launch.built.stdin_payload.take() {
             launch.built.stdin_payload = Some(prompt_suggestions::claude_payload(&payload));
@@ -1430,6 +1443,7 @@ async fn send_reserved(
             killed,
             reader_abort,
             None,
+            prompt_suggestions,
         )
         .await;
     }
@@ -1662,6 +1676,7 @@ async fn send_reserved(
             // snapshot the launch settings so a later send can detect drift.
             followup: (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| {
                 registry::FollowupPrefs {
+                    prompt_suggestions,
                     model: launch.req.model.clone(),
                     effort: launch.req.effort.clone(),
                     permission: launch.req.permission.clone(),
@@ -1717,6 +1732,7 @@ async fn send_host_stream(
     killed: Arc<std::sync::atomic::AtomicBool>,
     reader_abort: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
     omp_daemon_spec: Option<omp_daemon::OmpDaemonSpec>,
+    prompt_suggestions: bool,
 ) -> Result<SendResult, String> {
     let pid = next_virtual_pid();
     let entry = ChildEntry {
@@ -1736,7 +1752,6 @@ async fn send_host_stream(
         state.processes.insert_alias(session_id.to_string(), entry);
     }
 
-    let prompt_suggestions = prompt_suggestions::enabled_for(&engine, &launch.req, Arc::ptr_eq(&sink, &state.sink));
     let core = TurnCore {
         prompt_suggestions,
         sink,
@@ -3386,6 +3401,7 @@ mod retry_lifecycle_tests {
 
     fn test_followup_prefs() -> registry::FollowupPrefs {
         registry::FollowupPrefs {
+            prompt_suggestions: false,
             model: None,
             effort: None,
             permission: None,

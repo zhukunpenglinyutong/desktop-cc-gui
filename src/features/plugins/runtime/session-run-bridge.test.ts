@@ -52,6 +52,7 @@ describe("plugin session-run bridge", () => {
 
     // send 成功返回前 onStarted 会先被调用（宿主实现依赖这一点）。
     sendMock.mockImplementation(async (_prompt, _images, options, target) => {
+      expect(options.sendSource).toBe("plugin");
       expect(target).toEqual({
         engine: "pi",
         sessionId: null,

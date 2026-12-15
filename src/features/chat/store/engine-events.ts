@@ -182,7 +182,6 @@ export function registerPendingRunLifecycle(
   placeholderId: string,
   lifecycle: RunLifecycle,
 ): (sessionId?: string | null) => void {
-  beginPromptSuggestionTurn(sessionKey(lifecycle.engine, lifecycle.sessionId, lifecycle.workspace.path), placeholderId);
   lifecycle.acceptedFrames = [];
   lifecycle.launchSettled = false;
   runLifecycles.set(placeholderId, lifecycle);
@@ -2281,7 +2280,11 @@ export function handleEngineEvents(
       continue;
     }
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
-    if (event.kind === "launch") beginPromptSuggestionTurn(key, event.runId);
+    // 另一端未指定模型时可能没有 launch。只在首次接收时切换，旧回合的尾事件不能抢回建议。
+    if (!settled && !isCardSettlement && !state.bySession[key]?.settledRunIds?.includes(event.runId)
+        && (!runRouting.has(event.runId) || event.kind === "launch")) {
+      beginPromptSuggestionTurn(key, event.runId);
+    }
     observePromptSuggestion(key, event);
     if (!settled && (event.kind === "done" || event.kind === "error")) {
       settledRuns.set(event.runId, { kind: event.kind });

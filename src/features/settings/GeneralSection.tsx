@@ -227,9 +227,17 @@ function useGeneralSettingsState() {
     const previous = settings.promptSuggestions;
     setPromptSuggestionsBusy(true);
     setSettings({ ...settings, promptSuggestions: value });
-    const saved = await save({ promptSuggestions: value });
-    if (!saved) setSettings((current) => current ? { ...current, promptSuggestions: previous } : current);
-    setPromptSuggestionsBusy(false);
+    try {
+      if (await save({ promptSuggestions: value })) return;
+      // 后端可能已写入其余设置，只因剔除了失效路径而返回警告。保留 save 的错误提示。
+      const actual = await ipc.refreshAppSettings();
+      setPromptSuggestionsEnabled(actual.promptSuggestions === true);
+      setSettings(actual);
+    } catch {
+      setSettings((current) => current ? { ...current, promptSuggestions: previous } : current);
+    } finally {
+      setPromptSuggestionsBusy(false);
+    }
   };
   const onNotificationPrefChange = (patch: Partial<AppSettings>) => {
     if (!settings) return;
