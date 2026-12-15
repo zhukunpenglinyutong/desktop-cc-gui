@@ -31,7 +31,7 @@ export function selectActiveMonitorStatuses({
     else if (hasDirectoryGrant) statuses[key] = "permission";
     else if (session.streaming) statuses[key] = "running";
   }
-  for (const key of Object.keys(pendingPlanReviewsByKey)) statuses[key] = "plan";
+  for (const key of Object.keys(pendingPlanReviewsByKey ?? {})) statuses[key] = "plan";
   return statuses;
 }
 

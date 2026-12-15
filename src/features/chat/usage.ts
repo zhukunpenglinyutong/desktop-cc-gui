@@ -23,6 +23,36 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
 }
 
+/** Whether a usage payload explicitly contains a cache-read counter. Zero is
+ *  a valid reported value; absence means the engine does not expose the metric. */
+export function hasReportedCacheRead(usage: unknown): boolean {
+  const raw = asRecord(usage);
+  const info = asRecord(raw?.info) ?? raw;
+  const counters = asRecord(info?.last_token_usage) ?? info;
+  return ["cache_read_input_tokens", "cache_read", "cacheRead", "cached_input_tokens", "cacheReadTokens"]
+    .some((key) => typeof counters?.[key] === "number" && Number.isFinite(counters[key]) && counters[key] >= 0);
+}
+
+/** A cache percentage also needs its fresh-input denominator. */
+export function hasReportedInput(usage: unknown): boolean {
+  const raw = asRecord(usage);
+  const info = asRecord(raw?.info) ?? raw;
+  const counters = asRecord(info?.last_token_usage) ?? info;
+  return ["input_tokens", "input", "inputTokens"].some((key) =>
+    typeof counters?.[key] === "number" && Number.isFinite(counters[key]) && counters[key] >= 0,
+  );
+}
+
+/** Zero output is measured; an omitted output counter is unknown. */
+export function hasReportedOutput(usage: unknown): boolean {
+  const raw = asRecord(usage);
+  const info = asRecord(raw?.info) ?? raw;
+  const counters = asRecord(info?.last_token_usage) ?? info;
+  return ["output_tokens", "output", "outputTokens"].some((key) =>
+    typeof counters?.[key] === "number" && Number.isFinite(counters[key]) && counters[key] >= 0,
+  );
+}
+
 function num(u: Record<string, unknown>, k: string): number {
   return typeof u[k] === "number" ? (u[k] as number) : 0;
 }
@@ -78,6 +108,7 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
   // in the ledger as zero.
   const cacheRead =
     num(u, "cache_read_input_tokens") ||
+    num(u, "cache_read") ||
     num(u, "cacheRead") ||
     num(u, "cached_input_tokens") ||
     num(u, "cacheReadTokens");

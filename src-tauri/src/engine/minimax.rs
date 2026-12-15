@@ -206,6 +206,9 @@ fn normalize_exec_usage(usage: Option<&Value>) -> Option<Value> {
     if let Some(output) = grab(&["outputTokens", "output"]) {
         normalized.insert("outputTokens".to_string(), Value::from(output));
     }
+    if let Some(cache_read) = grab(&["cacheRead", "cachedReadTokens", "cache_read"]) {
+        normalized.insert("cacheRead".to_string(), Value::from(cache_read));
+    }
     if normalized.is_empty() {
         None
     } else {
@@ -380,5 +383,18 @@ mod tests {
         assert_eq!(usage["inputTokens"], serde_json::json!(10));
         assert!(normalize_exec_usage(Some(&serde_json::json!({}))).is_none());
         assert!(normalize_exec_usage(None).is_none());
+    }
+
+    #[test]
+    fn exec_usage_distinguishes_missing_cache_from_explicit_zero() {
+        let absent = normalize_exec_usage(Some(
+            &serde_json::json!({ "input": 10, "output": 5, "totalTokens": 15 }),
+        )).unwrap();
+        assert!(absent.get("cacheRead").is_none());
+
+        let zero = normalize_exec_usage(Some(&serde_json::json!({
+            "input": 10, "output": 5, "totalTokens": 15, "cacheRead": 0
+        }))).unwrap();
+        assert_eq!(zero["cacheRead"], 0);
     }
 }

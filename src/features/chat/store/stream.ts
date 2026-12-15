@@ -288,6 +288,7 @@ export function dropOrphanRun(runId: string): string | undefined {
 interface StreamPart {
   kind: "delta" | "thinking";
   text: string;
+  runId?: string;
 }
 interface PendingStream {
   model: string | null;
@@ -324,7 +325,7 @@ export function applyStreamParts(
     let target = -1;
     for (let i = out.length - 1; i >= 0; i--) {
       if (out[i].live) {
-        if (out[i].role === role) {
+        if (out[i].role === role && out[i].runId === part.runId) {
           target = i;
           break;
         }
@@ -335,7 +336,7 @@ export function applyStreamParts(
     if (target >= 0) {
       if (out === messages) out = messages.slice();
       const last = out[target];
-      out[target] = { ...last, text: last.text + part.text };
+      out[target] = { ...last, text: last.text + part.text, ...(part.runId ? { runId: part.runId } : {}) };
       continue;
     }
     const seq = out.length ? out[out.length - 1].seq + 1 : 1;
@@ -346,6 +347,7 @@ export function applyStreamParts(
       text: part.text,
       ts: new Date().toISOString(),
       live: true,
+      ...(part.runId ? { runId: part.runId } : {}),
       ...(role === "assistant" ? { model, effort } : {}),
     });
   }
@@ -359,19 +361,28 @@ export function settleLiveRows(messages: Message[]): Message[] {
   return messages.map((m) => (m.live ? { ...m, live: false } : m));
 }
 
+/** Settle only the live rows owned by one run, preserving concurrent/history rows. */
+export function settleLiveRowsForRun(messages: Message[], runId: string): Message[] {
+  if (!messages.some((message) => message.live && message.runId === runId)) return messages;
+  return messages.map((message) =>
+    message.live && message.runId === runId ? { ...message, live: false } : message,
+  );
+}
+
 export function bufferStreamPart(
   key: string,
   kind: StreamPart["kind"],
   text: string,
   model: string | null,
   effort: string | null = null,
+  runId?: string,
 ) {
   const pending = pendingStreams.get(key) ?? { model, effort, parts: [] };
   if (!pending.model && model) pending.model = model;
   if (!pending.effort && effort) pending.effort = effort;
   const last = pending.parts[pending.parts.length - 1];
-  if (last?.kind === kind) last.text += text;
-  else pending.parts.push({ kind, text });
+  if (last?.kind === kind && last.runId === runId) last.text += text;
+  else pending.parts.push({ kind, text, ...(runId ? { runId } : {}) });
   pendingStreams.set(key, pending);
 }
 
@@ -459,6 +470,7 @@ export function appendToolMessages<T extends BySessionSlice>(
   key: string,
   tools: ToolMessageInput[],
   model: string | null,
+  runId?: string,
 ) {
   if (tools.length === 0) return;
   const pending = drainPending(key);
@@ -510,7 +522,7 @@ export function appendToolMessages<T extends BySessionSlice>(
     // pending stream was drained. Starts alone need no lookup tables.
     for (let i = 0; i < messages.length; i++) {
       const message = messages[i];
-      if (message.live) {
+      if (message.live && (!runId || message.runId === runId)) {
         writable();
         messages[i] = { ...message, live: false };
       }
@@ -525,6 +537,7 @@ export function appendToolMessages<T extends BySessionSlice>(
           path: path ?? null,
           ts: new Date().toISOString(),
           seq: messages.length ? messages[messages.length - 1].seq + 1 : 1,
+          ...(runId ? { runId } : {}),
           ...(toolCallId ? { toolCallId } : {}),
           ...(todos ? { todos } : {}),
           ...(args !== undefined ? { args } : {}),

@@ -412,16 +412,29 @@ fn v2_usage(tokens: &Value) -> Value {
     let input = count(tokens.get("input"));
     let output = count(tokens.get("output"));
     let reasoning = count(tokens.get("reasoning"));
-    let cache_read = count(tokens.pointer("/cache/read"));
-    let cache_write = count(tokens.pointer("/cache/write"));
-    json!({
-        "input_tokens": input,
-        "output_tokens": output,
-        "reasoning_tokens": reasoning,
-        "cache_read_input_tokens": cache_read,
-        "cache_creation_input_tokens": cache_write,
-        "total_tokens": input + output + reasoning + cache_read + cache_write,
-    })
+    let cache_read = tokens.pointer("/cache/read").filter(|value| value.is_number())
+        .map(|value| count(Some(value)));
+    let cache_write = tokens.pointer("/cache/write").filter(|value| value.is_number())
+        .map(|value| count(Some(value)));
+    let mut usage = serde_json::Map::new();
+    if tokens.get("input").is_some_and(Value::is_number) {
+        usage.insert("input_tokens".into(), json!(input));
+    }
+    if tokens.get("output").is_some_and(Value::is_number) {
+        usage.insert("output_tokens".into(), json!(output));
+    }
+    usage.insert("reasoning_tokens".into(), json!(reasoning));
+    if let Some(cache_read) = cache_read {
+        usage.insert("cache_read_input_tokens".into(), json!(cache_read));
+    }
+    if let Some(cache_write) = cache_write {
+        usage.insert("cache_creation_input_tokens".into(), json!(cache_write));
+    }
+    usage.insert(
+        "total_tokens".into(),
+        json!(input + output + reasoning + cache_read.unwrap_or(0) + cache_write.unwrap_or(0)),
+    );
+    Value::Object(usage)
 }
 
 fn attach_v2_context(usage: Value, view: &TurnView, windows: &HashMap<String, u64>) -> Value {
@@ -921,7 +934,7 @@ async fn handle_server_event(
             }
             // Finished assistant messages carry the authoritative token usage.
             if let Some(tokens) = info.get("tokens").filter(|t| !t.is_null()) {
-                let usage = attach_context_window(tokens.clone(), &info, &view.context_windows);
+                let usage = attach_context_window(v2_usage(tokens), &info, &view.context_windows);
                 view.last_usage = Some(usage.clone());
                 core.dispatch_event(state, EngineEvent::Usage(usage));
             }
@@ -1330,6 +1343,65 @@ mod stream_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn v1_message_updated_normalizes_nested_cache_and_preserves_missing_output() {
+        use crate::event_sink::{Emit, EventSink};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Value>>);
+        impl Emit for Sink {
+            fn emit_json(&self, _: &str, raw: &str) {
+                self.0.lock().unwrap().extend(
+                    serde_json::from_str::<Vec<Value>>(raw).unwrap(),
+                );
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        let core = TurnCore {
+            sink: EventSink::new(sink.clone()),
+            registry: Arc::default(),
+            engine_id: "opencode".into(),
+            run_id: "test".into(),
+            db: None,
+            followup: None,
+        };
+        let server = ServerHandle::from_json(&json!({
+            "origin":"http://127.0.0.1:1", "api":"v1"
+        })).unwrap();
+        let mut state = TurnState::new(Some("ses_1".into()));
+        let mut view = TurnView::default();
+        for tokens in [
+            json!({"input":40,"output":20,"cache":{"read":50,"write":10}}),
+            json!({"input":40}),
+            json!({"input":40,"output":0,"cache":{"read":0}}),
+            json!({"output":20,"cache":{"read":50}}),
+        ] {
+            handle_server_event(
+                &core, &mut state, &mut view,
+                &json!({"type":"message.updated","properties":{"info":{
+                    "id":"msg_1","role":"assistant","tokens":tokens
+                }}}),
+                &server, "", "once",
+            ).await;
+        }
+        core.sink.flush();
+        let events = sink.0.lock().unwrap();
+        let usages = events.iter().filter(|event| event["kind"] == "usage")
+            .map(|event| &event["data"]).collect::<Vec<_>>();
+        assert_eq!(usages.len(), 4);
+        assert_eq!(usages[0]["input_tokens"], 40);
+        assert_eq!(usages[0]["cache_read_input_tokens"], 50);
+        assert_eq!(usages[0]["cache_creation_input_tokens"], 10);
+        assert_eq!(usages[0]["total_tokens"], 120);
+        assert!(usages[1].get("cache_read_input_tokens").is_none());
+        assert!(usages[1].get("output_tokens").is_none());
+        assert_eq!(usages[2]["cache_read_input_tokens"], 0);
+        assert_eq!(usages[2]["output_tokens"], 0);
+        assert!(usages[3].get("input_tokens").is_none());
+        assert_eq!(view.last_usage.as_ref(), Some(usages[3]));
+    }
 
     fn asked() -> Value {
         json!({
@@ -1894,6 +1966,18 @@ mod tests {
         assert_eq!(usage["cache_read_input_tokens"], 3);
         assert_eq!(usage["cache_creation_input_tokens"], 1);
         assert_eq!(usage["total_tokens"], 21);
+    }
+
+    #[test]
+    fn v2_usage_preserves_absent_and_explicit_zero_cache_counters() {
+        let absent = v2_usage(&json!({ "input": 10, "output": 5 }));
+        assert!(absent.get("cache_read_input_tokens").is_none());
+
+        let reported_zero = v2_usage(&json!({
+            "input": 10, "output": 5, "cache": { "read": 0 }
+        }));
+        assert_eq!(reported_zero["cache_read_input_tokens"], 0);
+        assert!(reported_zero.get("cache_creation_input_tokens").is_none());
     }
 
     #[test]

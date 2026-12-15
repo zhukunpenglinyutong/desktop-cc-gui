@@ -9,6 +9,7 @@ interface PendingInteractions {
 // background update must neither rescan another tab nor retain old histories.
 const byHistory = new WeakMap<Message[], PendingInteractions>();
 
+/** Shared by the question dock and active-session status selectors. */
 export function pendingInteractions(messages: Message[]): PendingInteractions {
   const cached = byHistory.get(messages);
   if (cached) return cached;

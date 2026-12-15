@@ -327,7 +327,7 @@ describe("assistant message snapshots", () => {
       bySession: {
         [key]: {
           messages: [
-            { seq: 1, role: "assistant", text: "prior delta", ts: null, live: true },
+            { seq: 1, role: "assistant", text: "prior delta", ts: null, live: true, runId: "run-1" },
           ],
           turnStartedAt: null,
         },
