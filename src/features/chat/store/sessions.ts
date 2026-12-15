@@ -56,6 +56,7 @@ import {
 } from "./session-utils";
 import type { ChatStore } from "./types";
 import type { LoadHistoryPage, StoreGet, StoreSet } from "./context";
+import { isCompactSummaryRow } from "../internal-rows";
 import {
   agentState,
   deriveAgentTaskSteps,
@@ -204,22 +205,37 @@ function mergeFirstPage(history: Message[], live: Message[], priorCount: number)
   // controls and plans survive from that window; preserve all new arrivals.
   const tail = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
   const incoming = tail.filter(m => !m.planReview && !m.question && !m.grant);
-  let overlap = Math.min(history.length, incoming.length);
+  if (!incoming.length) return appendAfterHistory(history, tail);
+  // A compaction marker exists only on disk. Compare the surrounding messages
+  // in order, retaining their original positions so we can restore every marker.
+  const positions: number[] = [];
+  for (let i = 0; i < history.length; i++) {
+    if (!isCompactSummaryRow(history[i])) positions.push(i);
+  }
+  let overlap = Math.min(positions.length, incoming.length);
   for (; overlap > 0; overlap--) {
-    const start = history.length - overlap;
+    const start = positions.length - overlap;
     let i = 0;
-    while (i < overlap && matchesTranscriptRow(history[start + i], incoming[i])) i++;
+    while (i < overlap && matchesTranscriptRow(history[positions[start + i]], incoming[i])) i++;
     if (i === overlap) break;
   }
   if (!overlap) return appendAfterHistory(history, tail);
-  let index = history.length - overlap;
-  const merged = tail.map(row => {
-    if (row.planReview || row.question || row.grant || index === history.length) return row;
+  const start = positions[positions.length - overlap];
+  const merged: Message[] = [];
+  let index = start;
+  for (const row of tail) {
+    if (row.planReview || row.question || row.grant || index === history.length) {
+      merged.push(row);
+      continue;
+    }
     // Keep runtime-only fields (live segments, tool ids) for future patches.
     const saved = history[index++];
-    return { ...saved, ...row, seq: saved.seq };
-  });
-  return appendAfterHistory(history.slice(0, -overlap), merged);
+    merged.push({ ...saved, ...row, seq: saved.seq });
+    while (index < history.length && isCompactSummaryRow(history[index])) {
+      merged.push(history[index++]);
+    }
+  }
+  return appendAfterHistory(history.slice(0, start), merged);
 }
 
 type StatusRefreshTask = {

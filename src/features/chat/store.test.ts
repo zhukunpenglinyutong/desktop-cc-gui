@@ -7,6 +7,7 @@ import {
   SESSION_ACTIVATED_TOPIC,
   SESSION_SELECTION_CHANGED_TOPIC,
 } from "@/features/plugins/runtime/events";
+import { COMPACT_SUMMARY_ROLE } from "./internal-rows";
 import { setPluginSessionEffort, useChatStore } from "./store";
 import { OPEN_TABS_KEY, persistTabs, sessionKey } from "./store/persistence";
 import { EMPTY_SESSION, runRouting, untrackRun } from "./store/stream";
@@ -1126,6 +1127,53 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     pinned: false,
     customTitle: null,
   });
+
+  it.each(["none", "end", "empty", "double", "middle", "new-request"])(
+    "merges a Pi reply exactly once when the first history page arrives late (%s)",
+    async (mode) => {
+      const sessionId = "pi-first-page-" + mode;
+      const event = { engine: "pi", sessionId, runId: "run-" + sessionId };
+      const page = Promise.withResolvers<SessionPage>();
+      vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
+      const loading = useChatStore.getState().selectSession("pi", sessionId, WS);
+      const prompt = { seq: 1, role: "user", text: "hi", ts: null };
+      const reply = { seq: 2, role: "assistant", text: "中文🙂", ts: null };
+      const marker = {
+        seq: 3, role: COMPACT_SUMMARY_ROLE, text: mode === "empty" ? "" : "summary", ts: null,
+      };
+      const saved = [
+        prompt,
+        reply,
+        ...(mode === "none" ? [] : [marker]),
+        ...(mode === "middle" ? [{ seq: 4, role: "tool", text: "Read", ts: null }] : []),
+        ...(mode === "double" ? [{ ...marker, seq: 4 }] : []),
+        ...(mode === "new-request" ? [{ ...prompt, text: "another question", seq: 4 }] : []),
+      ];
+      handleEngineEvents([{ ...event, seq: 1, kind: "delta", data: reply.text }], engineDeps());
+      if (mode === "middle") {
+        handleEngineEvents([{
+          ...event, seq: 2, kind: "message", data: { role: "tool", text: "Read", toolCallId: "read-1" },
+        }], engineDeps());
+      }
+      const done = { ...event, seq: 4, kind: "done" as const, data: { usage: null } };
+      if (mode === "end") handleEngineEvents([done], engineDeps());
+      page.resolve({ messages: saved, nextBefore: null, subagentHistory: [] });
+      await loading;
+      if (mode === "middle") {
+        handleEngineEvents([{
+          ...event, seq: 3, kind: "message",
+          data: { role: "tool", text: "Read", toolCallId: "read-1", patch: true, result: "ok" },
+        }], engineDeps());
+      }
+      if (mode !== "end") handleEngineEvents([done], engineDeps());
+      const rows = useChatStore.getState().bySession["pi/" + sessionId].messages;
+      // A second request can legitimately receive identical text.
+      const expected = mode === "new-request" ? [...saved, reply] : saved;
+      expect(rows.map(m => [m.role, m.text])).toEqual(expected.map(m => [m.role, m.text]));
+      expect(rows.map(m => m.seq)).toEqual(expected.map((_, i) => i + 1));
+      if (mode === "middle") expect(rows[3]).toMatchObject({ toolCallId: "read-1", result: "ok" });
+    },
+  );
 
   it.each([false, true])("joins a live reply and question to the first page once (overlap=%s)", async (overlap) => {
     const sessionId = "observed-history";
