@@ -33,7 +33,6 @@ import {
   normalizePathSegments,
   schemeRelativeToHttps,
 } from "./markdown-image-src";
-import { isRemotePath } from "./remote-files";
 import {
   clearMarkdownSearchHighlights,
   findMarkdownMatches,
@@ -164,6 +163,7 @@ const MarkdownDocument = memo(function MarkdownDocument({
 export function MarkdownPreview({
   path,
   draft,
+  remote = false,
   active = true,
   searchOpen = false,
   onSearchOpenChange,
@@ -172,6 +172,12 @@ export function MarkdownPreview({
 }: {
   path: string;
   draft: string;
+  /** Whether *this body* came from the remote reader — not whether the path is
+   *  currently in some reader's set. The reader can be unregistered while its
+   *  content stays on screen, and a path it used to claim can come back from
+   *  the local disk; deriving it from the path got both directions wrong.
+   *  `EditorPane` passes the loaded content's own source (`readOnly`). */
+  remote?: boolean;
   /** Whether this preview is the visible surface. Kept so find highlights
    *  repaint when the tab comes back into view; standalone callers default
    *  to true. */
@@ -209,17 +215,28 @@ export function MarkdownPreview({
   // actually painted, so a hidden/new preview can't wipe a sibling's search.
   const paintedRef = useRef(false);
 
-  const remote = isRemotePath(path);
   const components = useMemo<Components>(
     () => ({
       // srcs are already resolved to loadable URLs by the rehype plugin above;
       // re-running the resolver here would decode those URLs a second time.
-      // A remotely served document keeps its alternative text instead: its
-      // images live on the other host, which the preview cannot read yet.
+      // A remotely served document keeps its *relative* images as alternative
+      // text: they live on the other host, which the preview cannot read. An
+      // https address is loaded by the webview itself and never touched the
+      // local reader, so it keeps rendering exactly as the source wrote it.
       img: remote
-        ? ({ alt }: ImgHTMLAttributes<HTMLImageElement>) => (
-            <span className="text-xs text-muted-foreground">{alt ?? ""}</span>
-          )
+        ? ({
+            node: _node,
+            alt,
+            src,
+            ...rest
+          }: ImgHTMLAttributes<HTMLImageElement> & { node?: unknown }) => {
+            const url = schemeRelativeToHttps(src ?? "");
+            return /^https:/i.test(url) ? (
+              <img {...rest} src={url} alt={alt} className="max-w-full" />
+            ) : (
+              <span className="text-xs text-muted-foreground">{alt ?? ""}</span>
+            );
+          }
         : (props: ImgHTMLAttributes<HTMLImageElement>) => (
             <img {...props} className="max-w-full" />
           ),

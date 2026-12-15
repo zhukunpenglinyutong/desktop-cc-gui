@@ -52,12 +52,6 @@ export function installFilesBridge(
   };
 }
 
-/** 路径是否由远端 reader 提供（本地磁盘上没有同名文件）。文件预览用它跳过
- *  只对本地有意义的解析（例如按 md 所在目录解析图片），而不是去猜。 */
-export function isRemotePath(path: string): boolean {
-  return remotePaths.has(path);
-}
-
 /** Read via the remote reader when it claims the path; null 或抛错都回退
  *  本地读(插件 reader 故障不得拖垮本地文件管线)。 */
 export async function readRemoteAware(
@@ -73,6 +67,9 @@ export async function readRemoteAware(
     }
     if (content !== null) {
       remotePaths.add(path);
+      // The marker has to travel *with the body*: `remotePaths` is keyed by path
+      // and a path can come back from the local disk later, while this content
+      // object stays on screen after the reader is gone.
       return { ...content, readOnly: true };
     }
   }

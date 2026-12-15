@@ -73,12 +73,16 @@ describe("MarkdownPreview image sources", () => {
   });
 
   /** Mount one preview, let Streamdown's static pass run, then unmount. */
-  async function mount(path: string, draft: string): Promise<HTMLDivElement> {
+  async function mount(
+    path: string,
+    draft: string,
+    remote = false,
+  ): Promise<HTMLDivElement> {
     const element = document.createElement("div");
     document.body.appendChild(element);
     const mounted = createRoot(element);
     await act(async () => {
-      mounted.render(<MarkdownPreview path={path} draft={draft} />);
+      mounted.render(<MarkdownPreview path={path} draft={draft} remote={remote} />);
     });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -182,28 +186,88 @@ describe("MarkdownPreview image sources", () => {
     );
   }, 60_000);
 
+  const remoteText = (body: string): FileContent => ({
+    kind: "text",
+    text: body,
+    dataUrl: null,
+    truncated: false,
+  });
+
   // A document served by the remote (WSL) reader has no local directory the
   // images could live in, and remote images are not supported yet: the preview
-  // must show the alt text instead of pointing a ccgui-asset URL at a path that
+  // shows the alt text instead of pointing a ccgui-asset URL at a path that
   // exists on the other host only.
-  it("shows alt text instead of images for a remotely served document", async () => {
+  //
+  // Which surface a document gets decides *from that document*, not from a
+  // path-keyed reader set: unregistering the reader (or having it decline a
+  // path it served before) left `remotePaths` and the body out of step, and the
+  // preview then picked the wrong one for whichever body was actually on
+  // screen. `EditorPane` passes `content.readOnly` — the source the reader
+  // stamped on the body it returned.
+  it("keeps the remote body's images as alt text after the reader is gone", async () => {
     const remotePath = "//wsl$/home/u/README.md";
     installFilesBridge(async () => {});
-    const remoteText = (body: string): FileContent => ({
-      kind: "text",
-      text: body,
-      dataUrl: null,
-      truncated: false,
-    });
     window.__ccguiFiles?.registerRemoteFileReader(async () => remoteText("remote"));
-    await readRemoteAware(remotePath, async () => remoteText("local"));
-    expect(window.__ccguiFiles?.isRemote(remotePath)).toBe(true);
+    const loaded = await readRemoteAware(remotePath, async () => remoteText("local"));
+    expect(loaded.readOnly).toBe(true);
+    window.__ccguiFiles?.registerRemoteFileReader(null);
+    expect(window.__ccguiFiles?.isRemote(remotePath)).toBe(false);
 
-    const element = await mount(remotePath, "![示意图](./pic.png)\n");
+    const element = await mount(remotePath, "![示意图](./pic.png)\n", loaded.readOnly === true);
     expect(element.querySelector("img")).toBeNull();
     expect(element.textContent).toContain("示意图");
+  }, 60_000);
+
+  it("shows local images once the reader stops claiming the path", async () => {
+    const path = "D:\\proj\\README.md";
+    installFilesBridge(async () => {});
+    let serve = true;
+    window.__ccguiFiles?.registerRemoteFileReader(async () =>
+      serve ? remoteText("remote") : null,
+    );
+    const remoteLoad = await readRemoteAware(path, async () => remoteText("local"));
+    expect(remoteLoad.readOnly).toBe(true);
+
+    serve = false;
+    const localLoad = await readRemoteAware(path, async () => remoteText("local"));
+    expect(localLoad.readOnly).toBeUndefined();
+    expect(window.__ccguiFiles?.isRemote(path)).toBe(true);
+
+    const element = await mount(path, "![示意图](./pic.png)\n", localLoad.readOnly === true);
+    expect(assetPath(element.querySelector("img")?.getAttribute("src") ?? null)).toBe(
+      "D:/proj/pic.png",
+    );
 
     window.__ccguiFiles?.registerRemoteFileReader(null);
+  }, 60_000);
+
+  // One source per image: a remote document's *relative* images move to alt
+  // text, but an https address was always loaded by the webview itself and keeps
+  // rendering. Replacing every `img` in a remote document removed images that
+  // the target branch still showed.
+  it("keeps https images inside a remotely served document", async () => {
+    const doc = [
+      "![远程](https://cdn.example.com/a.png)",
+      "![相对](./pic.png)",
+      "![端口](//cdn.example.invalid:8443/assets/logo.png?v=9)",
+      "",
+      "[带端口的链接](//cdn.example.invalid:8443/doc.html?q=1)",
+      "",
+    ].join("\n");
+    const element = await mount("//wsl$/home/u/README.md", doc, true);
+
+    const srcs = [...element.querySelectorAll("img")].map((node) => node.getAttribute("src"));
+    expect(srcs).toEqual([
+      "https://cdn.example.com/a.png",
+      "https://cdn.example.invalid:8443/assets/logo.png?v=9",
+    ]);
+    expect(element.textContent).toContain("相对");
+
+    // A clickable link keeps host, port and query too — it opens in the
+    // browser, not as a file next to the markdown.
+    expect(
+      element.querySelector("a")?.getAttribute("href"),
+    ).toBe("https://cdn.example.invalid:8443/doc.html?q=1");
   }, 60_000);
 
   // Streamdown 2.6 caches its unified processor per plugin *function name* + the
