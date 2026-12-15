@@ -380,16 +380,23 @@ struct CachedSession {
     footprint: usize,
 }
 
-/// Parsed sessions keyed by (path, size, mtime_ms, accepted-frame signature):
-/// paging re-slices a cached parse instead of re-reading the file. The
-/// signature belongs in the key because recording a newly accepted frame
-/// changes what the parse must hide while the file's stat key is unchanged.
-/// Explicit reload bypasses this key and replaces only the selected path;
-/// supplemental native files and SQLite WAL writes need not change its stat.
+/// 缓存键：引擎 + 会话 id + 源路径 + stat + 已接受帧签名。
+///
+/// 引擎与会话 id 必须进键：换过格式后同一条**路径**可能属于另一条会话。评审实测
+/// 先打开 B，再把同路径换回 A 并刻意保持文件大小与修改时间一致，普通打开显示 B 的
+/// 回答、强制刷新才正确——只按路径 + stat 命中等于把别人的正文当成本会话的。
+type ParsedCacheKey = (String, String, PathBuf, i64, i64, String);
+
+/// Parsed sessions keyed by [`ParsedCacheKey`]: paging re-slices a cached parse
+/// instead of re-reading the file. The signature belongs in the key because
+/// recording a newly accepted frame changes what the parse must hide while the
+/// file's stat key is unchanged. Explicit reload bypasses this key and replaces
+/// only the selected path; supplemental native files and SQLite WAL writes need
+/// not change its stat.
 /// Bounded two ways: 32 entries and a ~128MB byte budget. Parsed images are
 /// store references (see `history::images`), but long text and tool payloads
 /// still make an entry heavy.
-static PARSED_CACHE: LazyLock<Mutex<HashMap<(PathBuf, i64, i64, String), Arc<CachedSession>>>> =
+static PARSED_CACHE: LazyLock<Mutex<HashMap<ParsedCacheKey, Arc<CachedSession>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static PARSED_CACHE_BYTES: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
 /// Bumped (under the cache lock) by every [`forget_parsed_session`]. A parse
@@ -466,8 +473,8 @@ pub(crate) fn forget_parsed_session(path: &Path) {
     let _gate = PARSED_CACHE_TEST_GATE.read();
     let mut cache = PARSED_CACHE.lock();
     let mut bytes = PARSED_CACHE_BYTES.lock();
-    cache.retain(|(cached_path, ..), previous| {
-        if cached_path == path {
+    cache.retain(|key, previous| {
+        if key.2 == path {
             *bytes -= previous.footprint;
             false
         } else {
@@ -492,6 +499,7 @@ fn parse_for_page(
 
 fn cached_session(
     engine: &str,
+    session_id: &str,
     path: &Path,
     accepted_frames: &HashSet<String>,
     accepted_signature: &str,
@@ -505,6 +513,8 @@ fn cached_session(
         return Ok(Arc::new(CachedSession { parsed, fold, footprint: 0 }));
     };
     let key = (
+        engine.to_string(),
+        session_id.to_string(),
         path.to_path_buf(),
         size,
         mtime_ms,
@@ -529,7 +539,7 @@ fn cached_session(
 
 /// Cache a finished parse unless a save evicted the cache while it ran.
 fn publish_parse(
-    key: (PathBuf, i64, i64, String),
+    key: ParsedCacheKey,
     path: &Path,
     cached: Arc<CachedSession>,
     force_reload: bool,
@@ -550,8 +560,8 @@ fn publish_parse(
     let mut bytes = PARSED_CACHE_BYTES.lock();
     // Replace all previous stat/frame versions of this source, but never the
     // other session addresses within a shared OpenCode SQLite database.
-    cache.retain(|(cached_path, ..), previous| {
-        if cached_path == path {
+    cache.retain(|key, previous| {
+        if key.2 == path {
             *bytes -= previous.footprint;
             false
         } else {
@@ -816,7 +826,14 @@ pub(super) fn load_session_page_blocking(
     let path = resolve_session_path(engine, session_id, &indexed)
         .map_err(|error| format!("{error}：{}", indexed.display()))?;
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
-    let cached = cached_session(engine, &path, &accepted_frames, &accepted_signature, force_reload)?;
+    let cached = cached_session(
+        engine,
+        session_id,
+        &path,
+        &accepted_frames,
+        &accepted_signature,
+        force_reload,
+    )?;
     Ok(page_from_cached(&cached, limit, before_seq))
 }
 
@@ -837,7 +854,14 @@ fn remote_session_page_blocking(
     force_reload: bool,
 ) -> Result<SessionPage, String> {
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
-    let cached = cached_session(engine, cache_path, &accepted_frames, &accepted_signature, force_reload)?;
+    let cached = cached_session(
+        engine,
+        session_id,
+        cache_path,
+        &accepted_frames,
+        &accepted_signature,
+        force_reload,
+    )?;
     Ok(page_from_cached(&cached, limit, before_seq))
 }
 
@@ -1103,53 +1127,152 @@ fn copy_ownership(path: &Path, session_id: &str) -> Result<CopyOwnership, String
     }
 }
 
+/// 两种格式 × 各自的 `.ccgui-backup`。"还剩下什么"（扫描的残留判断）与"要删什么"
+/// 共用这一份名字表：备份名跟着原件走，原件换过格式时另一种名字下也可能留着旧正文。
+pub(super) fn codex_backup_files(path: &Path) -> Vec<PathBuf> {
+    codex_rollout_copies(path)
+        .iter()
+        .flat_map(|copy| super::edit::session_backup_files("codex", copy))
+        .collect()
+}
+
+/// Codex 一次删除要处理的**全部名字**：两种格式 × (原件, 各自的 `.ccgui-backup`)。
+///
+/// 名字只从 `path` 推导，**不看当下存在与否**：评审实测把 A 的压缩版换回明文后，
+/// 预检时不存在的那一份被漏掉——删除报成功、明文留在盘上，重扫后会话又出现。
+///
+/// 顺序是"先备份、后原件"，原件里再"先压缩、后明文"：备份与压缩副本都是旧快照，
+/// 明文副本才是最新正文。中途失败时丢的只是旧快照（评审实测的反向顺序会让回答
+/// 从 NEW-answer 退回 OLD-answer）。
+fn codex_delete_targets(path: &Path) -> Vec<PathBuf> {
+    let mut targets = codex_backup_files(path);
+    targets.extend(codex_rollout_copies(path).into_iter().rev());
+    targets
+}
+
+/// 删掉一个已核实属于这条会话的文件：先改名认领、再核对、最后删。
+///
+/// `remove_file(path)` 无法证明删掉的正是刚核实过的那一份：预检与删除之间文件可能
+/// 被换掉（评审实测：不同 id 的压缩 B 替掉了 A 的原路径，删 A 把 B 删了）。改名是
+/// 原子的，认领之后我们手上这一份不会再被替换；改名后归属不符就把名字还回去并
+/// **停下报错**——既不删别人的正文，也不把"没删对"报成成功。
+#[cfg(test)]
+fn injected_removal_failure(target: &Path) -> bool {
+    REMOVAL_FAILURES
+        .lock()
+        .as_mut()
+        .is_some_and(|set| set.remove(target))
+}
+
+/// 测试专用：让下面对这些路径的 `remove_file` 失败一次。
+///
+/// "可读但删不掉"在真实系统上很难无损构造（Windows 上能拦住删除的句柄同时也能拦住
+/// 改名），而这条路径（删失败 → 还原原名 → 报错、行保留 → 重试）必须有用例覆盖：
+/// 评审实测的旧顺序就是在这里先丢掉最新正文的。
+#[cfg(test)]
+static REMOVAL_FAILURES: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn fail_next_removal(path: &Path) {
+    REMOVAL_FAILURES
+        .lock()
+        .get_or_insert_with(Default::default)
+        .insert(path.to_path_buf());
+}
+
+fn delete_codex_target(target: &Path, session_id: &str) -> Result<(), String> {
+    match copy_ownership(target, session_id)? {
+        CopyOwnership::Absent => return Ok(()),
+        CopyOwnership::Other => {
+            eprintln!(
+                "[history] keeping codex rollout of another session: {}",
+                target.display()
+            );
+            return Ok(());
+        }
+        CopyOwnership::Ours => {}
+    }
+    let claimed = claim_codex_target(target, session_id)?;
+    #[cfg(test)]
+    if injected_removal_failure(target) {
+        return Err(restore_codex_target(&claimed, target, "删除失败（测试注入）"));
+    }
+    match std::fs::remove_file(&claimed) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(restore_codex_target(&claimed, target, &error.to_string())),
+    }
+}
+
+/// 把文件原子地拿到手再核对归属。成功返回临时的"已认领"名（在同一个目录里）。
+///
+/// 单独拆出来是因为这里的核对必须发生在**改名之后**：改名前那次核对只能回答"这条
+/// 路径当时是谁的"，改了名才拿得到"我把谁拿在手上"。
+fn claim_codex_target(target: &Path, session_id: &str) -> Result<PathBuf, String> {
+    let claimed = target.with_file_name(format!(
+        ".{}.deleting-{}",
+        target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("rollout"),
+        uuid::Uuid::new_v4()
+    ));
+    if let Err(error) = std::fs::rename(target, &claimed) {
+        // 改不了名（句柄占用、只读目录）就当删除失败：行还留着，用户可以重试。
+        return Err(format!("remove {}: {error}", target.display()));
+    }
+    match copy_ownership(&claimed, session_id) {
+        Ok(CopyOwnership::Ours) => Ok(claimed),
+        Ok(CopyOwnership::Other) => Err(restore_codex_target(
+            &claimed,
+            target,
+            "文件已被另一条会话替换",
+        )),
+        // 认领后读不出来：无法证明是已核实的那一份，不能删。
+        Ok(CopyOwnership::Absent) => Err(restore_codex_target(
+            &claimed,
+            target,
+            "文件在删除过程中消失",
+        )),
+        Err(error) => Err(restore_codex_target(&claimed, target, &error)),
+    }
+}
+
+/// 放弃认领：把临时名改回原名，并把原因说清楚（还原失败要一并报出来，不能报
+/// "已保留"却把它留在一个谁也不知道的名字下）。
+fn restore_codex_target(claimed: &Path, target: &Path, detail: &str) -> String {
+    match std::fs::rename(claimed, target) {
+        Ok(()) => format!("remove {}: {detail}（已保留原文件）", target.display()),
+        Err(error) => format!(
+            "remove {}: {detail}；还原 {} 失败: {error}",
+            target.display(),
+            claimed.display()
+        ),
+    }
+}
+
 /// Codex：同一条 rollout 的**所有**副本都要删（明文 + 压缩），连同各自的
 /// `.ccgui-backup`。只删登记的那一份时，另一份会在下一次扫描里把会话“复活”，
 /// 而另一种名字的备份还能把旧正文读出来（评审实测）。
 ///
-/// 两阶段：先把每个文件的归属核实清楚（`session_meta` 的 id），确认无误后才动
-/// 文件。半路失败时不会留下"删了一半、行还在"，更不会误删同名的别的会话——
-/// 明确属于别人的保留，无法确认的停止并报错（评审实测：子代理文件、截断的压缩
-/// 副本都被当成"自己的"删掉了）。
+/// 归属逐个在**删除前**核对（`session_meta` 的 id）：明确属于别人的保留，无法确认
+/// 的停止并报错。
 fn delete_codex_session_disk(path: &Path, session_id: &str) -> Result<(), String> {
-    let mut owned: Vec<PathBuf> = Vec::new();
-    for copy in codex_rollout_copies(path) {
-        match copy_ownership(&copy, session_id)? {
-            CopyOwnership::Absent => {}
-            CopyOwnership::Other => eprintln!(
-                "[history] keeping codex rollout of another session: {}",
-                copy.display()
-            ),
-            CopyOwnership::Ours => owned.push(copy),
-        }
+    for target in codex_delete_targets(path) {
+        delete_codex_target(&target, session_id)?;
     }
-    // 备份名跟着原件走：原件换过格式时，另一种名字下也可能留着旧正文。
-    for copy in codex_rollout_copies(path) {
-        for backup in super::edit::session_backup_files("codex", &copy) {
-            match copy_ownership(&backup, session_id)? {
-                CopyOwnership::Absent | CopyOwnership::Other => {}
-                CopyOwnership::Ours => owned.push(backup),
-            }
+    // 名单处理完之后再核一次：处理某个名字时它还没出现、之后才写出来的副本（评审
+    // 特意点到的"预检时不存在的路径"）会在这一轮被抓到；还在就报错，不报成功。
+    for target in codex_delete_targets(path) {
+        if !matches!(copy_ownership(&target, session_id)?, CopyOwnership::Ours) {
+            continue;
         }
-    }
-    for target in &owned {
-        match std::fs::remove_file(target) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("remove {}: {error}", target.display())),
-        }
-    }
-    // 删完逐个确认：只把 NotFound 当"已删掉"。其它错误（权限、句柄占用）必须上报。
-    for target in &owned {
-        match std::fs::symlink_metadata(target) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("stat {}: {error}", target.display())),
-            Ok(_) => {
-                return Err(format!(
-                    "remove {}: still present after deletion",
-                    target.display()
-                ))
-            }
+        delete_codex_target(&target, session_id)?;
+        if matches!(copy_ownership(&target, session_id)?, CopyOwnership::Ours) {
+            return Err(format!(
+                "remove {}: still present after deletion",
+                target.display()
+            ));
         }
     }
     Ok(())
@@ -2987,7 +3110,7 @@ mod tests {
         let file = scratch.0.join("raced.jsonl");
         write_session(&file, &scratch.0, "before the save");
         let (size, mtime_ms) = super::super::stat_signature(&file).unwrap();
-        let key = (file.clone(), size, mtime_ms, String::new());
+        let key = ("omp".to_string(), "raced".to_string(), file.clone(), size, mtime_ms, String::new());
         let parsed = parse_session_file("omp", &file, &HashSet::new()).unwrap();
         let fold = subagent_fold(&parsed.messages);
         let stale = Arc::new(CachedSession { parsed, fold, footprint: 1 });
@@ -2996,6 +3119,38 @@ mod tests {
         let served = publish_parse(key.clone(), &file, Arc::clone(&stale), false, generation);
         assert!(Arc::ptr_eq(&served, &stale));
         assert!(!PARSED_CACHE.lock().contains_key(&key));
+    }
+
+    /// 同一条路径换回另一条会话的转录本，且刻意保持文件大小与修改时间一致：普通
+    /// 打开必须读到**请求的那条会话**，不能命中上一条会话的解析缓存（评审实测：
+    /// 只按路径 + stat 做键时显示的是 B 的回答，强制刷新才正确）。
+    #[test]
+    fn a_same_stat_copy_from_another_session_does_not_hit_the_cache() {
+        let _gate = PARSED_CACHE_TEST_GATE.write();
+        let scratch = Scratch::new();
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-2026-12-12T00-00-10-aa.jsonl");
+        // 两份转录本逐字等长（包括头部的 id），换回时文件大小不变。
+        write_codex_rollout(&path, "bbb", "question", "B-answer");
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "aaa", &path);
+        register_history_source(&db, "codex", "bbb", &path);
+        let first = load_session_page_blocking(&db, "codex", "bbb", None, None, false).unwrap();
+        assert_eq!(assistant_text(&first), "B-answer");
+
+        let original_stat = super::super::stat_signature(&path);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        write_codex_rollout(&path, "aaa", "question", "A-answer");
+        restore_modified(&path, modified);
+        assert_eq!(super::super::stat_signature(&path), original_stat);
+
+        let second = load_session_page_blocking(&db, "codex", "aaa", None, None, false).unwrap();
+        assert_eq!(
+            assistant_text(&second),
+            "A-answer",
+            "the cache key must include the session identity"
+        );
     }
 
     #[test]
@@ -3013,7 +3168,7 @@ mod tests {
         db.record_accepted_internal_frame_hash(
             "omp", "edited", &super::super::internal_frame_hash(recorded), "/ws",
         ).unwrap();
-        let unrelated = cached_session("omp", &other, &HashSet::new(), "", false).unwrap();
+        let unrelated = cached_session("omp", "unrelated", &other, &HashSet::new(), "", false).unwrap();
         let first = load_session_page_blocking(&db, "omp", "edited", Some(1), None, false).unwrap();
         assert_eq!(assistant_text(&first), format!("before  tail {unrecorded}"));
         let original_stat = super::super::stat_signature(&file);
@@ -3037,10 +3192,10 @@ mod tests {
             &db, "omp", "edited", Some(1), None, false,
         ).unwrap()), format!("after!  tail {unrecorded}"));
         assert!(Arc::ptr_eq(&unrelated, &cached_session(
-            "omp", &other, &HashSet::new(), "", false,
+            "omp", "unrelated", &other, &HashSet::new(), "", false,
         ).unwrap()));
         let cache = PARSED_CACHE.lock();
-        assert_eq!(cache.keys().filter(|key| key.0 == file).count(), 1);
+        assert_eq!(cache.keys().filter(|key| key.2 == file).count(), 1);
         assert_eq!(*PARSED_CACHE_BYTES.lock(), cache.values().map(|value| value.footprint).sum::<usize>());
     }
 
@@ -3123,7 +3278,7 @@ mod tests {
         let other = super::super::opencode_db_session_path(&file, "ses_keep");
         let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
         register_history_source(&db, "opencode", "ses_edit", &edited);
-        let unrelated = cached_session("opencode", &other, &HashSet::new(), "", false).unwrap();
+        let unrelated = cached_session("opencode", "unrelated", &other, &HashSet::new(), "", false).unwrap();
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, false,
         ).unwrap()), "before");
@@ -3137,7 +3292,7 @@ mod tests {
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
         assert!(Arc::ptr_eq(&unrelated, &cached_session(
-            "opencode", &other, &HashSet::new(), "", false,
+            "opencode", "unrelated", &other, &HashSet::new(), "", false,
         ).unwrap()));
         drop(conn);
     }
@@ -4397,7 +4552,7 @@ mod tests {
     #[test]
     fn opening_a_codex_session_follows_the_rollout_format_on_disk() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let compressed = dir.join("rollout-2026-12-12T00-00-00-sid.jsonl.zst");
         write_compressed_codex_rollout(&compressed, "sid", "压缩时的提问", "压缩时的回答");
@@ -4424,7 +4579,7 @@ mod tests {
     #[test]
     fn deleting_a_codex_session_removes_every_rollout_copy() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let compressed = dir.join("rollout-2026-12-12T00-00-00-sid.jsonl.zst");
         let plain = dir.join("rollout-2026-12-12T00-00-00-sid.jsonl");
@@ -4454,7 +4609,7 @@ mod tests {
     #[test]
     fn deleting_a_codex_session_leaves_another_sessions_copy_alone() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let compressed = dir.join("rollout-2026-12-12T00-00-00-sid.jsonl.zst");
         let foreign = dir.join("rollout-2026-12-12T00-00-00-sid.jsonl");
@@ -4474,7 +4629,7 @@ mod tests {
     #[test]
     fn opening_a_codex_session_does_not_prefer_an_empty_copy() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let plain = dir.join("rollout-2026-12-12T00-00-09-mm.jsonl");
         let compressed = dir.join("rollout-2026-12-12T00-00-09-mm.jsonl.zst");
@@ -4504,7 +4659,7 @@ mod tests {
     #[test]
     fn deleting_a_codex_session_keeps_a_same_stem_subagent_rollout() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let compressed = dir.join("rollout-2026-12-12T00-00-00-x.jsonl.zst");
         let child = dir.join("rollout-2026-12-12T00-00-00-x.jsonl");
@@ -4531,7 +4686,7 @@ mod tests {
     #[test]
     fn deleting_a_codex_session_keeps_a_same_stem_copy_with_another_id() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let plain = dir.join("rollout-2026-12-12T00-00-01-y.jsonl");
         let other = dir.join("rollout-2026-12-12T00-00-01-y.jsonl.zst");
@@ -4547,13 +4702,170 @@ mod tests {
         assert!(other.exists(), "another session's copy must be kept");
     }
 
+    /// 评审时序（第 1 组）：核对归属之后、实际删除之前，A 的原路径被**另一条会话**
+    /// 的压缩副本顶替。用生产里同一个切点固定时序——`copy_ownership` 是改名前那次
+    /// 核对，`claim_codex_target` 是认领，两次调用之间插入替换，不靠 sleep。
+    #[test]
+    fn deleting_a_codex_session_stops_when_the_copy_is_replaced_after_preflight() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-2026-12-12T00-00-03-r.jsonl.zst");
+        write_compressed_codex_rollout(&path, "sid", "A 的提问", "A 的回答");
+        // 预检：这一份确实是这条会话的。
+        assert!(matches!(
+            copy_ownership(&path, "sid"),
+            Ok(CopyOwnership::Ours)
+        ));
+
+        // 评审时序：用不同 id 的压缩 B 替换 A 的原路径。
+        std::fs::remove_file(&path).unwrap();
+        write_compressed_codex_rollout(&path, "intruder", "B 的提问", "B 的回答");
+
+        // 实际删除这一步必须发现替换并停下，而不是把 B 删了再报成功。
+        let error = claim_codex_target(&path, "sid").unwrap_err();
+        assert!(error.contains("rollout-2026-12-12T00-00-03-r"), "{error}");
+        assert!(path.exists(), "the replacement must keep its name");
+        assert_eq!(
+            super::super::discovery::codex_rollout_owner(&path)
+                .unwrap()
+                .as_deref(),
+            Some("intruder")
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".deleting-"))
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// 评审时序（第 1 组之二）：预检时只剩压缩副本，删除前 A 又被还原成明文。
+    /// 名字表只能从路径推导，当时不存在的名字也得在表上，否则删除报成功、明文
+    /// 留在盘上，重扫后 A 又出现。
+    #[test]
+    fn deleting_a_codex_session_removes_a_plaintext_copy_restored_after_preflight() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-12T00-00-06-s.jsonl.zst");
+        let plain = dir.join("rollout-2026-12-12T00-00-06-s.jsonl");
+        write_compressed_codex_rollout(&compressed, "sid", "提问", "回答");
+        let targets = codex_delete_targets(&compressed);
+        assert!(
+            targets.contains(&plain),
+            "预检时不存在的那一份也要在名单上: {targets:?}"
+        );
+
+        // 评审时序：A 还原为明文并移除压缩版。
+        std::fs::remove_file(&compressed).unwrap();
+        write_codex_rollout(&plain, "sid", "提问", "回答");
+
+        for target in &targets {
+            delete_codex_target(target, "sid").unwrap();
+        }
+        assert!(!plain.exists(), "the restored plaintext copy must be gone too");
+        assert!(!compressed.exists());
+    }
+
+    /// 同 id 的新明文 + 旧压缩版并存，删除旧压缩版时失败。删除必须报错，而**最新
+    /// 正文不能先丢**（评审实测：旧顺序先删明文，报错后重扫打开回答从 NEW-answer
+    /// 退回 OLD-answer），且重试要能把剩下的清干净。
+    #[test]
+    fn a_failed_codex_delete_keeps_the_newest_copy() {
+        let scratch = Scratch::new();
+        // 重扫会看 codex home：指到临时目录，别去读开发机上真实的 ~/.codex。
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("rollout-2026-12-12T00-00-07-n.jsonl");
+        let compressed = dir.join("rollout-2026-12-12T00-00-07-n.jsonl.zst");
+        write_codex_rollout(&plain, "sid", "问题", "NEW-answer");
+        write_compressed_codex_rollout(&compressed, "sid", "问题", "OLD-answer");
+        fail_next_removal(&compressed);
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+        let error = delete_session_blocking(&db, "codex", "sid").unwrap_err();
+        assert!(error.contains("rollout-2026-12-12T00-00-07-n"), "{error}");
+        assert!(plain.exists(), "the newest copy must survive a failed delete");
+        assert!(compressed.exists(), "the failed copy keeps its name");
+
+        // 重扫后再打开：拿到的仍是新回答。
+        crate::history::scanner::scan_with(&db, || {}).unwrap();
+        let page = load_session_page_blocking(&db, "codex", "sid", None, None, false).unwrap();
+        assert!(
+            page.messages.iter().any(|m| m.text == "NEW-answer"),
+            "messages: {:?}",
+            page.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>()
+        );
+
+        // 重试（注入已用掉）把剩下的清干净，行也一起清掉。
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+        assert!(!plain.exists() && !compressed.exists());
+        let rows: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    /// 压缩原件配旧的明文备份 `.jsonl.ccgui-backup`，删备份时失败：先删备份、后删
+    /// 原件的顺序让失败落在备份上，原件与最新正文都还在。之后把原件拿走模拟旧顺序
+    /// 留下的半成品状态（原件已删、只剩残留备份）：重扫**不能**清掉行——行是"还有
+    /// 残留要清"的唯一线索（评审实测：行被清掉后解锁重试报成功，旧正文仍在备份
+    /// 里）。重试要能把残留一并带走。
+    #[test]
+    fn a_failed_backup_removal_keeps_the_residual_visible_to_a_retry() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-12T00-00-08-b.jsonl.zst");
+        let backup = dir.join("rollout-2026-12-12T00-00-08-b.jsonl.ccgui-backup");
+        write_compressed_codex_rollout(&compressed, "sid", "提问", "回答");
+        write_codex_rollout(&backup, "sid", "旧提问", "OLD-body");
+        fail_next_removal(&backup);
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+        let error = delete_session_blocking(&db, "codex", "sid").unwrap_err();
+        assert!(error.contains("ccgui-backup"), "{error}");
+        assert!(backup.exists(), "the failed copy keeps its name");
+        assert!(compressed.exists(), "the copies go after the backups");
+
+        // 旧顺序下的半成品状态：原件已经删掉，只剩残留备份。
+        std::fs::remove_file(&compressed).unwrap();
+        crate::history::scanner::scan_with(&db, || {}).unwrap();
+        let rows: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "the row is what keeps the residual deletable");
+
+        // 重试（注入已用掉）把残留一起清掉。
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+        assert!(!backup.exists(), "a retry must clean the residual backup");
+    }
+
     /// 副本打不开（这里是同名目录占位：既打不开也删不掉）时，归属无法确认。
     /// 必须报错并**保留数据库行**，不能删了一部分再报成功（报者实测：
     /// `symlink_metadata` 返回 PermissionDenied 时仍返回 Ok 并清掉了行）。
     #[test]
     fn deleting_a_codex_session_fails_when_a_copy_cannot_be_inspected() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let plain = dir.join("rollout-2026-12-12T00-00-02-z.jsonl");
         let blocked = dir.join("rollout-2026-12-12T00-00-02-z.jsonl.zst");
@@ -4585,7 +4897,7 @@ mod tests {
     #[test]
     fn opening_a_codex_session_never_reads_a_copy_of_another_session() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let compressed = dir.join("rollout-2026-12-12T00-00-03-a.jsonl.zst");
         let foreign = dir.join("rollout-2026-12-12T00-00-03-a.jsonl");
@@ -4605,7 +4917,7 @@ mod tests {
     #[test]
     fn opening_a_codex_session_errors_when_no_copy_belongs_to_it() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let foreign = dir.join("rollout-2026-12-12T00-00-04-c.jsonl");
         write_codex_rollout(&foreign, "someone-else", "别人的提问", "B-answer");
@@ -4625,7 +4937,7 @@ mod tests {
     #[test]
     fn deleting_a_codex_session_removes_the_other_format_backup() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let compressed = dir.join("rollout-2026-12-12T00-00-05-d.jsonl.zst");
         let plain = dir.join("rollout-2026-12-12T00-00-05-d.jsonl");

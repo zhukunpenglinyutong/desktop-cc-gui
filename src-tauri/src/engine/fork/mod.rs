@@ -271,7 +271,10 @@ fn fork_source_path(
         // 归属对不上 / 读不出来：拿不到可信的明文源，与"压缩会话"同样处理。
         _ => "CCGUI_FORK_COMPRESSED_SOURCE".to_string(),
     })?;
-    if engine == "codex" && crate::history::zstd_session_file(engine, &path) {
+    // 判据是**实际字节**，不是后缀：评审实测把压缩字节放在 `.jsonl` 名下，归属识别
+    // （按魔数）认得出它，这里的后缀检查却当明文，于是逐字节搬前缀、登记出一个 0 条
+    // 消息的空分支。两者矛盾时在落盘前明确拒绝。
+    if engine == "codex" && !crate::history::codex_rollout_is_plaintext(&path) {
         return Err("CCGUI_FORK_COMPRESSED_SOURCE".into());
     }
     Ok(path)

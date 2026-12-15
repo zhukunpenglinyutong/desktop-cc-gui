@@ -1612,6 +1612,21 @@ pub(crate) fn pi_resume_matches(path: &Path, session_id: &str, root: &Path) -> b
         && dunce::canonicalize(cwd).is_ok_and(|actual| actual == root)
 }
 
+/// 一个 dsh 会话文件**属于哪条会话**：读文件头的 `id`，**不看** `origin`。
+///
+/// 与 `identify_head` 分开的理由同 `codex_rollout_owner`：那个函数回答的是"要不要
+/// 在侧栏列出来"，子代理文件会被它判成"没有身份"。拿它做归属判断，等于把"别人的
+/// 文件"和"这条会话自己的文件"说成一件事。
+pub(super) fn dsh_session_owner(path: &Path) -> Option<String> {
+    peek_head_json_lines(path, true, 8)
+        .iter()
+        .find(|head| head.get("type").and_then(|v| v.as_str()) == Some("session"))
+        .and_then(|head| head.get("id").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 /// Engine file identity from the first JSON line (codex session_meta /
 /// pi-family & dsh session line). Returns (session_id, cwd).
 pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String)> {
@@ -1766,12 +1781,16 @@ pub(super) fn codex_candidates() -> Vec<PathBuf> {
     out
 }
 
-/// 压缩副本在没有明文同名文件时才入历史（Codex 0.174 的读取规则：
-/// `codex-rs/rollout/src/compression.rs`，同一条 rollout 两份都在时以明文为准）。
+/// 压缩副本只有在**同一条 rollout 的明文副本**可用时才让位（Codex 0.174 的读取
+/// 规则：`codex-rs/rollout/src/compression.rs`，同一条 rollout 两份都在时以明文为准）。
 ///
 /// 两份都收会让**同一段对话**在列表里翻新旧内容：压缩副本是压缩功能留下的旧
 /// 快照，只新增别的会话触发重扫时，这条会话的标题/首句会在「旧 → 新 → 旧」之间
 /// 来回跳（issue #1611 的后续报告）。
+///
+/// "同名"不等于"同一条"：评审实测在压缩 A 旁放同名**空**明文（从空库连扫两次仍是
+/// 0 条），以及同名但属于 B 的明文（A 直接丢了）。所以只在两边都能读出身份、且
+/// id 相同时才让位；其余情况压缩副本仍是这条会话唯一的来源。
 fn codex_compressed_shadowed_by_plain(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -1779,7 +1798,14 @@ fn codex_compressed_shadowed_by_plain(path: &Path) -> bool {
     let Some(stem) = name.strip_suffix(".jsonl.zst") else {
         return false;
     };
-    path.with_file_name(format!("{stem}.jsonl")).exists()
+    let plain = path.with_file_name(format!("{stem}.jsonl"));
+    if !plain.exists() {
+        return false;
+    }
+    match (codex_rollout_owner(path), codex_rollout_owner(&plain)) {
+        (Ok(Some(packed)), Ok(Some(plaintext))) => packed == plaintext,
+        _ => false,
+    }
 }
 
 pub(super) fn pi_family_candidates(home_dir_name: &str) -> Vec<PathBuf> {
@@ -2893,8 +2919,18 @@ mod tests {
             .join("12")
             .join("12");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("rollout-2026-12-12T00-00-00-both.jsonl"), "").unwrap();
-        std::fs::write(dir.join("rollout-2026-12-12T00-00-00-both.jsonl.zst"), "").unwrap();
+        // 两份副本带同一条会话的身份（`session_meta.payload.id`）：让位的判据是
+        // "可用且 ID 一致"，不是同名——空文件/别人的文件都不构成本条会话的明文。
+        let body = |id: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/ws"}})
+            )
+        };
+        std::fs::write(dir.join("rollout-2026-12-12T00-00-00-both.jsonl"), body("both")).unwrap();
+        let packed = dir.join("rollout-2026-12-12T00-00-00-both.jsonl.zst");
+        std::fs::write(&packed, zstd::stream::encode_all(body("both").as_bytes(), 0).unwrap())
+            .unwrap();
         std::fs::write(dir.join("rollout-2026-12-12T00-00-01-onlyzst.jsonl.zst"), "").unwrap();
 
         let _guard = HomeGuard::set(&home);

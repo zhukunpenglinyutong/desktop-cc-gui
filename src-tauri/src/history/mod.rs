@@ -168,11 +168,39 @@ pub(crate) fn zstd_session_file(engine: &str, path: &Path) -> bool {
     if engine == "dsh" {
         return true;
     }
-    engine == "codex"
-        && path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".jsonl.zst"))
+    engine == "codex" && codex_compressed_name(path)
+}
+
+fn codex_compressed_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".jsonl.zst"))
+}
+
+/// zstd 帧魔数。压缩字节可能落在 `.jsonl` 名下（评审实测：把压缩字节放在明文
+/// 名字里，归属识别按魔数认得出它，分叉检查按后缀却当明文，于是把压缩字节搬到
+/// 分支里、登记出一个 0 条消息的分支）。
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+/// codex rollout 能不能按**明文**处理：后缀与实际字节必须指向同一件事。
+///
+/// 分叉是逐字节搬明文前缀的，两边不一致时就无法保证分支里是能解析的转录本——
+/// 宁可在落盘前拒掉（`CCGUI_FORK_COMPRESSED_SOURCE`），也不交付一个空分支。
+pub(crate) fn codex_rollout_is_plaintext(path: &Path) -> bool {
+    if codex_compressed_name(path) {
+        return false;
+    }
+    !starts_with_zstd_magic(path)
+}
+
+fn starts_with_zstd_magic(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut magic = [0u8; 4];
+    match std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic)) {
+        Ok(()) => magic == ZSTD_MAGIC,
+        // 打不开/太短：交给后续解析报真实错误，不在这里冒充"压缩"。
+        Err(_) => false,
+    }
 }
 
 /// &str entry point: skips the `Value::String` wrapper allocation the

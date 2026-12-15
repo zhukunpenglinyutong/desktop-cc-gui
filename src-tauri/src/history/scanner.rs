@@ -1,7 +1,8 @@
 use super::discovery::{
-    codebuddy_transcripts, codex_candidates, discover_agy, discover_claude, discover_codebuddy_in,
-    discover_grok, discover_kimi, discover_minimax, discover_opencode, discover_qoder,
-    dsh_candidates, identify_head, is_codex_subagent_file, is_dsh_subagent_file,
+    codebuddy_transcripts, codex_candidates, codex_rollout_owner, discover_agy, discover_claude,
+    discover_codebuddy_in, discover_grok, discover_kimi, discover_minimax, discover_opencode,
+    discover_qoder, dsh_candidates, dsh_session_owner, identify_head, is_codex_subagent_file,
+    is_dsh_subagent_file,
     qoder_transcript_conflicts_with_workspace,
     opencode_db_updated_times, opencode_db_visible_sessions, opencode_tree_file_superseded,
     opencode_tree_root, path_is_under, pi_family_candidates,
@@ -449,16 +450,29 @@ fn prepare_candidate(
 
 /// Drop Codex / DSH subagent sessions that were indexed as top-level chats.
 /// Returns true when any row was removed.
+///
+/// 判据是"这条**会话**的文件是不是子代理转录本"，不是"这个**路径**现在是不是"：
+/// 评审实测给明文 A 改名、置顶后，把同一路径换成不同 id 的子会话，重扫按路径判
+/// 就把 A 整行删了——再扫回来时自定义标题与置顶都丢了。归属不符（别人的文件占了
+/// 老路径）时留着行，A 的内容还在另一份副本里。
 fn prune_hidden_subagent_sessions(db: &crate::db::Db) -> Result<bool, String> {
-    let a = prune_engine_subagent_sessions(db, "codex", is_codex_subagent_file)?;
-    let b = prune_engine_subagent_sessions(db, "dsh", is_dsh_subagent_file)?;
+    let a = prune_engine_subagent_sessions(db, "codex", |path, session_id| {
+        is_codex_subagent_file(path)
+            && matches!(
+                codex_rollout_owner(path),
+                Ok(Some(owner)) if owner == session_id
+            )
+    })?;
+    let b = prune_engine_subagent_sessions(db, "dsh", |path, session_id| {
+        is_dsh_subagent_file(path) && dsh_session_owner(path).as_deref() == Some(session_id)
+    })?;
     Ok(a || b)
 }
 
 fn prune_engine_subagent_sessions(
     db: &crate::db::Db,
     engine: &str,
-    is_subagent: fn(&Path) -> bool,
+    is_subagent: impl Fn(&Path, &str) -> bool,
 ) -> Result<bool, String> {
     let paths: Vec<(String, String)> = {
         let conn = db.0.lock();
@@ -481,7 +495,7 @@ fn prune_engine_subagent_sessions(
     };
     let dead: Vec<String> = paths
         .into_iter()
-        .filter(|(_, path)| is_subagent(Path::new(path)))
+        .filter(|(id, path)| is_subagent(Path::new(path), id))
         .map(|(id, _)| id)
         .collect();
     if dead.is_empty() {
@@ -659,16 +673,22 @@ fn codex_copy_still_present(engine: &str, session_id: &str, path: &Path) -> bool
     if engine != "codex" {
         return false;
     }
+    let ours = |candidate: &Path| {
+        std::fs::symlink_metadata(candidate).is_ok()
+            && !matches!(
+                super::discovery::codex_rollout_owner(candidate),
+                Ok(Some(owner)) if owner != session_id
+            )
+    };
     super::reader::codex_rollout_copies(path)
         .into_iter()
-        .any(|copy| {
-            copy != path
-                && std::fs::symlink_metadata(&copy).is_ok()
-                && !matches!(
-                    super::discovery::codex_rollout_owner(&copy),
-                    Ok(Some(owner)) if owner != session_id
-                )
-        })
+        .any(|copy| copy != path && ours(&copy))
+        // 半路失败时原件可能已经删掉、只剩某个 `.ccgui-backup`。它同样属于这条会话，
+        // 而且只有数据库行还记着路径才删得掉：评审实测行被清掉后，解锁重试报成功、
+        // 旧正文仍在备份里。留着行就是留下清理残留所需的信息。
+        || super::reader::codex_backup_files(path)
+            .into_iter()
+            .any(|backup| ours(&backup))
 }
 
 /// A detached volume answers NotFound too: Rust maps Windows
@@ -2061,6 +2081,144 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// 压缩 A 旁放着**同名空明文**：空文件没有身份，不能让压缩副本让位（评审实测：
+    /// 从空库连扫两次仍是 0 条）。同名明文属于 B 时两条会话都要在，A 不能丢。
+    #[test]
+    fn scan_keeps_a_compressed_rollout_next_to_a_same_stem_plaintext_of_another_session()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-shadow-mix-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let lines = |id: &str, text: &str| {
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}}),
+                serde_json::json!({"type":"response_item","payload":{
+                    "type":"message","role":"user",
+                    "content":[{"type":"input_text","text":text}]}})
+            )
+        };
+        let stem = "rollout-2026-12-12T00-00-11-mix";
+        let plain = rollout_dir.join(format!("{stem}.jsonl"));
+        write_zstd_jsonl(
+            &rollout_dir.join(format!("{stem}.jsonl.zst")),
+            &[&lines("packed", "压缩 A 的提问")],
+        );
+        std::fs::write(&plain, "").map_err(|e| e.to_string())?;
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+
+        // 从空库走完整扫描，连扫两次都要有这一条。
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "packed"), 1);
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "packed"), 1);
+
+        // 同名明文换成属于 B 的正文：A 与 B 各一条。
+        std::fs::write(&plain, lines("plain", "明文 B 的提问")).map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "packed"), 1, "A must not be lost");
+        assert_eq!(session_count(&db, "codex", "plain"), 1);
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 给 A 改名、置顶之后，把它的明文路径换成**不同 id 的子会话**：重扫不能因为
+    /// 那个**路径**现在是子代理转录本就把 A 整行删掉（评审实测：行被删后 A 从压缩
+    /// 副本扫回来，自定义标题和置顶都丢了）。归属不符时留着行。
+    #[test]
+    fn scan_keeps_a_renamed_codex_session_when_its_path_is_taken_by_a_subagent()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-swap-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let stem = "rollout-2026-12-12T00-00-12-swap";
+        let plain = rollout_dir.join(format!("{stem}.jsonl"));
+        write_zstd_jsonl(
+            &rollout_dir.join(format!("{stem}.jsonl.zst")),
+            &[&format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":"main","cwd":cwd}}),
+                serde_json::json!({"type":"response_item","payload":{
+                    "type":"message","role":"user",
+                    "content":[{"type":"input_text","text":"主会话的提问"}]}})
+            )],
+        );
+        // 同一个名字下换成了另一条会话的子代理转录本。
+        std::fs::write(
+            &plain,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{
+                    "id":"child","cwd":cwd,
+                    "source":{"subagent":{"thread_spawn":{
+                        "parent_thread_id":"main","depth":1}}}}})
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine,session_id,workspace_path,file_path,
+                     file_size,file_mtime_ms,title,pinned,custom_title)
+                 VALUES('codex','main',?1,?2,0,0,'主会话的提问',1,'我的标题')",
+                rusqlite::params![workspace.to_string_lossy(), plain.to_string_lossy()],
+            )
+            .map_err(|e| e.to_string())?;
+
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "main"), 1, "the row must survive");
+        let (title, pinned): (Option<String>, i64) = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT custom_title, pinned FROM sessions
+                 WHERE engine='codex' AND session_id='main'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(title.as_deref(), Some("我的标题"));
+        assert_eq!(pinned, 1);
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
     /// 同名明文与旧压缩副本并存时，重扫不得让同一条会话的标题在两者之间来回跳：
     /// 旧压缩副本是压缩功能留下的快照，收它会让首句变成「旧 → 新 → 旧」。
     #[test]
@@ -2768,6 +2926,60 @@ pub(super) mod tests {
         // Deleting again (already gone) is harmless.
         scan_with(&db, || {})?;
         assert_eq!(session_count(&db, "codex", "keep"), 1);
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 删除到一半停下的形状：原件已经被删掉，只剩明文时代留下的 `.ccgui-backup`。
+    /// 重扫**不能**清掉行——行是"还有残留要清"的唯一线索（评审实测：行被清掉
+    /// 后解锁重试报成功，旧正文仍能从那份备份里读出来）。备份属于别的会话时
+    /// 不算残留，行照常清掉。
+    #[test]
+    fn scan_keeps_a_codex_row_whose_only_remnant_is_its_backup() -> Result<(), String> {
+        let home = scratch_dir(&format!("codex-residual-{}", uuid::Uuid::new_v4()));
+        let _guard = HomeGuard::set(&home);
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let dir = home.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let copy = dir.join("rollout-2026-12-12T00-00-00-r.jsonl.zst");
+        let backup = dir.join("rollout-2026-12-12T00-00-00-r.jsonl.ccgui-backup");
+        let head = |id: &str| {
+            serde_json::json!({"type":"session_meta","payload":{
+                "id":id,"cwd":workspace.to_string_lossy()}})
+            .to_string()
+        };
+        std::fs::write(&backup, format!("{}\n", head("r"))).map_err(|e| e.to_string())?;
+
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine,session_id,workspace_path,file_path,
+                     file_size,file_mtime_ms,title)
+                 VALUES('codex','r',?1,?2,0,0,'自定义标题')",
+                rusqlite::params![workspace.to_string_lossy(), copy.to_string_lossy()],
+            )
+            .map_err(|e| e.to_string())?;
+
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "r"), 1);
+        let title: String = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT title FROM sessions WHERE engine='codex' AND session_id='r'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(title, "自定义标题", "the row keeps its custom title");
+
+        // 同名的备份属于**另一条**会话：不是这条会话的残留，行照常清掉。
+        std::fs::write(&backup, format!("{}\n", head("other"))).map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "r"), 0);
+
         drop(db);
         std::fs::remove_dir_all(&home).ok();
         Ok(())
