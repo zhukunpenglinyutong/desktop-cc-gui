@@ -920,8 +920,10 @@ pub(crate) fn handle_session_update(
             error,
             failed,
         } => {
-            let name = tool_name
-                .or_else(|| view.tool_names.get(&tool_id).cloned())
+            let name = view
+                .tool_names
+                .remove(&tool_id)
+                .or(tool_name)
                 .unwrap_or_else(|| "tool".to_string());
             let result = crate::engine::qoder_session::tool_completed_result(output, error, failed);
             core.dispatch_event(

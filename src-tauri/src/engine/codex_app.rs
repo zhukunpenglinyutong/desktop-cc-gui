@@ -61,10 +61,9 @@ use super::qoder_session::{
 };
 use super::plan_review::{self, PlanDecision, PlanReview, PlanReviewKind};
 use super::{
-    assistant_message, read_line_capped, spawn_stderr_capture, tool_call_message,
-    tool_call_message_with_id, tool_result_patch, tool_result_patch_with_id, BuiltCommand,
-    ChildEntry, Engine, EngineEvent, LineRead, SendRequest, TurnCore, TurnState, VirtualRunGuard,
-    MAX_LINE_BYTES,
+    assistant_message, read_line_capped, spawn_stderr_capture, tool_call_message_with_id,
+    tool_result_patch_with_id, BuiltCommand, ChildEntry, Engine, EngineEvent, LineRead,
+    SendRequest, TurnCore, TurnState, VirtualRunGuard, MAX_LINE_BYTES,
 };
 
 /// Terminal marker for a kill-interrupted turn. The driver swallows it (the
@@ -124,6 +123,9 @@ struct TurnView {
     /// Agent thread ids that already have a sub-agent row this turn, so a
     /// later status report patches that row instead of opening another.
     sub_agents: HashSet<String>,
+    /// One Codex fileChange item opens a row per path. Keep only paths,
+    /// in start order, until the item settles (even on an empty failure).
+    file_changes: HashMap<String, Vec<String>>,
     /// Last `thread/tokenUsage/updated` payload, folded into this turn's Done:
     /// the terminal notification itself carries no usage.
     last_usage: Option<Value>,
@@ -688,44 +690,24 @@ fn handle_item(
             let command = item.get("command").and_then(Value::as_str).unwrap_or("");
             let name = row_name(command);
             if completed {
+                let result = settled_command_result(item);
                 core.dispatch_event(
                     state,
-                    tool_result_patch(
-                        name,
-                        Some(&settled_command_result(
-                            item,
-                            pick(item, &["aggregatedOutput", "exitCode"]),
-                        )),
-                    ),
+                    tool_result_patch_with_id(name, Some(&result), item_id),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["command", "cwd"]))),
+                    tool_call_message_with_id(
+                        name,
+                        Some(&pick(item, &["command", "cwd"])),
+                        item_id,
+                    ),
                 );
             }
         }
         "fileChange" => {
-            if completed {
-                // The per-file rows were opened on start; the completion only
-                // carries the item's own status.
-                core.dispatch_event(
-                    state,
-                    tool_result_patch("apply_patch", Some(&settled(&["status"]))),
-                );
-            } else if let Some(changes) = item.get("changes").and_then(Value::as_array) {
-                // One row per file: the UI resolves `path` out of the args for
-                // its file chip, and the diff gets an expandable panel.
-                for change in changes {
-                    core.dispatch_event(
-                        state,
-                        tool_call_message(
-                            "apply_patch",
-                            Some(&pick(change, &["path", "kind", "diff"])),
-                        ),
-                    );
-                }
-            }
+            handle_file_change(core, state, view, item, completed);
         }
         "mcpToolCall" => {
             let name = item
@@ -736,12 +718,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&settled(&["result", "error", "status"]))),
+                    tool_result_patch_with_id(
+                        name,
+                        Some(&settled(&["result", "error", "status"])),
+                        item_id,
+                    ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["server", "tool", "arguments"]))),
+                    tool_call_message_with_id(
+                        name,
+                        Some(&pick(item, &["server", "tool", "arguments"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -754,12 +744,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&settled(&["success", "contentItems"]))),
+                    tool_result_patch_with_id(
+                        name,
+                        Some(&settled(&["success", "contentItems"])),
+                        item_id,
+                    ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["namespace", "tool", "arguments"]))),
+                    tool_call_message_with_id(
+                        name,
+                        Some(&pick(item, &["namespace", "tool", "arguments"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -767,12 +765,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch("web_search", Some(&pick(item, &["results"]))),
+                    tool_result_patch_with_id(
+                        "web_search",
+                        Some(&pick(item, &["results"])),
+                        item_id,
+                    ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message("web_search", Some(&pick(item, &["query", "action"]))),
+                    tool_call_message_with_id(
+                        "web_search",
+                        Some(&pick(item, &["query", "action"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -780,15 +786,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(
+                    tool_result_patch_with_id(
                         "image_generation",
                         Some(&settled(&["status", "savedPath", "failure"])),
+                        item_id,
                     ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message("image_generation", Some(&pick(item, &["revisedPrompt"]))),
+                    tool_call_message_with_id(
+                        "image_generation",
+                        Some(&pick(item, &["revisedPrompt"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -1301,9 +1312,85 @@ fn usage_payload(usage: &Value, context_window: Option<&Value>) -> Option<Value>
     Some(Value::Object(out))
 }
 
-/// Tool rows are keyed by name — a result patch updates the newest row with the
-/// same name — so both halves of one execution must derive it identically. The
-/// command string is the only stable handle the protocol gives a command.
+/// An item id identifies a batch, not an individual file. Pair the starts
+/// and receipts by that id plus the original index, never by completion order.
+fn handle_file_change(
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut TurnView,
+    item: &Value,
+    completed: bool,
+) {
+    let Some(id) = item["id"].as_str().filter(|id| !id.trim().is_empty()) else {
+        return;
+    };
+    let row_id = |index: usize| format!("codex:file:{id}:{index}");
+    if completed {
+        let Some(paths) = view.file_changes.remove(id) else {
+            return;
+        };
+        let result = settled_item_result(item, pick(item, &["status"]));
+        // The final list may be reordered or omit a proposed path. Older
+        // status-only receipts apply to all the rows opened by this item.
+        let final_changes = item["changes"].as_array().map(|changes| {
+            changes
+                .iter()
+                .filter_map(|change| Some((change["path"].as_str()?, change)))
+                .collect::<HashMap<_, _>>()
+        });
+        for (index, path) in paths.into_iter().enumerate() {
+            let mut receipt = result.clone();
+            let change = final_changes
+                .as_ref()
+                .and_then(|files| files.get(path.as_str()));
+            if item["status"] == "completed"
+                && receipt["isError"] != true
+                && (final_changes.is_none() || change.is_some())
+            {
+                receipt["details"] = match change {
+                    Some(file) => pick(file, &["path", "diff"]),
+                    None => json!({ "path": path }),
+                };
+            } else {
+                // Don't let a missing path fall back to the proposed edit.
+                receipt["isError"] = json!(true);
+            }
+            core.dispatch_event(
+                state,
+                tool_result_patch_with_id("apply_patch", Some(&receipt), Some(&row_id(index))),
+            );
+        }
+        return;
+    }
+    let Some(changes) = item["changes"].as_array() else {
+        return;
+    };
+    if view.file_changes.contains_key(id) {
+        return;
+    }
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for change in changes {
+        let Some(path) = change["path"].as_str().filter(|p| !p.trim().is_empty()) else {
+            continue;
+        };
+        if !seen.insert(path) {
+            continue;
+        }
+        core.dispatch_event(
+            state,
+            tool_call_message_with_id(
+                "apply_patch",
+                Some(&pick(change, &["path", "kind", "diff"])),
+                Some(&row_id(paths.len())),
+            ),
+        );
+        paths.push(path.to_owned());
+    }
+    view.file_changes.insert(id.to_owned(), paths);
+}
+
+/// Keep the command label bounded. Pairing uses the item's original id.
 fn row_name(command: &str) -> String {
     let name = command.trim();
     if name.is_empty() {
@@ -1369,25 +1456,36 @@ fn settled_item_result(item: &Value, picked: Value) -> Value {
     }
 }
 
-/// `commandExecution` 完成态结果：保留启动失败（无退出码）、退出码非 1
+/// `commandExecution` 完成态结果：保留启动失败（无退出码）、大于 1 或负的退出码
 /// （如 `rg` 语法错误退出码 2）、被拒（`declined`）、信号终止与显式错误的
 /// `isError: true`；对 `status: "failed"` 且 `exitCode: 1`（无信号/错误）不抢加
 /// `isError: true`，让前端泳道按命令语义区分单条 `rg` 无匹配与普通命令失败。
-fn settled_command_result(item: &Value, picked: Value) -> Value {
+fn settled_command_result(item: &Value) -> Value {
+    let mut picked = pick(item, &["aggregatedOutput", "signal", "exitSignal"]);
     let status = item.get("status").and_then(Value::as_str);
     let exit_code = item
         .get("exitCode")
-        .or_else(|| item.get("exit_code"))
-        .and_then(Value::as_i64);
+        .and_then(Value::as_i64)
+        .or_else(|| item.get("exit_code").and_then(Value::as_i64));
+    if let Some(code) = exit_code {
+        picked["exitCode"] = json!(code);
+    }
     let signaled = item.get("killed").and_then(Value::as_bool) == Some(true)
         || has_signal_value(item.get("signal"))
         || has_signal_value(item.get("exitSignal"))
         || has_signal_value(item.get("signal_code"));
+    if is_failure_payload(item.get("error")) {
+        picked["error"] = item["error"].clone();
+    }
     let definite_failure = status == Some("declined")
         || signaled
-        || is_failure_payload(item.get("error"))
+        || picked.get("error").is_some()
+        || matches!(exit_code, Some(code) if code != 0 && code != 1)
         || (status == Some("failed") && exit_code != Some(1));
     if definite_failure {
+        if let Some(status) = status {
+            picked["status"] = json!(status);
+        }
         mark_result_error(picked)
     } else {
         picked
@@ -4235,6 +4333,78 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         std::fs::read_to_string(path).unwrap_or_default()
     }
 
+    #[tokio::test]
+    async fn file_changes_settle_each_file_once_even_when_batches_overlap() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for (id, status, paths) in [
+            ("a", "inProgress", vec!["a.md", "shared.md"]),
+            ("b", "inProgress", vec!["shared.md", "b.md", "omitted.md"]),
+            ("b", "completed", vec!["b.md", "shared.md"]),
+            ("a", "failed", vec![]),
+            ("a", "failed", vec![]),
+        ] {
+            let changes: Vec<_> = paths
+                .iter()
+                .map(|p| json!({ "path": p, "diff": "+x" }))
+                .collect();
+            handle_item(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({
+                    "type": "fileChange", "id": id, "changes": changes, "status": status,
+                }),
+                status != "inProgress",
+                None,
+            );
+        }
+        let rows = tool_rows(&core, &emitter);
+        assert_eq!(rows.len(), 10);
+        let (starts, receipts) = rows.split_at(5);
+        let calls: HashSet<_> = starts.iter().map(|r| r.0.as_str().unwrap()).collect();
+        assert_eq!(calls.len(), starts.len());
+        for (id, args, _) in starts {
+            let result = &receipts.iter().find(|row| &row.0 == id).unwrap().2;
+            if id == &starts[0].0 || id == &starts[1].0 || args["path"] == "omitted.md" {
+                assert!(result.get("details").is_none());
+                assert_eq!(result["isError"], true);
+            } else {
+                assert_eq!(result["status"], "completed");
+                assert_eq!(result["details"]["path"], args["path"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_commands_keep_distinct_ids_and_exit_codes() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for (id, code) in [("a", None), ("b", None), ("b", Some(1)), ("a", Some(2))] {
+            handle_item(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({
+                    "type": "commandExecution", "command": "rg missing", "id": id,
+                    "status": if code.is_some() { "completed" } else { "inProgress" }, "exitCode": code,
+                }),
+                code.is_some(),
+                None,
+            );
+        }
+        let rows = tool_rows(&core, &emitter);
+        assert_eq!(
+            rows.iter().map(|r| &r.0).collect::<Vec<_>>(),
+            ["a", "b", "b", "a"]
+        );
+        assert!(rows[2].2.get("isError").is_none());
+        assert_eq!(rows[2].2["exitCode"], 1);
+        assert_eq!(rows[3].2["isError"], true);
+    }
+
     #[test]
     fn settled_item_result_marks_failed_items() {
         // fileChange：failed / declined 标失败，completed 保持原样
@@ -4311,10 +4481,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             "aggregatedOutput": "",
         });
         assert_eq!(
-            settled_command_result(
-                &rg_no_match,
-                pick(&rg_no_match, &["aggregatedOutput", "exitCode"]),
-            ),
+            settled_command_result(&rg_no_match),
             json!({ "aggregatedOutput": "", "exitCode": 1 })
         );
 
@@ -4326,8 +4493,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             "aggregatedOutput": "invalid flag",
         });
         assert_eq!(
-            settled_command_result(&exit_2, pick(&exit_2, &["aggregatedOutput", "exitCode"])),
-            json!({ "aggregatedOutput": "invalid flag", "exitCode": 2, "isError": true })
+            settled_command_result(&exit_2),
+            json!({ "aggregatedOutput": "invalid flag", "exitCode": 2, "status": "failed", "isError": true })
         );
 
         // 启动失败（status=failed 但无 exitCode）属于明确失败
@@ -4338,11 +4505,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             "aggregatedOutput": "",
         });
         assert_eq!(
-            settled_command_result(
-                &launch_fail,
-                pick(&launch_fail, &["aggregatedOutput", "exitCode"]),
-            ),
-            json!({ "aggregatedOutput": "", "isError": true })
+            settled_command_result(&launch_fail),
+            json!({ "aggregatedOutput": "", "status": "failed", "isError": true })
         );
 
         // 信号终止 / declined / 显式非空 error 即使 exitCode=1 也是明确失败
@@ -4353,8 +4517,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             json!({ "status": "failed", "exitCode": 1, "error": "spawn failed" }),
             json!({ "status": "declined", "exitCode": null }),
         ] {
-            let settled =
-                settled_command_result(&failing, pick(&failing, &["aggregatedOutput", "exitCode"]));
+            let settled = settled_command_result(&failing);
             assert_eq!(
                 settled["isError"],
                 json!(true),
@@ -4368,7 +4531,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0, "error": false }),
             json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0, "error": "" }),
         ] {
-            let settled = settled_command_result(&ok, pick(&ok, &["aggregatedOutput", "exitCode"]));
+            let settled = settled_command_result(&ok);
             assert!(
                 settled.get("isError").is_none(),
                 "unexpected error for {ok}"

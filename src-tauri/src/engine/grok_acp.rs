@@ -354,8 +354,11 @@ fn handle_session_update(
             tool_name,
             input,
         } => {
-            view.tool_names.insert(tool_id, tool_name.clone());
-            core.dispatch_event(state, super::tool_call_message(tool_name, input.as_ref()));
+            view.tool_names.insert(tool_id.clone(), tool_name.clone());
+            core.dispatch_event(
+                state,
+                super::tool_call_message_with_id(tool_name, input.as_ref(), Some(&tool_id)),
+            );
         }
         QoderSessionUpdate::ToolCompleted {
             tool_id,
@@ -364,11 +367,16 @@ fn handle_session_update(
             error,
             failed,
         } => {
-            let name = tool_name
-                .or_else(|| view.tool_names.get(&tool_id).cloned())
+            let name = view
+                .tool_names
+                .remove(&tool_id)
+                .or(tool_name)
                 .unwrap_or_else(|| "tool".to_string());
             let result = super::qoder_session::tool_completed_result(output, error, failed);
-            core.dispatch_event(state, super::tool_result_patch(name, Some(&result)));
+            core.dispatch_event(
+                state,
+                super::tool_result_patch_with_id(name, Some(&result), Some(&tool_id)),
+            );
         }
         QoderSessionUpdate::Ignore => {}
     }
@@ -868,6 +876,18 @@ mod tests {
         let mut state = TurnState::new(None);
         let mut view = TurnView::default();
 
+        // Start all three edits before any of the same-name receipts arrives.
+        for id in ["call-1", "call-ok", "call-2"] {
+            handle_session_update(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({
+                    "update": { "sessionUpdate": "tool_call", "toolCallId": id,
+                        "name": "edit", "status": "pending", "rawInput": { "path": id } }
+                }),
+            );
+        }
         // 1. failed 带 rawOutput（含 details.isError）。
         handle_session_update(
             &core,
@@ -921,19 +941,35 @@ mod tests {
         );
         core.sink.flush();
 
-        let results: Vec<Value> = emitter
+        let events: Vec<Value> = emitter
             .0
             .lock()
             .unwrap()
             .iter()
             .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).expect("event json"))
-            .filter(|event| event["kind"] == "message" && event["data"].get("result").is_some())
-            .map(|event| event["data"]["result"].clone())
+            .filter(|event| event["kind"] == "message")
+            .map(|event| event["data"].clone())
             .collect();
-        assert_eq!(results.len(), 3, "expected 3 tool result events: {results:?}");
+        let ids: Vec<_> = events
+            .iter()
+            .map(|event| event["toolCallId"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["call-1", "call-ok", "call-2", "call-1", "call-2", "call-ok"].map(Some)
+        );
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|event| event.get("result"))
+            .collect();
+        assert_eq!(
+            results.len(),
+            3,
+            "expected 3 tool result events: {results:?}"
+        );
         assert_eq!(results[0]["isError"], json!(true));
         assert_eq!(results[0]["details"]["isError"], json!(true));
-        assert_eq!(results[1], json!({ "isError": true }));
+        assert_eq!(results[1], &json!({ "isError": true }));
         assert!(results[2].get("isError").is_none());
         assert_eq!(results[2]["details"]["path"], json!("ok.md"));
     }

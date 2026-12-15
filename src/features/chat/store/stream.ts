@@ -426,6 +426,7 @@ export interface ToolMessageInput {
   args?: unknown;
   patch?: boolean;
   result?: unknown;
+  partialResult?: boolean;
   /** The engine's id for the call. A result patch pairs to its call on this
    *  rather than on the tool name, which collides across parallel calls of
    *  the same tool (four `TaskCreate` in one batch all share a name). */
@@ -503,7 +504,7 @@ export function appendToolMessages<T extends BySessionSlice>(
       if (messages === prev.messages) messages = messages.slice();
     };
     for (const tool of tools) {
-      const { text, path, todos, args, patch, result, toolCallId } = tool;
+      const { text, path, todos, args, patch, result, partialResult, toolCallId } = tool;
       if (!patch) {
         const message: Message = {
           role: "tool",
@@ -522,7 +523,15 @@ export function appendToolMessages<T extends BySessionSlice>(
         continue;
       }
       let target = -1;
-      if (toolCallId) target = callRows.get(toolCallId) ?? -1;
+      if (toolCallId) {
+        target = callRows.get(toolCallId) ?? -1;
+        // An explicit but unknown id is not permission to patch a same-name
+        // call. This can be a late receipt for a row outside loaded history.
+        if (target < 0) continue;
+      }
+      // Command output can only update its original call, even if that row
+      // is missing from the loaded history.
+      if (target < 0 && partialResult) continue;
       if (target < 0 && result !== undefined) {
         const cached = resultTargets.get(text);
         target = cached?.index ?? -1;
@@ -546,6 +555,11 @@ export function appendToolMessages<T extends BySessionSlice>(
       if (target < 0) continue;
       for (const index of indicesBySeq.get(messages[target].seq)!) {
         const message = messages[index];
+        // Legacy histories with duplicate sequence numbers share argument
+        // patches and plain text that fills an empty row. Never copy a
+        // structured receipt across ids or overwrite another call's result.
+        if (toolCallId && message.toolCallId !== toolCallId && result !== undefined &&
+            (partialResult || typeof result !== "string" || message.result !== undefined)) continue;
         const patchFields = result !== undefined
           ? { result, ...(todos ? { todos } : {}) }
           : {

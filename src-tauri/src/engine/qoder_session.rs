@@ -482,9 +482,15 @@ pub(crate) fn tool_completed_result(
     match output {
         Some(Value::Object(mut fields)) => {
             fields.insert("isError".to_string(), Value::Bool(true));
+            if let Some(text) = error {
+                // ACP can put the diagnostic in a separate content block.
+                if extract_content_text(fields.get("content")).trim() != text {
+                    fields.entry("text").or_insert(Value::String(text));
+                }
+            }
             Value::Object(fields)
         }
-        Some(Value::Null) | None => match error {
+        None => match error {
             Some(text) => json!({ "text": text, "isError": true }),
             None => json!({ "isError": true }),
         },
@@ -1456,8 +1462,10 @@ fn handle_session_update(
             error,
             failed,
         } => {
-            let name = tool_name
-                .or_else(|| view.tool_names.get(&tool_id).cloned())
+            let name = view
+                .tool_names
+                .remove(&tool_id)
+                .or(tool_name)
                 .unwrap_or_else(|| "tool".to_string());
             let result = tool_completed_result(output, error, failed);
             core.dispatch_event(
@@ -2330,11 +2338,19 @@ mod tests {
         // 2. output 为 null 且失败（有/无错误文本）→ 包裹为对象并保留错误文本
         assert_eq!(
             tool_completed_result(Some(Value::Null), None, true),
-            json!({ "isError": true })
+            json!({ "output": null, "isError": true })
         );
         assert_eq!(
             tool_completed_result(Some(Value::Null), Some("boom".to_string()), true),
-            json!({ "text": "boom", "isError": true })
+            json!({ "output": null, "text": "boom", "isError": true })
+        );
+        assert_eq!(
+            tool_completed_result(
+                Some(json!({"stdout": "partial"})),
+                Some("boom".into()),
+                true
+            ),
+            json!({ "stdout": "partial", "isError": true, "text": "boom" })
         );
         // 3. output 为对象且失败：补顶层 isError 并保留 details；已有 isError: false 必须被覆盖
         let raw = json!({
