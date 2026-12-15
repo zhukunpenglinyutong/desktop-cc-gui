@@ -10,7 +10,7 @@ import {
 } from "./persistence";
 import {
   EMPTY_SESSION,
-  applyStreamParts,
+  applyPendingStream,
   drainPending,
   moveSessionFlag,
   patchSession,
@@ -331,6 +331,7 @@ export function createMessagingActions(
       ],
       {
         streaming: true,
+        observedTurn: undefined,
         error: null,
         interrupted: false,
         turnStartedAt: Date.now(),
@@ -748,11 +749,7 @@ export function createMessagingActions(
     const pending = drainPending(key);
     set((s) => {
       const cur = s.bySession[key] ?? EMPTY_SESSION;
-      const messages = settleLiveRows(
-        pending
-          ? applyStreamParts(cur.messages, pending.parts, pending.model)
-          : cur.messages,
-      );
+      const messages = settleLiveRows(applyPendingStream(cur, pending));
       return {
         bySession: {
           ...s.bySession,

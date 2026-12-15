@@ -1707,6 +1707,8 @@ async fn send_reserved(
         ctx,
         signature.map(|signature| (signature, workspace_path)),
         stderr_reset,
+        #[cfg(windows)]
+        agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
     ));
     // Registration order is unchanged (entries land before the task can
     // settle); the OnceLock just hands kill()/kill_all() the handle.

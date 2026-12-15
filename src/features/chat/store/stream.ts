@@ -35,6 +35,8 @@ export interface SessionState {
   /** Reload history on reopen. Pending controls and unsent input can outlive it. */
   historyEvicted?: boolean;
   streaming: boolean;
+  /** Local identity of an observed turn (no optimistic user row on this client). */
+  observedTurn?: number;
   /** Epoch ms when the current streaming turn began; drives the tail
    * indicator's elapsed timer so it survives the indicator's unmount/remount
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */
@@ -239,7 +241,7 @@ const RUN_ORPHAN_TTL_MS = 30 * 60_000;
 /** Route a run to its session key and stamp its activity. Returns the
  * `[runId, sessionKey]` pairs silent past the TTL: orphan candidates, still
  * routed until the caller confirms with the host (reapOrphanedRuns) and
- * drops them via dropOrphanRun. */
+ * drops them via settleOrphanedRuns. */
 export function routeRun(runId: string, key: string): Array<[string, string]> {
   runRouting.set(runId, key);
   runActivity.set(runId, Date.now());
@@ -270,15 +272,12 @@ function staleRuns(): Array<[string, string]> {
   return stale;
 }
 
-/** Drop a run the host no longer runs, unless it spoke or settled since it
- * was reported stale. Returns the session key it was routed to. */
-export function dropOrphanRun(runId: string): string | undefined {
+/** A run may have spoken, moved or settled while the host was checking it.
+ * Only a still-silent run can be retired by the sweep. */
+export function staleRunKey(runId: string): string | undefined {
   const seenAt = runActivity.get(runId);
   if (seenAt === undefined || Date.now() - seenAt < RUN_ORPHAN_TTL_MS) return undefined;
-  runActivity.delete(runId);
-  const key = runRouting.get(runId);
-  runRouting.delete(runId);
-  return key;
+  return runRouting.get(runId);
 }
 
 /** One ordered stream chunk. Thinking and text deltas interleave within a
@@ -314,6 +313,7 @@ export function applyStreamParts(
   parts: StreamPart[],
   model: string | null,
   effort: string | null = null,
+  observedTurn?: number,
 ): Message[] {
   let out = messages;
   for (const part of parts) {
@@ -323,7 +323,7 @@ export function applyStreamParts(
     // stop at the first settled row — everything before it is history.
     let target = -1;
     for (let i = out.length - 1; i >= 0; i--) {
-      if (out[i].live) {
+      if (out[i].live && out[i].observedTurn === observedTurn) {
         if (out[i].role === role) {
           target = i;
           break;
@@ -346,10 +346,26 @@ export function applyStreamParts(
       text: part.text,
       ts: new Date().toISOString(),
       live: true,
+      ...(observedTurn != null && { observedTurn }),
       ...(role === "assistant" ? { model, effort } : {}),
     });
   }
   return out;
+}
+
+/** Preserve turn ownership whether a frame, tool, card, history read or
+ * terminal event drains the buffered text first. */
+export function applyPendingStream(
+  session: SessionState,
+  pending: PendingStream | null,
+  fallbackModel: string | null = null,
+  fallbackEffort: string | null = null,
+): Message[] {
+  if (!pending) return session.messages;
+  return applyStreamParts(
+    session.messages, pending.parts, pending.model ?? fallbackModel,
+    pending.effort ?? fallbackEffort, session.observedTurn,
+  );
 }
 
 /** Clear the live flag on every row; identity-preserving when nothing is
@@ -415,6 +431,7 @@ export interface ToolMessageInput {
   args?: unknown;
   patch?: boolean;
   result?: unknown;
+  partialResult?: boolean;
   /** The engine's id for the call. A result patch pairs to its call on this
    *  rather than on the tool name, which collides across parallel calls of
    *  the same tool (four `TaskCreate` in one batch all share a name). */
@@ -464,9 +481,7 @@ export function appendToolMessages<T extends BySessionSlice>(
   const pending = drainPending(key);
   set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
-    let messages = pending
-      ? applyStreamParts(prev.messages, pending.parts, pending.model ?? model)
-      : prev.messages;
+    let messages = applyPendingStream(prev, pending, model);
     const writable = () => {
       if (messages === prev.messages) messages = messages.slice();
     };
@@ -517,10 +532,11 @@ export function appendToolMessages<T extends BySessionSlice>(
       if (hasPatches) indexMessage(message, i);
     }
     for (const tool of tools) {
-      const { text, path, todos, args, patch, result, toolCallId } = tool;
+      const { text, path, todos, args, patch, result, partialResult, toolCallId } = tool;
       if (!patch) {
         const message: Message = {
           role: "tool",
+          ...(prev.observedTurn != null && { observedTurn: prev.observedTurn }),
           text,
           path: path ?? null,
           ts: new Date().toISOString(),
@@ -536,7 +552,15 @@ export function appendToolMessages<T extends BySessionSlice>(
         continue;
       }
       let target = -1;
-      if (toolCallId) target = callRows.get(toolCallId) ?? -1;
+      if (toolCallId) {
+        target = callRows.get(toolCallId) ?? -1;
+        // An explicit but unknown id is not permission to patch a same-name
+        // call. This can be a late receipt for a row outside loaded history.
+        if (target < 0) continue;
+      }
+      // Command output can only update its original call, even if that row
+      // is missing from the loaded history.
+      if (target < 0 && partialResult) continue;
       if (target < 0 && result !== undefined) {
         const cached = resultTargets.get(text);
         target = cached?.index ?? -1;
@@ -560,6 +584,11 @@ export function appendToolMessages<T extends BySessionSlice>(
       if (target < 0) continue;
       for (const index of indicesBySeq.get(messages[target].seq) ?? [target]) {
         const message = messages[index];
+        // Legacy histories with duplicate sequence numbers share argument
+        // patches and plain text that fills an empty row. Never copy a
+        // structured receipt across ids or overwrite another call's result.
+        if (toolCallId && message.toolCallId !== toolCallId && result !== undefined &&
+            (partialResult || typeof result !== "string" || message.result !== undefined)) continue;
         const patchFields = result !== undefined
           ? { result, ...(todos ? { todos } : {}) }
           : {
@@ -598,7 +627,7 @@ export function flushPendingStreams<T extends BySessionSlice>(set: SetFn<T>) {
       const prev = bySession[key] ?? EMPTY_SESSION;
       bySession[key] = {
         ...prev,
-        messages: applyStreamParts(prev.messages, pending.parts, pending.model),
+        messages: applyPendingStream(prev, pending),
       };
     }
     return { bySession } as Partial<T>;

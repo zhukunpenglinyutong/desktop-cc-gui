@@ -1,5 +1,5 @@
 import { setPromptSuggestionsEnabled } from "@/features/chat/prompt-suggestions";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -80,6 +80,11 @@ function fontPreferencesOf(settings: AppSettings): FontPreferences {
   };
 }
 
+// The backend replaces a complete snapshot. Serialize the read AND the write,
+// including across a close/reopen of General while a save is outstanding.
+let generalWrites = Promise.resolve(true);
+let replyDetailsRevision = 0;
+
 /** App-settings state + persistence for the General page. Kept JSX-free so
  *  the component below only composes the cards. */
 function useGeneralSettingsState() {
@@ -97,8 +102,8 @@ function useGeneralSettingsState() {
 
   useEffect(() => {
     let cancelled = false;
-    ipc
-      .getAppSettings()
+    generalWrites
+      .then(() => ipc.getAppSettings())
       .then((s) => {
         if (cancelled) return;
         setSettings(s);
@@ -115,23 +120,42 @@ function useGeneralSettingsState() {
   // "system" theme follows the OS via a listener bound at the app root
   // (App.tsx → bindSystemThemeSync), so it works without opening Settings.
 
-  // Read-modify-write: the local `settings` descends from a mount-time
-  // snapshot; persisting it whole would clobber concurrent edits (CLI config
-  // page, chat-side model pinning). Apply each patch onto a fresh read.
-  const save = useCallback(async (patch: Partial<AppSettings>): Promise<boolean> => {
-    try {
-      const latest = await ipc.getAppSettings();
-      const next = { ...latest, ...patch };
-      await ipc.updateAppSettings(next);
-      setPromptSuggestionsEnabled(next.promptSuggestions === true);
-      setSettings(next);
-      setError(null);
-      return true;
-    } catch (e) {
-      setError(String(e));
-      return false;
-    }
-  }, []);
+  // The controls are optimistic. A completed write must not replace newer
+  // screen values with the older snapshot it sent.
+  const save = (patch: Partial<AppSettings>) => {
+    const revision = patch.alwaysShowReplyDetails == null ? null : ++replyDetailsRevision;
+    const syncPromptSuggestions = patch.promptSuggestions != null;
+    generalWrites = generalWrites.then(async () => {
+      let latest = settings;
+      try {
+        latest = await ipc.getAppSettings();
+        await ipc.updateAppSettings({ ...latest, ...patch });
+        if (syncPromptSuggestions) {
+          setPromptSuggestionsEnabled(patch.promptSuggestions === true);
+        }
+        setError(null);
+        return true;
+      } catch (e) {
+        setError(String(e));
+        if (revision != null) {
+          // Native validation can report a warning after committing the
+          // sanitized settings. Re-read before rolling back the chat view.
+          try {
+            latest = await ipc.refreshAppSettings();
+          } catch (readError) {
+            setError([String(e), String(readError)].join("\n"));
+          }
+          if (revision === replyDetailsRevision) {
+            const value = latest?.alwaysShowReplyDetails === true;
+            setSettings((current) => current && { ...current, alwaysShowReplyDetails: value });
+            useChatStore.getState().setAlwaysShowReplyDetails(value);
+          }
+        }
+        return false;
+      }
+    });
+    return generalWrites;
+  };
 
   const onThemeChange = (key: Key | null) => {
     if (!settings || key == null) return;
@@ -216,6 +240,12 @@ function useGeneralSettingsState() {
     useChatStore.getState().setThinkingAutoCollapse(autoCollapse);
     void save({ thinkingAutoCollapse: autoCollapse });
   };
+  const onAlwaysShowReplyDetailsChange = (alwaysShow: boolean) => {
+    if (!settings) return;
+    setSettings({ ...settings, alwaysShowReplyDetails: alwaysShow });
+    useChatStore.getState().setAlwaysShowReplyDetails(alwaysShow);
+    void save({ alwaysShowReplyDetails: alwaysShow });
+  };
   const onWideLayoutChange = (wide: boolean) => {
     if (!settings) return;
     setSettings({ ...settings, chatWideLayout: wide });
@@ -232,7 +262,7 @@ function useGeneralSettingsState() {
       // 后端可能已写入其余设置，只因剔除了失效路径而返回警告。保留 save 的错误提示。
       const actual = await ipc.refreshAppSettings();
       setPromptSuggestionsEnabled(actual.promptSuggestions === true);
-      setSettings(actual);
+      setSettings((current) => current && { ...current, promptSuggestions: actual.promptSuggestions });
     } catch {
       setSettings((current) => current ? { ...current, promptSuggestions: previous } : current);
     } finally {
@@ -261,11 +291,11 @@ function useGeneralSettingsState() {
         // Explicitly returning to file mode retries a failed startup load.
         await ensureCustomFontLoaded(fontRole(field), path, { force: true });
       }
-      setSettings(next);
+      setSettings((current) => current && { ...current, [field]: normalized });
       applyFontPreferences(fontPreferencesOf(next));
       const saved = await save({ [field]: normalized });
       if (!saved) {
-        setSettings(settings);
+        setSettings((current) => current && { ...current, [field]: settings[field] });
         applyFontPreferences(fontPreferencesOf(settings));
       }
       return saved;
@@ -285,7 +315,7 @@ function useGeneralSettingsState() {
     applyInterfaceTypography(next);
     const saved = await save(patch);
     if (!saved) {
-      setSettings(settings);
+      setSettings((current) => current && { ...current, ...fontPreferencesOf(settings) });
       applyInterfaceTypography(settings);
     }
     setTypographyBusy(false);
@@ -310,6 +340,7 @@ function useGeneralSettingsState() {
         }
         return false;
       }
+      setSettings((current) => current && { ...current, [field]: CUSTOM_FONT_VALUE, [fileField]: path });
       applyFontPreferences(fontPreferencesOf(next));
       return true;
     } catch (e) {
@@ -333,6 +364,7 @@ function useGeneralSettingsState() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onAlwaysShowReplyDetailsChange,
     typographyBusy,
     onTypographyChange,
     onWideLayoutChange,
@@ -823,6 +855,7 @@ function BehaviorCard({
   settings,
   onSendShortcutChange,
   onThinkingAutoCollapseChange,
+  onAlwaysShowReplyDetailsChange,
   onNotificationPrefChange,
   onPromptSuggestionsChange,
   promptSuggestionsBusy,
@@ -830,6 +863,7 @@ function BehaviorCard({
   settings: AppSettings;
   onSendShortcutChange: (key: Key | null) => void;
   onThinkingAutoCollapseChange: (autoCollapse: boolean) => void;
+  onAlwaysShowReplyDetailsChange: (alwaysShow: boolean) => void;
   onNotificationPrefChange: (patch: Partial<AppSettings>) => void;
   onPromptSuggestionsChange: (value: boolean) => Promise<void>;
   promptSuggestionsBusy: boolean;
@@ -867,6 +901,18 @@ function BehaviorCard({
             aria-label={t("settings.thinkingAutoCollapse")}
             isSelected={settings.thinkingAutoCollapse ?? true}
             onChange={onThinkingAutoCollapseChange}
+          />
+        </SettingsRow>
+        <SettingsRow
+          anchor="alwaysShowReplyDetails"
+          label={t("settings.alwaysShowReplyDetails")}
+          description={t("settings.alwaysShowReplyDetailsDesc")}
+        >
+          <Switch
+            size="sm"
+            aria-label={t("settings.alwaysShowReplyDetails")}
+            isSelected={settings.alwaysShowReplyDetails === true}
+            onChange={onAlwaysShowReplyDetailsChange}
           />
         </SettingsRow>
         <SettingsRow
@@ -987,6 +1033,7 @@ export function GeneralSection() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onAlwaysShowReplyDetailsChange,
     onWideLayoutChange,
     fontBusy,
     typographyBusy,
@@ -1031,6 +1078,7 @@ export function GeneralSection() {
           settings={settings}
           onSendShortcutChange={onSendShortcutChange}
           onThinkingAutoCollapseChange={onThinkingAutoCollapseChange}
+          onAlwaysShowReplyDetailsChange={onAlwaysShowReplyDetailsChange}
           onNotificationPrefChange={onNotificationPrefChange}
           onPromptSuggestionsChange={onPromptSuggestionsChange}
           promptSuggestionsBusy={promptSuggestionsBusy}
