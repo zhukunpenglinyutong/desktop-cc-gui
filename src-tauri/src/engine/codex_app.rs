@@ -3422,6 +3422,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         }
     }
 
+    // Windows: tokio's child-stdout reads run on blocking threads, freezing the paused clock so the timeout never fires and the test hangs.
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn native_compact_stop_without_an_id_is_bounded_and_never_guesses() {
         let mut child = Command::new("node")
