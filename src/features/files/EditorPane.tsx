@@ -42,6 +42,8 @@ import {
   type EditorViewMode,
 } from "./editor-view-mode";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
+import { forgetPreviewScroll } from "./preview-scroll-memory";
+import { usePreviewScrollMemory } from "./usePreviewScrollMemory";
 import { EditorView, lineNumbers, type ViewUpdate } from "@codemirror/view";
 import { FONT_CHANGE_EVENT } from "@/features/settings/font";
 import { TYPOGRAPHY_CHANGE_EVENT } from "@/features/settings/interface-typography";
@@ -237,6 +239,14 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
   // Find bar for the markdown preview (⌘F / header button); closing the
   // preview drops it so switching back to read mode starts clean.
   const [previewSearchOpen, setPreviewSearchOpen] = useState(false);
+  // Per-tab preview offset: the inactive keep-alive surface collapses the
+  // scroll box (scrollTop -> 0), so it is remembered while visible and
+  // restored when the tab comes back. Editing the draft invalidates it; a
+  // reload remounts this component, which forgets it too.
+  const setPreviewScrollNode = usePreviewScrollMemory(path, isActiveTab, previewSearchOpen);
+  useEffect(() => {
+    forgetPreviewScroll(path);
+  }, [path, draft]);
   const [langExt, setLangExt] = useState<Extension[]>([]);
   // Truncated files are partial; remote files are unwritable; decode failures
   // show replacement characters and must never be saved over the source bytes.
@@ -552,6 +562,7 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
             searchOpen={previewSearchOpen}
             onSearchOpenChange={setPreviewSearchOpen}
             bindSearchShortcut={isActiveTab}
+            onScrollNode={setPreviewScrollNode}
           />
         ) : (
           <HtmlPreview

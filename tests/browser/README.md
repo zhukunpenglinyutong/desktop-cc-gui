@@ -485,7 +485,14 @@ highlight and the current one the stronger orange, Enter / Shift+Enter walk
 the matches scrolling each into view, Esc closes and clears the highlights.
 No app, no backend, no saved state.
 
-Open `/tests/browser/plugin-detail-rail.html` to check the plugin detail page
+Open `/tests/browser/markdown-scroll-restore.html` for per-file scroll memory
+(#1637). It mounts the real `EditorPane` for two synthetic Markdown files in
+the same keep-alive surface wrappers as the file tabs, scrolls both, switches
+between them through the files store, and prints `PASS`/`FAIL` with every
+recorded offset. Each tab must come back to its own offset instead of the
+top; the fixture also leaves the first tab visible so a screenshot shows
+where it landed. No app, no backend, no real file or saved state.
+ to check the plugin detail page
 at a desktop width (1145x731 in the verification run, with the app's 40px tab
 strip and 28px status bar around the real `PluginDetailPage`): a README fence
 whose single PowerShell line is 922px wide inside a 728px column must scroll
