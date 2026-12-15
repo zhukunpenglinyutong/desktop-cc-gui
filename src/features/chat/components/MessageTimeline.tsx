@@ -1015,8 +1015,10 @@ export const MessageTimeline = memo(function MessageTimeline({
     // taking the layout snapshot keeps the streaming path O(1) (row and layout
     // lengths always match — `updateTail` only replaces tail elements).
     const answeredSeqs = answeredRunSeqs(layout.messages);
+    // firstSeq keeps the panel stable. Its last step owns the fold decision
+    // when a hidden resume request separates tools in the same panel.
     return layout.rows.map(
-      (row) => row.kind === "process" && answeredSeqs.has(row.firstSeq),
+      (row) => row.kind === "process" && answeredSeqs.has(row.lastSeq),
     );
   }, [layout]);
   // Live stream rows are ordinary rows that grow in place; the only extra

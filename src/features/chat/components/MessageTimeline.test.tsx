@@ -1200,15 +1200,19 @@ describe("process run fold timing", () => {
     useChatStore.setState({ thinkingAutoCollapse: true });
   });
 
-  it("keeps a folded run folded when the next turn remounts across a compaction", async () => {
-    // 真机反馈：第一轮是「提问 → 工具 → 压缩摘要 → 回答」，第二轮流式中时间线
-    // 重挂，上一轮的工具组从折叠变成展开。摘要属于同一轮，不能把这一组算成
-    // 「还没回答」——收尾与折叠用同一套轮次判断（answeredRunSeqs）。
+  it.each(["compaction", "hidden resume"])("keeps a folded run folded on remount across a %s", async (boundary) => {
+    // A marker stays in the same request. A hidden resume starts a new one,
+    // but tools on either side of it still share a single process panel.
     const first: Message[] = [
       { seq: 1, role: "user", text: "看一下日志", ts: null },
       { seq: 2, role: "tool", text: "read · app.log", ts: null },
-      { seq: 3, role: COMPACT_SUMMARY_ROLE, text: "## 目标", ts: null },
-      { seq: 4, role: "assistant", text: "日志里是空指针。", ts: null },
+      ...(boundary === "compaction"
+        ? [{ seq: 3, role: COMPACT_SUMMARY_ROLE, text: "## 目标", ts: null }]
+        : [
+            { seq: 3, role: "user", text: i18n.t("chat.autoCompactResume"), ts: null },
+            { seq: 4, role: "tool", text: "read · details.log", ts: null },
+          ]),
+      { seq: 5, role: "assistant", text: "日志里是空指针。", ts: null },
     ];
     const renderSession = async (messages: Message[], streaming: boolean) => {
       await act(async () => {
@@ -1222,10 +1226,14 @@ describe("process run fold timing", () => {
         );
       });
     };
-    const header = () => container.querySelector("button[aria-expanded]");
+    const header = () => {
+      const panels = container.querySelectorAll("button[aria-expanded]");
+      expect(panels).toHaveLength(1);
+      return panels[0];
+    };
 
     await renderSession(first, false);
-    expect(header()!.getAttribute("aria-expanded")).toBe("false");
+    expect(header().getAttribute("aria-expanded")).toBe("false");
 
     // 重挂（虚拟滚动 / 切回会话）时正处于第二轮流式：上一轮这一组仍是
     // 「已有回答」，挂载后的初始态必须还是折叠。
@@ -1234,12 +1242,12 @@ describe("process run fold timing", () => {
     await renderSession(
       [
         ...first,
-        { seq: 5, role: "user", text: "继续", ts: null },
-        { seq: 6, role: "assistant", text: "第二轮正在跑", ts: null, live: true },
+        { seq: 6, role: "user", text: "继续", ts: null },
+        { seq: 7, role: "assistant", text: "第二轮正在跑", ts: null, live: true },
       ],
       true,
     );
-    expect(header()!.getAttribute("aria-expanded")).toBe("false");
+    expect(header().getAttribute("aria-expanded")).toBe("false");
   });
 
   it("keeps a running process open and folds it only when answer text follows", async () => {

@@ -15,7 +15,7 @@ export type ProcessItem = {
 
 export type TimelineRow =
   | { kind: "msg"; message: Message; turnFinal: boolean }
-  | { kind: "process"; items: ProcessItem[]; firstSeq: number }
+  | { kind: "process"; items: ProcessItem[]; firstSeq: number; lastSeq: number }
   /** Host-sent compaction (/compact): renders as one grey line in place of the
    *  bubble and stays there, so the compaction is still traceable later.
    *  `done` switches the line to the past-tense text a reloaded transcript's
@@ -87,7 +87,7 @@ function getProcessItem(message: Message): ProcessItem {
   return item;
 }
 
-function getProcessRow(first: Message, items: ProcessItem[]): TimelineRow {
+function getProcessRow(first: Message, lastSeq: number, items: ProcessItem[]): TimelineRow {
   const cached = processRowCache.get(first);
   // Items only ever append (or swap identity wholesale on settle), so an
   // element-wise reference check is a cheap, exact staleness test.
@@ -98,7 +98,7 @@ function getProcessRow(first: Message, items: ProcessItem[]): TimelineRow {
   ) {
     return cached.row;
   }
-  const row: TimelineRow = { kind: "process", items, firstSeq: first.seq };
+  const row: TimelineRow = { kind: "process", items, firstSeq: first.seq, lastSeq };
   processRowCache.set(first, { items, row });
   return row;
 }
@@ -132,11 +132,13 @@ export function buildRows(messages: Message[]): TimelineRow[] {
     }
     if (message.role === "tool" || message.role === "thinking") {
       const first = message;
+      let lastSeq = first.seq;
       const items: ProcessItem[] = [];
       while (i < messages.length) {
         const step = messages[i];
         if (step.role === "tool" || step.role === "thinking") {
           items.push(getProcessItem(step));
+          lastSeq = step.seq;
         } else if (
           step.role !== AGENT_STATUS_ROLE &&
           !isPlaceholderMessage(step) &&
@@ -146,7 +148,7 @@ export function buildRows(messages: Message[]): TimelineRow[] {
         }
         i++;
       }
-      rows.push(getProcessRow(first, items));
+      rows.push(getProcessRow(first, lastSeq, items));
     } else {
       rows.push(getMsgRow(message, false));
       i++;
@@ -261,12 +263,9 @@ function turnFinalSeqs(messages: readonly Message[]): Set<number> {
   return finalSeqs;
 }
 
-/** Process runs that already have assistant text after them inside their own
- *  request — the auto-fold signal (`ProcessDisclosure` reopens a run that looks
- *  unanswered). Message-based for the same reason as `turnFinalSeqs`: a hidden
- *  resume nudge ends the request even though its row is filtered, and a
- *  compaction summary between the tools and the reply does not. Keyed by the
- *  run's first message seq, which is what `buildRows` records as `firstSeq`. */
+/** Tool and thinking steps followed by an answer in their own request.
+ *  A hidden resume nudge starts a request, a compaction marker does not.
+ *  A single visual group can span requests, so check its last actual step. */
 export function answeredRunSeqs(messages: readonly Message[]): Set<number> {
   const answered = new Set<number>();
   let textAfter = false;
