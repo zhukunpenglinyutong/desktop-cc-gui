@@ -243,12 +243,31 @@ fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
     // summary (#1618). Other engines keep the cheap empty-session guard.
     let parse_file = row.message_count > 0 || matches!(row.engine.as_str(), "pi" | "omp" | "codex");
     let parsed = if parse_file {
-        match parse_session_file(&row.engine, Path::new(&row.file_path), &accepted_frames) {
+        // 只索引**属于这条会话**的副本。登记的路径是上次扫描那一刻的名字，换过格式
+        // 之后它可能已经属于另一条会话（评审实测：A 存成压缩版、同名明文归 B 之后，
+        // B 独有的正文被索引到 A 名下，搜 B 的句子同时命中 A 和 B）。归属判定与打开
+        // 会话同一个函数，两边不会分家。
+        let path = match super::reader::resolve_session_path(
+            &row.engine,
+            &row.session_id,
+            Path::new(&row.file_path),
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!(
+                    "[search] no owned copy of {} (stamped, retried on change): {error}",
+                    row.file_path
+                );
+                stamp_failure(db, row)?;
+                return Ok(false);
+            }
+        };
+        match parse_session_file(&row.engine, &path, &accepted_frames) {
             Ok(parsed) => parsed,
             Err(error) => {
                 eprintln!(
                     "[search] parse {} failed (stamped, retried on change): {error}",
-                    row.file_path
+                    path.display()
                 );
                 stamp_failure(db, row)?;
                 return Ok(false);
@@ -1581,5 +1600,61 @@ mod tests {
         assert!(marked.contains("Error"), "{marked}");
         assert!(marked.contains("超时"), "{marked}");
         assert!(marked.contains("error"), "{marked}");
+    }
+
+
+    /// 评审时序（第 3 组）：先索引明文 A，再把 A 存成压缩版、同名明文归 B。索引必须
+    /// 读**属于这条会话**的副本，否则 B 独有的正文被记到 A 名下，搜 B 的句子会同时
+    /// 命中 A 和 B（打开会话已经按归属解析，搜索不能另立一套）。
+    #[test]
+    fn index_reads_the_copy_that_belongs_to_the_session() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let dir = scratch.0.join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("rollout-2026-12-12T00-00-00-a.jsonl");
+        let compressed = dir.join("rollout-2026-12-12T00-00-00-a.jsonl.zst");
+        let rollout = |id: &str, answer: &str| {
+            [
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/ws"}})
+                    .to_string(),
+                serde_json::json!({"type":"response_item","payload":{"type":"message",
+                    "role":"user","content":[{"type":"input_text","text":"question"}]}})
+                .to_string(),
+                serde_json::json!({"type":"response_item","payload":{"type":"message",
+                    "role":"assistant","content":[{"type":"output_text","text":answer}]}})
+                .to_string(),
+            ]
+            .join("\n")
+                + "\n"
+        };
+        // A 现在是压缩版；同名的明文已经属于 B。
+        let a_body = rollout("a", "A-answer");
+        std::fs::write(&compressed, zstd::stream::encode_all(a_body.as_bytes(), 0).unwrap())
+            .unwrap();
+        std::fs::write(&plain, rollout("b", "B-new-answer")).unwrap();
+
+        // A 的索引行还指着明文的老路径（扫描那一刻的名字）。
+        let (size, mtime_ms) = super::super::stat_signature(&plain).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path,
+                     file_size, file_mtime_ms, message_count)
+                 VALUES('codex', 'a', '/ws', ?1, ?2, ?3, 1)",
+                rusqlite::params![plain.to_string_lossy(), size, mtime_ms],
+            )
+            .unwrap();
+
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert!(
+            search(&db, "B-new-answer", None, None)
+                .unwrap()
+                .hits
+                .is_empty(),
+            "another session's text must not be indexed under A"
+        );
+        let hits = search(&db, "A-answer", None, None).unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(hits.hits[0].session_id, "a");
     }
 }

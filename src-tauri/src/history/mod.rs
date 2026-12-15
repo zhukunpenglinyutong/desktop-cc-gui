@@ -168,11 +168,13 @@ pub(crate) fn zstd_session_file(engine: &str, path: &Path) -> bool {
     if engine == "dsh" {
         return true;
     }
-    engine == "codex"
-        && path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".jsonl.zst"))
+    engine == "codex" && codex_compressed_name(path)
+}
+
+fn codex_compressed_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".jsonl.zst"))
 }
 
 /// &str entry point: skips the `Value::String` wrapper allocation the

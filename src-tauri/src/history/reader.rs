@@ -380,16 +380,23 @@ struct CachedSession {
     footprint: usize,
 }
 
-/// Parsed sessions keyed by (path, size, mtime_ms, accepted-frame signature):
-/// paging re-slices a cached parse instead of re-reading the file. The
-/// signature belongs in the key because recording a newly accepted frame
-/// changes what the parse must hide while the file's stat key is unchanged.
-/// Explicit reload bypasses this key and replaces only the selected path;
-/// supplemental native files and SQLite WAL writes need not change its stat.
+/// 缓存键：引擎 + 会话 id + 源路径 + stat + 已接受帧签名。
+///
+/// 引擎与会话 id 必须进键：换过格式后同一条**路径**可能属于另一条会话。评审实测
+/// 先打开 B，再把同路径换回 A 并刻意保持文件大小与修改时间一致，普通打开显示 B 的
+/// 回答、强制刷新才正确——只按路径 + stat 命中等于把别人的正文当成本会话的。
+type ParsedCacheKey = (String, String, PathBuf, i64, i64, String);
+
+/// Parsed sessions keyed by [`ParsedCacheKey`]: paging re-slices a cached parse
+/// instead of re-reading the file. The signature belongs in the key because
+/// recording a newly accepted frame changes what the parse must hide while the
+/// file's stat key is unchanged. Explicit reload bypasses this key and replaces
+/// only the selected path; supplemental native files and SQLite WAL writes need
+/// not change its stat.
 /// Bounded two ways: 32 entries and a ~128MB byte budget. Parsed images are
 /// store references (see `history::images`), but long text and tool payloads
 /// still make an entry heavy.
-static PARSED_CACHE: LazyLock<Mutex<HashMap<(PathBuf, i64, i64, String), Arc<CachedSession>>>> =
+static PARSED_CACHE: LazyLock<Mutex<HashMap<ParsedCacheKey, Arc<CachedSession>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static PARSED_CACHE_BYTES: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
 /// Bumped (under the cache lock) by every [`forget_parsed_session`]. A parse
@@ -466,8 +473,8 @@ pub(crate) fn forget_parsed_session(path: &Path) {
     let _gate = PARSED_CACHE_TEST_GATE.read();
     let mut cache = PARSED_CACHE.lock();
     let mut bytes = PARSED_CACHE_BYTES.lock();
-    cache.retain(|(cached_path, ..), previous| {
-        if cached_path == path {
+    cache.retain(|key, previous| {
+        if key.2 == path {
             *bytes -= previous.footprint;
             false
         } else {
@@ -492,6 +499,7 @@ fn parse_for_page(
 
 fn cached_session(
     engine: &str,
+    session_id: &str,
     path: &Path,
     accepted_frames: &HashSet<String>,
     accepted_signature: &str,
@@ -505,6 +513,8 @@ fn cached_session(
         return Ok(Arc::new(CachedSession { parsed, fold, footprint: 0 }));
     };
     let key = (
+        engine.to_string(),
+        session_id.to_string(),
         path.to_path_buf(),
         size,
         mtime_ms,
@@ -529,7 +539,7 @@ fn cached_session(
 
 /// Cache a finished parse unless a save evicted the cache while it ran.
 fn publish_parse(
-    key: (PathBuf, i64, i64, String),
+    key: ParsedCacheKey,
     path: &Path,
     cached: Arc<CachedSession>,
     force_reload: bool,
@@ -550,8 +560,8 @@ fn publish_parse(
     let mut bytes = PARSED_CACHE_BYTES.lock();
     // Replace all previous stat/frame versions of this source, but never the
     // other session addresses within a shared OpenCode SQLite database.
-    cache.retain(|(cached_path, ..), previous| {
-        if cached_path == path {
+    cache.retain(|key, previous| {
+        if key.2 == path {
             *bytes -= previous.footprint;
             false
         } else {
@@ -816,7 +826,14 @@ pub(super) fn load_session_page_blocking(
     let path = resolve_session_path(engine, session_id, &indexed)
         .map_err(|error| format!("{error}：{}", indexed.display()))?;
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
-    let cached = cached_session(engine, &path, &accepted_frames, &accepted_signature, force_reload)?;
+    let cached = cached_session(
+        engine,
+        session_id,
+        &path,
+        &accepted_frames,
+        &accepted_signature,
+        force_reload,
+    )?;
     Ok(page_from_cached(&cached, limit, before_seq))
 }
 
@@ -837,7 +854,14 @@ fn remote_session_page_blocking(
     force_reload: bool,
 ) -> Result<SessionPage, String> {
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
-    let cached = cached_session(engine, cache_path, &accepted_frames, &accepted_signature, force_reload)?;
+    let cached = cached_session(
+        engine,
+        session_id,
+        cache_path,
+        &accepted_frames,
+        &accepted_signature,
+        force_reload,
+    )?;
     Ok(page_from_cached(&cached, limit, before_seq))
 }
 
@@ -1042,6 +1066,15 @@ impl std::fmt::Display for SessionPathError {
             Self::Unreadable(reason) => write!(f, "无法确认文件归属（{reason}）"),
         }
     }
+}
+
+/// 两种格式 × 各自的 `.ccgui-backup`。"还剩下什么"（扫描的残留判断）与"要删什么"
+/// 共用这一份名字表：备份名跟着原件走，原件换过格式时另一种名字下也可能留着旧正文。
+pub(super) fn codex_backup_files(path: &Path) -> Vec<PathBuf> {
+    codex_rollout_copies(path)
+        .iter()
+        .flat_map(|copy| super::edit::session_backup_files("codex", copy))
+        .collect()
 }
 
 /// 索引里的 `file_path` 是**扫描那一刻**的文件名。Codex 会在明文与压缩之间切换
@@ -3082,7 +3115,7 @@ mod tests {
         let file = scratch.0.join("raced.jsonl");
         write_session(&file, &scratch.0, "before the save");
         let (size, mtime_ms) = super::super::stat_signature(&file).unwrap();
-        let key = (file.clone(), size, mtime_ms, String::new());
+        let key = ("omp".to_string(), "raced".to_string(), file.clone(), size, mtime_ms, String::new());
         let parsed = parse_session_file("omp", &file, &HashSet::new()).unwrap();
         let fold = subagent_fold(&parsed.messages);
         let stale = Arc::new(CachedSession { parsed, fold, footprint: 1 });
@@ -3091,6 +3124,38 @@ mod tests {
         let served = publish_parse(key.clone(), &file, Arc::clone(&stale), false, generation);
         assert!(Arc::ptr_eq(&served, &stale));
         assert!(!PARSED_CACHE.lock().contains_key(&key));
+    }
+
+    /// 同一条路径换回另一条会话的转录本，且刻意保持文件大小与修改时间一致：普通
+    /// 打开必须读到**请求的那条会话**，不能命中上一条会话的解析缓存（评审实测：
+    /// 只按路径 + stat 做键时显示的是 B 的回答，强制刷新才正确）。
+    #[test]
+    fn a_same_stat_copy_from_another_session_does_not_hit_the_cache() {
+        let _gate = PARSED_CACHE_TEST_GATE.write();
+        let scratch = Scratch::new();
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-2026-12-12T00-00-10-aa.jsonl");
+        // 两份转录本逐字等长（包括头部的 id），换回时文件大小不变。
+        write_codex_rollout(&path, "bbb", "question", "B-answer");
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "aaa", &path);
+        register_history_source(&db, "codex", "bbb", &path);
+        let first = load_session_page_blocking(&db, "codex", "bbb", None, None, false).unwrap();
+        assert_eq!(assistant_text(&first), "B-answer");
+
+        let original_stat = super::super::stat_signature(&path);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        write_codex_rollout(&path, "aaa", "question", "A-answer");
+        restore_modified(&path, modified);
+        assert_eq!(super::super::stat_signature(&path), original_stat);
+
+        let second = load_session_page_blocking(&db, "codex", "aaa", None, None, false).unwrap();
+        assert_eq!(
+            assistant_text(&second),
+            "A-answer",
+            "the cache key must include the session identity"
+        );
     }
 
     #[test]
@@ -3108,7 +3173,7 @@ mod tests {
         db.record_accepted_internal_frame_hash(
             "omp", "edited", &super::super::internal_frame_hash(recorded), "/ws",
         ).unwrap();
-        let unrelated = cached_session("omp", &other, &HashSet::new(), "", false).unwrap();
+        let unrelated = cached_session("omp", "unrelated", &other, &HashSet::new(), "", false).unwrap();
         let first = load_session_page_blocking(&db, "omp", "edited", Some(1), None, false).unwrap();
         assert_eq!(assistant_text(&first), format!("before  tail {unrecorded}"));
         let original_stat = super::super::stat_signature(&file);
@@ -3132,10 +3197,10 @@ mod tests {
             &db, "omp", "edited", Some(1), None, false,
         ).unwrap()), format!("after!  tail {unrecorded}"));
         assert!(Arc::ptr_eq(&unrelated, &cached_session(
-            "omp", &other, &HashSet::new(), "", false,
+            "omp", "unrelated", &other, &HashSet::new(), "", false,
         ).unwrap()));
         let cache = PARSED_CACHE.lock();
-        assert_eq!(cache.keys().filter(|key| key.0 == file).count(), 1);
+        assert_eq!(cache.keys().filter(|key| key.2 == file).count(), 1);
         assert_eq!(*PARSED_CACHE_BYTES.lock(), cache.values().map(|value| value.footprint).sum::<usize>());
     }
 
@@ -3218,7 +3283,7 @@ mod tests {
         let other = super::super::opencode_db_session_path(&file, "ses_keep");
         let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
         register_history_source(&db, "opencode", "ses_edit", &edited);
-        let unrelated = cached_session("opencode", &other, &HashSet::new(), "", false).unwrap();
+        let unrelated = cached_session("opencode", "unrelated", &other, &HashSet::new(), "", false).unwrap();
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, false,
         ).unwrap()), "before");
@@ -3232,7 +3297,7 @@ mod tests {
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
         assert!(Arc::ptr_eq(&unrelated, &cached_session(
-            "opencode", &other, &HashSet::new(), "", false,
+            "opencode", "unrelated", &other, &HashSet::new(), "", false,
         ).unwrap()));
         drop(conn);
     }
@@ -4574,7 +4639,7 @@ mod tests {
     #[test]
     fn opening_a_codex_session_follows_the_rollout_format_on_disk() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let compressed = dir.join("rollout-2026-12-12T00-00-00-sid.jsonl.zst");
         write_compressed_codex_rollout(&compressed, "sid", "压缩时的提问", "压缩时的回答");
@@ -4603,7 +4668,7 @@ mod tests {
     #[test]
     fn opening_a_codex_session_does_not_prefer_an_empty_copy() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let plain = dir.join("rollout-2026-12-12T00-00-09-mm.jsonl");
         let compressed = dir.join("rollout-2026-12-12T00-00-09-mm.jsonl.zst");
@@ -4636,7 +4701,7 @@ mod tests {
     #[test]
     fn opening_a_codex_session_never_reads_a_copy_of_another_session() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let compressed = dir.join("rollout-2026-12-12T00-00-03-a.jsonl.zst");
         let foreign = dir.join("rollout-2026-12-12T00-00-03-a.jsonl");
@@ -4656,7 +4721,7 @@ mod tests {
     #[test]
     fn opening_a_codex_session_errors_when_no_copy_belongs_to_it() {
         let scratch = Scratch::new();
-        let dir = scratch.0.join("codex/sessions/2026/12/12");
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
         std::fs::create_dir_all(&dir).unwrap();
         let foreign = dir.join("rollout-2026-12-12T00-00-04-c.jsonl");
         write_codex_rollout(&foreign, "someone-else", "别人的提问", "B-answer");
