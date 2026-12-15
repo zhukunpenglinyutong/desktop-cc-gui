@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { mergeExternalSessions } from "./session-utils";
+import {
+  mergeExternalSessions,
+  setSessionCustomTitle,
+} from "./session-utils";
 import type { SessionMeta } from "@/lib/ipc";
 
 const meta = (overrides: Partial<SessionMeta>): SessionMeta => ({
@@ -39,5 +42,32 @@ describe("mergeExternalSessions", () => {
     const merged = mergeExternalSessions([meta({})], external, ["~/cxn"]);
     expect(merged).toHaveLength(1);
     expect(merged[0]!.title).toBe("local");
+  });
+});
+
+describe("setSessionCustomTitle", () => {
+  it("updates only the renamed session and normalizes its title", () => {
+    const local = meta({ engine: "opencode", sessionId: "live" });
+    const other = meta({ engine: "opencode", sessionId: "other" });
+    const sessions = [local, other];
+    const next = setSessionCustomTitle(
+      sessions,
+      "opencode",
+      "live",
+      "  新标题  ",
+    );
+
+    expect(next).not.toBe(sessions);
+    expect(next[0]!.customTitle).toBe("新标题");
+    expect(next[0]!.title).toBe("local");
+    expect(next[1]).toBe(other);
+  });
+
+  it("clears a custom title and preserves identity when no row matches", () => {
+    const local = meta({ customTitle: "旧标题" });
+    expect(setSessionCustomTitle([local], "codex", "s-1", "  ")[0]!.customTitle).toBeNull();
+
+    const sessions = [local];
+    expect(setSessionCustomTitle(sessions, "opencode", "s-1", "title")).toBe(sessions);
   });
 });

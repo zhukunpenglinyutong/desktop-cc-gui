@@ -239,7 +239,13 @@ pub(super) fn taken_titles(
 ) -> Result<std::collections::HashSet<String>, String> {
     let conn = db.0.lock();
     let mut stmt = conn
-        .prepare("SELECT custom_title, title FROM sessions WHERE engine = ?1")
+        .prepare(
+            "SELECT COALESCE(t.title, s.custom_title), s.title
+             FROM sessions s
+             LEFT JOIN session_custom_titles t
+               ON t.engine = s.engine AND t.session_id = s.session_id
+             WHERE s.engine = ?1",
+        )
         .map_err(|e| format!("读取会话标题失败: {e}"))?;
     let rows = stmt
         .query_map([engine], |row| {

@@ -59,9 +59,11 @@ fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>, String> {
     query_rows(
         db,
         "SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
-                s.title, s.preview, s.created_at, s.updated_at, s.message_count, s.pinned, s.custom_title,
+                s.title, s.preview, s.created_at, s.updated_at, s.message_count, s.pinned,
+                COALESCE(t.title, s.custom_title),
                 m.model, e.effort, p.provider_id
          FROM sessions s
+         LEFT JOIN session_custom_titles t ON t.engine = s.engine AND t.session_id = s.session_id
          LEFT JOIN session_models m ON m.engine = s.engine AND m.session_id = s.session_id
          LEFT JOIN session_efforts e ON e.engine = s.engine AND e.session_id = s.session_id
          LEFT JOIN session_providers p ON p.engine = s.engine AND p.session_id = s.session_id
@@ -116,9 +118,11 @@ pub(crate) fn session_meta_by_id(
     let conn = db.read();
     conn.query_row(
         "SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
-                s.title, s.preview, s.created_at, s.updated_at, s.message_count, s.pinned, s.custom_title,
+                s.title, s.preview, s.created_at, s.updated_at, s.message_count, s.pinned,
+                COALESCE(t.title, s.custom_title),
                 m.model, e.effort, p.provider_id
          FROM sessions s
+         LEFT JOIN session_custom_titles t ON t.engine = s.engine AND t.session_id = s.session_id
          LEFT JOIN session_models m ON m.engine = s.engine AND m.session_id = s.session_id
          LEFT JOIN session_efforts e ON e.engine = s.engine AND e.session_id = s.session_id
          LEFT JOIN session_providers p ON p.engine = s.engine AND p.session_id = s.session_id
@@ -1309,6 +1313,7 @@ pub(super) fn delete_session_blocking(
     for table in [
         "accepted_internal_frames",
         "sessions",
+        "session_custom_titles",
         "session_models",
         "session_efforts",
         "session_providers",
@@ -1495,17 +1500,54 @@ fn rename_session_in(
     } else {
         Some(title.trim())
     };
-    let changed =
-        db.0.lock()
-            .execute(
-                "UPDATE sessions SET custom_title=?3, native_title=CASE WHEN engine='claude' THEN COALESCE(?3, '') ELSE native_title END WHERE engine=?1 AND session_id=?2",
-                rusqlite::params![engine, session_id, value],
+    let mut conn = db.0.lock();
+    let tx = conn.transaction().map_err(|e| {
+        if engine == "claude" {
+            format!("CCGUI_SESSION_TITLE_INDEX_FAILED: {e}")
+        } else {
+            e.to_string()
+        }
+    })?;
+    if engine != "claude" {
+        if let Some(title) = value {
+            tx.execute(
+                "INSERT INTO session_custom_titles(engine, session_id, title) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(engine, session_id) DO UPDATE SET title=excluded.title",
+                rusqlite::params![engine, session_id, title],
             )
-            .map_err(|e| if engine == "claude" { format!("CCGUI_SESSION_TITLE_INDEX_FAILED: {e}") } else { e.to_string() })?;
-    if changed == 0 {
-        return Err(if engine == "claude" { "CCGUI_SESSION_TITLE_INDEX_FAILED: session vanished after native rename".into() } else { "CCGUI_SESSION_NOT_FOUND".into() });
+            .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(
+                "DELETE FROM session_custom_titles WHERE engine=?1 AND session_id=?2",
+                rusqlite::params![engine, session_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
-    Ok(())
+    let changed = tx
+        .execute(
+            "UPDATE sessions SET custom_title=?3, native_title=CASE WHEN engine='claude' THEN COALESCE(?3, '') ELSE native_title END WHERE engine=?1 AND session_id=?2",
+            rusqlite::params![engine, session_id, value],
+        )
+        .map_err(|e| {
+            if engine == "claude" {
+                format!("CCGUI_SESSION_TITLE_INDEX_FAILED: {e}")
+            } else {
+                e.to_string()
+            }
+        })?;
+    if engine == "claude" && changed == 0 {
+        return Err(
+            "CCGUI_SESSION_TITLE_INDEX_FAILED: session vanished after native rename".into(),
+        );
+    }
+    tx.commit().map_err(|e| {
+        if engine == "claude" {
+            format!("CCGUI_SESSION_TITLE_INDEX_FAILED: {e}")
+        } else {
+            e.to_string()
+        }
+    })
 }
 
 #[tauri::command]
@@ -2060,21 +2102,20 @@ mod tests {
     }
 
     #[test]
-    fn rename_session_requires_existing_row_and_persists_title() {
+    fn rename_session_persists_before_and_after_indexing() {
         let home = scratch_dir("rename");
         {
             let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
-            assert_eq!(
-                rename_session_in(&db, "qoder", "missing", "title"),
-                Err("CCGUI_SESSION_NOT_FOUND".to_string())
-            );
+            // OpenCode can announce a live id before the scanner creates its
+            // row. Its CCGUI-owned name must still be durable.
+            rename_session_in(&db, "opencode", "missing", "  新标题  ").unwrap();
+            assert!(list_sessions_from(&db).unwrap().is_empty());
             db.0.lock().execute(
                     "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
-                     VALUES('qoder', 'sid', '/ws', '/ws/sid.jsonl', 1, 1)", [],
+                     VALUES('opencode', 'missing', '/ws', '/ws/missing.json', 1, 1)", [],
                 ).unwrap();
             assert!(rename_session_in(&db, "claude", "sid", "wrong engine").is_err());
-            rename_session_in(&db, "qoder", "sid", "  新标题  ").unwrap();
-            rename_session_in(&db, "qoder", "sid", "新标题").unwrap();
+            rename_session_in(&db, "opencode", "missing", "新标题").unwrap();
             assert_eq!(
                 list_sessions_from(&db).unwrap()[0].custom_title.as_deref(),
                 Some("新标题")
@@ -2086,8 +2127,12 @@ mod tests {
                 list_sessions_from(&db).unwrap()[0].custom_title.as_deref(),
                 Some("新标题")
             );
-            rename_session_in(&db, "qoder", "sid", "   ").unwrap();
+            rename_session_in(&db, "opencode", "missing", "   ").unwrap();
             assert_eq!(list_sessions_from(&db).unwrap()[0].custom_title, None);
+        }
+        {
+            let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+            assert!(list_sessions_from(&db).unwrap()[0].custom_title.is_none());
         }
         std::fs::remove_dir_all(&home).unwrap();
     }

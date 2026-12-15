@@ -57,6 +57,7 @@ import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
 import {
   mergeExternalSessions,
   preserveUnscannedSessions,
+  setSessionCustomTitle,
   visibleSessions,
 } from "./session-utils";
 import type { ChatStore } from "./types";
@@ -1719,8 +1720,11 @@ export function createSessionActions(
     renameSession: async (engine, sessionId, title) => {
       try {
         await ipc.renameSession(engine, sessionId, title);
+        set((s) => ({
+          sessions: setSessionCustomTitle(s.sessions, engine, sessionId, title),
+          actionError: null,
+        }));
         await get().refreshSessions();
-        set({ actionError: null });
       } catch (error) {
         set({ actionError: errorText(error) });
       }

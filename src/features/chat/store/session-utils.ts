@@ -83,6 +83,27 @@ export function preserveUnscannedSessions(
   return missing.length === 0 ? refreshed : [...refreshed, ...missing];
 }
 
+/** Apply a successfully saved GUI rename immediately. Live sessions may not
+ * have a backend history row yet, so their optimistic metadata must carry the
+ * new name until the next scan publishes the indexed row. */
+export function setSessionCustomTitle(
+  sessions: SessionMeta[],
+  engine: string,
+  sessionId: string,
+  title: string,
+): SessionMeta[] {
+  const customTitle = title.trim() || null;
+  let changed = false;
+  const next = sessions.map((session) => {
+    if (session.engine !== engine || session.sessionId !== sessionId) {
+      return session;
+    }
+    changed = true;
+    return { ...session, customTitle };
+  });
+  return changed ? next : sessions;
+}
+
 /** Append committed timeline rows, assigning seq after the session's last
  * row; `patch` carries any extra per-site session changes. */
 export function appendCommittedRows(

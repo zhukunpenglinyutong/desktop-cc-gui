@@ -984,6 +984,15 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY(engine, session_id)
         );
         CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace_path);
+        -- App-owned names for engines whose title is not written back to the
+        -- CLI. A live session is visible before its transcript has been
+        -- indexed, so the override must not require a `sessions` row.
+        CREATE TABLE IF NOT EXISTS session_custom_titles(
+            engine TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            PRIMARY KEY(engine, session_id)
+        );
         -- App-owned archive markers. CLI transcripts remain untouched; the
         -- independent marker survives scanner upserts and workspace re-adds.
         -- The snapshot also covers plugin-fed remote sessions, which have no
