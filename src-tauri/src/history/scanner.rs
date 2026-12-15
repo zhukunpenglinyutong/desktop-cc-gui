@@ -83,7 +83,7 @@ pub(super) fn scan_with_guard(
 // ---------- phase helpers (each stage is lock-free except where noted) ----------
 
 /// Enumerate every candidate session file (filename/index engines use no content).
-fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
+fn gather_candidates(workspaces: &[String], _db: &crate::db::Db) -> Result<Vec<Candidate>, String> {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     // CodeBuddy project dirs are CLI-private, so attribution needs each
@@ -93,7 +93,7 @@ fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
     #[cfg(windows)]
     {
         let roots: Vec<_> = workspaces.iter().map(PathBuf::from).collect();
-        let mut files = discover_agy(&roots);
+        let mut files = discover_agy(&roots, _db)?;
         files.sort_unstable_by(|a, b| a.session_id.cmp(&b.session_id));
         for file in files {
             if seen_paths.insert(file.file_path.clone()) {
@@ -158,7 +158,7 @@ fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
             }
         }
     }
-    candidates
+    Ok(candidates)
 }
 
 /// Stat every candidate and fold (path, size, mtime) into one signature. The
@@ -890,7 +890,7 @@ fn scan_inner(
     _guard: &parking_lot::MutexGuard<'_, ()>,
 ) -> Result<ScanReport, String> {
     let workspaces = db.workspace_paths()?;
-    let candidates = gather_candidates(&workspaces);
+    let candidates = gather_candidates(&workspaces, db)?;
     let (accepted, accepted_signature) = db.accepted_internal_frame_index()?;
     let (stats, signature) = stat_all(&workspaces, &candidates, &accepted_signature);
     let Some(tier1) = tier1_gate(db, signature)? else {
@@ -1044,7 +1044,8 @@ pub(super) mod tests {
     /// `DSH_HOME` / `CODEX_HOME` 这类变量时，扫描会落到 scratch 之外的目录，看不到
     /// 测试布置的会话文件，于是同一套测试随环境变红、且只红在设过变量的机器上。
     /// 所以这些变量在 `set` 时一并摘掉、`drop` 时按原样恢复。
-    const ENGINE_HOME_KEYS: [&str; 6] = [
+    const ENGINE_HOME_KEYS: [&str; 7] = [
+        "ANTIGRAVITY_HOME",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "KIMI_HOME",
@@ -1107,6 +1108,99 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_agy_keeps_previous_project_when_latest_conversation_changes() {
+        let home = scratch_dir("agy-cache-advance");
+        let _guard = HomeGuard::set(&home);
+        let agy = crate::engine::agy::agy_home();
+        let cache = agy.join("cache/last_conversations.json");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(agy.join("conversations")).unwrap();
+        let index = rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT);",
+            )
+            .unwrap();
+        let db_path = home.join("app.db");
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        let project = r"D:\Projects\demo";
+        let extra = r"E:\Docs";
+        register_workspace(&db, "project", Path::new(project));
+        register_workspace(&db, "docs", Path::new(extra));
+        let add = |id: &str| {
+            index
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2)",
+                    [
+                        id,
+                        r#"["file:///E:/Docs/manual","file:///D:/Projects/demo"]"#,
+                    ],
+                )
+                .unwrap();
+            let file = agy.join("conversations").join(format!("{id}.db"));
+            rusqlite::Connection::open(file)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);
+                 INSERT INTO steps VALUES (0, 14, X'0A0A120870726F6A65637421');",
+                )
+                .unwrap();
+            std::fs::write(&cache, serde_json::json!({(project):id}).to_string()).unwrap();
+        };
+        let owners = |db: &crate::db::Db| {
+            let conn = db.read();
+            let mut stmt = conn.prepare(
+                "SELECT workspace_path FROM sessions WHERE engine='agy' AND message_count=1 ORDER BY session_id",
+            ).unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        add("a");
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project]);
+        drop(db);
+        add("b");
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+
+        // Reproduce an older install with a real, but incorrect, cached owner.
+        std::fs::write(
+            &cache,
+            serde_json::json!({(extra):"a", (project):"b"}).to_string(),
+        )
+        .unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [extra, project]);
+        std::fs::write(&cache, serde_json::json!({(project):"b"}).to_string()).unwrap();
+        db.add_granted_root(r"E:\Docs\manual").unwrap();
+        db.add_granted_root(r"D:\").unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+        assert_eq!(scan_with(&db, || {}).unwrap().reparsed, 0);
+
+        // The first GUI launch wins over conflicting summaries and later cache entries.
+        db.remember_agy_workspace("a", project).unwrap();
+        db.remember_agy_workspace("a", extra).unwrap();
+        drop(db);
+        std::fs::write(&cache, serde_json::json!({(extra):"a"}).to_string()).unwrap();
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+        super::super::reader::delete_session_blocking(&db, "agy", "a").unwrap();
+        assert_eq!(owners(&db), [project]);
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(index);
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1489,7 +1583,7 @@ pub(super) mod tests {
         std::fs::write(&retry_path, "not a session\n").map_err(|e| e.to_string())?;
         let workspace_paths = vec![workspace.to_string_lossy().to_string()];
         let (_, malformed_signature) =
-            stat_all(&workspace_paths, &gather_candidates(&workspace_paths), "");
+            stat_all(&workspace_paths, &gather_candidates(&workspace_paths, &db)?, "");
         assert_ne!(malformed_signature, original_signature);
 
         let partial = scan_with(&db, || {})?;
@@ -1529,7 +1623,7 @@ pub(super) mod tests {
                 )
                 .map_err(|e| e.to_string())?;
             let (_, repaired_signature) =
-                stat_all(&workspace_paths, &gather_candidates(&workspace_paths), "");
+                stat_all(&workspace_paths, &gather_candidates(&workspace_paths, &db)?, "");
             assert_eq!(version, TITLE_VERSION);
             assert_eq!(signature, repaired_signature);
             assert_eq!(retry_title, "repaired title");

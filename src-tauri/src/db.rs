@@ -227,6 +227,23 @@ impl Db {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    /// The native id can arrive before the first history scan. Only a real
+    /// launch can establish this binding, never an inferred summary owner.
+    #[cfg(windows)]
+    pub(crate) fn remember_agy_workspace(
+        &self,
+        session_id: &str,
+        workspace_path: &str,
+    ) -> rusqlite::Result<()> {
+        self.0.lock().execute(
+            "INSERT OR IGNORE INTO session_workspaces(engine, session_id, workspace_path)
+             SELECT 'agy', ?1, path FROM workspaces WHERE path=?2 AND trim(?1)<>''",
+            [session_id, workspace_path],
+        )?;
+        Ok(())
+    }
+
     /// Per-plugin KV value (plugins::plugin_storage_get). Stored as JSON text;
     /// a corrupt row surfaces as an error instead of a silent `None` so the
     /// plugin host notices instead of losing state quietly.
@@ -876,6 +893,12 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS granted_roots(
             path TEXT PRIMARY KEY,
             granted_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS session_workspaces(
+            engine TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            workspace_path TEXT NOT NULL REFERENCES workspaces(path) ON DELETE CASCADE,
+            PRIMARY KEY(engine, session_id)
         );
         CREATE TABLE IF NOT EXISTS web_devices(
             id TEXT PRIMARY KEY,

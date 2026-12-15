@@ -1256,6 +1256,7 @@ pub(super) fn delete_session_blocking(
         "session_models",
         "session_efforts",
         "session_providers",
+        "session_workspaces",
         "session_archives",
     ] {
         tx.execute(

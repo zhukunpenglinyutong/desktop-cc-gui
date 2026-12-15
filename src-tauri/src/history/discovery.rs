@@ -1201,13 +1201,101 @@ fn discover_grok_in(sessions_root: &Path, workspace: &Path) -> Vec<SessionFile> 
     out
 }
 
-/// Antigravity conversations live under `~/.gemini/antigravity-cli/` as
-/// sqlite files, indexed by `conversation_summaries.db` (`workspace_uris`).
+#[cfg(windows)]
+#[derive(Default)]
+struct AgyWorkspaces {
+    launched: std::collections::HashMap<String, PathBuf>,
+    indexed: std::collections::HashMap<String, PathBuf>,
+    granted: std::collections::HashSet<PathBuf>,
+}
+
+#[cfg(windows)]
+impl AgyWorkspaces {
+    fn load(db: &crate::db::Db) -> Result<Self, String> {
+        let granted = db.granted_roots()?.into_iter().map(PathBuf::from).collect();
+        let conn = db.read();
+        let read_paths = |sql| -> rusqlite::Result<_> {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    PathBuf::from(r.get::<_, String>(1)?),
+                ))
+            })?;
+            rows.collect()
+        };
+        Ok(Self {
+            launched: read_paths(
+                "SELECT session_id, workspace_path FROM session_workspaces WHERE engine='agy'",
+            )
+            .map_err(|e| e.to_string())?,
+            indexed: read_paths(
+                "SELECT session_id, workspace_path FROM sessions WHERE engine='agy'",
+            )
+            .map_err(|e| e.to_string())?,
+            granted,
+        })
+    }
+
+    // CLI summaries also list every --add-dir. Only exact grants are extras:
+    // a project can itself be a child of a granted drive. With ambiguous
+    // evidence, keep a still-matching owner when the latest-id cache moves on.
+    fn summary_owner<'a>(
+        &self,
+        id: &str,
+        paths: impl Iterator<Item = PathBuf>,
+        owner: impl Fn(&Path) -> Option<&'a PathBuf>,
+    ) -> Option<&'a PathBuf> {
+        let mut first = None;
+        let mut previous = None;
+        let mut primary = None;
+        let mut ambiguous = false;
+        for path in paths {
+            let Some(workspace) = owner(&path) else {
+                continue;
+            };
+            first.get_or_insert(workspace);
+            if self.indexed.get(id) == Some(workspace) {
+                previous = Some(workspace);
+            }
+            if !self.granted.contains(&path) {
+                ambiguous |= primary.is_some_and(|other| other != workspace);
+                primary = Some(workspace);
+            }
+        }
+        if ambiguous {
+            previous.or(first)
+        } else {
+            primary.or(previous).or(first)
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn discover_agy(
+    workspaces: &[PathBuf],
+    db: &crate::db::Db,
+) -> Result<Vec<SessionFile>, String> {
+    let hints = AgyWorkspaces::load(db)?;
+    Ok(discover_agy_in(
+        &crate::engine::agy::agy_home(),
+        workspaces,
+        &hints,
+    ))
+}
+
+#[cfg(not(windows))]
 pub(super) fn discover_agy(workspaces: &[PathBuf]) -> Vec<SessionFile> {
     discover_agy_in(&crate::engine::agy::agy_home(), workspaces)
 }
 
-fn discover_agy_in(home: &Path, workspaces: &[PathBuf]) -> Vec<SessionFile> {
+/// Antigravity conversations live under `~/.gemini/antigravity-cli/` as
+/// sqlite files, indexed by `conversation_summaries.db` (`workspace_uris`).
+fn discover_agy_in(
+    home: &Path,
+    workspaces: &[PathBuf],
+    #[cfg(windows)] hints: &AgyWorkspaces,
+) -> Vec<SessionFile> {
     let owner = |path: &Path| {
         workspaces
             .iter()
@@ -1235,11 +1323,12 @@ fn discover_agy_in(home: &Path, workspaces: &[PathBuf]) -> Vec<SessionFile> {
                     let Ok(uris) = serde_json::from_str::<Vec<String>>(&uris) else {
                         continue;
                     };
-                    if let Some(workspace) = uris
-                        .iter()
-                        .filter_map(|uri| file_uri_path(uri))
-                        .find_map(|path| owner(&path))
-                    {
+                    let paths = uris.iter().filter_map(|uri| file_uri_path(uri));
+                    #[cfg(windows)]
+                    let workspace = hints.summary_owner(&id, paths, owner);
+                    #[cfg(not(windows))]
+                    let workspace = paths.filter_map(|path| owner(&path)).next();
+                    if let Some(workspace) = workspace {
                         by_id.entry(id).or_insert(workspace);
                     }
                 }
@@ -1262,6 +1351,13 @@ fn discover_agy_in(home: &Path, workspaces: &[PathBuf]) -> Vec<SessionFile> {
                     by_id.entry(id.to_string()).or_insert(workspace);
                 }
             }
+        }
+    }
+
+    #[cfg(windows)]
+    for (id, workspace) in &mut by_id {
+        if let Some(launched) = hints.launched.get(id).and_then(|path| owner(path)) {
+            *workspace = launched;
         }
     }
 
@@ -1642,7 +1738,7 @@ mod tests {
             [root.clone(), extra.clone(), project.clone()],
             [project.clone(), extra.clone(), root],
         ] {
-            let files = discover_agy_in(&home, &workspaces);
+            let files = discover_agy_in(&home, &workspaces, &AgyWorkspaces::default());
             let mut ids: Vec<_> = files.iter().map(|file| file.session_id.as_str()).collect();
             ids.sort_unstable();
             assert_eq!(ids, ["cached", "fallback", "uri-only"]);

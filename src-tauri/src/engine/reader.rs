@@ -394,6 +394,16 @@ impl TurnCore {
         }
         state.native_session_id = Some(id.to_string());
         self.registry.rekey(&self.run_id, id.to_string());
+        #[cfg(windows)]
+        if self.engine_id == "agy" {
+            if let (Some(db), Some(workspace)) =
+                (&self.db, crate::mcp::workspace_for_run(&self.run_id))
+            {
+                if let Err(error) = db.remember_agy_workspace(id, &workspace) {
+                    eprintln!("[agy] failed to remember launch workspace: {error}");
+                }
+            }
+        }
         if announce {
             state.push(
                 &self.sink,
@@ -1927,6 +1937,51 @@ mod staging_tests {
     struct Noop;
     impl event_sink::Emit for Noop {
         fn emit_json(&self, _: &str, _: &str) {}
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn agy_session_id_records_launch_workspace_before_first_scan() {
+        let dir = std::env::temp_dir().join(format!("ccgui-agy-launch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::open_at(&dir.join("app.db")).unwrap());
+        let project = r"D:\Projects\demo";
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id,path,name) VALUES('demo',?1,'demo')",
+                [project],
+            )
+            .unwrap();
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(Arc::new(Noop)),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "agy".into(),
+            run_id: "agy-launch-workspace".into(),
+            db: Some(Arc::clone(&db)),
+            followup: None,
+        };
+        crate::mcp::register_run(&core.run_id, project);
+        core.dispatch_event(
+            &mut TurnState::new(None),
+            EngineEvent::SessionId("session".into()),
+        );
+        crate::mcp::mark_run_ended(&core.run_id);
+        let owner: String = db.read().query_row(
+            "SELECT workspace_path FROM session_workspaces WHERE engine='agy' AND session_id='session'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(owner, project);
+        db.0.lock()
+            .execute("DELETE FROM workspaces WHERE id='demo'", [])
+            .unwrap();
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(core);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
