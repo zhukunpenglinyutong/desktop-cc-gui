@@ -110,6 +110,8 @@ pub struct RunActivity {
     touched_ms: i64,
     #[serde(skip)]
     pending_tool_permissions: std::collections::HashSet<String>,
+    #[serde(skip)]
+    claude_tasks: std::collections::HashSet<String>,
 }
 
 impl RunActivity {
@@ -137,6 +139,7 @@ impl RunActivity {
             now_ms: now,
             touched_ms: now,
             pending_tool_permissions: std::collections::HashSet::new(),
+            claude_tasks: std::collections::HashSet::new(),
         }
     }
 
@@ -201,7 +204,9 @@ impl RunActivity {
                 ..
             } => {
                 if role == "tool" {
-                    if result.is_some() {
+                    if result.as_ref().is_some_and(|result| result["status"] == "running") {
+                        self.content("tool_output", now);
+                    } else if result.is_some() {
                         self.finish_tool(tool_call_id.as_deref(), text);
                         self.content("tool_result", now);
                     } else if *patch {
@@ -213,6 +218,14 @@ impl RunActivity {
                     }
                 } else {
                     self.content("message", now);
+                }
+            }
+            EngineEvent::ToolOutput { .. } => self.content("tool_output", now),
+            EngineEvent::ClaudeTask { id, status, .. } => {
+                if status == "running" && self.claude_tasks.len() < 256 {
+                    self.claude_tasks.insert(id.clone());
+                } else if status != "running" {
+                    self.claude_tasks.remove(id);
                 }
             }
             // A usage report ends the response, as it closes reader.rs's
@@ -532,6 +545,13 @@ pub(crate) fn tool_permission_requested(run_id: &str, engine: &str, request_id: 
             .pending_tool_permissions
             .insert(request_id.to_string());
     });
+}
+
+pub(crate) fn owns_claude_task(run_id: &str, task_id: &str) -> bool {
+    RUNS.lock().ok().is_some_and(|runs| {
+        runs.get(run_id)
+            .is_some_and(|run| run.engine == "claude" && run.claude_tasks.contains(task_id))
+    })
 }
 
 /// The run's reader context is gone: nothing will update this entry again.

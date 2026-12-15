@@ -510,7 +510,7 @@ describe("refreshSubagentStatus", () => {
 
     await actions.refreshSubagentStatus(KEY);
 
-    expect(deriveAgentTaskSteps(store.getState().bySession[KEY].messages, false, "omp")[0].state).toBe("complete");
+    expect(deriveAgentTaskSteps(store.getState().bySession[KEY].messages, false, "omp")[0].state).toBe("failed");
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -578,17 +578,17 @@ describe("refreshSubagentStatus", () => {
     expect(store.getState().bySession[KEY].messages).toHaveLength(2);
   });
 
-  it("does not settle a live re-dispatch from an older completion", async () => {
+  it.each(["completed", "failed", "stopped"])("does not settle a live re-dispatch from an older %s receipt", async (terminal) => {
     // The old completion is already folded into the cached transcript; the new
     // turn re-dispatches the same name and has not reached disk yet, so a
     // refresh only sees the old delivery. It must not end the new run.
-    const oldCompletion = status(2, [{ id: "Worker", status: "completed" }], "2026-10-28T00:00:01Z");
+    const oldCompletion = status(2, [{ id: "Worker", status: terminal }], "2026-10-28T00:00:01Z");
     const live = [
       { seq: 10, role: "user", text: "Run Worker again", ts: null },
       dispatch(11, ["Worker"], "2026-10-28T00:10:00Z"),
     ];
     const { store, actions, loadHistoryPage } = setup(live, [dispatch(1), oldCompletion]);
-    loadHistoryPage.mockResolvedValue(page([status(2, [{ id: "Worker", status: "completed" }], "2026-10-28T00:00:01Z")]));
+    loadHistoryPage.mockResolvedValue(page([status(2, [{ id: "Worker", status: terminal }], "2026-10-28T00:00:01Z")]));
 
     await actions.refreshSubagentStatus(KEY);
 
@@ -596,7 +596,7 @@ describe("refreshSubagentStatus", () => {
     expect(
       deriveAgentTaskSteps([...session.subagentHistory, ...session.messages], false, "omp")
         .map((step) => step.state),
-    ).toEqual(["complete", "active"]);
+    ).toEqual([terminal === "completed" ? "complete" : terminal, "active"]);
     expect(session.messages.filter((row) => row.role === AGENT_STATUS_ROLE)).toHaveLength(0);
   });
 
@@ -915,7 +915,7 @@ describe("reloadSession with a status read in flight", () => {
       .mockReturnValueOnce(read.promise)
       .mockReturnValueOnce(reloaded.promise);
 
-    void actions.refreshSubagentStatus(KEY);
+    const statusRead = actions.refreshSubagentStatus(KEY);
     await vi.advanceTimersByTimeAsync(0);
     expect(loadHistoryPage).toHaveBeenCalledTimes(1);
 
@@ -926,6 +926,7 @@ describe("reloadSession with a status read in flight", () => {
     // The read settles while the reload is still waiting on its own page.
     read.resolve(page([status(9, [{ id: "Worker", status: "completed" }], "2026-10-28T00:00:09Z")]));
     await vi.advanceTimersByTimeAsync(0);
+    await statusRead;
 
     reloaded.resolve(page([
       dispatch(),

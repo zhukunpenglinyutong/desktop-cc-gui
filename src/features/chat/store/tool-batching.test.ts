@@ -180,6 +180,22 @@ describe("ordered tool batches", () => {
     expect(changed).not.toHaveBeenCalled();
   });
 
+  it("targets explicit tool call ids exactly and ignores unknown ids", () => {
+    const { store, deps } = setup();
+    handleEngineEvents([
+      tool("Read", { toolCallId: "call-a", args: { call: "a" } }),
+      tool("Read", { toolCallId: "call-b", args: { call: "b" } }),
+      tool("Read", { patch: true, toolCallId: "call-b", result: "matched" }),
+      tool("Read", { patch: true, toolCallId: "missing-call", result: "must not land" }),
+    ], deps);
+
+    expect(store.getState().bySession[KEY].messages).toMatchObject([
+      { text: "Read", toolCallId: "call-a", args: { call: "a" } },
+      { text: "Read", toolCallId: "call-b", args: { call: "b" }, result: "matched" },
+    ]);
+    expect(store.getState().bySession[KEY].messages[0].result).toBeUndefined();
+  });
+
   it("deduplicates independently decoded results without hiding nested changes", () => {
     const result = { content: [{ type: "text", text: "ok" }], isError: false };
     const row: Message = { seq: 1, role: "tool", text: "Read", ts: null, args: {}, result };
@@ -285,7 +301,7 @@ describe("ordered tool batches", () => {
     flushPendingStreams(deps.set);
     const session = store.getState().bySession[KEY];
     expect(session.messages.map(({ role, text }) => [role, text])).toEqual([
-      ["thinking", "reason"], ["assistant", "before"], ["tool", "Read"], ["assistant", "between"], ["assistant", "after"],
+      ["thinking", "reason"], ["assistant", "before"], ["tool", "Read"], ["assistant", "betweenafter"],
     ]);
     expect(session.messages.every((message) => !message.live)).toBe(true);
     expect(session.messages[2]).toMatchObject({ args: { path: "file" }, result: "ok" });
@@ -419,10 +435,10 @@ describe("ordered tool batches", () => {
     expect(runRouting.get("new-run")).toBe(KEY);
   });
 
-  it("still drains pending text and settles live rows for an unmatched patch", () => {
+  it("drains pending text and keeps live rows open for an unmatched patch", () => {
     const { store, deps } = setup();
     handleEngineEvents([event("delta", "visible"), tool("Missing", { patch: true, args: {} })], deps);
-    expect(store.getState().bySession[KEY].messages).toMatchObject([{ role: "assistant", text: "visible", live: false }]);
+    expect(store.getState().bySession[KEY].messages).toMatchObject([{ role: "assistant", text: "visible", live: true }]);
     expect(drainPending(KEY)).toBeNull();
   });
 });

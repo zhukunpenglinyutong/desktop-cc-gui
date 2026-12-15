@@ -25,6 +25,7 @@ function harness() {
   };
   return {
     set,
+    delta: (text: string) => set((s) => ({ bySession: { k: { ...s.bySession.k, messages: applyStreamParts(s.bySession.k.messages, [{ kind: "delta", text }], null) } } })),
     messages: () => state.bySession.k.messages,
   };
 }
@@ -95,6 +96,69 @@ describe("single tool events across flushes", () => {
       "Task #3 created successfully: C",
       "Task #4 created successfully: D",
     ]);
+  });
+
+  it("does not route an unknown tool call receipt to a same-name sibling", () => {
+    const h = harness();
+    appendToolMessages(h.set, "k", [
+      { text: "Bash", args: { command: "sleep 120" }, toolCallId: "call-a" },
+      { text: "Bash", args: { command: "sleep 180" }, toolCallId: "call-b" },
+    ], null);
+
+    appendToolMessages(h.set, "k", [
+      { text: "Bash", patch: true, toolCallId: "unknown-call", result: { status: "completed" } },
+    ], null);
+
+    expect(h.messages().map((message) => message.result)).toEqual([undefined, undefined]);
+  });
+
+  it("keeps Codex partial command output on its own tool call", () => {
+    const h = harness();
+    appendToolMessages(h.set, "k", [
+      { text: "exec_command", args: { cmd: "sleep 120" }, toolCallId: "call-a" },
+      { text: "exec_command", args: { cmd: "sleep 180" }, toolCallId: "call-b" },
+    ], null);
+
+    appendToolMessages(h.set, "k", [
+      { text: "exec_command", patch: true, partialResult: true, toolCallId: "call-b", result: { aggregatedOutput: "B output" } },
+      { text: "exec_command", patch: true, partialResult: true, toolCallId: "missing-call", result: { aggregatedOutput: "stray output" } },
+    ], null);
+
+    expect(h.messages().map((message) => message.result)).toEqual([undefined, { aggregatedOutput: "B output" }]);
+  });
+
+  it("settles live text only when a new call reaches its ordered position", () => {
+    const h = harness();
+    h.delta("live reply");
+    appendToolMessages(h.set, "k", [
+      { text: "prior result", patch: true, result: "done" },
+      { text: "exec_command", toolCallId: "next" },
+    ], null);
+    expect(h.messages().find(message => message.role === "assistant")?.live).toBe(false);
+    expect(h.messages().at(-1)).toMatchObject({ role: "tool", toolCallId: "next" });
+  });
+
+  it("keeps Chinese, emoji and Markdown in one live reply across command output and unknown errors", () => {
+    const h = harness();
+    appendToolMessages(h.set, "k", [{ text: "exec_command", toolCallId: "c" }], null);
+    h.delta("**中文");
+    const reply = h.messages()[1];
+    appendToolMessages(h.set, "k", [
+      { text: "exec_command", patch: true, partialResult: true, toolCallId: "c", result: { aggregatedOutput: "log" } },
+      { text: "", patch: true, toolCallId: "missing", result: { isError: true } },
+    ], null);
+    expect(h.messages()[1]).toBe(reply);
+    h.delta("🧪**");
+    expect(h.messages().filter((m) => m.role === "assistant")).toMatchObject([{ text: "**中文🧪**", live: true }]);
+    expect(h.messages()).toHaveLength(2);
+  });
+
+  it("does not overwrite a successful Read from an unknown nameless failure receipt", () => {
+    const h = harness();
+    appendToolMessages(h.set, "k", [{ text: "Read", toolCallId: "read", result: "original content" }], null);
+    const before = h.messages();
+    appendToolMessages(h.set, "k", [{ text: "", patch: true, toolCallId: "unknown", result: { isError: true, aggregatedOutput: "error" } }], null);
+    expect(h.messages()).toBe(before);
   });
 
   it("stamps model and effort on assistant stream messages", () => {

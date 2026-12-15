@@ -7,6 +7,7 @@ import type { Message } from "@/lib/ipc";
 import { isWeb } from "@/lib/platform";
 import { useChatStore } from "../store";
 import { useScopedSessionKey } from "../split/session-scope";
+import { runStatusAnchorId } from "./RunStatusStrip";
 
 const ACTION_BUTTON =
   "inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 text-caption-1-medium transition-colors";
@@ -36,7 +37,11 @@ export function GrantCard({ message }: { message: Message }) {
   };
 
   return (
-    <div className="flex max-w-[85%] flex-col gap-2 rounded-xl border border-border-secondary bg-background-secondary-default px-3.5 py-2.5 text-left">
+    <div
+      id={key ? runStatusAnchorId(key, `grant-${message.seq}`) : undefined}
+      tabIndex={-1}
+      className="flex max-w-[85%] flex-col gap-2 rounded-xl border border-border-secondary bg-background-secondary-default px-3.5 py-2.5 text-left"
+    >
       <div className="flex items-center gap-1.5 text-caption-1-medium text-text-primary">
         <FolderLock className="size-3.5 shrink-0 text-foreground-icon-secondary" aria-hidden />
         {t(path ? "chat.grantTitle" : "chat.grantTitleAction")}

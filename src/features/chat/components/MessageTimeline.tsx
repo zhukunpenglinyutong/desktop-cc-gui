@@ -1,6 +1,6 @@
 import { parseTextReferenceLocation } from "@/features/files/text-reference";
 import { joinPath, useFilesStore } from "@/features/files/store";
-import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from "react";
+import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from "react";
 import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import Copy from "lucide-react/dist/esm/icons/copy";
@@ -25,6 +25,8 @@ import { MessageImages } from "./MessageImages";
 import { GrantCard } from "./GrantCard";
 import { QuestionRecord } from "./QuestionCard";
 import { PlanReviewCard } from "./PlanReviewCard";
+import { runStatusAnchorId } from "./RunStatusStrip";
+import { GrantNavigationContext, type RevealGrant } from "./grant-navigation";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
 import { ConversationToc } from "./ConversationToc";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
@@ -46,6 +48,7 @@ import { BotAvatarView } from "@/features/bots/bot-avatar";
 import { avatarFromLegacyIcon } from "@/features/bots/bot-avatar-model";
 import { useBotStore } from "@/features/bots/bot-store";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
+import { historyBeforeTextGrowth } from "../store/stream";
 import { TimelineVisibleContext, useTimelineVisible } from "./timeline-visibility";
 import { FindOnlyPanel } from "@/components/base/find-panel/find-only-panel";
 import {
@@ -958,15 +961,13 @@ export const MessageTimeline = memo(function MessageTimeline({
   // 分叉入口的可用性在这里取一次再往下传（而不是每行各订阅一次）：会话目录
   // 是长列表，逐行订阅会在每个流式 flush 里重扫一遍。
   const scoped = useScopedSession();
-  const sessionRemote = useChatStore((s) => {
+  const sessions = useChatStore((s) => s.sessions);
+  const sessionRemote = useMemo(() => {
     const engine = scoped?.engine;
     const sessionId = scoped?.sessionId;
     if (!engine || !sessionId) return false;
-    return s.sessions.some(
-      (meta) =>
-        meta.engine === engine && meta.sessionId === sessionId && meta.remote === true,
-    );
-  });
+    return sessions.some((meta) => meta.engine === engine && meta.sessionId === sessionId && meta.remote === true);
+  }, [sessions, scoped?.engine, scoped?.sessionId]);
   const activeSessionKey = scoped
     ? sessionKey(scoped.engine, scoped.sessionId, scoped.workspacePath)
     : null;
@@ -975,16 +976,17 @@ export const MessageTimeline = memo(function MessageTimeline({
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const buildTimeline = useMemo(createTimelineRowsBuilder, []);
-  const { layout, rows: currentRows } = useMemo(
+  const { layout, rows: currentRows, structure } = useMemo(
     () => buildTimeline(session.messages), [buildTimeline, session.messages],
   );
   // 结构快照里的消息与行成对使用（分叉锚点按消息对象查找）。正文与思考的
   // 增量不影响用户锚点、行键和分组。渲染、搜索和跟随滚动则始终读取最新内容。
   const { messages: items, rows } = layout;
+  const history = historyBeforeTextGrowth(session.messages);
   const forkAnchors = useMemo(() => resolveForkAnchors(items), [items]);
   // Anchor rail: one dash per user message (reference: messageAnchors).
   const buildAnchorRows = useMemo(createAnchorRowsBuilder, []);
-  const anchors = useMemo(() => buildAnchorRows(rows), [buildAnchorRows, rows]);
+  const anchors = useMemo(() => buildAnchorRows(structure), [buildAnchorRows, structure]);
   // Per-timeline, not a module singleton: ChatConversation remounts this
   // with key={sessionKey}, so a tab switch gets a fresh set. Prime from
   // the first snapshot that already has rows so history / tab-open does
@@ -999,20 +1001,20 @@ export const MessageTimeline = memo(function MessageTimeline({
   }
   // Key of the last process row — the one that stays expanded by default.
   const lastProcessKey = useMemo(() => {
-    for (let i = rows.length - 1; i >= 0; i--) {
-      if (rows[i].kind === "process") return rowKey(rows[i]);
+    for (let i = structure.length - 1; i >= 0; i--) {
+      if (structure[i].kind === "process") return rowKey(structure[i]);
     }
     return null;
-  }, [rows]);
+  }, [structure]);
   // Whether assistant text follows a process run in the same turn. That is
   // when the run may fold (setting on): folding on a thinking-settled edge
   // hides a process whose tools are still running. O(n) reverse scan, reset
   // at every user/curtain turn boundary.
   const processAnswered = useMemo(() => {
-    const answered = new Array<boolean>(rows.length).fill(false);
+    const answered = new Array<boolean>(structure.length).fill(false);
     let textAfter = false;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const row = rows[i];
+    for (let i = structure.length - 1; i >= 0; i--) {
+      const row = structure[i];
       if (row.kind === "curtain") {
         textAfter = false;
       } else if (row.kind === "process") {
@@ -1024,7 +1026,7 @@ export const MessageTimeline = memo(function MessageTimeline({
       }
     }
     return answered;
-  }, [rows]);
+  }, [structure]);
   // Live stream rows are ordinary rows that grow in place; the only extra
   // tail item is the turn-status indicator below them.
   // The tail indicator stays mounted AND visible for the whole turn — a
@@ -1041,11 +1043,11 @@ export const MessageTimeline = memo(function MessageTimeline({
   // `message.live`。
   const turnStartSeq = useMemo(() => {
     if (!streaming) return null;
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      if (items[i].role === "user") return items[i].seq;
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      if (history[i].role === "user") return history[i].seq;
     }
     return null;
-  }, [items, streaming]);
+  }, [history, streaming]);
   // The tail item is the turn-status indicator (or the grey compaction line).
   // A compaction keeps it mounted even between sends, so the line does not
   // blink out in the gap between the compact turn and the resume turn.
@@ -1089,6 +1091,47 @@ export const MessageTimeline = memo(function MessageTimeline({
     atBottomRef,
     userPausedRef,
   });
+
+  const grantNavigation = useContext(GrantNavigationContext);
+  const [grantFocus, setGrantFocus] = useState<{ seq: number } | null>(null);
+  const grantRowIndex = useMemo(() => grantFocus ? structure.findIndex((row) =>
+    row.kind === "msg" && row.message.role === "grant" && row.message.seq === grantFocus.seq,
+  ) : -1, [grantFocus, structure]);
+
+  useLayoutEffect(() => {
+    if (!visible || !grantNavigation) return;
+    const revealGrant: RevealGrant = (key, seq) => {
+      if (key === activeSessionKey) setGrantFocus({ seq });
+    };
+    grantNavigation.current = revealGrant;
+    return () => {
+      if (grantNavigation.current === revealGrant) grantNavigation.current = null;
+    };
+  }, [activeSessionKey, grantNavigation, visible]);
+
+  useLayoutEffect(() => {
+    if (!visible || !grantFocus || grantRowIndex < 0) return;
+    clearTurnSelection();
+    userPausedRef.current = true;
+    atBottomRef.current = false;
+    virtualizer.scrollToIndex(grantRowIndex, { align: "center", behavior: "instant" });
+  }, [visible, grantFocus, grantRowIndex, clearTurnSelection, userPausedRef, atBottomRef, virtualizer]);
+
+  // The virtualizer commits a new range after the scroll. Transfer focus
+  // only when the target card is present inside this pane's timeline.
+  useLayoutEffect(() => {
+    if (!grantFocus) return;
+    if (!visible || !activeSessionKey || grantRowIndex < 0) {
+      setGrantFocus(null);
+      return;
+    }
+    const id = runStatusAnchorId(activeSessionKey, `grant-${grantFocus.seq}`);
+    const card = scrollRef.current?.querySelector<HTMLElement>(`[id="${id}"]`);
+    if (!card) return;
+    card.focus({ preventScroll: true });
+    setGrantFocus(null);
+  });
+
   const {
     searchOpen,
     setSearchOpen,
@@ -1329,7 +1372,7 @@ export const MessageTimeline = memo(function MessageTimeline({
                       thinkingAutoCollapse={thinkingAutoCollapse}
                       seenTools={seenTools}
                       searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
-                      forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
+                      forkAnchor={forkAnchorFor(structure[item.index], forkAnchors)}
                       sessionRemote={sessionRemote}
                       forkPending={forkPending}
                     />

@@ -316,7 +316,7 @@ function hasNewerJobEvidence(
       const row = transcript[i];
       if (row.role !== AGENT_STATUS_ROLE) continue;
       if (
-        statusJobEntries(row).some((job) => job.id === jobId && job.state === "complete") &&
+        statusJobEntries(row).some((job) => job.id === jobId && job.state !== "active" && job.state !== "paused") &&
         !isNewerTranscriptRow(candidate, row)
       ) {
         return true;
@@ -337,7 +337,7 @@ function hasNewerJobEvidence(
     if (message.ts && candidate.ts && !sameClock(message)) {
       if (dispatched) return liveRedispatch(message);
       return statusJobEntries(message).some(
-        (job) => job.id === jobId && job.state === "complete",
+        (job) => job.id === jobId && job.state !== "active" && job.state !== "paused",
       );
     }
     return dispatched || statusJobIds(message).includes(jobId);

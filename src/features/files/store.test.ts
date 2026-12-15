@@ -19,6 +19,7 @@ vi.mock("@/features/browser/store", () => ({
 import { useChatStore, type SessionState } from "@/features/chat/store";
 import { useGitStore } from "@/features/git/store";
 import { resetMissionStore, useMissionStore } from "@/features/mission/store";
+import { resetSubagentWorkbenchStore, useSubagentWorkbenchStore } from "@/features/subagents/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { fileTreeWorkspaceKey, useFilesStore } from "./store";
@@ -416,6 +417,8 @@ describe("文件打开时的中心面互斥", () => {
     usePluginTabsStore.setState({ tabs: ["plugin:demo:main"], activeId: "plugin:demo:main" });
     resetMissionStore();
     useMissionStore.setState({ open: true, active: true });
+    resetSubagentWorkbenchStore();
+    useSubagentWorkbenchStore.setState({ open: true, active: true });
     useGitStore.setState({
       diffView: { workspacePath: "/repo", target: { file: "a.ts", staged: false } },
     });
@@ -425,6 +428,7 @@ describe("文件打开时的中心面互斥", () => {
     usePluginHubStore.setState({ open: false, active: false, view: "market" });
     usePluginTabsStore.setState({ tabs: [], activeId: null });
     resetMissionStore();
+    resetSubagentWorkbenchStore();
     useGitStore.setState({ diffView: null });
   });
 
@@ -432,6 +436,7 @@ describe("文件打开时的中心面互斥", () => {
     expect(usePluginHubStore.getState().active).toBe(false);
     expect(usePluginTabsStore.getState().activeId).toBeNull();
     expect(useMissionStore.getState().active).toBe(false);
+    expect(useSubagentWorkbenchStore.getState().active).toBe(false);
     expect(useGitStore.getState().diffView).toBeNull();
     expect(browserMock.deactivate).toHaveBeenCalled();
   }

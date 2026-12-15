@@ -228,6 +228,7 @@ fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Mess
         ts: ts_ms.map(|n| n.to_string()),
         path: None,
         args: None,
+        tool_call_id: None,
         result: None,
         todos: None,
         usage: None,

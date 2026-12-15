@@ -4,6 +4,7 @@ import { useBrowserStore } from "@/features/browser/store";
 import { useGitStore } from "@/features/git/store";
 import { useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
+import { useSubagentWorkbenchStore } from "@/features/subagents/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { useChatStore } from "@/features/chat/store";
 import { useReleaseNotesTabStore } from "@/features/update/notes-tab";
@@ -271,6 +272,7 @@ function dismissNonFileSurfaces() {
   usePluginTabsStore.getState().deactivate();
   usePluginHubStore.getState().deactivate();
   useMissionStore.getState().deactivate();
+  useSubagentWorkbenchStore.getState().deactivate();
   useReleaseNotesTabStore.getState().deactivate();
 }
 

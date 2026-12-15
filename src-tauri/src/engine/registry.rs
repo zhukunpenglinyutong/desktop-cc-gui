@@ -202,7 +202,7 @@ impl ProcessRegistry {
         };
         for sender in pending {
             let _ = sender.send(Err(
-                "Codex turn ended before the answer was acknowledged".to_string(),
+                "The CLI exited before acknowledging the request".to_string(),
             ));
         }
     }

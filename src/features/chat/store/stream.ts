@@ -1,3 +1,4 @@
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import type { Message, TodosPayload } from "@/lib/ipc";
 import type { ResponseCheckState } from "../response-check";
 
@@ -299,6 +300,36 @@ const pendingStreams = new Map<string, PendingStream>();
 let rafScheduled = false;
 let fallbackScheduled = false;
 
+// Text-only flushes share one structural snapshot as long as the growing
+// reply keeps its summary/visibility state. Never retain a chain of copies.
+const textGrowthBase = new WeakMap<Message[], Message[]>();
+const replyFacts = new WeakMap<Message, number>();
+const NON_BLANK = 1;
+const HAS_CONTENT = 2;
+
+function textFacts(text: string): number {
+  return (/\S/.test(text) ? NON_BLANK : 0) |
+    (/[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(text) ? HAS_CONTENT : 0);
+}
+
+function replyFactsOf(message: Message): number {
+  let facts = replyFacts.get(message);
+  if (facts === undefined) {
+    facts = textFacts(message.text);
+    replyFacts.set(message, facts);
+  }
+  return facts;
+}
+
+export function assistantHasContent(message: Message): boolean {
+  // Placeholder segments such as "·" should not break up a tool group.
+  return Boolean(replyFactsOf(message) & HAS_CONTENT);
+}
+
+export function historyBeforeTextGrowth(messages: Message[]): Message[] {
+  return textGrowthBase.get(messages) ?? messages;
+}
+
 /** Fold stream parts into the message list in place. omp interleaves the
  *  thinking and text channels within ONE assistant message (GLM emits
  *  reasoning deltas between text deltas), so each channel must grow a
@@ -316,13 +347,16 @@ export function applyStreamParts(
   effort: string | null = null,
 ): Message[] {
   let out = messages;
+  let sameStructure = true;
   for (const part of parts) {
     if (!part.text) continue;
     const role = part.kind === "thinking" ? "thinking" : "assistant";
     // Scan back over live rows (the other channel) to this channel's row;
-    // stop at the first settled row — everything before it is history.
+    // stop at the first settled conversational row. Background status
+    // can arrive mid-stream without splitting the assistant's reply.
     let target = -1;
     for (let i = out.length - 1; i >= 0; i--) {
+      if (out[i].role === AGENT_STATUS_ROLE) continue;
       if (out[i].live) {
         if (out[i].role === role) {
           target = i;
@@ -335,9 +369,21 @@ export function applyStreamParts(
     if (target >= 0) {
       if (out === messages) out = messages.slice();
       const last = out[target];
-      out[target] = { ...last, text: last.text + part.text };
+      const grown = { ...last, text: last.text + part.text };
+      if (role === "assistant") {
+        const before = replyFactsOf(last);
+        // A Unicode code point can straddle two chunks. Include the last
+        // UTF-16 code unit when classifying growth at that boundary.
+        const after = before === (NON_BLANK | HAS_CONTENT)
+          ? before
+          : before | textFacts(last.text.slice(-1) + part.text);
+        if (before !== after) sameStructure = false;
+        replyFacts.set(grown, after);
+      }
+      out[target] = grown;
       continue;
     }
+    sameStructure = false;
     const seq = out.length ? out[out.length - 1].seq + 1 : 1;
     if (out === messages) out = messages.slice();
     out.push({
@@ -349,6 +395,7 @@ export function applyStreamParts(
       ...(role === "assistant" ? { model, effort } : {}),
     });
   }
+  if (sameStructure && out !== messages) textGrowthBase.set(out, historyBeforeTextGrowth(messages));
   return out;
 }
 
@@ -415,6 +462,7 @@ export interface ToolMessageInput {
   args?: unknown;
   patch?: boolean;
   result?: unknown;
+  partialResult?: boolean;
   /** The engine's id for the call. A result patch pairs to its call on this
    *  rather than on the tool name, which collides across parallel calls of
    *  the same tool (four `TaskCreate` in one batch all share a name). */
@@ -470,6 +518,7 @@ export function appendToolMessages<T extends BySessionSlice>(
     const writable = () => {
       if (messages === prev.messages) messages = messages.slice();
     };
+    let liveRowsSettled = false;
     const hasResults = tools.some((tool) => tool.patch && tool.result !== undefined);
     const emptyTools = new Map<string, { indices: number[]; cursor: number }>();
     const indicesBySeq = new Map<number, number[]>();
@@ -506,19 +555,19 @@ export function appendToolMessages<T extends BySessionSlice>(
       if (message.toolCallId && callRows.has(message.toolCallId)) callRows.set(message.toolCallId, index);
       if (message.args == null) emptyTools.get(message.text)?.indices.push(index);
     };
-    // Settle and index in one pass, reusing the private copy made when a
-    // pending stream was drained. Starts alone need no lookup tables.
+    // Index in the same pass when patches need lookup tables. Existing-call
+    // patches do not settle live text; a new call settles it at its position.
     for (let i = 0; i < messages.length; i++) {
       const message = messages[i];
-      if (message.live) {
-        writable();
-        messages[i] = { ...message, live: false };
-      }
       if (hasPatches) indexMessage(message, i);
     }
     for (const tool of tools) {
-      const { text, path, todos, args, patch, result, toolCallId } = tool;
+      const { text, path, todos, args, patch, result, partialResult, toolCallId } = tool;
       if (!patch) {
+        if (!liveRowsSettled) {
+          messages = settleLiveRows(messages);
+          liveRowsSettled = true;
+        }
         const message: Message = {
           role: "tool",
           text,
@@ -536,7 +585,15 @@ export function appendToolMessages<T extends BySessionSlice>(
         continue;
       }
       let target = -1;
-      if (toolCallId) target = callRows.get(toolCallId) ?? -1;
+      if (toolCallId) {
+        target = callRows.get(toolCallId) ?? -1;
+        // An explicit but unknown id is not permission to patch a same-name
+        // call. This can be a late receipt for a row outside loaded history.
+        if (target < 0) continue;
+      }
+      // Command output can only update its original call, even if that row
+      // is missing from the loaded history.
+      if (target < 0 && partialResult) continue;
       if (target < 0 && result !== undefined) {
         const cached = resultTargets.get(text);
         target = cached?.index ?? -1;
@@ -558,6 +615,8 @@ export function appendToolMessages<T extends BySessionSlice>(
         }
       }
       if (target < 0) continue;
+      // Updating an existing call is not a conversational boundary. Output
+      // can arrive between chunks of the same Markdown document.
       for (const index of indicesBySeq.get(messages[target].seq) ?? [target]) {
         const message = messages[index];
         const patchFields = result !== undefined

@@ -444,6 +444,7 @@ fn message_footprint(m: &Message) -> usize {
         + m.images.iter().map(|i| i.len()).sum::<usize>()
         + m.ts.as_deref().map(str::len).unwrap_or(0)
         + m.path.as_deref().map(str::len).unwrap_or(0)
+        + m.tool_call_id.as_deref().map(str::len).unwrap_or(0)
         + m.model.as_deref().map(str::len).unwrap_or(0)
         + m.effort.as_deref().map(str::len).unwrap_or(0)
         + m.args.as_ref().map(value_footprint).unwrap_or(0)
@@ -700,12 +701,17 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
         } else {
             None
         },
+        tool_call_id: message.tool_call_id.clone(),
         // Status snapshots and result presence matter; the full output still
         // lives in the paginated timeline and need not cross IPC twice.
         result: if delegation {
-            message.result.as_ref().map(|result| match result.get("details") {
-                Some(details) => serde_json::json!({ "details": details }),
-                None => serde_json::Value::Bool(true),
+            message.result.as_ref().map(|result| {
+                let mut state = serde_json::Map::new();
+                for key in ["details", "claudeTask", "isError", "is_error", "status", "exitCode", "exit_code"] {
+                    if let Some(value) = result.get(key) { state.insert(key.into(), value.clone()); }
+                }
+                if state.is_empty() { serde_json::Value::Bool(true) }
+                else { serde_json::Value::Object(state) }
             })
         } else { None },
         todos: if delegation { message.todos.clone() } else { None },
@@ -3574,6 +3580,7 @@ mod tests {
             ts: None,
             path: None,
             args: None,
+            tool_call_id: None,
             result: None,
             todos: None,
             usage: None,
@@ -4490,6 +4497,7 @@ mod tests {
             ts: None,
             path: None,
             args,
+            tool_call_id: None,
             result,
             todos: None,
             usage: Some(json!({ "input_tokens": 10 })),
