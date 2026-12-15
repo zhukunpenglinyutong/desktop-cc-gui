@@ -871,6 +871,11 @@ fn upsert_rows(
             ],
         )
         .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM session_announcements WHERE engine=?1 AND session_id=?2",
+            rusqlite::params![row.engine, row.session_id],
+        )
+        .map_err(|e| e.to_string())?;
         if row.engine == "codex" && tier1.codex_imports.contains(&row.session_id) {
             // The source stat didn't change. Let the regular indexer replace
             // old message roles and remove superseded seqs after this commit.

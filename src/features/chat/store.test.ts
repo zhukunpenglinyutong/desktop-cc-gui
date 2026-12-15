@@ -81,6 +81,7 @@ function resetStore() {
   vi.mocked(ipc.interruptSession).mockClear();
   vi.mocked(ipc.archiveSession).mockClear();
   vi.mocked(ipc.deleteSession).mockClear();
+  vi.mocked(ipc.renameSession).mockClear();
   vi.mocked(ipc.listArchivedSessions).mockResolvedValue([]);
   useChatStore.setState({
     initialized: false,
@@ -104,6 +105,7 @@ function resetStore() {
     createdSessionKeys: {},
     sessionContributions: {},
     pendingRuntimeSwitch: null,
+    actionError: null,
   });
 }
 
@@ -952,6 +954,33 @@ describe("compactContext and refreshSessionUsage", () => {
     await useChatStore.getState().renameSession("claude", "busy-native", "新名");
     expect(useChatStore.getState().sessions[0].title).toBe("原名");
     expect(useChatStore.getState().actionError).toBeTruthy();
+  });
+
+  it("rejects remote rename without optimistically changing its title", async () => {
+    const remote: SessionMeta = {
+      engine: "dsh",
+      sessionId: "remote-1",
+      workspacePath: WS,
+      filePath: "",
+      fileSize: 0,
+      fileMtimeMs: 0,
+      title: "远程原名",
+      customTitle: null,
+      preview: "",
+      createdAt: null,
+      updatedAt: 1,
+      messageCount: 0,
+      pinned: false,
+      remote: true,
+      remotePath: "/home/u/.dsh/sessions/s-1/session.jsonl.zstd",
+    };
+    useChatStore.setState({ sessions: [remote] });
+
+    await useChatStore.getState().renameSession("dsh", "remote-1", "远程新名");
+
+    expect(ipc.renameSession).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessions[0]).toBe(remote);
+    expect(useChatStore.getState().actionError).toContain("不支持重命名远程会话");
   });
 
   it("archiveSession hides the row, closes its tab, and remembers the key", async () => {

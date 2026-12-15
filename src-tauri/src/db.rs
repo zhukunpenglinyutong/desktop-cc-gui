@@ -589,6 +589,29 @@ impl Db {
         Ok(true)
     }
 
+    /// Record that this backend observed a native session id from the engine
+    /// before the history scanner has indexed its transcript. Rename and
+    /// delete both consume this marker so a confirmed live session can be
+    /// renamed, while an arbitrary id or one already deleted cannot.
+    pub fn record_session_announcement(
+        &self,
+        engine: &str,
+        session_id: &str,
+    ) -> Result<(), String> {
+        self.0
+            .lock()
+            .execute(
+                "INSERT OR IGNORE INTO session_announcements(engine, session_id)
+                 SELECT ?1, ?2
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM sessions WHERE engine=?1 AND session_id=?2
+                 )",
+                rusqlite::params![engine, session_id],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     pub fn accepted_internal_frames(
         &self,
         engine: &str,
@@ -991,6 +1014,14 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             engine TEXT NOT NULL,
             session_id TEXT NOT NULL,
             title TEXT NOT NULL,
+            PRIMARY KEY(engine, session_id)
+        );
+        -- Native ids the backend observed from an engine before the history
+        -- scanner indexed their transcript. App-owned metadata may target
+        -- these ids, but never an arbitrary or deleted one.
+        CREATE TABLE IF NOT EXISTS session_announcements(
+            engine TEXT NOT NULL,
+            session_id TEXT NOT NULL,
             PRIMARY KEY(engine, session_id)
         );
         -- App-owned archive markers. CLI transcripts remain untouched; the

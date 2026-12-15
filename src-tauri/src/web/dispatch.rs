@@ -359,6 +359,8 @@ struct RenameSessionArgs {
     engine: String,
     session_id: String,
     title: String,
+    #[serde(default)]
+    remote: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1076,6 +1078,7 @@ pub(super) async fn dispatch(
                 a.engine,
                 a.session_id,
                 a.title,
+                Some(a.remote),
             )
             .await)
         }

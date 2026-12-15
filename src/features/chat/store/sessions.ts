@@ -1719,7 +1719,21 @@ export function createSessionActions(
 
     renameSession: async (engine, sessionId, title) => {
       try {
-        await ipc.renameSession(engine, sessionId, title);
+        const remote = get().sessions.some(
+          (session) =>
+            session.engine === engine &&
+            session.sessionId === sessionId &&
+            session.remote,
+        );
+        if (remote) {
+          set({
+            actionError: errorText(
+              "CCGUI_SESSION_REMOTE_RENAME_UNSUPPORTED",
+            ),
+          });
+          return;
+        }
+        await ipc.renameSession(engine, sessionId, title, false);
         set((s) => ({
           sessions: setSessionCustomTitle(s.sessions, engine, sessionId, title),
           actionError: null,

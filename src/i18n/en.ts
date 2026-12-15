@@ -220,6 +220,7 @@ export const en: Messages = {
     renameClaudeSessionHint: "The name syncs to Claude CLI. Leave it blank to restore the default title. Stop any external CLI using this session first.",
     confirmDeleteClaudeSession: "Delete this Claude session? Its native transcript, subagent files, and tool-result directory will be permanently deleted. Stop any external CLI using this session first.",
     renameSessionMissing: "The session has not been indexed or has been removed. The name was not saved. Refresh the session list and try again.",
+    renameRemoteUnsupported: "Renaming remote sessions is not supported yet. The name was not saved. Rename it in the remote environment instead.",
     copySessionId: "Copy ID",
     copyClaudeResume: "Copy Claude resume command",
     copyClaudeResumeFailed: "Could not copy the Claude resume command",

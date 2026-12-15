@@ -1280,6 +1280,33 @@ fn delete_session_with_backups(engine: &str, path: &Path) -> Result<(), String> 
         }
         DeleteOutcome::Refused => Err("CCGUI_SESSION_DELETE_REFUSED".into()),
     }
+fn delete_session_records(
+    tx: &rusqlite::Transaction<'_>,
+    engine: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    // Recorded frame identities and app-owned metadata become unreachable
+    // with their session and must be reclaimed atomically. The announcement
+    // marker is also the permission for an unindexed rename, so removing it
+    // here makes a delete win over any late rename request.
+    for table in [
+        "accepted_internal_frames",
+        "sessions",
+        "session_custom_titles",
+        "session_announcements",
+        "session_models",
+        "session_efforts",
+        "session_providers",
+        "session_workspaces",
+        "session_archives",
+    ] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE engine=?1 AND session_id=?2"),
+            rusqlite::params![engine, session_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    crate::engine::plan_review::delete_reviews_for_session(tx, engine, session_id)
 }
 
 /// Sync body of `delete_session` (disk + db work off the main thread).
@@ -1308,25 +1335,7 @@ pub(super) fn delete_session_blocking(
     // Model and effort can already exist even when no transcript was created.
     let mut conn = db.0.lock();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    // Recorded frame identities become unreachable with their session and
-    // must be reclaimed in the same transaction as its indexed metadata.
-    for table in [
-        "accepted_internal_frames",
-        "sessions",
-        "session_custom_titles",
-        "session_models",
-        "session_efforts",
-        "session_providers",
-        "session_workspaces",
-        "session_archives",
-    ] {
-        tx.execute(
-            &format!("DELETE FROM {table} WHERE engine=?1 AND session_id=?2"),
-            rusqlite::params![engine, session_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    crate::engine::plan_review::delete_reviews_for_session(&tx, engine, session_id)?;
+    delete_session_records(&tx, engine, session_id)?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -1385,13 +1394,10 @@ async fn delete_remote_session_and_frames(
 ) -> Result<(), String> {
     delete_disk.await?;
     tauri::async_runtime::spawn_blocking(move || {
-        let conn = db.0.lock();
-        conn.execute(
-            "DELETE FROM accepted_internal_frames WHERE engine=?1 AND session_id=?2",
-            rusqlite::params![engine, session_id],
-        )
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        let mut conn = db.0.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        delete_session_records(&tx, &engine, &session_id)?;
+        tx.commit().map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1450,7 +1456,9 @@ pub async fn rename_session(
     engine: String,
     session_id: String,
     title: String,
+    remote: Option<bool>,
 ) -> Result<(), String> {
+    ensure_local_session_rename(remote.unwrap_or(false))?;
     let db = Arc::clone(&state.db);
     let sink = Arc::clone(&state.sink);
     let processes = Arc::clone(&state.processes);
@@ -1461,6 +1469,14 @@ pub async fn rename_session(
     .map_err(|e| e.to_string())??;
     sink.emit_sessions_changed();
     Ok(())
+}
+
+fn ensure_local_session_rename(remote: bool) -> Result<(), String> {
+    if remote {
+        Err("CCGUI_SESSION_REMOTE_RENAME_UNSUPPORTED".into())
+    } else {
+        Ok(())
+    }
 }
 
 // 原生文件变更与本应用的启动、运行、编辑互斥；不探测外部 CLI 进程。
@@ -1509,6 +1525,20 @@ fn rename_session_in(
         }
     })?;
     if engine != "claude" {
+        let known: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sessions WHERE engine=?1 AND session_id=?2
+                 ) OR EXISTS(
+                    SELECT 1 FROM session_announcements WHERE engine=?1 AND session_id=?2
+                 )",
+                rusqlite::params![engine, session_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !known {
+            return Err("CCGUI_SESSION_NOT_FOUND".into());
+        }
         if let Some(title) = value {
             tx.execute(
                 "INSERT INTO session_custom_titles(engine, session_id, title) VALUES(?1, ?2, ?3)
@@ -2102,32 +2132,39 @@ mod tests {
     }
 
     #[test]
-    fn rename_session_persists_before_and_after_indexing() {
+    fn rename_session_requires_a_confirmed_target_and_preserves_the_first_save() {
         let home = scratch_dir("rename");
         {
             let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
-            // OpenCode can announce a live id before the scanner creates its
-            // row. Its CCGUI-owned name must still be durable.
-            rename_session_in(&db, "opencode", "missing", "  新标题  ").unwrap();
+            assert_eq!(
+                rename_session_in(&db, "qoder", "missing", "无效名称"),
+                Err("CCGUI_SESSION_NOT_FOUND".to_string())
+            );
+            // The engine reader records this id when it observes the native
+            // session from the run, before the scanner can create a row.
+            db.record_session_announcement("opencode", "pending")
+                .unwrap();
+            rename_session_in(&db, "opencode", "pending", "  第一次名称  ").unwrap();
             assert!(list_sessions_from(&db).unwrap().is_empty());
             db.0.lock().execute(
                     "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
-                     VALUES('opencode', 'missing', '/ws', '/ws/missing.json', 1, 1)", [],
+                     VALUES('opencode', 'pending', '/ws', '/ws/pending.json', 1, 1)", [],
                 ).unwrap();
             assert!(rename_session_in(&db, "claude", "sid", "wrong engine").is_err());
-            rename_session_in(&db, "opencode", "missing", "新标题").unwrap();
+            // Do not rename again: this proves the save made before indexing
+            // is the value that becomes visible when the scanned row lands.
             assert_eq!(
                 list_sessions_from(&db).unwrap()[0].custom_title.as_deref(),
-                Some("新标题")
+                Some("第一次名称")
             );
         }
         {
             let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
             assert_eq!(
                 list_sessions_from(&db).unwrap()[0].custom_title.as_deref(),
-                Some("新标题")
+                Some("第一次名称")
             );
-            rename_session_in(&db, "opencode", "missing", "   ").unwrap();
+            rename_session_in(&db, "opencode", "pending", "   ").unwrap();
             assert_eq!(list_sessions_from(&db).unwrap()[0].custom_title, None);
         }
         {
@@ -2135,6 +2172,49 @@ mod tests {
             assert!(list_sessions_from(&db).unwrap()[0].custom_title.is_none());
         }
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_pending_session_rejects_late_rename_without_residue() {
+        let home = scratch_dir("rename-deleted");
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        db.record_session_announcement("qoder", "late")
+            .unwrap();
+        rename_session_in(&db, "qoder", "late", "删除前名称").unwrap();
+
+        {
+            let mut conn = db.0.lock();
+            let tx = conn.transaction().unwrap();
+            delete_session_records(&tx, "qoder", "late").unwrap();
+            tx.commit().unwrap();
+        }
+
+        assert_eq!(
+            rename_session_in(&db, "qoder", "late", "迟到名称"),
+            Err("CCGUI_SESSION_NOT_FOUND".to_string())
+        );
+        for table in ["session_custom_titles", "session_announcements"] {
+            let count: i64 = db
+                .0
+                .lock()
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table}"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "{table} must not retain deleted session state");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn remote_session_rename_is_rejected_before_metadata_is_written() {
+        assert_eq!(
+            ensure_local_session_rename(true),
+            Err("CCGUI_SESSION_REMOTE_RENAME_UNSUPPORTED".to_string())
+        );
+        assert_eq!(ensure_local_session_rename(false), Ok(()));
     }
 
     #[test]
@@ -3223,10 +3303,26 @@ mod tests {
             db.record_accepted_internal_frame_hash(engine, session_id, &hash.repeat(64), "/remote/ws")
                 .unwrap();
         }
+        for (engine, session_id) in [("dsh", "remote-1"), ("dsh", "kept"), ("omp", "remote-1")] {
+            db.record_session_announcement(engine, session_id)
+                .unwrap();
+            db.0.lock()
+                .execute(
+                    "INSERT INTO session_custom_titles(engine, session_id, title) VALUES(?1, ?2, '保留')",
+                    rusqlite::params![engine, session_id],
+                )
+                .unwrap();
+        }
         let before = (
             db.accepted_internal_frames("dsh", "remote-1").unwrap(),
             db.accepted_internal_frames("dsh", "kept").unwrap(),
             db.accepted_internal_frames("omp", "remote-1").unwrap(),
+            db.0.lock()
+                .query_row("SELECT COUNT(*) FROM session_custom_titles", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            db.0.lock()
+                .query_row("SELECT COUNT(*) FROM session_announcements", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
         );
 
         let result = delete_remote_session_and_frames(
@@ -3243,6 +3339,12 @@ mod tests {
                 db.accepted_internal_frames("dsh", "remote-1").unwrap(),
                 db.accepted_internal_frames("dsh", "kept").unwrap(),
                 db.accepted_internal_frames("omp", "remote-1").unwrap(),
+                db.0.lock()
+                    .query_row("SELECT COUNT(*) FROM session_custom_titles", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                db.0.lock()
+                    .query_row("SELECT COUNT(*) FROM session_announcements", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
             ),
             before
         );
@@ -3260,6 +3362,16 @@ mod tests {
             ("omp", "remote-1", "d"),
         ] {
             db.record_accepted_internal_frame_hash(engine, session_id, &hash.repeat(64), "/remote/ws")
+                .unwrap();
+        }
+        for (engine, session_id) in [("dsh", "remote-1"), ("dsh", "kept"), ("omp", "remote-1")] {
+            db.record_session_announcement(engine, session_id)
+                .unwrap();
+            db.0.lock()
+                .execute(
+                    "INSERT INTO session_custom_titles(engine, session_id, title) VALUES(?1, ?2, '保留')",
+                    rusqlite::params![engine, session_id],
+                )
                 .unwrap();
         }
         let before = db.accepted_internal_frames("dsh", "remote-1").unwrap();
@@ -3282,6 +3394,32 @@ mod tests {
         assert!(db.accepted_internal_frames("dsh", "remote-1").unwrap().0.is_empty());
         assert_eq!(db.accepted_internal_frames("dsh", "kept").unwrap(), same_engine);
         assert_eq!(db.accepted_internal_frames("omp", "remote-1").unwrap(), same_session_id);
+        let titles: Vec<(String, String)> = db
+            .0
+            .lock()
+            .prepare("SELECT engine, session_id FROM session_custom_titles ORDER BY engine, session_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            titles,
+            [
+                ("dsh".to_string(), "kept".to_string()),
+                ("omp".to_string(), "remote-1".to_string()),
+            ]
+        );
+        let announcements: Vec<(String, String)> = db
+            .0
+            .lock()
+            .prepare("SELECT engine, session_id FROM session_announcements ORDER BY engine, session_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(announcements, titles);
     }
 
     /// Removing a workspace reclaims every identity accepted in it. A remote

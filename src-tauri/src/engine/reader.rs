@@ -399,6 +399,14 @@ impl TurnCore {
             return;
         }
         state.native_session_id = Some(id.to_string());
+        if let Some(db) = &self.db {
+            if let Err(error) = db.record_session_announcement(&self.engine_id, id) {
+                eprintln!(
+                    "[engine] could not record announced {} session: {error}",
+                    self.engine_id
+                );
+            }
+        }
         self.registry.rekey(&self.run_id, id.to_string());
         #[cfg(any(windows, test))]
         if !state.saw_error && !state.saw_done {
@@ -2290,6 +2298,40 @@ mod terminal_event_tests {
             .filter_map(|event| event["kind"].as_str())
             .collect();
         assert_eq!(kinds, ["question", "error", "question_settled"]);
+    }
+
+    #[test]
+    fn adopting_a_native_session_records_it_for_pre_index_rename() {
+        let home = std::env::temp_dir().join(format!(
+            "ccgui-session-announcement-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let db = Arc::new(crate::db::Db::open_at(&home.join("app.db")).unwrap());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(Arc::new(Collector::default())),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "opencode".into(),
+            run_id: "run-new-session".into(),
+            db: Some(Arc::clone(&db)),
+            followup: None,
+        };
+        let mut state = TurnState::new(None);
+        core.dispatch_event(&mut state, EngineEvent::SessionId("ses_new".into()));
+
+        let marked: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM session_announcements
+                  WHERE engine='opencode' AND session_id='ses_new'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marked, 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[tokio::test]
