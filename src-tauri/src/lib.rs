@@ -501,6 +501,7 @@ pub fn run() {
             engine::answer_question,
             engine::respond_plan_review,
             engine::list_plan_reviews,
+            engine::list_pending_plan_reviews,
             engine::list_engines,
             engine::models::list_engine_models,
             engine::pi_family_auth::pi_family_auth_list,

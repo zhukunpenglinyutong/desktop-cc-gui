@@ -28,6 +28,7 @@ vi.mock("@/lib/ipc", () => ({
   ipc: {
     ...transport,
     listWorkspaces: vi.fn(async () => []),
+    listPendingPlanReviews: vi.fn(async () => []),
     listSessions: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),

@@ -7,20 +7,16 @@ import Check from "lucide-react/dist/esm/icons/check";
 import AlertCircle from "lucide-react/dist/esm/icons/alert-circle";
 import CornerDownRight from "lucide-react/dist/esm/icons/corner-down-right";
 import { cx } from "@/utils/cx";
+import { resultFailed } from "../edit-results";
 import { useCopied } from "@/hooks/use-copied";
 import {
-  computeDiffLines,
   parseEditArgs,
-  parsePatchLines,
-  previewContentLines,
-  previewDiffLines,
-  previewPatchLines,
+  previewEditLines,
   type BoundedDiffLines,
-  type DiffLine,
   type EditArgs,
 } from "./edit-line-stats";
 
-export interface ToolPayloadViewerProps {
+interface ToolPayloadViewerProps {
   toolName: string;
   path?: string | null;
   args?: unknown;
@@ -37,46 +33,17 @@ const TOOL_DIFF_PREVIEW_LINES = 400;
  *  reference survives collapses and re-opening a panel reuses the window
  *  instead of re-materializing a line object per file line. */
 interface DiffPreview extends BoundedDiffLines {
-  filePath?: string;
-  copyText: string;
-  /** Whole line set, built only for the explicit 「显示全部」 click. */
-  expand: () => DiffLine[];
+  edit: EditArgs;
 }
 
 const diffPreviewCache = new WeakMap<object, DiffPreview | null>();
 
-function buildDiffPreview(edit: EditArgs, path: string | null | undefined): DiffPreview {
-  const { patch, content, oldString, newString } = edit;
-  const bounded = patch
-    ? previewPatchLines(patch, TOOL_DIFF_PREVIEW_LINES)
-    : content !== undefined
-      ? previewContentLines(content, TOOL_DIFF_PREVIEW_LINES)
-      : previewDiffLines(oldString, newString, TOOL_DIFF_PREVIEW_LINES);
-  return {
-    ...bounded,
-    filePath: edit.filePath ?? path ?? undefined,
-    copyText: newString ?? content ?? patch ?? oldString ?? "",
-    expand: () =>
-      patch
-        ? parsePatchLines(patch)
-        : content !== undefined
-          ? content.split("\n").map((text, index) => ({
-              type: "add" as const,
-              text,
-              newLineNo: index + 1,
-            }))
-          : computeDiffLines(oldString, newString),
-  };
-}
-
-/** Cached diff window for an edit-class tool call, or null when the args carry
- *  no diffable payload (the generic viewer takes over then). */
-function diffPreviewOf(args: unknown, path: string | null | undefined): DiffPreview | null {
+function diffPreviewOf(args: unknown): DiffPreview | null {
   if (!args || typeof args !== "object") return null;
   const cached = diffPreviewCache.get(args);
   if (cached !== undefined) return cached;
   const edit = parseEditArgs(args);
-  const preview = edit ? buildDiffPreview(edit, path) : null;
+  const preview = edit ? { ...previewEditLines(edit, TOOL_DIFF_PREVIEW_LINES), edit } : null;
   diffPreviewCache.set(args, preview);
   return preview;
 }
@@ -187,19 +154,23 @@ function isBashTool(name: string): boolean {
 /** Git Diff-style file change viewer. Renders the precomputed window so the
  *  panel opens on the click frame; the unbounded line set is built only when
  *  the user asks for every line. */
-export const FileDiffViewer = memo(function FileDiffViewer({
+const FileDiffViewer = memo(function FileDiffViewer({
   preview,
+  path,
 }: {
   preview: DiffPreview;
+  path?: string | null;
 }) {
   const { t } = useTranslation();
   const { copied, copy } = useCopied();
   const [showAll, setShowAll] = useState(false);
-  const fullLines = useMemo(() => (showAll ? preview.expand() : null), [showAll, preview]);
-  const lines = fullLines ?? preview.lines;
-  const total = fullLines ? fullLines.length : preview.total;
-  const { addCount, delCount, filePath, copyText } = preview;
-  const fileName = filePath ? filePath.split(/[\\/]/).pop() : null;
+  const { edit, total, addCount, delCount } = preview;
+  const lines = useMemo(
+    () => showAll ? previewEditLines(edit, Infinity).lines : preview.lines,
+    [showAll, edit, preview.lines],
+  );
+  const filePath = edit.filePath ?? path ?? undefined;
+  const copyText = edit.newString ?? edit.content ?? edit.patch ?? edit.oldString ?? "";
 
   return (
     <div className="mt-1.5 overflow-hidden rounded-md border border-border-secondary bg-background-primary-default text-[12px] font-mono leading-[1.6]">
@@ -208,7 +179,7 @@ export const FileDiffViewer = memo(function FileDiffViewer({
         <div className="flex items-center gap-1.5 overflow-hidden">
           <FileDiff className="size-3.5 shrink-0 text-text-tertiary" aria-hidden />
           <span className="truncate" title={filePath}>
-            {filePath || fileName || t("chat.editedFiles_one", { count: 1 })}
+            {filePath || t("chat.editedFiles_one", { count: 1 })}
           </span>
           <div className="ml-1.5 flex items-center gap-1 tabular-nums text-[11px]">
             {addCount > 0 && (
@@ -340,13 +311,16 @@ function formatExecutionResult(result: unknown): {
     // Check for standard stdout/stderr wrapper
     const stdout = typeof obj.stdout === "string" ? obj.stdout.trim() : "";
     const stderr = typeof obj.stderr === "string" ? obj.stderr.trim() : "";
-    const isError = Boolean(obj.is_error || obj.isError || (stderr && !stdout));
+    const isError = resultFailed(obj) || Boolean(stderr && !stdout);
 
     if (stdout && stderr) {
       return { text: `${stdout}\n--- stderr ---\n${stderr}`, isError };
     }
     if (stderr) return { text: stderr, isError: true };
-    if (stdout) return { text: stdout, isError: false };
+    if (stdout) {
+      const diagnostic = isError && typeof obj.text === "string" ? obj.text.trim() : "";
+      return { text: diagnostic && diagnostic !== stdout ? `${stdout}\n${diagnostic}` : stdout, isError };
+    }
 
     // Fallback to JSON serialization
     try {
@@ -374,7 +348,7 @@ function executionResultOf(result: unknown): { text: string; isError: boolean } 
 }
 
 /** Terminal-style Bash Command & Result Viewer. */
-export const BashCommandViewer = memo(function BashCommandViewer({
+const BashCommandViewer = memo(function BashCommandViewer({
   toolName,
   command,
   description,
@@ -468,7 +442,7 @@ export const BashCommandViewer = memo(function BashCommandViewer({
 });
 
 /** Generic Fallback Tool Args & Result Viewer. */
-export const GenericToolViewer = memo(function GenericToolViewer({
+const GenericToolViewer = memo(function GenericToolViewer({
   args,
   result,
 }: {
@@ -529,10 +503,14 @@ export const ToolPayloadViewer = memo(function ToolPayloadViewer({
   args,
   result,
 }: ToolPayloadViewerProps) {
+  // A rejected edit's arguments are a proposal. Show the receipt too.
+  if (resultFailed(result) && isEditTool(toolName)) {
+    return <GenericToolViewer args={args} result={result} />;
+  }
   // 1. Check if it is an edit tool with diffable args
   if (isEditTool(toolName)) {
-    const preview = diffPreviewOf(args, path);
-    if (preview) return <FileDiffViewer preview={preview} />;
+    const preview = diffPreviewOf(args);
+    if (preview) return <FileDiffViewer preview={preview} path={path} />;
   }
 
   // 2. Check if it is a bash/terminal command

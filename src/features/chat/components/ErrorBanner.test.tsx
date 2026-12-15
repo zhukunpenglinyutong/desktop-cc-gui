@@ -32,6 +32,12 @@ afterEach(async () => {
 });
 
 describe("ErrorBanner", () => {
+  it("keeps the full upstream status and JSON available for copying", async () => {
+    const raw = '400: {"error":{"message":"请求失败","code":"bad_input"},"id":"example"}';
+    await render(raw);
+    expect(container.querySelector('[role="alert"] span')?.textContent).toBe(raw);
+  });
+
   it("dismisses after ten seconds of unpaused display", async () => {
     await render("Something failed");
     await act(async () => vi.advanceTimersByTime(9_999));

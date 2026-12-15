@@ -8,11 +8,14 @@ import { buildBotBlock } from "./agent-block";
 import { useChatStore } from "../store";
 import { useBotStore } from "@/features/bots/bot-store";
 import type { BotConfig, Message } from "@/lib/ipc";
-import { EMPTY_SESSION, type SessionState } from "../store/stream";
+import { EMPTY_SESSION, runRouting, untrackRun, type SessionState } from "../store/stream";
+import { handleEngineEvents, settledRuns } from "../store/engine-events";
 import { sha256Hex } from "@/lib/sha256";
 import i18n from "@/lib/i18n";
+import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
 
 const searchHarness = vi.hoisted(() => ({
+  itemKey: undefined as undefined | ((index: number) => string | number),
   handlers: new Map<string, () => void>(),
   scrollToIndex: vi.fn(),
   scrollMatchIntoView: vi.fn(),
@@ -36,12 +39,15 @@ vi.mock("@/features/shortcuts/runtime", () => ({
 }));
 
 vi.mock("@tanstack/react-virtual", () => ({
-  useVirtualizer: (options: { count: number }) => ({
-    getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ index, key: index, start: index * 72 })),
-    getTotalSize: () => options.count * 72,
-    measureElement: () => {},
-    scrollToIndex: searchHarness.scrollToIndex,
-  }),
+  useVirtualizer: (options: { count: number; getItemKey: (index: number) => string | number }) => {
+    searchHarness.itemKey = options.getItemKey;
+    return {
+      getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ index, key: index, start: index * 72 })),
+      getTotalSize: () => options.count * 72,
+      measureElement: () => {},
+      scrollToIndex: searchHarness.scrollToIndex,
+    };
+  },
 }));
 
 // React's act() environment flag — same setup as Markdown.test.tsx.
@@ -102,6 +108,26 @@ describe("timeline search within bounded process history", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
+
+  it("reuses virtual measurements while search and rendering see the current reply", async () => {
+    const prompt: Message = { seq: 1, role: "user", text: "继续", ts: null };
+    async function render(text: string, live: boolean) {
+      const messages = [prompt, { seq: 2, role: "assistant", text, ts: null, live }];
+      await act(async () => {
+        root.render(<MessageTimeline session={{ ...EMPTY_SESSION, messages }} streaming={live} onLoadEarlier={() => {}} workspacePath="/ws" />);
+      });
+    }
+    await render("开头", true);
+    const itemKey = searchHarness.itemKey!;
+    expect(itemKey(1)).toBe(2);
+    await search("新内容");
+    await render("开头新内容🙂", true);
+    expect(container.textContent).toContain("1/1");
+    expect(searchHarness.itemKey).toBe(itemKey);
+    await render("开头新内容🙂新内容", false);
+    expect(container.textContent).toContain("1/2");
+    expect(container.querySelector(".prose-chat")?.textContent).toContain("开头新内容🙂新内容");
+  });
 
   it("opens a manually collapsed group and navigates matches across its pages", async () => {
     await renderTimeline();
@@ -400,6 +426,68 @@ describe("assistant message actions", () => {
   });
 
   const reply: Message = { seq: 2, role: "assistant", text: "答案", ts: null };
+
+  it.each([false, true])("keeps observed tool pauses separate from history (history=%s)", async (history) => {
+    const key = "codex/observer";
+    const event = { engine: "codex", sessionId: "observer", runId: "remote-turn" };
+    const previous = useChatStore.getState();
+    const messages = history ? [
+      { seq: 1, role: "user", text: "问题", ts: null },
+      { ...reply, model: "old-model" },
+    ] : [];
+    const deps = {
+      set: useChatStore.setState, get: useChatStore.getState,
+      drainQueue: vi.fn(), markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn(),
+    };
+    const render = async (streaming = true) => {
+      const session = deps.get().bySession[key];
+      expect(session.streaming).toBe(streaming);
+      await act(async () => root.render(
+        <MessageTimeline session={session} streaming={streaming} onLoadEarlier={() => {}} workspacePath="/ws" />,
+      ));
+      return [...container.querySelectorAll(".group.flex.flex-col.text-left")];
+    };
+    try {
+      useChatStore.setState({
+        bySession: { [key]: { ...EMPTY_SESSION, messages, activeModel: "new-model" } },
+        alwaysShowReplyDetails: true,
+      });
+      handleEngineEvents([{ ...event, seq: 1, kind: "message", data: { role: "tool", text: "Read" } }], deps);
+      if (history) expect((await render())[0].textContent).toContain("old-model");
+      handleEngineEvents([
+        { ...event, seq: 2, kind: "delta", data: "查看日志🙂" },
+        { ...event, seq: 3, kind: "message", data: { role: "tool", text: "Read" } },
+      ], deps);
+      const rows = await render();
+      expect(rows).toHaveLength(history ? 2 : 1);
+      if (history) expect(rows[0].textContent).toContain("old-model");
+      const current = rows.at(-1)!;
+      expect(current.textContent).toContain("查看日志🙂");
+      expect(current.textContent).not.toContain("new-model");
+      expect(current.querySelector(".message-copy-btn")).toHaveProperty("disabled", true);
+      expect(current.querySelector(".message-fork-btn")).toBeNull();
+      handleEngineEvents([
+        { ...event, seq: 4, kind: "message", data: { role: "assistant", text: "查完了" } },
+        { ...event, seq: 5, kind: "done", data: { usage: null } },
+      ], deps);
+      const completed = await render(false);
+      expect(completed.at(-2)?.textContent).not.toContain("new-model");
+      expect(completed.at(-1)?.textContent).toContain("new-model");
+      if (history) expect(completed[0].textContent).toContain("old-model");
+      handleEngineEvents([
+        { ...event, seq: 6, kind: "turn_resumed", data: null },
+        { ...event, seq: 7, kind: "message", data: { role: "assistant", text: "再检查" } },
+      ], deps);
+      const resumed = await render();
+      expect(resumed.at(-2)?.textContent).toContain("new-model");
+      expect(resumed.at(-1)?.textContent).not.toContain("new-model");
+    } finally {
+      settledRuns.delete(event.runId);
+      runRouting.delete(event.runId);
+      untrackRun(event.runId);
+      act(() => useChatStore.setState(previous));
+    }
+  });
 
   it("keeps copy visible and offers a fork entry that is not GitBranch", async () => {
     await act(async () => {
@@ -716,6 +804,61 @@ describe("fork entry through the real row build", () => {
     return buttons[0];
   }
 
+  it("keeps one fork entry per request across a compaction and the hidden nudge", async () => {
+    // 真机反馈：Claude 重载后，压缩前那个回答的分叉入口消失了。
+    // 转写录：① 提问 → ② 回答 → ③ 压缩摘要 → ④ 宿主补发的续接提示（不渲染）→ ⑤ 续答。
+    // ④ 被 buildRows 过滤掉了，但它是新一次请求；`resolveForkAnchors` 又是按
+    // 原始用户行分段的，所以两个回答必须各留一颗入口（分别对应 ① 和 ④）。
+    const forkSession = spyOnFork();
+    const nudge = i18n.t("chat.autoCompactResume");
+    const transcript: Message[] = [
+      { seq: 1, role: "user", text: "先看第一件事", ts: null },
+      { seq: 2, role: "assistant", text: "第一件事做完了。", ts: null },
+      {
+        seq: 3,
+        role: COMPACT_SUMMARY_ROLE,
+        text: "This session is being continued from a previous conversation that ran out of context.",
+        ts: null,
+      },
+      { seq: 4, role: "user", text: nudge, ts: null },
+      { seq: 5, role: "assistant", text: "接着做第二件事。", ts: null },
+    ];
+    await renderTimeline(false, transcript);
+
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".message-fork-btn");
+    expect(buttons).toHaveLength(2);
+    await act(async () => buttons[0].click());
+    await act(async () => buttons[1].click());
+    // 压缩前那颗回到 ①，续答那颗回到隐藏的 ④——而不是只剩 ④ 一个锚点。
+    expect(forkSession).toHaveBeenNthCalledWith(1, "claude", "s-1", "/ws", {
+      userTextSha256: sha256Hex("先看第一件事"),
+      seqHint: 1,
+      tailOccurrence: 0,
+    });
+    expect(forkSession).toHaveBeenNthCalledWith(2, "claude", "s-1", "/ws", {
+      userTextSha256: sha256Hex(nudge),
+      seqHint: 4,
+      tailOccurrence: 0,
+    });
+  });
+
+  it("keeps the pre-compaction entry when the nudge never got a reply", async () => {
+    // 只有 ④、没有 ⑤：压缩前那个回答仍是它那一轮的收尾，入口不能被吞。
+    const transcript: Message[] = [
+      { seq: 1, role: "user", text: "先看第一件事", ts: null },
+      { seq: 2, role: "assistant", text: "第一件事做完了。", ts: null },
+      { seq: 3, role: COMPACT_SUMMARY_ROLE, text: "", ts: null },
+      { seq: 4, role: "user", text: i18n.t("chat.autoCompactResume"), ts: null },
+    ];
+    await renderTimeline(false, transcript);
+
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".message-fork-btn");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].closest<HTMLElement>(".group")?.textContent ?? "").toContain(
+      "第一件事做完了。",
+    );
+  });
+
   it("offers the fork entry on the assistant reply and forks at that turn", async () => {
     const forkSession = spyOnFork();
     await renderTimeline();
@@ -726,7 +869,7 @@ describe("fork entry through the real row build", () => {
 
     await act(async () => fork.click());
     // 点用户提问这一轮 = 从「这一轮结束」分叉，锚点就是这条用户消息的原文
-    // （resolveForkAnchor 的契约：用户行包含它自己）。
+    // （resolveForkAnchors 的契约：用户行包含它自己）。
     expect(forkSession).toHaveBeenCalledTimes(1);
     expect(forkSession).toHaveBeenCalledWith("claude", "s-1", "/ws", {
       userTextSha256: sha256Hex("你好，你是谁"),
@@ -734,6 +877,22 @@ describe("fork entry through the real row build", () => {
       // 从尾部数的同文本序号：这条之后没有同样的文本 ⇒ 0。
       tailOccurrence: 0,
     });
+  });
+
+  it("forks the correct repeated prompt after streaming and settling a replacement row", async () => {
+    const forkSession = spyOnFork();
+    const prefix = [...conversation, { ...conversation[0], seq: 3 }];
+    const tail = { ...conversation[1], seq: 4, live: true };
+    await renderTimeline(true, [...prefix, tail]);
+    await renderTimeline(true, [...prefix, { ...tail, text: "继续作答" }]);
+    await renderTimeline(false, [...prefix, { ...tail, text: "继续作答🙂", live: false }]);
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".message-fork-btn");
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) await act(async () => button.click());
+    expect(forkSession.mock.calls.map(call => call[3])).toEqual([
+      { userTextSha256: sha256Hex(conversation[0].text), seqHint: 1, tailOccurrence: 1 },
+      { userTextSha256: sha256Hex(conversation[0].text), seqHint: 3, tailOccurrence: 0 },
+    ]);
   });
 
   it("offers exactly one fork entry per turn, on its final assistant segment", async () => {
@@ -1241,6 +1400,56 @@ describe("process run fold timing", () => {
     await act(async () => root.unmount());
     container.remove();
     useChatStore.setState({ thinkingAutoCollapse: true });
+  });
+
+  it.each(["compaction", "hidden resume"])("keeps a folded run folded on remount across a %s", async (boundary) => {
+    // A marker stays in the same request. A hidden resume starts a new one,
+    // but tools on either side of it still share a single process panel.
+    const first: Message[] = [
+      { seq: 1, role: "user", text: "看一下日志", ts: null },
+      { seq: 2, role: "tool", text: "read · app.log", ts: null },
+      ...(boundary === "compaction"
+        ? [{ seq: 3, role: COMPACT_SUMMARY_ROLE, text: "## 目标", ts: null }]
+        : [
+            { seq: 3, role: "user", text: i18n.t("chat.autoCompactResume"), ts: null },
+            { seq: 4, role: "tool", text: "read · details.log", ts: null },
+          ]),
+      { seq: 5, role: "assistant", text: "日志里是空指针。", ts: null },
+    ];
+    const renderSession = async (messages: Message[], streaming: boolean) => {
+      await act(async () => {
+        root.render(
+          <MessageTimeline
+            session={{ ...EMPTY_SESSION, messages, streaming }}
+            streaming={streaming}
+            onLoadEarlier={() => {}}
+            workspacePath="/ws"
+          />,
+        );
+      });
+    };
+    const header = () => {
+      const panels = container.querySelectorAll("button[aria-expanded]");
+      expect(panels).toHaveLength(1);
+      return panels[0];
+    };
+
+    await renderSession(first, false);
+    expect(header().getAttribute("aria-expanded")).toBe("false");
+
+    // 重挂（虚拟滚动 / 切回会话）时正处于第二轮流式：上一轮这一组仍是
+    // 「已有回答」，挂载后的初始态必须还是折叠。
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await renderSession(
+      [
+        ...first,
+        { seq: 6, role: "user", text: "继续", ts: null },
+        { seq: 7, role: "assistant", text: "第二轮正在跑", ts: null, live: true },
+      ],
+      true,
+    );
+    expect(header().getAttribute("aria-expanded")).toBe("false");
   });
 
   it("keeps a running process open and folds it only when answer text follows", async () => {

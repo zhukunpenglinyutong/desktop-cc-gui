@@ -227,6 +227,23 @@ impl Db {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    /// The native id can arrive before the first history scan. Only a real
+    /// creation can establish this binding, never a resume or inferred owner.
+    #[cfg(any(windows, test))]
+    pub(crate) fn remember_agy_workspace(
+        &self,
+        session_id: &str,
+        workspace_path: &str,
+    ) -> rusqlite::Result<()> {
+        self.0.lock().execute(
+            "INSERT OR IGNORE INTO session_workspaces(engine, session_id, workspace_path)
+             SELECT 'agy', ?1, path FROM workspaces WHERE path=?2 AND trim(?1)<>''",
+            [session_id, workspace_path],
+        )?;
+        Ok(())
+    }
+
     /// Per-plugin KV value (plugins::plugin_storage_get). Stored as JSON text;
     /// a corrupt row surfaces as an error instead of a silent `None` so the
     /// plugin host notices instead of losing state quietly.
@@ -877,6 +894,12 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             path TEXT PRIMARY KEY,
             granted_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS session_workspaces(
+            engine TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            workspace_path TEXT NOT NULL REFERENCES workspaces(path) ON DELETE CASCADE,
+            PRIMARY KEY(engine, session_id)
+        );
         CREATE TABLE IF NOT EXISTS web_devices(
             id TEXT PRIMARY KEY,
             user_agent TEXT NOT NULL DEFAULT '',
@@ -1363,6 +1386,61 @@ mod tests {
             Some("薄荷/claude-opus-5"),
             "stale stamp is ignored"
         );
+    }
+
+    #[test]
+    fn session_model_survives_reopen_per_engine_and_session_in_any_write_order() {
+        let scratch = Scratch::new();
+        let path = scratch.path("app.db");
+        let db = Db::open_at(&path).unwrap();
+        // Three engines share one session id. OMP changes models, Claude
+        // picks one explicitly, and Codex has no request-side model record.
+        let writes = [
+            ("omp", "old", 10),
+            ("omp", "薄荷", 30),
+            ("claude", "flash-code", 20),
+        ];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for (i, order) in orders.iter().enumerate() {
+            let id = format!("s{i}");
+            for engine in ["omp", "claude", "codex"] {
+                db.0.lock()
+                    .execute(
+                        "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
+                         VALUES(?1, ?2, '/ws', 'f.jsonl', 1, 1)",
+                        [engine, &id],
+                    )
+                    .unwrap();
+            }
+            for &index in order {
+                let (engine, model, stamp) = writes[index];
+                db.remember_session_model(engine, &id, &format!("relay{i}/{model}"), stamp)
+                    .unwrap();
+            }
+        }
+        drop(db);
+
+        let db = Db::open_at(&path).unwrap();
+        for (i, order) in orders.iter().enumerate() {
+            let id = format!("s{i}");
+            for (engine, expected) in [
+                ("omp", Some(format!("relay{i}/薄荷"))),
+                ("claude", Some(format!("relay{i}/flash-code"))),
+                ("codex", None),
+            ] {
+                let session = crate::history::reader::session_meta_by_id(&db, engine, &id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(session.model, expected, "{engine}/{id}, order {order:?}");
+            }
+        }
     }
 
     /// The stamp counter restarts with the process. A row stamped while the

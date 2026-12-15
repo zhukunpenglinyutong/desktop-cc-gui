@@ -1,8 +1,5 @@
 import { ipc, type FileIndexEntry } from "@/lib/ipc";
-import {
-  createRootCacheStore,
-  type RootCache,
-} from "@/components/application/ai-chat/create-root-cache-store";
+import { createRootCacheStore } from "@/components/application/ai-chat/create-root-cache-store";
 
 /**
  * Workspace file index + fuzzy matcher for the composer's @-mention picker.
@@ -32,8 +29,6 @@ export interface MentionEntry {
   /** Offset of the basename inside key (basename matches score higher). */
   nameStart: number;
 }
-
-export type RootIndex = RootCache<MentionEntry>;
 
 const INDEX_TTL_MS = 60_000;
 

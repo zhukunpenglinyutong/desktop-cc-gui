@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CC GUI · README</title>
+<div id="root"></div>
+<script>
+  // Same browser-only IPC stand-in as tests/browser. Never connect to a desktop session.
+  if (window.__TAURI_INTERNALS__) throw new Error("Use a standalone browser");
+  window.__TAURI_INTERNALS__ = {
+    transformCallback() { return 1 },
+    unregisterCallback() {},
+    convertFileSrc: path => path,
+    metadata: { currentWebview: { label: "main" }, currentWindow: { label: "main" } },
+    async invoke(command) {
+      if (command === "git_diff") return window.patch;
+      if (command === "plugin_fetch_market_readme") return "## React Doctor";
+      return null;
+    },
+  };
+  localStorage.setItem("ccgui-next.language", new URLSearchParams(location.search).get("lang"));
+</script>
+<script type="module" src="./_preview.jsx"></script>

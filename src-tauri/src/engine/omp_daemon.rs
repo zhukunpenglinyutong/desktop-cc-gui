@@ -392,10 +392,13 @@ impl OmpDaemonState {
     /// currently draining after a config rotation). We intentionally never
     /// attach the shared daemon stdin to `ProcessRegistry::set_stdin`, because
     /// `TurnCore::dispatch(Done)` calls `close_stdin` on turn completion.
-    pub(crate) async fn write_parked_reply(
+    pub(crate) async fn answer_parked_question(
         &self,
         parked: &Value,
-        frame: &Value,
+        run_id: &str,
+        request_id: String,
+        frame: Value,
+        answered: bool,
     ) -> Result<(), String> {
         let daemon_id = parked
             .get("daemonId")
@@ -411,7 +414,14 @@ impl OmpDaemonState {
                 .cloned()
         }
         .ok_or_else(|| "OMP ACP daemon for this question is no longer running".to_string())?;
-        target.write_frame(frame).await
+        let sid = parked["sessionId"].as_str().ok_or("missing OMP session id")?;
+        let sender = lock_unpoisoned(&target.active_turns).get(sid).cloned()
+            .ok_or("OMP question is no longer pending")?;
+        let (reply, response) = oneshot::channel();
+        sender.send(DaemonSessionEvent::Answer {
+            run_id: run_id.to_owned(), request_id, frame, answered, reply,
+        }).map_err(|_| "OMP turn has ended")?;
+        response.await.map_err(|_| "OMP turn has ended")?
     }
 
     /// Close a loaded session inside the daemon (tab closed) without
@@ -614,6 +624,13 @@ impl OmpDaemonState {
 // ==================== Multiplexed ACP daemon client ====================
 
 enum DaemonSessionEvent {
+    Answer {
+        run_id: String,
+        request_id: String,
+        frame: Value,
+        answered: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Update(Value),
     AgentRequest {
         id: Value,
@@ -1661,6 +1678,19 @@ async fn turn_inner(
                     DaemonSessionEvent::Update(params) => {
                         handle_session_update(core, state, view, &params);
                     }
+                    DaemonSessionEvent::Answer { run_id, request_id, frame, answered, reply } => {
+                        // The turn serializes replies with stop/EOF and competing clients.
+                        let result = if core.run_id != run_id || killed.load(Ordering::SeqCst) ||
+                            !open_requests.iter().any(|(id, _)| id == &request_id) {
+                            Err("OMP question is no longer pending".to_owned())
+                        } else {
+                            client.write_frame(&frame).await.map(|()| {
+                                open_requests.retain(|(id, _)| id != &request_id);
+                                core.settle_answered_question(state, &request_id, answered);
+                            })
+                        };
+                        let _ = reply.send(result);
+                    }
                     DaemonSessionEvent::AgentRequest { id, method, params } => {
                         if method == ELICITATION_METHOD {
                             if let Some((request_id, mut input)) =
@@ -1671,6 +1701,7 @@ async fn turn_inner(
                                     .and_then(Value::as_object_mut)
                                 {
                                     ctx.insert("daemonId".to_string(), json!(client.daemon_id));
+                                    ctx.insert("sessionId".to_string(), json!(&session_id));
                                 }
                                 open_requests.push((
                                     request_id.clone(),
@@ -1689,7 +1720,8 @@ async fn turn_inner(
                             // Outside bypass the user decides: OMP asks only
                             // for tools its own config wants confirmed.
                             match permission_to_question(&id, &params, client.daemon_id) {
-                                Ok((request_id, input, tool_use_id)) => {
+                                Ok((request_id, mut input, tool_use_id)) => {
+                                    input["ompAcpPermission"]["sessionId"] = json!(&session_id);
                                     open_requests.push((request_id.clone(), permission_cancelled(&id)));
                                     core.dispatch_event(state, EngineEvent::Question {
                                         request_id,
@@ -3046,6 +3078,13 @@ rl.on("line", (line) => {
   } else if (msg.method === "session/resume") {
     leaves.set(msg.params.sessionId, readLeaf());
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } }) + "\n");
+  } else if (msg.method === "session/prompt" && process.env.FAKE_OMP_ASK) {
+    global.promptId = msg.id;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 700, method: "session/request_permission",
+      params: { sessionId: msg.params.sessionId, options: [{ optionId: "once", name: "Allow", kind: "allow_once" }] } }) + "\n");
+  } else if (msg.id === 700 && msg.result) {
+    fs.appendFileSync(logFile, "permission-reply\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: global.promptId, result: { stopReason: "end_turn" } }) + "\n");
   } else if (msg.method === "session/close") {
     appendExit(msg.params.sessionId);
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\n");
@@ -3364,6 +3403,85 @@ rl.on("close", () => {
 
         daemon.kill_spawned();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn two_clients_answer_one_omp_request_only_once() {
+        use crate::event_sink::{BroadcastEmit, Emit, EventSink};
+        #[derive(Default)]
+        struct Observer(Mutex<Vec<Value>>);
+        impl Emit for Observer {
+            fn emit_json(&self, _: &str, raw: &str) {
+                self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("ccgui-omp-answer-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let agent = root.join("agent");
+        let _env = AgentEnvGuard::set(&agent);
+        let sid = "two-clients";
+        let file = root.join("session.jsonl");
+        let log = root.join("rpc.log");
+        std::fs::write(&file, initial_transcript(sid)).unwrap();
+        let mut spec = fixture_spec(write_fake_acp_bin(&root), &file, &log);
+        spec.extra_env.insert("FAKE_OMP_ASK".into(), "1".into());
+        let daemon = Arc::new(OmpDaemonState::default());
+        let first = Arc::new(Observer::default());
+        let second = Arc::new(Observer::default());
+        let fanout = BroadcastEmit::new(first.clone());
+        fanout.add(second.clone());
+        let sink = EventSink::new(fanout);
+        let registry = Arc::new(crate::engine::ProcessRegistry::default());
+        let run = "two-client-run";
+        let killed = Arc::new(AtomicBool::new(false));
+        registry.insert(run.into(), crate::engine::ChildEntry {
+            child: None, pid: 1, run_id: run.into(), killed: killed.clone(),
+            reader_abort: Default::default(), stdin: None, questions: Default::default(),
+            plans: Default::default(),
+        });
+        let mut req = super::tests::sample_req();
+        req.workspace = workspace;
+        req.session_id = Some(sid.into());
+        req.model = None;
+        req.effort = None;
+        let core = TurnCore {
+            sink, registry: registry.clone(), engine_id: "omp".into(), run_id: run.into(),
+            db: None, followup: None,
+        };
+        let task = tokio::spawn(run_daemon_turn(core, req, spec, daemon.clone(), killed, 1));
+        let entry = registry.get(run).unwrap();
+        let (id, input) = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some((id, input)) = entry.questions.lock().unwrap().iter().next() {
+                    break (id.clone(), input.clone());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("permission request");
+        let ctx = &input["ompAcpPermission"];
+        let frame = permission_answer_frame(ctx, Some(&json!({ "": "Allow" }))).unwrap();
+        let (a, b) = tokio::join!(
+            daemon.answer_parked_question(ctx, run, id.clone(), frame.clone(), true),
+            daemon.answer_parked_question(ctx, run, id.clone(), frame, true),
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(log).unwrap().lines().filter(|line| *line == "permission-reply").count(), 1);
+        for observer in [first, second] {
+            let events = observer.0.lock().unwrap();
+            let ask = events.iter().find(|e| e["kind"] == "question").unwrap();
+            let settled: Vec<_> = events.iter().filter(|e| e["kind"] == "question_settled").collect();
+            assert_eq!(settled.len(), 1);
+            assert_eq!(settled[0]["sessionId"], sid);
+            assert_eq!(settled[0]["runId"], run);
+            assert_eq!(settled[0]["data"], json!({ "requestId": id, "status": "answered" }));
+            assert!(settled[0]["seq"].as_u64().unwrap() > ask["seq"].as_u64().unwrap());
+        }
+        daemon.kill_spawned();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A send refused because the session was edited outside the app while

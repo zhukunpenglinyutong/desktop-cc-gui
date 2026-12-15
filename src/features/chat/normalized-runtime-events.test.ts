@@ -73,6 +73,120 @@ describe("normalizeEngineEvent file-change preview", () => {
     return event("message", { role: "tool", ...data });
   }
 
+  function settleEdit(input: string, result: Record<string, unknown>, split: boolean) {
+    const tool = { text: "edit", toolCallId: "edit-projection" };
+    const args = { input };
+    if (split) {
+      const call = { ...toolMessage({ ...tool, args }), seq: 11 };
+      expect(normalizeEngineEvent(call, context)).toBeNull();
+    }
+    const settled = normalizeEngineEvent(
+      toolMessage({ ...tool, ...(split ? {} : { args }), result }),
+      context,
+    );
+    // Success and failure must both consume the pending edit.
+    const late = { ...toolMessage({ ...tool, result: {} }), seq: 13 };
+    expect(normalizeEngineEvent(late, context)).toMatchObject({ kind: "tool-finished" });
+    return Array.isArray(settled) ? settled : [settled];
+  }
+
+  // 218b91777 / 6adb8aa67: a result can echo one path from a multi-target patch.
+  it.each([
+    { other: "b.ts", paths: ["a.ts", "b.ts"] },
+    { other: "proc://123/stdin", paths: ["a.ts"] },
+  ])("keeps a.ts isolated from $other across split and inline results", ({ other, paths }) => {
+    const input = `[a.ts#1234]\n+one\n[${other}#5678]\n+two`;
+    const first = "S:/work/project/a.ts";
+    const echoes = [{}, { path: first }, { path: other }, { resolvedPath: first, diff: "+one\n+two" }];
+    for (const details of echoes) {
+      for (const split of [false, true]) {
+        const events = settleEdit(input, { details }, split);
+        expect(events).toMatchObject(
+          paths.map((path, index) => ({
+            kind: "file-changed",
+            eventId: paths.length > 1 ? `run-7:12:file:${index}` : "run-7:12",
+            path,
+          })),
+        );
+        for (const item of events) expect(item).not.toHaveProperty("preview");
+      }
+    }
+  });
+
+  it.each(["./a.ts", "alias.ts", "src\\a.ts"])("uses one resolved target for inline and split writes to %s", (path) => {
+    const tool = { text: "write", toolCallId: "write-alias" };
+    const args = { path, content: "one" };
+    const result = { details: { resolvedPath: "S:/work/project/a.ts" } };
+    const inline = normalizeEngineEvent(toolMessage({ ...tool, args, result }), context);
+    expect(normalizeEngineEvent(toolMessage({ ...tool, args }), context)).toBeNull();
+    const split = normalizeEngineEvent(toolMessage({ ...tool, result }), context);
+    expect(inline).toEqual(split);
+    expect(split).toMatchObject({
+      kind: "file-changed",
+      path: "a.ts",
+      preview: "+one",
+    });
+  });
+
+  it("deduplicates relative aliases when a multi-target result echoes an absolute path", () => {
+    for (const [alias, path] of [
+      ["./a.ts", "a.ts"], [".\\a.ts", "a.ts"], ['"./a.ts"', "a.ts"], ["'a.ts'", "a.ts"],
+      ["src\\a.ts", "src/a.ts"], [".\\src\\a.ts", "src/a.ts"],
+    ]) {
+      const result = { details: { path: `S:/work/project/${path}` } };
+      const input = `[${alias}#1234]\n+one\n[b.ts#5678]\n+two`;
+      const inline = settleEdit(input, result, false);
+      const split = settleEdit(input, result, true);
+      expect(inline).toEqual(split);
+      expect(split).toMatchObject([
+        { kind: "file-changed", path },
+        { kind: "file-changed", path: "b.ts" },
+      ]);
+      for (const item of split) expect(item).not.toHaveProperty("preview");
+    }
+  });
+
+  it("attaches a reported diff to the same Windows path across separator styles", () => {
+    const details = {
+      perFileResults: [{ path: "src\\a.ts" }, { path: "S:/work/project/src/a.ts", diff: "+one" }],
+    };
+    expect(settleEdit("[src/a.ts#1234]\n+one", { details }, true)).toMatchObject([
+      { kind: "file-changed", path: "src/a.ts", preview: "+one" },
+    ]);
+  });
+
+  it("publishes only successful per-file facts regardless of error flag spelling", () => {
+    const outcomes = [
+      { ok: true, flags: {} },
+      { ok: false, flags: { isError: true } },
+      { ok: false, flags: { is_error: true } },
+    ];
+    const input = "[a.ts#1234]\n+one\n[b.ts#5678]\n+two";
+    for (const batch of outcomes) {
+      for (const a of outcomes) {
+        for (const b of outcomes) {
+          const perFileResults = [
+            { path: "a.ts", diff: "+one", ...a.flags },
+            { resolvedPath: "S:/work/project/b.ts", ...b.flags },
+            { path: "agent://worker", diff: "+private" },
+          ];
+          const result = { ...batch.flags, details: { perFileResults, diff: "+merged" } };
+          const expected = [];
+          if (batch.ok && a.ok) expected.push({ kind: "file-changed", path: "a.ts", preview: "+one" });
+          if (batch.ok && b.ok) expected.push({ kind: "file-changed", path: "b.ts" });
+          if (!expected.length) expected.push({ kind: "tool-finished" });
+          for (const split of [false, true]) {
+            const events = settleEdit(input, result, split);
+            expect(events).toMatchObject(expected);
+            for (const [index, item] of expected.entries()) {
+              if (!("preview" in item)) expect(events[index]).not.toHaveProperty("preview");
+            }
+          }
+        }
+      }
+    }
+  });
+
   it("attaches a display preview from same-message write args", () => {
     const normalized = normalizeEngineEvent(
       toolMessage({
@@ -320,6 +434,93 @@ describe("normalizeEngineEvent file-change preview", () => {
       context,
     );
     expect(settled).toMatchObject({ kind: "tool-finished", toolName: "edit" });
+  });
+
+  it("does not emit file-changed when an OMP ACP result marks failure only in details", () => {
+    expect(
+      normalizeEngineEvent(
+        toolMessage({
+          text: "edit",
+          args: {
+            input:
+              '[manifest.json#17E3]\nPUT 4:\n+  "version": "0.3.0",\n[src/00-utils.js#E154]\nPUT 8:\n+const PLUGIN_VERSION = "0.3.0";\n',
+          },
+          toolCallId: "call-acp-failed",
+        }),
+        context,
+      ),
+    ).toBeNull();
+
+    const settled = normalizeEngineEvent(
+      toolMessage({
+        text: "edit",
+        result: {
+          content: [{ type: "text", text: 'Validation failed for tool "edit"' }],
+          details: { isError: true, error: 'Validation failed for tool "edit"' },
+        },
+        toolCallId: "call-acp-failed",
+      }),
+      context,
+    );
+    expect(settled).toMatchObject({ kind: "tool-finished", toolName: "edit" });
+  });
+
+  it("does not emit file-changed for ACP bare-failed or wrapped non-object results, while normal edits still emit", () => {
+    for (const [id, result] of [
+      ["call-acp-bare-fail", { isError: true }],
+      ["call-acp-str-fail", { isError: true, output: "disk full" }],
+      [
+        "call-acp-arr-fail",
+        {
+          isError: true,
+          text: "boom",
+          output: [{ type: "content", content: { type: "text", text: "boom" } }],
+        },
+      ],
+    ] as const) {
+      expect(
+        normalizeEngineEvent(
+          toolMessage({
+            text: "edit",
+            args: { path: "a.md" },
+            toolCallId: id,
+          }),
+          context,
+        ),
+      ).toBeNull();
+      const settled = normalizeEngineEvent(
+        toolMessage({ text: "edit", result, toolCallId: id }),
+        context,
+      );
+      expect(settled).toMatchObject({ kind: "tool-finished", toolName: "edit" });
+    }
+
+    // 成功对照：正常编辑（对象 / 字符串 / null / isError: false）仍正确发出 file-changed。
+    for (const [id, result, expectedPreview] of [
+      ["call-acp-ok-obj", { isError: false, details: { path: "a.md", diff: "-old\n+new" } }, "-old\n+new"],
+      ["call-acp-ok-str", "ok", undefined],
+      ["call-acp-ok-null", null, undefined],
+    ] as const) {
+      expect(
+        normalizeEngineEvent(
+          toolMessage({
+            text: "edit",
+            args: { path: "a.md" },
+            toolCallId: id,
+          }),
+          context,
+        ),
+      ).toBeNull();
+      const settled = normalizeEngineEvent(
+        toolMessage({ text: "edit", result, toolCallId: id }),
+        context,
+      );
+      expect(settled).toMatchObject({
+        kind: "file-changed",
+        path: "a.md",
+        ...(expectedPreview ? { preview: expectedPreview } : {}),
+      });
+    }
   });
 
   it("ignores non-file URI targets like proc://, xd://, agent:// without leaking content", () => {

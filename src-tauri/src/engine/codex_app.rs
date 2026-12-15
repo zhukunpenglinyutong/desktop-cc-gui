@@ -22,6 +22,12 @@
 //! shapes are terminal so a newer CLI cannot hang the pump until the prompt
 //! timeout.
 //!
+//! Host compaction is the one command outside that turn flow: with
+//! `req.native_compact` the driver sends `thread/compact/start {threadId}`
+//! instead of a `turn/start` carrying "/compact" (#1623). The CLI summarizes
+//! the thread and runs a turn of its own, so everything after the ack streams
+//! and settles exactly like any other turn.
+//!
 //! Approvals are declined, never granted: the CLI runs with
 //! `approvalPolicy: "never"` and the sandbox is the enforced boundary, exactly
 //! as the exec transport's auto-decline behaves, so answering "approve" here
@@ -61,10 +67,9 @@ use super::qoder_session::{
 };
 use super::plan_review::{self, PlanDecision, PlanReview, PlanReviewKind};
 use super::{
-    assistant_message, read_line_capped, spawn_stderr_capture, tool_call_message,
-    tool_call_message_with_id, tool_result_patch, tool_result_patch_with_id, BuiltCommand,
-    ChildEntry, Engine, EngineEvent, LineRead, SendRequest, TurnCore, TurnState, VirtualRunGuard,
-    MAX_LINE_BYTES,
+    assistant_message, read_line_capped, spawn_stderr_capture, tool_call_message_with_id,
+    tool_result_patch_with_id, BuiltCommand, ChildEntry, Engine, EngineEvent, LineRead,
+    SendRequest, TurnCore, TurnState, VirtualRunGuard, MAX_LINE_BYTES,
 };
 
 /// Terminal marker for a kill-interrupted turn. The driver swallows it (the
@@ -124,6 +129,9 @@ struct TurnView {
     /// Agent thread ids that already have a sub-agent row this turn, so a
     /// later status report patches that row instead of opening another.
     sub_agents: HashSet<String>,
+    /// One Codex fileChange item opens a row per path. Keep only paths,
+    /// in start order, until the item settles (even on an empty failure).
+    file_changes: HashMap<String, Vec<String>>,
     /// Last `thread/tokenUsage/updated` payload, folded into this turn's Done:
     /// the terminal notification itself carries no usage.
     last_usage: Option<Value>,
@@ -563,6 +571,8 @@ fn handle_item(
         return;
     };
     let item_id = item.get("id").and_then(Value::as_str);
+    // 非命令类完成态工具结果统一过一遍失败标记（见 [`settled_item_result`]）。
+    let settled = |keys: &[&str]| settled_item_result(item, pick(item, keys));
     match kind {
         "agentMessage" => {
             if !completed {
@@ -686,38 +696,24 @@ fn handle_item(
             let command = item.get("command").and_then(Value::as_str).unwrap_or("");
             let name = row_name(command);
             if completed {
+                let result = settled_command_result(item);
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["aggregatedOutput", "exitCode"]))),
+                    tool_result_patch_with_id(name, Some(&result), item_id),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["command", "cwd"]))),
+                    tool_call_message_with_id(
+                        name,
+                        Some(&pick(item, &["command", "cwd"])),
+                        item_id,
+                    ),
                 );
             }
         }
         "fileChange" => {
-            if completed {
-                // The per-file rows were opened on start; the completion only
-                // carries the item's own status.
-                core.dispatch_event(
-                    state,
-                    tool_result_patch("apply_patch", Some(&pick(item, &["status"]))),
-                );
-            } else if let Some(changes) = item.get("changes").and_then(Value::as_array) {
-                // One row per file: the UI resolves `path` out of the args for
-                // its file chip, and the diff gets an expandable panel.
-                for change in changes {
-                    core.dispatch_event(
-                        state,
-                        tool_call_message(
-                            "apply_patch",
-                            Some(&pick(change, &["path", "kind", "diff"])),
-                        ),
-                    );
-                }
-            }
+            handle_file_change(core, state, view, item, completed);
         }
         "mcpToolCall" => {
             let name = item
@@ -728,12 +724,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["result", "error", "status"]))),
+                    tool_result_patch_with_id(
+                        name,
+                        Some(&settled(&["result", "error", "status"])),
+                        item_id,
+                    ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["server", "tool", "arguments"]))),
+                    tool_call_message_with_id(
+                        name,
+                        Some(&pick(item, &["server", "tool", "arguments"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -746,12 +750,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["success", "contentItems"]))),
+                    tool_result_patch_with_id(
+                        name,
+                        Some(&settled(&["success", "contentItems"])),
+                        item_id,
+                    ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["namespace", "tool", "arguments"]))),
+                    tool_call_message_with_id(
+                        name,
+                        Some(&pick(item, &["namespace", "tool", "arguments"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -759,12 +771,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch("web_search", Some(&pick(item, &["results"]))),
+                    tool_result_patch_with_id(
+                        "web_search",
+                        Some(&pick(item, &["results"])),
+                        item_id,
+                    ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message("web_search", Some(&pick(item, &["query", "action"]))),
+                    tool_call_message_with_id(
+                        "web_search",
+                        Some(&pick(item, &["query", "action"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -772,15 +792,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(
+                    tool_result_patch_with_id(
                         "image_generation",
-                        Some(&pick(item, &["status", "savedPath", "failure"])),
+                        Some(&settled(&["status", "savedPath", "failure"])),
+                        item_id,
                     ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message("image_generation", Some(&pick(item, &["revisedPrompt"]))),
+                    tool_call_message_with_id(
+                        "image_generation",
+                        Some(&pick(item, &["revisedPrompt"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -797,10 +822,23 @@ fn handle_item(
                 collab_agent_call(core, state, view, item);
             }
         }
-        // Review mode, compaction and the collab calls themselves (a wait, a
-        // message to an agent) have no row of their own in this client's
-        // timeline; what they contain is outside what the app renders, not
-        // lost by a missing arm.
+        // A compaction item is the summary swap itself: `item/started` opens
+        // the tail indicator and `item/completed` closes it, whether the
+        // compaction was host-initiated (`thread/compact/start`) or the CLI's
+        // own mid-turn threshold. The post-compaction occupancy arrives as the
+        // thread's next `thread/tokenUsage/updated`, so nothing is read here.
+        "contextCompaction" => {
+            core.dispatch_event(
+                state,
+                EngineEvent::Compaction {
+                    active: !completed,
+                    reason: None,
+                },
+            );
+        }
+        // Review mode and the collab calls themselves (a wait, a message to an
+        // agent) have no row of their own in this client's timeline; what they
+        // contain is outside what the app renders, not lost by a missing arm.
         _ => {}
     }
 }
@@ -1293,9 +1331,85 @@ fn usage_payload(usage: &Value, context_window: Option<&Value>) -> Option<Value>
     Some(Value::Object(out))
 }
 
-/// Tool rows are keyed by name — a result patch updates the newest row with the
-/// same name — so both halves of one execution must derive it identically. The
-/// command string is the only stable handle the protocol gives a command.
+/// An item id identifies a batch, not an individual file. Pair the starts
+/// and receipts by that id plus the original index, never by completion order.
+fn handle_file_change(
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut TurnView,
+    item: &Value,
+    completed: bool,
+) {
+    let Some(id) = item["id"].as_str().filter(|id| !id.trim().is_empty()) else {
+        return;
+    };
+    let row_id = |index: usize| format!("codex:file:{id}:{index}");
+    if completed {
+        let Some(paths) = view.file_changes.remove(id) else {
+            return;
+        };
+        let result = settled_item_result(item, pick(item, &["status"]));
+        // The final list may be reordered or omit a proposed path. Older
+        // status-only receipts apply to all the rows opened by this item.
+        let final_changes = item["changes"].as_array().map(|changes| {
+            changes
+                .iter()
+                .filter_map(|change| Some((change["path"].as_str()?, change)))
+                .collect::<HashMap<_, _>>()
+        });
+        for (index, path) in paths.into_iter().enumerate() {
+            let mut receipt = result.clone();
+            let change = final_changes
+                .as_ref()
+                .and_then(|files| files.get(path.as_str()));
+            if item["status"] == "completed"
+                && receipt["isError"] != true
+                && (final_changes.is_none() || change.is_some())
+            {
+                receipt["details"] = match change {
+                    Some(file) => pick(file, &["path", "diff"]),
+                    None => json!({ "path": path }),
+                };
+            } else {
+                // Don't let a missing path fall back to the proposed edit.
+                receipt["isError"] = json!(true);
+            }
+            core.dispatch_event(
+                state,
+                tool_result_patch_with_id("apply_patch", Some(&receipt), Some(&row_id(index))),
+            );
+        }
+        return;
+    }
+    let Some(changes) = item["changes"].as_array() else {
+        return;
+    };
+    if view.file_changes.contains_key(id) {
+        return;
+    }
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for change in changes {
+        let Some(path) = change["path"].as_str().filter(|p| !p.trim().is_empty()) else {
+            continue;
+        };
+        if !seen.insert(path) {
+            continue;
+        }
+        core.dispatch_event(
+            state,
+            tool_call_message_with_id(
+                "apply_patch",
+                Some(&pick(change, &["path", "kind", "diff"])),
+                Some(&row_id(paths.len())),
+            ),
+        );
+        paths.push(path.to_owned());
+    }
+    view.file_changes.insert(id.to_owned(), paths);
+}
+
+/// Keep the command label bounded. Pairing uses the item's original id.
 fn row_name(command: &str) -> String {
     let name = command.trim();
     if name.is_empty() {
@@ -1314,6 +1428,87 @@ fn pick(value: &Value, keys: &[&str]) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// 按 Codex app-server 协议判断 `error` / `failure` 字段是否真的表示失败：
+/// `null`、`false`、空/空白字符串与空容器都不算失败，避免正常完成态里携带
+/// 占位字段被误标成错误。
+fn is_failure_payload(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        _ => false,
+    }
+}
+
+fn has_signal_value(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Number(num)) => num.as_i64() != Some(0),
+        other => is_failure_payload(other),
+    }
+}
+
+fn mark_result_error(mut result: Value) -> Value {
+    if let Value::Object(fields) = &mut result {
+        fields.insert("isError".to_string(), Value::Bool(true));
+    }
+    result
+}
+
+/// 非命令类完成态 item（`fileChange` / `mcpToolCall` / `dynamicToolCall` /
+/// `imageGeneration`）的工具结果。失败状态（`failed` / `declined`）、
+/// `success: false` 或有效 `error` / `failure` 载荷统一在顶层标 `isError: true`
+/// （覆盖已有的 `false`），正常结果原样透传。
+fn settled_item_result(item: &Value, picked: Value) -> Value {
+    let failed = matches!(
+        item.get("status").and_then(Value::as_str),
+        Some("failed" | "declined")
+    ) || item.get("success").and_then(Value::as_bool) == Some(false)
+        || is_failure_payload(item.get("error"))
+        || is_failure_payload(item.get("failure"));
+    if failed {
+        mark_result_error(picked)
+    } else {
+        picked
+    }
+}
+
+/// `commandExecution` 完成态结果：保留启动失败（无退出码）、大于 1 或负的退出码
+/// （如 `rg` 语法错误退出码 2）、被拒（`declined`）、信号终止与显式错误的
+/// `isError: true`；对 `status: "failed"` 且 `exitCode: 1`（无信号/错误）不抢加
+/// `isError: true`，让前端泳道按命令语义区分单条 `rg` 无匹配与普通命令失败。
+fn settled_command_result(item: &Value) -> Value {
+    let mut picked = pick(item, &["aggregatedOutput", "signal", "exitSignal"]);
+    let status = item.get("status").and_then(Value::as_str);
+    let exit_code = item
+        .get("exitCode")
+        .and_then(Value::as_i64)
+        .or_else(|| item.get("exit_code").and_then(Value::as_i64));
+    if let Some(code) = exit_code {
+        picked["exitCode"] = json!(code);
+    }
+    let signaled = item.get("killed").and_then(Value::as_bool) == Some(true)
+        || has_signal_value(item.get("signal"))
+        || has_signal_value(item.get("exitSignal"))
+        || has_signal_value(item.get("signal_code"));
+    if is_failure_payload(item.get("error")) {
+        picked["error"] = item["error"].clone();
+    }
+    let definite_failure = status == Some("declined")
+        || signaled
+        || picked.get("error").is_some()
+        || matches!(exit_code, Some(code) if code != 0 && code != 1)
+        || (status == Some("failed") && exit_code != Some(1));
+    if definite_failure {
+        if let Some(status) = status {
+            picked["status"] = json!(status);
+        }
+        mark_result_error(picked)
+    } else {
+        picked
+    }
 }
 
 // ==================== plan review (next_turn) ====================
@@ -1958,6 +2153,37 @@ async fn handshake_and_start(
                 effort: reported_effort.clone(),
             },
         );
+    }
+    // Host-initiated compaction is a thread command, not a turn: the CLI
+    // summarizes the existing context itself and never receives "/compact" as
+    // a chat message (#1623). The reply is an empty ack (schema:
+    // ThreadCompactStartResponse) and the summarization runs as a turn of the
+    // CLI's own — items, `thread/tokenUsage/updated` and the terminal
+    // `turn/completed` stream through the usual pump below. No turn id is
+    // known from the ack, so a kill before `turn/started` ends the pump
+    // directly instead of asking `turn/interrupt` first, the same contract as
+    // a kill during the open handshake.
+    if req.native_compact && req.images.is_empty() {
+        let key = server
+            .request("thread/compact/start", json!({ "threadId": thread_id }))
+            .await?;
+        let acknowledged = server
+            .pump(
+                "thread/compact/start",
+                Expect::Reply(&key),
+                ack_timeout.map(|limit| Instant::now() + limit),
+                killed,
+                None,
+                &mut |value| route(core, state, view, value),
+            )
+            .await?;
+        if acknowledged.is_none() {
+            return Ok(None);
+        }
+        return Ok(Some(TurnStarted {
+            thread_id,
+            turn_id: None,
+        }));
     }
     // A decision turn may only start once the reviewed plan is proven live and
     // unchanged: re-fetch the final plan item from the thread and compare id +
@@ -2988,6 +3214,112 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             let started = result.expect(mode).expect("turn must be acknowledged");
             assert_eq!(started.thread_id, "thread-123");
             assert_eq!(started.turn_id.as_deref(), Some("next-turn"));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_compact_sends_the_thread_command_not_a_chat_message() {
+        // #1623: the host's compact entry must reach the app-server as
+        // `thread/compact/start`. A `turn/start` carrying "/compact" as input
+        // makes the model answer a chat message and never compacts, which is
+        // the reported bug.
+        let peer = r#"
+const assert = require('node:assert/strict');
+const methods = ['initialize', 'thread/resume', 'thread/compact/start'];
+let step = 0;
+require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+  const {id, method, params} = JSON.parse(line);
+  assert.equal(method, methods[step++], `unexpected method ${method}`);
+  let result = {};
+  if (method === 'thread/resume') {
+    assert.equal(params.threadId, 'thread-123');
+    result = {thread: {id: 'thread-123'}, model: 'test-model'};
+  } else if (method === 'thread/compact/start') {
+    // The command names the thread and carries no prompt of its own.
+    assert.equal(params.threadId, 'thread-123');
+    assert.equal(params.input, undefined);
+  }
+  process.stdout.write(JSON.stringify({jsonrpc: '2.0', id, result}) + '\n', () => {
+    if (method === 'thread/compact/start') process.exit(0);
+  });
+});
+"#;
+        let mut child = Command::new("node")
+            .args(["-e", peer])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("protocol test requires the project's Node runtime");
+        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+        let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+        let req = SendRequest {
+            session_id: Some("thread-123".into()),
+            workspace: std::env::temp_dir(),
+            prompt: "/compact".into(),
+            prompt_contributions: Vec::new(),
+            native_compact: true,
+            images: Vec::new(),
+            model: None,
+            effort: None,
+            service_tier: None,
+            permission: Some("auto".into()),
+            additional_dirs: Vec::new(),
+            provider_id: None,
+            computer_use: None,
+            memory_bot: None,
+            allowed_tools: None,
+            no_tools: false,
+        };
+        let (core, _registry, _emitter) = test_core();
+        let result = handshake_and_start(
+            &mut server,
+            &core,
+            &mut TurnState::new(req.session_id.clone()),
+            &mut TurnView::default(),
+            &req,
+            &Arc::new(AtomicBool::new(false)),
+            None,
+            Some(Duration::from_secs(5)),
+        )
+        .await;
+        let status = timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("protocol peer must exit")
+            .unwrap();
+        assert!(status.success(), "peer rejected the compaction handshake");
+        let started = result.expect("compaction handshake").expect("the thread must open");
+        assert_eq!(started.thread_id, "thread-123");
+        // The ack carries no turn id: the CLI's own summarization turn is
+        // identified by its `turn/started` frame.
+        assert_eq!(started.turn_id, None);
+    }
+
+    #[tokio::test]
+    async fn compaction_items_drive_the_compaction_indicator() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        view.thread_id = Some("t1".into());
+        for (frame, active) in [("item/started", true), ("item/completed", false)] {
+            route(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({
+                    "method": frame,
+                    "params": {
+                        "threadId": "t1",
+                        "item": { "type": "contextCompaction", "id": "compact-1" },
+                    },
+                }),
+            );
+            let events = flushed(&core, &emitter);
+            assert!(
+                events.iter().any(|(kind, data)| kind == "compaction"
+                    && data.get("active") == Some(&json!(active))),
+                "{frame}: {events:?}"
+            );
         }
     }
 
@@ -4155,5 +4487,211 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             std::thread::sleep(Duration::from_millis(10));
         }
         std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn file_changes_settle_each_file_once_even_when_batches_overlap() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for (id, status, paths) in [
+            ("a", "inProgress", vec!["a.md", "shared.md"]),
+            ("b", "inProgress", vec!["shared.md", "b.md", "omitted.md"]),
+            ("b", "completed", vec!["b.md", "shared.md"]),
+            ("a", "failed", vec![]),
+            ("a", "failed", vec![]),
+        ] {
+            let changes: Vec<_> = paths
+                .iter()
+                .map(|p| json!({ "path": p, "diff": "+x" }))
+                .collect();
+            handle_item(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({
+                    "type": "fileChange", "id": id, "changes": changes, "status": status,
+                }),
+                status != "inProgress",
+                None,
+            );
+        }
+        let rows = tool_rows(&core, &emitter);
+        assert_eq!(rows.len(), 10);
+        let (starts, receipts) = rows.split_at(5);
+        let calls: HashSet<_> = starts.iter().map(|r| r.0.as_str().unwrap()).collect();
+        assert_eq!(calls.len(), starts.len());
+        for (id, args, _) in starts {
+            let result = &receipts.iter().find(|row| &row.0 == id).unwrap().2;
+            if id == &starts[0].0 || id == &starts[1].0 || args["path"] == "omitted.md" {
+                assert!(result.get("details").is_none());
+                assert_eq!(result["isError"], true);
+            } else {
+                assert_eq!(result["status"], "completed");
+                assert_eq!(result["details"]["path"], args["path"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_commands_keep_distinct_ids_and_exit_codes() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for (id, code) in [("a", None), ("b", None), ("b", Some(1)), ("a", Some(2))] {
+            handle_item(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({
+                    "type": "commandExecution", "command": "rg missing", "id": id,
+                    "status": if code.is_some() { "completed" } else { "inProgress" }, "exitCode": code,
+                }),
+                code.is_some(),
+                None,
+            );
+        }
+        let rows = tool_rows(&core, &emitter);
+        assert_eq!(
+            rows.iter().map(|r| &r.0).collect::<Vec<_>>(),
+            ["a", "b", "b", "a"]
+        );
+        assert!(rows[2].2.get("isError").is_none());
+        assert_eq!(rows[2].2["exitCode"], 1);
+        assert_eq!(rows[3].2["isError"], true);
+    }
+
+    #[test]
+    fn settled_item_result_marks_failed_items() {
+        // fileChange：failed / declined 标失败，completed 保持原样
+        let failed = json!({ "status": "failed" });
+        assert_eq!(
+            settled_item_result(&failed, pick(&failed, &["status"])),
+            json!({ "status": "failed", "isError": true })
+        );
+        let declined = json!({ "status": "declined" });
+        assert_eq!(
+            settled_item_result(&declined, pick(&declined, &["status"])),
+            json!({ "status": "declined", "isError": true })
+        );
+        let ok_patch = json!({ "status": "completed" });
+        assert_eq!(
+            settled_item_result(&ok_patch, pick(&ok_patch, &["status"])),
+            json!({ "status": "completed" })
+        );
+
+        // mcpToolCall：有效 error 对象标失败；error: null / false / "" / {} 不误标
+        let mcp_error = json!({ "status": "failed", "error": { "message": "boom" } });
+        let settled =
+            settled_item_result(&mcp_error, pick(&mcp_error, &["result", "error", "status"]));
+        assert_eq!(settled["isError"], json!(true));
+
+        for benign_error in [
+            json!(null),
+            json!(false),
+            json!(""),
+            json!("   "),
+            json!({}),
+        ] {
+            let item = json!({
+                "status": "completed",
+                "result": { "content": [] },
+                "error": benign_error,
+            });
+            let settled = settled_item_result(&item, pick(&item, &["result", "error", "status"]));
+            assert!(
+                settled.get("isError").is_none(),
+                "benign error must not fail: {settled}"
+            );
+        }
+
+        // dynamicToolCall：success=false 标失败，success=true 不标
+        let denied = json!({ "status": "completed", "success": false, "contentItems": [] });
+        let settled = settled_item_result(&denied, pick(&denied, &["success", "contentItems"]));
+        assert_eq!(settled["isError"], json!(true));
+
+        let ok_dyn = json!({ "status": "completed", "success": true, "contentItems": [] });
+        let settled = settled_item_result(&ok_dyn, pick(&ok_dyn, &["success", "contentItems"]));
+        assert!(settled.get("isError").is_none());
+
+        // imageGeneration：带 failure 载荷标失败
+        let img_fail = json!({
+            "status": "completed",
+            "failure": { "type": "usageLimitExceeded", "limitId": "img" },
+        });
+        let settled = settled_item_result(
+            &img_fail,
+            pick(&img_fail, &["status", "savedPath", "failure"]),
+        );
+        assert_eq!(settled["isError"], json!(true));
+    }
+
+    #[test]
+    fn settled_command_result_preserves_exit_1_for_no_match_and_marks_real_errors() {
+        // 单条 rg 无匹配（status=failed, exitCode=1，无信号/无错误）不抢加 isError，
+        // 让前端泳道按命令语义区分无匹配与普通失败（兼容 #1595）。
+        let rg_no_match = json!({
+            "command": "rg missing src",
+            "status": "failed",
+            "exitCode": 1,
+            "aggregatedOutput": "",
+        });
+        assert_eq!(
+            settled_command_result(&rg_no_match),
+            json!({ "aggregatedOutput": "", "exitCode": 1 })
+        );
+
+        // 退出码 2（rg 语法错误等）属于明确失败
+        let exit_2 = json!({
+            "command": "rg --bad",
+            "status": "failed",
+            "exitCode": 2,
+            "aggregatedOutput": "invalid flag",
+        });
+        assert_eq!(
+            settled_command_result(&exit_2),
+            json!({ "aggregatedOutput": "invalid flag", "exitCode": 2, "status": "failed", "isError": true })
+        );
+
+        // 启动失败（status=failed 但无 exitCode）属于明确失败
+        let launch_fail = json!({
+            "command": "missing-bin",
+            "status": "failed",
+            "exitCode": null,
+            "aggregatedOutput": "",
+        });
+        assert_eq!(
+            settled_command_result(&launch_fail),
+            json!({ "aggregatedOutput": "", "status": "failed", "isError": true })
+        );
+
+        // 信号终止 / declined / 显式非空 error 即使 exitCode=1 也是明确失败
+        for failing in [
+            json!({ "status": "failed", "exitCode": 1, "signal": "SIGKILL" }),
+            json!({ "status": "failed", "exitCode": 1, "exitSignal": "SIGTERM" }),
+            json!({ "status": "failed", "exitCode": 1, "killed": true }),
+            json!({ "status": "failed", "exitCode": 1, "error": "spawn failed" }),
+            json!({ "status": "declined", "exitCode": null }),
+        ] {
+            let settled = settled_command_result(&failing);
+            assert_eq!(
+                settled["isError"],
+                json!(true),
+                "expected error for {failing}"
+            );
+        }
+
+        // 正常完成 + 占位 error: false / "" 不误标
+        for ok in [
+            json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0 }),
+            json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0, "error": false }),
+            json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0, "error": "" }),
+        ] {
+            let settled = settled_command_result(&ok);
+            assert!(
+                settled.get("isError").is_none(),
+                "unexpected error for {ok}"
+            );
+        }
     }
 }

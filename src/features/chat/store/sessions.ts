@@ -28,10 +28,15 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
-import { EMPTY_SESSION, patchSession } from "./stream";
+import { applyPendingStream, drainPending, EMPTY_SESSION, patchSession, sameToolValue } from "./stream";
 import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
-import { mergePlanReviewHistory } from "./plan-review";
-import { withoutComposerAttachments } from "./attachments";
+import {
+  mergePlanReviewHistory,
+  planReviewsIn,
+  updatePendingPlanReviews,
+  withoutPendingPlanReviews,
+} from "./plan-review";
+import { dropComposerState } from "./attachments";
 import i18n from "@/lib/i18n";
 import {
   listExternalSessionMetas,
@@ -51,6 +56,7 @@ import {
 } from "./session-utils";
 import type { ChatStore } from "./types";
 import type { LoadHistoryPage, StoreGet, StoreSet } from "./context";
+import { isCompactSummaryRow } from "../internal-rows";
 import {
   agentState,
   deriveAgentTaskSteps,
@@ -90,6 +96,15 @@ function archivedKeyMap(sessions: SessionMeta[]): Record<string, true> {
       true as const,
     ]),
   );
+}
+
+// Refresh can return the same archive list repeatedly. Only new removals
+// invalidate outstanding callbacks, otherwise polling would exhaust the log.
+function dropArchivedAttachments(s: ChatStore, archived: Record<string, true>) {
+  const removed = Object.keys(archived).filter(
+    (key) => !s.archivedSessionKeys[key] || s.composerAttachments[key],
+  );
+  return removed.length ? dropComposerState(s, removed) : {};
 }
 
 function withoutArchived(
@@ -152,6 +167,75 @@ const transcriptRows = new WeakSet<Message>();
 
 function markTranscriptRows(rows: Message[]): void {
   for (const row of rows) transcriptRows.add(row);
+}
+
+function pendingControl(row: Message): boolean {
+  return row.question?.status === "pending" || (row.grant?.status === "pending" && !!row.path);
+}
+
+/** Keep the original callback identity even when history occupies its seq. */
+function appendAfterHistory(history: Message[], rows: Message[]): Message[] {
+  if (!rows.length) return history;
+  let seq = history.at(-1)?.seq ?? 0;
+  return [...history, ...rows.map((row) => {
+    seq = Math.max(seq + 1, row.seq);
+    if (seq === row.seq) return row;
+    return pendingControl(row)
+      ? { ...row, seq, actionSeq: row.actionSeq ?? row.seq }
+      : { ...row, seq };
+  })];
+}
+
+function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
+  if (saved.role !== incoming.role || saved.text !== incoming.text) return false;
+  if (saved.role === "tool") {
+    if (saved.toolCallId && incoming.toolCallId) return saved.toolCallId === incoming.toolCallId;
+    return (saved.path ?? null) === (incoming.path ?? null) && sameToolValue(saved.args, incoming.args)
+      && (saved.result === undefined || incoming.result === undefined || sameToolValue(saved.result, incoming.result));
+  }
+  return saved.role === "assistant" || saved.role === "thinking" ||
+    (saved.role === "user" && sameToolValue(saved.images, incoming.images));
+}
+
+/** The transcript may already include the beginning of a turn observed while
+ * its first page was in flight. Compare only a contiguous suffix/prefix, never
+ * unrelated equal rows elsewhere in history. Local seq and host clocks differ. */
+function mergeFirstPage(history: Message[], live: Message[], priorCount: number): Message[] {
+  // An evicted window can still contain the tail of a completed run. Only
+  // controls and plans survive from that window; preserve all new arrivals.
+  const tail = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
+  const incoming = tail.filter(m => !m.planReview && !m.question && !m.grant);
+  if (!incoming.length) return appendAfterHistory(history, tail);
+  // A compaction marker exists only on disk. Compare the surrounding messages
+  // in order, retaining their original positions so we can restore every marker.
+  const positions: number[] = [];
+  for (let i = 0; i < history.length; i++) {
+    if (!isCompactSummaryRow(history[i])) positions.push(i);
+  }
+  let overlap = Math.min(positions.length, incoming.length);
+  for (; overlap > 0; overlap--) {
+    const start = positions.length - overlap;
+    let i = 0;
+    while (i < overlap && matchesTranscriptRow(history[positions[start + i]], incoming[i])) i++;
+    if (i === overlap) break;
+  }
+  if (!overlap) return appendAfterHistory(history, tail);
+  const start = positions[positions.length - overlap];
+  const merged: Message[] = [];
+  let index = start;
+  for (const row of tail) {
+    if (row.planReview || row.question || row.grant || index === history.length) {
+      merged.push(row);
+      continue;
+    }
+    // Keep runtime-only fields (live segments, tool ids) for future patches.
+    const saved = history[index++];
+    merged.push({ ...saved, ...row, seq: saved.seq });
+    while (index < history.length && isCompactSummaryRow(history[index])) {
+      merged.push(history[index++]);
+    }
+  }
+  return appendAfterHistory(history.slice(0, start), merged);
 }
 
 type StatusRefreshTask = {
@@ -491,7 +575,24 @@ export function createSessionActions(
   } = deps;
   let historyReloadId = 0;
 
+  const ownsRead = (key: string, id: number) =>
+    get().bySession[key]?.historyReadId === id && !get().archivedSessionKeys[key];
+
   const statusRefreshes = new Map<string, StatusRefreshTask>();
+
+  function createStatusTask(key: string): StatusRefreshTask {
+    const task: StatusRefreshTask = {
+      retriesScheduled: 0,
+      retriesTotal: 0,
+      timer: null,
+      promise: null,
+      cancelled: false,
+      refreshAfterCancel: false,
+      pendingArm: false,
+    };
+    statusRefreshes.set(key, task);
+    return task;
+  }
 
   const cancelStatusRefresh = (key: string) => {
     const task = statusRefreshes.get(key);
@@ -709,18 +810,7 @@ export function createSessionActions(
       window.clearTimeout(task.timer);
       task.timer = null;
     }
-    if (!task) {
-      task = {
-        retriesScheduled: 0,
-        retriesTotal: 0,
-        timer: null,
-        promise: null,
-        cancelled: false,
-        refreshAfterCancel: false,
-        pendingArm: false,
-      };
-      statusRefreshes.set(key, task);
-    }
+    task ??= createStatusTask(key);
     task.cancelled = false;
     // A fresh signal (turn settled, failure, tab revisit) re-arms the budget.
     task.retriesScheduled = 0;
@@ -755,18 +845,7 @@ export function createSessionActions(
       if (task.cancelled) task.pendingArm = true;
       return;
     }
-    if (!task) {
-      task = {
-        retriesScheduled: 0,
-        retriesTotal: 0,
-        timer: null,
-        promise: null,
-        cancelled: false,
-        refreshAfterCancel: false,
-        pendingArm: false,
-      };
-      statusRefreshes.set(key, task);
-    }
+    task ??= createStatusTask(key);
     task.cancelled = false;
     task.refreshAfterCancel = false;
     task.retriesScheduled = 0;
@@ -791,9 +870,19 @@ export function createSessionActions(
     init: async () => {
       if (get().initialized) return;
       set({ initialized: true });
+      // Remember revisions changed live until the startup database snapshot is applied.
+      let changedPlans: Set<string> | null = new Set();
       eventTeardowns.push(
         subscribeTauriEvent(() =>
-          listenEngineEvents((events) =>
+          listenEngineEvents((events) => {
+            if (changedPlans) {
+              for (const event of events) {
+                if (event.kind === "plan_review" || event.kind === "plan_review_settled") {
+                  const id = (event.data as { planId?: string } | null)?.planId;
+                  if (id) changedPlans.add(id);
+                }
+              }
+            }
             handleEngineEvents(events, {
               set,
               get,
@@ -804,8 +893,8 @@ export function createSessionActions(
               refreshSubagentStatus: (k) => void refreshSubagentStatus(k),
               cancelSubagentStatusRefresh: cancelStatusRefresh,
               turnSettled,
-            }),
-          ),
+            });
+          }),
         ),
         subscribeTauriEvent(() =>
           listenSessionsChanged(() => void get().refreshSessions()),
@@ -824,12 +913,13 @@ export function createSessionActions(
       eventTeardowns.push(() =>
         window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, onCliConfigChanged),
       );
-      const [workspaces, sessions, archivedSessions, engines, settings] = await Promise.all([
+      const [workspaces, sessions, archivedSessions, engines, settings, pendingPlans] = await Promise.all([
         ipc.listWorkspaces().catch(() => [] as Workspace[]),
         ipc.listSessions().catch(() => [] as SessionMeta[]),
         ipc.listArchivedSessions().catch(() => [] as SessionMeta[]),
         ipc.listEngines().catch(() => [] as EngineInfo[]),
         ipc.getAppSettings().catch(() => null),
+        ipc.listPendingPlanReviews().catch(() => []),
       ]);
       // Plugin session sources (remote/容器内 CLI) merge under the local
       // scan so WSL 等远端会话进侧栏,且重启时已开标签不至于因“会话表无
@@ -848,6 +938,18 @@ export function createSessionActions(
         archivedSessionKeys,
         engines,
       });
+      const available = new Set(get().sessions.map((s) => sessionKey(s.engine, s.sessionId, s.workspacePath)));
+      set((s) => {
+        let index = s.pendingPlanReviewsByKey;
+        for (const plan of pendingPlans) {
+          const key = sessionKey(plan.engine, plan.sessionId, plan.workspacePath);
+          if (available.has(key) && !s.archivedSessionKeys[key] && !changedPlans?.has(plan.planId)) {
+            index = updatePendingPlanReviews(index, key, [plan], null);
+          }
+        }
+        return { pendingPlanReviewsByKey: index };
+      });
+      changedPlans = null;
       ensureUsableEngine(engines);
       // Restore persisted tabs; drop ones whose workspace/session is gone.
       const savedTabs = readPersistedTabs();
@@ -953,13 +1055,6 @@ export function createSessionActions(
           delete streamingByKey[key];
           delete retryingByKey[key];
         }
-        // Composer attachments die with their session, same as the draft
-        // above: a hidden conversation must not keep a picture (and its
-        // sandbox file reference) alive.
-        const composerAttachments = withoutComposerAttachments(
-          s.composerAttachments,
-          Object.keys(archivedSessionKeys),
-        );
         for (const meta of merged) {
           const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
           const current = bySession[key];
@@ -1002,11 +1097,12 @@ export function createSessionActions(
           sessions: visible,
           archivedSessionKeys,
           bySession,
+          pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(archivedSessionKeys)),
           drafts,
           unseen,
           streamingByKey,
           retryingByKey,
-          composerAttachments,
+          ...dropArchivedAttachments(s, archivedSessionKeys),
           openTabs,
           active,
         };
@@ -1029,6 +1125,8 @@ export function createSessionActions(
         return {
           engines,
           archivedSessionKeys: keys,
+          ...dropArchivedAttachments(s, keys),
+          pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(keys)),
           ...(sessions
             ? {
                 sessions: visibleSessions(
@@ -1155,48 +1253,72 @@ export function createSessionActions(
         sessionSelection(get(), engine, sessionId, workspacePath),
       );
       const existing = get().bySession[key];
-      if (existing?.loading) return;
-      if (existing && existing.messages.length > 0) {
+      // A follow-up can resume after its original transcript was evicted.
+      // Defer the missing page until the next idle selection, so a disk
+      // snapshot cannot overwrite live chunks.
+      if (existing?.loading || (existing?.historyEvicted && existing.streaming)) return;
+      if (existing && !existing.historyEvicted && existing.messages.length > 0) {
         void refreshSubagentStatus(key);
         return;
       }
-      patchSession(set, key, { loading: true });
+      const reopened = get().pendingPlanReviewsByKey[key]?.find((review) => review.status === "deferred");
+      const readId = ++historyReloadId;
+      patchSession(set, key, {
+        loading: true,
+        error: null,
+        historyReadId: readId,
+        ...(reopened && { planReviewResume: `${reopened.planId}:${reopened.revision}` }),
+      });
       // 并行取计划审批历史:失败静默降级为无历史计划,绝不阻塞会话加载。
       const plansPromise = ipc
         .listPlanReviews(engine, sessionId)
         .catch(() => null);
       try {
         const page = await loadHistoryPage(engine, sessionId, workspacePath, 100);
+        if (!ownsRead(key, readId)) return;
         markTranscriptRows(page.messages);
         markTranscriptRows(page.subagentHistory);
+        const current = get().bySession[key];
+        const pending = drainPending(key);
+        const liveMessages = applyPendingStream(current, pending);
         patchSession(set, key, {
-          messages: page.messages,
+          messages: mergeFirstPage(page.messages, liveMessages, existing?.messages.length ?? 0),
+          historyEvicted: false,
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
           loading: false,
-          error: null,
-          // Live "usage" events only cover fresh turns; a resumed session
-          // adopts the newest usage snapshot carried by its history.
-          usage:
-            [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null,
+          // A late snapshot must not replace a newer live error or usage report.
+          usage: current.usage !== (existing?.usage ?? null)
+            ? current.usage
+            : [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null,
         });
         armStatusRetry(key);
         // 历史页应用后再并入计划卡片(按 planId+revision 去重;活跃等待点
         // 可否恢复由后端状态保证,前端只按 record.status 渲染)。
         const plans = await plansPromise;
-        if (plans && plans.length > 0) {
-          set((s) => {
-            const cur = s.bySession[key];
-            if (!cur) return {};
-            const messages = mergePlanReviewHistory(cur.messages, plans);
-            if (!messages) return {};
-            return {
-              bySession: { ...s.bySession, [key]: { ...cur, messages } },
-            };
-          });
-        }
+        if (!ownsRead(key, readId)) return;
+        set((s) => {
+          const cur = s.bySession[key];
+          if (!cur) return {};
+          const reviews = [...(plans ?? []), ...(s.pendingPlanReviewsByKey[key] ?? [])];
+          if (!reviews.length) return {};
+          // History must not insert a settled card between two deltas of a
+          // growing Markdown row. Both thinking and assistant can be live.
+          let end = cur.messages.length;
+          while (end && cur.messages[end - 1].live) end--;
+          const settled = end === cur.messages.length ? cur.messages : cur.messages.slice(0, end);
+          const merged = mergePlanReviewHistory(settled, reviews);
+          if (!merged) return {};
+          const messages = appendAfterHistory(merged, cur.messages.slice(end));
+          return {
+            bySession: { ...s.bySession, [key]: { ...cur, messages } },
+            pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(messages), cur.planReviewResume),
+          };
+        });
       } catch (error) {
-        patchSession(set, key, { loading: false, error: String(error) });
+        if (ownsRead(key, readId)) {
+          patchSession(set, key, { loading: false, error: get().bySession[key].error ?? String(error) });
+        }
       }
     },
 
@@ -1212,7 +1334,7 @@ export function createSessionActions(
       // A status append replaces `messages`, which would make every `unchanged`
       // check below fail and drop this refresh without any feedback.
       cancelStatusRefresh(key);
-      patchSession(set, key, { loading: true, error: null, historyReloadId: ++historyReloadId });
+      patchSession(set, key, { loading: true, error: null, historyReadId: undefined, historyReloadId: ++historyReloadId });
       set({ actionError: null });
       const snapshot = get().bySession[key];
       const plansPromise = ipc.listPlanReviews(engine, sessionId).catch(() => null);
@@ -1245,8 +1367,11 @@ export function createSessionActions(
         let messages = pages.reverse().flat();
         const plans = await plansPromise;
         if (!unchanged()) return;
-        const reviews = plans ?? snapshot.messages.flatMap((message) => message.planReview ? [message.planReview] : []);
-        messages = mergePlanReviewHistory(messages, reviews) ?? messages;
+        const reviews = plans ?? [...planReviewsIn(snapshot.messages), ...(get().pendingPlanReviewsByKey[key] ?? [])];
+        messages = appendAfterHistory(
+          mergePlanReviewHistory(messages, reviews) ?? messages,
+          snapshot.messages.filter(pendingControl),
+        );
         let usage: unknown = latestUsage;
         for (let index = messages.length - 1; index >= 0; index--) {
           if (messages[index].usage) {
@@ -1254,7 +1379,16 @@ export function createSessionActions(
             break;
           }
         }
-        patchSession(set, key, { messages, subagentHistory, nextBefore: before, usage, turnUsage: null, loading: false });
+        set((s) => {
+          const cur = s.bySession[key];
+          return {
+            bySession: {
+              ...s.bySession,
+              [key]: { ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null, loading: false },
+            },
+            pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(messages), cur.planReviewResume),
+          };
+        });
       } catch (error) {
         if (unchanged()) set({ actionError: i18n.t("chat.sessionRefreshFailed", { error: errorText(error) }) });
       } finally {
@@ -1367,7 +1501,8 @@ export function createSessionActions(
       if (!tab?.sessionId) return;
       const state = bySession[targetKey];
       if (!state?.nextBefore || state.loading) return;
-      patchSession(set, targetKey, { loading: true });
+      const readId = state.historyReadId ?? ++historyReloadId;
+      patchSession(set, targetKey, { loading: true, historyReadId: readId });
       try {
         const page = await loadHistoryPage(
           tab.engine,
@@ -1376,6 +1511,7 @@ export function createSessionActions(
           100,
           state.nextBefore,
         );
+        if (!ownsRead(targetKey, readId)) return;
         markTranscriptRows(page.messages);
         markTranscriptRows(page.subagentHistory);
         patchSession(set, targetKey, {
@@ -1388,7 +1524,7 @@ export function createSessionActions(
           loading: false,
         });
       } catch {
-        patchSession(set, targetKey, { loading: false });
+        if (ownsRead(targetKey, readId)) patchSession(set, targetKey, { loading: false });
       }
     },
 
@@ -1416,8 +1552,9 @@ export function createSessionActions(
           ),
           archivedSessionKeys: { ...s.archivedSessionKeys, [key]: true },
           bySession,
+          pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, [key]),
           drafts,
-          composerAttachments: withoutComposerAttachments(s.composerAttachments, [key]),
+          ...dropComposerState(s, [key]),
           unseen: omitKey(s.unseen, key),
           actionError: null,
         };
@@ -1471,8 +1608,9 @@ export function createSessionActions(
             (x) => !(x.engine === engine && x.sessionId === sessionId),
           ),
           bySession,
+          pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, [key]),
           drafts,
-          composerAttachments: withoutComposerAttachments(s.composerAttachments, [key]),
+          ...dropComposerState(s, [key]),
           streamingByKey,
           retryingByKey,
           unseen: omitKey(s.unseen, key),

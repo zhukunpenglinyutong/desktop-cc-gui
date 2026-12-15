@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { collectBeforeTurnContributions, registerTurnHooks } from "@/features/plugins/runtime/hooks";
-import { EMPTY_SESSION, routeRun } from "./stream";
+import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./stream";
 import {
   bindRunLifecycle,
   finishRunLifecycle,
@@ -66,6 +66,8 @@ async function begin(runId: string, nonce = "abc123") {
 beforeEach(() => vi.mocked(ipc.recordAcceptedInternalFrames).mockClear());
 afterEach(() => {
   unregisterRunLifecycle("run-1");
+  runRouting.delete("run-1");
+  untrackRun("run-1");
   while (fixtureDisposers.length) fixtureDisposers.pop()?.();
 });
 
@@ -561,7 +563,7 @@ describe("binding a run that outran the send result", () => {
       expect.objectContaining({ runId: "run-x", status: "failed" }),
     );
     expect(state.bySession[key].streaming).toBe(false);
-    expect(state.streamingByKey[key]).toBeFalsy() /* setStreamingFlag drops the key when the flag clears */;
+    expect(state.streamingByKey[key]).toBeFalsy() /* setSessionFlag drops the key when the flag clears */;
     // The lifecycle is gone: a late internal frame is no longer filtered.
     const frame = '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>';
     expect(filterInternalFrameDelta("run-x", frame)).toBe(frame);

@@ -11,12 +11,12 @@ import type { Message } from "@/lib/ipc";
 
 import type { SessionState } from "../store";
 import { useChatStore } from "../store";
+import { turnStartIndex } from "../internal-rows";
 import { timelineColumnClass } from "../chat-column";
 import { parseUsage } from "../usage";
 import { formatTokens } from "@/utils/format-tokens";
 import { cx } from "@/utils/cx";
 import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
-import { useLiveParseInterval, useThrottled } from "@/hooks/use-throttled";
 import { useCopied } from "@/hooks/use-copied";
 import { sha256Hex } from "@/lib/sha256";
 import { useScopedSession } from "../split/session-scope";
@@ -29,7 +29,7 @@ import { PlanReviewCard } from "./PlanReviewCard";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
 import { ConversationToc } from "./ConversationToc";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
-import { buildRows, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
+import { answeredRunSeqs, createTimelineRowsBuilder, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
 import { forkUnavailableReason, type ForkUnavailable } from "../fork";
 import { formatDuration } from "./format-duration";
 import { modelDisplayName } from "@/features/chat/model-display-name";
@@ -47,7 +47,7 @@ import { BotAvatarView } from "@/features/bots/bot-avatar";
 import { avatarFromLegacyIcon } from "@/features/bots/bot-avatar-model";
 import { useBotStore } from "@/features/bots/bot-store";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
-import { TimelineVisibleContext } from "./timeline-visibility";
+import { TimelineVisibleContext, useTimelineVisible } from "./timeline-visibility";
 import { FindOnlyPanel } from "@/components/base/find-panel/find-only-panel";
 import {
   clearSearchHighlights,
@@ -57,55 +57,15 @@ import {
   searchHighlightSupported,
 } from "./timeline-search";
 
-/**
- * 分叉点解算：以「该轮的用户消息」为定位键。
- *
- * 为什么不用被点击消息自身的文本：一条 assistant 记录在 `fold_rows` 里会被
- * `claude_flush_text` 拆成多行（遇 thinking / tool_use 先把累积文本单独
- * flush），前端存的那一段与后端那一行**不保证全等**。而用户轮没有这些块，
- * 一条 `user` 记录严格对应一行、文本全等（design §3.3）。
- *
- * 返回 `text` 必须是 store 里的**原始** `message.text`：后端拿它去比对转录本
- * 里的用户文本，显示层 strip 过的文本会对不上。
- *
- * 找不到前置用户消息（列表被裁剪到该轮之后）时返回 null——调用方据此不显示
- * 分叉入口，绝不猜一个位置出来。
- */
-export function resolveForkAnchor(
-  neighbors: readonly Message[],
-  message: Message,
-): { text: string; seq: number } | null {
-  const end = neighbors.indexOf(message);
-  // 用户行**包含它自己**：点用户提问这一轮，分叉点就该是"这一轮结束"，也就是
-  // 分支要**包含**用户点的那一轮（点「请教一个数学题」→ 分支里有这一轮 +
-  // 之前全部）。若从 `from - 1` 起扫，点用户气泡会退到上一轮结束，把用户刚点
-  // 的那一轮排除掉——与点同一轮的助手回复给出不同结果，是错的。
-  // `indexOf` 未命中（含"这条消息不在 neighbors 里"）时从 length 起扫：第一轮取到的
-  // 就是 `neighbors[length] === undefined`，立刻被下面的 `!row` 收口成 null。所以未命中
-  // **不会**退化成"从末尾分叉"，空列表与不在集合里都安全返回 null。
-  const from = end >= 0 ? end : neighbors.length;
-  for (let i = from; i >= 0; i -= 1) {
-    const row = neighbors[i];
-    if (!row) break;
-    // 卡片行（授权 / 问答 / 计划）不是对话轮次，跳过。
-    if (row.role !== "user") continue;
-    // 纯图片轮**照样算定位成功**，只是文本为空：锚点是拿文本摘要去转录本里比对的，
-    // 空文本没有可用的摘要（所有纯图片轮共享同一个 `""` 摘要，无法区分），所以这种
-    // 情况由调用方置灰并说明原因，而**不是**返回 null。返回 null 会让入口直接消失，
-    // 用户分不清"这条消息不支持"还是"功能坏了/记错了位置"。
-    return { text: row.text, seq: row.seq };
-  }
-  return null;
-}
-
 /** 一条消息的分叉锚点：该轮用户消息的原始文本、seq，以及**从尾部数**的同文本序号。 */
 export type ForkAnchorTarget = { text: string; seq: number; tail: number };
 
 /**
  * 一次性算出**每条消息**的锚点（用户行取自己，之后的行取最近的前一条用户行）。
  *
- * 为什么不再逐行调 `resolveForkAnchor`：那样每行都要对自己的 `neighbors` 做一次
- * `indexOf`，长列表里是 O(n²)。改成在这里一趟算完（O(n)），每行只拿自己那一份。
+ * 分叉按转录本里的用户原文定位。助手回答可能被工具或思考切成多段，气泡也可能
+ * 隐去用户的智能体指令，所以直接使用用户行的 message.text。只有图片的提问保留
+ * 空文本锚点，供 UI 置灰。若历史从半轮开始，第一条用户行之前的消息没有锚点。
  *
  * ⚠️ **锚点对象必须跨 render 复用**：`forkAnchor` 是行组件（`memo` 默认浅比较）的
  * prop，如果每次算 map 都新建 `{text, seq}` 字面量，那么引用每轮都变——行级 `memo`
@@ -150,10 +110,18 @@ export function resolveForkAnchors(
   }
   const anchors = new Map<Message, ForkAnchorTarget>();
   let current: ForkAnchorTarget | null = null;
+  let previousOutput: Message | undefined;
   for (const row of neighbors) {
     // 卡片行（授权 / 问答 / 计划）不是对话轮次：`continue` 而不是清空 `current`，
     // 它们夹在轮次中间，不该切断已有锚点。
-    if (row.role === "user") current = anchorOfUserRow(row, tailOf.get(row) ?? 0);
+    if (row.role === "user") {
+      current = anchorOfUserRow(row, tailOf.get(row) ?? 0);
+      previousOutput = undefined;
+    } else if (row.role === "assistant" || row.role === "tool" || row.role === "thinking") {
+      // An observed follow-up without its prompt cannot fork at the older question.
+      if (previousOutput && row.observedTurn !== previousOutput.observedTurn) current = null;
+      previousOutput = row;
+    }
     if (current) anchors.set(row, current);
   }
   return anchors;
@@ -186,7 +154,7 @@ const TimelineRowView = memo(function TimelineRowView({
   workspacePath: string;
   /** True while the current turn is still streaming; suppresses the footer. */
   turnLive: boolean;
-  /** 当前这一轮起点用户消息的 seq（`null` = 不按轮次区分）。 */
+  /** 当前轮首行的 seq，尚未收到本轮输出时为 null。 */
   turnStartSeq: number | null;
   /** True on the timeline's last process row: it opens on arrival and rides
    * the live tail; a thinking run may still fold once answer text follows it
@@ -561,6 +529,7 @@ function AgentBadge({
   botId?: string;
 }) {
   const { t } = useTranslation();
+  const visible = useTimelineVisible();
   const bot = useBotStore((s) =>
     botId ? s.bots.find((entry) => entry.id === botId) : undefined,
   );
@@ -571,7 +540,7 @@ function AgentBadge({
       className="mb-1 flex items-center gap-1 text-caption-1-regular text-text-tertiary"
     >
       <span aria-hidden className="flex">
-        <BotAvatarView avatar={avatar} seed={botId || name} size={14} />
+        <BotAvatarView avatar={avatar} seed={botId || name} size={14} paused={!visible} />
       </span>
       {name}
     </span>
@@ -651,7 +620,7 @@ export const MessageRow = memo(function MessageRow({
   forkAnchor?: ForkAnchorTarget | null;
   /** 本轮还在流式：分叉入口保留占位但禁用。 */
   turnLive?: boolean;
-  /** 当前这一轮起点那条用户消息的 seq；`null` = 不区分轮次（只认 `message.live`）。 */
+  /** 当前轮首行的 seq；`null` 时只认 `message.live`。 */
   turnStartSeq?: number | null;
   /** 开启「始终显示回复明细」时常驻显示元信息；默认关闭（悬停显形）。 */
   alwaysShowMeta?: boolean;
@@ -661,13 +630,6 @@ export const MessageRow = memo(function MessageRow({
   /** 这个来源会话有一次分叉在飞（防重入）；同样由时间线取一次。 */
   forkPending?: boolean;
 }) {
-  // A live row's text grows per store flush; a full markdown reparse per
-  // flush scales linearly with reply length (~30ms at 32KB) and starves the
-  // main thread, so the parse is throttled — and backed off further when the
-  // previous commit overran the frame budget (fast streams need the frames
-  // for the reveal more than they need an extra parse).
-  const parseMs = useLiveParseInterval(message.live === true, message.text.length);
-  const text = useThrottled(message.text, parseMs);
   // Hooks must run before any early return below, or the hook count changes
   // between a card row and a chat row.
   const scoped = useScopedSession();
@@ -709,7 +671,7 @@ export const MessageRow = memo(function MessageRow({
   // 避免几处各写一份而漂移。
   // 「本轮还在流式」只对**正在输出的这一轮**成立：`turnLive` 是会话级标志（整段时间
   // 都为 true），直接拿它判断会把**所有历史轮**的复制/分叉一起禁用、也会把历史已完成
-  // 回复的元信息藏掉。所以还要看这一行是否在最后一条用户消息之后（即当前轮）。
+  // 回复的元信息藏掉。所以还要看这一行是否属于当前轮。
   // `message.live` 由 store 打在真正增长的那一行上，最准。
   const inCurrentTurn = turnStartSeq != null && message.seq >= turnStartSeq;
   const messageLive = message.live === true || (turnLive && inCurrentTurn);
@@ -732,7 +694,7 @@ export const MessageRow = memo(function MessageRow({
   }
   return (
     <div className="group flex flex-col text-left">
-      <Markdown text={text} workspacePath={workspacePath} streaming={message.live} />
+      <Markdown text={message.text} workspacePath={workspacePath} streaming={message.live} />
       {/* 复制常驻、分叉悬停显形，元信息默认悬停（可切常驻）（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">
@@ -1036,11 +998,13 @@ export const MessageTimeline = memo(function MessageTimeline({
     (s) => activeSessionKey !== null && s.forkingByKey[activeSessionKey] === true,
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const items = session.messages;
-  const rows = useMemo(() => buildRows(items), [items]);
-  // 分叉锚点在这里一趟算好（而不是每行各算一次）：`Map` 只在消息列表变化时重建，
-  // 每行拿到的是自己的 `{text, seq}`——行级 memo 因此仍然有效。详见
-  // `resolveForkAnchors` 的注释。
+  const buildTimeline = useMemo(createTimelineRowsBuilder, []);
+  const { layout, rows: currentRows } = useMemo(
+    () => buildTimeline(session.messages), [buildTimeline, session.messages],
+  );
+  // 结构快照里的消息与行成对使用（分叉锚点按消息对象查找）。正文与思考的
+  // 增量不影响用户锚点、行键和分组。渲染、搜索和跟随滚动则始终读取最新内容。
+  const { messages: items, rows } = layout;
   const forkAnchors = useMemo(() => resolveForkAnchors(items), [items]);
   // Anchor rail: one dash per user message (reference: messageAnchors).
   const buildAnchorRows = useMemo(createAnchorRowsBuilder, []);
@@ -1064,27 +1028,23 @@ export const MessageTimeline = memo(function MessageTimeline({
     }
     return null;
   }, [rows]);
-  // Whether assistant text follows a process run in the same turn. That is
-  // when the run may fold (setting on): folding on a thinking-settled edge
-  // hides a process whose tools are still running. O(n) reverse scan, reset
-  // at every user/curtain turn boundary.
+  // Whether assistant text follows a process run inside its own request. That is
+  // when the run may fold (setting on): folding on a thinking-settled edge hides
+  // a process whose tools are still running. Same turn model as the footer
+  // (`answeredRunSeqs`): a compaction summary between the tools and the reply
+  // does not end the request, while a hidden resume nudge does — the row-level
+  // scan used to clear on any curtain and reopen a folded run (#1618 review).
   const processAnswered = useMemo(() => {
-    const answered = new Array<boolean>(rows.length).fill(false);
-    let textAfter = false;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const row = rows[i];
-      if (row.kind === "curtain") {
-        textAfter = false;
-      } else if (row.kind === "process") {
-        answered[i] = textAfter;
-      } else if (row.message.role === "user") {
-        textAfter = false;
-      } else if (row.message.role === "assistant") {
-        textAfter = true;
-      }
-    }
-    return answered;
-  }, [rows]);
+    // Structure-only: roles and seqs never change on a text-only flush, so
+    // taking the layout snapshot keeps the streaming path O(1) (row and layout
+    // lengths always match — `updateTail` only replaces tail elements).
+    const answeredSeqs = answeredRunSeqs(layout.messages);
+    // firstSeq keeps the panel stable. Its last step owns the fold decision
+    // when a hidden resume request separates tools in the same panel.
+    return layout.rows.map(
+      (row) => row.kind === "process" && answeredSeqs.has(row.lastSeq),
+    );
+  }, [layout]);
   // Live stream rows are ordinary rows that grow in place; the only extra
   // tail item is the turn-status indicator below them.
   // The tail indicator stays mounted AND visible for the whole turn — a
@@ -1095,22 +1055,22 @@ export const MessageTimeline = memo(function MessageTimeline({
   // settles: while streaming, mid-turn segments (kimi multi-message replies)
   // are not the final word.
   const turnLive = streaming;
-  // 「当前这一轮」的起点：最后一条用户消息的 seq。流式期间只有它**之后**的行属于
-  // 正在输出的那一轮，复制/分叉才该被禁用；历史轮必须保持可用（真机反馈：回复途中
-  // 历史消息的分支与复制也点不动了）。`null` = 没有用户消息可依据，退回只看
-  // `message.live`。
-  const turnStartSeq = useMemo(() => {
-    if (!streaming) return null;
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      if (items[i].role === "user") return items[i].seq;
-    }
-    return null;
-  }, [items, streaming]);
+  // A second client can see a run's output before its prompt. Recompute from
+  // the current layout because a late first page can renumber the live rows.
+  const turnStartSeq = useMemo(
+    () => streaming ? items[turnStartIndex(items, session.observedTurn)]?.seq ?? null : null,
+    [items, streaming, session.observedTurn],
+  );
   // The tail item is the turn-status indicator (or the grey compaction line).
   // A compaction keeps it mounted even between sends, so the line does not
   // blink out in the gap between the compact turn and the resume turn.
   const count = rows.length + (streaming || session.compaction ? 1 : 0);
 
+  // TanStack invalidates measurements when this callback changes identity.
+  const getItemKey = useCallback(
+    (index: number) => index < rows.length ? rowKey(rows[index]) : "streaming-tail",
+    [rows],
+  );
   const virtualizer = useVirtualizer({
     count,
     getScrollElement: () => scrollRef.current,
@@ -1124,8 +1084,7 @@ export const MessageTimeline = memo(function MessageTimeline({
     // Start near the estimated tail on cold mounts so the first commit avoids
     // parsing the oldest rows only for useTailPin to discard them.
     initialOffset: () => (count > 0 ? Math.max(0, count * 160 - 800) : 0),
-    getItemKey: (index) =>
-      index < rows.length ? rowKey(rows[index]) : "streaming-tail",
+    getItemKey,
   });
 
   const {
@@ -1163,11 +1122,11 @@ export const MessageTimeline = memo(function MessageTimeline({
     gotoNextMatch,
     gotoPrevMatch,
     searchInputRef,
-  } = useTimelineSearch({ rows, scrollRef, virtualizer, atBottomRef, userPausedRef, clearTurnSelection });
+  } = useTimelineSearch({ rows: currentRows, scrollRef, virtualizer, atBottomRef, userPausedRef, clearTurnSelection });
   useTailPin({
     scrollRef,
     count,
-    items,
+    items: session.messages,
     streaming,
     isFollowing,
     scrollToBottom,
@@ -1243,6 +1202,9 @@ export const MessageTimeline = memo(function MessageTimeline({
     () => formatUsage(session.turnUsage ?? session.usage),
     [session.turnUsage, session.usage],
   );
+  const getAnchorTitle = useCallback(
+    (index: number) => t("chat.anchorUserTitle", { index: index + 1 }), [t],
+  );
 
   return (
     <TimelineVisibleContext.Provider value={visible}>
@@ -1251,7 +1213,7 @@ export const MessageTimeline = memo(function MessageTimeline({
         activeAnchorId={activeAnchorId}
         anchors={anchors}
         navigationLabel={t("chat.anchorNavigation")}
-        getFallbackTitle={(index) => t("chat.anchorUserTitle", { index: index + 1 })}
+        getFallbackTitle={getAnchorTitle}
         onScrollToAnchor={handleScrollToAnchor}
       />
       <ConversationToc turns={anchors} activeTurnId={activeAnchorId} onJumpToTurn={handleScrollToAnchor} />
@@ -1370,7 +1332,7 @@ export const MessageTimeline = memo(function MessageTimeline({
                     )
                   ) : (
                     <TimelineRowView
-                      row={rows[item.index]}
+                      row={currentRows[item.index]}
                       workspacePath={workspacePath}
                       turnLive={turnLive}
                       turnStartSeq={turnStartSeq}

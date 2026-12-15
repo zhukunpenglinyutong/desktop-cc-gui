@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo } from "react";
+import { useLayoutEffect, useMemo, useRef } from "react";
 import { useReducedMotion } from "motion/react";
 import { useTimelineVisible } from "./timeline-visibility";
 import { StreamReveal } from "./stream-reveal";
@@ -12,13 +12,18 @@ export function useLiveReveal(text: string | { text: string }, live: boolean): S
   const controller = useMemo(() => new StreamReveal(false), []);
   const reducedMotion = useReducedMotion();
   const timelineVisible = useTimelineVisible();
+  const wasVisible = useRef(timelineVisible);
+  const canAnimate = live && timelineVisible && !reducedMotion;
   useLayoutEffect(() => {
+    // On return, publish the background snapshot before pacing new appends.
     controller.update(
       typeof text === "string" ? text : text.text,
-      live && timelineVisible && !reducedMotion && !document.hidden,
+      canAnimate && wasVisible.current && !document.hidden,
     );
-  }, [controller, text, live, timelineVisible, reducedMotion]);
+    wasVisible.current = timelineVisible;
+  }, [controller, text, canAnimate, timelineVisible]);
   useLayoutEffect(() => {
+    if (!canAnimate) return;
     const onVisibility = () => { if (document.hidden) controller.finish(); };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
@@ -29,8 +34,7 @@ export function useLiveReveal(text: string | { text: string }, live: boolean): S
       // until the provider happens to send more text. Publish it instead.
       // (A real unmount has no listeners left, so this is a no-op there.)
       controller.finish();
-      controller.cancel();
     };
-  }, [controller]);
+  }, [controller, canAnimate]);
   return controller;
 }

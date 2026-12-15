@@ -14,7 +14,7 @@ const { getAppSettings, updateAppSettings, readFontFile, pickFile, platform } = 
 }));
 vi.mock("@/lib/ipc", () => ({
   ipc: new Proxy(
-    { getAppSettings, updateAppSettings, readFontFile },
+    { getAppSettings, refreshAppSettings: getAppSettings, updateAppSettings, readFontFile },
     {
       get: (target, prop) =>
         prop in target ? Reflect.get(target, prop) : async () => null,
@@ -351,6 +351,7 @@ describe("General section rows", () => {
 
   beforeEach(async () => {
     platform.isWeb = false;
+    useChatStore.setState({ alwaysShowReplyDetails: false, thinkingAutoCollapse: true });
     localStorage.clear();
     registeredFaces.clear();
     document.documentElement.style.removeProperty("--font-inter");
@@ -633,6 +634,75 @@ describe("General section rows", () => {
     expect(updateAppSettings).toHaveBeenLastCalledWith(
       expect.objectContaining({ chatWideLayout: false }),
     );
+  });
+
+  const switchInput = (name: string) =>
+    row(name).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+
+  it("restores the saved reply preference after a failed write, including after remount", async () => {
+    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    await press(switchInput("alwaysShowReplyDetails"));
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("write failed");
+    expect(switchInput("alwaysShowReplyDetails").checked).toBe(false);
+    await act(async () => root.unmount());
+    container.remove();
+    await mount();
+    expect(switchInput("alwaysShowReplyDetails").checked).toBe(false);
+    expect(useChatStore.getState().alwaysShowReplyDetails).toBe(false);
+  });
+
+  it("uses the saved value if native validation reports a warning after writing", async () => {
+    updateAppSettings.mockImplementationOnce(async () => {
+      getAppSettings.mockResolvedValue({ ...SETTINGS, alwaysShowReplyDetails: true });
+      throw new Error("validation warning");
+    });
+    await press(switchInput("alwaysShowReplyDetails"));
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("validation warning");
+    expect(switchInput("alwaysShowReplyDetails").checked).toBe(true);
+    expect(useChatStore.getState().alwaysShowReplyDetails).toBe(true);
+  });
+
+  it("keeps a newer toggle while a previous write reports a late warning", async () => {
+    const first = Promise.withResolvers<null>();
+    const second = Promise.withResolvers<null>();
+    updateAppSettings.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+    await press(switchInput("alwaysShowReplyDetails"));
+    await press(switchInput("alwaysShowReplyDetails"));
+    getAppSettings.mockResolvedValue({ ...SETTINGS, alwaysShowReplyDetails: true });
+    first.reject(new Error("late warning"));
+    await flush();
+    const checked = switchInput("alwaysShowReplyDetails").checked;
+    const chat = useChatStore.getState().alwaysShowReplyDetails;
+    second.resolve(null);
+    await flush();
+    expect(checked).toBe(false);
+    expect(chat).toBe(false);
+    expect(updateAppSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({ alwaysShowReplyDetails: false }),
+    );
+  });
+
+  it("serializes overlapping switches without reverting the newer choice on screen", async () => {
+    const first = Promise.withResolvers<null>();
+    const second = Promise.withResolvers<null>();
+    updateAppSettings.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+    await press(switchInput("alwaysShowReplyDetails"));
+    await press(switchInput("thinkingAutoCollapse"));
+    expect(switchInput("thinkingAutoCollapse").checked).toBe(false);
+    const pending = updateAppSettings.mock.calls.length;
+    getAppSettings.mockResolvedValue({ ...SETTINGS, alwaysShowReplyDetails: true });
+    first.resolve(null);
+    await flush();
+    const thinkingWhileSaving = switchInput("thinkingAutoCollapse").checked;
+    second.resolve(null);
+    await flush();
+    expect(pending).toBe(1);
+    expect(thinkingWhileSaving).toBe(false);
+    expect(updateAppSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({ alwaysShowReplyDetails: true, thinkingAutoCollapse: false }),
+    );
+    expect(switchInput("alwaysShowReplyDetails").checked).toBe(true);
+    expect(useChatStore.getState().alwaysShowReplyDetails).toBe(true);
   });
 
   it("始终显示回复明细 switch updates the chat store and persists the app setting", async () => {

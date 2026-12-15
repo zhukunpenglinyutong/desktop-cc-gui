@@ -24,7 +24,9 @@ pub(super) static SCAN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(()
 /// capture validator recorded their identity, so summaries derived by the
 /// older "any JSON-valid frame" guess are stale.
 /// v12：原生标题状态独立存储；迁移时保留已有 GUI 自定义名。
-const TITLE_VERSION: &str = "12";
+/// v13：纯图片消息也能使会话可见，升级自 v12 时只需复核原先计数为零的记录。
+/// v14：Codex 导入轮次中的工具和通知不再参与标题、预览和正文搜索。
+pub(super) const TITLE_VERSION: &str = "14";
 
 // ==================== Scan ====================
 
@@ -81,7 +83,7 @@ pub(super) fn scan_with_guard(
 // ---------- phase helpers (each stage is lock-free except where noted) ----------
 
 /// Enumerate every candidate session file (filename/index engines use no content).
-fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
+fn gather_candidates(workspaces: &[String], _db: &crate::db::Db) -> Result<Vec<Candidate>, String> {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     // CodeBuddy project dirs are CLI-private, so attribution needs each
@@ -91,7 +93,7 @@ fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
     #[cfg(windows)]
     {
         let roots: Vec<_> = workspaces.iter().map(PathBuf::from).collect();
-        let mut files = discover_agy(&roots);
+        let mut files = discover_agy(&roots, _db)?;
         files.sort_unstable_by(|a, b| a.session_id.cmp(&b.session_id));
         for file in files {
             if seen_paths.insert(file.file_path.clone()) {
@@ -156,7 +158,7 @@ fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
             }
         }
     }
-    candidates
+    Ok(candidates)
 }
 
 /// Stat every candidate and fold (path, size, mtime) into one signature. The
@@ -208,7 +210,31 @@ fn stat_all(
 /// changed unless indexed summaries were produced by an older derivation.
 struct Tier1 {
     signature: String,
-    retitle_pending: bool,
+    title_version: Option<String>,
+    codex_imports: HashSet<String>,
+}
+
+/// Use the old trigram index to avoid reopening every Codex rollout. With
+/// no index, a single row can only affect the title or preview; a longer
+/// transcript may also have tool pairs that change the message count.
+fn possible_codex_imports(conn: &rusqlite::Connection) -> rusqlite::Result<HashSet<String>> {
+    let mut stmt = conn.prepare(
+        r#"SELECT s.session_id FROM sessions s
+           LEFT JOIN fts_state f ON f.engine=s.engine AND f.session_id=s.session_id
+           WHERE s.engine='codex' AND (
+               s.session_id IN (
+                   SELECT m.session_id FROM messages_fts
+                   CROSS JOIN session_messages m ON m.id=messages_fts.rowid
+                   WHERE messages_fts MATCH '"[external_agent_tool_" OR "<task-notification>"'
+                     AND m.engine='codex'
+               )
+               OR s.title LIKE '<task-notification>%'
+               OR instr(s.preview, '[external_agent_tool_') = 1
+               OR (s.message_count > 1 AND (f.version IS NULL OR f.version LIKE 'failed:%'))
+           )"#,
+    )?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    rows.collect()
 }
 
 fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option<Tier1>, String> {
@@ -230,16 +256,21 @@ fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option<Tier1>, St
             |r| r.get(0),
         )
         .ok();
-    // A summary derivation change invalidates every indexed title and preview:
-    // their old values cannot reliably identify which normalization rule is
-    // missing (for example, a visible prefix followed by a host-only tail).
-    let retitle_pending = title_version.as_deref() != Some(TITLE_VERSION);
-    if previous.as_deref() == Some(signature.as_str()) && row_count > 0 && !retitle_pending {
+    if previous.as_deref() == Some(signature.as_str())
+        && row_count > 0
+        && title_version.as_deref() == Some(TITLE_VERSION)
+    {
         return Ok(None);
     }
+    let codex_imports = if title_version.as_deref() == Some(TITLE_VERSION) || row_count == 0 {
+        HashSet::new()
+    } else {
+        possible_codex_imports(&conn).map_err(|e| e.to_string())?
+    };
     Ok(Some(Tier1 {
         signature,
-        retitle_pending,
+        title_version,
+        codex_imports,
     }))
 }
 
@@ -257,17 +288,16 @@ struct IndexedFile {
     native_title_signature: String,
 }
 
-/// Prefetch (brief lock) the stored per-file index state and, while a summary
-/// migration runs, mark every indexed path stale. Parsing remains lock-free.
+/// Mark only paths affected by a summary migration. Parsing remains lock-free.
 fn prefetch_stat_keys(
     db: &crate::db::Db,
-    retitle_pending: bool,
+    tier1: &Tier1,
 ) -> Result<(std::collections::HashMap<String, IndexedFile>, HashSet<String>), String> {
     let conn = db.0.lock();
     let mut stmt = conn
         .prepare(
             "SELECT file_path, file_size, file_mtime_ms, engine, session_id,
-                    workspace_path, accepted_frames_signature, native_title_signature
+                    workspace_path, accepted_frames_signature, native_title_signature, message_count
              FROM sessions",
         )
         .map_err(|e| e.to_string())?;
@@ -284,23 +314,31 @@ fn prefetch_stat_keys(
                     accepted_signature: r.get(6)?,
                     native_title_signature: r.get(7)?,
                 },
+                r.get::<_, i64>(8)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut stats = std::collections::HashMap::new();
+    let mut stale = HashSet::new();
     for row in rows {
         match row {
-            Ok((path, indexed)) => {
+            Ok((path, indexed, count)) => {
+                // Earlier title migrations require rebuilding every summary.
+                let needs_refresh = match (tier1.title_version.as_deref(), TITLE_VERSION) {
+                    (Some(previous @ ("12" | "13")), "14") => {
+                        (previous == "12" && count == 0)
+                            || (indexed.engine == "codex" && tier1.codex_imports.contains(&indexed.session_id))
+                    }
+                    (previous, current) => previous != Some(current),
+                };
+                if needs_refresh {
+                    stale.insert(path.clone());
+                }
                 stats.insert(path, indexed);
             }
             Err(e) => eprintln!("[scanner] skipping undecodable session stat row: {e}"),
         }
     }
-    let stale = if retitle_pending {
-        stats.keys().cloned().collect()
-    } else {
-        HashSet::new()
-    };
     Ok((stats, stale))
 }
 
@@ -814,6 +852,15 @@ fn upsert_rows(
             ],
         )
         .map_err(|e| e.to_string())?;
+        if row.engine == "codex" && tier1.codex_imports.contains(&row.session_id) {
+            // The source stat didn't change. Let the regular indexer replace
+            // old message roles and remove superseded seqs after this commit.
+            tx.execute(
+                "DELETE FROM fts_state WHERE engine='codex' AND session_id=?1",
+                [&row.session_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     if advance_signature {
         tx.execute(
@@ -843,7 +890,7 @@ fn scan_inner(
     _guard: &parking_lot::MutexGuard<'_, ()>,
 ) -> Result<ScanReport, String> {
     let workspaces = db.workspace_paths()?;
-    let candidates = gather_candidates(&workspaces);
+    let candidates = gather_candidates(&workspaces, db)?;
     let (accepted, accepted_signature) = db.accepted_internal_frame_index()?;
     let (stats, signature) = stat_all(&workspaces, &candidates, &accepted_signature);
     let Some(tier1) = tier1_gate(db, signature)? else {
@@ -862,7 +909,7 @@ fn scan_inner(
             reused: candidates.len(),
         });
     };
-    let (stat_keys, stale_paths) = prefetch_stat_keys(db, tier1.retitle_pending)?;
+    let (stat_keys, stale_paths) = prefetch_stat_keys(db, &tier1)?;
 
     // Phase A (lock-free): parse changed files, collect rows to upsert.
     let total = candidates.len();
@@ -997,7 +1044,8 @@ pub(super) mod tests {
     /// `DSH_HOME` / `CODEX_HOME` 这类变量时，扫描会落到 scratch 之外的目录，看不到
     /// 测试布置的会话文件，于是同一套测试随环境变红、且只红在设过变量的机器上。
     /// 所以这些变量在 `set` 时一并摘掉、`drop` 时按原样恢复。
-    const ENGINE_HOME_KEYS: [&str; 6] = [
+    const ENGINE_HOME_KEYS: [&str; 7] = [
+        "ANTIGRAVITY_HOME",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "KIMI_HOME",
@@ -1060,6 +1108,99 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_agy_keeps_previous_project_when_latest_conversation_changes() {
+        let home = scratch_dir("agy-cache-advance");
+        let _guard = HomeGuard::set(&home);
+        let agy = crate::engine::agy::agy_home();
+        let cache = agy.join("cache/last_conversations.json");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(agy.join("conversations")).unwrap();
+        let index = rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT);",
+            )
+            .unwrap();
+        let db_path = home.join("app.db");
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        let project = r"D:\Projects\demo";
+        let extra = r"E:\Docs";
+        register_workspace(&db, "project", Path::new(project));
+        register_workspace(&db, "docs", Path::new(extra));
+        let add = |id: &str| {
+            index
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2)",
+                    [
+                        id,
+                        r#"["file:///E:/Docs/manual","file:///D:/Projects/demo"]"#,
+                    ],
+                )
+                .unwrap();
+            let file = agy.join("conversations").join(format!("{id}.db"));
+            rusqlite::Connection::open(file)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);
+                 INSERT INTO steps VALUES (0, 14, X'0A0A120870726F6A65637421');",
+                )
+                .unwrap();
+            std::fs::write(&cache, serde_json::json!({(project):id}).to_string()).unwrap();
+        };
+        let owners = |db: &crate::db::Db| {
+            let conn = db.read();
+            let mut stmt = conn.prepare(
+                "SELECT workspace_path FROM sessions WHERE engine='agy' AND message_count=1 ORDER BY session_id",
+            ).unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        add("a");
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project]);
+        drop(db);
+        add("b");
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+
+        // Reproduce an older install with a real, but incorrect, cached owner.
+        std::fs::write(
+            &cache,
+            serde_json::json!({(extra):"a", (project):"b"}).to_string(),
+        )
+        .unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [extra, project]);
+        std::fs::write(&cache, serde_json::json!({(project):"b"}).to_string()).unwrap();
+        db.add_granted_root(r"E:\Docs\manual").unwrap();
+        db.add_granted_root(r"D:\").unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+        assert_eq!(scan_with(&db, || {}).unwrap().reparsed, 0);
+
+        // The first GUI launch wins over conflicting summaries and later cache entries.
+        db.remember_agy_workspace("a", project).unwrap();
+        db.remember_agy_workspace("a", extra).unwrap();
+        drop(db);
+        std::fs::write(&cache, serde_json::json!({(extra):"a"}).to_string()).unwrap();
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+        super::super::reader::delete_session_blocking(&db, "agy", "a").unwrap();
+        assert_eq!(owners(&db), [project]);
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(index);
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1442,7 +1583,7 @@ pub(super) mod tests {
         std::fs::write(&retry_path, "not a session\n").map_err(|e| e.to_string())?;
         let workspace_paths = vec![workspace.to_string_lossy().to_string()];
         let (_, malformed_signature) =
-            stat_all(&workspace_paths, &gather_candidates(&workspace_paths), "");
+            stat_all(&workspace_paths, &gather_candidates(&workspace_paths, &db)?, "");
         assert_ne!(malformed_signature, original_signature);
 
         let partial = scan_with(&db, || {})?;
@@ -1482,7 +1623,7 @@ pub(super) mod tests {
                 )
                 .map_err(|e| e.to_string())?;
             let (_, repaired_signature) =
-                stat_all(&workspace_paths, &gather_candidates(&workspace_paths), "");
+                stat_all(&workspace_paths, &gather_candidates(&workspace_paths, &db)?, "");
             assert_eq!(version, TITLE_VERSION);
             assert_eq!(signature, repaired_signature);
             assert_eq!(retry_title, "repaired title");
@@ -1738,6 +1879,55 @@ pub(super) mod tests {
             .map_err(|e| e.to_string())?
         };
         assert_eq!(title, "你好啊");
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn scan_distinguishes_empty_and_image_only_sessions_after_upgrade() -> Result<(), String> {
+        let home = scratch_dir("scan-empty-threads");
+        let workspace = home.join("ws");
+        let dir = home.join(".codex/sessions");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock().execute(
+            "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+            [workspace.to_string_lossy().as_ref()],
+        ).unwrap();
+        let write = |id: &str, part: Option<serde_json::Value>| {
+            let header = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":workspace}});
+            let mut body = format!("{header}\n");
+            if let Some(part) = part {
+                let turn = serde_json::json!({"type":"response_item","payload":{
+                    "type":"message","role":"user","content":[part]
+                }});
+                body.push_str(&format!("{turn}\n"));
+            }
+            std::fs::write(dir.join(format!("rollout-2026-09-06T21-52-11-{id}.jsonl")), body).unwrap();
+        };
+        write("empty", None);
+        write("picture", Some(serde_json::json!({"type":"input_image","image_url":"data:image/png;base64,aGk="})));
+        write("text", Some(serde_json::json!({"type":"input_text","text":"hello"})));
+        assert_eq!(scan_with(&db, || {})?.reparsed, 3);
+        let counts = || {
+            let conn = db.0.lock();
+            let mut query = conn.prepare("SELECT message_count FROM sessions ORDER BY session_id").unwrap();
+            query.query_map([], |r| r.get::<_, i64>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(counts(), [0, 1, 1]);
+        db.0.lock().execute_batch(
+            "UPDATE sessions SET message_count=0 WHERE session_id='picture';
+             UPDATE meta SET value='12' WHERE key='title_version';"
+        ).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 2);
+        assert_eq!(counts(), [0, 1, 1]);
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        write("empty", Some(serde_json::json!({"type":"input_text","text":"hello"})));
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        assert_eq!(counts(), [1, 1, 1]);
         drop(db);
         std::fs::remove_dir_all(&home).ok();
         Ok(())
@@ -2320,6 +2510,51 @@ pub(super) mod tests {
             + "\n";
         std::fs::write(&path, text).map_err(|e| e.to_string())?;
         Ok(path)
+    }
+
+    #[test]
+    fn codex_import_upgrade_refreshes_stale_summary_and_search_once() -> Result<(), String> {
+        let home = scratch_dir("codex-import-upgrade");
+        let codex = home.join(".codex");
+        let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+        let file = write_codex_rollout(&codex, &workspace, "imported")?;
+        let native = write_codex_rollout(&codex, &workspace, "native")?;
+        let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"build"}]}}"#;
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"external-import-turn-1\"}}\n");
+        text.push_str(prompt);
+        text.push_str(r#"
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"[external_agent_tool_call: Bash]\ncommand: make\n[/external_agent_tool_call]"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"[external_agent_tool_result]\nlog\n[/external_agent_tool_result]"}]}}
+"#);
+        std::fs::write(&file, text).unwrap();
+        std::fs::write(&native, format!("{}{prompt}\n{prompt}\n", std::fs::read_to_string(&native).unwrap())).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 2);
+        assert_eq!(crate::history::search::index_pending(&db)?, 2);
+        // v13 had an up-to-date stat stamp but indexed both envelopes as prose.
+        db.0.lock().execute_batch(
+            "UPDATE meta SET value='13' WHERE key='title_version';
+             UPDATE sessions SET message_count=3, preview='[external_agent_tool_result] log',
+                 custom_title='keep' WHERE session_id='imported';
+             UPDATE session_messages SET role='assistant', text='[external_agent_tool_call: Bash]'
+                 WHERE session_id='imported' AND seq=2;
+             INSERT INTO session_messages(engine, session_id, seq, role, text)
+                 VALUES('codex','imported',3,'assistant','[external_agent_tool_result] log');"
+        ).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        assert_eq!(crate::history::search::index_pending(&db)?, 1);
+        let (count, preview, custom, indexed): (i64, String, String, bool) = db.0.lock().query_row(
+            "SELECT message_count, preview, custom_title,
+                (SELECT count(*)=2 AND sum(role='tool' AND text='Bash')=1 FROM session_messages WHERE session_id='imported')
+             FROM sessions WHERE session_id='imported'", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!((count, preview, custom, indexed), (2, "".into(), "keep".into(), true));
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        assert_eq!(crate::history::search::index_pending(&db)?, 0);
+        drop(db);
+        std::fs::remove_dir_all(home).ok();
+        Ok(())
     }
 
     #[test]

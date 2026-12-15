@@ -193,6 +193,8 @@ pub(super) fn redact_secrets(text: &str) -> String {
 pub(crate) struct TurnState {
     seq: u64,
     pub(crate) native_session_id: Option<String>,
+    #[cfg(any(windows, test))]
+    new_agy_workspace: Option<String>,
     pub(crate) saw_done: bool,
     pub(crate) saw_error: bool,
     attempt_error: Option<String>,
@@ -225,6 +227,8 @@ impl TurnState {
         Self {
             seq: 0,
             native_session_id: preassigned,
+            #[cfg(any(windows, test))]
+            new_agy_workspace: None,
             saw_done: false,
             saw_error: false,
             attempt_error: None,
@@ -394,6 +398,14 @@ impl TurnCore {
         }
         state.native_session_id = Some(id.to_string());
         self.registry.rekey(&self.run_id, id.to_string());
+        #[cfg(any(windows, test))]
+        if !state.saw_error && !state.saw_done {
+            if let (Some(db), Some(workspace)) = (&self.db, state.new_agy_workspace.take()) {
+                if let Err(error) = db.remember_agy_workspace(id, &workspace) {
+                    eprintln!("[agy] failed to remember launch workspace: {error}");
+                }
+            }
+        }
         if announce {
             state.push(
                 &self.sink,
@@ -481,6 +493,21 @@ impl TurnCore {
         Ok(())
     }
 
+    pub(crate) fn settle_answered_question(&self, state: &mut TurnState, request_id: &str, answered: bool) {
+        if let Some(entry) = self.registry.get(&self.run_id) {
+            if let Ok(mut questions) = entry.questions.lock() {
+                questions.remove(request_id);
+            }
+        }
+        super::activity::observe(&self.run_id, &self.engine_id,
+            &EngineEvent::QuestionSettled { request_id: request_id.to_owned() });
+        state.push(&self.sink, &self.run_id, &self.engine_id, "question_settled",
+            serde_json::json!({
+                "requestId": request_id,
+                "status": if answered { "answered" } else { "dismissed" },
+            }));
+    }
+
     pub(crate) fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
         self.dispatch(state, event, false);
     }
@@ -488,10 +515,16 @@ impl TurnCore {
     fn dispatch(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
         // Terminal state is monotonic, even if a CLI or its usage tail emits
         // more data before exiting: no late retry/content/warn event may
-        // revive a settled run. The one exception is SessionId — a done that
-        // raced the CLI's session announcement must still rekey/announce, or
-        // the conversation strands under its provisional key.
-        if (state.saw_done || state.saw_error) && !matches!(event, EngineEvent::SessionId(_)) {
+        // revive a settled run. Late identity announcements and card settlements
+        // still belong to this turn and must reach attached clients.
+        if (state.saw_done || state.saw_error)
+            && !matches!(
+                event,
+                EngineEvent::SessionId(_)
+                    | EngineEvent::QuestionSettled { .. }
+                    | EngineEvent::PlanReviewSettled { .. }
+            )
+        {
             return;
         }
         if matches!(event, EngineEvent::Done { .. } | EngineEvent::Error(_)) {
@@ -1392,7 +1425,15 @@ fn begin_process_turn(ctx: &RunContext) -> TurnState {
 /// registry cleanup, temp-file cleanup, and the terminal done/error event.
 #[cfg(test)]
 pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
-    run_process_reader(stdout, ctx, None, None).await;
+    run_process_reader(
+        stdout,
+        ctx,
+        None,
+        None,
+        #[cfg(windows)]
+        None,
+    )
+    .await;
 }
 
 pub(crate) async fn run_process_reader(
@@ -1400,6 +1441,7 @@ pub(crate) async fn run_process_reader(
     mut ctx: RunContext,
     signature: Option<([u8; 32], String)>,
     stderr_reset: Option<StderrReset>,
+    #[cfg(windows)] new_agy_workspace: Option<String>,
 ) {
     let (signature, workspace) = signature.unzip();
     // codex reports usage into its own session log instead of the stdout
@@ -1445,6 +1487,10 @@ pub(crate) async fn run_process_reader(
     let mut child_exited = false;
     let mut idle_exit = None;
     let mut state = begin_process_turn(&ctx);
+    #[cfg(windows)]
+    {
+        state.new_agy_workspace = new_agy_workspace;
+    }
     let mut decisions = if ctx.core.engine_id == "claude" && ctx.core.sink.is_chat() {
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
         if let Ok(mut senders) = ctx.core.registry.5.lock() {
@@ -1909,6 +1955,72 @@ mod staging_tests {
     }
 
     #[tokio::test]
+    async fn agy_session_id_records_launch_workspace_before_first_scan() {
+        let dir = std::env::temp_dir().join(format!("ccgui-agy-launch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::open_at(&dir.join("app.db")).unwrap());
+        let project = r"D:\Projects\demo";
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id,path,name) VALUES('demo',?1,'demo')",
+                [project],
+            )
+            .unwrap();
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(Arc::new(Noop)),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "agy".into(),
+            run_id: "agy-launch-workspace".into(),
+            db: Some(Arc::clone(&db)),
+            followup: None,
+        };
+        // A resumed tab may have inherited the wrong workspace from an old index.
+        // Even a failed --conversation request can emit the native id.
+        crate::mcp::register_run(&core.run_id, project);
+        let mut resumed = TurnState::new(None);
+        let mut events = Vec::new();
+        crate::engine::agy::AgyEngine.parse_line(
+            r#"{"event":"result","result":{"conversation_id":"old","status":"FAILED"}}"#,
+            &mut events,
+        );
+        for event in events {
+            core.dispatch_event(&mut resumed, event);
+        }
+        assert!(resumed.saw_error);
+        assert_eq!(resumed.native_session_id.as_deref(), Some("old"));
+        core.dispatch_event(&mut resumed, EngineEvent::SessionId("late".into()));
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "resuming must not establish a creation workspace");
+        let mut created = TurnState::new(None);
+        created.new_agy_workspace = Some(project.into());
+        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        let owner: String = db
+            .read()
+            .query_row(
+                "SELECT workspace_path FROM session_workspaces WHERE engine='agy' AND session_id='session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, project);
+        db.0.lock()
+            .execute("DELETE FROM workspaces WHERE id='demo'", [])
+            .unwrap();
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(core);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn reader_context_cleans_private_configs_on_completion_and_abort() {
         for abort in [false, true] {
             let directory =
@@ -2091,6 +2203,42 @@ mod terminal_event_tests {
                 .unwrap()
                 .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn settled_cards_are_emitted_after_a_terminal_error() {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".into(),
+            run_id: "card-settlement-after-error".into(),
+            db: None,
+            followup: None,
+        };
+        let mut state = TurnState::new(Some("session".into()));
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::Question {
+                request_id: "question".into(),
+                tool_use_id: None,
+                input: serde_json::json!({"questions": [{"question": "Continue?"}]}),
+            },
+        );
+        core.dispatch_event(&mut state, EngineEvent::Error("stream failed".into()));
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::QuestionSettled {
+                request_id: "question".into(),
+            },
+        );
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        let kinds: Vec<_> = events
+            .iter()
+            .filter_map(|event| event["kind"].as_str())
+            .collect();
+        assert_eq!(kinds, ["question", "error", "question_settled"]);
     }
 
     #[tokio::test]
