@@ -23,8 +23,13 @@ const ABSOLUTE_PATH_RE = /^([a-zA-Z]:[\\/]|\/|\\\\)/;
  * stays a local path. Treating a web address as `\\\\host\\share` sent the
  * backend off to canonicalize a network path before any authorization check and
  * dropped the query string.
+ *
+ * The port belongs to the host: `//cdn.example.invalid:8443/a.png` is the same
+ * page address on another port, not a share called `cdn.example.invalid:8443`.
+ * Dropping it turned the image into a file URL and cut `?v=9` off with it.
  */
-const SCHEME_RELATIVE_WEB_RE = /^\/\/(?:localhost(?::\d+)?|[^\\/$?#:\s]+\.[^\\/$?#:\s]+)(?:[\\/]|$)/i;
+const SCHEME_RELATIVE_WEB_RE =
+  /^\/\/(?:localhost|[^\\/$?#:\s]+\.[^\\/$?#:\s]+)(?::\d+)?(?:[\\/]|$)/i;
 
 /** `//cdn.example.invalid/a.png?v=9` → `https://cdn.example.invalid/a.png?v=9`;
  *  everything else (including a share-spelled `//wsl$/…`) is returned as is. */

@@ -65,6 +65,13 @@ describe("resolveMarkdownImageSrc", () => {
     expect(resolveMarkdownImageSrc("//LOCALHOST:8443/a.png", SOURCE)).toBe(
       "https://LOCALHOST:8443/a.png",
     );
+    // The port belongs to the host for every host name, not only localhost:
+    // `cdn.example.invalid:8443` used to fail the dotted-host match (the `:`
+    // is not a host character) and fell through to the file branch, which also
+    // cut `?v=9` off.
+    expect(resolveMarkdownImageSrc("//cdn.example.invalid:8443/assets/logo.png?v=9", SOURCE)).toBe(
+      "https://cdn.example.invalid:8443/assets/logo.png?v=9",
+    );
     // No dot and no localhost: a share spelled with forward slashes stays a file.
     expect(assetPath(resolveMarkdownImageSrc("//wsl$/u/a.png", SOURCE))).toBe("\\\\wsl$\\u\\a.png");
     expect(assetPath(resolveMarkdownImageSrc(String.raw`\\server\share\a.png`, SOURCE))).toBe(
