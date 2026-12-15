@@ -1,5 +1,6 @@
 import {
   memo,
+  useCallback,
   useDeferredValue,
   useEffect,
   useMemo,
@@ -158,6 +159,7 @@ export function MarkdownPreview({
   searchOpen = false,
   onSearchOpenChange,
   bindSearchShortcut = false,
+  onScrollNode,
 }: {
   path: string;
   draft: string;
@@ -172,6 +174,9 @@ export function MarkdownPreview({
   /** Register the shared ⌘F shortcut while this preview is the visible file
    *  tab. Dialogs leave it off so they don't steal the key. */
   bindSearchShortcut?: boolean;
+  /** Receives the scroll container so the files layer can remember offsets;
+   *  dialogs omit it. */
+  onScrollNode?: (node: HTMLDivElement | null) => void;
 }) {
   const { t } = useTranslation();
   // Preview parses a deferred copy of the draft: re-parsing the whole
@@ -179,6 +184,10 @@ export function MarkdownPreview({
   const deferredDraft = useDeferredValue(draft);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const setScrollNode = useCallback((node: HTMLDivElement | null) => {
+    scrollRef.current = node;
+    onScrollNode?.(node);
+  }, [onScrollNode]);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
@@ -399,7 +408,8 @@ export function MarkdownPreview({
         />
       )}
       <div
-        ref={scrollRef}
+        ref={setScrollNode}
+        data-markdown-preview-scroll=""
         className="min-h-0 flex-1 overflow-auto p-4 text-body-medium text-text-primary"
       >
         <div ref={contentRef}>
