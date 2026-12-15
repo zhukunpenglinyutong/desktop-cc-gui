@@ -28,7 +28,7 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
-import { applyStreamParts, drainPending, EMPTY_SESSION, patchSession, sameToolValue } from "./stream";
+import { applyPendingStream, drainPending, EMPTY_SESSION, patchSession, sameToolValue } from "./stream";
 import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
 import {
   mergePlanReviewHistory,
@@ -1004,6 +1004,7 @@ export function createSessionActions(
           archivedWorkspaces: settings.archivedWorkspaces ?? [],
           sendShortcut: settings.composerSendShortcut ?? "enter",
           thinkingAutoCollapse: settings.thinkingAutoCollapse ?? true,
+          alwaysShowReplyDetails: settings.alwaysShowReplyDetails ?? false,
           wideLayout: settings.chatWideLayout ?? false,
         });
       }
@@ -1279,9 +1280,7 @@ export function createSessionActions(
         markTranscriptRows(page.subagentHistory);
         const current = get().bySession[key];
         const pending = drainPending(key);
-        const liveMessages = pending
-          ? applyStreamParts(current.messages, pending.parts, pending.model, pending.effort)
-          : current.messages;
+        const liveMessages = applyPendingStream(current, pending);
         patchSession(set, key, {
           messages: mergeFirstPage(page.messages, liveMessages, existing?.messages.length ?? 0),
           historyEvicted: false,

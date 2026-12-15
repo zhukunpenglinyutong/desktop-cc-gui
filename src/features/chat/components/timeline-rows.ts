@@ -184,7 +184,7 @@ function updateStreamRow(
 ): TimelineRow | null {
   // These fields also feed row keys and the tail indicator's model fallback.
   if (
-    before.role !== after.role || before.seq !== after.seq ||
+    before.role !== after.role || before.seq !== after.seq || before.observedTurn !== after.observedTurn ||
     before.model !== after.model || before.effort !== after.effort
   ) return null;
 
@@ -240,24 +240,24 @@ export function createTimelineRowsBuilder() {
   };
 }
 
-/** The one reply that ends each request: the last real assistant message before
- *  the next `user` row. A compaction summary is a record inside a turn and never
+/** The last real assistant message before a user row or a new observed turn.
+ *  A compaction summary is a record inside a turn and never
  *  splits it; a `user` row opens a request even when it never renders (the
  *  hidden resume nudge), because that is the row the fork anchors key on. */
 function turnFinalSeqs(messages: readonly Message[]): Set<number> {
   const finalSeqs = new Set<number>();
-  let seenAssistant = false;
+  let lastReply: Message | undefined;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (message.role === "user") {
-      seenAssistant = false;
+      lastReply = undefined;
     } else if (
       message.role === "assistant" &&
       !isPlaceholderMessage(message) &&
-      !seenAssistant
+      (!lastReply || lastReply.observedTurn !== message.observedTurn)
     ) {
       finalSeqs.add(message.seq);
-      seenAssistant = true;
+      lastReply = message;
     }
   }
   return finalSeqs;
@@ -268,16 +268,16 @@ function turnFinalSeqs(messages: readonly Message[]): Set<number> {
  *  A single visual group can span requests, so check its last actual step. */
 export function answeredRunSeqs(messages: readonly Message[]): Set<number> {
   const answered = new Set<number>();
-  let textAfter = false;
+  let reply: Message | undefined;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (message.role === "user") {
-      textAfter = false;
+      reply = undefined;
     } else if (message.role === "assistant") {
-      if (!isPlaceholderMessage(message)) textAfter = true;
+      if (!isPlaceholderMessage(message)) reply = message;
     } else if (
       (message.role === "tool" || message.role === "thinking") &&
-      textAfter
+      reply && reply.observedTurn === message.observedTurn
     ) {
       answered.add(message.seq);
     }

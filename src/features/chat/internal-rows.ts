@@ -3,6 +3,19 @@ import { ko } from "@/i18n/ko";
 import { zh } from "@/i18n/zh";
 import type { Message } from "@/lib/ipc";
 
+/** The sending client inserts a user row. Other clients only receive the
+ * run's output, whose turn identity survives tool pauses and history rebasing.
+ * Cards and compaction summaries do not open a new turn. */
+export function turnStartIndex(messages: readonly Message[], observedTurn?: number): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const row = messages[i];
+    if (row.role === "user") return i + 1;
+    if ((row.role === "assistant" || row.role === "thinking" || row.role === "tool") &&
+        row.observedTurn !== observedTurn) return i + 1;
+  }
+  return 0;
+}
+
 /** The user row the host writes to run its own compaction. The timeline turns
  *  it into the grey curtain line instead of a bubble. */
 export const COMPACT_COMMAND_TEXT = "/compact";
