@@ -1,6 +1,6 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   forgetPreviewScroll,
   recallPreviewScroll,
@@ -34,6 +34,7 @@ describe("markdown preview scroll memory", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    vi.useRealTimers();
   });
 
   const scrollEl = (path: string) =>
@@ -83,6 +84,46 @@ describe("markdown preview scroll memory", () => {
     expect(b.scrollTop).toBe(260);
   });
 
+  it("lets the reader scroll away from a clamped bottom after resizing while hidden", () => {
+    vi.useFakeTimers();
+    const path = "/a.md";
+    const show = (active: boolean) => act(() => root.render(<Harness path={path} active={active} />));
+    show(true);
+    const el = scrollEl(path);
+    // jsdom has no layout. Reproduce the browser's scrollTop limit as the
+    // viewport gets taller, then let the document grow again.
+    let top = 0;
+    let max = 4107;
+    Object.defineProperty(el, "scrollTop", {
+      get: () => top,
+      set: (value: number) => { top = Math.min(value, max); },
+    });
+    scroll(el, max);
+    show(false);
+    scroll(el, 0);
+    max = 3807;
+    el.style.overflowAnchor = "auto";
+    show(true);
+    expect(el.scrollTop).toBe(3807);
+    expect(recallPreviewScroll(path)).toBe(3807);
+    expect(el.style.overflowAnchor).toBe("none");
+
+    scroll(el, 3307);
+    vi.advanceTimersByTime(50);
+    expect(el.scrollTop).toBe(3307);
+    expect(el.style.overflowAnchor).toBe("auto");
+    max = 4707;
+    vi.advanceTimersByTime(3000);
+    expect(el.scrollTop).toBe(3307);
+    show(false);
+    scroll(el, 0);
+    show(true);
+    expect(el.scrollTop).toBe(3307);
+    show(false);
+    expect(el.style.overflowAnchor).toBe("auto");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("forgets the offset when the editor remounts (reload / close)", () => {
     act(() => root.render(<Harness path="/a.md" active />));
     scroll(scrollEl("/a.md"), 320);
@@ -93,6 +134,32 @@ describe("markdown preview scroll memory", () => {
 
     act(() => root.render(<Harness path="/a.md" active />));
     expect(scrollEl("/a.md").scrollTop).toBe(0);
+  });
+
+  it("keeps the browser's reflowed position and forgets the old bottom", () => {
+    const path = "/a.md";
+    act(() => root.render(<Harness path={path} active />));
+    const el = scrollEl(path);
+    scroll(el, 900);
+    act(() => root.render(<Harness path={path} active={false} />));
+    scroll(el, 650);
+    expect(recallPreviewScroll(path)).toBe(900);
+    act(() => root.render(<Harness path={path} active />));
+    expect(el.scrollTop).toBe(650);
+    expect(recallPreviewScroll(path)).toBe(650);
+  });
+
+  it("does not undo a search jump to the top when Find closes before the scroll event", () => {
+    const path = "/a.md";
+    act(() => root.render(<Harness path={path} active />));
+    const el = scrollEl(path);
+    scroll(el, 480);
+    act(() => root.render(<Harness path={path} active suspended />));
+    el.scrollTop = 0;
+    act(() => root.render(<Harness path={path} active />));
+    expect(el.scrollTop).toBe(0);
+    el.dispatchEvent(new Event("scroll"));
+    expect(recallPreviewScroll(path)).toBe(0);
   });
 
   it("does not restore a file that was never scrolled", () => {

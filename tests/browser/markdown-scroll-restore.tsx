@@ -28,7 +28,9 @@ ${marker} 段落 ${i + 1}：这一段只是为了把预览撑得足够高，用�
 const value${i} = "${marker}-${i}";
 \`\`\`
 `);
-  return `# ${title}\n\n${sections.join("\n")}`;
+  // A plain-text tail keeps lazy code block layout outside the resize scenario.
+  const tail = Array.from({ length: 100 }, (_, i) => `${marker} · ${i + 1}`).join("\n\n");
+  return `# ${title}\n\n${sections.join("\n")}\n\n${tail}`;
 }
 
 const text = (value: string): FileContent => ({
@@ -66,7 +68,7 @@ function SurfaceItem({ id, active, children }: { id: string; active: boolean; ch
 function Fixture() {
   const activeFilePath = useFilesStore((s) => s.activeFilePath);
   return (
-    <div className="flex min-w-0 flex-col overflow-hidden bg-background-primary-default relative min-w-0 flex-1 basis-0" style={{ height: "100vh" }}>
+    <div id="surface" className="flex min-w-0 flex-col overflow-hidden bg-background-primary-default relative min-w-0 flex-1 basis-0" style={{ height: "100vh" }}>
       <SurfaceItem id="a" active={activeFilePath === A}>
         <EditorPane path={A} />
       </SurfaceItem>
@@ -100,22 +102,50 @@ async function waitForScroller(id: string) {
   throw new Error(`scroller ${id} did not grow`);
 }
 
-function scrollTo(el: HTMLElement, top: number) {
-  el.scrollTop = top;
-  el.dispatchEvent(new Event("scroll"));
+async function checkResize(a: HTMLElement) {
+  const surface = document.getElementById("surface")!;
+  surface.style.height = "70vh";
+  await frames();
+  a.scrollTop = a.scrollHeight;
+  await frames();
+  const oldBottom = a.scrollTop;
+  useFilesStore.getState().activateFile(B);
+  await frames();
+  if (a.clientHeight >= a.scrollHeight || a.scrollTop === 0) {
+    throw new Error("hidden preview lost its scroll box");
+  }
+  surface.style.height = "100vh";
+  await frames();
+  useFilesStore.getState().activateFile(A);
+  await frames();
+  const bottom = a.scrollHeight - a.clientHeight;
+  if (bottom >= oldBottom || Math.abs(a.scrollTop - bottom) > 2) {
+    throw new Error(`expected shorter scroll range ${oldBottom} -> ${bottom}, got ${a.scrollTop}`);
+  }
+  const reading = bottom - 200;
+  a.scrollTop = reading;
+  await frames();
+  // Growing the document after the user moved must not revive an old target.
+  const content = a.firstElementChild as HTMLElement;
+  content.style.paddingBottom = "50vh";
+  await frames();
+  if (Math.abs(a.scrollTop - reading) > 2) {
+    throw new Error(`reader's scroll was overridden: ${reading} -> ${a.scrollTop}`);
+  }
+  content.style.paddingBottom = "";
 }
 
 async function run() {
   try {
     const a = await waitForScroller("a");
-    scrollTo(a, 900);
+    a.scrollTop = 900;
     await frames();
     const beforeA = a.scrollTop;
 
     useFilesStore.getState().activateFile(B);
     await frames();
     const b = await waitForScroller("b");
-    scrollTo(b, 300);
+    b.scrollTop = 300;
     await frames();
     const beforeB = b.scrollTop;
 
@@ -132,11 +162,14 @@ async function run() {
     // Leave A visible so the screenshot shows where it landed.
     useFilesStore.getState().activateFile(A);
     await frames();
+    await checkResize(a);
+    a.scrollTop = beforeA;
+    await frames();
     await wait(80);
 
     const ok = beforeA > 0 && beforeB > 0 &&
       Math.abs(afterA - beforeA) <= 2 && Math.abs(afterB - beforeB) <= 2;
-    write(`${ok ? "PASS" : "FAIL"} A ${beforeA}->${afterA} B ${beforeB}->${afterB}`);
+    write(`${ok ? "PASS" : "FAIL"} A ${beforeA}->${afterA} B ${beforeB}->${afterB} resize OK`);
     document.title = ok ? "PASS" : "FAIL";
   } catch (error) {
     write(`FAIL ${String(error)}`);

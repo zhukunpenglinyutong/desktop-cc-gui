@@ -490,9 +490,12 @@ Open `/tests/browser/markdown-scroll-restore.html` for per-file scroll memory
 the same keep-alive surface wrappers as the file tabs, scrolls both, switches
 between them through the files store, and prints `PASS`/`FAIL` with every
 recorded offset. Each tab must come back to its own offset instead of the
-top; the fixture also leaves the first tab visible so a screenshot shows
-where it landed. No app, no backend, no real file or saved state.
- to check the plugin detail page
+top. It also resizes the viewport while A is hidden, scrolls up from the
+new bottom, and grows the document. The preview must stay where the reader
+scrolled. The fixture leaves A at its original position for screenshots.
+No app, no backend, no real file or saved state.
+
+Open `/tests/browser/plugin-detail-rail.html` to check the plugin detail page
 at a desktop width (1145x731 in the verification run, with the app's 40px tab
 strip and 28px status bar around the real `PluginDetailPage`): a README fence
 whose single PowerShell line is 922px wide inside a 728px column must scroll

@@ -5,71 +5,54 @@ import {
   rememberPreviewScroll,
 } from "./preview-scroll-memory";
 
-/**
- * Keeps one scroll offset per open Markdown preview and restores it when the
- * file tab becomes visible again. Inactive file tabs stay mounted but their
- * keep-alive surface collapses the preview's scroll box, which resets
- * `scrollTop` to 0 (see ChatCenterPane's SurfaceItem) — so the offset has to
- * be remembered while the tab is still visible and written back afterwards.
- *
- * Returns the callback ref for the preview's scroll container.
- */
+// Streamdown's lazy code blocks can replace their estimated heights during
+// the first paint of a remounted preview. Let the explicit restore win that
+// paint, then give scroll anchoring back to the browser. No later scroll writes.
+function restoreOnce(node: HTMLDivElement, top: number) {
+  const anchor = node.style.overflowAnchor;
+  node.style.overflowAnchor = "none";
+  node.scrollTop = top;
+  const release = () => {
+    node.style.overflowAnchor = anchor;
+    frame = null;
+  };
+  let frame: number | null = requestAnimationFrame(() => {
+    frame = requestAnimationFrame(release);
+  });
+  return () => {
+    if (frame === null) return;
+    cancelAnimationFrame(frame);
+    release();
+  };
+}
+
+/** Remember the visible Markdown preview while its file tab is open. */
 export function usePreviewScrollMemory(
   path: string,
   active: boolean,
   suspended: boolean,
 ): (node: HTMLDivElement | null) => void {
   const [node, setNode] = useState<HTMLDivElement | null>(null);
-  const visibleRef = useRef(active);
+  const visibleNode = useRef<HTMLDivElement | null>(null);
 
-  useLayoutEffect(() => {
-    visibleRef.current = active;
-  }, [active]);
-
-  // Only the visible tab may record: hiding it clamps scrollTop to 0.
-  useEffect(() => {
-    if (!node) return;
-    const remember = () => {
-      if (visibleRef.current) rememberPreviewScroll(path, node.scrollTop);
-    };
-    node.addEventListener("scroll", remember, { passive: true });
-    return () => node.removeEventListener("scroll", remember);
-  }, [node, path]);
-
-  // Forget when the editor remounts (reload / close) or its path changes.
   useEffect(() => () => forgetPreviewScroll(path), [path]);
 
   useLayoutEffect(() => {
-    if (!node || !active || suspended) return;
-    const target = recallPreviewScroll(path);
-    if (target === undefined || target <= 0) return;
-    const apply = () => {
-      node.scrollTop = target;
-      return Math.abs(node.scrollTop - target) < 1;
-    };
-    if (apply()) return;
-    // The content can still be settling (deferred Streamdown render, images).
-    // Retry as its height grows and stop on the first successful write.
-    const content = node.firstElementChild;
-    const observer =
-      typeof ResizeObserver === "undefined" || !content
-        ? null
-        : new ResizeObserver(() => {
-            if (apply()) observer?.disconnect();
-          });
-    observer?.observe(content!);
-    let remaining = 120;
-    let raf = requestAnimationFrame(function retry() {
-      if (apply()) {
-        observer?.disconnect();
-        return;
-      }
-      remaining -= 1;
-      if (remaining > 0) raf = requestAnimationFrame(retry);
-    });
+    const entering = visibleNode.current !== node;
+    visibleNode.current = active ? node : null;
+    if (!node || !active) return;
+
+    const remember = () => rememberPreviewScroll(path, node.scrollTop);
+    // Prefer the browser's position after reflow. Only restore a reset or
+    // remounted preview, never on closing Find. Accept a shorter document's
+    // new limit immediately so no later write can undo the reader's scroll.
+    const target = entering && !suspended ? recallPreviewScroll(path) : undefined;
+    const cleanup = target && node.scrollTop === 0 ? restoreOnce(node, target) : undefined;
+    if (target !== undefined) remember();
+    node.addEventListener("scroll", remember, { passive: true });
     return () => {
-      observer?.disconnect();
-      cancelAnimationFrame(raf);
+      node.removeEventListener("scroll", remember);
+      cleanup?.();
     };
   }, [node, active, suspended, path]);
 

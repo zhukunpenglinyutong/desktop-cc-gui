@@ -9,6 +9,7 @@ import { useTranslation } from "react-i18next";
 import type { FileContent } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { Button } from "@/components/base/buttons/button";
+import { cx } from "@/utils/cx";
 import { useActionFeedback } from "@/components/base/action-feedback";
 import { CenteredSpinner, EmptyState } from "@/components/base/empty-state";
 import { IS_MAC, isWeb } from "@/lib/platform";
@@ -239,10 +240,7 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
   // Find bar for the markdown preview (⌘F / header button); closing the
   // preview drops it so switching back to read mode starts clean.
   const [previewSearchOpen, setPreviewSearchOpen] = useState(false);
-  // Per-tab preview offset: the inactive keep-alive surface collapses the
-  // scroll box (scrollTop -> 0), so it is remembered while visible and
-  // restored when the tab comes back. Editing the draft invalidates it; a
-  // reload remounts this component, which forgets it too.
+  // Keep the offset across preview remounts, but not edits or file reloads.
   const setPreviewScrollNode = usePreviewScrollMemory(path, isActiveTab, previewSearchOpen);
   useEffect(() => {
     forgetPreviewScroll(path);
@@ -521,7 +519,9 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
   }
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+    // Inactive SurfaceItems lose display:flex. Keep the Markdown scroll box
+    // bounded by the tab's height even when flex-1 no longer applies.
+    <div className={cx("flex min-h-0 min-w-0 flex-1 flex-col", isMarkdown && viewMode === "preview" && "h-full")}>
       <FileEditorHeader
         path={entry?.sourcePath ?? path}
         name={name}
