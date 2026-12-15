@@ -1,5 +1,6 @@
 import type { NormalizedRuntimeEvent } from "@ccgui/plugin-sdk";
 import type { EngineEventPayload } from "@/lib/events";
+import { reportedEdits } from "./edit-results";
 
 /**
  * Terminal facts resolved by the engine lifecycle, outside the event payload.
@@ -26,6 +27,7 @@ interface ToolMessageData {
   args?: unknown;
   result?: unknown;
   toolCallId?: unknown;
+  partialResult?: unknown;
 }
 
 interface ToolMessage {
@@ -149,37 +151,19 @@ export function normalizeEngineEvent(
 
     // A mutating tool call may report its path in the call args, while OMP's
     // edit tool reports the authoritative path(s) in result.details.path or
-    // result.details.perFileResults[]. Failed tool results (isError/is_error)
-    // never emit `file-changed` — they fall through to `tool-finished`.
+    // result.details.perFileResults[]. A failed call can report confirmed
+    // partial writes but must never fall back to paths from the request.
     if (Object.hasOwn(MUTATING_TOOLS, toolName) && data.hasResult) {
       const pending =
         data.toolCallId !== null ? takePendingFileChange(event.runId, data.toolCallId) : null;
-      const resultRecord = asRecord(data.result);
-      const failed = resultRecord?.isError === true || resultRecord?.is_error === true;
-      if (!failed) {
-        const perFile = resultPerFileChanges(data.result, context.workspacePath);
+      const perFile = resultPerFileChanges(data.result, context.workspacePath);
+      // null permits the original argument fallback. [] suppresses it.
+      if (perFile === null || perFile.length > 0) {
         if (perFile !== null) {
-          // 多文件调用以引擎逐文件结果为准；某项没有 diff 时不回退到合并的
-          // input 原文，避免把其他文件的改动串进当前文件。
-          if (perFile.length === 1) {
-            return {
-              ...base,
-              kind: "file-changed",
-              change: "touched",
-              path: perFile[0].path,
-              ...(perFile[0].preview === null ? {} : { preview: perFile[0].preview }),
-            };
-          }
-          if (perFile.length > 1) {
-            return perFile.map((entry, index) => ({
-              ...base,
-              eventId: `${base.eventId}:file:${index}`,
-              kind: "file-changed",
-              change: "touched",
-              path: entry.path,
-              ...(entry.preview === null ? {} : { preview: entry.preview }),
-            }));
-          }
+          return perFile.length === 1
+            ? fileChange(perFile[0], base)
+            : perFile.map((entry, index) =>
+                fileChange(entry, { ...base, eventId: `${base.eventId}:file:${index}` }));
         } else {
           // 同包和分包使用同一份目标列表。单文件以引擎解析后的路径为准，
           // 多文件只回报一个路径时仍保留其他目标及其原始顺序。
@@ -345,6 +329,7 @@ function asToolMessage(value: unknown): ToolMessage | null {
   const data = value as ToolMessageData;
   if (
     data.role !== "tool" ||
+    data.partialResult === true ||
     typeof data.text !== "string" ||
     !data.text.trim()
   ) {
@@ -375,20 +360,24 @@ interface PerFileChange {
   preview: string | null;
 }
 
-/** OMP 多文件编辑在 `result.details.perFileResults[]` 里给出逐文件 path 与 diff。
- *  仅在字段存在且为数组时返回去重并过滤非文件 URI 后的数组（失败项跳过）；
- *  否则返回 null 走常规路径收集。 */
+function fileChange(entry: PerFileChange, base: NormalizedBase) {
+  return {
+    ...base,
+    kind: "file-changed" as const,
+    change: "touched" as const,
+    path: entry.path,
+    ...(entry.preview === null ? {} : { preview: entry.preview }),
+  };
+}
+
 function resultPerFileChanges(
   result: unknown,
   workspacePath: string,
 ): PerFileChange[] | null {
-  const details = asRecord(asRecord(result)?.details);
-  const raw = details?.perFileResults;
-  if (!Array.isArray(raw)) return null;
+  const raw = reportedEdits(result);
+  if (raw === null) return null;
   const byPath = new Map<string, PerFileChange>();
-  for (const item of raw) {
-    const record = asRecord(item);
-    if (!record || record.isError === true || record.is_error === true) continue;
+  for (const record of raw) {
     const rawPath = firstString(record, [...PATH_ARGS, "resolvedPath"]);
     if (!rawPath) continue;
     const cleaned = cleanTargetPath(rawPath);
