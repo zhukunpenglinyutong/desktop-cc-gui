@@ -328,8 +328,14 @@ pub(crate) fn image_response_headers(mime: &'static str) -> Vec<(&'static str, &
 /// unauthorized share has to be refused *before* anything canonicalizes it, or a
 /// preview request turns into an SMB lookup — a network round trip for a path
 /// nobody granted, and on some hosts a credential prompt attached to it.
+///
+/// Windows accepts `/` wherever it accepts `\`, so `//server/share/a.png` and
+/// `\\server/share\a.png` name the same share as the canonical spelling. One
+/// form is produced first: a request that spells the share the other way must
+/// not skip the gate and land in `canonicalize` — the network round trip this
+/// function exists to prevent.
 fn unc_share_root(path: &Path) -> Option<PathBuf> {
-    let text = path.to_string_lossy();
+    let text = path.to_string_lossy().replace('/', "\\");
     // `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`.
     let rest = match text.strip_prefix(r"\\?\") {
         Some(verbatim) => verbatim.strip_prefix("UNC\\")?,
@@ -422,8 +428,9 @@ pub(crate) fn read_scoped_image(
     const MAX_BYTES: u64 = 64 * 1024 * 1024;
     // The extension decides first: it is pure, so a non-image never costs a
     // filesystem probe (and an unmapped extension is never served, whatever the
-    // file contains).
-    let mime = image_content_type(path)?;
+    // file contains). The type that gets served is re-derived from the resolved
+    // target below.
+    image_content_type(path)?;
     let boundary = ImageBoundary::current(db);
     // A Windows share is decided lexically *before* the first probe: an
     // unauthorized share must not be looked at, and an authorized one is
@@ -435,10 +442,16 @@ pub(crate) fn read_scoped_image(
     }
     let canonical = request_path(path)?;
     // Boundary before existence: nothing outside it may learn whether a file
-    // is there.
+    // is there. `canonical` is the *real* target, so a link pointing into a
+    // denied tree is refused here rather than by its own name.
     if !boundary.allows(&canonical) || !canonical.is_file() {
         return None;
     }
+    // The requested name is only a hint: `pic.png` may be a symlink to
+    // `note.txt`, which the early filter above would happily have typed as an
+    // image. The realized target decides the type, and a target that is not an
+    // image is refused — a text file must never leave here labelled `image/png`.
+    let mime = image_content_type(&canonical)?;
     if std::fs::metadata(&canonical).ok()?.len() > MAX_BYTES {
         return None;
     }
@@ -2246,6 +2259,40 @@ mod tests {
             strip_verbatim_prefix(PathBuf::from(r"\\srv\share\pic.png")),
             PathBuf::from(r"\\srv\share\pic.png")
         );
+    }
+
+    /// Every spelling Windows accepts for `\\server\share` has to reach the same
+    /// lexical gate. `//server/share/pic.png` is what a URL-shaped path looks
+    /// like when it is *not* a web address, and `\\server/share\pic.png` is
+    /// what a mixed-spelling path looks like: both used to parse as `None` and
+    /// went on to `canonicalize` — an SMB round trip for a share nobody granted.
+    #[test]
+    fn unc_share_root_accepts_every_windows_separator_spelling() {
+        let share = Some(PathBuf::from(r"\\srv\share"));
+        for spelling in [
+            r"\\srv\share\pic.png",
+            "//srv/share/pic.png",
+            r"\\srv/share\pic.png",
+            "//srv/share\\pic.png",
+            r"\\srv\share",
+            r"\\?\UNC\srv\share\pic.png",
+        ] {
+            assert_eq!(unc_share_root(Path::new(spelling)), share, "{spelling}");
+        }
+        // A local path is never a share, whichever separator it uses.
+        for spelling in [
+            r"C:\proj\pic.png",
+            "C:/proj/pic.png",
+            "/tmp/pic.png",
+            r"\\srv",
+            "//srv",
+            // `//cdn.example.invalid/a.png` is *share-shaped* lexically; the
+            // frontend turns a scheme-relative web address into `https:` before
+            // it can ever become a path (markdown-image-src.ts), so no request
+            // reaches here in that shape.
+        ] {
+            assert_eq!(unc_share_root(Path::new(spelling)), None, "{spelling}");
+        }
     }
 
 }

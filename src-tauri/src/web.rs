@@ -1650,6 +1650,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
+    /// The web reader shares `files::read_scoped_image`, so the same hole the
+    /// desktop protocol had shows up here: a `pic.png` symlink to a text file
+    /// used to come back as 200 `image/png` with the text bytes. The target's
+    /// own type decides now, and a link out of the granted tree stays out.
+    #[test]
+    fn file_route_judges_a_link_by_its_target() {
+        let _home = SettingsHome::new();
+        let scratch = scratch_dir("ccgui-scope-link");
+        let grant = scratch.join("grant");
+        let outsider = scratch.join("other");
+        std::fs::create_dir_all(&grant).unwrap();
+        std::fs::create_dir_all(&outsider).unwrap();
+        std::fs::write(grant.join("pic.png"), PNG).unwrap();
+        std::fs::write(grant.join("note.txt"), "plain text, not an image").unwrap();
+        std::fs::write(outsider.join("secret.png"), PNG).unwrap();
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        db.add_granted_root(&grant.to_string_lossy()).unwrap();
+
+        if !file_link(&grant.join("pic.png"), &grant.join("alias.png"))
+            || !file_link(&grant.join("note.txt"), &grant.join("text.png"))
+            || !file_link(&outsider.join("secret.png"), &grant.join("away.png"))
+        {
+            eprintln!("skipped: this host does not allow file symlinks");
+            let _ = std::fs::remove_dir_all(&scratch);
+            return;
+        }
+
+        let alias = read_scoped_file(&grant.join("alias.png"), &db).expect("a linked image still serves");
+        assert_eq!(alias.0, PNG);
+        assert_eq!(alias.1, "image/png");
+        assert!(
+            read_scoped_file(&grant.join("text.png"), &db).is_none(),
+            "a link to text must not be served as an image"
+        );
+        assert!(
+            read_scoped_file(&grant.join("away.png"), &db).is_none(),
+            "a link out of the granted tree must stay out"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Windows needs Developer Mode or the symlink privilege; a host that
+    /// refuses is reported by the caller instead of proving nothing.
+    fn file_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+    }
+
     /// macOS hands out `/var/...` for `$HOME` while the canonical path is
     /// `/private/var/...`. The request path was canonicalized but `$HOME` was
     /// not, so an ordinary home image was refused — the failure the reviewer

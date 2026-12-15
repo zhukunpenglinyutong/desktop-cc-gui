@@ -315,20 +315,95 @@ mod tests {
     /// A Windows share path is untrusted input: `\\srv\share\pic.png` in a
     /// preview used to reach `canonicalize` — a network round trip, possibly a
     /// credential prompt — before any authorization check. A share nothing
-    /// covers must not be looked at, not even once.
+    /// covers must not be looked at, not even once, whichever separator the
+    /// request spells it with.
     #[test]
     fn unauthorized_share_is_refused_before_any_filesystem_access() {
         let _home = TestHome::new();
         let scratch = Scratch::new("ccgui-asset-share");
         let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
 
-        let before = files::request_path_probes();
-        let response = handle(&get(Path::new(r"\\ccgui-test.invalid\share\pic.png")), &db);
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        for spelling in [
+            r"\\ccgui-test.invalid\share\pic.png",
+            "//ccgui-test.invalid/share/pic.png",
+            r"\\ccgui-test.invalid/share\pic.png",
+            "//ccgui-test.invalid/share\\pic.png",
+        ] {
+            let before = files::request_path_probes();
+            let response = handle(&get(Path::new(spelling)), &db);
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{spelling}");
+            assert_eq!(
+                files::request_path_probes(),
+                before,
+                "{spelling}: an unauthorized share must not be touched, not even once"
+            );
+        }
+    }
+
+    /// File link for the "the name is only a hint" cases. Windows needs
+    /// Developer Mode or the symlink privilege; a host that refuses is reported
+    /// instead of leaving a case that silently proves nothing.
+    fn file_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+    }
+
+    /// `pic.png` in a granted tree used to be typed by its *name* alone, so a
+    /// symlink to a text file left this surface as 200 `image/png` with the
+    /// text bytes in the body. The resolved target decides the type now: an
+    /// image link is served with the target's own MIME, anything else is
+    /// refused, and a link into a denied tree is refused by the boundary —
+    /// which sees the real path, not the link name.
+    #[test]
+    fn a_link_named_like_an_image_is_judged_by_its_target() {
+        let _home = TestHome::new();
+        let scratch = Scratch::new("ccgui-asset-link");
+        let workspace = Scratch::new("ccgui-asset-link-ws");
+        let outside = Scratch::new("ccgui-asset-link-out");
+        std::fs::write(workspace.0.join("real.png"), png()).unwrap();
+        std::fs::write(workspace.0.join("shot.jpg"), png()).unwrap();
+        std::fs::write(workspace.0.join("note.txt"), b"plain text, not an image").unwrap();
+        std::fs::write(outside.0.join("secret.png"), png()).unwrap();
+        if !file_link(&workspace.0.join("real.png"), &workspace.0.join("alias.png"))
+            || !file_link(&workspace.0.join("note.txt"), &workspace.0.join("text.png"))
+            || !file_link(&outside.0.join("secret.png"), &workspace.0.join("away.png"))
+        {
+            eprintln!("skipped: this host does not allow file symlinks");
+            return;
+        }
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        add_workspace(&db, &workspace.0);
+
+        // A link to a real image still works, and reports the target's type.
+        let alias = handle(&get(&workspace.0.join("alias.png")), &db);
+        assert_eq!(alias.status(), StatusCode::OK);
+        assert_eq!(header_of(&alias, "content-type"), Some("image/png"));
+        assert_eq!(alias.body().as_slice(), png().as_slice());
+        if file_link(&workspace.0.join("shot.jpg"), &workspace.0.join("photo.png")) {
+            let photo = handle(&get(&workspace.0.join("photo.png")), &db);
+            assert_eq!(photo.status(), StatusCode::OK);
+            assert_eq!(
+                header_of(&photo, "content-type"),
+                Some("image/jpeg"),
+                "the served type follows the target, not the link name"
+            );
+        }
+
+        // A link to text is not an image, whatever it is called.
+        let text = handle(&get(&workspace.0.join("text.png")), &db);
+        assert_eq!(text.status(), StatusCode::NOT_FOUND);
+
+        // A link pointing out of the boundary stays out of it.
         assert_eq!(
-            files::request_path_probes(),
-            before,
-            "an unauthorized share must not be touched, not even once"
+            handle(&get(&workspace.0.join("away.png")), &db).status(),
+            StatusCode::NOT_FOUND
         );
     }
 
