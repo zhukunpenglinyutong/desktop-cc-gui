@@ -229,8 +229,8 @@ impl Db {
     }
 
     /// The native id can arrive before the first history scan. Only a real
-    /// launch can establish this binding, never an inferred summary owner.
-    #[cfg(windows)]
+    /// creation can establish this binding, never a resume or inferred owner.
+    #[cfg(any(windows, test))]
     pub(crate) fn remember_agy_workspace(
         &self,
         session_id: &str,

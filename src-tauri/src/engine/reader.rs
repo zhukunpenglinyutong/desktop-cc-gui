@@ -193,6 +193,8 @@ pub(super) fn redact_secrets(text: &str) -> String {
 pub(crate) struct TurnState {
     seq: u64,
     pub(crate) native_session_id: Option<String>,
+    #[cfg(any(windows, test))]
+    new_agy_workspace: Option<String>,
     pub(crate) saw_done: bool,
     pub(crate) saw_error: bool,
     attempt_error: Option<String>,
@@ -225,6 +227,8 @@ impl TurnState {
         Self {
             seq: 0,
             native_session_id: preassigned,
+            #[cfg(any(windows, test))]
+            new_agy_workspace: None,
             saw_done: false,
             saw_error: false,
             attempt_error: None,
@@ -394,11 +398,9 @@ impl TurnCore {
         }
         state.native_session_id = Some(id.to_string());
         self.registry.rekey(&self.run_id, id.to_string());
-        #[cfg(windows)]
-        if self.engine_id == "agy" {
-            if let (Some(db), Some(workspace)) =
-                (&self.db, crate::mcp::workspace_for_run(&self.run_id))
-            {
+        #[cfg(any(windows, test))]
+        if !state.saw_error && !state.saw_done {
+            if let (Some(db), Some(workspace)) = (&self.db, state.new_agy_workspace.take()) {
                 if let Err(error) = db.remember_agy_workspace(id, &workspace) {
                     eprintln!("[agy] failed to remember launch workspace: {error}");
                 }
@@ -1423,7 +1425,15 @@ fn begin_process_turn(ctx: &RunContext) -> TurnState {
 /// registry cleanup, temp-file cleanup, and the terminal done/error event.
 #[cfg(test)]
 pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
-    run_process_reader(stdout, ctx, None, None).await;
+    run_process_reader(
+        stdout,
+        ctx,
+        None,
+        None,
+        #[cfg(windows)]
+        None,
+    )
+    .await;
 }
 
 pub(crate) async fn run_process_reader(
@@ -1431,6 +1441,7 @@ pub(crate) async fn run_process_reader(
     mut ctx: RunContext,
     signature: Option<([u8; 32], String)>,
     stderr_reset: Option<StderrReset>,
+    #[cfg(windows)] new_agy_workspace: Option<String>,
 ) {
     let (signature, workspace) = signature.unzip();
     // codex reports usage into its own session log instead of the stdout
@@ -1476,6 +1487,10 @@ pub(crate) async fn run_process_reader(
     let mut child_exited = false;
     let mut idle_exit = None;
     let mut state = begin_process_turn(&ctx);
+    #[cfg(windows)]
+    {
+        state.new_agy_workspace = new_agy_workspace;
+    }
     let mut decisions = if ctx.core.engine_id == "claude" && ctx.core.sink.is_chat() {
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
         if let Ok(mut senders) = ctx.core.registry.5.lock() {
@@ -1939,7 +1954,6 @@ mod staging_tests {
         fn emit_json(&self, _: &str, _: &str) {}
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn agy_session_id_records_launch_workspace_before_first_scan() {
         let dir = std::env::temp_dir().join(format!("ccgui-agy-launch-{}", uuid::Uuid::new_v4()));
@@ -1960,16 +1974,38 @@ mod staging_tests {
             db: Some(Arc::clone(&db)),
             followup: None,
         };
+        // A resumed tab may have inherited the wrong workspace from an old index.
+        // Even a failed --conversation request can emit the native id.
         crate::mcp::register_run(&core.run_id, project);
-        core.dispatch_event(
-            &mut TurnState::new(None),
-            EngineEvent::SessionId("session".into()),
+        let mut resumed = TurnState::new(None);
+        let mut events = Vec::new();
+        crate::engine::agy::AgyEngine.parse_line(
+            r#"{"event":"result","result":{"conversation_id":"old","status":"FAILED"}}"#,
+            &mut events,
         );
-        crate::mcp::mark_run_ended(&core.run_id);
-        let owner: String = db.read().query_row(
-            "SELECT workspace_path FROM session_workspaces WHERE engine='agy' AND session_id='session'",
-            [], |row| row.get(0),
-        ).unwrap();
+        for event in events {
+            core.dispatch_event(&mut resumed, event);
+        }
+        assert!(resumed.saw_error);
+        assert_eq!(resumed.native_session_id.as_deref(), Some("old"));
+        core.dispatch_event(&mut resumed, EngineEvent::SessionId("late".into()));
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "resuming must not establish a creation workspace");
+        let mut created = TurnState::new(None);
+        created.new_agy_workspace = Some(project.into());
+        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        let owner: String = db
+            .read()
+            .query_row(
+                "SELECT workspace_path FROM session_workspaces WHERE engine='agy' AND session_id='session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(owner, project);
         db.0.lock()
             .execute("DELETE FROM workspaces WHERE id='demo'", [])
