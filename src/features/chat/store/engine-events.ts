@@ -2101,7 +2101,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
         ...s.bySession,
         [key]: {
           ...cur,
-          ...(partial && { historyEvicted: true, loading: false, historyReadId: undefined }),
+          ...(partial && { historyEvicted: true, loading: false, historyReadId: undefined, historyReceipts: undefined }),
           settledRunIds: cur?.settledRunIds?.filter((id) => id !== event.runId),
         },
       },

@@ -664,19 +664,19 @@ export function deriveAgentTaskSteps(
 }
 
 /** Failed edits can only contribute confirmed per-file results. */
-export function editToolRows(messages: Message[]): readonly Message[] {
+export function editToolRows(messages: Message[], workspacePath: string): readonly Message[] {
   const rows: Message[] = [];
   for (const message of messages) {
     if (message.role === "tool" && isEditToolLabel(message.text)) {
-      for (const row of editedFileRows(message)) rows.push(row);
+      for (const row of editedFileRows(message, workspacePath)) rows.push(row);
     }
   }
   return rows;
 }
 
 /** Unique files across the loaded session in first-edit order. */
-export function deriveEditedFiles(messages: Message[]): string[] {
-  return [...new Set(editToolRows(messages).map(row => row.path!))];
+export function deriveEditedFiles(messages: Message[], workspacePath: string): string[] {
+  return [...new Set(editToolRows(messages, workspacePath).map(row => row.path!))];
 }
 
 /**

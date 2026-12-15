@@ -1201,37 +1201,68 @@ fn discover_grok_in(sessions_root: &Path, workspace: &Path) -> Vec<SessionFile> 
     out
 }
 
+/// Match Windows drive/UNC paths as recorded by the CLI, the directory
+/// picker and the grant dialog, without probing paths that may be offline.
+pub(crate) fn agy_path_key(path: &Path) -> PathBuf {
+    let path = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    if let Some(unc) = path.strip_prefix("//?/unc/") {
+        return PathBuf::from(format!("//{unc}"));
+    }
+    PathBuf::from(path.strip_prefix("//?/").unwrap_or(&path))
+}
+
 #[derive(Default)]
 struct AgyWorkspaces {
     launched: std::collections::HashMap<String, PathBuf>,
-    indexed: std::collections::HashMap<String, PathBuf>,
+    indexed: std::collections::HashMap<String, (PathBuf, i64)>,
     granted: std::collections::HashSet<PathBuf>,
+    revoked: std::collections::HashMap<PathBuf, i64>,
+}
+
+#[cfg(any(windows, test))]
+fn agy_hints<K: Eq + std::hash::Hash, V>(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<(K, V)>,
+) -> Result<std::collections::HashMap<K, V>, String> {
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let mut hints = std::collections::HashMap::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        match decode(row) {
+            Ok((key, value)) => {
+                hints.insert(key, value);
+            }
+            Err(e) => eprintln!("[scanner] skipping undecodable AGY workspace hint: {e}"),
+        }
+    }
+    Ok(hints)
 }
 
 impl AgyWorkspaces {
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     fn load(db: &crate::db::Db) -> Result<Self, String> {
-        let granted = db.granted_roots()?.into_iter().map(PathBuf::from).collect();
+        let granted = db.granted_roots()?.iter()
+            .map(|p| agy_path_key(p.as_ref()))
+            .collect();
         let conn = db.read();
-        let read_paths = |sql| -> rusqlite::Result<_> {
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    PathBuf::from(r.get::<_, String>(1)?),
-                ))
-            })?;
-            rows.collect()
-        };
         Ok(Self {
-            launched: read_paths(
+            launched: agy_hints(
+                &conn,
                 "SELECT session_id, workspace_path FROM session_workspaces WHERE engine='agy'",
-            )
-            .map_err(|e| e.to_string())?,
-            indexed: read_paths(
-                "SELECT session_id, workspace_path FROM sessions WHERE engine='agy'",
-            )
-            .map_err(|e| e.to_string())?,
+                |r| Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?))),
+            )?,
+            indexed: agy_hints(
+                &conn,
+                "SELECT session_id, workspace_path, COALESCE(created_at, file_mtime_ms)
+                 FROM sessions WHERE engine='agy'",
+                |r| Ok((r.get(0)?, (agy_path_key(r.get::<_, String>(1)?.as_ref()), r.get(2)?))),
+            )?,
+            revoked: agy_hints(
+                &conn,
+                "SELECT path, agy_revoked_at FROM workspaces WHERE agy_revoked_at IS NOT NULL",
+                |r| Ok((agy_path_key(r.get::<_, String>(0)?.as_ref()), r.get(1)?)),
+            )?,
             granted,
         })
     }
@@ -1250,20 +1281,34 @@ impl AgyWorkspaces {
         let mut primary = None;
         let mut direct = false;
         let mut ambiguous = false;
+        let mut first_direct = None;
+        let indexed = self.indexed.get(id);
         for path in paths {
             let Some(workspace) = owner(&path) else {
                 continue;
             };
             first.get_or_insert(workspace);
-            if self.indexed.get(id) == Some(workspace) {
-                if path == *workspace {
+            let path_key = agy_path_key(&path);
+            let workspace_key = agy_path_key(workspace);
+            let exact = path_key == workspace_key;
+            if exact {
+                first_direct.get_or_insert(workspace);
+            }
+            if indexed.is_some_and(|(old, _)| *old == workspace_key) {
+                if exact {
                     return Some(workspace);
                 }
                 previous = Some(workspace);
             }
-            if !self.granted.contains(&path) {
+            // Revoking a formerly granted project is not new evidence of
+            // ownership. This affects only sessions predating the revocation.
+            let extra = self.granted.contains(&path_key)
+                || indexed.is_some_and(|(_, created)| {
+                    self.revoked.get(&path_key).is_some_and(|revoked| created <= revoked)
+                });
+            if !extra {
                 ambiguous |= primary.is_some_and(|other| other != workspace);
-                direct |= path == *workspace;
+                direct |= exact;
                 primary = Some(workspace);
             }
         }
@@ -1273,7 +1318,7 @@ impl AgyWorkspaces {
             primary
         } else {
             // Two ancestor matches remain equally weak after a grant is revoked.
-            previous.or(primary).or(first)
+            previous.or(first_direct).or(primary).or(first)
         }
     }
 }
@@ -1303,7 +1348,16 @@ fn discover_agy_in(
     workspaces: &[PathBuf],
     hints: Option<&AgyWorkspaces>,
 ) -> Vec<SessionFile> {
+    let windows_roots = hints.map(|_| {
+        workspaces.iter().map(|root| (agy_path_key(root), root)).collect::<Vec<_>>()
+    });
     let owner = |path: &Path| {
+        if let Some(roots) = &windows_roots {
+            let key = agy_path_key(path);
+            return roots.iter().filter(|(root, _)| key.starts_with(root))
+                .max_by_key(|(root, _)| root.components().count())
+                .map(|(_, root)| *root);
+        }
         workspaces
             .iter()
             .filter(|workspace| same_or_child(path, workspace))
@@ -1364,9 +1418,13 @@ fn discover_agy_in(
 
     // Creation can precede the first summary. The latest-id cache may have
     // advanced already, so the binding is also a source of candidates.
-    if let Some(hints) = hints {
+    if let (Some(hints), Some(roots)) = (hints, &windows_roots) {
         for (id, launched) in &hints.launched {
-            if let Some(workspace) = workspaces.iter().find(|root| *root == launched) {
+            let key = agy_path_key(launched);
+            if let Some((_, workspace)) = roots.iter()
+                .filter(|(root, _)| *root == key)
+                .max_by_key(|(_, root)| *root == launched)
+            {
                 by_id.insert(id.clone(), workspace);
             }
         }
@@ -1707,17 +1765,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_agy_revoked_project_is_not_new_evidence_for_an_old_session() {
+        let home = scratch_dir("agy-revoked-project");
+        let db_path = home.join("app.db");
+        // Upgrade an existing workspaces table, then reopen after revoking.
+        rusqlite::Connection::open(&db_path).unwrap().execute_batch(
+            "CREATE TABLE workspaces(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL, last_opened_at INTEGER);
+             INSERT INTO workspaces(id,path,name) VALUES('p','D:/Projects/demo','demo'),('e','E:/Docs','docs');"
+        ).unwrap();
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        let project = PathBuf::from("D:/Projects/demo");
+        let docs = PathBuf::from("E:/Docs");
+        let src = project.join("src");
+        let owner = |path: &Path| [&project, &docs].into_iter().find(|w| path.starts_with(w));
+        db.0.lock().execute_batch(
+            "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,created_at)
+             VALUES('agy','old','D:/Projects/demo','a.db',1,1,1);"
+        ).unwrap();
+        db.add_granted_root(&src.to_string_lossy()).unwrap();
+        let grant = r"e:\DOCS\";
+        db.add_granted_root(grant).unwrap();
+        let owner_for = |db: &crate::db::Db, id: &str| {
+            let hints = AgyWorkspaces::load(db).unwrap();
+            hints.summary_owner(id, [src.clone(), docs.clone()].into_iter(), owner)
+        };
+        assert_eq!(owner_for(&db, "old"), Some(&project));
+        db.remove_granted_root(grant).unwrap();
+        drop(db);
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        assert_eq!(owner_for(&db, "old"), Some(&project));
+        assert_eq!(db.granted_roots().unwrap(), [src.to_string_lossy()]);
+        // The new session has no such grant. Keep correcting an incorrect
+        // ancestor-only index using its single direct project.
+        db.0.lock().execute_batch(
+            "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,created_at)
+             SELECT 'agy','new','D:/Projects/demo','b.db',1,agy_revoked_at+1,agy_revoked_at+1
+             FROM workspaces WHERE id='e';"
+        ).unwrap();
+        assert_eq!(owner_for(&db, "new"), Some(&docs));
+        assert_eq!(owner_for(&db, "unindexed"), Some(&docs));
+        db.add_granted_root(r"\\?\D:\PROJECTS\demo\").unwrap();
+        let hints = AgyWorkspaces::load(&db).unwrap();
+        let manual = docs.join("manual");
+        for paths in [[&manual, &project], [&project, &manual]] {
+            assert_eq!(
+                hints.summary_owner("unindexed", paths.into_iter().cloned(), owner),
+                Some(&project),
+            );
+        }
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn windows_agy_skips_invalid_workspace_rows_and_keeps_valid_bindings() {
+        let home = scratch_dir("agy-invalid-workspace");
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        db.0.lock().execute_batch(
+            "INSERT INTO workspaces(id,path,name) VALUES('p','D:/demo','demo');
+             INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms) VALUES
+                ('agy','bad',X'ff','bad.db',1,1), ('agy','good','D:/demo','good.db',1,1);
+             INSERT INTO session_workspaces(engine,session_id,workspace_path) VALUES('agy',X'ff','D:/demo');"
+        ).unwrap();
+        db.remember_agy_workspace("good", r"\\?\d:\DEMO\").unwrap();
+        let hints = AgyWorkspaces::load(&db).unwrap();
+        assert_eq!(hints.launched.len(), 1);
+        assert_eq!(hints.launched["good"], PathBuf::from("D:/demo"));
+        assert_eq!(hints.indexed.len(), 1);
+        assert!(hints.indexed.contains_key("good"));
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn windows_agy_grant_changes_do_not_move_an_indexed_project() {
         let project = PathBuf::from(r"D:\Projects\demo");
         let docs = PathBuf::from(r"E:\Docs");
         let manual = docs.join("manual");
         let src = project.join("src");
         let mut hints = AgyWorkspaces::default();
-        hints.indexed.insert("a".into(), project.clone());
+        hints.indexed.insert("a".into(), (agy_path_key(&project), 1));
         let owner = |path: &Path| [&project, &docs].into_iter().find(|w| path.starts_with(w));
         for cwd in [&project, &src] {
             for grants in [vec![cwd, &manual], vec![cwd], vec![], vec![&manual]] {
-                hints.granted = grants.into_iter().cloned().collect();
+                hints.granted = grants.into_iter().map(|p| agy_path_key(p)).collect();
                 for paths in [[cwd, &manual], [&manual, cwd]] {
                     assert_eq!(
                         hints.summary_owner("a", paths.into_iter().cloned(), owner),
@@ -1750,6 +1882,10 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].session_id, "a");
         assert_eq!(files[0].file_path, conversations.join("a.db"));
+        assert_eq!(Path::new(&files[0].workspace_path), project);
+        hints.launched.insert("a".into(), PathBuf::from(r"\\?\d:\projects\DEMO\"));
+        let files = discover_agy_in(&home, std::slice::from_ref(&project), Some(&hints));
+        assert_eq!(files.len(), 1);
         assert_eq!(Path::new(&files[0].workspace_path), project);
         std::fs::remove_dir_all(home).unwrap();
     }

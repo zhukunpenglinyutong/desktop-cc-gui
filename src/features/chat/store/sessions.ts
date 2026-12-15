@@ -28,7 +28,10 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
-import { applyPendingStream, drainPending, EMPTY_SESSION, patchSession, sameToolValue } from "./stream";
+import {
+  applyHistoryReceipts, applyPendingStream, drainPending, EMPTY_SESSION,
+  patchSession, rememberReplyOverlap, sameToolValue,
+} from "./stream";
 import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
 import {
   mergePlanReviewHistory,
@@ -187,9 +190,12 @@ function appendAfterHistory(history: Message[], rows: Message[]): Message[] {
 }
 
 function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
-  if (saved.role !== incoming.role || saved.text !== incoming.text) return false;
+  if (saved.role !== incoming.role) return false;
+  if (saved.role === "tool" && saved.toolCallId && incoming.toolCallId) {
+    return saved.toolCallId === incoming.toolCallId;
+  }
+  if (saved.text !== incoming.text) return false;
   if (saved.role === "tool") {
-    if (saved.toolCallId && incoming.toolCallId) return saved.toolCallId === incoming.toolCallId;
     return (saved.path ?? null) === (incoming.path ?? null) && sameToolValue(saved.args, incoming.args)
       && (saved.result === undefined || incoming.result === undefined || sameToolValue(saved.result, incoming.result));
   }
@@ -221,6 +227,12 @@ function mergeFirstPage(history: Message[], live: Message[], priorCount: number)
   }
   if (!overlap) return appendAfterHistory(history, tail);
   const start = positions[positions.length - overlap];
+  const tentative = isCompactSummaryRow(history[history.length - 1]) &&
+    incoming[0].observedTurn != null && incoming.every(m => m.live);
+  // Never consume just the thinking or text half of an observed live segment.
+  if (tentative && (overlap !== incoming.length || positions.at(-1) !== start + overlap - 1)) {
+    return appendAfterHistory(history, tail);
+  }
   const merged: Message[] = [];
   let index = start;
   for (const row of tail) {
@@ -235,7 +247,16 @@ function mergeFirstPage(history: Message[], live: Message[], priorCount: number)
       merged.push(history[index++]);
     }
   }
-  return appendAfterHistory(history.slice(0, start), merged);
+  const result = appendAfterHistory(history.slice(0, start), merged);
+  if (tentative && isCompactSummaryRow(result[result.length - 1])) {
+    // The page may be shared by concurrent readers. Scope the association to this merge.
+    const marker = { ...result[result.length - 1] };
+    result[result.length - 1] = marker;
+    rememberReplyOverlap(marker, {
+      saved: history.slice(start, start + overlap), live: incoming, distance: history.length - start,
+    });
+  }
+  return result;
 }
 
 type StatusRefreshTask = {
@@ -1276,13 +1297,15 @@ export function createSessionActions(
       try {
         const page = await loadHistoryPage(engine, sessionId, workspacePath, 100);
         if (!ownsRead(key, readId)) return;
-        markTranscriptRows(page.messages);
-        markTranscriptRows(page.subagentHistory);
         const current = get().bySession[key];
+        const history = applyHistoryReceipts(page.messages, current.historyReceipts);
+        markTranscriptRows(history);
+        markTranscriptRows(page.subagentHistory);
         const pending = drainPending(key);
         const liveMessages = applyPendingStream(current, pending);
         patchSession(set, key, {
-          messages: mergeFirstPage(page.messages, liveMessages, existing?.messages.length ?? 0),
+          messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
+          historyReceipts: undefined,
           historyEvicted: false,
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
@@ -1317,7 +1340,7 @@ export function createSessionActions(
         });
       } catch (error) {
         if (ownsRead(key, readId)) {
-          patchSession(set, key, { loading: false, error: get().bySession[key].error ?? String(error) });
+          patchSession(set, key, { loading: false, historyReceipts: undefined, error: get().bySession[key].error ?? String(error) });
         }
       }
     },
@@ -1512,19 +1535,19 @@ export function createSessionActions(
           state.nextBefore,
         );
         if (!ownsRead(targetKey, readId)) return;
-        markTranscriptRows(page.messages);
+        const current = get().bySession[targetKey];
+        const history = applyHistoryReceipts(page.messages, current.historyReceipts);
+        markTranscriptRows(history);
         markTranscriptRows(page.subagentHistory);
         patchSession(set, targetKey, {
-          messages: [
-            ...page.messages,
-            ...(get().bySession[targetKey] ?? EMPTY_SESSION).messages,
-          ],
+          messages: [...history, ...current.messages],
+          historyReceipts: undefined,
           nextBefore: page.nextBefore,
           subagentHistory: page.subagentHistory,
           loading: false,
         });
       } catch {
-        if (ownsRead(targetKey, readId)) patchSession(set, targetKey, { loading: false });
+        if (ownsRead(targetKey, readId)) patchSession(set, targetKey, { loading: false, historyReceipts: undefined });
       }
     },
 

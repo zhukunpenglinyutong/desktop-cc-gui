@@ -32,6 +32,8 @@ export interface SessionState {
   historyReloadId?: number;
   /** First-page/pagination read still owned by this particular cached entry. */
   historyReadId?: number;
+  /** Final receipts for calls outside the loaded window while a page is in flight. */
+  historyReceipts?: ReadonlyMap<string, ToolMessageInput>;
   /** Reload history on reopen. Pending controls and unsent input can outlive it. */
   historyEvicted?: boolean;
   streaming: boolean;
@@ -298,6 +300,40 @@ const pendingStreams = new Map<string, PendingStream>();
 let rafScheduled = false;
 let fallbackScheduled = false;
 
+// When an observer sees only text, a trailing compaction and matching prefix
+// can mean either the same completed reply or a stale page from a prior turn.
+// Show it once. Keep the originals on the marker, since a model event can
+// replace live rows. Only a continuation of the same live segment may split it.
+type ReplyOverlap = { saved: Message[]; live: Message[]; distance: number };
+const tentativeReplies = new WeakMap<Message, ReplyOverlap>();
+
+export function rememberReplyOverlap(marker: Message, overlap: ReplyOverlap) {
+  tentativeReplies.set(marker, overlap);
+}
+
+function resumeAfterCompaction(messages: Message[], turn: number): Message[] {
+  // A historical plan may have loaded after the transcript. Live plan
+  // requests settle the segment, which the live check below still enforces.
+  let end = messages.length;
+  while (end && messages[end - 1].planReview) end--;
+  if (!end) return messages;
+  const pair = tentativeReplies.get(messages[end - 1]);
+  if (!pair) return messages;
+  const start = end - pair.distance;
+  if (start < 0 || pair.live.some((row, i) => {
+    const current = messages[start + i];
+    return !current.live || current.observedTurn !== turn || row.observedTurn !== turn ||
+      current.text !== row.text || current.role !== row.role;
+  })) return messages;
+  const out = messages.slice();
+  for (const [i, row] of pair.live.entries()) {
+    const current = messages[start + i];
+    out.push({ ...row, model: current.model, seq: out[out.length - 1].seq + 1 });
+    out[start + i] = current.seq === pair.saved[i].seq ? pair.saved[i] : { ...pair.saved[i], seq: current.seq };
+  }
+  return out;
+}
+
 /** Fold stream parts into the message list in place. omp interleaves the
  *  thinking and text channels within ONE assistant message (GLM emits
  *  reasoning deltas between text deltas), so each channel must grow a
@@ -315,7 +351,9 @@ export function applyStreamParts(
   effort: string | null = null,
   observedTurn?: number,
 ): Message[] {
-  let out = messages;
+  let out = observedTurn != null && parts.some(part => part.text)
+    ? resumeAfterCompaction(messages, observedTurn)
+    : messages;
   for (const part of parts) {
     if (!part.text) continue;
     const role = part.kind === "thinking" ? "thinking" : "assistant";
@@ -438,6 +476,15 @@ export interface ToolMessageInput {
   toolCallId?: string | null;
 }
 
+export function applyHistoryReceipts(rows: Message[], receipts: SessionState["historyReceipts"]): Message[] {
+  if (!receipts?.size) return rows;
+  return rows.map(row => {
+    const receipt = row.role === "tool" && row.toolCallId && receipts.get(row.toolCallId);
+    if (!receipt) return row;
+    return { ...row, result: receipt.result, ...(receipt.todos && { todos: receipt.todos }) };
+  });
+}
+
 export function sameToolValue(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   const pending: Array<[unknown, unknown]> = [[left, right]];
@@ -482,6 +529,7 @@ export function appendToolMessages<T extends BySessionSlice>(
   set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
     let messages = applyPendingStream(prev, pending, model);
+    let receipts: Map<string, ToolMessageInput> | undefined;
     const writable = () => {
       if (messages === prev.messages) messages = messages.slice();
     };
@@ -556,7 +604,15 @@ export function appendToolMessages<T extends BySessionSlice>(
         target = callRows.get(toolCallId) ?? -1;
         // An explicit but unknown id is not permission to patch a same-name
         // call. This can be a late receipt for a row outside loaded history.
-        if (target < 0) continue;
+        if (target < 0) {
+          if (prev.loading && prev.historyReadId != null && !partialResult && result !== undefined) {
+            receipts ??= new Map(prev.historyReceipts);
+            receipts.set(toolCallId, tool);
+            // A normal history read fetches at most 100 rows.
+            if (receipts.size > 100) receipts.delete(receipts.keys().next().value!);
+          }
+          continue;
+        }
       }
       // Command output can only update its original call, even if that row
       // is missing from the loaded history.
@@ -601,8 +657,9 @@ export function appendToolMessages<T extends BySessionSlice>(
         messages[index] = { ...message, ...patchFields };
       }
     }
-    if (messages === prev.messages) return s;
-    return { bySession: { ...s.bySession, [key]: { ...prev, messages } } } as Partial<T>;
+    if (messages === prev.messages && !receipts) return s;
+    const next = { ...prev, messages, ...(receipts && { historyReceipts: receipts }) };
+    return { bySession: { ...s.bySession, [key]: next } } as Partial<T>;
   });
 }
 

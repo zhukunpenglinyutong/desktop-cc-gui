@@ -111,10 +111,8 @@ export interface Message {
   args?: unknown;
   /** Tool execution result/output; shown in the tool panel. */
   result?: unknown;
-  /** The engine's id for this tool call, when it reported one. Runtime-only:
-   *  a live result patch pairs to its call on this, so parallel calls of one
-   *  tool (four `TaskCreate` in a batch) each settle their own row. History
-   *  rows do not carry it — the backend pairs results by id while folding. */
+  /** Engine call id, shared by live events and transcript rows when available.
+   *  An observer may receive only the result of an already running call. */
   toolCallId?: string;
   todos?: TodosPayload;
   ts: string | null;

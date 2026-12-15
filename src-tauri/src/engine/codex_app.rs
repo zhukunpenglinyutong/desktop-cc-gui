@@ -83,8 +83,11 @@ const CANCELLED: &str = "codex turn cancelled";
 const THREAD_TIMEOUT: Duration = Duration::from_secs(90);
 /// `thread/resume` only re-attaches an existing thread.
 const RESUME_TIMEOUT: Duration = Duration::from_secs(30);
-/// Grace for the CLI to react to `turn/interrupt` with its own terminal
-/// notification before the process tree is killed anyway.
+/// A compact command starts a turn asynchronously. Give its id a short
+/// window to arrive if Stop races the notification.
+const INTERRUPT_ID_TIMEOUT: Duration = Duration::from_millis(500);
+/// Total Stop budget, including the wait for the id, the interrupt request
+/// and the terminal notification that lets the CLI persist the rollout.
 const INTERRUPT_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const ASYNC_QUESTION_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_ASYNC_QUESTION_RPC_ID: AtomicU64 = AtomicU64::new(1);
@@ -206,47 +209,48 @@ impl AppServer {
         expect: Expect<'_>,
         deadline: impl Into<Option<Instant>>,
         killed: &AtomicBool,
-        interrupt: Option<(&str, &str)>,
+        mut interrupt: Option<&mut TurnStarted>,
         // `Send` is required: the driver runs inside a spawned task, and a
         // bare trait object would make the whole turn future non-Send.
         on_message: &mut (dyn FnMut(&Value) -> Handled + Send),
     ) -> Result<Option<Value>, String> {
+        let mut stop_started = None;
         let mut interrupted = false;
-        let mut deadline: Option<Instant> = deadline.into();
+        let deadline: Option<Instant> = deadline.into();
         loop {
+            let mut wait_until = deadline;
             if killed.load(Ordering::SeqCst) {
-                match interrupt {
-                    // Ask the CLI to stop the turn itself: its `interrupted`
-                    // completion is what lets it persist the rollout before the
-                    // tree dies, so it gets a bounded window to do that instead
-                    // of a pipe yanked out from under it. This must carry an id
-                    // — measured against this CLI, a bare notification is
-                    // ignored and the turn runs on to completion — and its own
-                    // reply is dropped by the pump, which is waiting on the
-                    // completion, not on the acknowledgement.
-                    Some((thread_id, turn_id)) if !interrupted => {
-                        interrupted = true;
-                        let settle_by = Instant::now() + INTERRUPT_SETTLE_TIMEOUT;
-                        deadline = Some(deadline.map_or(settle_by, |until| until.min(settle_by)));
-                        self.request(
-                            "turn/interrupt",
-                            json!({ "threadId": thread_id, "turnId": turn_id }),
-                        )
-                        .await?;
-                    }
-                    // Already asked: read on until the window closes.
-                    Some(_) => {}
-                    // Nothing to interrupt, so there is no turn left to settle.
-                    // The answer command still needs the registry entry, so
-                    // this returns rather than tearing the child down here.
-                    None => return Err(CANCELLED.to_string()),
+                // Ordinary handshakes have no turn to settle. Once compact
+                // has been sent, its notification can race both Stop and ack.
+                let Some(target) = interrupt.as_deref() else {
+                    return Err(CANCELLED.to_string());
+                };
+                let since = *stop_started.get_or_insert_with(Instant::now);
+                let budget = if target.turn_id.is_some() {
+                    INTERRUPT_SETTLE_TIMEOUT
+                } else {
+                    INTERRUPT_ID_TIMEOUT
+                };
+                let until = deadline.map_or(since + budget, |d| d.min(since + budget));
+                wait_until = Some(until);
+                // Codex ignores bare interrupt notifications. Send exactly
+                // one RPC, then read through its reply to the terminal event.
+                if let Some((thread_id, turn_id)) = target.interrupt_target().filter(|_| !interrupted) {
+                    interrupted = true;
+                    let request = self.request(
+                        "turn/interrupt",
+                        json!({ "threadId": thread_id, "turnId": turn_id }),
+                    );
+                    tokio::time::timeout_at(until, request)
+                        .await
+                        .map_err(|_| CANCELLED.to_string())??;
                 }
             }
             // Poll in short slices instead of blocking on the socket, so a kill
             // is honored within KILL_POLL rather than at the next line.
-            let remaining = deadline.map(|until| until.saturating_duration_since(Instant::now()));
+            let remaining = wait_until.map(|until| until.saturating_duration_since(Instant::now()));
             if remaining == Some(Duration::ZERO) {
-                return Err(if interrupted {
+                return Err(if stop_started.is_some() {
                     CANCELLED.to_string()
                 } else {
                     format!("{label} timed out")
@@ -290,7 +294,10 @@ impl AppServer {
                 // 回复；答题命令等待的 turn/steer 确认由这个循环读取 stdout。
                 let expected = matches!(expect, Expect::Reply(key)
                     if jsonrpc_id_key(id.unwrap_or(&Value::Null)).as_deref() == Some(key));
-                if !expected {
+                // A compact turn can start before its empty acknowledgement.
+                // Stay in this pump once Stop has begun. Returning on an ack
+                // would restart the time budget or send a second interrupt.
+                if !expected || stop_started.is_some() {
                     let _ = on_message(&value);
                     continue;
                 }
@@ -307,6 +314,11 @@ impl AppServer {
                     ));
                 }
                 return Ok(Some(value.get("result").cloned().unwrap_or(Value::Null)));
+            }
+            if id.is_none() && value["method"] == "turn/started" {
+                if let Some(target) = interrupt.as_deref_mut() {
+                    target.observe_start(&value["params"]);
+                }
             }
             match on_message(&value) {
                 Handled::Ended => return Ok(None),
@@ -1946,12 +1958,24 @@ async fn handshake_and_turn(
     pump_turn_to_end(server, core, state, view, &started, killed).await
 }
 
-/// A turn whose `turn/start` the server has acknowledged.
+/// The turn a Stop may interrupt. For compaction only the thread is known
+/// until the server reports its own turn id, before or after the empty ack.
+#[derive(Clone)]
 struct TurnStarted {
     thread_id: String,
-    /// None when the ack carried no id (defensive; interrupt then has no
-    /// handle and a kill falls back to ending the pump).
     turn_id: Option<String>,
+}
+
+impl TurnStarted {
+    fn observe_start(&mut self, params: &Value) {
+        if self.turn_id.is_none() && params["threadId"] == self.thread_id {
+            self.turn_id = non_blank(params.pointer("/turn/id")).map(str::to_owned);
+        }
+    }
+
+    fn interrupt_target(&self) -> Option<(&str, &str)> {
+        Some((&self.thread_id, self.turn_id.as_deref()?))
+    }
 }
 
 /// `clientInfo` is required, but Codex treats `codex-backend` as a
@@ -2159,31 +2183,27 @@ async fn handshake_and_start(
     // a chat message (#1623). The reply is an empty ack (schema:
     // ThreadCompactStartResponse) and the summarization runs as a turn of the
     // CLI's own — items, `thread/tokenUsage/updated` and the terminal
-    // `turn/completed` stream through the usual pump below. No turn id is
-    // known from the ack, so a kill before `turn/started` ends the pump
-    // directly instead of asking `turn/interrupt` first, the same contract as
-    // a kill during the open handshake.
+    // `turn/completed` stream through the usual pump below. Either pump
+    // can learn the turn id from `turn/started`, including during Stop.
     if req.native_compact && req.images.is_empty() {
         let key = server
             .request("thread/compact/start", json!({ "threadId": thread_id }))
             .await?;
+        let mut started = TurnStarted {
+            thread_id,
+            turn_id: None,
+        };
         let acknowledged = server
             .pump(
                 "thread/compact/start",
                 Expect::Reply(&key),
                 ack_timeout.map(|limit| Instant::now() + limit),
                 killed,
-                None,
+                Some(&mut started),
                 &mut |value| route(core, state, view, value),
             )
             .await?;
-        if acknowledged.is_none() {
-            return Ok(None);
-        }
-        return Ok(Some(TurnStarted {
-            thread_id,
-            turn_id: None,
-        }));
+        return Ok(acknowledged.map(|_| started));
     }
     // A decision turn may only start once the reviewed plan is proven live and
     // unchanged: re-fetch the final plan item from the thread and compare id +
@@ -2285,22 +2305,16 @@ async fn pump_turn_to_end(
     started: &TurnStarted,
     killed: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    // The turn id is needed to interrupt a cancelled turn, so it must be known
-    // before the turn pump starts.
+    // A compact turn's id may still be in flight on the notification stream.
     view.turn_id = started.turn_id.clone();
-    let interrupt = started
-        .turn_id
-        .clone()
-        .map(|turn_id| (started.thread_id.clone(), turn_id));
+    let mut interrupt = started.clone();
     server
         .pump(
             "turn",
             Expect::Turn,
             PROMPT_TIMEOUT.map(|limit| Instant::now() + limit),
             killed,
-            interrupt
-                .as_ref()
-                .map(|(thread_id, turn_id)| (thread_id.as_str(), turn_id.as_str())),
+            Some(&mut interrupt),
             &mut |value| route(core, state, view, value),
         )
         .await?;
@@ -3217,6 +3231,27 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         }
     }
 
+    fn compact_request() -> SendRequest {
+        SendRequest {
+            session_id: Some("thread-123".into()),
+            workspace: std::env::temp_dir(),
+            prompt: "/compact".into(),
+            prompt_contributions: Vec::new(),
+            native_compact: true,
+            images: Vec::new(),
+            model: None,
+            effort: None,
+            service_tier: None,
+            permission: Some("auto".into()),
+            additional_dirs: Vec::new(),
+            provider_id: None,
+            computer_use: None,
+            memory_bot: None,
+            allowed_tools: None,
+            no_tools: false,
+        }
+    }
+
     #[tokio::test]
     async fn native_compact_sends_the_thread_command_not_a_chat_message() {
         // #1623: the host's compact entry must reach the app-server as
@@ -3253,24 +3288,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             .expect("protocol test requires the project's Node runtime");
         let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
         let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
-        let req = SendRequest {
-            session_id: Some("thread-123".into()),
-            workspace: std::env::temp_dir(),
-            prompt: "/compact".into(),
-            prompt_contributions: Vec::new(),
-            native_compact: true,
-            images: Vec::new(),
-            model: None,
-            effort: None,
-            service_tier: None,
-            permission: Some("auto".into()),
-            additional_dirs: Vec::new(),
-            provider_id: None,
-            computer_use: None,
-            memory_bot: None,
-            allowed_tools: None,
-            no_tools: false,
-        };
+        let req = compact_request();
         let (core, _registry, _emitter) = test_core();
         let result = handshake_and_start(
             &mut server,
@@ -3293,6 +3311,169 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         // The ack carries no turn id: the CLI's own summarization turn is
         // identified by its `turn/started` frame.
         assert_eq!(started.turn_id, None);
+    }
+
+    #[tokio::test]
+    async fn native_compact_stop_interrupts_its_own_turn_on_either_side_of_the_ack() {
+        // The "late" peer withholds the ack until interrupt. The "early"
+        // peers withhold the turn id until the test has pressed Stop.
+        let peer = r#"
+const assert = require('node:assert/strict');
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const timing = process.argv[1];
+const threadId = 'thread-123';
+const turnId = 'compact-1';
+let ack;
+let interrupted = false;
+const started = (threadId, id) => send({method: 'turn/started', params: {threadId, turn: {id}}});
+require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+  const {id, method, params} = JSON.parse(line);
+  if (method === 'initialize') return send({id, result: {}});
+  if (method === 'thread/resume') return send({id, result: {thread: {id: threadId}}});
+  if (method === 'thread/compact/start') {
+    ack = {id, result: {}};
+    if (timing === 'first' || timing === 'early-after-ack') send(ack);
+    if (timing.startsWith('early')) {
+      return send({method: 'item/started', params: {threadId, item: {type: 'contextCompaction'}}});
+    }
+    started('other', 'foreign');
+    started(threadId, turnId);
+    if (timing === 'second') send(ack);
+    started('other', 'late-foreign');
+    return send({method: 'item/started', params: {threadId, item: {type: 'contextCompaction'}}});
+  }
+  if (method === 'test/release') {
+    started('other', 'foreign');
+    started(threadId, ' ');
+    if (timing === 'early-before-ack') send(ack);
+    return started(threadId, turnId);
+  }
+  assert.equal(method, 'turn/interrupt');
+  assert.deepEqual(params, {threadId, turnId});
+  assert.equal(interrupted, false);
+  interrupted = true;
+  if (timing === 'late') send(ack);
+  send({id, result: {}});
+  send({method: 'item/completed', params: {threadId, item: {type: 'contextCompaction'}}});
+  send({method: 'turn/completed', params: {threadId, turn: {id: turnId, status: 'interrupted'}}});
+}).on('close', () => assert.equal(interrupted, true));
+"#;
+        for timing in [
+            "first",
+            "second",
+            "late",
+            "early-before-ack",
+            "early-after-ack",
+        ] {
+            let mut child = Command::new("node")
+                .args(["-e", peer, timing])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+            let mut server = AppServer::new(Arc::clone(&stdin), child.stdout.take().unwrap());
+            let (core, _registry, emitter) = test_core();
+            let req = compact_request();
+            let killed = Arc::new(AtomicBool::new(false));
+            let mut state = TurnState::new(req.session_id.clone());
+            let mut view = TurnView::default();
+            timeout(Duration::from_secs(5), async {
+                let (result, ()) = tokio::join!(
+                    handshake_and_turn(
+                        &mut server,
+                        &core,
+                        &mut state,
+                        &mut view,
+                        &req,
+                        &killed,
+                        None
+                    ),
+                    async {
+                        while !flushed(&core, &emitter)
+                            .iter()
+                            .any(|(k, _)| k == "compaction")
+                        {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        killed.store(true, Ordering::SeqCst);
+                        if timing.starts_with("early") {
+                            let mut pipe = stdin.lock().await;
+                            let writer = pipe.as_mut().unwrap();
+                            writer
+                                .write_all(b"{\"method\":\"test/release\"}\n")
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+                        }
+                    },
+                );
+                result.expect("Stop should read the interrupted completion");
+                drop(server);
+                drop(stdin);
+                assert!(child.wait().await.unwrap().success(), "{timing}");
+            })
+            .await
+            .expect("compaction must settle");
+            assert!(flushed(&core, &emitter)
+                .iter()
+                .any(|(k, v)| k == "compaction" && v["active"] == false));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_compact_stop_without_an_id_is_bounded_and_never_guesses() {
+        let mut child = Command::new("node")
+            .args(["-e", "process.stdin.on('data', () => process.exit(1))"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+        let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+        let mut target = TurnStarted {
+            thread_id: "own".into(),
+            turn_id: None,
+        };
+        let killed = AtomicBool::new(true);
+        for (handle, limit) in [
+            (None, Duration::ZERO),
+            (Some(&mut target), Duration::from_millis(100)),
+        ] {
+            let start = Instant::now();
+            let result = server
+                .pump(
+                    "ack",
+                    Expect::Reply("3"),
+                    start + Duration::from_millis(100),
+                    &killed,
+                    handle,
+                    &mut |_| Handled::Ignore,
+                )
+                .await;
+            assert_eq!(result.unwrap_err(), CANCELLED);
+            assert_eq!(start.elapsed(), limit);
+        }
+        let start = Instant::now();
+        let result = timeout(
+            INTERRUPT_SETTLE_TIMEOUT,
+            server.pump(
+                "turn",
+                Expect::Turn,
+                None,
+                &killed,
+                Some(&mut target),
+                &mut |_| Handled::Ignore,
+            ),
+        )
+        .await
+        .expect("missing turn/started must not hang Stop");
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(start.elapsed(), INTERRUPT_ID_TIMEOUT);
+        drop(server);
+        assert!(child.wait().await.unwrap().success());
     }
 
     #[tokio::test]

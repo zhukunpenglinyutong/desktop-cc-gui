@@ -178,7 +178,7 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
     }
 }
 
-/// Role tag for Claude Code's compaction summary row. The timeline draws it as
+/// Shared role tag for compaction summaries. The timeline draws it as
 /// one grey line ("Conversation compacted") instead of the user bubble it used
 /// to render as; the frontend mirrors this constant in `internal-rows.ts`, so
 /// the two strings must stay identical.
@@ -289,6 +289,13 @@ fn walk_lines(
     accepted_internal_frames: &HashSet<String>,
     mut consume: impl FnMut(usize, LineRow),
 ) {
+    let mut emit = |line, value: &Value| {
+        for row in extract(value) {
+            if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
+                consume(line, row);
+            }
+        }
+    };
     for (line, text) in reader.lines().enumerate() {
         let Ok(text) = text else { continue };
         let trimmed = text.trim();
@@ -298,13 +305,12 @@ fn walk_lines(
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        for row in extract(&value) {
-            let Some(row) = normalize_extracted_row(row, accepted_internal_frames) else {
-                continue;
-            };
-            consume(line, row);
-        }
+        emit(line, &value);
     }
+    // A null value cannot be a typed transcript record. At EOF it flushes
+    // the Codex extractor's one pending assistant message, including when
+    // reading a still-open rollout. Fork anchors are never deferred.
+    emit(usize::MAX, &Value::Null);
 }
 
 /// 分叉切点用的**用户消息源行号**，按出现顺序排列；最后一个元素是 `usize::MAX`
@@ -392,10 +398,12 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     // parallel calls; the id is what actually names the call.
     let mut call_rows: HashMap<String, usize> = HashMap::new();
     for row in rows {
-        // Usage-only marker (codex token_count or claude compact_boundary): fold
-        // onto the last assistant message instead of creating an empty row.
+        // A post-compaction context reading belongs to the marker. Replacing
+        // the preceding assistant's usage would change a completed reply.
         if row.role == "__usage__" {
-            if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "assistant") {
+            if let Some(last) = messages.iter_mut().rev().find(|m| {
+                matches!(m.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE)
+            }) {
                 let mut new_usage = row.usage;
                 if let (Some(prev), Some(next)) = (last.usage.as_ref(), new_usage.as_mut()) {
                     if let (Some(mcw), Some(obj)) =
@@ -415,7 +423,8 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         // fallback used by Claude transcripts.
         if row.role == "__tool_result__" {
             if let Some(res) = row.result {
-                let index = match row.tool_call_id.as_deref() {
+                let id = crate::engine::tool_call_identity(row.tool_call_id.as_deref());
+                let index = match id.as_deref() {
                     Some(id) => call_rows
                         .get(id)
                         .copied()
@@ -459,13 +468,17 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             None
         });
         seq += 1;
-        let call_id = row.tool_call_id;
+        let call_id = crate::engine::tool_call_identity(row.tool_call_id.as_deref());
+        if let Some(id) = &call_id {
+            call_rows.insert(id.clone(), messages.len());
+        }
         messages.push(Message {
             seq,
             role: row.role,
             text: row.text,
             ts: row.ts,
             path: row.path,
+            tool_call_id: call_id,
             args: row.args,
             result: row.result,
             todos: row.todos,
@@ -475,9 +488,6 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             duration_ms,
             images: row.images,
         });
-        if let Some(id) = call_id {
-            call_rows.insert(id, messages.len() - 1);
-        }
     }
     ParsedSession { messages }
 }
@@ -498,7 +508,7 @@ impl ScanAcc {
         if row.role == "__usage__" {
             return;
         }
-        if !row.has_content() {
+        if row.role != COMPACT_SUMMARY_ROLE && !row.has_content() {
             return;
         }
         if self.count == 0 {
@@ -915,6 +925,12 @@ fn normalize_extracted_row(
     mut row: LineRow,
     accepted_internal_frames: &HashSet<String>,
 ) -> Option<LineRow> {
+    if row.role == COMPACT_SUMMARY_ROLE {
+        // An exact copy of an accepted frame stays hidden even in a hook
+        // summary. An empty marker still records where compaction happened.
+        row.text = strip_recorded_internal_frames(row.text, accepted_internal_frames);
+        return Some(row);
+    }
     if row.role == "assistant" {
         // Nothing recorded, or no marker in the row: the row stands exactly as
         // the engine wrote it. Only a row that lost a hidden frame can end up
@@ -1493,13 +1509,19 @@ fn extract_pi_family_line(engine: &str, value: &Value, images: ImageMode) -> Lin
                 Some(Value::Array(parts)) => text_of_parts(parts, false, "\n"),
                 other => content_text(other),
             };
-            let details = message.get("details").cloned();
-            let result = match details {
-                Some(details) if !details.is_null() => Some(serde_json::json!({
-                    "text": text,
-                    "details": details,
-                })),
-                _ => Some(Value::String(text)),
+            let details = message.get("details").filter(|v| !v.is_null());
+            let failed = message.get("isError").and_then(Value::as_bool) == Some(true);
+            let result = if failed || details.is_some() {
+                let mut result = serde_json::json!({"text": text});
+                if let Some(details) = details {
+                    result["details"] = details.clone();
+                }
+                if failed {
+                    result["isError"] = Value::Bool(true);
+                }
+                Some(result)
+            } else {
+                Some(Value::String(text))
             };
             vec![LineRow {
                 tool_call_id: message
@@ -2475,6 +2497,38 @@ mod tests {
     }
 
     #[test]
+    fn summaries_keep_the_marker_but_not_recorded_frames_or_previous_reply_usage() {
+        let frame = "<CCGUI_INTERNAL_n-1>{\"ok\":true}</CCGUI_INTERNAL_n-1>";
+        let accepted = HashSet::from([internal_frame_hash(frame)]);
+        let summary = |body: &str| {
+            normalize_extracted_row(
+                LineRow::new(COMPACT_SUMMARY_ROLE, body.into(), None),
+                &accepted,
+            )
+            .expect("the marker survives even when the entire body was internal")
+        };
+        let other = frame.replace("n-1", "n-2");
+        assert_eq!(summary(&format!("前{frame}文🙂 {other}")).text, format!("前文🙂 {other}"));
+        assert_eq!(summary(frame).text, "");
+        let mut acc = ScanAcc::default();
+        acc.accept(summary(frame));
+        assert_eq!(acc.finish().message_count, 1);
+
+        let usage = |n| LineRow {
+            usage: Some(serde_json::json!({"total_tokens": n})),
+            ..LineRow::new("__usage__", String::new(), None)
+        };
+        let parsed = fold_rows(vec![
+            LineRow::new("assistant", "真实回复".into(), None),
+            usage(124),
+            summary(frame),
+            usage(12),
+        ]);
+        assert_eq!(parsed.messages[0].usage.as_ref().unwrap()["total_tokens"], 124);
+        assert_eq!(parsed.messages[1].usage.as_ref().unwrap()["total_tokens"], 12);
+    }
+
+    #[test]
     fn normalization_hides_only_recorded_internal_frames_from_assistant_history() {
         let accepted = "<CCGUI_INTERNAL_n-1>{\"ok\":true}</CCGUI_INTERNAL_n-1>";
         let unrecorded = "<CCGUI_INTERNAL_n-2>{\"ok\":true}</CCGUI_INTERNAL_n-2>";
@@ -2994,6 +3048,37 @@ mod tests {
         let unrelated = serde_json::json!({"type": "custom_message", "customType": "notice",
             "details": {"jobs": [{"id": "Worker", "status": "completed"}]}});
         assert!(extract_pi_family_line("omp", &unrelated, ImageMode::Collect).is_empty());
+    }
+
+    #[test]
+    fn pi_family_history_serializes_pending_call_identity_and_failed_edit_details() {
+        for engine in ["pi", "omp"] {
+            let call = serde_json::json!({
+                "type":"message", "message":{"role":"assistant","content":[
+                    {"type":"toolCall","id":" call-1 ","name":"edit","arguments":{"path":"a.md"}},
+                    {"type":"toolCall","id":"call-2","name":"edit","arguments":{"path":"b.md"}},
+                    {"type":"toolCall","id":"call-3","name":"edit","arguments":{"path":"c.md"}}
+                ]}
+            });
+            let failure = |id: &str, details: Value| serde_json::json!({
+                "type":"message","message":{"role":"toolResult","toolCallId":id,
+                "content":[{"type":"text","text":"Validation failed"}],"isError":true,"details":details}
+            });
+            let details = serde_json::json!({"diff":"-1 old\n+1 new"});
+            let input = format!("{call}\n{}\n{}", failure("call-2", details.clone()), failure("call-1", Value::Null));
+            let parsed = collect_session(
+                std::io::Cursor::new(input),
+                &extractor_for(engine, ImageMode::Collect),
+                &HashSet::new(),
+            );
+            let rows = serde_json::to_value(&parsed.messages).unwrap();
+            assert_eq!(rows[0]["toolCallId"], "call-1");
+            assert_eq!(rows[0]["result"], serde_json::json!({"text":"Validation failed","isError":true}));
+            assert_eq!(rows[1]["result"]["isError"], true);
+            assert_eq!(rows[1]["result"]["details"], details);
+            assert_eq!(rows[2]["toolCallId"], "call-3");
+            assert!(rows[2].get("result").is_none());
+        }
     }
 
     /// Results pair with their call by id, not by arrival order: parallel tool
