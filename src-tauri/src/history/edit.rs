@@ -35,7 +35,7 @@ pub struct SessionFileDocument {
     pub version: String,
 }
 
-fn validate_session_id(session_id: &str) -> Result<(), String> {
+pub(super) fn validate_session_id(session_id: &str) -> Result<(), String> {
     if session_id.is_empty()
         || session_id.trim() != session_id
         || matches!(session_id, "." | "..")

@@ -57,7 +57,7 @@ pub(crate) use resolve::command_for_binary;
 // Event types and tool-call/todo payload helpers (events.rs).
 pub(crate) use events::{
     assistant_message, parse_todo_args, parse_todo_result, parse_tool_args_value, push_session_id, safe_prompt_arg,
-    tool_call_message, tool_call_message_with_id, tool_call_patch_with_id,
+    tool_call_identity, tool_call_message, tool_call_message_with_id, tool_call_patch_with_id,
     tool_path_arg, tool_result_patch, tool_result_patch_with_id, tool_settled,
 };
 pub use events::{EngineEvent, TodoItem, TodosPayload};
@@ -1740,6 +1740,8 @@ async fn send_reserved(
         let _paste_leases = paste_leases;
         run_process_reader(
             stdout, ctx, signature.map(|signature| (signature, workspace_path)), stderr_reset,
+            #[cfg(windows)]
+            agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
         ).await;
     });
     // Registration order is unchanged (entries land before the task can
