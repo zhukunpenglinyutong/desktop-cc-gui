@@ -291,3 +291,19 @@ describe("closing an unsent native rewind draft", () => {
     expect(store.getState().composerAttachments[key]).toBe(attachments);
   });
 });
+
+describe("closing a pending chat with an attachment upload in flight", () => {
+  it("retires the reusable draft key so a late paste cannot attach to its replacement", () => {
+    const tab = { engine: "claude", sessionId: null, workspacePath: "/ws" };
+    const key = "new:claude:/ws";
+    const { store, actions } = setup([tab], {});
+    store.setState({ drafts: { [key]: "edit draft" } });
+    actions.closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+
+    expect(store.getState().composerAttachmentMoves.log.at(-1)).toEqual({
+      removed: new Set([key]),
+      workspace: undefined,
+      seq: 1,
+    });
+  });
+});
