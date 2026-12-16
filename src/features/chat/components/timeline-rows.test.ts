@@ -209,6 +209,29 @@ describe("buildRows hidden agent status deliveries", () => {
     expect(rows.filter((row) => row.kind === "msg" && row.turnFinal)).toHaveLength(1);
   });
 
+  it("preserves the marker's position without proof of the same request", () => {
+    const command: Message = { seq: 1, role: "user", text: "/compact", ts: null };
+    const marker: Message = { seq: 3, role: COMPACT_SUMMARY_ROLE, text: "", ts: null };
+    const separate = [{ kind: "curtain", seq: 1 }, { kind: "curtain", seq: 3, done: true }];
+    expect(buildRows([command, marker])).toEqual(separate);
+    expect(buildRows([command, { ...marker, compactCommandSeq: 2 }])).toEqual(separate);
+    const paired = { ...marker, compactCommandSeq: 1 };
+    for (const hidden of [
+      { role: "user", text: zh.chat.autoCompactResume },
+      { role: "assistant", text: "·" },
+      { role: AGENT_STATUS_ROLE, text: "" },
+    ]) {
+      expect(buildRows([command, { ...hidden, seq: 2, ts: null }, paired])).toEqual(separate);
+    }
+    // Loading an older page must not remove the only completion or duplicate it.
+    const build = createTimelineRowsBuilder();
+    expect(build([paired]).rows).toEqual([separate[1]]);
+    expect(build([command, paired]).rows).toEqual([{ kind: "curtain", seq: 1, done: true }]);
+    expect(build([command, paired, { ...marker, seq: 4 }]).rows).toEqual([
+      { kind: "curtain", seq: 1, done: true }, { kind: "curtain", seq: 4, done: true },
+    ]);
+  });
+
   it("turns a reloaded compaction summary into the finished curtain line", () => {
     const messages: Message[] = [
       { seq: 1, role: "user", text: "读一下那个文件", ts: null },
