@@ -68,6 +68,13 @@ export function buildBotBlock(input: {
   return `${frame}\n<!-- ccgui:agent-end:${identity}:${frame.length} -->`;
 }
 
+/** Upgrade a persisted pre-frame block when it is attached to a new turn. */
+export function frameLegacyAgentBlock(block: string): string {
+  const identity = crypto.randomUUID();
+  const frame = `\n\n<!-- ccgui:agent-start:${identity} -->\n${block.replace(/\r\n?/g, "\n")}`;
+  return `${frame}\n<!-- ccgui:agent-end:${identity}:${frame.length} -->`;
+}
+
 export function stripAgentBlock(text: string): StrippedAgentBlock {
   const frame = appendedFrame(text);
   const match = AGENT_BLOCK_TAIL_REGEX.exec(frame ? frame.block : text);

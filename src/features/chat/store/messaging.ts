@@ -54,6 +54,7 @@ import { movePendingPlanReviews, patchPlanReview, planReviewsIn, updatePendingPl
 import { effectivePermission } from "./permissions";
 import {
   buildBotBlock,
+  frameLegacyAgentBlock,
   hasAgentBlock,
   stripAppendedAgentBlock,
 } from "../components/agent-block";
@@ -202,7 +203,7 @@ export function createMessagingActions(
     let hostAppendedBot = options?.hostAppendedBot === true;
     if (selectedBot && !prompt.startsWith("/") && !hasAgentBlock(prompt)) {
       if (selectedBot.block) {
-        prompt += `\n\n${selectedBot.block}`;
+        prompt += frameLegacyAgentBlock(selectedBot.block);
         hostAppendedBot = true;
       } else if (selectedBot.source === "builtIn") {
         // Built-in picks store no prompt: resolve the current catalog prompt
