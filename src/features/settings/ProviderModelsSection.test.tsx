@@ -57,6 +57,8 @@ function Harness({ engine, value, onSubmit }: {
   return (
     <>
       <ProviderModelsSection form={form} />
+      <span data-testid="toml-error">{form.tomlError}</span>
+      <pre data-testid="config-toml">{form.value.configToml}</pre>
       <button onClick={() => form.patch({ baseUrl: "https://another.example/v1" })}>
         Change endpoint
       </button>
@@ -81,6 +83,20 @@ it("preserves invalid TOML and surfaces its parser error when assigning a defaul
   expect(container.querySelector("[data-testid='toml-error']")?.textContent).not.toBe("");
   await clickButton("Fix TOML");
   expect(container.querySelector("[data-testid='toml-error']")?.textContent).toBe("");
+});
+
+it("rejects duplicate Codex model keys on direct save without changing the TOML", async () => {
+  const configToml = 'model = "old"\nmodel = "dup"';
+  const onSubmit = vi.fn();
+  await act(async () => root.render(
+    <Harness engine="codex" value={{ ...initial, configToml }} onSubmit={onSubmit} />,
+  ));
+
+  await clickButton("Save");
+
+  expect(onSubmit).not.toHaveBeenCalled();
+  expect(container.querySelector("[data-testid='config-toml']")?.textContent).toBe(configToml);
+  expect(container.querySelector("[data-testid='toml-error']")?.textContent).not.toBe("");
 });
 
 async function clickButton(label: string) {

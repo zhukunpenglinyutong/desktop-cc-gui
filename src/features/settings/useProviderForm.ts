@@ -1,5 +1,6 @@
 import { useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
+import { parse as parseToml } from "smol-toml";
 import { ipc } from "@/lib/ipc";
 import { isChatModelId, normalizeModelIds, providerModel, type EngineId } from "./providers";
 import type { ProviderFormValue } from "./ProviderDialog";
@@ -378,6 +379,13 @@ export function useProviderForm({
       ? undefined
       : normalizeModelIds(value.models ?? []);
     if (isCodex) {
+      try {
+        parseToml(value.configToml);
+        setTomlError("");
+      } catch (error) {
+        setTomlError(error instanceof Error ? error.message : String(error));
+        return;
+      }
       // Flat mirrors for the row display and model picker; the backend
       // applies the TOML/auth.json themselves.
       onSubmit({
