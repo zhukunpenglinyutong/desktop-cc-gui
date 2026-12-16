@@ -605,7 +605,8 @@ export interface AppSettings {
   customModels: Record<string, string[]>;
   defaultEfforts: Record<string, string>;
   ompOpenaiServiceTier?: "default" | "priority" | null;
-  piWorkspaceExtensions?: boolean;
+  /** Workspace paths explicitly authorized for Pi project configuration trust. */
+  piApprovedWorkspacePaths?: string[];
   ompWorkspaceExtensions?: boolean;
   /** Codex Fast override; null preserves ~/.codex/config.toml. */
   codexServiceTier?: "default" | "priority" | null;

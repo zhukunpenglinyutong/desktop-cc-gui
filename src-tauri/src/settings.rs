@@ -61,10 +61,10 @@ pub struct AppSettings {
     /// Per-app OMP OpenAI tier override; None preserves native CLI settings.
     #[serde(default)]
     pub omp_openai_service_tier: Option<String>,
-    /// Approve project-local `.pi` resources for this Pi launch (`--approve`).
-    /// Off preserves the CLI's native trust decision; no trust file is changed.
+    /// Workspace paths explicitly trusted for Pi project resources.
+    /// `--approve` is applied only when the current launch path matches exactly.
     #[serde(default)]
-    pub pi_workspace_extensions: bool,
+    pub pi_approved_workspace_paths: Vec<String>,
     /// Load project-local `.pi/extensions` when launching OMP CLI
     /// (`-e <workspace>/.pi/extensions`). Off by default for untrusted repos.
     #[serde(default)]
@@ -435,7 +435,7 @@ impl Default for AppSettings {
             custom_models: HashMap::new(),
             default_efforts,
             omp_openai_service_tier: None,
-            pi_workspace_extensions: false,
+            pi_approved_workspace_paths: Vec::new(),
             omp_workspace_extensions: false,
             codex_service_tier: None,
             codex_home: None,
@@ -1210,24 +1210,25 @@ mod tests {
     #[test]
     fn workspace_extensions_default_off_and_persist_independently() {
         for settings in [AppSettings::default(), serde_json::from_str("{}").unwrap()] {
-            assert!(!settings.pi_workspace_extensions);
+            assert!(settings.pi_approved_workspace_paths.is_empty());
             assert!(!settings.omp_workspace_extensions);
         }
         let scratch = Scratch::new();
         let path = scratch.path("settings.json");
-        for (pi, omp) in [(true, false), (false, true), (true, true), (false, false)] {
+        for omp in [false, true] {
             let mut settings = AppSettings {
-                pi_workspace_extensions: pi,
+                pi_approved_workspace_paths: vec!["/project/approved".into()],
                 omp_workspace_extensions: omp,
                 ..AppSettings::default()
             };
             persist_settings_to(&mut settings, &path).unwrap();
             let saved = std::fs::read_to_string(&path).unwrap();
             let json: Value = serde_json::from_str(&saved).unwrap();
-            assert_eq!(json["piWorkspaceExtensions"], pi);
+            assert_eq!(json["piApprovedWorkspacePaths"], serde_json::json!(["/project/approved"]));
+            assert!(json.get("piWorkspaceExtensions").is_none());
             assert_eq!(json["ompWorkspaceExtensions"], omp);
             let restored: AppSettings = serde_json::from_str(&saved).unwrap();
-            assert_eq!(restored.pi_workspace_extensions, pi);
+            assert_eq!(restored.pi_approved_workspace_paths, settings.pi_approved_workspace_paths);
             assert_eq!(restored.omp_workspace_extensions, omp);
         }
     }

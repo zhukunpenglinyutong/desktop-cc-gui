@@ -568,7 +568,6 @@ function CustomModelsDialog({
 // ── 工作区 .pi 扩展（pi / omp）────────────────────────────────────────────────
 
 const WORKSPACE_EXT_FIELDS = {
-  pi: "piWorkspaceExtensions",
   omp: "ompWorkspaceExtensions",
 } as const;
 type WorkspaceExtEngine = keyof typeof WORKSPACE_EXT_FIELDS;
@@ -640,7 +639,7 @@ export function CliEngineSettingsCard({
       {engine !== "dsh" && engine !== "codex" && <BinPathRow engine={engine as BinEngine} />}
       {engine === "codex" && <CodexHomeRow />}
       <CustomModelsRow engine={engine} />
-      {(engine === "pi" || engine === "omp") && (
+      {engine === "omp" && (
         <WorkspaceExtensionsRow key={engine} engine={engine} disabled={!cli.enabled || cli.busy} />
       )}
     </SettingsCard>
