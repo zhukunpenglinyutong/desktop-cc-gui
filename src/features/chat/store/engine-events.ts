@@ -519,7 +519,7 @@ export interface EngineEventDeps {
   set: (fn: (s: ChatStore) => Partial<ChatStore>) => void;
   get: () => ChatStore;
   /** After a turn ends, send the oldest queued message for that session. */
-  drainQueue: (key: string) => void;
+  drainQueue: (key: string, completedRunId?: string) => void;
   /** Flag a finished background session for the sidebar's unseen dot. */
   markUnseenIfBackground: (key: string) => void;
   /** Insert/bump a freshly created session in the sidebar list cache. */
@@ -935,6 +935,8 @@ function onSession(
   // active tab. A first message sent on a background tab must not adopt the
   // foreground tab's workspace (the session would be orphaned there).
   const state = deps.get();
+  const routedSession = state.bySession[key];
+  if (routedSession?.activeRunId && routedSession.activeRunId !== event.runId) return;
   const owner = state.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
@@ -1040,6 +1042,7 @@ function onSession(
         ...cur,
         ...prev,
         pendingRunId: undefined,
+        activeRunId: prev.activeRunId ?? event.runId,
         messages,
         usage: cur?.usage ?? prev.usage,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
@@ -1313,6 +1316,8 @@ function onError(
   key: string,
   deps: EngineEventDeps,
 ) {
+  const current = deps.get().bySession[key];
+  if (current?.activeRunId && current.activeRunId !== event.runId) return;
   const rawError = typeof event.data === "string" ? event.data : "";
   const errorMessage = localizedEngineError(rawError);
   const buffered = flushInternalFrameDelta(event.runId);
@@ -1355,6 +1360,7 @@ function onError(
           streaming: false,
           turnStartedAt: null,
           turnUsage: null,
+          activeRunId: cur.activeRunId === event.runId ? undefined : cur.activeRunId,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
@@ -1384,7 +1390,7 @@ function onError(
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked.
-  if (!prev.interrupted) deps.drainQueue(key);
+  if (!prev.interrupted) deps.drainQueue(key, event.runId);
   deps.refreshSubagentStatus?.(key);
 }
 
@@ -1840,6 +1846,8 @@ function onQuestionSettled(
 }
 
 function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const current = deps.get().bySession[key];
+  if (current?.activeRunId && current.activeRunId !== event.runId) return;
   // Non-terminal notice (e.g. an upstream 429 the CLI is retrying): show the
   // banner, but the turn is still alive — streaming state, unflushed chunks,
   // and run routing all stay untouched. Cleared by onDone when the turn
@@ -1855,6 +1863,8 @@ function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
  * of 0 (or a retry-end event) clears it; so does the next content event.
  */
 function onRetry(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const current = deps.get().bySession[key];
+  if (current?.activeRunId && current.activeRunId !== event.runId) return;
   const data = (event.data ?? {}) as {
     attempt?: unknown;
     max?: unknown;
@@ -1919,6 +1929,8 @@ function stampReply(messages: Message[], start: number, fields: Partial<Message>
 }
 
 function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const current = deps.get().bySession[key];
+  if (current?.activeRunId && current.activeRunId !== event.runId) return;
   // `system/init` advertises the `/` picker's CLI commands, but a SessionStart
   // hook can announce the session before init arrives. Refresh once the turn
   // settles so a catalog fetched during the hook window is not cached for its
@@ -1996,6 +2008,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           turnStartedAt: null,
           usage: settledUsage,
           turnUsage: null,
+          activeRunId: cur.activeRunId === event.runId ? undefined : cur.activeRunId,
           interrupted: false,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
@@ -2024,7 +2037,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     // have raised its own notice already; notifyTurnComplete skips the second.
     const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
     void notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
-    deps.drainQueue(key);
+    deps.drainQueue(key, event.runId);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP
     // `usage_update` only carries total `used`/`size` without the per-bucket
