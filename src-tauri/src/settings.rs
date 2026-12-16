@@ -656,7 +656,6 @@ fn atomic_replace_with_mode(
 fn write_export_staged(
     tmp: &std::path::Path,
     content: &str,
-    #[cfg(unix)] mode: u32,
     existing: Option<&std::fs::File>,
 ) -> Result<(), String> {
     use std::io::Write;
@@ -668,7 +667,11 @@ fn write_export_staged(
         options.mode(0o600);
     }
     let mut file = options.open(tmp).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    file.write_all(content.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     if let Some(source) = existing {
+        // Do this after writing: writes can clear special mode bits. On macOS
+        // fcopyfile copies the ACL and its effective mode; chmod afterward
+        // changes the ACL mask, so leave all security metadata to this helper.
         crate::history::edit::preserve_source_permissions(source, &file)?;
     } else {
         // Unix export stages must clear inherited ACLs before publication. On
@@ -677,13 +680,6 @@ fn write_export_staged(
         // backups and is not suitable for a file hard-linked into that path.
         #[cfg(not(windows))]
         crate::history::edit::secure_private_file(&file)?;
-    }
-    file.write_all(content.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    if existing.is_some() {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
     }
     file.sync_all().map_err(|e| format!("flush {}: {e}", tmp.display()))
 }
@@ -720,18 +716,13 @@ fn atomic_export_checked_with_replace(
     } else {
         None
     };
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        existing.map_or(0o600, |meta| meta.permissions().mode() & 0o7777)
-    };
     let tmp = target.parent().ok_or("Missing export directory")?
         .join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut preserved_path = None;
     let mut recovery_record = None;
     let source = existing.map(|_| std::fs::File::open(target)
         .map_err(|e| format!("open export security metadata: {e}"))).transpose()?;
-    let mut result = write_export_staged(&tmp, content, #[cfg(unix)] mode, source.as_ref()).and_then(|()| {
+    let mut result = write_export_staged(&tmp, content, source.as_ref()).and_then(|()| {
         check()?;
         if existing.is_some() {
             // Persist before the swap: recovery must not depend on another
@@ -1495,6 +1486,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn export_staging_never_chmods_copied_security_metadata() {
+        // Run on every host: Windows CI must also guard the macOS contract.
+        // Behavioral ACL coverage below only runs on macOS.
+        let source = include_str!("settings.rs");
+        let staging = source.split_once("fn write_export_staged(").unwrap().1
+            .split_once("pub(crate) fn atomic_export_checked(").unwrap().0;
+        assert!(staging.contains("crate::history::edit::preserve_source_permissions(source, &file)?;"));
+        assert!(!staging.contains("set_permissions("),
+            "export staging must leave mode and ACL preservation to the shared helper");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_overwrite_preserves_unix_ownership_and_special_mode_bits() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = write_scratch();
+        let target = dir.join("report.md");
+        for mode in [0o600, 0o640, 0o750, 0o6750] {
+            std::fs::write(&target, "old").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+            let before = std::fs::metadata(&target).unwrap();
+            assert_eq!(before.mode() & 0o7777, mode, "fixture mode");
+            atomic_export_checked(&target, "new export", Some(&before), || Ok(())).unwrap();
+            let after = std::fs::metadata(&target).unwrap();
+            assert_eq!(after.mode() & 0o7777, mode);
+            assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "new export");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     fn mode_of(path: &std::path::Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
@@ -1576,9 +1600,15 @@ mod tests {
         unsafe { acl_free(acl); }
         let before = text_for(&source);
         assert!(before.contains("everyone deny") && before.contains("write"), "fixture ACL: {before}");
-        atomic_export_checked(&target, "new sensitive export", Some(&std::fs::metadata(&target).unwrap()), || Ok(())).unwrap();
-        let after = text_for(&std::fs::File::open(&target).unwrap());
-        assert!(after.contains("everyone deny") && after.contains("write"), "ACL was not preserved: {after}");
+        let original = source.metadata().unwrap();
+        atomic_export_checked(&target, "new sensitive export", Some(&original), || Ok(())).unwrap();
+        let saved = std::fs::File::open(&target).unwrap();
+        assert_eq!(text_for(&saved), before, "the entire ACL must survive unchanged");
+        use std::os::unix::fs::MetadataExt;
+        let updated = saved.metadata().unwrap();
+        assert_eq!(updated.mode() & 0o7777, original.mode() & 0o7777);
+        assert_eq!((updated.uid(), updated.gid()), (original.uid(), original.gid()));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new sensitive export");
         let _ = std::fs::remove_dir_all(scratch);
     }
 
