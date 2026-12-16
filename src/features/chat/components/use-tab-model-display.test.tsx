@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { useChatStore, sessionKey } from "../store";
 import { EMPTY_SESSION } from "../store/stream";
+import { PSEUDO_LOCAL } from "@/features/settings/providers";
 import { useTabModelDisplay } from "./use-tab-model-display";
 
 // React's act() environment flag — a well-known global the runtime can't
@@ -54,6 +55,34 @@ function shownEffort() {
   return container.querySelector("[data-testid='effort']")?.textContent ?? "";
 }
 
+function SelectionProbe({
+  models,
+  providers,
+}: {
+  models: Record<string, string>;
+  providers: Record<string, string>;
+}) {
+  const active = useChatStore((s) => s.active);
+  const activeEngine = useChatStore((s) => s.activeEngine);
+  const key = active
+    ? sessionKey(active.engine, active.sessionId, active.workspacePath)
+    : "";
+  const { displayModels, displayProviders } = useTabModelDisplay({
+    active,
+    activeEngine,
+    sessionKey: key,
+    models,
+    efforts: {},
+    providers,
+  });
+  return (
+    <>
+      <span data-testid="provider">{displayProviders[activeEngine] ?? ""}</span>
+      <span data-testid="model">{displayModels[activeEngine] ?? ""}</span>
+    </>
+  );
+}
+
 describe("the picker follows the session, not a stale tab field", () => {
   it("shows the session's own level when the tab still carries an older one", async () => {
     const tab = { engine: "omp", sessionId: SID, workspacePath: WS, effort: "max" as const };
@@ -100,5 +129,37 @@ describe("the picker follows the session, not a stale tab field", () => {
     await act(async () => root.render(<Probe />));
 
     expect(shownEffort()).toBe("medium");
+  });
+
+  it("keeps the menu's channel checkbox on a pending tab's explicit official source", async () => {
+    const tab = {
+      engine: "codex",
+      sessionId: null,
+      workspacePath: WS,
+      model: "gpt-5",
+      provider: PSEUDO_LOCAL,
+    };
+    useChatStore.setState({
+      activeEngine: "codex",
+      openTabs: [tab],
+      active: tab,
+      bySession: {},
+    });
+
+    await act(async () =>
+      root.render(
+        <SelectionProbe
+          models={{ codex: "chan-b\u001fflash" }}
+          providers={{ codex: "chan-b" }}
+        />,
+      ),
+    );
+
+    expect(container.querySelector("[data-testid='provider']")?.textContent).toBe(
+      PSEUDO_LOCAL,
+    );
+    expect(container.querySelector("[data-testid='model']")?.textContent).toBe(
+      "gpt-5",
+    );
   });
 });

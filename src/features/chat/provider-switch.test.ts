@@ -1,6 +1,8 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
+import { PSEUDO_LOCAL } from "@/features/settings/providers";
 import { useChatStore } from "./store";
+import { resolveLaunchModel, resolveSessionProvider } from "./store/stream";
 
 vi.mock("@/lib/ipc", () => ({ ipc: {
   setCurrentProvider: vi.fn(async () => {}),
@@ -134,4 +136,126 @@ it("surfaces a failed second write when a new-chat default model does not persis
   expect(useChatStore.getState().models.codex).toBe("new-model");
   expect(useChatStore.getState().providers.codex).toBe("new");
   expect(useChatStore.getState().actionError).toBe("disk full");
+});
+
+it("keeps an explicit official pick bound to its own pending workspace tab", async () => {
+  const ws1 = { engine: "codex", sessionId: null, workspacePath: "/ws-1" };
+  const ws2 = { engine: "codex", sessionId: null, workspacePath: "/ws-2" };
+  useChatStore.setState({
+    active: ws1,
+    openTabs: [ws1, ws2],
+    models: { codex: "gpt-5" },
+    providers: { codex: PSEUDO_LOCAL },
+    actionError: null,
+  });
+
+  await useChatStore.getState().setModelChannel("codex", "gpt-5", PSEUDO_LOCAL);
+  useChatStore.setState({ active: ws2 });
+  await useChatStore.getState().setModelChannel(
+    "codex",
+    "chan-b\u001fflash",
+    "chan-b",
+  );
+
+  const state = useChatStore.getState();
+  const saved1 = state.openTabs.find((tab) => tab.workspacePath === "/ws-1");
+  const saved2 = state.openTabs.find((tab) => tab.workspacePath === "/ws-2");
+  expect(saved1).toMatchObject({ model: "gpt-5", provider: PSEUDO_LOCAL });
+  expect(saved2).toMatchObject({
+    model: "chan-b\u001fflash",
+    provider: "chan-b",
+  });
+  expect(state.providers.codex).toBe("chan-b");
+  expect(resolveSessionProvider(saved1, undefined, state.providers.codex)).toBe(
+    PSEUDO_LOCAL,
+  );
+  expect(resolveLaunchModel(saved1, undefined, state.models.codex)).toBe("gpt-5");
+});
+
+it("ignores a stale save receipt that returns after a newer selection", async () => {
+  const tab = { engine: "codex", sessionId: "s1", workspacePath: "/ws" };
+  useChatStore.setState({
+    active: tab,
+    openTabs: [tab],
+    bySession: {
+      "codex/s1": {
+        activeProvider: "old",
+        activeModel: "old-model",
+        messages: [],
+      } as never,
+    },
+    models: { codex: "old-model" },
+    providers: { codex: "old" },
+    actionError: null,
+  });
+
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  vi.mocked(ipc.rememberSessionProvider)
+    .mockImplementationOnce(() => first.promise)
+    .mockImplementationOnce(() => second.promise);
+
+  const slow = useChatStore.getState().setModelChannel(
+    "codex",
+    "chan-b\u001fflash",
+    "chan-b",
+  );
+  const latest = useChatStore.getState().setModelChannel(
+    "codex",
+    "gpt-5",
+    PSEUDO_LOCAL,
+  );
+
+  // The second write waits for the first one to settle, preserving backend
+  // order. The older receipt must not project B into the UI meanwhile.
+  first.resolve();
+  await vi.waitFor(() =>
+    expect(vi.mocked(ipc.rememberSessionProvider)).toHaveBeenCalledTimes(2),
+  );
+  expect(
+    useChatStore.getState().bySession["codex/s1"]?.activeProvider,
+  ).toBe("old");
+
+  second.resolve();
+  await Promise.all([slow, latest]);
+  const state = useChatStore.getState();
+  expect(state.bySession["codex/s1"]).toMatchObject({
+    activeProvider: PSEUDO_LOCAL,
+    activeModel: "gpt-5",
+  });
+  expect(state.active).toMatchObject({ model: "gpt-5" });
+});
+
+it("does not write a pending save into the tab the user switched to", async () => {
+  const ws1 = { engine: "codex", sessionId: null, workspacePath: "/ws-1" };
+  const ws2 = { engine: "codex", sessionId: null, workspacePath: "/ws-2" };
+  useChatStore.setState({
+    active: ws1,
+    openTabs: [ws1, ws2],
+    models: { codex: "old-model" },
+    providers: { codex: "old" },
+    actionError: null,
+  });
+  const save = Promise.withResolvers<void>();
+  vi.mocked(ipc.setCurrentProvider).mockImplementationOnce(() => save.promise);
+
+  const pending = useChatStore.getState().setModelChannel(
+    "codex",
+    "chan-b\u001fflash",
+    "chan-b",
+  );
+  useChatStore.setState({ active: ws2 });
+  save.resolve();
+  await pending;
+
+  const state = useChatStore.getState();
+  expect(state.active).toMatchObject({
+    workspacePath: "/ws-2",
+  });
+  expect(state.active?.provider).toBeUndefined();
+  expect(state.active?.model).toBeUndefined();
+  expect(state.openTabs.find((tab) => tab.workspacePath === "/ws-1")).toMatchObject({
+    provider: "chan-b",
+    model: "chan-b\u001fflash",
+  });
 });

@@ -50,6 +50,39 @@ export function createPreferenceActions(
 > {
   const { set, get, stampActiveTab, patchTab } = deps;
 
+  // Model+channel saves are two-part writes. Keep one queue per target so a
+  // later pick cannot be overtaken by an earlier slow receipt, and retain the
+  // projection order per tab and per pending engine so stale completions can
+  // update neither a newer pick nor a tab the user switched to.
+  const selectionQueues = new Map<string, Promise<void>>();
+  const selectionOrders = new Map<string, number>();
+  const nextOrder = (key: string): number => {
+    const order = (selectionOrders.get(key) ?? 0) + 1;
+    selectionOrders.set(key, order);
+    return order;
+  };
+  const enqueueSelection = (
+    key: string,
+    task: () => Promise<void>,
+  ): Promise<void> => {
+    const previous = selectionQueues.get(key);
+    let tail!: Promise<void>;
+    const execute = async () => {
+      try {
+        await task();
+      } finally {
+        // Delete before the returned promise settles so an awaited save
+        // leaves no stale queue entry for the next selection.
+        if (selectionQueues.get(key) === tail) selectionQueues.delete(key);
+      }
+    };
+    // Start the first write immediately (same synchronous entry as the old
+    // async action); only a real in-flight save defers the next one.
+    tail = previous ? previous.then(execute, execute) : execute();
+    selectionQueues.set(key, tail);
+    return tail;
+  };
+
   const applyModelChoice = async (engine: string, model: string) => {
     const active = get().active;
     // Model choice is a property of the CONVERSATION: picking one inside a
@@ -133,37 +166,73 @@ export function createPreferenceActions(
         set({ actionError: errorText(error) });
       }
     },
-    setModelChannel: async (engine, model, providerId) => {
+    setModelChannel: (engine, model, providerId) => {
       const active = get().active;
-      const sessionScoped = active?.engine === engine && Boolean(active.sessionId);
-      // Persist the channel first. If it is refused, neither half of the
-      // pick changes, so the UI keeps the previous model/channel pairing
-      // instead of showing B's model against A's endpoint.
-      try {
-        if (sessionScoped && active?.sessionId) {
-          await ipc.rememberSessionProvider(engine, active.sessionId, providerId);
-        } else {
-          await ipc.setCurrentProvider(engine, providerId);
+      const target = active?.engine === engine ? active : null;
+      const sessionScoped = Boolean(target?.sessionId);
+      const tabKey = target
+        ? sessionKey(engine, target.sessionId, target.workspacePath)
+        : null;
+      const tabOrder = tabKey ? nextOrder(`tab:${tabKey}`) : 0;
+      const engineOrder = sessionScoped ? 0 : nextOrder(`engine:${engine}`);
+      const isCurrentTab = () =>
+        tabKey !== null && selectionOrders.get(`tab:${tabKey}`) === tabOrder;
+      const isCurrentEngine = () =>
+        !sessionScoped && selectionOrders.get(`engine:${engine}`) === engineOrder;
+      const queueKey = sessionScoped ? `session:${tabKey}` : `engine:${engine}`;
+
+      return enqueueSelection(queueKey, async () => {
+        // Persist the channel first. If it is refused, neither half of the
+        // pick changes, so the UI keeps the previous model/channel pairing
+        // instead of showing B's model against A's endpoint.
+        try {
+          if (sessionScoped && target?.sessionId) {
+            await ipc.rememberSessionProvider(engine, target.sessionId, providerId);
+          } else {
+            await ipc.setCurrentProvider(engine, providerId);
+          }
+        } catch (error) {
+          if (sessionScoped ? isCurrentTab() : isCurrentEngine()) {
+            set({ actionError: errorText(error) });
+          }
+          return;
         }
-      } catch (error) {
-        set({ actionError: errorText(error) });
-        return;
-      }
-      // Commit both halves without an await in between: a queued send can
-      // never observe the new channel next to the old model.
-      if (sessionScoped && active?.sessionId) {
-        const key = sessionKey(engine, active.sessionId, active.workspacePath);
-        // Land the pick on the session that initiated it, not on whichever
-        // tab happens to be active when the write resolves.
-        patchSession(set, key, {
-          activeProvider: providerId,
-          activeModel: model || null,
-        });
-        patchTab(engine, active.sessionId, active.workspacePath, {
-          provider: undefined,
-          model: model || undefined,
-        });
-      } else {
+
+        // Commit both halves without an await in between: a queued send can
+        // never observe the new channel next to the old model.
+        if (sessionScoped && target?.sessionId) {
+          if (!isCurrentTab()) return;
+          const key = sessionKey(engine, target.sessionId, target.workspacePath);
+          // Land the pick on the session that initiated it, not on whichever
+          // tab happens to be active when the write resolves.
+          patchSession(set, key, {
+            activeProvider: providerId,
+            activeModel: model || null,
+          });
+          patchTab(engine, target.sessionId, target.workspacePath, {
+            provider: undefined,
+            model: model || undefined,
+          });
+          set({ actionError: null });
+          return;
+        }
+
+        const tabCurrent = isCurrentTab();
+        const engineCurrent = isCurrentEngine();
+        if (!tabCurrent && !engineCurrent) return;
+
+        // A pending chat keeps its own source even when another workspace
+        // changed the engine-wide default after this save started. Explicitly
+        // storing 官方配置 here is what stops a later relay switch from
+        // turning this tab's GPT-5 into a request against B's endpoint.
+        if (target && tabKey && tabCurrent) {
+          patchTab(engine, target.sessionId, target.workspacePath, {
+            provider: providerId || undefined,
+            model: model || undefined,
+          });
+        }
+        if (!engineCurrent) return;
+
         const models = { ...get().models };
         if (model) models[engine] = model;
         else delete models[engine];
@@ -171,12 +240,6 @@ export function createPreferenceActions(
           providers: { ...get().providers, [engine]: providerId },
           models,
         });
-        if (get().active === active && active?.engine === engine) {
-          stampActiveTab({
-            provider: providerId || undefined,
-            model: model || undefined,
-          });
-        }
         notifyCliConfigChanged();
         try {
           await persistSettingsStrict((settings) => {
@@ -189,11 +252,11 @@ export function createPreferenceActions(
           // The channel write already succeeded and the in-memory pair is
           // consistent, but the default model did not persist. Surface it
           // instead of clearing actionError as if both halves were saved.
-          set({ actionError: errorText(error) });
+          if (isCurrentEngine()) set({ actionError: errorText(error) });
           return;
         }
-      }
-      set({ actionError: null });
+        if (isCurrentEngine()) set({ actionError: null });
+      });
     },
     pinModels: async (updates, persist = true) => {
       const entries = Object.entries(updates);

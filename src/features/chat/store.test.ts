@@ -1,4 +1,5 @@
 import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
+import { PSEUDO_LOCAL } from "@/features/settings/providers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type PlanReview, type SessionPage, type ForkPlan, type SessionMeta } from "@/lib/ipc";
 import i18n from "@/lib/i18n";
@@ -285,6 +286,33 @@ describe("per-session composer selection", () => {
     await useChatStore.getState().send("hi", []);
     expect(vi.mocked(ipc.sendMessage)).toHaveBeenCalledWith(
       expect.objectContaining({ model: "kimi-k3", effort: null }),
+    );
+  });
+
+  it("send keeps a pending tab's explicit official source over the relay default", async () => {
+    const tab = {
+      engine: "codex",
+      sessionId: null,
+      workspacePath: WS,
+      model: "gpt-5",
+      provider: PSEUDO_LOCAL,
+    };
+    useChatStore.setState({
+      activeEngine: "codex",
+      active: tab,
+      openTabs: [tab],
+      models: { codex: "chan-b\u001fflash" },
+      providers: { codex: "chan-b" },
+    });
+
+    await useChatStore.getState().send("hi", []);
+
+    expect(vi.mocked(ipc.sendMessage)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        engine: "codex",
+        model: "gpt-5",
+        providerId: PSEUDO_LOCAL,
+      }),
     );
   });
 

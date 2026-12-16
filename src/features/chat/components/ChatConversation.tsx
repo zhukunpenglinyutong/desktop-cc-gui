@@ -327,17 +327,13 @@ function useConversationMenus({
   const noEnabledEngines = engines.length > 0 && cliOptions.length === 0;
   const handleModelChange = useCallback(
     (engine: string, m: string, channel?: string) => {
-      if (
-        engine === "codex" &&
-        channel !== undefined &&
-        channel !== displayProviders[engine]
-      ) {
+      if (engine === "codex" && channel !== undefined) {
         void setModelChannel(engine, m, channel);
         return;
       }
       void setModel(engine, m);
     },
-    [setModel, setModelChannel, displayProviders],
+    [setModel, setModelChannel],
   );
   const handleEffortChange = useCallback(
     (engine: string, level: EffortLevel) => void setEffort(engine, level),

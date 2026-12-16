@@ -10,7 +10,7 @@ import type { EngineInfo } from "@/lib/ipc";
 interface MockChatState {
   active: {
     engine: string;
-    sessionId: string;
+    sessionId: string | null;
     workspacePath: string;
     model?: string;
     provider?: string;
@@ -215,6 +215,28 @@ describe("resolveMissionExecution", () => {
     // stored default relay A win and send the task to A's endpoint.
     expect(resolution.execution?.providerId).toBe("__local_settings_json__");
     expect(resolution.execution?.model).toBe("gpt-5");
+  });
+
+  it("follows a pending tab's explicit official source despite a relay default", () => {
+    chatState.engines = [CODEX];
+    chatState.active = {
+      engine: "codex",
+      sessionId: null,
+      workspacePath: "/w1",
+      model: "gpt-5",
+      provider: "__local_settings_json__",
+    };
+    chatState.providers = { codex: "chan-b" };
+    chatState.models = { codex: "chan-b\u{1f}flash" };
+    chatState.bySession = {};
+
+    const resolution = resolveMissionExecution();
+
+    expect(resolution.source).toBe("session");
+    expect(resolution.execution).toMatchObject({
+      model: "gpt-5",
+      providerId: "__local_settings_json__",
+    });
   });
 
   it("prefers a pinned flow execution over the session", () => {
