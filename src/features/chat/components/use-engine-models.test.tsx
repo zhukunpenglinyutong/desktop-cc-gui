@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSettings, CliConfig, EngineCatalog, EngineInfo, ProviderSection } from "@/lib/ipc";
@@ -706,7 +706,203 @@ describe("useEngineModels refresh scope", () => {
   });
 });
 
+describe("useEngineModels concurrent catalog requests", () => {
+  const catalog = (id: string, remote = false): EngineCatalog => ({
+    models: [{ id, provider: "test" }], authoritative: true, remote,
+  });
+  const props = (workspacePath?: string) => ({ models: {}, pinModels: noopPin, workspacePath });
+
+  beforeEach(() => {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(cliConfigWith(EMPTY_SECTION));
+    vi.mocked(ipc.listEngineModels).mockImplementation(async (_engine, ws) => catalog("initial", ws === WS_REMOTE));
+  });
+
+  for (const scope of [
+    { name: "same local workspace", first: "/local-a", second: "/local-a" },
+    { name: "shared local bucket across workspaces", first: "/local-a", second: "/local-b" },
+    { name: "remote workspace bucket", first: WS_REMOTE, second: WS_REMOTE },
+  ]) {
+    it.each([
+      { newerFirst: false, olderFails: false },
+      { newerFirst: false, olderFails: true },
+      { newerFirst: true, olderFails: false },
+      { newerFirst: true, olderFails: true },
+    ])(scope.name + ": newerFirst=$newerFirst olderFails=$olderFails", async ({ newerFirst, olderFails }) => {
+      await render(props(scope.second));
+      await render(props(scope.first));
+      const older = Promise.withResolvers<EngineCatalog>();
+      const newer = Promise.withResolvers<EngineCatalog>();
+      let requests = 0;
+      vi.mocked(ipc.listEngineModels).mockImplementation((_engine, ws) => {
+        if (ws !== scope.first && ws !== scope.second) return Promise.resolve(catalog("local"));
+        return ++requests === 1 ? older.promise : newer.promise;
+      });
+      let refreshA!: Promise<void>;
+      let refreshB!: Promise<void>;
+      await act(async () => { refreshA = latest.refresh(); });
+      await render(props(scope.second));
+      // A new settings snapshot is read by the second refresh.
+      vi.mocked(ipc.getCliConfig).mockResolvedValue(cliConfigWith({ ...EMPTY_SECTION }));
+      await act(async () => { refreshB = latest.refresh(); });
+      expect(latest.pendingEngines.omp).toBe(true);
+      const finishOlder = () => act(async () => {
+        if (olderFails) older.reject(new Error("old request failed"));
+        else older.resolve(catalog("older", scope.first === WS_REMOTE));
+        await refreshA;
+      });
+      const finishNewer = () => act(async () => {
+        newer.resolve(catalog("newer", scope.second === WS_REMOTE));
+        await refreshB;
+      });
+      if (newerFirst) {
+        await finishNewer();
+        expect(latest.catalogs.omp.models[0].id).toBe("newer");
+        expect(latest.pendingEngines.omp).toBeUndefined();
+        await finishOlder();
+      } else {
+        await finishOlder();
+        expect(latest.catalogs.omp.models[0].id).toBe("initial");
+        expect(latest.pendingEngines.omp).toBe(true);
+        await finishNewer();
+      }
+      expect(latest.catalogs.omp.models[0].id).toBe("newer");
+      expect(latest.pendingEngines.omp).toBeUndefined();
+    });
+  }
+
+  it.each([false, true])("initial automatic probe cannot overwrite manual refresh (newerFirst=%s)", async (newerFirst) => {
+    const older = Promise.withResolvers<EngineCatalog>();
+    const newer = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+    await render(props("/unresolved"));
+    let refresh!: Promise<void>;
+    await act(async () => { refresh = latest.refresh(); });
+    if (newerFirst) {
+      await act(async () => { newer.resolve(catalog("newer")); await refresh; });
+      expect(latest.pendingEngines.omp).toBeUndefined();
+      await act(async () => older.resolve(catalog("older")));
+    } else {
+      await act(async () => older.resolve(catalog("older")));
+      expect(latest.pendingEngines.omp).toBe(true);
+      expect(latest.catalogs.omp).toBeUndefined();
+      await act(async () => { newer.resolve(catalog("newer")); await refresh; });
+    }
+    expect(latest.catalogs.omp.models[0].id).toBe("newer");
+    expect(latest.pendingEngines.omp).toBeUndefined();
+  });
+
+  it("a newer automatic probe supersedes a manual refresh", async () => {
+    engines = [engineInfo("omp", false)];
+    vi.mocked(ipc.listEngineModels).mockRejectedValueOnce(new Error("unavailable"));
+    await render(props());
+    const older = Promise.withResolvers<EngineCatalog>();
+    const newer = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+    let refresh!: Promise<void>;
+    await act(async () => { refresh = latest.refresh(); });
+    engines = [engineInfo("omp", true)];
+    await render(props());
+    await act(async () => { older.resolve(catalog("older")); await refresh; });
+    expect(latest.pendingEngines.omp).toBe(true);
+    expect(latest.catalogs.omp).toBeUndefined();
+    await act(async () => newer.resolve(catalog("newer")));
+    expect(latest.catalogs.omp.models[0].id).toBe("newer");
+    expect(latest.pendingEngines.omp).toBeUndefined();
+  });
+
+  it("unresolved local workspaces join the shared bucket without overwriting newer data", async () => {
+    const older = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(older.promise).mockResolvedValueOnce(catalog("newer"));
+    await render(props("/unknown-a"));
+    await render(props("/unknown-b"));
+    await act(async () => older.resolve(catalog("older")));
+    await render(props("/unknown-a"));
+    expect(latest.catalogs.omp.models[0].id).toBe("newer");
+    expect(latest.pendingEngines.omp).toBeUndefined();
+  });
+
+  it("a failed latest request retains the catalog and still ignores older success", async () => {
+    await render(props());
+    const older = Promise.withResolvers<EngineCatalog>();
+    const newer = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+    let refreshA!: Promise<void>;
+    let refreshB!: Promise<void>;
+    await act(async () => { refreshA = latest.refresh(); });
+    await act(async () => { refreshB = latest.refresh(); });
+    await act(async () => { newer.reject(new Error("latest failed")); await refreshB; });
+    expect(latest.pendingEngines.omp).toBeUndefined();
+    await act(async () => { older.resolve(catalog("older")); await refreshA; });
+    expect(latest.catalogs.omp.models[0].id).toBe("initial");
+  });
+
+  it("an older config read cannot dispatch catalogs or channel probes after the newer refresh", async () => {
+    engines = [engineInfo("claude", true)];
+    await render(props());
+    const older = Promise.withResolvers<CliConfig>();
+    vi.mocked(ipc.getCliConfig).mockReturnValueOnce(older.promise).mockResolvedValueOnce(cliConfigWith({
+      current: "relay", providers: { relay: { baseUrl: "https://new.example" } },
+    }));
+    vi.mocked(ipc.fetchProviderModels).mockResolvedValue({ models: ["new-channel"], endpoint: "https://new.example" });
+    vi.mocked(ipc.listEngineModels).mockClear().mockResolvedValue(catalog("new-catalog"));
+    let refreshA!: Promise<void>;
+    await act(async () => { refreshA = latest.refresh(); });
+    await act(async () => latest.refresh());
+    await act(async () => {
+      older.resolve(cliConfigWith({ current: "relay", providers: { relay: { baseUrl: "https://old.example" } } }));
+      await refreshA;
+    });
+    expect(ipc.listEngineModels).toHaveBeenCalledExactlyOnceWith("claude", undefined, true);
+    expect(ipc.fetchProviderModels).toHaveBeenCalledExactlyOnceWith("https://new.example", "");
+    expect(latest.modelsByEngine.claude.map(({ id }) => id)).toEqual(["new-channel"]);
+  });
+
+  it("unmount cancels a refresh still reading config before it can dispatch", async () => {
+    await render(props());
+    const config = Promise.withResolvers<CliConfig>();
+    vi.mocked(ipc.getCliConfig).mockReturnValueOnce(config.promise);
+    vi.mocked(ipc.listEngineModels).mockClear();
+    let refresh!: Promise<void>;
+    await act(async () => { refresh = latest.refresh(); });
+    await act(async () => root.render(null));
+    await act(async () => { config.resolve(cliConfigWith(EMPTY_SECTION)); await refresh; });
+    expect(ipc.listEngineModels).not.toHaveBeenCalled();
+  });
+
+  it("StrictMode effect replay supersedes the first mount's catalog probe", async () => {
+    const older = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(older.promise).mockResolvedValueOnce(catalog("newer"));
+    await act(async () => root.render(<StrictMode><Harness {...props()} /></StrictMode>));
+    await act(async () => older.resolve(catalog("older")));
+    expect(latest.catalogs.omp.models[0].id).toBe("newer");
+    expect(latest.pendingEngines.omp).toBeUndefined();
+  });
+});
+
 describe("useEngineModels channel probe safety", () => {
+  it.each([false, true])("starting a newer config read immediately invalidates a channel probe (changedEndpoint=%s)", async (changedEndpoint) => {
+    engines = [engineInfo("claude", true)];
+    const config = (baseUrl: string) => cliConfigWith({ current: "relay", providers: { relay: { baseUrl } } });
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(config("https://old.example"));
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({ models: [], authoritative: false });
+    const oldProbe = Promise.withResolvers<{ models: string[]; endpoint: string }>();
+    vi.mocked(ipc.fetchProviderModels).mockReturnValueOnce(oldProbe.promise)
+      .mockResolvedValueOnce({ models: ["new-channel"], endpoint: "https://new.example" });
+    await render({ models: {}, pinModels: noopPin });
+    let refreshA!: Promise<void>;
+    let refreshB!: Promise<void>;
+    await act(async () => { refreshA = latest.refresh(); });
+    const nextConfig = Promise.withResolvers<CliConfig>();
+    vi.mocked(ipc.getCliConfig).mockReturnValueOnce(nextConfig.promise);
+    await act(async () => { refreshB = latest.refresh(); });
+    await act(async () => { oldProbe.resolve({ models: ["stale-channel"], endpoint: "https://old.example" }); await refreshA; });
+    expect(latest.modelsByEngine.claude).toEqual([]);
+    await act(async () => {
+      nextConfig.resolve(config(changedEndpoint ? "https://new.example" : "https://old.example"));
+      await refreshB;
+    });
+    expect(latest.modelsByEngine.claude.map(({ id }) => id)).toEqual(["new-channel"]);
+  });
   it("停用的引擎即使配置了渠道，也不会被自动联网探测模型（issue 3 回归）", async () => {
     vi.mocked(ipc.getCliConfig).mockResolvedValue(
       cliConfigWith({

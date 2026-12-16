@@ -22,6 +22,12 @@ import {
 const EMPTY_CATALOGS: Record<string, EngineCatalog> = {};
 const EMPTY_PENDING: Record<string, true> = {};
 
+type CatalogContext = "local" | "remote";
+// An unresolved workspace cannot share local data until a probe identifies it.
+const bucketKey = (ws: string, context: CatalogContext | undefined) =>
+  context === "local" ? "local" : JSON.stringify([context ?? "unresolved", ws]);
+const catalogRequestKey = (bucket: string, engineId: string) => JSON.stringify([bucket, engineId]);
+
 /** Probe identity: an engine whose availability flips (CLI installed or
  *  removed) is worth one fresh probe even in the same workspace. */
 const probeKey = (engine: EngineInfo) => `${engine.id}:${engine.available ? 1 : 0}`;
@@ -185,6 +191,8 @@ export function useEngineModels(
   const [contextByWs, setContextByWs] = useState<Record<string, "local" | "remote">>(
     {},
   );
+  const contextByWsRef = useRef<Record<string, CatalogContext>>({});
+  const contextOf = useCallback((ws: string) => ws === "" ? "local" : contextByWsRef.current[ws], []);
   const wsKey = workspacePath ?? "";
   // Engine-level custom models (设置 → CLI → 自定义模型): user-added ids
   // merged into the picker next to the CLI's catalog.
@@ -192,7 +200,9 @@ export function useEngineModels(
   // Engines whose catalog probe is still in flight: the picker shows whatever
   // it already knows (usually just the configured model) until it lands, so
   // the panel needs to say "still loading" instead of looking truncated.
-  const [pendingByWs, setPendingByWs] = useState<Record<string, Record<string, true>>>({});
+  const [pendingByBucket, setPendingByBucket] = useState<Record<string, Record<string, true>>>({});
+  const catalogRequests = useRef(new Map<string, number>());
+  const catalogSequence = useRef(0);
   // Probes already dispatched, keyed by workspace — see the probe effect.
   const probedByWs = useRef<Record<string, Set<string>>>({});
   const [channelModels, setChannelModels] = useState<Record<string, ChannelProbe>>({});
@@ -201,12 +211,18 @@ export function useEngineModels(
   const channelRequests = useRef(new Map<string, Promise<void>>());
   const configRead = useRef(0);
   const settingsRead = useRef(0);
+  const refreshRead = useRef(0);
+  const currentConfig = useRef<CliConfig | null>(null);
 
   const readConfig = useCallback(async () => {
     const request = ++configRead.current;
+    // Invalidate immediately: an old channel reply must not land while the
+    // next config read is still in flight.
+    channelRequests.current.clear();
+    currentConfig.current = null;
     const config = await ipc.getCliConfig().catch(() => null);
     if (!config || request !== configRead.current) return null;
-    channelRequests.current.clear();
+    currentConfig.current = config;
     setCliConfig(config);
     return config;
   }, []);
@@ -226,7 +242,13 @@ export function useEngineModels(
     return () => {
       configRead.current++;
       settingsRead.current++;
+      refreshRead.current++;
+      currentConfig.current = null;
       channelRequests.current.clear();
+      catalogRequests.current.clear();
+      // StrictMode replays setup after cleanup; its new probes must own fresh
+      // tokens rather than inheriting the invalidated mount's probe records.
+      probedByWs.current = {};
       window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, reload);
     };
   }, [readConfig]);
@@ -241,7 +263,7 @@ export function useEngineModels(
       : context === "local"
         ? localCatalogs
         : EMPTY_CATALOGS;
-  const pending = pendingByWs[wsKey] ?? EMPTY_PENDING;
+  const pending = pendingByBucket[bucketKey(wsKey, context)] ?? EMPTY_PENDING;
   // File one probe answer. A `remote` flag means the answer came from a distro
   // CLI: that workspace is a remote context and keeps its own bucket — which is
   // exactly what stops a distro list from leaking into the shared local one.
@@ -251,15 +273,11 @@ export function useEngineModels(
   const applyCatalog = useCallback(
     (engineId: string, ws: string, list: EngineCatalog) => {
       if (list.remote === true && ws !== "") {
-        setContextByWs((prev) => (prev[ws] === "remote" ? prev : { ...prev, [ws]: "remote" }));
         setRemoteCatalogsByWs((prev) => ({
           ...prev,
           [ws]: { ...(prev[ws] ?? {}), [engineId]: list },
         }));
         return;
-      }
-      if (ws !== "") {
-        setContextByWs((prev) => (prev[ws] === "local" ? prev : { ...prev, [ws]: "local" }));
       }
       setLocalCatalogs((prev) => ({
         ...prev,
@@ -268,20 +286,20 @@ export function useEngineModels(
     },
     [],
   );
-  // Live pending flags, keyed by workspace: the picker shows what it already
+  // Live pending flags use the same context buckets as catalog requests: the picker shows what it already
   // knows (usually just the configured model) until a probe lands, so the panel
   // says "still loading" instead of looking truncated. Both directions go
   // through here so a probe's start and settle can never disagree (a set flag
   // replaced rather than merged would outlive its probe).
   const markPending = useCallback(
-    (ws: string, engineId: string, running: boolean) =>
-      setPendingByWs((prev) => {
-        const bucket = prev[ws] ?? {};
+    (key: string, engineId: string, running: boolean) =>
+      setPendingByBucket((prev) => {
+        const bucket = prev[key] ?? {};
         if (running === (engineId in bucket)) return prev;
         const next = { ...bucket };
         if (running) next[engineId] = true;
         else delete next[engineId];
-        return { ...prev, [ws]: next };
+        return { ...prev, [key]: next };
       }),
     [],
   );
@@ -289,15 +307,44 @@ export function useEngineModels(
   // empty and fall back to provider-config models below). The CLI menu's
   // per-engine model flyouts all read from this map.
   const probeCatalog = useCallback(
-    (engineId: string) => {
-      markPending(wsKey, engineId, true);
-      return ipc
-        .listEngineModels(engineId, workspacePath)
-        .then((list) => applyCatalog(engineId, wsKey, list))
+    (engineId: string, ws: string, forceRefresh?: boolean) => {
+      const initialBucket = bucketKey(ws, contextOf(ws));
+      const key = catalogRequestKey(initialBucket, engineId);
+      const request = ++catalogSequence.current;
+      catalogRequests.current.set(key, request);
+      markPending(initialBucket, engineId, true);
+      let resolvedBucket = initialBucket;
+      const catalogRequest = forceRefresh
+        ? ipc.listEngineModels(engineId, ws || undefined, true)
+        : ipc.listEngineModels(engineId, ws || undefined);
+      return catalogRequest
+        .then((list) => {
+          if (catalogRequests.current.get(key) !== request) return;
+          const resolvedContext = list.remote === true && ws !== "" ? "remote" : "local";
+          if (ws !== "") {
+            contextByWsRef.current[ws] = resolvedContext;
+            setContextByWs((prev) => prev[ws] === resolvedContext ? prev : { ...prev, [ws]: resolvedContext });
+          }
+          resolvedBucket = bucketKey(ws, resolvedContext);
+          const resolvedKey = catalogRequestKey(resolvedBucket, engineId);
+          // First answers identify the workspace. They may join a local
+          // bucket that a newer request from another workspace already owns.
+          if ((catalogRequests.current.get(resolvedKey) ?? 0) > request) return;
+          catalogRequests.current.set(resolvedKey, request);
+          applyCatalog(engineId, ws, list);
+        })
         .catch(() => {})
-        .finally(() => markPending(wsKey, engineId, false));
+        .finally(() => {
+          for (const bucket of new Set([initialBucket, resolvedBucket])) {
+            if (catalogRequests.current.get(catalogRequestKey(bucket, engineId)) === request) {
+              markPending(bucket, engineId, false);
+            }
+          }
+          // Keep the token after settling so older replies remain stale even
+          // after the latest request has completed (or failed).
+        });
     },
-    [wsKey, workspacePath, applyCatalog, markPending],
+    [contextOf, applyCatalog, markPending],
   );
   useEffect(() => {
     // One probe per engine (per workspace, per availability state). A probe
@@ -323,11 +370,12 @@ export function useEngineModels(
       )
       .forEach((engine) => {
         probed.add(probeKey(engine));
-        probeCatalog(engine.id);
+        void probeCatalog(engine.id, wsKey);
       });
   }, [engines, catalogs, wsKey, probeCatalog]);
 
   const probeChannel = useCallback(async (config: CliConfig, engineId: EngineId) => {
+    if (config !== currentConfig.current) return;
     if (context !== "local" || !engines.some((engine) => engine.id === engineId && engine.enabled)) return;
     const section = config[engineId];
     const id = channelId(providers[engineId] || defaultProviders[engineId] || section?.current);
@@ -460,7 +508,11 @@ export function useEngineModels(
   // share one catalog, so refreshing any of them covers the rest, while each
   // remote (distro) workspace keeps its own and would otherwise stay stale.
   const refresh = useCallback(async (engineId = activeEngine) => {
+    const request = ++refreshRead.current;
     const freshCliConfig = await readConfig();
+    // An older config read must not resume and dispatch new probes after a
+    // later refresh (or unmount) has superseded the entire operation.
+    if (request !== refreshRead.current) return;
     // Local context first — probed with the active workspace when that one is
     // local, so the spinner lands in the bucket the picker reads — then every
     // cached remote context, each of which owns its own catalog.
@@ -476,22 +528,12 @@ export function useEngineModels(
       // effect: the request spawns the CLI, and disabled engines are hidden
       // from everything the flyout shows.
       for (const engine of engines.filter((e) => e.enabled)) {
-        markPending(ws, engine.id, true);
-        probes.push(
-          ipc
-            .listEngineModels(engine.id, ws || undefined, true)
-            .then((list) => applyCatalog(engine.id, ws, list))
-            .catch(() => {
-              // A failed probe keeps the stale catalog rather than blanking the
-              // flyout.
-            })
-            .finally(() => markPending(ws, engine.id, false)),
-        );
+        probes.push(probeCatalog(engine.id, ws, true));
       }
     }
     if (freshCliConfig && engineId) probes.push(probeChannel(freshCliConfig, engineId as EngineId));
     await Promise.all(probes);
-  }, [engines, wsKey, context, applyCatalog, markPending, contextByWs, probeChannel, readConfig, activeEngine]);
+  }, [engines, wsKey, context, contextByWs, probeCatalog, probeChannel, readConfig, activeEngine]);
 
   return {
     catalogs,
