@@ -31,6 +31,7 @@ import {
   applyPendingStream,
   bufferStreamPart,
   drainPending,
+  drainPendingRun,
   staleRunKey,
   migratePendingStream,
   moveSessionFlag,
@@ -1308,7 +1309,7 @@ export function settleOrphanedRuns(
     // deliver the terminal afterTurn — otherwise the lifecycle and capture
     // buffer leak and a plugin that saw onTurnStarted waits forever.
     const buffered = flushInternalFrameDelta(runId);
-    if (buffered && !runningKeys.has(key)) bufferStreamPart(key, "delta", buffered, null);
+    if (buffered) bufferStreamPart(key, "delta", buffered, null, null, runId);
     finishRunLifecycle(runId, "failed");
   }
   set((s) => {
@@ -1316,13 +1317,30 @@ export function settleOrphanedRuns(
     let retryingByKey = s.retryingByKey;
     let bySession = s.bySession;
     for (const [runId, key] of orphaned) {
-      if (runningKeys.has(key)) continue;
+      if (runningKeys.has(key)) {
+        const cur = bySession[key];
+        if (!cur) {
+          drainPendingRun(EMPTY_SESSION, key, runId);
+          continue;
+        }
+        const nextMessages = settleLiveRowsForRun(drainPendingRun(cur, key, runId), runId);
+        const nextSettled = rememberSettledRun(cur, runId);
+        if (nextMessages !== cur.messages || nextSettled !== cur.settledRunIds) {
+          if (bySession === s.bySession) bySession = { ...s.bySession };
+          bySession[key] = {
+            ...cur,
+            messages: nextMessages,
+            settledRunIds: nextSettled,
+          };
+        }
+        continue;
+      }
       retryingKeys.delete(key);
       const pending = drainPending(key);
       streamingByKey = setSessionFlag(streamingByKey, key, false);
       retryingByKey = setSessionFlag(retryingByKey, key, false);
       const cur = bySession[key];
-      if (cur?.streaming || cur?.retry) {
+      if (cur && (cur.streaming || cur.retry || pending || cur.messages.some((m) => m.live))) {
         if (bySession === s.bySession) bySession = { ...s.bySession };
         bySession[key] = {
           ...cur,
