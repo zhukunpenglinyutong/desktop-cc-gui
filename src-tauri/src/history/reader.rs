@@ -1077,14 +1077,62 @@ pub(super) fn codex_backup_files(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Codex 一次删除要处理的**全部名字**：两种格式 × (原件, 各自的 `.ccgui-backup`)。
+///
+/// 名字只从 `path` 推导，**不看当下存在与否**：原件换过格式时，预检时不存在的那
+/// 一份也可能是这条会话的残留。
+fn codex_delete_targets(path: &Path) -> Vec<PathBuf> {
+    let mut targets = codex_backup_files(path);
+    targets.extend(codex_rollout_copies(path).into_iter().rev());
+    targets
+}
+
+/// 本应用删除流程留下的“已认领待删除”文件：`.<原名>.deleting-<uuid>`。
+///
+/// 进程在认领（改名）之后、真正删除之前停下时会留下这种隐藏文件；内容仍可解压
+/// 出全文。扫描的残留判断与重试删除都要认得出它，否则行被清掉后重试报成功、
+/// 正文还藏在隐藏文件里（评审实测）。
+pub(super) fn codex_pending_delete_files(path: &Path) -> Vec<PathBuf> {
+    let Some(dir) = path.parent() else {
+        return Vec::new();
+    };
+    let names: Vec<String> = codex_delete_targets(path)
+        .iter()
+        .filter_map(|target| {
+            target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        })
+        .collect();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(original) = super::discovery::pending_delete_original_name(name) else {
+            continue;
+        };
+        if names.iter().any(|target| target == original) {
+            out.push(entry.path());
+        }
+    }
+    out.sort();
+    out
+}
+
 /// 索引里的 `file_path` 是**扫描那一刻**的文件名。Codex 会在明文与压缩之间切换
 /// （压缩功能开关、从旧副本还原），换过格式后登记的路径就指向不存在的文件；同一条
 /// rollout 名字下还可能是**别的**会话（同名不同 ID 的子代理或迁移残留）。
 ///
 /// 所以读之前按「确实属于这条会话的副本」重新解析：逐个核对文件头的
-/// `session_meta` id，只在匹配的副本里优先明文（`codex_rollout_copies` 的次序）。
-/// 一个都不匹配时明确报错——拿同名的别人的文件顶替，比报错糟得多（评审实测：
-/// 打开 A 读出了 B 的正文）。
+/// `session_meta` id，只在匹配的副本里优先**格式和身份都可用的明文**。一个都
+/// 不匹配时明确报错——拿同名别人的文件顶替，比报错糟得多（评审实测：打开 A 读出
+/// 了 B 的正文）。
 pub(crate) fn resolve_session_path(
     engine: &str,
     session_id: &str,
@@ -1099,6 +1147,11 @@ pub(crate) fn resolve_session_path(
     // （刚建的会话、写坏了尾部的文件）——直接返回它会抢在压缩副本前面把会话变成
     // 空页面。
     let mut empty: Option<PathBuf> = None;
+    // 不可用的同名明文（缺 cwd、压缩字节写在明文名下）不能挡住可用的压缩副本
+    // （评审实测）；它只作为没有其他可用副本时的兑底。
+    let mut usable_plain: Option<PathBuf> = None;
+    let mut owned_packed: Option<PathBuf> = None;
+    let mut owned_any: Option<PathBuf> = None;
     for copy in codex_rollout_copies(path) {
         let metadata = match std::fs::symlink_metadata(&copy) {
             Ok(metadata) => metadata,
@@ -1109,9 +1162,18 @@ pub(crate) fn resolve_session_path(
             }
         };
         match super::discovery::codex_rollout_owner(&copy) {
-            // 明文在前、压缩在后：第一个匹配的就是首选，不用再看后面（也省一次
-            // 有界读——这里是每次翻页都会走的一步）。
-            Ok(Some(owner)) if owner == session_id => return Ok(copy),
+            Ok(Some(owner)) if owner == session_id => {
+                let name = copy.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.ends_with(".jsonl.zst") {
+                    owned_packed.get_or_insert(copy);
+                } else if super::discovery::codex_plaintext_identity(&copy)
+                    .is_some_and(|(id, _)| id == session_id)
+                {
+                    usable_plain.get_or_insert(copy);
+                } else {
+                    owned_any.get_or_insert(copy);
+                }
+            }
             Ok(Some(_)) => foreign = true,
             Ok(None) if metadata.len() == 0 => {
                 empty.get_or_insert(copy);
@@ -1123,6 +1185,15 @@ pub(crate) fn resolve_session_path(
                 unreadable.get_or_insert_with(|| format!("{}: {error}", copy.display()));
             }
         }
+    }
+    if let Some(copy) = usable_plain {
+        return Ok(copy);
+    }
+    if let Some(copy) = owned_packed {
+        return Ok(copy);
+    }
+    if let Some(copy) = owned_any {
+        return Ok(copy);
     }
     if let Some(reason) = unreadable {
         return Err(SessionPathError::Unreadable(reason));
