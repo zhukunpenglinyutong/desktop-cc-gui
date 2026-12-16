@@ -606,6 +606,13 @@ fn decode_rpc_response(
     }
     let result = envelope.get("result").cloned().unwrap_or(Value::Null);
     if result.get("ok").and_then(Value::as_bool) == Some(true) {
+        if !(200..300).contains(&status) {
+            return Err(HostRpcError {
+                code: "bad-envelope".into(),
+                message: format!("{method} HTTP {status} 与成功响应不一致"),
+                details: Value::Null,
+            });
+        }
         return Ok(result.get("value").cloned().unwrap_or(Value::Null));
     }
     let error = result.get("error").cloned().unwrap_or(Value::Null);
@@ -1238,6 +1245,8 @@ fn compose_web_url(
     credentials.map(|credentials| format!("{origin}/?token={}", credentials.launch_token))
 }
 
+pub(crate) const HOST_CHANGED_EVENT: &str = "dsh-host://changed";
+
 // ==================== Commands ====================
 
 #[tauri::command]
@@ -1344,8 +1353,11 @@ mod tests {
         use axum::{http::StatusCode, routing::post, Router};
 
         let invalid = r#"{"type":"server-response","result":{"ok":true,"value":null}}"#;
+        let success = r#"{"type":"server-response","result":{"ok":true,"value":{"groups":[]}}}"#;
         let denied = r#"{"type":"server-response","result":{"ok":false,"error":{"message":"denied"}}}"#;
         for (legacy, status, body, expected) in [
+            (false, 403, success, "403"),
+            (true, 500, success, "500"),
             (false, 200, "bad json", "非 server-response"),
             (false, 200, invalid, "groups"),
             (true, 200, invalid, "groups"),

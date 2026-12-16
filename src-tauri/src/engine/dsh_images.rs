@@ -13,6 +13,7 @@
 
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::dsh_host::HostRpcError;
 
@@ -97,24 +98,29 @@ pub(crate) fn build_prompt_content(text: &str, images: &[DshPromptImage]) -> Vec
     content
 }
 
-/// The session's effective route for admission: the picker's `provider/model`
-/// selector when one was dispatched this turn, else the host's current model
-/// (catalog `default`). `None` means no route is knowable.
-pub(crate) async fn current_selection(
+pub(super) fn confirmed_route(value: &Value) -> Result<(String, String), String> {
+    let field = |key: &str| {
+        value[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+            .map(str::to_owned).ok_or_else(|| "DSH 未确认会话模型，已停止发送图片".to_string())
+    };
+    Ok((field("provider")?, field("model")?))
+}
+
+/// 只有会话投影明确给出 next: null 才能采用宿主默认值。缺失投影表示未知。
+pub(super) async fn current_selection(
     origin: &str,
-    requested_model: Option<&str>,
-) -> Option<(String, String)> {
-    if let Some((provider, model)) = requested_model
-        .and_then(|model| model.split_once('/'))
-        .map(|(provider, model)| (provider.trim(), model.trim()))
-    {
-        if !provider.is_empty() && !model.is_empty() {
-            return Some((provider.to_string(), model.to_string()));
+    next: Option<&Value>,
+) -> Result<(String, String), String> {
+    match next {
+        Some(Value::Null) => {
+            let catalog = crate::dsh_host::model_catalog(origin).await?;
+            let (provider, model) = super::models::dsh_default(&catalog)
+                .ok_or("DSH 未报告默认模型，请先选定模型再发送图片")?;
+            Ok((provider.to_owned(), model.to_owned()))
         }
+        Some(route) => confirmed_route(route),
+        None => Err("DSH 未返回会话模型投影，请先选定模型再发送图片".into()),
     }
-    let catalog = crate::dsh_host::model_catalog(origin).await.ok()?;
-    let (provider, model) = super::models::dsh_default(&catalog)?;
-    Some((provider.to_string(), model.to_string()))
 }
 
 #[derive(Debug, PartialEq)]
@@ -138,14 +144,21 @@ pub(crate) async fn ensure_image_admission(
     origin: &str,
     provider: &str,
     model: &str,
+    killed: &AtomicBool,
 ) -> Result<(), String> {
     let mut retried_conflict = false;
     loop {
+        if killed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let describe = crate::dsh_host::host_call(origin, "settings/describe", json!({}))
             .await
             .map_err(|error| {
                 format!("无法读取 DSH 设置为 {provider}/{model} 声明图片输入：{error}")
             })?;
+        if killed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let configurable =
             crate::dsh_host::host_call(origin, "llm/listConfigurableProviders", json!({}))
                 .await
@@ -157,6 +170,9 @@ pub(crate) async fn ensure_image_admission(
                 ops,
                 expected_revision,
             } => {
+                if killed.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 let result = crate::dsh_host::host_call_rpc(
                     origin,
                     "settings/mutate",

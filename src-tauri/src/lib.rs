@@ -260,8 +260,14 @@ pub fn run() {
                         return;
                     }
                     let state = handle.state::<AppState>();
-                    if let Err(error) = dsh_host::ensure_host(&state.dsh_host, &settings).await {
-                        eprintln!("[dsh] autostart failed: {error}");
+                    match dsh_host::ensure_host(&state.dsh_host, &settings).await {
+                        Ok(()) => {
+                            engine::models::invalidate_local_catalog("dsh");
+                            let _ = handle.emit(dsh_host::HOST_CHANGED_EVENT, true);
+                        }
+                        Err(error) => {
+                            eprintln!("[dsh] autostart failed: {error}");
+                        }
                     }
                 });
             }

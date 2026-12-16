@@ -1313,6 +1313,15 @@ let settingsPromise: Promise<AppSettings> | null = null;
 void listen("settings://changed", () => {
   settingsPromise = null;
 });
+// Cold-start DSH autostart finishes asynchronously after the window mounts;
+// bridge the backend event onto the DOM event that useEngineModels listens to.
+void listen<boolean>("dsh-host://changed", (event) => {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("ccgui:dsh-host-changed", { detail: Boolean(event.payload) }),
+    );
+  }
+});
 
 function fetchAppSettings(): Promise<AppSettings> {
   return (settingsPromise ??= invoke<AppSettings>("get_app_settings").catch((e) => {

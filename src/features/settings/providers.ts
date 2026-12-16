@@ -226,6 +226,8 @@ export function providerEntries(
   });
 }
 
+export const DSH_HOST_CHANGED_EVENT = "ccgui:dsh-host-changed";
+
 /**
  * Window event fired after any CLI config mutation so the chat tree
  * (ChatConversation's model picker) refetches — it caches getCliConfig on
