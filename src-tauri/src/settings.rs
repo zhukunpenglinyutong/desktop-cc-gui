@@ -667,7 +667,6 @@ fn write_export_staged(
         options.mode(0o600);
     }
     let mut file = options.open(tmp).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    file.write_all(content.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     if let Some(source) = existing {
         // Do this after writing: writes can clear special mode bits. On macOS
         // fcopyfile copies the ACL and its effective mode; chmod afterward
@@ -681,6 +680,7 @@ fn write_export_staged(
         #[cfg(not(windows))]
         crate::history::edit::secure_private_file(&file)?;
     }
+    file.write_all(content.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     file.sync_all().map_err(|e| format!("flush {}: {e}", tmp.display()))
 }
 
@@ -774,9 +774,11 @@ fn create_export_recovery_record(target: &std::path::Path, staged: &std::path::P
         staged: &'a std::path::Path,
         original: std::path::PathBuf,
     }
-    let mut name = target.file_name().ok_or("Missing export filename")?.to_os_string();
-    name.push(".ccgui-export-recovery.json");
-    let record = target.with_file_name(name);
+    use sha2::{Digest, Sha256};
+    let target_name = target.file_name().ok_or("Missing export filename")?;
+    let digest = Sha256::digest(target_name.to_string_lossy().as_bytes());
+    let suffix = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let record = target.with_file_name(format!(".ccgui-export-recovery-{suffix}.json"));
     let bytes = serde_json::to_vec_pretty(&RecoveryRecord {
         version: 1, target, staged,
         original: crate::history::edit::export_displaced_path(staged),
@@ -1371,6 +1373,7 @@ pub(crate) fn announce_settings(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest as _;
 
     fn write_scratch() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ccgui-atomic-{}", uuid::Uuid::new_v4()));
@@ -1384,7 +1387,7 @@ mod tests {
         let target = dir.join("report.md");
         let staged = dir.join(".ccgui-write-random.tmp");
         let record = create_export_recovery_record(&target, &staged).unwrap();
-        assert_eq!(record, dir.join("report.md.ccgui-export-recovery.json"));
+        assert_eq!(record, dir.join(format!(".ccgui-export-recovery-{}.json", sha2::Sha256::digest(b"report.md").iter().map(|byte| format!("{byte:02x}")).collect::<String>())));
         let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
         assert_eq!(metadata["target"], target.to_string_lossy().as_ref());
         assert_eq!(metadata["staged"], staged.to_string_lossy().as_ref());
@@ -1395,13 +1398,38 @@ mod tests {
     }
 
     #[test]
+    fn export_overwrite_supports_near_limit_target_names() {
+        let dir = write_scratch();
+        let name = format!("{}.md", "a".repeat(251));
+        assert_eq!(name.len(), 254);
+        let target = dir.join(&name);
+        let staged = dir.join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
+        let record = create_export_recovery_record(&target, &staged).unwrap();
+        for path in [&staged, &record, &crate::history::edit::export_displaced_path(&staged)] {
+            assert!(path.file_name().unwrap().to_string_lossy().len() <= 100, "{}", path.display());
+        }
+        std::fs::remove_file(&record).unwrap();
+
+        // Keep the live path comfortably below Win32 MAX_PATH. The long
+        // component above is validated without creating it on disk.
+        let live_name = "near-limit.md";
+        let target = dir.join(live_name);
+        let staged = dir.join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&target, "old").unwrap();
+        let selected = std::fs::metadata(&target).unwrap();
+        atomic_export_checked(&target, "new", Some(&selected), || Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn export_rollback_failure_keeps_preflushed_record_and_exact_original() {
         // Exercise the macOS/Linux post-exchange branch on every test host,
         // including metadata validation errors as well as a mismatching file.
         for (validation_error, original_at_stage) in [(false, false), (false, true), (true, false), (true, true)] {
             let dir = write_scratch();
             let target = dir.join("报告.md");
-            let record = dir.join("报告.md.ccgui-export-recovery.json");
+            let record = dir.join(format!(".ccgui-export-recovery-{}.json", sha2::Sha256::digest("报告.md".as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>()));
             let original = b"previous export\0\xff";
             std::fs::write(&target, original).unwrap();
             let selected = std::fs::metadata(&target).unwrap();

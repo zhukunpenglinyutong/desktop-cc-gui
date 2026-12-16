@@ -304,6 +304,7 @@ pub fn discard_markdown_export(exports: tauri::State<'_, MarkdownExports>, token
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest as _;
     use tauri::Manager;
 
     #[test]
@@ -334,7 +335,9 @@ mod tests {
     fn unresolved_recovery_blocks_replacement_even_when_the_write_token_is_consumed() {
         let scratch = crate::plugins::test_support::Scratch::new();
         let target = scratch.path("report.md");
-        let record = scratch.path("report.md.ccgui-export-recovery.json");
+        let digest = sha2::Sha256::digest(b"report.md");
+        let suffix = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let record = scratch.path(&format!(".ccgui-export-recovery-{suffix}.json"));
         let original = b"original export\0\xff";
         let recovery = b"previous unresolved recovery metadata";
         fs::write(&target, original).unwrap();

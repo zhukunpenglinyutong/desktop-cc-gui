@@ -56,7 +56,8 @@ export function recordPrompt(text: string, pastedTexts?: PastedTextAttachments):
   if (pastedTexts) {
     const retained = Object.fromEntries(Object.entries(pastedTexts).filter(([mention]) => entry.includes(mention)));
     if (Object.keys(retained).length) pasteRecovery.set(entry, structuredClone(retained));
-  }
+    else pasteRecovery.delete(entry);
+  } else pasteRecovery.delete(entry);
   while (items.length > MAX_ITEMS) items.shift();
   const counts = getPromptCounts();
   counts[entry] = (counts[entry] ?? 0) + 1;
@@ -86,6 +87,7 @@ export function deletePrompt(text: string): void {
 export function clearPromptHistory(): void {
   cachedItems = [];
   cachedCounts = {};
+  pasteRecovery.clear();
   writeStored(ITEMS_KEY, "[]");
   writeStored(COUNTS_KEY, "{}");
   window.dispatchEvent(new CustomEvent(CHANGED_EVENT));
