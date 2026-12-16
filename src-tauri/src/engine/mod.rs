@@ -550,14 +550,6 @@ fn ensure_plan_approval(
     }
     Ok(())
 }
-
-/// Engines that run the host's compact entry as a driver-level command instead
-/// of a chat message: omp has a native `compact` rpc, and the codex app-server
-/// has `thread/compact/start`. Every other engine still receives `/compact` as
-/// a prompt and decides for itself what that means.
-fn honors_native_compact(engine: &str) -> bool {
-    matches!(engine, "omp" | "codex")
-}
 /// Resolve the per-engine switch from the already-read settings snapshot.
 /// WSL argv is not path-mapped: refuse before build_command can inspect a
 /// remote workspace on the host or attach a host-only extension path.
@@ -583,6 +575,14 @@ fn workspace_extensions_for_launch(
         return Err(format!("引擎 {engine} 的工作区 .pi 扩展开关当前只支持本机，不支持远程工作区(WSL)：请关闭工作区 .pi 扩展开关后重试"));
     }
     Ok(enabled)
+}
+
+/// Engines that run the host's compact entry as a driver-level command instead
+/// of a chat message: omp has a native `compact` rpc, and the codex app-server
+/// has `thread/compact/start`. Every other engine still receives `/compact` as
+/// a prompt and decides for itself what that means.
+fn honors_native_compact(engine: &str) -> bool {
+    matches!(engine, "omp" | "codex")
 }
 
 /// Resolved launch parameters for one send: request, binary, built command.
