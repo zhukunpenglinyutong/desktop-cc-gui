@@ -1662,20 +1662,29 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     None
 }
 
-/// 一个 codex rollout 文件**属于哪条会话**：读文件头的 `session_meta.payload.id`。
+/// 一份 rollout 的文件头结论：属于哪条会话，以及文件头之外还有没有正文。
+pub(super) struct CodexRolloutHead {
+    pub owner: Option<String>,
+    pub has_body: bool,
+}
+
+/// 读一份 rollout 的文件头，同时给出“归属”与“有没有正文”。
 ///
-/// 与 `identify_head` 分开是刻意的：那个函数回答的是"要不要在侧栏列出来"，
-/// 于是会把子代理 rollout（`source.subagent`）判成 `None`、读失败也返回 `None`。
-/// 拿它做删除/打开的归属判断，等于把"别人的文件"和"读不出来的文件"都当成
-/// "自己的"——删错会话、读出别人的正文都是这么来的（评审实测）。
+/// 两件事必须分开判断：只写了一行完整 `session_meta` 的明文能认出 id / cwd，却一条
+/// 消息也读不出来（评审实测）。把它当成这条会话的当前正文，打开会变成 0 条、建索引
+/// 0 条；删除时它还会排在真有正文的副本之后，把那份正文一起带走。
 ///
-/// 返回值的三种状态都要保留：`Ok(Some(id))`、`Ok(None)`（文件里没有 session_meta）、
-/// `Err`（打不开/读不动）。调用方据此区分"别人的"与"无法确认"。
-pub(super) fn codex_rollout_owner(path: &Path) -> std::io::Result<Option<String>> {
+/// “有正文”的判定刻意只看文件头（与 `codex_rollout_owner` 共用同一份读取预算）：
+/// `session_meta` 之后出现任何不是 `session_meta` / `turn_context` 的行就算有。
+/// ponytail: 文件头之后只有 token_count 这类事件行时仍算“有”，那点误差比每次打开
+/// 都把整份 rollout 读一遍便宜；真要精确到消息级就改调 `scan_summary_file`。
+pub(super) fn codex_rollout_head(path: &Path) -> std::io::Result<CodexRolloutHead> {
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
     /// 文件头最多读这么多压缩字节；解出来另有上限（见 `zstd_prefix`）。
     const MAX_COMPRESSED_HEAD: u64 = 4 * 1024 * 1024;
     const MAX_HEAD: usize = 2 * 1024 * 1024;
+    /// Codex 的 session_meta 是第一行；留 8 行余量给未来的前置元数据。
+    const OWNER_HEAD_LINES: usize = 8;
     use std::io::Read as _;
 
     let mut input = Vec::new();
@@ -1689,27 +1698,58 @@ pub(super) fn codex_rollout_owner(path: &Path) -> std::io::Result<Option<String>
     } else {
         input
     };
-    // Codex 的 session_meta 是第一行；留 8 行余量给未来的前置元数据。
-    for line in head.split(|&byte| byte == b'\n').take(8) {
+    let mut owner = None;
+    let mut after_meta = false;
+    let mut has_body = false;
+    for (index, line) in head.split(|&byte| byte == b'\n').enumerate() {
         let Ok(text) = std::str::from_utf8(line) else {
             continue;
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
             continue;
         };
-        if value.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
+        let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "session_meta" {
+            // 身份只看 payload.id：`source.subagent` 是侧栏过滤，与归属无关。
+            if owner.is_none() && index < OWNER_HEAD_LINES {
+                owner = value
+                    .get("payload")
+                    .and_then(|payload| payload.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+            }
+            after_meta = true;
             continue;
         }
-        // 身份只看 payload.id：`source.subagent` 是侧栏过滤，与归属无关。
-        return Ok(value
-            .get("payload")
-            .and_then(|payload| payload.get("id"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string));
+        if after_meta && kind != "turn_context" {
+            has_body = true;
+            break;
+        }
     }
-    Ok(None)
+    Ok(CodexRolloutHead { owner, has_body })
+}
+
+/// 一份 rollout 有没有可读正文（只看文件头，判据见 `CodexRolloutHead`）。
+///
+/// 读不出来一律算没有：调用方此时要么已经核对过归属（读得出），要么本来就在挑
+/// “哪份副本能展示”。
+pub(super) fn codex_rollout_has_body(path: &Path) -> bool {
+    codex_rollout_head(path).is_ok_and(|head| head.has_body)
+}
+
+/// 一个 codex rollout 文件**属于哪条会话**：读文件头的 `session_meta.payload.id`。
+///
+/// 与 `identify_head` 分开是刻意的：那个函数回答的是"要不要在侧栏列出来"，
+/// 于是会把子代理 rollout（`source.subagent`）判成 `None`、读失败也返回 `None`。
+/// 拿它做删除/打开的归属判断，等于把"别人的文件"和"读不出来的文件"都当成
+/// "自己的"——删错会话、读出别人的正文都是这么来的（评审实测）。
+///
+/// 返回值的三种状态都要保留：`Ok(Some(id))`、`Ok(None)`（文件里没有 session_meta）、
+/// `Err`（打不开/读不动）。调用方据此区分"别人的"与"无法确认"。
+pub(super) fn codex_rollout_owner(path: &Path) -> std::io::Result<Option<String>> {
+    Ok(codex_rollout_head(path)?.owner)
 }
 
 /// 一个 codex rollout **明文**副本是否格式与身份都可用：字节确实是明文（不是
@@ -1724,11 +1764,24 @@ pub(super) fn codex_plaintext_identity(path: &Path) -> Option<(String, String)> 
 }
 
 /// `.原名.deleting-<uuid>` → 原名（不是本应用删除流程留下的形状时返回 None）。
+///
+/// 要一层层剥：重试删除时**又**停在改名之后，会留下
+/// `..原名.deleting-<u1>.deleting-<u2>`（评审实测）。只剥一层的解析认不出它，本目录
+/// 与全局查找都返回 0 份，重试报成功却还能从隐藏文件解出全文。
 pub(super) fn pending_delete_original_name(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix('.')?;
-    let (original, suffix) = rest.rsplit_once(".deleting-")?;
-    uuid::Uuid::parse_str(suffix).ok()?;
-    Some(original)
+    let mut current = name;
+    let mut stripped = false;
+    while let Some(rest) = current.strip_prefix('.') {
+        let Some((inner, suffix)) = rest.rsplit_once(".deleting-") else {
+            break;
+        };
+        if uuid::Uuid::parse_str(suffix).is_err() {
+            break;
+        }
+        current = inner;
+        stripped = true;
+    }
+    stripped.then_some(current)
 }
 
 /// 解出压缩转录本**能解出来的前缀**。
@@ -1768,45 +1821,175 @@ fn zstd_prefix(input: &[u8], max_bytes: usize) -> Vec<u8> {
 /// 枚举 codex 会话目录里本应用删除流程留下的待处理文件对应的**原 rollout 路径**
 /// （`.rollout-….jsonl[.zst][.ccgui-backup].deleting-<uuid>`）。数据库行已被旧
 /// 版本重扫清掉时，重试删除靠它找回残留；调用方仍按归属核对，不会动别人的文件。
-pub(super) fn codex_pending_rollout_paths() -> Vec<PathBuf> {
-    let mut homes = vec![crate::engine::codex_home()];
-    homes.extend(legacy_provider_homes("codex-provider-homes"));
+///
+/// 枚举失败返回 `Err`：目录列不了就不知道这里还有没有残留，不能当成“没有”。
+pub(super) fn codex_pending_rollout_paths() -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for home in homes {
-        for root in [home.join("sessions"), home.join("archived_sessions")] {
-            let mut stack = vec![root];
-            while let Some(dir) = stack.pop() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        stack.push(path);
-                        continue;
-                    }
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    let Some(original) = pending_delete_original_name(name) else {
-                        continue;
-                    };
-                    let base = original.strip_suffix(".ccgui-backup").unwrap_or(original);
-                    if !base.starts_with("rollout-")
-                        || !(base.ends_with(".jsonl") || base.ends_with(".jsonl.zst"))
-                    {
-                        continue;
-                    }
-                    let original_path = path.with_file_name(base);
-                    if seen.insert(original_path.clone()) {
-                        out.push(original_path);
-                    }
+    walk_codex_rollout_files(&mut |path| {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(());
+        };
+        let Some(original) = pending_delete_original_name(name) else {
+            return Ok(());
+        };
+        let base = original.strip_suffix(".ccgui-backup").unwrap_or(original);
+        // 图像原始字节附属文件 `.ccgui-originals-<id>`：原 rollout 名在它前面。
+        let base = match base.split_once(".ccgui-originals-") {
+            Some((head, _)) => head,
+            None => base,
+        };
+        if !base.starts_with("rollout-")
+            || !(base.ends_with(".jsonl") || base.ends_with(".jsonl.zst"))
+        {
+            return Ok(());
+        }
+        let original_path = path.with_file_name(base);
+        if seen.insert(original_path.clone()) {
+            out.push(original_path);
+        }
+        Ok(())
+    })?;
+    out.sort();
+    Ok(out)
+}
+
+/// 登记路径下的副本全都不在了时，按**文件名**在其它 rollout 目录里找回这条会话。
+///
+/// Codex 会在 `sessions` 与 `archived_sessions` 之间移动文件（评审实测：扫描后把 A
+/// 移走、不重扫就删除，删除报成功，下一次扫描 A 又出现）。名字只是候选：找到的每
+/// 一份都再核一次 `session_meta` 的 id，别人的文件不碰。
+pub(super) fn codex_relocated_rollout_paths(
+    path: &Path,
+    session_id: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(Vec::new());
+    };
+    // 按 stem 匹配两种名字：移动的同时也可能换了存储格式（压缩 ↔ 明文）。
+    let Some(stem) = name
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_suffix(".jsonl"))
+    else {
+        return Ok(Vec::new());
+    };
+    let names = [format!("{stem}.jsonl"), format!("{stem}.jsonl.zst")];
+    let dir = path.parent();
+    let mut out = Vec::new();
+    walk_codex_rollout_files(&mut |candidate| {
+        let Some(candidate_name) = candidate.file_name().and_then(|n| n.to_str()) else {
+            return Ok(());
+        };
+        if !names.iter().any(|name| name == candidate_name) {
+            return Ok(());
+        }
+        if candidate.parent() == dir {
+            return Ok(());
+        }
+        match codex_rollout_owner(candidate) {
+            Ok(Some(owner)) if owner == session_id => out.push(candidate.to_path_buf()),
+            Ok(_) => {}
+            // 同名但读不出归属：既不能当成这条会话去删，也不能当成“没有这份文件”，
+            // 否则会一边报删除成功、一边把可读正文留在盘上。
+            Err(error) => {
+                return Err(format!(
+                    "无法确认 {} 的会话归属：{error}",
+                    candidate.display()
+                ))
+            }
+        }
+        Ok(())
+    })?;
+    out.sort();
+    Ok(out)
+}
+
+/// Codex rollout 的根目录：活动 home 与每个 v0.9 托管 home 各自的 `sessions` /
+/// `archived_sessions`。
+fn codex_rollout_roots() -> Vec<PathBuf> {
+    let mut homes = vec![crate::engine::codex_home()];
+    homes.extend(legacy_provider_homes("codex-provider-homes"));
+    homes
+        .into_iter()
+        .flat_map(|home| {
+            [
+                home.join("sessions"),
+                home.join("archived_sessions"),
+            ]
+        })
+        .collect()
+}
+
+/// 列一个目录。
+///
+/// 只包一层是为了测试能注入 PermissionDenied：真实的“目录可走不可列”（Unix 上
+/// `0311`）只有 Unix 能造，注入让这条路径在所有平台上都有回归用例。
+pub(super) fn codex_read_dir(dir: &Path) -> std::io::Result<std::fs::ReadDir> {
+    #[cfg(test)]
+    if READ_DIR_FAILURES
+        .lock()
+        .as_ref()
+        .is_some_and(|set| set.contains(dir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "目录不可读（测试注入）",
+        ));
+    }
+    std::fs::read_dir(dir)
+}
+
+/// 测试专用：从现在起枚举这个目录失败，直到 `resume_read_dir`。
+///
+/// 不是“下一次”——删除流程会探好几次同一个目录，只失败一次验不出“留待删线索、
+/// 报错、不清行”这件事。
+#[cfg(test)]
+pub(super) fn fail_read_dir(dir: &Path) {
+    READ_DIR_FAILURES
+        .lock()
+        .get_or_insert_with(Default::default)
+        .insert(dir.to_path_buf());
+}
+
+#[cfg(test)]
+pub(super) fn resume_read_dir(dir: &Path) {
+    if let Some(set) = READ_DIR_FAILURES.lock().as_mut() {
+        set.remove(dir);
+    }
+}
+
+#[cfg(test)]
+static READ_DIR_FAILURES: parking_lot::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+    parking_lot::Mutex::new(None);
+
+/// 递归走通所有 rollout 目录，把每个普通文件交给 `visit`。
+///
+/// 枚举错误必须上报，不能当成“这里没有文件”：临时父目录只留 `0311`（禁止列目录、
+/// 保留按已知路径访问）时 `read_dir` 返回 PermissionDenied，忽略它就会一边报删除
+/// 成功、一边把可读正文留在盘上（评审实测）。只有 NotFound 算“已确认不存在”。
+fn walk_codex_rollout_files(
+    visit: &mut impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    for root in codex_rollout_roots() {
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let entries = match codex_read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("read {}: {error}", dir.display())),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|error| format!("read {}: {error}", dir.display()))?;
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    visit(&path)?;
                 }
             }
         }
     }
-    out
+    Ok(())
 }
 
 pub(super) fn codex_homes() -> Vec<PathBuf> {
@@ -2961,12 +3144,15 @@ mod tests {
             .join("12")
             .join("12");
         std::fs::create_dir_all(&dir).unwrap();
-        // 两份副本带同一条会话的身份（`session_meta.payload.id`）：让位的判据是
-        // "可用且 ID 一致"，不是同名——空文件/别人的文件都不构成本条会话的明文。
+        // 两份副本带同一条会话的身份（`session_meta.payload.id`）和正文：让位的
+        // 判据是“可用、ID 一致、有正文”，不是同名——空文件/只有文件头/别人的
+        // 文件都不构成本条会话的明文。
         let body = |id: &str| {
             format!(
-                "{}\n",
-                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/ws"}})
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/ws"}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message",
+                    "role":"user","content":[{"type":"input_text","text":"提问"}]}})
             )
         };
         std::fs::write(dir.join("rollout-2026-12-12T00-00-00-both.jsonl"), body("both")).unwrap();

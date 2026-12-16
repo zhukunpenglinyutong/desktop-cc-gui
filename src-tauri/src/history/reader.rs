@@ -1130,9 +1130,12 @@ pub(super) fn codex_pending_delete_files(path: &Path) -> Vec<PathBuf> {
 /// rollout 名字下还可能是**别的**会话（同名不同 ID 的子代理或迁移残留）。
 ///
 /// 所以读之前按「确实属于这条会话的副本」重新解析：逐个核对文件头的
-/// `session_meta` id，只在匹配的副本里优先**格式和身份都可用的明文**。一个都
-/// 不匹配时明确报错——拿同名别人的文件顶替，比报错糟得多（评审实测：打开 A 读出
+/// `session_meta` id，只在匹配的副本里优先**格式、身份、正文三者都可用的明文**。一个
+/// 都不匹配时明确报错——拿同名别人的文件顶替，比报错糟得多（评审实测：打开 A 读出
 /// 了 B 的正文）。
+///
+/// “有正文”是单独一条：只写了一行完整 `session_meta` 的明文能认出 id / cwd，却一条
+/// 消息也读不出来。优先它会用空页面顶掉真正有回答的压缩副本（评审实测）。
 pub(crate) fn resolve_session_path(
     engine: &str,
     session_id: &str,
@@ -1168,6 +1171,7 @@ pub(crate) fn resolve_session_path(
                     owned_packed.get_or_insert(copy);
                 } else if super::discovery::codex_plaintext_identity(&copy)
                     .is_some_and(|(id, _)| id == session_id)
+                    && super::discovery::codex_rollout_has_body(&copy)
                 {
                     usable_plain.get_or_insert(copy);
                 } else {

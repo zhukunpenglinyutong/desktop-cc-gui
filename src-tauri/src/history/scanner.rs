@@ -718,9 +718,11 @@ fn codex_copy_still_present(engine: &str, session_id: &str, path: &Path) -> bool
         // 认领改名后停在删除前（或删除失败还原冲突）留下的 `.…deleting-UUID`：
         // 内容仍能解压出全文，是这条会话尚未处理完的残留。留着行才能让重试删除
         // 找到它；清掉行会变成“重试报成功、正文还在隐藏文件里”（评审实测）。
-        || super::reader::codex_pending_delete_files(path)
-            .into_iter()
-            .any(|pending| ours(&pending))
+        // 列不了目录也一样：查不清就当还没清完，丢掉行就永远找不到那份文件了。
+        || match super::reader::codex_pending_delete_files(path) {
+            Ok(pending) => pending.into_iter().any(|file| ours(&file)),
+            Err(_) => true,
+        }
 }
 
 /// A detached volume answers NotFound too: Rust maps Windows
@@ -2256,6 +2258,74 @@ pub(super) mod tests {
 
         let page = crate::history::reader::load_session_page_blocking(
             &db, "codex", "packed", None, None, true,
+        )?;
+        let texts: Vec<&str> = page.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(page.messages.len(), 2, "messages: {texts:?}");
+        assert!(texts.contains(&"压缩里的回答"), "messages: {texts:?}");
+        assert_eq!(crate::history::search::index_pending(&db)?, 1);
+        let hits = crate::history::search::search(&db, "压缩里的回答", None, None)?;
+        assert!(!hits.hits.is_empty(), "the compressed copy must be searchable");
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 评审复现（第 5 轮 · 问题 1 · 打开与搜索）：压缩 A 有 2 条消息，同名明文只写了
+    /// 一行**完整**的 `session_meta`（id / cwd 都对，后面没有消息）。这份明文能确认
+    /// 归属，却没有正文；优先它会用空页面顶掉压缩副本（评审实测：打开 0 条、建索引
+    /// 0 条）。归属与“有正文”必须分开判。
+    #[test]
+    fn scan_and_open_prefer_a_compressed_rollout_over_a_header_only_plaintext()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-headeronly-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let stem = "rollout-2026-12-12T00-00-14-headeronly";
+        write_zstd_jsonl(
+            &rollout_dir.join(format!("{stem}.jsonl.zst")),
+            &[
+                &serde_json::json!({"type":"session_meta","payload":{"id":"packed","cwd":cwd}})
+                    .to_string(),
+                &serde_json::json!({"type":"response_item","payload":{"type":"message",
+                    "role":"user","content":[{"type":"input_text","text":"压缩里的提问"}]}})
+                    .to_string(),
+                &serde_json::json!({"type":"response_item","payload":{"type":"message",
+                    "role":"assistant","content":[{"type":"output_text","text":"压缩里的回答"}]}})
+                    .to_string(),
+            ],
+        );
+        std::fs::write(
+            rollout_dir.join(format!("{stem}.jsonl")),
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":"packed","cwd":cwd}})
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "packed"), 1);
+
+        let page = crate::history::reader::load_session_page_blocking(
+            &db, "codex", "packed", None, None, false,
         )?;
         let texts: Vec<&str> = page.messages.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(page.messages.len(), 2, "messages: {texts:?}");
