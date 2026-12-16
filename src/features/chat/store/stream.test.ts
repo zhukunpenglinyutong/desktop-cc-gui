@@ -124,7 +124,7 @@ describe("single tool events across flushes", () => {
       { text: "exec_command", patch: true, partialResult: true, toolCallId: "missing-call", result: { aggregatedOutput: "stray output" } },
     ], null);
 
-    expect(h.messages().map((message) => message.result)).toEqual([undefined, { aggregatedOutput: "B output" }]);
+    expect(h.messages().map((message) => message.result)).toEqual([undefined, { aggregatedOutput: "B output", partialResult: true }]);
   });
 
   it("settles live text only when a new call reaches its ordered position", () => {

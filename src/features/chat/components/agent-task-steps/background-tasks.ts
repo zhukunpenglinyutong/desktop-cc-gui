@@ -63,7 +63,7 @@ function resultIndicatesBackgroundRunning(result: unknown): boolean {
  * Derive background tasks (e.g. `run_in_background` shell commands, daemons)
  * across the loaded session, tracking lifecycle updates from TaskOutput / TaskStop.
  */
-export function deriveBackgroundTasks(messages: Message[], streaming: boolean): BackgroundTaskItem[] {
+export function deriveBackgroundTasks(messages: Message[], streaming: boolean, engine?: string): BackgroundTaskItem[] {
   const tasks: BackgroundTaskItem[] = [];
   const nativeByTaskId = new Map<string, BackgroundTaskItem>();
   const legacyByTaskId = new Map<string, BackgroundTaskItem>();
@@ -141,8 +141,14 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
     const isCurrentTurn = i >= turnStart;
 
     let state: BackgroundTaskState = "active";
+    const partialResult = message.result != null && typeof message.result === "object" &&
+      (message.result as Record<string, unknown>).partialResult === true;
     if (resultIndicatesFailure(message.result, command)) {
       state = "failed";
+    } else if (engine === "codex" && partialResult &&
+      [undefined, "active"].includes(agentState((message.result as Record<string, unknown>).status)) &&
+      !["exitCode", "exit_code"].some((key) => typeof (message.result as Record<string, unknown>)[key] === "number")) {
+      state = "stopped";
     } else if (message.result != null) {
       const result = typeof message.result === "object" ? message.result as Record<string, unknown> : {};
       const reported = agentState(result.status);
