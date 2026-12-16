@@ -671,6 +671,11 @@ fn write_export_staged(
     if let Some(source) = existing {
         crate::history::edit::preserve_source_permissions(source, &file)?;
     } else {
+        // Unix export stages must clear inherited ACLs before publication. On
+        // Windows, user-selected exports need the destination directory's
+        // inherited DACL; the private DACL helper is reserved for internal
+        // backups and is not suitable for a file hard-linked into that path.
+        #[cfg(not(windows))]
         crate::history::edit::secure_private_file(&file)?;
     }
     file.write_all(content.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
