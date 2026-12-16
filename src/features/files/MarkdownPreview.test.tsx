@@ -136,7 +136,8 @@ describe("MarkdownPreview image sources", () => {
     expect(link?.getAttribute("title")).toBe("D:/proj/plan.md");
   }, 60_000);
 
-  it("never lets dangerous image URLs reach the DOM", async () => {    container = document.createElement("div");
+  it("never lets dangerous image URLs reach the DOM", async () => {
+    container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
@@ -185,6 +186,100 @@ describe("MarkdownPreview image sources", () => {
       "D:/second/plan.md",
     );
   }, 60_000);
+
+  it("changes the image source policy even when the file and text stay identical", async () => {
+    const draft = "![nearby](./pic.png)";
+    const element = await mount(SOURCE_PATH, draft);
+    const src = () => element.querySelector("img")?.getAttribute("src");
+    expect(src()).toBe(fileUrl("D:/proj/pic.png"));
+    await act(async () => {
+      root?.render(<MarkdownPreview path={SOURCE_PATH} draft={draft} remote />);
+    });
+    expect(src()).toBeUndefined();
+    expect(element.textContent).toContain("nearby");
+    await act(async () => {
+      root?.render(<MarkdownPreview path={SOURCE_PATH} draft={draft} />);
+    });
+    expect(src()).toBe(fileUrl("D:/proj/pic.png"));
+  });
+
+  it("resolves picture and img candidates without splitting commas inside URLs", async () => {
+    const element = await mount(SOURCE_PATH, [
+      '<picture>',
+      '<source media="(min-width: 1px)" type="image/webp" srcset="./a.webp 1x, ../图%202.webp 2x">',
+      '<source srcset="./logo.png, https://example.invalid/p?a=1,2 2x">',
+      '<img alt="fallback" src="./pic.png" sizes="50vw" srcset="./a.png 400w, ./b.png 800w">',
+      '</picture>',
+    ].join(""));
+    const [first, second] = element.querySelectorAll("source");
+    expect(first.getAttribute("srcset")).toBe(
+      fileUrl("D:/proj/a.webp") + " 1x, " + fileUrl("D:/图 2.webp") + " 2x",
+    );
+    expect(first.getAttribute("media")).toBe("(min-width: 1px)");
+    expect(first.getAttribute("type")).toBe("image/webp");
+    expect(second.getAttribute("srcset")).toBe(
+      fileUrl("D:/proj/logo.png") + ", https://example.invalid/p?a=1,2 2x",
+    );
+    const img = element.querySelector("img")!;
+    expect(img.getAttribute("src")).toBe(fileUrl("D:/proj/pic.png"));
+    expect(img.getAttribute("sizes")).toBe("50vw");
+    expect(img.getAttribute("srcset")).toBe(
+      fileUrl("D:/proj/a.png") + " 400w, " + fileUrl("D:/proj/b.png") + " 800w",
+    );
+  });
+
+  it("drops unusable candidates so that a valid fallback can load", async () => {
+    const element = await mount(SOURCE_PATH, [
+      '<picture><source srcset="file:///tmp/a.png, data:image/png;base64,AAAA 2x">',
+      '<source srcset="asset://localhost/a.png, ./note.txt 2x, ./bad.png bogus">',
+      '<img src="./fallback.png" srcset="javascript:alert(1) 1x, blob:abc 2x"></picture>',
+    ].join(""));
+    expect(element.querySelector("[srcset]")).toBeNull();
+    expect(element.querySelector("img")?.getAttribute("src")).toBe(fileUrl("D:/proj/fallback.png"));
+  });
+
+  it("keeps only HTTPS candidates and fallback URLs in remote pictures", async () => {
+    const element = await mount(SOURCE_PATH, [
+      '<picture><source srcset="pic.png 1x, //cdn.example.invalid:8443/dark.png?v=2 2x">',
+      '<img src="https://example.invalid/fallback.png" srcset="/tmp/a.png 2x"></picture>',
+    ].join(""), true);
+    expect(element.querySelector("source")?.getAttribute("srcset")).toBe(
+      "https://cdn.example.invalid:8443/dark.png?v=2 2x",
+    );
+    const img = element.querySelector("img")!;
+    expect(img.getAttribute("src")).toBe("https://example.invalid/fallback.png");
+    expect(img.hasAttribute("srcset")).toBe(false);
+  });
+
+  it("keeps the img needed by a remote picture without loading its local fallback", async () => {
+    const element = await mount(SOURCE_PATH, [
+      '<picture><source srcset="https://example.invalid/logo.png">',
+      '<img alt="logo" src="./fallback.png"></picture>',
+      '<picture><source srcset="./alt.png"><img alt="local only" src="/local.png"></picture>',
+    ].join(""), true);
+    const [online, blocked] = element.querySelectorAll("picture");
+    expect(online.querySelector("source")?.getAttribute("srcset")).toBe("https://example.invalid/logo.png");
+    expect(online.querySelector("img")?.alt).toBe("logo");
+    expect(online.querySelector("[src]")).toBeNull();
+    expect(blocked.querySelector("[src], [srcset]")).toBeNull();
+    expect(blocked.textContent).toBe("local only");
+  });
+
+  it("preserves pasted UNC destinations, including references, without promoting a single slash", async () => {
+    const unc = "\\\\server\\share\\pic.png";
+    const element = await mount(SOURCE_PATH, [
+      '![paste](' + unc + ' "title")',
+      "![brackets](<" + unc + ">)",
+      "![escaped](\\\\" + unc + ")",
+      "![reference][logo]",
+      "[logo]: " + unc,
+      "![single](\\server\\share\\pic.png)",
+      "![forward](//server/share/pic.png)",
+      '<img alt="raw" src="' + unc + '">',
+    ].join("\n\n"));
+    const paths = [...element.querySelectorAll("img")].map((img) => assetPath(img.getAttribute("src")));
+    expect(paths).toEqual([unc, unc, unc, unc, "D:/proj/server/share/pic.png", unc, unc]);
+  });
 
   const remoteText = (body: string): FileContent => ({
     kind: "text",

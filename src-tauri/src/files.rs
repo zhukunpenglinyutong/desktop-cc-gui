@@ -431,6 +431,11 @@ pub(crate) fn read_scoped_image(
     // file contains). The type that gets served is re-derived from the resolved
     // target below.
     image_content_type(path)?;
+    // Only the preview knows the document directory. Resolving a relative
+    // path here would silently look in the app's working directory instead.
+    if !path.is_absolute() {
+        return None;
+    }
     let boundary = ImageBoundary::current(db);
     // A Windows share is decided lexically *before* the first probe: an
     // unauthorized share must not be looked at, and an authorized one is

@@ -1,4 +1,5 @@
 import { fileUrl } from "@/lib/platform";
+import type { Plugin } from "unified";
 
 /** A src the webview loads without help: remote, inline, blob, asset protocol. */
 const BROWSER_LOADABLE_SRC_RE = /^(?:https?:|data:|blob:|asset:)/i;
@@ -11,7 +12,7 @@ const EXPLICIT_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 /** Only these extensions are worth turning into a file URL — the same allow-list
  *  the backend serves (files::image_content_type), so a preview never asks for a
  *  type the reader will refuse. */
-const IMAGE_EXTENSION_RE = /\.(?:apng|avif|bmp|gif|ico|jpe?g|jpe|png|svg|webp)(?:[?#].*)?$/i;
+const IMAGE_EXTENSION_RE = /\.(?:apng|avif|bmp|gif|ico|jpe?g|jpe|png|svg|webp)$/i;
 
 /** Drive-letter, POSIX-root and UNC paths are files, not URL schemes. */
 const ABSOLUTE_PATH_RE = /^([a-zA-Z]:[\\/]|\/|\\\\)/;
@@ -86,6 +87,12 @@ export function resolveMarkdownImageSrc(src: string, sourceFilePath: string): st
   // a local path and must never be spelled as one.
   const web = schemeRelativeToHttps(src);
   if (web !== src) return web;
+  return localImageUrl(src, sourceFilePath) ?? src;
+}
+
+/** Only return URLs built by fileUrl. In particular, a srcset candidate must
+ * never fall through as an arbitrary scheme or an app-relative URL. */
+function localImageUrl(src: string, sourceFilePath: string): string | null {
   // Drop a real URL suffix from the raw src, *before* decoding: an unencoded
   // `?`/`#` is a query/fragment, while `%23` is a literal `#` in the file name
   // (`ch%231.png` is `ch#1.png`, and stripping after decoding cut it to `ch`).
@@ -96,26 +103,75 @@ export function resolveMarkdownImageSrc(src: string, sourceFilePath: string): st
   } catch {
     cleaned = raw;
   }
-  if (!IMAGE_EXTENSION_RE.test(cleaned)) return cleaned;
-  const pathOnly = cleaned;
+  if (!IMAGE_EXTENSION_RE.test(cleaned)) return null;
   // Absolute before scheme: `D:/x.png` is a drive path, not a `d:` URL.
-  if (ABSOLUTE_PATH_RE.test(pathOnly)) {
-    return fileUrl(normalizePathSegments(pathOnly));
+  if (ABSOLUTE_PATH_RE.test(cleaned)) {
+    return fileUrl(normalizePathSegments(cleaned));
   }
-  // `file:`, `javascript:`, `vbscript:` … are the sanitizer's call, not ours.
-  if (EXPLICIT_SCHEME_RE.test(cleaned)) return cleaned;
+  if (EXPLICIT_SCHEME_RE.test(cleaned) || !ABSOLUTE_PATH_RE.test(sourceFilePath)) return null;
   const sepIdx = Math.max(
     sourceFilePath.lastIndexOf("/"),
     sourceFilePath.lastIndexOf("\\"),
   );
-  if (sepIdx <= 0) return cleaned;
-  try {
-    return fileUrl(
-      normalizePathSegments(`${sourceFilePath.slice(0, sepIdx)}/${pathOnly}`),
-    );
-  } catch {
-    return cleaned;
+  return fileUrl(normalizePathSegments(sourceFilePath.slice(0, sepIdx + 1) + cleaned));
+}
+
+interface MarkdownNode {
+  type: string;
+  url?: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+  children?: MarkdownNode[];
+}
+
+/** CommonMark unescapes a pasted pair of leading backslashes to one. Restore
+ * the pair only when the Markdown destination actually had it. Leave code,
+ * raw HTML, single backslashes and already escaped shares alone. */
+export const preserveMarkdownSharePaths: Plugin = () => (tree, file) => {
+  const source = String(file);
+  if (!source.includes("\\\\")) return;
+  function visit(node: MarkdownNode) {
+    if (
+      (node.type === "image" || node.type === "definition") &&
+      node.url && /^\\[^\\/]+[\\/]/.test(node.url) && node.position
+    ) {
+      const { start, end } = node.position;
+      const raw = source.slice(start.offset, end.offset);
+      const marker = node.type === "image" ? "](" : "]:";
+      const startUrl = raw.indexOf(marker);
+      if (startUrl >= 0 && /^\s*<?\\\\[^\\/]/.test(raw.slice(startUrl + marker.length))) {
+        node.url = "\\" + node.url;
+      }
+    }
+    node.children?.forEach(visit);
   }
+  visit(tree);
+};
+
+/** srcset URLs end at whitespace, not at the first comma (queries and data
+ * URLs may contain commas). Accept only a width or density descriptor. The
+ * sanitizer checks src, but cannot check the URLs inside a srcset string. */
+function resolveSrcSet(value: string, localFile: string | null): string {
+  const candidates: string[] = [];
+  const url = /[^,\s]\S*/g;
+  let match;
+  while ((match = url.exec(value))) {
+    const token = match[0];
+    let length = token.length;
+    while (token[length - 1] === ",") length--;
+    const src = token.slice(0, length);
+    let descriptor = "";
+    if (src === token) {
+      const comma = value.indexOf(",", url.lastIndex);
+      const end = comma < 0 ? value.length : comma;
+      descriptor = value.slice(url.lastIndex, end).trim();
+      url.lastIndex = end;
+      if (descriptor && !/^(?:[1-9]\d*w|(?:\d+|\d*\.\d+)x)$/.test(descriptor)) continue;
+    }
+    const web = schemeRelativeToHttps(src);
+    const resolved = /^https:\/\//i.test(web) ? web : localFile && localImageUrl(src, localFile);
+    if (resolved) candidates.push(descriptor ? resolved + " " + descriptor : resolved);
+  }
+  return candidates.join(", ");
 }
 
 interface HastNode {
@@ -123,22 +179,50 @@ interface HastNode {
   tagName?: string;
   properties?: Record<string, unknown>;
   children?: HastNode[];
+  value?: string;
 }
 
-function resolveImages(node: HastNode, sourceFilePath: string) {
-  if (node.type === "element" && node.tagName === "img") {
-    const src = node.properties?.src;
-    if (typeof src === "string") {
-      node.properties = { ...node.properties, src: resolveMarkdownImageSrc(src, sourceFilePath) };
+function resolveImages(node: HastNode, localFile: string | null) {
+  let hasPictureSource = false;
+  for (const child of node.children ?? []) {
+    if (child.tagName !== "img" && child.tagName !== "source") {
+      resolveImages(child, localFile);
+      continue;
+    }
+    const props = child.properties ?? {};
+    if (typeof props.srcSet === "string") {
+      const candidates = resolveSrcSet(props.srcSet, localFile);
+      if (candidates) props.srcSet = candidates;
+      else delete props.srcSet;
+    }
+    if (child.tagName === "source") {
+      if (node.tagName === "picture" && props.srcSet) hasPictureSource = true;
+      continue;
+    }
+    const src = typeof props.src === "string" ? props.src : "";
+    if (localFile !== null) {
+      if (src) props.src = resolveMarkdownImageSrc(src, localFile);
+      continue;
+    }
+    const web = schemeRelativeToHttps(src);
+    if (/^https:\/\//i.test(web)) {
+      props.src = web;
+    } else {
+      delete props.src;
+      // A picture still needs its img for the browser to select a safe source.
+      if (!hasPictureSource && !props.srcSet) {
+        child.tagName = "span";
+        child.children = [{ type: "text", value: String(props.alt ?? "") }];
+        child.properties = {};
+      }
     }
   }
-  for (const child of node.children ?? []) resolveImages(child, sourceFilePath);
 }
 
 /** Options of {@link markdownImageRehypePlugin}. */
 export interface MarkdownImagePluginOptions {
-  /** Absolute path of the Markdown file the images sit next to. */
-  sourceFilePath?: string;
+  /** Absolute path of a local document, or null for a remote body. */
+  sourceFilePath?: string | null;
 }
 
 /**
@@ -155,7 +239,7 @@ export interface MarkdownImagePluginOptions {
  * process rendered `./pic.png` against the first document's directory.
  */
 export function markdownImageRehypePlugin(options?: MarkdownImagePluginOptions) {
-  const sourceFilePath = options?.sourceFilePath ?? "";
+  const sourceFilePath = options?.sourceFilePath ?? null;
   return (tree: HastNode) => {
     resolveImages(tree, sourceFilePath);
   };

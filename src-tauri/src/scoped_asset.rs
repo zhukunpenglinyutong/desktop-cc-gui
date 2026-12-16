@@ -312,6 +312,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn relative_image_requests_never_probe_the_process_working_directory() {
+        let _home = TestHome::new();
+        let scratch = Scratch::new("ccgui-asset-relative");
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let before = files::request_path_probes();
+        for path in ["skills/demo/pic.png", "./pic.png", "../pic.png"] {
+            assert_eq!(handle(&get(Path::new(path)), &db).status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(files::request_path_probes(), before);
+    }
+
     /// A Windows share path is untrusted input: `\\srv\share\pic.png` in a
     /// preview used to reach `canonicalize` — a network round trip, possibly a
     /// credential prompt — before any authorization check. A share nothing
