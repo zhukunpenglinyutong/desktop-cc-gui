@@ -653,6 +653,36 @@ fn atomic_replace_with_mode(
     result
 }
 
+fn write_export_staged(
+    tmp: &std::path::Path,
+    content: &str,
+    #[cfg(unix)] mode: u32,
+    existing: Option<&std::fs::File>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if let Some(source) = existing {
+        crate::history::edit::preserve_source_permissions(source, &file)?;
+    } else {
+        crate::history::edit::secure_private_file(&file)?;
+    }
+    file.write_all(content.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    if existing.is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+    }
+    file.sync_all().map_err(|e| format!("flush {}: {e}", tmp.display()))
+}
+
 /// The save dialog authorizes one target state. Recheck after staging; a new
 /// target is published with hard_link's atomic no-overwrite semantics.
 pub(crate) fn atomic_export_checked(
@@ -681,7 +711,9 @@ pub(crate) fn atomic_export_checked(
     let tmp = target.parent().ok_or("Missing export directory")?
         .join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut preserved_path = None;
-    let result = write_staged(&tmp, content, #[cfg(unix)] mode, existing).and_then(|()| {
+    let source = existing.map(|_| std::fs::File::open(target)
+        .map_err(|e| format!("open export security metadata: {e}"))).transpose()?;
+    let result = write_export_staged(&tmp, content, #[cfg(unix)] mode, source.as_ref()).and_then(|()| {
         check()?;
         if existing.is_some() {
             crate::history::edit::replace_existing_if_unchanged(
@@ -1316,6 +1348,76 @@ mod tests {
         atomic_write(&path, "{}").unwrap();
         assert_eq!(mode_of(&path), 0o600);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn export_overwrite_preserves_everyone_deny_write_acl() {
+        use std::ffi::{CStr, CString};
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn acl_from_text(text: *const libc::c_char) -> *mut libc::c_void;
+            fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
+            fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+            fn acl_to_text(acl: *mut libc::c_void, len: *mut libc::ssize_t) -> *mut libc::c_char;
+            fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+        }
+        fn text_for(file: &std::fs::File) -> String {
+            let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+            assert!(!acl.is_null(), "fixture must have an extended ACL: {}", std::io::Error::last_os_error());
+            let text = unsafe { acl_to_text(acl, std::ptr::null_mut()) };
+            assert!(!text.is_null(), "read ACL text: {}", std::io::Error::last_os_error());
+            let value = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+            unsafe { acl_free(text.cast()); acl_free(acl); }
+            value
+        }
+        let scratch = write_scratch();
+        let target = scratch.join("export.json");
+        std::fs::write(&target, "old").unwrap();
+        let source = std::fs::OpenOptions::new().read(true).write(true).open(&target).unwrap();
+        let spec = CString::new("everyone deny write").unwrap();
+        let acl = unsafe { acl_from_text(spec.as_ptr()) };
+        assert!(!acl.is_null(), "create everyone deny ACL: {}", std::io::Error::last_os_error());
+        assert_eq!(unsafe { acl_set_fd(source.as_raw_fd(), acl) }, 0, "install ACL fixture: {}", std::io::Error::last_os_error());
+        unsafe { acl_free(acl); }
+        let before = text_for(&source);
+        assert!(before.contains("everyone deny") && before.contains("write"), "fixture ACL: {before}");
+        atomic_export_checked(&target, "new sensitive export", Some(&std::fs::metadata(&target).unwrap()), || Ok(())).unwrap();
+        let after = text_for(&std::fs::File::open(&target).unwrap());
+        assert!(after.contains("everyone deny") && after.contains("write"), "ACL was not preserved: {after}");
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn new_export_clears_inherited_acl_before_publishing() {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn acl_from_text(text: *const libc::c_char) -> *mut libc::c_void;
+            fn acl_set_file(path: *const libc::c_char, ty: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
+            fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+            fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+        }
+        let scratch = write_scratch();
+        let dir = scratch.join("inherited");
+        std::fs::create_dir(&dir).unwrap();
+        let spec = CString::new("everyone allow read file_inherit directory_inherit").unwrap();
+        let acl = unsafe { acl_from_text(spec.as_ptr()) };
+        assert!(!acl.is_null(), "create inheritable ACL: {}", std::io::Error::last_os_error());
+        let path = CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        // Darwin defines ACL_TYPE_EXTENDED as 0x00000100.
+        assert_eq!(unsafe { acl_set_file(path.as_ptr(), 0x0000_0100, acl) }, 0, "install inherited ACL fixture: {}", std::io::Error::last_os_error());
+        unsafe { acl_free(acl); }
+        let target = dir.join("new-export.json");
+        atomic_export_checked(&target, "sensitive export", None, || Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "sensitive export");
+        let file = std::fs::File::open(&target).unwrap();
+        let inherited = unsafe { acl_get_fd(file.as_raw_fd()) };
+        assert!(inherited.is_null(), "new export must have no extended ACL: {}", std::io::Error::last_os_error());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(scratch);
     }
 
     /// Dotfile managers (stow, chezmoi) keep configs as symlinks: write
