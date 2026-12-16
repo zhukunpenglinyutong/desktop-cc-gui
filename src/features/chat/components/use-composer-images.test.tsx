@@ -6,6 +6,7 @@ import { ipc } from "@/lib/ipc";
 
 import { useComposerImages, type ComposerImages } from "./use-composer-images";
 import { useChatStore } from "../store";
+import { dropComposerState } from "../store/attachments";
 import { NO_ATTACHMENT_MOVES, moveComposerState } from "../store/attachments";
 
 vi.mock("@/lib/ipc", () => ({
@@ -279,6 +280,30 @@ describe("useComposerImages.pasteImages", () => {
       else upload.reject(new Error("late"));
     });
     expect(useChatStore.getState().composerAttachments).toEqual({});
+    expect(ipc.readFile).not.toHaveBeenCalled();
+  });
+
+  it("does not attach a late paste to a new chat reusing a closed draft key", async () => {
+    const upload = Promise.withResolvers<string>();
+    vi.mocked(ipc.savePastedImage).mockReturnValueOnce(upload.promise);
+    await show(PENDING);
+    await startPaste();
+
+    await act(async () => {
+      useChatStore.setState((s) => dropComposerState(s, [PENDING]));
+      // The next new chat uses the same workspace/engine key.
+      useChatStore.setState({
+        openTabs: [{ engine: "claude", sessionId: null, workspacePath: "/tmp/ws" }],
+      });
+    });
+    await show(PENDING);
+    await act(async () => {
+      upload.resolve("/sandbox/old-draft.png");
+      await upload.promise;
+    });
+
+    expect(latest.images).toEqual([]);
+    expect(useChatStore.getState().composerAttachments[PENDING]).toBeUndefined();
     expect(ipc.readFile).not.toHaveBeenCalled();
   });
 

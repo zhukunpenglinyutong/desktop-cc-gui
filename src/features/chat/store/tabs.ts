@@ -21,7 +21,7 @@ import { effectivePermission } from "./permissions";
 import { clearSelectedBot, getSelectedBot, restoreSelectedBot } from "@/features/bots/selected-bot";
 import { botById } from "@/features/bots/bot-store";
 import { engineSupportsMemory } from "@/features/bots/memory";
-import { isEmptyAttachments, moveComposerState, resolveAttachmentKey } from "./attachments";
+import { dropComposerState, isEmptyAttachments, moveComposerState, resolveAttachmentKey } from "./attachments";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
@@ -267,11 +267,13 @@ export function createTabActions(
       || !(state.bySession[key]?.rewindAttachments || state.bySession[key]?.continuation)) return {};
     const bySession = { ...state.bySession };
     const drafts = { ...state.drafts };
-    const composerAttachments = { ...state.composerAttachments };
     delete bySession[key];
     delete drafts[key];
-    delete composerAttachments[key];
-    return { bySession, drafts, composerAttachments };
+    return {
+      bySession,
+      drafts,
+      ...dropComposerState(state, [key]),
+    };
   }
 
   function clearNativeRewindDraft(state: ChatStore, key: string): Partial<ChatStore> {
@@ -282,10 +284,12 @@ export function createTabActions(
     const { rewindAttachments: _rewindAttachments, continuation: _continuation, ...history } = current;
     bySession[key] = history;
     const drafts = { ...state.drafts };
-    const composerAttachments = { ...state.composerAttachments };
     delete drafts[key];
-    delete composerAttachments[key];
-    return { bySession, drafts, composerAttachments };
+    return {
+      bySession,
+      drafts,
+      ...dropComposerState(state, [key]),
+    };
   }
 
   let trimScheduled = false;
@@ -356,7 +360,11 @@ export function createTabActions(
       ? clearUnsentRewind(s, key)
       : clearNativeRewindDraft(s, key);
     const closePreview = s.pendingRevert?.engine === engine && s.pendingRevert.sessionId === sessionId;
-    set({ openTabs, ...rewind, ...(closePreview ? { pendingRevert: null, revertPreview: null } : {}) });
+    // A pending tab's key is immediately reusable by the next new chat in
+    // this workspace/engine. Retire in-flight attachment work with the tab so
+    // a late paste cannot attach to that replacement draft.
+    const attachmentState = sessionId === null ? dropComposerState(s, [key]) : {};
+    set({ openTabs, ...rewind, ...attachmentState, ...(closePreview ? { pendingRevert: null, revertPreview: null } : {}) });
     if (sessionId === null && rewind.bySession) clearSelectedBot(workspacePath, null, engine);
     if (sessionId !== null || !rewind.bySession) rememberClosedTab(key);
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
