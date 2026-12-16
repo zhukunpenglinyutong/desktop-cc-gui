@@ -11,6 +11,7 @@ import { AGENT_STATUS_ROLE, ipc, type Message, type TodosPayload } from "@/lib/i
 // Importing the real IPC module subscribes to settings and opens a WebSocket
 // in jsdom. Keep this UI/store suite offline; history is supplied per test.
 vi.mock("@/lib/ipc", () => ({
+  AGENT_STATUS_ROLE: "__agent_status__",
   ipc: {
     loadSessionPage: vi.fn(),
     listPlanReviews: vi.fn(async () => []),
