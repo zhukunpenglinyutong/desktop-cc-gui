@@ -93,6 +93,45 @@ describe("native Claude task reports", () => {
     expect(deriveSessionRunGraph([start, running, stop, claudeTask(4, { id: "bg", status: "failed" })], [], false, "claude").backgroundTasks[0].state).toBe("failed");
   });
 
+  it.each([false, true])("keeps TaskOutput on its native task when the text hint comes first: %s", (hintFirst) => {
+    const taskC = { ...tool(1, "Bash", { command: "sleep 120", run_in_background: true }), toolCallId: "call-c" };
+    const nativeC = claudeTask(2, { id: "task1", tool_use_id: "call-c", status: "running" });
+    const taskD = tool(3, "Bash", { command: "sleep 180", run_in_background: true }, "started; id: task1");
+    const output = tool(4, "TaskOutput", { task_id: "task1" }, { stdout: "C-stdout", exitCode: 2 });
+
+    const starts = hintFirst ? [taskD, taskC, nativeC] : [taskC, nativeC, taskD];
+    const tasks = deriveSessionRunGraph([...starts, output], [], true, "claude").backgroundTasks;
+    expect(tasks.find((task) => task.toolCallId === "call-c")).toMatchObject({
+      nativeTaskId: "task1", state: "failed", output: "C-stdout",
+    });
+    expect(tasks.find((task) => task.seq === taskD.seq)).toMatchObject({
+      nativeTaskId: undefined, state: "complete", output: "started; id: task1",
+    });
+  });
+
+  it("keeps TaskStop on its native task despite a later conflicting text hint", () => {
+    const rows = [
+      { ...tool(1, "Bash", { command: "sleep 120", run_in_background: true }), toolCallId: "call-c" },
+      claudeTask(2, { id: "task1", tool_use_id: "call-c", status: "running" }),
+      tool(3, "Bash", { command: "sleep 180", run_in_background: true }, "Command running in background; id: task1"),
+      tool(4, "TaskStop", { task_id: "task1" }, "stopped"),
+    ];
+    expect(deriveSessionRunGraph(rows, [], true, "claude").backgroundTasks).toMatchObject([
+      { nativeTaskId: "task1", state: "stopped" },
+      { nativeTaskId: undefined, state: "active" },
+    ]);
+  });
+
+  it("still routes TaskOutput by a legacy text id when no native binding exists", () => {
+    const rows = [
+      tool(1, "Bash", { command: "sleep 120", run_in_background: true }, "Command running in background; id: legacy"),
+      tool(2, "TaskOutput", { task_id: "legacy" }, { stdout: "legacy-stdout", exitCode: 2 }),
+    ];
+    expect(deriveSessionRunGraph(rows, [], true, "claude").backgroundTasks).toMatchObject([
+      { taskId: "legacy", nativeTaskId: undefined, state: "failed", output: "legacy-stdout" },
+    ]);
+  });
+
   it("keeps paused and stopped tasks out of successful completion counts", () => {
     const messages = [
       { ...tool(1, "Bash", { command: "sleep 120", run_in_background: true }), toolCallId: "call-paused" },
