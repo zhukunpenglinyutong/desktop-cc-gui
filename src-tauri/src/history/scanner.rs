@@ -213,7 +213,8 @@ pub(crate) fn index_discovered_session(
             return Ok(Some(path));
         }
     }
-    let candidate = gather_candidates(&roots).into_iter()
+    let candidates = gather_candidates(&roots, db)?;
+    let candidate = candidates.into_iter()
         .filter(|candidate| candidate.engine == engine)
         .find_map(|mut candidate| {
             let (id, cwd) = match (candidate.known_id.take(), candidate.known_workspace.take()) {
@@ -235,7 +236,7 @@ pub(crate) fn index_discovered_session(
     let accepted = HashMap::from([(engine.to_string(), HashMap::from([(session_id.to_string(), frames)]))]);
     let row = prepare_candidate(&candidate, signature, &HashMap::new(), &HashSet::new(), &roots, &accepted)?;
     if let Some(row) = row {
-        upsert_rows(db, &[row], &HashSet::new(), None, false)?;
+        upsert_rows(db, &[row], &HashSet::new(), None, false, false)?;
         return Ok(Some(candidate.path));
     }
     Ok(None)
@@ -891,6 +892,7 @@ fn upsert_rows(
     codex_imports: &HashSet<String>,
     signature: Option<&str>,
     advance_title_version: bool,
+    refresh_compactions: bool,
 ) -> Result<(), String> {
     let mut conn = db.0.lock();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -964,7 +966,7 @@ fn upsert_rows(
             [TITLE_VERSION],
         )
         .map_err(|e| e.to_string())?;
-        if tier1.refresh_compactions {
+        if refresh_compactions {
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES('compaction_version', ?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1073,6 +1075,7 @@ fn scan_inner(
         &tier1.codex_imports,
         (retitle_complete && native_titles_complete).then_some(tier1.signature.as_str()),
         retitle_complete,
+        tier1.refresh_compactions,
     )?;
     prune_missing_file_sessions(db, &candidates)?;
     prune_stale_sessions(db)?;

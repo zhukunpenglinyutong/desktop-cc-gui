@@ -364,7 +364,14 @@ export function createTabActions(
     // A pending tab's key is immediately reusable by the next new chat in
     // this workspace/engine. Retire in-flight attachment work with the tab so
     // a late paste cannot attach to that replacement draft.
-    const attachmentState = sessionId === null ? dropComposerState(s, [key]) : {};
+    const attachmentState = sessionId === null
+      ? {
+          ...dropComposerState(s, [key]),
+          // Preserve saved ordinary draft images while retiring late uploads.
+          // Unsent rewind images still follow clearUnsentRewind.
+          composerAttachments: rewind.composerAttachments ?? s.composerAttachments,
+        }
+      : {};
     set({ openTabs, ...rewind, ...attachmentState, ...(closePreview ? { pendingRevert: null, revertPreview: null } : {}) });
     if (sessionId === null && rewind.bySession) clearSelectedBot(workspacePath, null, engine);
     if (sessionId !== null || !rewind.bySession) rememberClosedTab(key);

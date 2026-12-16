@@ -211,7 +211,12 @@ impl Turn {
             if current_hash == before_hash {
                 // A tool notification can arrive after the actual write.
                 // Without a distinguishable before image the file stays put.
-                self.incomplete |= success && current_hash == after_hash.as_ref();
+                // Retain successful observations as conflicts even when the
+                // write is not visible yet: a later deletion must not make an
+                // older turn's absent after-image look safe to restore.
+                if success {
+                    self.skip(path);
+                }
                 continue;
             }
             if !success || current_hash != after_hash.as_ref() {

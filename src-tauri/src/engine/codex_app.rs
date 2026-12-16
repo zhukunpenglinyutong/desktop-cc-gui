@@ -731,26 +731,6 @@ fn handle_item(
         }
         "fileChange" => {
             super::snapshot::codex_changes(&core.run_id, item, completed);
-            if completed {
-                // The per-file rows were opened on start; the completion only
-                // carries the item's own status.
-                core.dispatch_event(
-                    state,
-                    tool_result_patch("apply_patch", Some(&pick(item, &["status"]))),
-                );
-            } else if let Some(changes) = item.get("changes").and_then(Value::as_array) {
-                // One row per file: the UI resolves `path` out of the args for
-                // its file chip, and the diff gets an expandable panel.
-                for change in changes {
-                    core.dispatch_event(
-                        state,
-                        tool_call_message(
-                            "apply_patch",
-                            Some(&pick(change, &["path", "kind", "diff"])),
-                        ),
-                    );
-                }
-            }
             handle_file_change(core, state, view, item, completed);
         }
         "mcpToolCall" => {
@@ -2334,10 +2314,6 @@ async fn pump_turn_to_end(
     if let Some(id) = view.turn_id.as_deref() {
         super::snapshot::identify_codex_turn(&core.run_id, id);
     }
-    let interrupt = started
-        .turn_id
-        .clone()
-        .map(|turn_id| (started.thread_id.clone(), turn_id));
     let mut interrupt = started.clone();
     server
         .pump(

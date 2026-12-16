@@ -5,7 +5,7 @@ import { deriveActiveMonitorItems, selectActiveMonitorStatuses } from "../active
 import { handleEngineEvents, type EngineEventDeps } from "./engine-events";
 import type { ActiveSession } from "./persistence";
 import { EMPTY_SESSION, type SessionState } from "./stream";
-import { dropComposerState, NO_ATTACHMENT_MOVES } from "./attachments";
+import { dropComposerState, NO_ATTACHMENT_MOVES, resolveAttachmentKey } from "./attachments";
 import { createTabActions } from "./tabs";
 import type { ChatStore } from "./types";
 
@@ -297,7 +297,9 @@ describe("closing a pending chat with an attachment upload in flight", () => {
     const tab = { engine: "claude", sessionId: null, workspacePath: "/ws" };
     const key = "new:claude:/ws";
     const { store, actions } = setup([tab], {});
-    store.setState({ drafts: { [key]: "edit draft" } });
+    const attachments = { images: ["image://saved"], previews: {}, error: null };
+    store.setState({ drafts: { [key]: "edit draft" }, composerAttachments: { [key]: attachments } });
+    const uploadStartedAt = store.getState().composerAttachmentMoves.seq;
     actions.closeTab(tab.engine, tab.sessionId, tab.workspacePath);
 
     expect(store.getState().composerAttachmentMoves.log.at(-1)).toEqual({
@@ -305,5 +307,9 @@ describe("closing a pending chat with an attachment upload in flight", () => {
       workspace: undefined,
       seq: 1,
     });
+    actions.startNewChat(tab.workspacePath, tab.engine);
+    expect(store.getState().drafts[key]).toBe("edit draft");
+    expect(store.getState().composerAttachments[key]).toBe(attachments);
+    expect(resolveAttachmentKey(store.getState().composerAttachmentMoves, key, uploadStartedAt)).toBeNull();
   });
 });
