@@ -32,6 +32,7 @@ import {
   finishRunLifecycle,
   handleEngineEvents,
   interruptingRunTerminals,
+  rejectedStopRuns,
   type ChatEngineEvent,
   dropRunUsage,
   firstLineTitle,
@@ -783,9 +784,17 @@ export function createMessagingActions(
         if (!terminals.length) throw error;
         stopped = false;
       }
-      if (!stopped && !terminals.length) throw new Error("run_stop_failed");
+      // A terminal that raced the acknowledgement is not proof that the stop
+      // was accepted. Replay it after this guard is removed and report the
+      // actual stop acknowledgement to the caller.
+      if (!stopped) {
+        rejectedStopRuns.add(runId);
+        if (!terminals.length) throw new Error("run_stop_failed");
+        return false;
+      }
       const key = runRouting.get(runId);
-      if (!key) return true;
+      if (!key) return false;
+      rejectedStopRuns.delete(runId);
       const pending = pendingSends.get(key);
       const shared = (pending && pending.runId !== runId)
         || [...runRouting].some(([other, route]) => other !== runId && route === key);
@@ -827,9 +836,16 @@ export function createMessagingActions(
     for (const [runId, routed] of runRouting) {
       if (routed === key) deadRunIds.push(runId);
     }
+    const terminalsByRun = new Map<string, ChatEngineEvent[]>();
+    for (const runId of deadRunIds) {
+      const terminals: ChatEngineEvent[] = [];
+      terminalsByRun.set(runId, terminals);
+      interruptingRunTerminals.set(runId, terminals);
+    }
     // Park the queue before awaiting IPC: a racing terminal must never launch
     // the next queued prompt. Keep live state and routing until acceptance so
     // failure remains visible and can be retried.
+    const wasInterrupted = get().bySession[key]?.interrupted ?? false;
     patchSession(set, key, { interrupted: true });
     // Registry is keyed by native session id once known; before that the
     // run id routes. Try both.
@@ -837,11 +853,21 @@ export function createMessagingActions(
     const ids = [...new Set([...(sessionId && !key.startsWith("new:") ? [sessionId] : []), ...deadRunIds])];
     const replies = await Promise.allSettled(ids.map((id) => ipc.interruptSession(id)));
     const acceptedSession = replies.some((reply, index) => ids[index] === sessionId && reply.status === "fulfilled" && reply.value);
-    const acceptedRuns = deadRunIds.filter((runId) => acceptedSession || !runRouting.has(runId) || replies.some(
+    const acceptedRuns = deadRunIds.filter((runId) => acceptedSession || replies.some(
       (reply, index) => ids[index] === runId && reply.status === "fulfilled" && reply.value,
     ));
     const accepted = Boolean(pendingSend) || acceptedSession || acceptedRuns.length > 0;
     const complete = accepted && acceptedRuns.length === deadRunIds.length;
+    for (const runId of deadRunIds) {
+      if (acceptedRuns.includes(runId)) rejectedStopRuns.delete(runId);
+      else rejectedStopRuns.add(runId);
+    }
+    // `interrupted` parks the queue while the request is pending. It does not
+    // mean the backend accepted the stop; restore it before replaying any
+    // terminal that arrived during the request.
+    if (!complete && [...terminalsByRun.values()].some((terminals) => terminals.length > 0)) {
+      patchSession(set, key, { interrupted: wasInterrupted });
+    }
     const pendingSendForKey = pendingSends.get(key);
     const shared = (pendingSendForKey && pendingSendForKey !== pendingSend)
       || [...runRouting].some(([runId, routed]) => routed === key && !deadRunIds.includes(runId));
@@ -857,6 +883,14 @@ export function createMessagingActions(
     // backoff, and Stop must complete immediately (every other caller
     // fires and forgets).
     void get().refreshSessionUsage(key);
+    for (const [runId, terminals] of terminalsByRun) {
+      interruptingRunTerminals.delete(runId);
+      if (terminals.length) handleEngineEvents(terminals, {
+        set, get, drainQueue, markUnseenIfBackground,
+        upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
+        refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
+      });
+    }
     if (!complete) {
       const failure = replies.find((reply) => reply.status === "rejected");
       if (failure?.status === "rejected") throw failure.reason;
