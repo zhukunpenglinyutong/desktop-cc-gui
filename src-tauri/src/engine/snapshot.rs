@@ -496,7 +496,8 @@ fn stamp_matches(root: &Path, path: &str, expected: Option<&Stamp>) -> bool {
 }
 
 fn same_path(left: &str, right: &str) -> bool {
-    left == right || cfg!(windows) && left.eq_ignore_ascii_case(right)
+    left == right
+        || (cfg!(windows) || cfg!(target_os = "macos")) && left.eq_ignore_ascii_case(right)
 }
 
 fn other_writes(root: &Path, path: &str) -> bool {

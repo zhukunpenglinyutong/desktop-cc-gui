@@ -114,12 +114,14 @@ pub(super) fn read_blob(
 }
 
 pub(super) fn save(turn: &Turn, session_id: &str, home: &Path) -> Result<(), String> {
-    if turn.files.is_empty() && !turn.incomplete {
+    if turn.files.is_empty() && turn.skipped.is_empty() && !turn.incomplete {
         return Ok(());
     }
-    let Some(turn_key) = super::captured_turn_key(turn, session_id) else {
-        return Ok(());
-    };
+    // A turn that touched files but could not be uniquely matched to a
+    // transcript turn still invalidates older snapshots for those paths.
+    // Give that observation its own key; it contains no reversible files.
+    let turn_key = super::captured_turn_key(turn, session_id)
+        .unwrap_or_else(|| format!("unattributed:{}", uuid::Uuid::new_v4()));
     let root = turn.root().ok_or("snapshot workspace is missing")?;
     let key = scope(root, session_id);
     let _storage = STORAGE.lock();
