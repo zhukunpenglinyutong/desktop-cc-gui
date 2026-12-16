@@ -705,7 +705,13 @@ export const MessageRow = memo(function MessageRow({
   // 回复的元信息藏掉。所以还要看这一行是否属于当前轮。
   // `message.live` 由 store 打在真正增长的那一行上，最准。
   const inCurrentTurn = turnStartSeq != null && message.seq >= turnStartSeq;
-  const messageLive = message.live === true || (turnLive && inCurrentTurn);
+  // A stale `live` bit on a settled historical row must not hide its footer
+  // once a later turn is active. When the active turn boundary is known,
+  // scope both live signals to that turn; standalone rows still use their
+  // own live bit.
+  const messageLive = turnStartSeq == null
+    ? message.live === true
+    : inCurrentTurn && (message.live === true || turnLive);
   // 可见 ≠ 可用：流式期间、远程 / 不支持的引擎、纯图片轮、以及这次分叉还在飞，都只
   // 置灰（保留占位，见 ForkButton 的注释）。`scoped?.engine ?? ""` 不在白名单里，
   // 所以"没有会话可归属"时也是禁用态，而不是一颗点了没反应的活按钮。
