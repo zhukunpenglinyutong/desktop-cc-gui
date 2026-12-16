@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, LazyLock, OnceLock},
     time::SystemTime,
 };
+use unicode_normalization::UnicodeNormalization;
 
 const FILE_LIMIT: usize = 1024 * 1024;
 const TURN_LIMIT: usize = 4 * 1024 * 1024;
@@ -501,9 +502,11 @@ fn stamp_matches(root: &Path, path: &str, expected: Option<&Stamp>) -> bool {
 }
 
 fn same_path(left: &str, right: &str) -> bool {
-    left == right
-        || (cfg!(windows) || cfg!(target_os = "macos"))
-            && left.to_lowercase() == right.to_lowercase()
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        left.nfd().flat_map(char::to_lowercase).eq(right.nfd().flat_map(char::to_lowercase))
+    } else {
+        left == right
+    }
 }
 
 fn other_writes(root: &Path, path: &str) -> bool {

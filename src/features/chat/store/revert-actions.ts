@@ -182,6 +182,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     const { engine, sessionId, workspacePath, turnAnchor } = args;
     const key = sessionKey(engine, sessionId, workspacePath);
     const pendingKey = sessionKey(engine, null, workspacePath);
+    const sourceTabWasOpen = get().openTabs.some((tab) => sameTab(tab, engine, sessionId, workspacePath));
     const pendingBot = getSelectedBot(workspacePath, null, engine);
     const sourceBot = getSelectedBot(workspacePath, sessionId, engine);
     set((s) => ({ actionError: null, forkingByKey: { ...s.forkingByKey, [key]: true } }));
@@ -234,7 +235,12 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
         workspacePath: plan?.workspacePath ?? workspacePath,
       };
       const targetKey = sessionKey(replacement.engine, replacement.sessionId, replacement.workspacePath);
+      let sourceTabClosedWhileForking = false;
       set((s) => {
+        if (sourceTabWasOpen && !s.openTabs.some((tab) => sameTab(tab, engine, sessionId, workspacePath))) {
+          sourceTabClosedWhileForking = true;
+          return {};
+        }
         const sourceTab: ActiveSession = s.openTabs.find((tab) => sameTab(tab, engine, sessionId, workspacePath))
           ?? { engine, sessionId, workspacePath };
         const source = s.bySession[key];
@@ -289,6 +295,9 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
           pendingRuntimeSwitch: isPending && handoff?.targetEngine === engine && handoff.workspacePath === workspacePath ? null : handoff,
         };
       });
+      if (sourceTabClosedWhileForking) {
+        return { result, key: targetKey };
+      }
       restoreSelectedBot(workspacePath, replacement.sessionId, sourceBot, replacement.engine);
       if (replacement.sessionId) {
         try {

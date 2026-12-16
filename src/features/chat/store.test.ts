@@ -2532,6 +2532,24 @@ describe("revertTurn", () => {
     expect(s.active?.sessionId).toBe("target-session");
   });
 
+  it("撤回进行中关闭源标签页后，完成时不重新打开任何标签页", async () => {
+    let resolveFork!: (plan: ForkPlan) => void;
+    vi.mocked(ipc.forkSession).mockImplementationOnce(() => new Promise((resolve) => { resolveFork = resolve; }));
+    useChatStore.setState({
+      openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
+      active: { engine: "claude", sessionId: SRC, workspacePath: WS },
+      forkingByKey: {}, actionError: null,
+    });
+    const pending = useChatStore.getState().revertTurn("claude", SRC, WS, TURN_ANCHOR, FORK_ANCHOR);
+    await vi.waitFor(() => expect(resolveFork).toBeTypeOf("function"));
+    useChatStore.setState({ openTabs: [], active: null });
+    resolveFork({ sourceSessionId: SRC, sourceEngine: "claude", targetSessionId: "target-session", atTip: true, sourceTitle: "源" });
+    await pending;
+    expect(useChatStore.getState().openTabs).toEqual([]);
+    expect(useChatStore.getState().active).toBeNull();
+    expect(useChatStore.getState().forkingByKey[`claude/${SRC}`]).toBeUndefined();
+  });
+
   it("Fork 本身失败时返回 null，不换页签、不碰文件", async () => {
     vi.mocked(ipc.forkSession).mockRejectedValueOnce(new Error("boom"));
     useChatStore.setState({

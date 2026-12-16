@@ -323,6 +323,17 @@ fn restoring_deleted_file_keeps_captured_special_mode_bits() {
     assert_eq!(fs::metadata(ws.0.join("restored")).unwrap().permissions().mode() & 0o7777, 0o4751);
 }
 
+#[test]
+fn same_path_uses_canonical_unicode_equivalence_on_case_insensitive_platforms() {
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        for (left, right) in [("caf\u{00e9}.txt", "cafe\u{0301}.txt"), ("CAF\u{00c9}.TXT", "cafe\u{0301}.txt")] {
+            assert!(same_path(left, right), "{left:?} and {right:?}");
+        }
+    } else {
+        assert!(!same_path("caf\u{00e9}.txt", "cafe\u{0301}.txt"));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn permission_only_changes_conflict_in_preview_and_restore() {
@@ -455,32 +466,32 @@ fn ambiguous_codex_turn_still_invalidates_an_earlier_delete_snapshot() {
 
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
-fn unicode_case_variant_later_delete_conflicts_with_earlier_preview_and_restore() {
+fn canonical_unicode_variant_later_delete_conflicts_with_earlier_preview_and_restore() {
     let ws = Workspace::new();
     let mut first = ws.turn();
     first.engine = "codex".into();
     first.codex_turn_id = Some("delete-first".into());
     let item = json!({"id":"delete-first","status":"completed",
-        "changes":[{"path":"café.txt","kind":{"type":"delete"},"diff":"v1\n"}]});
+        "changes":[{"path":"caf\u{00e9}.txt","kind":{"type":"delete"},"diff":"v1\n"}]});
     tools::codex_changes(&mut first, &item, true);
     ws.save(&mut first, "first-session", FIRST);
     let approved = preview(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST)).unwrap();
-    assert_eq!(approved.files, ["café.txt"]);
+    assert_eq!(approved.files, ["caf\u{00e9}.txt"]);
     fs::write(ws.0.join("café.txt"), "v2\n").unwrap();
     let mut second = ws.turn();
     second.engine = "codex".into();
     second.codex_turn_id = Some("delete-second".into());
     let item = json!({"id":"delete-second","status":"completed",
-        "changes":[{"path":"CAFÉ.txt","kind":{"type":"delete"},"diff":"v2\n"}]});
+        "changes":[{"path":"cafe\u{0301}.txt","kind":{"type":"delete"},"diff":"v2\n"}]});
     tools::codex_changes(&mut second, &item, true);
     ws.save(&mut second, "second-session", SECOND);
     fs::remove_file(ws.0.join("café.txt")).unwrap();
     let stale = preview(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST)).unwrap();
     assert!(stale.files.is_empty());
-    assert_eq!(stale.conflicts, ["café.txt"]);
+    assert_eq!(stale.conflicts, ["caf\u{00e9}.txt"]);
     let report = restore(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST), &approved.files).unwrap();
     assert!(report.reverted.is_empty());
-    assert_eq!(report.conflicts, ["café.txt"]);
+    assert_eq!(report.conflicts, ["caf\u{00e9}.txt"]);
     assert!(!ws.0.join("café.txt").exists());
 }
 
