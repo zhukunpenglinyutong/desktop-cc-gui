@@ -1104,7 +1104,7 @@ export function createSessionActions(
                 ? current.requestedModel
                 : meta.model ?? current.requestedModel,
             activeEffort: meta.effort ?? current.activeEffort,
-            activeProvider: meta.provider ?? current.activeProvider,
+            activeProvider: current.streaming ? current.activeProvider : meta.provider ?? current.activeProvider,
           };
         }
         const survivingTabs = s.openTabs.filter(

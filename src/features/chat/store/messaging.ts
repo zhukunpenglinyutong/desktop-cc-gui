@@ -715,6 +715,7 @@ export function createMessagingActions(
       patchSession(set, failedKey, {
         error: errorText(error),
         streaming: false,
+        ...(get().bySession[failedKey]?.activeRunId === requestedRunId ? { activeRunId: undefined } : {}),
         turnStartedAt: null,
       });
       // The send never became a turn, so no engine event will report one:
