@@ -159,8 +159,14 @@ export function createMessagingActions(
   drainQueue: (key: string) => void;
   /** Flag a finished background session for the sidebar's unseen dot. */
   markUnseenIfBackground: (key: string) => void;
+  /** Invalidate any in-flight queue head preparation for a closed tab. */
+  invalidateQueuePreparation: (key: string) => void;
 } {
   const { set, get, loadHistoryPage, subscribe } = deps;
+  const queuePreparationVersions = new Map<string, number>();
+  function invalidateQueuePreparation(key: string) {
+    queuePreparationVersions.set(key, (queuePreparationVersions.get(key) ?? 0) + 1);
+  }
   // A replacement turn can reset the session's shared interrupted flag.
   // Keep cancellation attached to the send waiting on hooks or its ACK.
   const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
@@ -764,6 +770,7 @@ export function createMessagingActions(
     );
     if (!tab) return;
     const [head] = session.queue;
+    const preparationVersion = queuePreparationVersions.get(key) ?? 0;
     drainingQueue.add(key);
     let accepted = false;
     void sendPrompt(tab, head.text, head.images, {
@@ -774,7 +781,8 @@ export function createMessagingActions(
         const currentTab = get().openTabs.some((candidate) =>
           sessionKey(candidate.engine, candidate.sessionId, candidate.workspacePath) === key,
         );
-        return currentTab && !current?.streaming && !get().streamingByKey[key]
+        return (queuePreparationVersions.get(key) ?? 0) === preparationVersion
+          && currentTab && !current?.streaming && !get().streamingByKey[key]
           && !get().forkingByKey[key] && current?.queue[0]?.id === head.id;
       },
       onAccepted: () => {
@@ -939,6 +947,7 @@ export function createMessagingActions(
   }
 
   return {
+    invalidateQueuePreparation,
     drainQueue,
     markUnseenIfBackground,
 
