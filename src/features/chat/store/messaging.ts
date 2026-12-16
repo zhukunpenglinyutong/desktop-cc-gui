@@ -759,6 +759,7 @@ export function createMessagingActions(
   }
 
   const drainingQueue = new Set<string>();
+  const drainRequested = new Set<string>();
 
   /** After a turn ends, send the oldest queued message for that session. */
   function drainQueue(key: string) {
@@ -795,7 +796,12 @@ export function createMessagingActions(
           } } };
         });
       },
-    }).finally(() => { if (!accepted) drainingQueue.delete(key); });
+    }).finally(() => {
+      if (!accepted) {
+        drainingQueue.delete(key);
+        if (drainRequested.delete(key)) drainQueue(key);
+      }
+    });
   }
 
   function cancelPendingQuestions(messages: Message[], runId?: string): Message[] {
@@ -1202,6 +1208,11 @@ export function createMessagingActions(
       const session = get().bySession[targetKey];
       const item = session?.queue.find((entry) => entry.id === id);
       if (!item || !session) return;
+      // A drain may be preparing an older head (for example resolving its
+      // assistant preset) while streaming is already false. Preserve this
+      // explicit send-now request until that stale preparation releases its
+      // per-session drain lock.
+      if (drainingQueue.has(targetKey)) drainRequested.add(targetKey);
       const running = session.streaming;
       set((s) => {
         const prev = s.bySession[targetKey] ?? EMPTY_SESSION;

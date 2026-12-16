@@ -466,6 +466,29 @@ describe("assistant selection during send preparation", () => {
     } finally { clearSelectedBot(WS, tab.sessionId); }
   });
 
+  it("honors send-now for the second queued item while the first preset is resolving", async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    const first = { id: "first", text: "first queued", images: [], queuedAt: 1 };
+    const second = { id: "second", text: "second queued", images: [], queuedAt: 2 };
+    useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, queue: [first, second] } } });
+
+    try {
+      await useChatStore.getState().sendQueuedNow(first.id, key);
+      await vi.waitFor(() => expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledTimes(1));
+      await useChatStore.getState().sendQueuedNow(second.id, key);
+      pending.resolve({ id: "A", name: "A", icon: null, prompt: "A instructions", promptHash: "a" });
+
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: expect.stringContaining("second queued") }));
+      expect(useChatStore.getState().bySession[key].queue.map(({ id }) => id)).toEqual([first.id]);
+    } finally {
+      pending.resolve({ id: "A", name: "A", icon: null, prompt: "A instructions", promptHash: "a" });
+      clearSelectedBot(WS, tab.sessionId);
+    }
+  });
+
   it("finishes an unchanged selection on its original thread after switching tabs", async () => {
     const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
     vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
