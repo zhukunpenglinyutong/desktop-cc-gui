@@ -1125,6 +1125,51 @@ fn assert_unshown_deny(reply: &Value) {
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
+async fn default_settings_reuse_parked_claude_process() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        "read -r next\nprintf '%s\\n' \"$next\" > reply.json\n",
+        "echo '{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[]}'\n",
+        APPROVAL_RESULT,
+    ]
+    .concat();
+    let (app, events, run, workspace) = start_approval_run("default-followup", &body, "auto").await;
+    eventually(|| position(&events, "done"))
+        .await
+        .expect("done");
+    let next = engine::send_message(
+        app.state(),
+        "claude".into(),
+        workspace.to_string_lossy().into(),
+        Some("bg-1".into()),
+        "continue".into(),
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+        Some("auto".into()),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    if next.run_id != run {
+        let _ = engine::interrupt_run(app.state(), next.run_id.clone()).await;
+    }
+    assert_eq!(next.run_id, run);
+    let line = eventually(|| recorded_reply(&workspace)).await.unwrap();
+    assert!(line["message"]["content"].to_string().contains("continue"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn approval_pending_at_parked_done_still_gets_a_reply() {
     let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let body = [

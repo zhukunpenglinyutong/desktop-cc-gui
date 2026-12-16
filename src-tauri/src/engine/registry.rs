@@ -399,6 +399,10 @@ impl ProcessRegistry {
         }
     }
 
+    pub(crate) fn has_idle_followup(&self, session_id: &str) -> bool {
+        self.2.lock().is_ok_and(|map| map.contains_key(session_id))
+    }
+
     /// Take the run idling on `session_id` for a follow-up turn, if any. The
     /// caller either writes the new prompt into that live process or — when
     /// its settings no longer match or it is unwritable — kills it and falls

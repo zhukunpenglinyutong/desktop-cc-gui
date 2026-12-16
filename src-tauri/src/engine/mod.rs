@@ -563,6 +563,51 @@ struct Launch {
     built: BuiltCommand,
     engine_impl: Box<dyn Engine>,
 }
+
+struct LaunchOptions {
+    settings: crate::settings::AppSettings,
+    provider: Option<Value>,
+    channel_env: HashMap<String, String>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+// 复用驻留进程与启动新进程必须按同一套默认值和渠道别名解析模型、思考强度。
+fn resolve_launch_options(
+    engine: &str,
+    provider_id: Option<&str>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<LaunchOptions, String> {
+    let provider = crate::config::resolve_provider(engine, provider_id)?;
+    let channel_env = provider
+        .as_ref()
+        .map(|p| crate::provider_files::channel_env(engine, p))
+        .transpose()?
+        .unwrap_or_default();
+    let settings = crate::settings::read_settings().unwrap_or_default();
+    let model = model
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| settings.default_models.get(engine).cloned())
+        .filter(|m| !m.trim().is_empty());
+    let model = if engine == "claude" {
+        claude_channel::resolve_model(model.as_deref(), provider.as_ref(), &channel_env)
+    } else {
+        model
+    };
+    let effort = effort
+        .filter(|e| !e.trim().is_empty())
+        .or_else(|| settings.default_efforts.get(engine).cloned())
+        .filter(|e| !e.trim().is_empty());
+    Ok(LaunchOptions {
+        settings,
+        provider,
+        channel_env,
+        model,
+        effort,
+    })
+}
+
 fn prepare_launch(
     engine: &str,
     workspace_path: &str,
@@ -626,26 +671,13 @@ fn prepare_launch(
         }
     }
     let provider_id = provider_id.filter(|s| !s.trim().is_empty());
-    let provider = crate::config::resolve_provider(engine, provider_id.as_deref())?;
-    let channel_env = provider
-        .as_ref()
-        .map(|p| crate::provider_files::channel_env(engine, p))
-        .transpose()?
-        .unwrap_or_default();
-    let settings = crate::settings::read_settings().unwrap_or_default();
-    let model = model
-        .filter(|m| !m.trim().is_empty())
-        .or_else(|| settings.default_models.get(engine).cloned())
-        .filter(|m| !m.trim().is_empty());
-    let model = if engine == "claude" {
-        claude_channel::resolve_model(model.as_deref(), provider.as_ref(), &channel_env)
-    } else {
-        model
-    };
-    let effort = effort
-        .filter(|e| !e.trim().is_empty())
-        .or_else(|| settings.default_efforts.get(engine).cloned())
-        .filter(|e| !e.trim().is_empty());
+    let LaunchOptions {
+        settings,
+        provider,
+        channel_env,
+        model,
+        effort,
+    } = resolve_launch_options(engine, provider_id.as_deref(), model, effort)?;
     let req = SendRequest {
         session_id: session_id.filter(|s| !s.trim().is_empty()),
         workspace: PathBuf::from(workspace_path),
@@ -1027,27 +1059,44 @@ async fn send_message_inner_with_sink(
     // Chat sends only: plugin and mission turns report on their own event
     // streams, and the idle process reports on the chat one. Computer-use
     // sends must launch fresh — the driver is mounted via launch flags.
-    if engine == "claude" && Arc::ptr_eq(&sink, &state.sink) && computer_use != Some(true) {
+    if engine == "claude"
+        && Arc::ptr_eq(&sink, &state.sink)
+        && computer_use != Some(true)
+        && session_id
+            .as_deref()
+            .is_some_and(|id| state.processes.has_idle_followup(id))
+    {
         let workspace = PathBuf::from(&workspace_path);
         let images = image_paths.clone().unwrap_or_default();
         let effective = effective_prompt(&prompt, prompt_contributions.clone());
-        let prefs = registry::FollowupPrefs {
+        let mut prefs = registry::FollowupPrefs {
             model: model.clone(),
             effort: effort.clone(),
-            permission: permission.clone(),
-            provider_id: provider_id.clone(),
+            permission: permission.clone().filter(|s| !s.trim().is_empty()),
+            provider_id: provider_id.clone().filter(|s| !s.trim().is_empty()),
             memory_bot: memory_bot.clone(),
             allowed_tools: allowed_tools.clone(),
-            // Only non-computer-use sends reach this branch.
             computer_use: false,
         };
-        if let Some(live_run) = deliver_to_idle_followup(
-            &state.processes,
-            session_id.as_deref(),
-            &prefs,
-            || images::claude_stdin_message(&effective, &images, &workspace),
-        )
-        .await?
+        // 读取配置成功后再领取驻留进程，解析失败时保留后台任务。
+        let prefs = tauri::async_runtime::spawn_blocking(move || {
+            let options = resolve_launch_options(
+                "claude",
+                prefs.provider_id.as_deref(),
+                prefs.model,
+                prefs.effort,
+            )?;
+            prefs.model = options.model;
+            prefs.effort = options.effort;
+            Ok::<_, String>(prefs)
+        })
+        .await
+        .map_err(|e| format!("resolve follow-up settings failed: {e}"))??;
+        if let Some(live_run) =
+            deliver_to_idle_followup(&state.processes, session_id.as_deref(), &prefs, || {
+                images::claude_stdin_message(&effective, &images, &workspace)
+            })
+            .await?
         {
             return Ok(SendResult {
                 run_id: live_run,
@@ -3523,6 +3572,36 @@ mod retry_lifecycle_tests {
             .map(|id| serde_json::json!({"task_id":id,"task_type":"local_bash"}))
             .collect();
         serde_json::json!({"type":"system","subtype":"background_tasks_changed","tasks":tasks})
+    }
+
+    #[tokio::test]
+    async fn claude_background_subagent_does_not_resume_parent_turn() {
+        use serde_json::json;
+
+        let mut followup = claude_text_delta("parent reply");
+        followup["parent_tool_use_id"] = Value::Null;
+        let events = replay_engine_output(
+            "claude",
+            Box::new(claude::ClaudeEngine::new()),
+            &[
+                json!({"type":"system","subtype":"background_tasks_changed",
+                    "tasks":[{"task_id":"bg1","task_type":"local_agent"}]}),
+                claude_result(),
+                // CLI 2.1.346 sends child tool results as full user messages.
+                json!({"type":"assistant","parent_tool_use_id":"agent1",
+                    "message":{"model":"child-model","content":[{"type":"tool_use","id":"read1","name":"Read"}]}}),
+                json!({"type":"user","parent_tool_use_id":"agent1","message":{"content":[
+                    {"type":"tool_result","tool_use_id":"read1","content":"child output"}]}}),
+                json!({"type":"system","subtype":"task_notification","task_id":"bg1","status":"completed"}),
+                claude_tasks_changed(&[]),
+                followup,
+                claude_result(),
+            ],
+        )
+        .await;
+        let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["done", "turn_resumed", "delta", "done"]);
+        assert_eq!(events[2]["data"], "parent reply");
     }
 
     /// Event order captured from the real CLI (`run_in_background` Bash):

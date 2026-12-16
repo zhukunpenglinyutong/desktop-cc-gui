@@ -296,6 +296,16 @@ impl Engine for ClaudeEngine {
             return;
         };
         let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        // 子代理与主轮次共用 stdout。子代理的工具结果也会生成 Message，
+        // 必须在更新主轮次状态前隔离，否则会提前触发 turn_resumed。
+        if matches!(event_type, "assistant" | "user" | "stream_event")
+            && value
+                .get("parent_tool_use_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+        {
+            return;
+        }
         match event_type {
             "system" => {
                 push_session_id(&value, "session_id", out);
@@ -1152,6 +1162,26 @@ mod tests {
         assert!(!out
             .iter()
             .any(|event| matches!(event, EngineEvent::SlashCommands(_))));
+    }
+
+    #[test]
+    fn subagent_stream_does_not_change_parent_tool_state() {
+        let engine = ClaudeEngine::new();
+        let mut out = Vec::new();
+        for event in [
+            serde_json::json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"tool_use","id":"child1","name":"Read","input":{}}}),
+            serde_json::json!({"type":"content_block_delta","index":1,
+                "delta":{"type":"text_delta","text":"child"}}),
+        ] {
+            engine.parse_line(
+                &serde_json::json!({"type":"stream_event","parent_tool_use_id":"agent1","event":event}).to_string(),
+                &mut out,
+            );
+        }
+        assert!(out.is_empty());
+        assert!(engine.pending_tool_json.lock().unwrap().is_empty());
+        assert!(engine.tool_names.lock().unwrap().is_empty());
     }
 
     #[test]
