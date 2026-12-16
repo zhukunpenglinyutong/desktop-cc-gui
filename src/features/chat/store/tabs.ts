@@ -603,37 +603,50 @@ export function createTabActions(
             t.engine === engine &&
             t.workspacePath === active.workspacePath,
         );
-        // Carry unsent drafts / session state over to the new key.
+        const destinationDraft = s.drafts[newKey];
+        const destinationAttachments = s.composerAttachments[newKey];
+        const destinationOwnsDraft =
+          destinationDraft !== undefined || !isEmptyAttachments(destinationAttachments);
+        // Carry one pending conversation as a unit. If the destination already
+        // has its own composer state, keep the source pending tab and its
+        // summary separate instead of copying only bySession (which would make
+        // the destination's ordinary draft send with the source continuation).
+        const keepSourcePending = Boolean(existing && destinationOwnsDraft);
+        const moveSourceState = !keepSourcePending;
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
-        if (bySession[oldKey] && !bySession[newKey])
+        if (moveSourceState && bySession[oldKey] && !bySession[newKey])
           bySession[newKey] = bySession[oldKey];
-        delete bySession[oldKey];
+        if (moveSourceState) delete bySession[oldKey];
         // The text the user is looking at belongs to the tab the picker is
         // retargeting, so it wins over an empty destination draft. A
         // destination that already holds typed text keeps it (the tab was
         // folded into, not replaced), but an empty string is not a draft.
-        if (drafts[oldKey] !== undefined) {
+        if (moveSourceState && drafts[oldKey] !== undefined) {
           if (!drafts[newKey]) drafts[newKey] = drafts[oldKey];
           delete drafts[oldKey];
         }
         // Un-sent attachments belong to the tab being retargeted, exactly like
         // its draft: the pending tab keeps its pictures across the switch.
-        const attachments = moveComposerState(s, oldKey, newKey);
+        const attachments = moveSourceState
+          ? moveComposerState(s, oldKey, newKey)
+          : {};
         let openTabs: ActiveSession[];
         let nextActive: ActiveSession;
         if (existing) {
           // A pending tab for this engine+workspace already exists: fold
           // into it instead of stacking a duplicate.
-          openTabs = s.openTabs.filter(
-            (t) =>
-              !sameTab(
-                t,
-                active.engine,
-                active.sessionId,
-                active.workspacePath,
-              ),
-          );
+          openTabs = keepSourcePending
+            ? s.openTabs
+            : s.openTabs.filter(
+                (t) =>
+                  !sameTab(
+                    t,
+                    active.engine,
+                    active.sessionId,
+                    active.workspacePath,
+                  ),
+              );
           nextActive = existing;
         } else {
           // Engine retarget: the old engine's model/effort overrides don't

@@ -309,6 +309,45 @@ describe("per-session composer selection", () => {
     expect(s.active?.effort).toBeUndefined();
   });
 
+  it("keeps an existing target draft separate from the source summary on engine switch", async () => {
+    const source = { engine: "omp", sessionId: null, workspacePath: WS };
+    const target = { engine: "codex", sessionId: null, workspacePath: WS };
+    const sourceKey = sessionKey(source.engine, source.sessionId, WS);
+    const targetKey = sessionKey(target.engine, target.sessionId, WS);
+    const sourceContinuation = "Earlier OMP question and answer";
+    const sourceAttachments = { images: ["omp-edit.png"], previews: {}, error: null };
+    const targetAttachments = { images: ["codex-draft.png"], previews: {}, error: null };
+    useChatStore.setState({
+      active: source,
+      activeEngine: "omp",
+      openTabs: [source, target],
+      drafts: { [sourceKey]: "编辑 OMP 第二句", [targetKey]: "Codex 新聊天草稿" },
+      composerAttachments: { [sourceKey]: sourceAttachments, [targetKey]: targetAttachments },
+      bySession: {
+        [sourceKey]: { ...EMPTY_SESSION, continuation: sourceContinuation, rewindAttachments: true },
+      },
+    });
+
+    useChatStore.getState().setActiveEngine("codex");
+    const switched = useChatStore.getState();
+    expect(switched.active).toEqual(target);
+    expect(switched.drafts[sourceKey]).toBe("编辑 OMP 第二句");
+    expect(switched.drafts[targetKey]).toBe("Codex 新聊天草稿");
+    expect(switched.composerAttachments[sourceKey]).toEqual(sourceAttachments);
+    expect(switched.composerAttachments[targetKey]).toEqual(targetAttachments);
+    expect(switched.bySession[sourceKey]?.continuation).toBe(sourceContinuation);
+    expect(switched.bySession[targetKey]?.continuation).toBeUndefined();
+
+    await switched.send("Codex 新聊天草稿", targetAttachments.images, undefined, target);
+    expect(vi.mocked(ipc.sendMessage)).toHaveBeenCalledWith(expect.objectContaining({
+      engine: "codex",
+      sessionId: null,
+      prompt: "Codex 新聊天草稿",
+      imagePaths: targetAttachments.images,
+      promptContributions: [],
+    }));
+  });
+
   it("announces the picker switch to plugins only when the tab actually retargets", () => {
     const seen: unknown[] = [];
     const dispose = pluginBus.on(SESSION_ACTIVATED_TOPIC, (data) => seen.push(data));
