@@ -119,7 +119,7 @@ pub(super) async fn run_probe_detailed(
     run_probe_with_budget(bin, args, probe, PROBE_TIMEOUT).await
 }
 
-async fn run_probe_with_budget(
+pub(super) async fn run_probe_with_budget(
     bin: &str,
     args: &[&str],
     probe: &str,
