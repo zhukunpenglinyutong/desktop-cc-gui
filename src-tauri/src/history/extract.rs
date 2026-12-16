@@ -393,6 +393,10 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     let mut messages = Vec::<Message>::new();
     let mut seq = 0i64;
     let mut last_user_ts: Option<i64> = None;
+    // Codex token_count and OpenCode tool-only steps may report usage without
+    // a visible assistant row. Keep such usage inside its source user turn.
+    let mut turn_start = 0usize;
+    let mut pending_turn_usage: Option<Value> = None;
     // tool call id -> index in `messages`. Results arrive in completion order,
     // so pairing them back up by the latest row still missing one mislabels
     // parallel calls; the id is what actually names the call.
@@ -401,20 +405,11 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         // A post-compaction context reading belongs to the marker. Replacing
         // the preceding assistant's usage would change a completed reply.
         if row.role == "__usage__" {
-            if let Some(last) = messages.iter_mut().rev().find(|m| {
+            pending_turn_usage = add_historical_usage(pending_turn_usage, row.usage);
+            if let Some(last) = messages[turn_start..].iter_mut().rev().find(|m| {
                 matches!(m.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE)
             }) {
-                let mut new_usage = row.usage;
-                if let (Some(prev), Some(next)) = (last.usage.as_ref(), new_usage.as_mut()) {
-                    if let (Some(mcw), Some(obj)) =
-                        (prev.get("model_context_window"), next.as_object_mut())
-                    {
-                        if !obj.contains_key("model_context_window") {
-                            obj.insert("model_context_window".to_string(), mcw.clone());
-                        }
-                    }
-                }
-                last.usage = new_usage;
+                last.usage = add_historical_usage(last.usage.take(), pending_turn_usage.take());
             }
             continue;
         }
@@ -455,6 +450,10 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         }
         let parsed_ts = row.ts.as_deref().and_then(super::parse_ts_ms_str);
         if row.role == "user" {
+            // Without a reply in this turn, attribution is unknown; discard at
+            // the next question instead of backfilling an older answer.
+            pending_turn_usage = None;
+            turn_start = messages.len();
             last_user_ts = parsed_ts;
         }
         let duration_ms = row.duration_ms.or_else(|| {
@@ -472,6 +471,10 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         if let Some(id) = &call_id {
             call_rows.insert(id.clone(), messages.len());
         }
+        let mut usage = row.usage;
+        if row.role == "assistant" || row.role == COMPACT_SUMMARY_ROLE {
+            usage = add_historical_usage(usage, pending_turn_usage.take());
+        }
         messages.push(Message {
             seq,
             role: row.role,
@@ -482,7 +485,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             args: row.args,
             result: row.result,
             todos: row.todos,
-            usage: row.usage,
+            usage,
             model: row.model,
             effort: row.effort,
             duration_ms,
@@ -490,6 +493,25 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         });
     }
     ParsedSession { messages }
+}
+
+/// Combine counters from separate source steps in one user turn.
+fn add_historical_usage(previous: Option<Value>, next: Option<Value>) -> Option<Value> {
+    let (previous, next) = match (previous, next) {
+        (Some(previous), Some(next)) => (previous, next),
+        (previous, next) => return previous.or(next),
+    };
+    let (Some(mut previous), Some(next)) = (previous.as_object().cloned(), next.as_object()) else {
+        return Some(next.clone());
+    };
+    for (key, value) in next {
+        if let (Some(total), Some(count)) = (previous.get(key).and_then(Value::as_i64), value.as_i64()) {
+            previous.insert(key.clone(), Value::from(total.saturating_add(count)));
+        } else {
+            previous.insert(key.clone(), value.clone());
+        }
+    }
+    Some(Value::Object(previous))
 }
 
 /// Bounded scan accumulator: keeps only what the sessions table stores.
@@ -2582,6 +2604,33 @@ mod tests {
         })).unwrap();
         assert_eq!(opencode_zero["cache_read_input_tokens"], 0);
         assert_eq!(opencode_zero["cache_creation_input_tokens"], 0);
+    }
+
+    #[test]
+    fn historical_usage_stays_with_its_question_and_combines_tool_steps() {
+        let usage = |input, cache| LineRow {
+            usage: Some(serde_json::json!({
+                "input_tokens": input, "cache_read_input_tokens": cache
+            })),
+            ..LineRow::new("__usage__", String::new(), None)
+        };
+        let parsed = fold_rows(vec![
+            LineRow::new("user", "first question".into(), None),
+            LineRow {
+                usage: Some(serde_json::json!({"input_tokens":100,"cache_read_input_tokens":20})),
+                ..LineRow::new("assistant", "first answer".into(), None)
+            },
+            LineRow::new("user", "second question".into(), None),
+            usage(100, 90),
+            LineRow::new("tool", "search".into(), None),
+            usage(100, 10),
+            LineRow::new("assistant", "second answer".into(), None),
+        ]);
+        let replies: Vec<_> = parsed.messages.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(replies[0].usage.as_ref().unwrap()["cache_read_input_tokens"], 20);
+        assert_eq!(replies[1].usage.as_ref().unwrap()["input_tokens"], 200);
+        assert_eq!(replies[1].usage.as_ref().unwrap()["cache_read_input_tokens"], 100);
+        assert_eq!(100 * 100 / 200, 50);
     }
 
     #[test]
