@@ -61,6 +61,7 @@ export interface UseComposerPickersArgs {
   /** Popover anchor / outside-press root owned by the Composer wrapper. */
   wrapperRef: RefObject<HTMLDivElement | null>;
   workspacePath?: string;
+  engine?: string;
   value?: string;
   /** Last text the composer emitted upward (echo suppression). */
   lastEmittedRef: MutableRefObject<string>;
@@ -110,6 +111,7 @@ export function useComposerPickers({
   editableRef,
   wrapperRef,
   workspacePath,
+  engine,
   value,
   lastEmittedRef,
   emitChange,
@@ -138,7 +140,7 @@ export function useComposerPickers({
     bot: selectedBot,
     select: selectBot,
     clear: clearSelectedBot,
-  } = useSelectedBot(workspacePath ?? "", activeSessionId);
+  } = useSelectedBot(workspacePath ?? "", activeSessionId, engine ?? useChatStore.getState().activeEngine);
 
   // One detection pass per input, priority `/` > `@` > `#` > `!`
   // (desktop-cc-gui parity: a line-start slash owns the completion surface;

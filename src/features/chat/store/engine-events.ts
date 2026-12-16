@@ -1184,7 +1184,7 @@ function onSession(
   }
   // The pinned agent followed the draft key; move it onto the native id so
   // the next send in this tab injects it again.
-  if (!independent) migrateSelectedBot(workspacePath, nativeId);
+  if (!independent) migrateSelectedBot(workspacePath, nativeId, event.engine);
   // The auto-compaction threshold/toggle follows the draft too: a value set on
   // a brand-new chat must survive the adoption of the native session id.
   if (!independent) migrateAutoCompactSettings(

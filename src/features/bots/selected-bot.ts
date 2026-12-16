@@ -6,7 +6,7 @@ import { avatarFromLegacyIcon } from "./bot-avatar-model";
 
 /**
  * Per-thread pinned bot, persisted across restarts. Draft tabs (no session id
- * yet) share the `${root}::draft` slot; when the engine stamps a native session
+ * yet) use an engine-scoped draft slot; when the engine stamps a native session
  * id, `migrateSelectedBot` moves the entry onto the real key so the selection
  * survives the draft → session transition.
  *
@@ -41,7 +41,8 @@ export interface SelectedBot {
   assembledAt?: number;
 }
 
-export function selectedBotKey(root: string, sessionId: string | null): string {
+export function selectedBotKey(root: string, sessionId: string | null, engine?: string): string {
+  if (sessionId === null && engine) return `${root}::${DRAFT_SESSION}:${engine}`;
   return `${root}::${sessionId ?? DRAFT_SESSION}`;
 }
 
@@ -108,7 +109,7 @@ interface SelectedBotState {
   /** Merge fields into an existing pick (used to freeze the prompt block). */
   patch(key: string, patch: Partial<SelectedBot>): void;
   clear(key: string): void;
-  migrate(root: string, sessionId: string): void;
+  migrate(root: string, sessionId: string, engine?: string): void;
   /** Drop a bot from every thread (a deleted bot must not stay pinned). */
   forgetBot(botId: string): void;
 }
@@ -144,9 +145,9 @@ const useSelectedBotStore = create<SelectedBotState>((set, get) => ({
       delete next[key];
       return persist(next);
     }),
-  migrate: (root, sessionId) =>
+  migrate: (root, sessionId, engine) =>
     set((s) => {
-      const draftKey = selectedBotKey(root, null);
+      const draftKey = selectedBotKey(root, null, engine);
       const nextKey = selectedBotKey(root, sessionId);
       const bot = s.byThread[draftKey];
       if (!bot || s.byThread[nextKey]) return s;
@@ -169,8 +170,8 @@ const useSelectedBotStore = create<SelectedBotState>((set, get) => ({
 }));
 
 /** Hook for the composer pickers: the bot pinned to this thread. */
-export function useSelectedBot(root: string, sessionId: string | null) {
-  const key = selectedBotKey(root, sessionId);
+export function useSelectedBot(root: string, sessionId: string | null, engine?: string) {
+  const key = selectedBotKey(root, sessionId, engine);
   const bot = useSelectedBotStore((s) => s.byThread[key] ?? null);
   const selectEntry = useSelectedBotStore((s) => s.select);
   const clearEntry = useSelectedBotStore((s) => s.clear);
@@ -188,16 +189,18 @@ export function useSelectedBot(root: string, sessionId: string | null) {
 export function getSelectedBot(
   root: string,
   sessionId: string | null,
+  engine?: string,
 ): SelectedBot | null {
-  return useSelectedBotStore.getState().byThread[selectedBotKey(root, sessionId)] ?? null;
+  return useSelectedBotStore.getState().byThread[selectedBotKey(root, sessionId, engine)] ?? null;
 }
 
 /** Monotonic per-thread pick version; freezing or refreshing the prompt does not change it. */
 export function getSelectedBotSelectionVersion(
   root: string,
   sessionId: string | null,
+  engine?: string,
 ): number {
-  return selectionVersions.get(selectedBotKey(root, sessionId)) ?? 0;
+  return selectionVersions.get(selectedBotKey(root, sessionId, engine)) ?? 0;
 }
 
 /** Non-hook select, the write half of getSelectedBot (send path, tests). */
@@ -205,22 +208,23 @@ export function selectSelectedBot(
   root: string,
   sessionId: string | null,
   bot: SelectedBot,
+  engine?: string,
 ): void {
-  useSelectedBotStore.getState().select(selectedBotKey(root, sessionId), bot);
+  useSelectedBotStore.getState().select(selectedBotKey(root, sessionId, engine), bot);
 }
 
 /** Move a saved draft's exact selection, including its frozen prompt. */
-export function restoreSelectedBot(root: string, sessionId: string | null, bot: SelectedBot | null): void {
+export function restoreSelectedBot(root: string, sessionId: string | null, bot: SelectedBot | null, engine?: string): void {
   const store = useSelectedBotStore.getState();
-  const key = selectedBotKey(root, sessionId);
+  const key = selectedBotKey(root, sessionId, engine);
   if (!bot) { store.clear(key); return; }
   store.restore(key, bot);
 }
 
 /** Non-hook clear for the send path (e.g. a built-in pick whose catalog
  *  entry was disabled since). */
-export function clearSelectedBot(root: string, sessionId: string | null): void {
-  useSelectedBotStore.getState().clear(selectedBotKey(root, sessionId));
+export function clearSelectedBot(root: string, sessionId: string | null, engine?: string): void {
+  useSelectedBotStore.getState().clear(selectedBotKey(root, sessionId, engine));
 }
 
 /** Freeze the assembled prompt block onto this thread's pick. */
@@ -228,22 +232,23 @@ export function freezeSelectedBotBlock(
   root: string,
   sessionId: string | null,
   block: string,
+  engine?: string,
 ): void {
   useSelectedBotStore
     .getState()
-    .patch(selectedBotKey(root, sessionId), { block, assembledAt: Date.now() });
+    .patch(selectedBotKey(root, sessionId, engine), { block, assembledAt: Date.now() });
 }
 
 /** Drop the frozen block so the next send re-assembles it (刷新上下文). */
-export function refreshSelectedBotBlock(root: string, sessionId: string | null): void {
+export function refreshSelectedBotBlock(root: string, sessionId: string | null, engine?: string): void {
   useSelectedBotStore
     .getState()
-    .patch(selectedBotKey(root, sessionId), { block: undefined, assembledAt: undefined });
+    .patch(selectedBotKey(root, sessionId, engine), { block: undefined, assembledAt: undefined });
 }
 
 /** Move a draft-tab selection onto the freshly stamped native session id. */
-export function migrateSelectedBot(root: string, sessionId: string): void {
-  useSelectedBotStore.getState().migrate(root, sessionId);
+export function migrateSelectedBot(root: string, sessionId: string, engine?: string): void {
+  useSelectedBotStore.getState().migrate(root, sessionId, engine);
 }
 
 /** Forget a deleted bot everywhere it was pinned. */

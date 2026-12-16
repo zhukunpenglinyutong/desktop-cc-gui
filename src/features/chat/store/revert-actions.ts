@@ -156,8 +156,8 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     const { engine, sessionId, workspacePath, turnAnchor } = args;
     const key = sessionKey(engine, sessionId, workspacePath);
     const pendingKey = sessionKey(engine, null, workspacePath);
-    const pendingBot = getSelectedBot(workspacePath, null);
-    const sourceBot = getSelectedBot(workspacePath, sessionId);
+    const pendingBot = getSelectedBot(workspacePath, null, engine);
+    const sourceBot = getSelectedBot(workspacePath, sessionId, engine);
     set((s) => ({ actionError: null, forkingByKey: { ...s.forkingByKey, [key]: true } }));
     let lockedPending = false;
     try {
@@ -263,7 +263,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
           pendingRuntimeSwitch: isPending && handoff?.targetEngine === engine && handoff.workspacePath === workspacePath ? null : handoff,
         };
       });
-      restoreSelectedBot(workspacePath, replacement.sessionId, sourceBot);
+      restoreSelectedBot(workspacePath, replacement.sessionId, sourceBot, replacement.engine);
       if (replacement.sessionId) {
         try {
           await get().selectSession(replacement.engine, replacement.sessionId, replacement.workspacePath);

@@ -188,12 +188,12 @@ export function createMessagingActions(
     // the model has already been primed with (and the prefix cache holds).
     const selectedBot = options?.includeSelectedBot === false
       ? null
-      : getSelectedBot(tab.workspacePath, tab.sessionId);
+      : getSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
     // A pick can change A → B → A while preparation is pending. Compare its
     // version, not just its id, without treating our own prompt freeze as a pick.
-    const selectionVersion = getSelectedBotSelectionVersion(tab.workspacePath, tab.sessionId);
+    const selectionVersion = getSelectedBotSelectionVersion(tab.workspacePath, tab.sessionId, tab.engine);
     const selectionIsCurrent = () => options?.includeSelectedBot === false ||
-      getSelectedBotSelectionVersion(tab.workspacePath, tab.sessionId) === selectionVersion;
+      getSelectedBotSelectionVersion(tab.workspacePath, tab.sessionId, tab.engine) === selectionVersion;
     // 记忆工具每次发送都要重新挂载（每次发送都是一个新进程）；冻结的只是
     // 提示词。能挂的条件：选中了自定义 Bot、它开着记忆、这个引擎支持 MCP。
     const pinnedBot = selectedBot ? botById(selectedBot.id) : null;
@@ -222,11 +222,11 @@ export function createMessagingActions(
               bot: builtInBotShell(resolved.name, resolved.prompt),
             }).text,
           });
-          freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
+          freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block, tab.engine);
           prompt += `\n\n${block}`;
         } catch {
           if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return;
-          clearSelectedBot(tab.workspacePath, tab.sessionId);
+          clearSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
           agentResolveError = i18n.t("chat.agentUnavailable");
         }
       } else {
@@ -234,12 +234,12 @@ export function createMessagingActions(
         if (bot) {
           const block = await buildBotPromptBlock(bot, { memoryToolAvailable });
           if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return;
-          freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
+          freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block, tab.engine);
           prompt += `\n\n${block}`;
         } else {
           // The bot was deleted between picking and sending. Say so instead
           // of silently sending a bare prompt the user did not ask for.
-          clearSelectedBot(tab.workspacePath, tab.sessionId);
+          clearSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
           agentResolveError = i18n.t("chat.botUnavailable");
         }
       }
@@ -536,7 +536,7 @@ export function createMessagingActions(
       if (result.sessionId && !tab.sessionId
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
         // Preassigned native id (grok): adopt immediately.
-        if (!independent) migrateSelectedBot(tab.workspacePath, result.sessionId);
+        if (!independent) migrateSelectedBot(tab.workspacePath, result.sessionId, tab.engine);
         const newKey = sessionKey(
           engine,
           result.sessionId,

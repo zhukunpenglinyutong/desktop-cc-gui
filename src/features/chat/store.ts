@@ -96,7 +96,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     const sessionId = tab?.sessionId ?? meta?.sessionId;
     const workspacePath = tab?.workspacePath ?? meta?.workspacePath;
     if (!engine || !sessionId || !workspacePath) return null;
-    const selected = getSelectedBot(workspacePath, sessionId);
+    const selected = getSelectedBot(workspacePath, sessionId, engine);
     const bot = selected ? botById(selected.id) : null;
     const schedule = reviewSchedule(bot);
     if (!bot || !schedule) return null;
