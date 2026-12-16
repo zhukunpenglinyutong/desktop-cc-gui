@@ -7,7 +7,7 @@ import { Composer, StatusBar } from "./ai-chat-composer";
 import { getProxyQuickToggleAction } from "./proxy-toggle";
 import { ipc, type AppSettings } from "@/lib/ipc";
 import { extractText, getCaretOffset } from "./file-tags";
-import { clearPromptHistory, recordPrompt } from "@/features/chat/prompt-history";
+import { clearPromptHistory, getPromptPasteRecovery, recordPrompt } from "@/features/chat/prompt-history";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
@@ -200,6 +200,26 @@ describe("Composer 中文编辑与历史召回", () => {
     });
     await key("Enter", { keyCode: 13 });
     expect(onSubmit).toHaveBeenCalledExactlyOnceWith("下一次输入");
+  });
+});
+
+describe("long paste prompt history recovery", () => {
+  afterEach(() => clearPromptHistory());
+
+  it("keeps queued long-paste recovery in memory when history recalls its mention", () => {
+    const mention = '@"/home/user/.ccgui/pasted-texts/paste-example.txt"';
+    const original = "长粘贴😀".repeat(1500);
+    recordPrompt(`请检查 ${mention}`, { [mention]: { inserted: mention, original } });
+
+    expect(getPromptPasteRecovery(`请检查 ${mention}`)?.[mention]).toEqual({ inserted: mention, original });
+    expect(localStorage.getItem("ccgui-next.promptHistory")).not.toContain(original);
+  });
+
+  it("has no recovery payload for old persisted history and requires reattachment", () => {
+    const mention = '@"/home/user/.ccgui/pasted-texts/paste-expired.txt"';
+    recordPrompt(`请检查 ${mention}`);
+
+    expect(getPromptPasteRecovery(`请检查 ${mention}`)).toBeUndefined();
   });
 });
 

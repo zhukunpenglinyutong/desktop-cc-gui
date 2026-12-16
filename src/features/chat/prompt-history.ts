@@ -7,6 +7,7 @@
  */
 
 import { readStoredBool, readStoredJson, writeStored } from "@/lib/storage";
+import type { PastedTextAttachments } from "@/lib/ipc";
 
 const ITEMS_KEY = "ccgui-next.promptHistory";
 const COUNTS_KEY = "ccgui-next.promptHistoryCounts";
@@ -18,6 +19,9 @@ const MAX_TEXT_LENGTH = 300;
 
 let cachedItems: string[] | null = null;
 let cachedCounts: Record<string, number> | null = null;
+// Recovery payloads stay in memory only: prompt history must never persist the
+// potentially very large clipboard contents in localStorage.
+const pasteRecovery = new Map<string, PastedTextAttachments>();
 
 function validateItems(value: unknown): string[] | null {
   if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) return null;
@@ -42,19 +46,28 @@ export function getPromptCounts(): Record<string, number> {
   return cachedCounts;
 }
 
-export function recordPrompt(text: string): void {
+export function recordPrompt(text: string, pastedTexts?: PastedTextAttachments): void {
   const entry = text.trim().slice(0, MAX_TEXT_LENGTH);
   if (!entry) return;
   const items = getPromptHistory();
   const existing = items.indexOf(entry);
   if (existing !== -1) items.splice(existing, 1);
   items.push(entry);
+  if (pastedTexts) {
+    const retained = Object.fromEntries(Object.entries(pastedTexts).filter(([mention]) => entry.includes(mention)));
+    if (Object.keys(retained).length) pasteRecovery.set(entry, structuredClone(retained));
+  }
   while (items.length > MAX_ITEMS) items.shift();
   const counts = getPromptCounts();
   counts[entry] = (counts[entry] ?? 0) + 1;
   writeStored(ITEMS_KEY, JSON.stringify(items));
   writeStored(COUNTS_KEY, JSON.stringify(counts));
   window.dispatchEvent(new CustomEvent(CHANGED_EVENT));
+}
+
+/** Runtime-only recovery for a recalled long-paste prompt. */
+export function getPromptPasteRecovery(text: string): PastedTextAttachments | undefined {
+  return pasteRecovery.get(text.trim().slice(0, MAX_TEXT_LENGTH));
 }
 /** Remove one entry (and its usage count). */
 export function deletePrompt(text: string): void {
