@@ -589,6 +589,20 @@ type SubagentFold = Vec<(usize, Message)>;
 /// Turn boundaries remain so a reopened session never treats an old spawn as new.
 fn subagent_fold(messages: &[Message]) -> SubagentFold {
     let mut rows = SubagentFold::new();
+    let failed_tool_ids: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .filter(|message| message.result.as_ref().is_some_and(|result| {
+            ["isError", "is_error"].iter().any(|key| result.get(key).and_then(serde_json::Value::as_bool) == Some(true))
+                || result.get("status").and_then(serde_json::Value::as_str) == Some("failed")
+        }))
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .chain(messages.iter().filter(|message| message.role == "__agent_status__").filter_map(|message| {
+            let task = message.result.as_ref()?.get("claudeTask")?;
+            (task.get("status").and_then(serde_json::Value::as_str) == Some("failed"))
+                .then(|| task.get("tool_use_id").and_then(serde_json::Value::as_str)).flatten()
+        }))
+        .collect();
     let mut last_user = None;
     let mut needs_boundary = false;
     for (index, message) in messages.iter().enumerate() {
@@ -600,7 +614,15 @@ fn subagent_fold(messages: &[Message]) -> SubagentFold {
             last_user = Some(message);
             continue;
         }
-        let delegation = message.role == "tool" && is_subagent_history_tool(message);
+        // Keep failed tool receipts in the compact session fold. The timeline
+        // may page the original call out of view, while the failure notification
+        // remains relevant after reopening; retaining the tool id and failure
+        // state lets the client associate that receipt with its original call.
+        let failed_tool = message.role == "tool" && (message.tool_call_id.as_deref().is_some_and(|id| failed_tool_ids.contains(id)) || message.result.as_ref().is_some_and(|result| {
+            ["isError", "is_error"].iter().any(|key| result.get(key).and_then(serde_json::Value::as_bool) == Some(true))
+                || result.get("status").and_then(serde_json::Value::as_str) == Some("failed")
+        }));
+        let delegation = message.role == "tool" && (is_subagent_history_tool(message) || failed_tool);
         let boundary = needs_boundary && matches!(message.role.as_str(), "assistant" | "thinking");
         if !delegation && !boundary {
             continue;
@@ -707,7 +729,7 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
         result: if delegation {
             message.result.as_ref().map(|result| {
                 let mut state = serde_json::Map::new();
-                for key in ["details", "claudeTask", "isError", "is_error", "status", "exitCode", "exit_code"] {
+                for key in ["details", "claudeTask", "isError", "is_error", "status", "exitCode", "exit_code", "aggregatedOutput"] {
                     if let Some(value) = result.get(key) { state.insert(key.into(), value.clone()); }
                 }
                 if state.is_empty() { serde_json::Value::Bool(true) }
@@ -4003,6 +4025,40 @@ mod tests {
         assert_eq!(visible.len(), 51);
         assert_eq!(visible.first().unwrap().seq, 0);
         assert!(older.next_before.is_none());
+    }
+
+    #[test]
+    fn paged_history_keeps_old_background_bash_call_and_failure_receipt() {
+        let mut bash = plain(0, "tool");
+        bash.text = "bash · sleep 30".into();
+        bash.tool_call_id = Some("background-bash-1".into());
+        bash.args = Some(json!({"command": "sleep 30"}));
+        bash.result = Some(json!({"isError": true, "aggregatedOutput": "Exit code 1"}));
+        let mut messages = vec![bash];
+        messages.extend((1..=110).map(|seq| {
+            let mut read = plain(seq, "tool");
+            read.text = format!("Read · file-{seq}.txt");
+            read.tool_call_id = Some(format!("read-{seq}"));
+            read
+        }));
+        let mut failure = plain(111, "__agent_status__");
+        failure.result = Some(json!({"claudeTask": {"id": "bg-1", "tool_use_id": "background-bash-1", "status": "failed", "summary": "Exit code 1"}}));
+        messages.push(failure);
+
+        let fold = subagent_fold(&messages);
+        let cached = CachedSession { parsed: ParsedSession { messages }, fold, footprint: 0 };
+        let page = page_from_cached(&cached, Some(100), None);
+        let full = page_from_cached(&cached, Some(500), None);
+        assert_eq!(page.messages.iter().filter(|m| m.role != "__agent_status__").count(), 100);
+        assert_eq!(full.messages.iter().filter(|m| m.role != "__agent_status__").count(), 111);
+
+        let summarized_call = page.subagent_history.iter().find(|m| m.tool_call_id.as_deref() == Some("background-bash-1") && m.args.is_some()).expect("old Bash call identity survives pagination");
+        assert_eq!(summarized_call.args.as_ref().unwrap()["command"], "sleep 30");
+        assert_eq!(summarized_call.result.as_ref().unwrap()["isError"], true);
+        assert_eq!(summarized_call.result.as_ref().unwrap()["aggregatedOutput"], "Exit code 1");
+        let failed_status = page.messages.iter().find(|m| m.result.as_ref().and_then(|r| r.get("claudeTask")).and_then(|task| task.get("status")).and_then(serde_json::Value::as_str) == Some("failed")).expect("background failure notification survives pagination");
+        assert_eq!(failed_status.result.as_ref().unwrap()["claudeTask"]["tool_use_id"], summarized_call.tool_call_id.as_deref().unwrap());
+        assert!(full.messages.iter().any(|m| m.tool_call_id.as_deref() == Some("background-bash-1") && m.result.is_some()));
     }
 
     /// Cutting the cached full fold at a page start must reproduce a fresh
