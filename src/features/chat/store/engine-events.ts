@@ -27,6 +27,7 @@ import { moveComposerState } from "./attachments";
 import { migrateAutoCompactSettings } from "../auto-compact-context";
 import {
   EMPTY_SESSION,
+  type SessionState,
   appendToolMessages,
   applyPendingStream,
   bufferStreamPart,
@@ -264,6 +265,15 @@ function bindUnboundRun(event: ChatEngineEvent): boolean {
   if (match === undefined) return false;
   bindRunLifecycle(match, event.runId);
   return true;
+}
+
+/** A session keeps the send placeholder until its acknowledgement arrives.
+ * Treat events for that lifecycle as owned by the placeholder during this
+ * window, while continuing to reject events from every other run. */
+function activeRunOwnsEvent(session: SessionState | undefined, runId: string): boolean {
+  const activeRunId = session?.activeRunId;
+  if (!activeRunId || activeRunId === runId) return true;
+  return runLifecycles.get(runId)?.turnId === activeRunId;
 }
 /** Replay events buffered while multiple pending sends made ownership
  * ambiguous. Call only after binding and routing the real run id. */
@@ -940,7 +950,7 @@ function onSession(
   // foreground tab's workspace (the session would be orphaned there).
   const state = deps.get();
   const routedSession = state.bySession[key];
-  if (routedSession?.activeRunId && routedSession.activeRunId !== event.runId) return;
+  if (!activeRunOwnsEvent(routedSession, event.runId)) return;
   const owner = state.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
@@ -1321,7 +1331,7 @@ function onError(
   deps: EngineEventDeps,
 ) {
   const current = deps.get().bySession[key];
-  if (current?.activeRunId && current.activeRunId !== event.runId) return;
+  if (!activeRunOwnsEvent(current, event.runId)) return;
   const rawError = typeof event.data === "string" ? event.data : "";
   const errorMessage = localizedEngineError(rawError);
   const buffered = flushInternalFrameDelta(event.runId);
@@ -1851,7 +1861,7 @@ function onQuestionSettled(
 
 function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const current = deps.get().bySession[key];
-  if (current?.activeRunId && current.activeRunId !== event.runId) return;
+  if (!activeRunOwnsEvent(current, event.runId)) return;
   // Non-terminal notice (e.g. an upstream 429 the CLI is retrying): show the
   // banner, but the turn is still alive — streaming state, unflushed chunks,
   // and run routing all stay untouched. Cleared by onDone when the turn
@@ -1868,7 +1878,7 @@ function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
  */
 function onRetry(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const current = deps.get().bySession[key];
-  if (current?.activeRunId && current.activeRunId !== event.runId) return;
+  if (!activeRunOwnsEvent(current, event.runId)) return;
   const data = (event.data ?? {}) as {
     attempt?: unknown;
     max?: unknown;
@@ -1934,7 +1944,7 @@ function stampReply(messages: Message[], start: number, fields: Partial<Message>
 
 function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const current = deps.get().bySession[key];
-  if (current?.activeRunId && current.activeRunId !== event.runId) return;
+  if (!activeRunOwnsEvent(current, event.runId)) return;
   // `system/init` advertises the `/` picker's CLI commands, but a SessionStart
   // hook can announce the session before init arrives. Refresh once the turn
   // settles so a catalog fetched during the hook window is not cached for its
@@ -2243,7 +2253,12 @@ export function handleEngineEvents(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     );
     if (key) touchRun(event.runId);
-    if (!key && [...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
+    if (
+      !key &&
+      !event.sessionId &&
+      event.kind !== "session" &&
+      [...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)
+    ) {
       // A native session id alone does not prove which local send owns a
       // broadcast event. Hold it until the send result binds its run id.
       bufferEarlyEvent(event);

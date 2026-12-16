@@ -486,7 +486,9 @@ export function createMessagingActions(
       // migrated the state, bySession[key] is gone and this stays a no-op.
       const sourceKey = knownKey ?? launchKey;
       const sourceSession = get().bySession[sourceKey];
-      if (sourceSession?.activeRunId && sourceSession.activeRunId !== result.runId) return;
+      if (!pendingSend.cancelled && sourceSession?.activeRunId &&
+          sourceSession.activeRunId !== hookRunId &&
+          sourceSession.activeRunId !== result.runId) return;
       const ownsPendingTab = sourceKey === key && get().openTabs.some((t) => t.launchId === hookRunId);
       const ownsComposer = ownsPendingTab || sourceKey === detachedKey;
       const pending = get().bySession[sourceKey];
@@ -534,8 +536,16 @@ export function createMessagingActions(
         set((s) => {
           const bySession = { ...s.bySession };
           if (sourceKey !== newKey && bySession[sourceKey]) {
-            bySession[newKey] = { ...bySession[sourceKey], pendingRunId: undefined };
+            bySession[newKey] = {
+              ...bySession[sourceKey],
+              pendingRunId: undefined,
+              activeRunId: bySession[sourceKey].activeRunId === hookRunId
+                ? result.runId
+                : bySession[sourceKey].activeRunId,
+            };
             delete bySession[sourceKey];
+          } else if (bySession[newKey]?.activeRunId === hookRunId) {
+            bySession[newKey] = { ...bySession[newKey], activeRunId: result.runId };
           }
           // Stamp only the tab that owns this run; blanketing every pending
           // tab of this engine+workspace would create duplicate session tabs.
