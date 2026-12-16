@@ -1271,7 +1271,7 @@ fn delete_session_with_backups(engine: &str, path: &Path) -> Result<(), String> 
         DeleteOutcome::Deleted | DeleteOutcome::AlreadyAbsent => {
             remove_session_backup_files(&backups)
         }
-        DeleteOutcome::Refused => Ok(()),
+        DeleteOutcome::Refused => Err("CCGUI_SESSION_DELETE_REFUSED".into()),
     }
 }
 
@@ -4660,7 +4660,9 @@ mod tests {
         }
         register_history_source(&app_db, "opencode", "ses_blocked", &stray);
 
-        delete_session_blocking(&app_db, "opencode", "ses_blocked").unwrap();
+        assert_eq!(delete_session_blocking(&app_db, "opencode", "ses_blocked").unwrap_err(),
+            "CCGUI_SESSION_DELETE_REFUSED");
+        assert!(find_session_file_path(&app_db, "opencode", "ses_blocked").unwrap().is_some());
 
         assert!(stray.exists(), "refused delete removed the source");
         for backup in &backups {
@@ -4718,7 +4720,9 @@ mod tests {
         std::fs::write(&refused_backup, "previous").unwrap();
         register_history_source(&app_db, "opencode", "bad", &refused);
 
-        delete_session_blocking(&app_db, "opencode", "bad").unwrap();
+        assert_eq!(delete_session_blocking(&app_db, "opencode", "bad").unwrap_err(),
+            "CCGUI_SESSION_DELETE_REFUSED");
+        assert!(find_session_file_path(&app_db, "opencode", "bad").unwrap().is_some());
 
         assert!(db_path.exists());
         assert!(refused_backup.exists(), "SQLite refusal removed its backup");

@@ -358,6 +358,19 @@ pub(super) fn atomic_write_existing(path: &Path, bytes: &[u8]) -> Result<(), Str
 
 fn atomic_write_existing_checked(path: &Path, bytes: &[u8], original: &Metadata, original_bytes: Option<&[u8]>) -> Result<(), String> {
     check_document_size(bytes.len() as u64)?;
+    stage_existing(path, original, original_bytes, |staged| {
+        staged.write_all(bytes).map_err(|e| format!("write staged native source: {e}"))
+    })
+}
+
+/// Stream a replacement through the same identity, permission and conflict
+/// checks as editor saves. The caller owns the original backup policy.
+pub(super) fn stage_existing(
+    path: &Path,
+    original: &Metadata,
+    original_bytes: Option<&[u8]>,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
     let current = regular_source(path)?;
     if !same_source(original, &current) {
         return Err(format!("{SESSION_EDIT_CONFLICT}: native source changed while preparing save"));
@@ -380,7 +393,7 @@ fn atomic_write_existing_checked(path: &Path, bytes: &[u8], original: &Metadata,
             options.mode(0o600);
         }
         let mut staged = options.open(&temp).map_err(|e| format!("stage native source: {e}"))?;
-        staged.write_all(bytes).map_err(|e| format!("write staged native source: {e}"))?;
+        write(&mut staged)?;
         preserve_source_permissions(&source, &staged)?;
         staged.sync_all().map_err(|e| format!("flush staged native source: {e}"))?;
         drop(staged);

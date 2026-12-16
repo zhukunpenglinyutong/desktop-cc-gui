@@ -19,10 +19,12 @@
 
 use serde_json::Value;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const FIRST_LINE_READ_LIMIT: u64 = 256 * 1024;
+/// Private replay versions are addressable by history_base, never by thread.
+pub(crate) const REPLAY_DIR: &str = ".ccgui-replay";
 
 /// One run's rollout tail: the byte offset already read plus the newest
 /// context window seen (records do not carry one themselves).
@@ -152,7 +154,9 @@ pub(crate) fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    stack.push(path);
+                    if entry.file_name() != REPLAY_DIR {
+                        stack.push(path);
+                    }
                 } else if path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -188,10 +192,6 @@ fn rollout_file_ids(name: &str) -> Option<(String, String)> {
     Some((thread_id.to_string(), rollout_id.to_string()))
 }
 
-pub(crate) fn rollout_ids_from_filename(name: &str) -> Option<(String, String)> {
-    rollout_file_ids(name)
-}
-
 pub(crate) fn rollout_version_from_filename(name: &str, thread_id: &str) -> Option<RolloutVersion> {
     let (file_thread, rollout_id) = rollout_file_ids(name)?;
     if file_thread != thread_id {
@@ -216,11 +216,18 @@ pub(crate) fn rollout_id_from_path(path: &Path, thread_id: &str) -> Option<Strin
 /// an ambiguous or stale identity must skip the rewrite instead of guessing.
 pub(crate) fn rollout_path_for_rewrite(home: &Path, thread_id: &str) -> Option<PathBuf> {
     uuid::Uuid::parse_str(thread_id).ok()?;
-    if let Some(recorded) = state_db_rollout_path_record(home, thread_id) {
+    if let Some(recorded) = rewrite_record(home, thread_id).ok()? {
         let version = recorded
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| rollout_version_from_filename(name, thread_id))?;
+        if recorded
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|dir| dir == REPLAY_DIR)
+        {
+            return None;
+        }
         if rollout_belongs_to_home(&recorded, home) {
             return match std::fs::symlink_metadata(&recorded) {
                 Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
@@ -246,57 +253,106 @@ fn find_unique_rewrite_rollout(
     wanted: Option<&RolloutVersion>,
 ) -> Option<PathBuf> {
     let mut found = None;
-    for root in [home.join("sessions"), home.join("archived_sessions")] {
-        let mut stack = vec![root];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let Ok(file_type) = entry.file_type() else {
-                    continue;
-                };
-                if file_type.is_dir() && !file_type.is_symlink() {
-                    stack.push(entry.path());
-                    continue;
-                }
-                if !file_type.is_file() {
-                    continue;
-                }
-                let path = entry.path();
-                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                    continue;
-                };
-                let Some(version) = rollout_version_from_filename(&name, thread_id) else {
-                    continue;
-                };
-                if wanted.is_some_and(|wanted| wanted != &version) {
-                    continue;
-                }
-                if !rollout_rewrite_owner_matches(&path, thread_id) {
-                    continue;
-                }
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(path);
-            }
+    visit_rollouts(home, false, |path, thread, version| {
+        if thread != thread_id {
+            return Ok(());
         }
-    }
+        let version = if thread == version {
+            RolloutVersion::Initial
+        } else {
+            RolloutVersion::Rollout(version)
+        };
+        if wanted.is_some_and(|wanted| wanted != &version) {
+            return Ok(());
+        }
+        if found.is_some() || !rollout_rewrite_owner_matches(&path, thread_id) {
+            return Err("unverified or ambiguous Codex rollout".into());
+        }
+        found = Some(path);
+        Ok(())
+    })
+    .ok()?;
     found
 }
 
-fn rollout_rewrite_owner_matches(path: &Path, thread_id: &str) -> bool {
-    let Some(line) = first_line(path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&line) else {
-        return false;
-    };
-    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
-        return false;
+/// All lookups used for writes must agree about the files in scope. A
+/// partial directory listing cannot prove uniqueness or absence of readers.
+pub(crate) fn visit_rollouts(
+    home: &Path,
+    include_prefixes: bool,
+    mut visit: impl FnMut(PathBuf, String, String) -> Result<(), String>,
+) -> Result<(), String> {
+    for root in [home.join("sessions"), home.join("archived_sessions")] {
+        match root.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(m) if m.is_dir() => {}
+            _ => return Err("unverified Codex history directory".into()),
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).map_err(|e| format!("list Codex history: {e}"))? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let kind = entry.file_type().map_err(|e| e.to_string())?;
+                if kind.is_symlink() {
+                    return Err("symlink in Codex history".into());
+                }
+                if kind.is_dir() {
+                    if include_prefixes || entry.file_name() != REPLAY_DIR {
+                        stack.push(entry.path());
+                    }
+                } else if let Some((thread, version)) =
+                    rollout_file_ids(&entry.file_name().to_string_lossy())
+                {
+                    if !kind.is_file() {
+                        return Err("unverified Codex history path".into());
+                    }
+                    visit(entry.path(), thread, version)?;
+                }
+            }
+        }
     }
-    value.pointer("/payload/id").and_then(Value::as_str) == Some(thread_id)
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct HistoryBase {
+    pub thread_id: String,
+    pub end_byte_offset: u64,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct RolloutHeader {
+    pub id: String,
+    pub history_base: Option<HistoryBase>,
+}
+
+/// Parse exactly the first record. For long instructions, skip unknown fields
+/// with serde's streaming deserializer rather than truncating the header or
+/// allocating the entire line. A blank first line must never select line two.
+pub(crate) fn rollout_header(path: &Path) -> Option<RolloutHeader> {
+    #[derive(serde::Deserialize)]
+    struct Record {
+        r#type: String,
+        payload: RolloutHeader,
+    }
+    let mut reader = BufReader::new(File::open(path).ok()?);
+    let mut line = Vec::new();
+    let n = (&mut reader)
+        .take(FIRST_LINE_READ_LIMIT)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    let record: Record = if n as u64 == FIRST_LINE_READ_LIMIT && !line.ends_with(b"\n") {
+        let length = n + reader.skip_until(b'\n').ok()?;
+        reader.rewind().ok()?;
+        serde_json::from_reader(reader.take(length as u64)).ok()?
+    } else {
+        serde_json::from_slice(&line).ok()?
+    };
+    (record.r#type == "session_meta").then_some(record.payload)
+}
+
+fn rollout_rewrite_owner_matches(path: &Path, thread_id: &str) -> bool {
+    rollout_header(path).is_some_and(|header| header.id == thread_id)
 }
 
 fn first_line(path: &Path) -> Option<String> {
@@ -350,30 +406,59 @@ fn state_db_rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn state_db_rollout_path_record(home: &Path, thread_id: &str) -> Option<PathBuf> {
-    state_db_rollout_path_records(home, thread_id)
-        .into_iter()
-        .next()
+fn state_databases(home: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+    let mut databases = Vec::new();
+    for entry in std::fs::read_dir(home)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(version) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("state_"))
+            .and_then(|s| s.strip_suffix(".sqlite"))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            databases.push((version, entry.path()));
+        }
+    }
+    databases.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    Ok(databases)
+}
+
+/// For writes only the newest database is authoritative. Absence permits
+/// unique filename lookup; busy, unreadable and incompatible do not.
+fn rewrite_record(home: &Path, thread_id: &str) -> Result<Option<PathBuf>, ()> {
+    use rusqlite::OptionalExtension;
+    let dbs = state_databases(home).map_err(|_| ())?;
+    let Some((version, path)) = dbs.first() else {
+        return Ok(None);
+    };
+    if dbs.get(1).is_some_and(|(other, _)| other == version)
+        || !path.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        return Err(());
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| ())?;
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .map_err(|_| ())?;
+    let selected: Option<String> = conn
+        .query_row(
+            "SELECT rollout_path FROM threads WHERE id=?1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| ())?;
+    match selected {
+        Some(path) if path.trim().is_empty() => Err(()),
+        Some(path) => Ok(Some(PathBuf::from(path))),
+        None => Ok(None),
+    }
 }
 
 fn state_db_rollout_path_records(home: &Path, thread_id: &str) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(home) else {
-        return Vec::new();
-    };
-    let mut databases = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            let version = name
-                .strip_prefix("state_")?
-                .strip_suffix(".sqlite")?
-                .parse::<u64>()
-                .ok()?;
-            Some((version, entry.path()))
-        })
-        .collect::<Vec<_>>();
-    databases.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    let databases = state_databases(home).unwrap_or_default();
     let mut records = Vec::new();
     for (_, path) in databases {
         let Ok(conn) = rusqlite::Connection::open_with_flags(

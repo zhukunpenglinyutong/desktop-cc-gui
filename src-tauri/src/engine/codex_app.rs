@@ -4169,15 +4169,13 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         assert!(sent.contains("\"turn/interrupt\""), "{sent}");
     }
 
-    /// Paused time races past the child process, so wait on the wall clock
-    /// for `cat` to record what the driver sent before tearing it down.
     #[tokio::test]
     async fn rejected_plan_decisions_leave_the_rollout_and_backups_untouched() {
         use base64::Engine as _;
         use image::{Rgb, RgbImage};
         use std::io::Cursor;
 
-        let home = std::env::temp_dir().join(format!(
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "ccgui-plan-budget-reject-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4185,7 +4183,9 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         std::fs::create_dir_all(&day).unwrap();
         let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
         let rollout = day.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
-        let mut text = String::new();
+        let mut text = serde_json::json!({
+            "type":"session_meta", "payload":{"id":thread}
+        }).to_string() + "\n";
         for seed in 0..4u32 {
             let image = RgbImage::from_fn(640, 480, |x, y| {
                 Rgb([
@@ -4219,12 +4219,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
 
         let mut command = Command::new("codex");
         command.env("CODEX_HOME", &home);
-        let mut huge = "data:image/png;base64,".to_string();
-        let seed = base64::engine::general_purpose::STANDARD.encode(b"png");
-        while huge.len() < 7_500_000 {
-            huge.push_str(&seed);
-        }
-        huge.truncate(huge.len() - huge.len() % 4);
+        // Keep the base64 payload aligned independently of its URL prefix.
+        let huge = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(vec![0u8; 5_175_000])
+        );
         let req = SendRequest {
             session_id: Some(thread.to_string()),
             workspace: home.clone(),
@@ -4285,9 +4284,18 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         );
         assert_eq!(std::fs::read_to_string(&rollout).unwrap(), text);
         assert_eq!(sidecars(), 0);
+        // The same fixture must actually exercise the writer on acceptance.
+        let processes = Arc::new(ProcessRegistry::default());
+        reserve_plan_decision(&processes, thread, entry("accepted", 1000), &command, &req)
+            .await
+            .unwrap();
+        assert!(std::fs::read_to_string(&rollout).unwrap() != text);
+        assert_eq!(sidecars(), 1);
         std::fs::remove_dir_all(home).ok();
     }
 
+    /// Paused time races past the child process, so wait on the wall clock
+    /// for `cat` to record what the driver sent before tearing it down.
     #[cfg(unix)]
     fn recorded(path: &Path, needle: &str) -> String {
         for _ in 0..300 {
