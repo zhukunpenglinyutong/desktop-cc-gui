@@ -194,6 +194,7 @@ export const ko: Messages = {
     archiveRunning: "실행 중인 세션을 중지한 뒤 보관하세요.",
     renameSession: "세션 이름 변경",
     nativeSessionUpdateFailed: "Claude 세션을 변경하지 못했습니다. 세부 정보를 확인하고 해당 세션의 외부 CLI를 중지한 후 다시 시도하세요.",
+    sessionDeleteRefused: "세션 저장 위치를 확인할 수 없어 삭제를 취소했습니다. 세션과 백업은 유지됩니다.",
     nativeSessionBusy: "실행 중인 Claude 세션을 중지하거나 저장이 완료될 때까지 기다린 후 이름을 변경하거나 삭제하세요.",
     nativeTitleIndexFailed: "Claude 제목은 저장되었지만 로컬 색인 갱신에 실패했습니다. 세션 목록을 새로고침하여 이름을 확인하세요.",
     renameClaudeSessionHint: "이름이 Claude CLI에 동기화됩니다. 비워두면 기본 제목으로 돌아갑니다. 먼저 이 세션을 사용하는 외부 CLI를 중지하세요.",

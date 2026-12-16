@@ -201,6 +201,7 @@ export const zh = {
     archiveRunning: "请先停止正在运行的会话，再归档。",
     renameSession: "重命名会话",
     nativeSessionUpdateFailed: "Claude 原生会话操作失败。请查看详情，确认外部 CLI 已停止后重试。",
+    sessionDeleteRefused: "无法确认会话的存储位置，已取消删除。会话和备份均已保留。",
     nativeSessionBusy: "请先停止正在运行的 Claude 会话，或等待该会话的保存操作完成，再重命名或删除。",
     nativeTitleIndexFailed: "Claude 原生标题已保存，但本地索引更新失败。请刷新会话列表后核对名称。",
     renameClaudeSessionHint: "名称将同步到 Claude CLI；留空恢复默认标题。操作前请停止该会话的外部 CLI。",
