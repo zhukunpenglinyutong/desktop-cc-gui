@@ -401,6 +401,44 @@ it("clears requested and reported models after an actual first launch failure an
   expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ engine: "codex", model: "codex-model" }));
 });
 
+it("clears a failed first round before retrying after the default channel changes", async () => {
+  const pending = { ...tab, provider: undefined };
+  useChatStore.setState({
+    active: pending,
+    openTabs: [pending],
+    providers: { codex: "channel-a" },
+    models: { codex: "a-model" },
+    bySession: {
+      "new:codex:/ws": { ...EMPTY_SESSION },
+    },
+  });
+  vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("launch failed"));
+  await useChatStore.getState().send("first", []);
+  expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+    providerId: "channel-a", model: "a-model",
+  }));
+  expect(useChatStore.getState().bySession["new:codex:/ws"]).toMatchObject({
+    error: "launch failed", requestedModel: "a-model", streaming: false,
+  });
+
+  await useChatStore.getState().applyDefaultProvider("codex", "channel-b", "channel-a");
+  expect(sessionSelection(useChatStore.getState(), "codex", null, "/ws")).toEqual({
+    provider: "channel-b", model: null,
+  });
+  expect(useChatStore.getState().bySession["new:codex:/ws"]).toMatchObject({
+    activeModel: undefined,
+    requestedModel: undefined,
+    reportedModel: undefined,
+  });
+
+  vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "retry", sessionId: null });
+  await useChatStore.getState().send("retry", []);
+  expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+    providerId: "channel-b",
+    model: null,
+  }));
+});
+
 it.each(["session event", "launch response"])("does not bind a late %s from channel A to the pending tab switched to B", async (first) => {
   const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
   vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);

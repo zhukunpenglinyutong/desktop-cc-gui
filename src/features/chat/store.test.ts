@@ -1555,6 +1555,41 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     });
   });
 
+  it("clears a stale tab and request model when another window changes the channel", async () => {
+    const item = { ...meta("shared"), provider: "channel-b", model: null };
+    const tab = { engine: "omp", sessionId: "shared", workspacePath: WS, model: "a-model" };
+    useChatStore.setState({
+      active: tab,
+      openTabs: [tab],
+      sessions: [{ ...item, provider: "channel-a", model: "a-model" }],
+      bySession: {
+        "omp/shared": {
+          ...EMPTY_SESSION,
+          activeProvider: "channel-a",
+          activeModel: "a-model",
+          requestedModel: "a-model",
+        },
+      },
+    });
+    vi.mocked(ipc.listSessions).mockResolvedValue([item]);
+
+    await useChatStore.getState().refreshSessions();
+
+    const state = useChatStore.getState();
+    expect(state.active?.model).toBeUndefined();
+    expect(state.bySession["omp/shared"]).toMatchObject({
+      activeProvider: "channel-b",
+      activeModel: "",
+      requestedModel: "",
+    });
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "retry", sessionId: "shared" });
+    await useChatStore.getState().send("retry", []);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      providerId: "channel-b",
+      model: null,
+    }));
+  });
+
   it("does not preserve an archived live row and closes its open tab", async () => {
     const archived = meta("s-archived");
     const tab = { engine: "omp", sessionId: "s-archived", workspacePath: WS };
