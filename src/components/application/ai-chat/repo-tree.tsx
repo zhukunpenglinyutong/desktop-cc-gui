@@ -744,13 +744,19 @@ export function SidebarDisclosure({
   const [mounted, setMounted] = useState(expanded);
   const [contentHeight, setContentHeight] = useState<number | null>(expanded ? null : 0);
   const [transitionMs, setTransitionMs] = useState(240);
+  const [heightTransitioning, setHeightTransitioning] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
   const expandedRef = useRef(expanded);
+  const previousExpanded = useRef(expanded);
   const unmountTimer = useRef<number | null>(null);
   const transitionStart = useRef<{ height: number; at: number; expanded: boolean } | null>(null);
   const reducedMotion = prefersReducedMotion();
 
   useLayoutEffect(() => {
+    if (previousExpanded.current !== expanded) {
+      previousExpanded.current = expanded;
+      setHeightTransitioning(!reducedMotion);
+    }
     if (unmountTimer.current !== null) {
       window.clearTimeout(unmountTimer.current);
       unmountTimer.current = null;
@@ -844,8 +850,14 @@ export function SidebarDisclosure({
         height: expanded ? contentHeight ?? "auto" : keepMounted && !mounted ? "auto" : (contentHeight ?? 0),
         transitionDuration: `${reducedMotion ? 0 : transitionMs}ms`,
       }}
+      onTransitionEnd={(event) => {
+        if (event.target === event.currentTarget && event.propertyName === "height") {
+          setHeightTransitioning(false);
+        }
+      }}
       className={cx(
-        "min-h-0 w-full overflow-clip transition-[height] motion-reduce:transition-none",
+        "min-h-0 w-full overflow-clip motion-reduce:transition-none",
+        heightTransitioning ? "transition-[height]" : "transition-none",
         "ease-[cubic-bezier(0.22,1,0.36,1)]",
       )}
     >
