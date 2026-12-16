@@ -2772,7 +2772,7 @@ describe("universal edit and revert", () => {
     const own = { ...request.turnAnchor, transcriptTimestamp: "2026-12-12T02:00:00Z" };
     await useChatStore.getState().requestRevert({ ...request, turnAnchor: own });
     expect(ipc.previewRewindFork).toHaveBeenCalledWith("codex", request.sessionId, {
-      ...nativeAnchor, rewindBefore: { userTextSha256: own.userTextSha256, transcriptTimestamp: own.transcriptTimestamp },
+      ...nativeAnchor, rewindBefore: { userTextSha256: own.userTextSha256, transcriptTimestamp: own.transcriptTimestamp, tailOccurrence: own.tailOccurrence },
     });
   });
 
@@ -2789,6 +2789,45 @@ describe("universal edit and revert", () => {
     } });
     expect(useChatStore.getState().revertPreview).toMatchObject({ context: {
       kind: "summary", messages: [repeated[0]], continuation: expect.stringContaining("keep UTC"),
+    } });
+  });
+
+  it("uses the live send identity to isolate repeated Codex prompts before transcript reload", async () => {
+    const repeated = [
+      { role: "user", seq: 1, text: "continue", ts: "2026-12-12T00:01:00Z", liveTurnId: "local-1" },
+      { role: "assistant", seq: 2, text: "first answer", ts: null },
+      { role: "user", seq: 3, text: "continue", ts: "2026-12-12T00:02:00Z", liveTurnId: "local-2" },
+    ];
+    const request = openSource("codex", repeated as Message[]);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({ messages: repeated as Message[], nextBefore: null, subagentHistory: [] });
+    vi.mocked(ipc.previewRewindFork).mockRejectedValueOnce("rewind_source_changed: selected message is ambiguous");
+    await useChatStore.getState().requestRevert({ ...request, forkAnchor: nativeAnchor, turnAnchor: {
+      userTextSha256: sha256Hex("continue"), seqHint: 1, tailOccurrence: 1,
+      liveTurnId: "local-1",
+    } });
+    expect(ipc.previewRewindFork).toHaveBeenCalledTimes(2);
+    expect(useChatStore.getState().revertPreview).toMatchObject({ context: { kind: "native" } });
+    expect(vi.mocked(ipc.previewRewindFork).mock.calls[1][2].rewindBefore).toMatchObject({
+      transcriptTimestamp: "2026-12-12T00:01:00Z", tailOccurrence: 1,
+    });
+  });
+
+  it("keeps only messages before the selected row when duplicate text and timestamps collide", async () => {
+    const same = "2026-12-12T00:01:00Z";
+    const repeated = [
+      { role: "user", seq: 0, text: "keep this", ts: null },
+      { role: "user", seq: 1, text: "continue", ts: same },
+      { role: "assistant", seq: 2, text: "old answer", ts: null },
+      { role: "user", seq: 3, text: "continue", ts: same },
+      { role: "assistant", seq: 4, text: "new answer", ts: null },
+      { role: "user", seq: 5, text: "edit me", ts: null },
+    ];
+    const request = openSource("omp", repeated as Message[]);
+    await useChatStore.getState().requestRevert({ ...request, turnAnchor: {
+      userTextSha256: sha256Hex("continue"), seqHint: 1, tailOccurrence: 1, transcriptTimestamp: same,
+    } });
+    expect(useChatStore.getState().revertPreview).toMatchObject({ context: {
+      kind: "summary", messages: [repeated[0]], continuation: expect.not.stringContaining("old answer"),
     } });
   });
 

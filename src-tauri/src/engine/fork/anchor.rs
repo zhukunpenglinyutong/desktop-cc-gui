@@ -50,6 +50,8 @@ pub struct ForkAnchor {
 pub struct RewindTarget {
     pub user_text_sha256: String,
     pub transcript_timestamp: Option<String>,
+    #[serde(default)]
+    pub tail_occurrence: Option<u32>,
 }
 
 pub(super) fn verify_rewind_boundary(
@@ -64,7 +66,7 @@ pub(super) fn verify_rewind_boundary(
         return Ok(());
     };
     let users: Vec<_> = parsed.iter().filter(|row| row.role == "user").collect();
-    let hits: Vec<_> = users
+    let mut hits: Vec<_> = users
         .iter()
         .enumerate()
         .filter(|(_, row)| {
@@ -76,6 +78,13 @@ pub(super) fn verify_rewind_boundary(
         })
         .map(|(index, _)| index)
         .collect();
+    if hits.len() > 1 {
+        if let Some(tail) = target.tail_occurrence {
+            if let Some(index) = hits.get(hits.len().saturating_sub(1 + tail as usize)).copied() {
+                hits = vec![index];
+            }
+        }
+    }
     let [target_index] = hits.as_slice() else {
         return Err("rewind_source_changed: selected message is ambiguous; refresh history".into());
     };

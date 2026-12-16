@@ -31,44 +31,50 @@ function canUseSummary(error: unknown) {
 
 async function readPrefix(source: SessionState, anchor: TurnAnchor, load: (before: number | null) => ReturnType<LoadHistoryPage>) {
   let { messages, nextBefore } = source;
-  let remaining = anchor.tailOccurrence;
-  let prefix: Message[] | undefined;
-  let previous: Message | undefined;
-  let newer: Message[] = [];
   let pages = 0;
   if (!messages.length) ({ messages, nextBefore } = await load(null));
-  for (;;) {
-    if (prefix === undefined) {
-      for (let i = messages.length - 1; i >= 0; i--) {
-        const row = messages[i];
-        const identified = anchor.liveTurnId ? row.liveTurnId === anchor.liveTurnId
-          : anchor.transcriptTimestamp ? row.ts === anchor.transcriptTimestamp
-          : remaining !== undefined || row.seq === anchor.seqHint;
-        if (row.role !== "user" || !identified
-          || sha256Hex(row.text) !== anchor.userTextSha256) continue;
-        if (!anchor.liveTurnId && !anchor.transcriptTimestamp && remaining !== undefined && remaining > 0) {
-          remaining--;
-          continue;
-        }
-        prefix = messages.slice(0, i);
-        newer = [...messages.slice(i), ...newer];
-        break;
-      }
-      if (prefix === undefined) newer = [...messages, ...newer];
-    } else {
-      prefix = [...messages, ...prefix];
+
+  const targetIndex = (rows: readonly Message[]) => {
+    const candidates = rows.flatMap((row, index) =>
+      row.role === "user" && sha256Hex(row.text) === anchor.userTextSha256 ? [{ row, index }] : [],
+    );
+    if (anchor.liveTurnId) {
+      const live = candidates.filter(({ row }) => row.liveTurnId === anchor.liveTurnId);
+      if (live.length === 1) return live[0].index;
     }
-    previous ??= prefix?.findLast((row) => row.role === "user");
-    if (nextBefore === null || (previous && prefix && prefix.length >= MAX_PREVIEW_ROWS) || pages === MAX_HISTORY_PAGES) break;
+    const timestamped = anchor.transcriptTimestamp
+      ? candidates.filter(({ row }) => row.ts === anchor.transcriptTimestamp)
+      : [];
+    if (timestamped.length === 1) return timestamped[0].index;
+    const scoped = timestamped.length > 1 ? timestamped : candidates;
+    if (!scoped.length) return undefined;
+    if (anchor.tailOccurrence !== undefined) {
+      const tail = scoped[scoped.length - 1 - anchor.tailOccurrence];
+      if (tail) return tail.index;
+    }
+    if (anchor.seqHint !== undefined) {
+      const distances = scoped.map(({ row }) => Math.abs(row.seq - anchor.seqHint!));
+      const best = Math.min(...distances);
+      const nearest = scoped.filter((_, i) => distances[i] === best);
+      if (nearest.length === 1) return nearest[0].index;
+    }
+    return undefined;
+  };
+
+  for (;;) {
+    const index = targetIndex(messages);
+    const previous = index === undefined ? undefined : messages.slice(0, index).findLast((row) => row.role === "user");
+    if (index !== undefined) {
+      return { prefix: messages.slice(0, index), previous, newer: messages.slice(index), target: messages[index] };
+    }
+    if (nextBefore === null || pages === MAX_HISTORY_PAGES) break;
     const page = await load(nextBefore);
     if (page.nextBefore !== null && page.nextBefore >= nextBefore) throw new Error("history pagination did not advance");
-    ({ messages, nextBefore } = page);
+    messages = [...page.messages, ...messages];
+    nextBefore = page.nextBefore;
     pages++;
   }
-  if (!prefix || (!previous && nextBefore !== null)) {
-    throw new Error("rewind target or preceding turn was not located");
-  }
-  return { prefix, previous, newer };
+  throw new Error("rewind target is ambiguous or was not located");
 }
 
 function unavailable(get: StoreGet, args: PendingRevert) {
@@ -89,21 +95,41 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
   async function prepareContext(args: PendingRevert, requireSummary = false): Promise<ContextPlan> {
     const { engine, sessionId, workspacePath, turnAnchor, forkAnchor } = args;
     const native = !requireSummary && engineSupportsFork(engine);
-    async function check(anchor: TurnAnchor): Promise<ContextPlan | undefined> {
+    async function check(anchor: TurnAnchor, targetTimestamp = turnAnchor.transcriptTimestamp): Promise<ContextPlan | undefined> {
       try {
         const verified = { ...anchor, rewindBefore: {
           userTextSha256: turnAnchor.userTextSha256,
-          ...(turnAnchor.transcriptTimestamp ? { transcriptTimestamp: turnAnchor.transcriptTimestamp } : {}),
+          ...(turnAnchor.tailOccurrence !== undefined ? { tailOccurrence: turnAnchor.tailOccurrence } : {}),
+          ...(targetTimestamp ? { transcriptTimestamp: targetTimestamp } : {}),
         } };
         const sourceRevision = await ipc.previewRewindFork(engine, sessionId, verified);
         return { kind: "native", anchor: { ...verified, sourceRevision } };
       } catch (error) {
-        if (!canUseSummary(error)) throw error;
+        const code = errorText(error);
+        if (!canUseSummary(error) && !(turnAnchor.liveTurnId && code.startsWith("rewind_source_changed"))) throw error;
       }
     }
     if (native && forkAnchor) {
       const result = await check(forkAnchor);
       if (result) return result;
+      // A live optimistic row carries a local send id, but native transcripts
+      // do not. Re-read the transcript and retry with its exact timestamp.
+      if (turnAnchor.liveTurnId && !turnAnchor.transcriptTimestamp) {
+        try {
+          const first = await loadHistoryPage(engine, sessionId, workspacePath, MAX_PREVIEW_ROWS, null);
+          const refreshed = await readPrefix(
+            { ...EMPTY_SESSION, messages: first.messages, nextBefore: first.nextBefore },
+            { ...turnAnchor, liveTurnId: undefined },
+            (before) => loadHistoryPage(engine, sessionId, workspacePath, MAX_PREVIEW_ROWS, before),
+          );
+          if (refreshed.target.ts) {
+            const retry = await check(forkAnchor, refreshed.target.ts);
+            if (retry) return retry;
+          }
+        } catch (error) {
+          if (!canUseSummary(error)) throw error;
+        }
+      }
     }
     const source = get().bySession[sessionKey(engine, sessionId, workspacePath)] ?? EMPTY_SESSION;
     let history: Awaited<ReturnType<typeof readPrefix>>;

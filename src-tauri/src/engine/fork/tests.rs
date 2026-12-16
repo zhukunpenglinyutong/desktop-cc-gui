@@ -2094,6 +2094,7 @@ fn rewind_preview_rejects_a_stale_predecessor_before_any_branch_is_written() {
         user_text_sha256: text_sha256_hex("continue"), seq_hint: None, tail_occurrence: Some(0),
         source_revision: None, rewind_before: Some(anchor::RewindTarget {
             user_text_sha256: text_sha256_hex("edit me"), transcript_timestamp: None,
+            tail_occurrence: Some(0),
         }),
     };
     assert!(preview_rewind_revision(&db, "codex", id, &anchor).unwrap_err().contains("rewind_source_changed"));
@@ -2125,6 +2126,7 @@ fn rewind_same_native_turn_followup_requires_summary_instead_of_retaining_the_ed
             user_text_sha256: text_sha256_hex("original question"), seq_hint: None, tail_occurrence: Some(0),
             source_revision: None, rewind_before: Some(anchor::RewindTarget {
                 user_text_sha256: text_sha256_hex("followup to edit"), transcript_timestamp: None,
+                tail_occurrence: Some(0),
             }),
         };
         if separate_turns {
