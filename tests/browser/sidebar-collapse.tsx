@@ -1,6 +1,7 @@
 // Manual interaction preview for the real AiChatSidebar worktree disclosure.
 // Static props only, no app backend or saved conversation; freely expand,
 // collapse, scroll, and reverse the animation before it finishes.
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "../../src/index.css";
 import "../../src/lib/i18n";
@@ -35,6 +36,50 @@ const repos: AiChatRepo[] = [
 ];
 
 function Harness() {
+  const [assertion, setAssertion] = useState("逐帧断言运行中…");
+  useEffect(() => {
+    const run = async () => {
+      const buttons = () => [...document.querySelectorAll<HTMLButtonElement>("button")];
+      const group = () => buttons().find((b) => b.textContent?.includes("Worktrees"));
+      const child = () => buttons().find((b) => b.getAttribute("aria-label") === "pr-201-fix");
+      const sample = async (region: HTMLElement, click: () => void, marker: string) => {
+        const hs: number[] = [];
+        const content: boolean[] = [];
+        const start = performance.now();
+        click();
+        await new Promise<void>((resolve) => {
+          const frame = () => {
+            hs.push(region.getBoundingClientRect().height);
+            content.push(region.textContent?.includes(marker) ?? false);
+            if (performance.now() - start >= 500) resolve(); else requestAnimationFrame(frame);
+          };
+          requestAnimationFrame(frame);
+        });
+        const lo = Math.min(hs[0] ?? 0, hs.at(-1) ?? 0);
+        const hi = Math.max(hs[0] ?? 0, hs.at(-1) ?? 0);
+        const middle = hs.filter((h) => h > lo + 1 && h < hi - 1).length;
+        if (middle < 3) throw new Error(`only ${middle} intermediate frames`);
+        return { middle, content };
+      };
+      try {
+        await new Promise((r) => setTimeout(r, 350));
+        const header = group(); if (!header) throw new Error("WORKTREES header missing");
+        const root = header.parentElement?.parentElement as HTMLElement;
+        const openHeight = root.getBoundingClientRect().height;
+        const closing = await sample(root, () => header.click(), "pr-201-fix");
+        if (!closing.content[Math.floor(closing.content.length / 2)] || closing.content.at(-1)) throw new Error("group content did not remain mounted through close");
+        const reopening = await sample(root, () => group()?.click(), "pr-201-fix");
+        if (Math.abs(root.getBoundingClientRect().height - openHeight) > 2) throw new Error("group did not reopen to its initial height");
+        const row = child(); if (!row) throw new Error("worktree row missing");
+        const region = row.parentElement?.parentElement?.querySelector<HTMLElement>("[aria-hidden]") as HTMLElement;
+        if (!region) throw new Error("child disclosure region missing");
+        await sample(region, () => row.click(), "worktree thread A");
+        if (!region.textContent?.includes("worktree thread A")) throw new Error("child threads missing after expand");
+        setAssertion(`PASS — collapse ${closing.middle} frames; reopen ${reopening.middle} frames; child expansion sampled frame by frame`);
+      } catch (error) { setAssertion(`FAIL — ${error instanceof Error ? error.message : String(error)}`); }
+    };
+    void run();
+  }, []);
   return (
     <main className="flex h-dvh gap-6 overflow-hidden bg-background-primary-default p-6 text-body-2-regular">
       <div className="flex h-full shrink-0">
@@ -48,6 +93,7 @@ function Harness() {
       </div>
       <section className="min-h-0 flex-1 overflow-y-auto rounded-lg bg-background-secondary-default p-4">
         <h1 className="mb-3 text-body-1-semibold">Worktree 动效交互预览</h1>
+        <p id="motion-assertion" data-status={assertion.startsWith("PASS") ? "pass" : assertion.startsWith("FAIL") ? "fail" : "running"}>{assertion}</p>
         <p className="mb-4 text-text-secondary">可自由展开与收起工作区、WORKTREES 和 worktree 会话。连续点击可观察动画反向；右侧页面内容可滚动。</p>
         <div className="mb-4 flex items-center gap-2">
           <button id="sample-motion" type="button" className="rounded-md bg-button-primary px-3 py-2 text-body-2-medium text-text-white">采样下一行位移</button>
