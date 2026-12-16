@@ -84,6 +84,10 @@ function Harness() {
         if (!expansion.content.at(-1)) throw new Error("child threads missing after expand");
         const archive = buttons().find((b) => b.textContent?.includes("已归档"));
         if (!archive) throw new Error("archived header missing");
+        const finalWorktree = buttons().find((b) => b.getAttribute("aria-label") === "pr-202-fix");
+        if (!finalWorktree) throw new Error("final worktree row missing");
+        if (finalWorktree.getAttribute("aria-expanded") !== "true") finalWorktree.click();
+        await new Promise((r) => setTimeout(r, 300));
         const scroll = archive.closest<HTMLElement>(".overflow-y-auto");
         if (!scroll) throw new Error("sidebar scroll container missing");
         // Put the final child and archive header in one constrained viewport
@@ -93,16 +97,21 @@ function Harness() {
         const archiveRect = archive.getBoundingClientRect();
         const archiveHit = document.elementFromPoint(archiveRect.left + 12, archiveRect.top + archiveRect.height / 2);
         if (archiveRect.left < 0 || archiveRect.right > innerWidth || archiveRect.top < 0 || archiveRect.bottom > innerHeight || archiveHit?.closest("button") !== archive) throw new Error("expanded archived header is not clickable");
-        const finalChild = buttons().find((b) => b.getAttribute("aria-label") === "pr-202-fix");
-        if (!finalChild) throw new Error("final worktree child thread header missing");
-        const childRect = finalChild.getBoundingClientRect();
-        const gap = archiveRect.top - childRect.bottom;
-        if (childRect.left < 0 || childRect.right > innerWidth || childRect.top < 0 || childRect.bottom > innerHeight || document.elementFromPoint(childRect.left + 12, childRect.top + childRect.height / 2)?.closest("button") !== finalChild) throw new Error(`expanded final worktree child is not clickable in archive viewport: child=${childRect.top}..${childRect.bottom}, archive=${archiveRect.top}..${archiveRect.bottom}, gap=${gap}`);
-        if (gap < 0 || gap >= 24) throw new Error(`final child/archive gap ${gap.toFixed(1)}px is not compact`);
+        const finalChild = buttons().find((b) => b.textContent?.includes("worktree thread C"));
+        if (!finalChild) throw new Error("final worktree child session missing");
+        const assertChildArchiveLayout = (archiveState: string) => {
+          const childRect = finalChild.getBoundingClientRect();
+          const currentArchiveRect = archive.getBoundingClientRect();
+          const gap = currentArchiveRect.top - childRect.bottom;
+          if (childRect.left < 0 || childRect.right > innerWidth || childRect.top < 0 || childRect.bottom > innerHeight || document.elementFromPoint(childRect.left + 12, childRect.top + childRect.height / 2)?.closest("button") !== finalChild) throw new Error(`${archiveState} archive: final worktree child is not clickable: child=${childRect.top}..${childRect.bottom}, archive=${currentArchiveRect.top}..${currentArchiveRect.bottom}, gap=${gap}`);
+          if (gap < 0 || gap >= 24) throw new Error(`${archiveState} archive: final child/archive gap ${gap.toFixed(1)}px is not compact`);
+        };
+        assertChildArchiveLayout("expanded");
         archive.click();
         await new Promise((r) => setTimeout(r, 300));
         const collapsedArchiveRect = archive.getBoundingClientRect();
         if (collapsedArchiveRect.top < 0 || collapsedArchiveRect.bottom > innerHeight || document.elementFromPoint(collapsedArchiveRect.left + 12, collapsedArchiveRect.top + collapsedArchiveRect.height / 2)?.closest("button") !== archive) throw new Error("collapsed archived header is not clickable");
+        assertChildArchiveLayout("collapsed");
         setAssertion(`PASS — collapse ${closing.middle} frames; reopen ${reopening.middle} frames; child expand ${expansion.middle} frames; archived and final child hit targets pass`);
       } catch (error) { setAssertion(`FAIL — ${error instanceof Error ? error.message : String(error)}`); }
     };

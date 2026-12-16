@@ -1102,7 +1102,7 @@ function PagedThreadList({
   // The full-height collapse rail owns the left 28px. Pagination and engine
   // headers start after it, so their padded edges remain independently clickable.
   const pageButtonClasses =
-    "ml-7 flex w-[calc(100%-1.75rem)] cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
+    "ml-8 flex w-[calc(100%-2rem)] cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
   const renderThread = (thread: AiChatThread, inGroup = false) => (
     <ThreadItem
       key={thread.id ?? thread.label}
