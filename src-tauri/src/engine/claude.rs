@@ -21,6 +21,8 @@ pub struct ClaudeEngine {
     /// Claude tasks currently reported as running by task lifecycle events or
     /// the latest complete background-task roster.
     running_background_tasks: Mutex<HashSet<String>>,
+    /// Latest lifecycle status for metadata-only task updates.
+    task_statuses: Mutex<HashMap<String, String>>,
     /// Post-compaction remaining context tokens from `compact_boundary` event,
     /// used to report accurate post-compaction usage instead of the turn's billing usage.
     compact_post_tokens: Mutex<Option<i64>>,
@@ -84,6 +86,7 @@ impl ClaudeEngine {
             tool_names: Mutex::new(HashMap::new()),
             tool_paths: Mutex::new(HashMap::new()),
             running_background_tasks: Mutex::new(HashSet::new()),
+            task_statuses: Mutex::new(HashMap::new()),
             compact_post_tokens: Mutex::new(None),
             stopped_task_result_pending: Mutex::new(false),
         }
@@ -414,6 +417,9 @@ impl Engine for ClaudeEngine {
                         out.push(EngineEvent::McpServers { servers, tools });
                     }
                 } else if matches!(subtype, Some("task_started" | "task_progress")) {
+                    if let Some(task_id) = value.get("task_id").and_then(Value::as_str) {
+                        if let Ok(mut statuses) = self.task_statuses.lock() { statuses.insert(task_id.to_string(), "running".into()); }
+                    }
                     if let (Some(task_id), Ok(mut running)) = (
                         value.get("task_id").and_then(Value::as_str),
                         self.running_background_tasks.lock(),
@@ -433,19 +439,27 @@ impl Engine for ClaudeEngine {
                         ) {
                             for (key, value) in patch { details.insert(key.clone(), value.clone()); }
                         }
-                        let status = report.get("status").and_then(Value::as_str);
-                        let backgrounded = task_backgrounded(&report);
-                        if let Ok(mut running) = self.running_background_tasks.lock() {
-                            if backgrounded == Some(false) || status.is_some_and(|s| s != "running") {
-                                running.remove(task_id);
-                            } else if backgrounded == Some(true) {
-                                running.insert(task_id.to_string());
+                        let status = report.get("status").and_then(Value::as_str).map(str::to_string).or_else(|| {
+                            self.task_statuses.lock().ok().and_then(|statuses| statuses.get(task_id).cloned())
+                        });
+                        if let Some(status) = status {
+                            if let Ok(mut statuses) = self.task_statuses.lock() { statuses.insert(task_id.to_string(), status.clone()); }
+                            let backgrounded = task_backgrounded(&report);
+                            if let Ok(mut running) = self.running_background_tasks.lock() {
+                                if backgrounded == Some(false) || status != "running" {
+                                    running.remove(task_id);
+                                } else if backgrounded == Some(true) {
+                                    running.insert(task_id.to_string());
+                                }
                             }
+                            push_task_report(&report, &status, None, out);
                         }
-                        push_task_report(&report, status.unwrap_or("running"), None, out);
                     }
                 } else if subtype == Some("task_notification") {
                     if let Some(status) = value.get("status").and_then(Value::as_str) {
+                        if let Some(task_id) = value.get("task_id").and_then(Value::as_str) {
+                            if let Ok(mut statuses) = self.task_statuses.lock() { statuses.insert(task_id.to_string(), status.to_string()); }
+                        }
                         if status == "stopped" {
                             if let Ok(mut lock) = self.stopped_task_result_pending.lock() {
                                 *lock = true;
@@ -2169,6 +2183,33 @@ mod tests {
             [EngineEvent::BackgroundTasks { pending: 0 }, EngineEvent::ClaudeTask { id, status, .. }]
                 if id == "bg-2" && status == "stopped"
         ), "an omitted running task must settle: {ended:?}");
+    }
+
+    #[test]
+    fn description_only_task_updates_preserve_failed_paused_and_stopped_statuses() {
+        let engine = ClaudeEngine::new();
+        let parse = |value: Value| {
+            let mut out = Vec::new();
+            engine.parse_line(&value.to_string(), &mut out);
+            out
+        };
+
+        for (task_id, status) in [("failed-task", "failed"), ("paused-task", "paused"), ("stopped-task", "stopped")] {
+            parse(serde_json::json!({ "type": "system", "subtype": "task_started", "task_id": task_id }));
+            let terminal = parse(serde_json::json!({
+                "type": "system", "subtype": "task_updated", "task_id": task_id,
+                "patch": { "status": status }
+            }));
+            assert!(matches!(terminal.as_slice(), [EngineEvent::ClaudeTask { status: actual, .. }] if actual == status));
+
+            let described = parse(serde_json::json!({
+                "type": "system", "subtype": "task_updated", "task_id": task_id,
+                "patch": { "description": "updated description" }
+            }));
+            assert!(matches!(described.as_slice(), [EngineEvent::ClaudeTask { status: actual, details, .. }]
+                if actual == status && details["description"] == "updated description"),
+                "description-only patch must preserve {status}: {described:?}");
+        }
     }
 
     #[test]
