@@ -63,6 +63,7 @@ export interface ChatStore {
   codexServiceTier: OmpServiceTier;
   /** Per-engine model override ("" = CLI/provider default), persisted in app settings. */
   models: Record<string, string>;
+  workspaceModels: Record<string, Record<string, string>>;
   /** Per-engine default channel (settings `current`). New chats and sessions
    *  that never recorded one fall back to this; spawn injects env, never
    *  writes the CLI's own config file. */
@@ -202,10 +203,12 @@ export interface ChatStore {
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
-  setModel: (engine: string, model: string) => Promise<void>;
+  setModel: (engine: string, model: string, persistDefault?: boolean) => Promise<void>;
+  resetTabModel: (tab: ActiveSession, model: string, provider?: string) => void;
   /** Session-scoped channel. An existing conversation keeps the pick; only a
    *  pending new-chat tab also updates the engine default for the next chat. */
   setProvider: (engine: string, providerId: string) => Promise<void>;
+  applyDefaultProvider: (engine: string, providerId: string, previousId?: string) => Promise<void>;
   /** Pin several engines' models at once (startup defaulting); one settings
    * write instead of one per engine. */
   /** persist=false keeps the update session-scoped (remote-catalog resets

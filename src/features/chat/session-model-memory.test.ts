@@ -148,6 +148,21 @@ describe("a session's provider and model memory", () => {
     expect(useChatStore.getState().bySession[KEY]!.activeModel).toBe("glm-5.3");
   });
 
+  it("does not replace the request selector when a relay reports its response model", () => {
+    useChatStore.setState({
+      bySession: { [KEY]: { ...EMPTY_SESSION, activeModel: SENT, requestedModel: SENT } },
+    });
+
+    handleEngineEvents(
+      [{ runId: "run-relay", sessionId: SID, engine: "omp", seq: 1, kind: "model", data: "deepseek-v4-flash-code" }],
+      deps(),
+    );
+
+    const session = useChatStore.getState().bySession[KEY]!;
+    expect(session.activeModel).toBe("deepseek-v4-flash-code");
+    expect(session.requestedModel).toBe(SENT);
+  });
+
   it("tracks the effort the run actually reports, ignoring blanks and repeats", () => {
     useChatStore.setState({
       bySession: { [KEY]: { ...EMPTY_SESSION, activeEffort: "medium" } },

@@ -563,6 +563,28 @@ struct Launch {
     built: BuiltCommand,
     engine_impl: Box<dyn Engine>,
 }
+
+// Explicit channels own their model default. Only legacy local callers that
+// omit both selectors inherit the desktop default; remote CLI config is separate.
+fn launch_model_selection(
+    model: Option<String>,
+    provider_id: Option<&str>,
+    wsl: bool,
+    desktop_default: Option<&String>,
+) -> Option<String> {
+    model
+        .or_else(|| (!wsl && provider_id.is_none()).then(|| desktop_default.cloned()).flatten())
+        .filter(|model| !model.trim().is_empty())
+}
+
+fn launch_provider_selection(provider_id: Option<&str>, wsl: bool) -> Option<&str> {
+    if wsl && provider_id.map(str::trim).filter(|id| !id.is_empty()).is_none() {
+        Some(crate::config::LOCAL_PROVIDER_ID)
+    } else {
+        provider_id
+    }
+}
+
 fn prepare_launch(
     engine: &str,
     workspace_path: &str,
@@ -625,23 +647,31 @@ fn prepare_launch(
             return Err("tool-less runs cannot carry tools, computer use or memory".into());
         }
     }
-    let provider_id = provider_id.filter(|s| !s.trim().is_empty());
-    let provider = crate::config::resolve_provider(engine, provider_id.as_deref())?;
+    let selected_provider = launch_provider_selection(provider_id.as_deref(), wsl);
+    let (channel_id, provider) = if wsl && selected_provider == Some(crate::config::LOCAL_PROVIDER_ID) {
+        (crate::config::LOCAL_PROVIDER_ID.to_string(), None)
+    } else {
+        crate::config::resolve_launch_provider(engine, selected_provider)?
+    };
     let channel_env = provider
         .as_ref()
         .map(|p| crate::provider_files::channel_env(engine, p))
         .transpose()?
         .unwrap_or_default();
     let settings = crate::settings::read_settings().unwrap_or_default();
-    let model = model
-        .filter(|m| !m.trim().is_empty())
-        .or_else(|| settings.default_models.get(engine).cloned())
-        .filter(|m| !m.trim().is_empty());
+    // An explicit empty selection requests the channel's default.
+    let model = launch_model_selection(model, provider_id.as_deref(), wsl, settings.default_models.get(engine));
     let model = if engine == "claude" {
         claude_channel::resolve_model(model.as_deref(), provider.as_ref(), &channel_env)
     } else {
         model
     };
+    if let Some(id) = model
+        .as_deref()
+        .filter(|id| !crate::provider_models::is_chat_model_id(id))
+    {
+        return Err(format!("model {id} is not a chat model"));
+    }
     let effort = effort
         .filter(|e| !e.trim().is_empty())
         .or_else(|| settings.default_efforts.get(engine).cloned())
@@ -669,7 +699,11 @@ fn prepare_launch(
             .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
             .take(32)
             .collect(),
-        provider_id,
+        provider_id: if provider.is_some() || engine == "claude" {
+            Some(channel_id)
+        } else {
+            provider_id.filter(|id| !id.trim().is_empty())
+        },
         // Only honored by engines that can actually mount the driver.
         computer_use: computer_use.filter(|on| *on && engine_impl.supports_computer_use()),
         // Same rule for the memory tool: a bot id is only useful to an engine
@@ -1027,7 +1061,13 @@ async fn send_message_inner_with_sink(
     // Chat sends only: plugin and mission turns report on their own event
     // streams, and the idle process reports on the chat one. Computer-use
     // sends must launch fresh — the driver is mounted via launch flags.
-    if engine == "claude" && Arc::ptr_eq(&sink, &state.sink) && computer_use != Some(true) {
+    if engine == "claude"
+        && session_id.is_some()
+        && Arc::ptr_eq(&sink, &state.sink)
+        && computer_use != Some(true)
+        && wsl_transport::transport_for_workspace(&state.db, &workspace_path).is_none()
+    {
+        let channel_id = crate::config::selected_provider_id(&engine, provider_id.as_deref())?;
         let workspace = PathBuf::from(&workspace_path);
         let images = image_paths.clone().unwrap_or_default();
         let effective = effective_prompt(&prompt, prompt_contributions.clone());
@@ -1035,7 +1075,7 @@ async fn send_message_inner_with_sink(
             model: model.clone(),
             effort: effort.clone(),
             permission: permission.clone(),
-            provider_id: provider_id.clone(),
+            provider_id: Some(channel_id),
             memory_bot: memory_bot.clone(),
             allowed_tools: allowed_tools.clone(),
             // Only non-computer-use sends reach this branch.
@@ -2423,6 +2463,27 @@ mod prompt_contribution_tests {
 #[cfg(test)]
 mod codebuddy_launch_tests {
     use super::*;
+
+    #[test]
+    fn channel_default_and_remote_launch_never_inherit_desktop_model() {
+        let desktop = "desktop-model".to_string();
+        for remote in [false, true] {
+            assert_eq!(launch_model_selection(None, Some("channel-b"), remote, Some(&desktop)), None);
+            assert_eq!(launch_model_selection(Some(String::new()), Some("channel-b"), remote, Some(&desktop)), None);
+            assert_eq!(launch_model_selection(Some("chosen".into()), Some("channel-b"), remote, Some(&desktop)), Some("chosen".into()));
+        }
+        assert_eq!(launch_model_selection(None, None, true, Some(&desktop)), None);
+        assert_eq!(launch_model_selection(None, None, false, Some(&desktop)), Some(desktop));
+    }
+
+    #[test]
+    fn remote_launch_channel_is_cli_local_unless_explicitly_bound() {
+        for id in [None, Some(""), Some("  ")] {
+            assert_eq!(launch_provider_selection(id, true), Some(crate::config::LOCAL_PROVIDER_ID));
+        }
+        assert_eq!(launch_provider_selection(Some("bound"), true), Some("bound"));
+        assert_eq!(launch_provider_selection(None, false), None);
+    }
 
     struct ScratchHome {
         dir: PathBuf,

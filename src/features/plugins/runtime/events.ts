@@ -23,8 +23,8 @@ export const USAGE_DONE_TOPIC = "usage://done";
  *  `{ engine, sessionId, provider, model }`; a pending tab reports sessionId
  *  null, clearing all tabs reports everything null. `provider` is the channel
  *  id the session runs with, or null when the engine uses its own settings;
- *  `model` is the selected or reported model, including transcript evidence,
- *  or null for the CLI default. It can differ from the next launch selector. */
+ *  `model` is the next request's selector (e.g. `deepseek/deepseek-flash`),
+ *  or null for the CLI default. Response-side aliases stay on the transcript. */
 export const SESSION_ACTIVATED_TOPIC = "session://activated";
 
 /** Provider/model changed for the session that is already active (SDK 0.3.24),

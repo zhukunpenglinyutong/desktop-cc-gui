@@ -22,6 +22,7 @@ import {
 } from "./providers";
 import type { ProviderFormValue } from "./ProviderDialog";
 import { errorText } from "@/lib/errors";
+import { useChatStore } from "@/features/chat/store";
 /** Add (no entry) or edit (with entry) dialog state. */
 type DialogState = { entry?: ProviderEntry } | null;
 
@@ -126,7 +127,11 @@ export function useCliConfig(engine: EngineId): CliConfigState {
   const entries = useMemo(() => providerEntries(engine, section), [engine, section]);
 
   const activate = (id: string) => {
-    if (id !== currentId) void mutate(() => ipc.setCurrentProvider(engine, id));
+    if (id === currentId) return;
+    void mutate(async () => {
+      await ipc.setCurrentProvider(engine, id);
+      await useChatStore.getState().applyDefaultProvider(engine, id, currentId);
+    });
   };
 
   const saveProvider = (value: ProviderFormValue) => {
@@ -156,6 +161,8 @@ export function useCliConfig(engine: EngineId): CliConfigState {
     put("remark", value.remark);
     put("baseUrl", value.baseUrl);
     put("apiKey", value.apiKey);
+    if (value.models === undefined) delete next.models;
+    else next.models = value.models;
     if (engine === "claude") {
       // The JSON editor is the source of truth for env; the flat `model`
       // field is migrated into it (ANTHROPIC_MODEL) at dialog open.
@@ -188,6 +195,7 @@ export function useCliConfig(engine: EngineId): CliConfigState {
       }
       if (Object.keys(sc).length > 0) next.settingsConfig = sc;
     } else {
+      delete next.model;
       put("model", value.model);
     }
     const id = dialog?.entry?.id ?? newId();
@@ -199,7 +207,14 @@ export function useCliConfig(engine: EngineId): CliConfigState {
     if (!pendingDelete) return;
     const id = pendingDelete.id;
     setPendingDelete(null);
-    void mutate(() => ipc.deleteProvider(engine, id));
+    void mutate(async () => {
+      await ipc.deleteProvider(engine, id);
+      if (id === currentId) {
+        const updated = await ipc.getCliConfig();
+        const nextId = updated[engine]?.current || PSEUDO_LOCAL;
+        await useChatStore.getState().applyDefaultProvider(engine, nextId, currentId);
+      }
+    });
   };
 
   /** Shared import→notice funnel. `target` is an engine id or "all" (banner).

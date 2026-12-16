@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { parse } from "smol-toml";
 import {
   PRESETS,
+  tomlBaseUrl,
+  tomlModel,
+  setTomlModel,
   buildCodexConfigToml,
   claudeTemplateJson,
   findMatchedPreset,
@@ -31,4 +35,71 @@ describe("API Route preset configuration", () => {
     expect(config).not.toContain("disable_response_storage");
     expect(findMatchedPreset(PRESETS.codex!, preset.baseUrl)).toBe(preset);
   });
+});
+
+it("resolves inline provider tables by the selected key regardless of order, and refuses ambiguity", () => {
+  for (const entries of [
+    'backup = { base_url = "https://backup.example" }, main = { base_url = "https://main.example" }',
+    'main = { base_url = "https://main.example" }, backup = { base_url = "https://backup.example" }',
+  ]) {
+    expect(tomlBaseUrl(`model_provider = "main"\nmodel_providers = { ${entries} }`)).toBe("https://main.example");
+    expect(tomlBaseUrl(`model_providers = { ${entries} }`)).toBe("");
+    expect(tomlBaseUrl(`model_provider = "missing"\nmodel_providers = { ${entries} }`)).toBe("");
+  }
+});
+
+it("updates only the Codex top-level model while preserving valid TOML and its comments", () => {
+  const source = [
+    "# user defaults",
+    "model = 'old-model' # retain this comment",
+    "model_provider = \"relay\"",
+    "[model_providers.relay]",
+    "name = \"Relay\"",
+    "base_url = \"https://relay.example/v1\"",
+    "",
+  ].join("\n");
+  const updated = setTomlModel(source, 'relay/next-\"model');
+
+  expect(tomlModel(updated)).toBe('relay/next-\"model');
+  expect(updated).toContain('# retain this comment');
+  expect(updated).toContain('[model_providers.relay]');
+  expect(tomlBaseUrl(updated)).toBe('https://relay.example/v1');
+  expect(parse(updated)).toEqual({ ...parse(source), model: 'relay/next-\"model' });
+});
+
+it.each([
+  'model = "old"',
+  "'model' = 'old'",
+  '"model" = """old\ncontinued"""',
+  "model = '''old\ncontinued'''",
+])("replaces the complete root TOML value: %s", (assignment) => {
+  const source = `# header\r\n${assignment} # keep\r\nmodel_provider = "relay"\r\n[profiles.review]\r\nmodel = "nested"\r\n`;
+  const model = 'next"\\model\nline';
+  const updated = setTomlModel(source, model);
+  expect(parse(updated)).toEqual({ ...parse(source), model });
+  expect(updated).toBe(source.replace(assignment, assignment.slice(0, assignment.indexOf("=") + 1) + " " + JSON.stringify(model)));
+  expect(tomlModel(updated)).toBe(model);
+});
+
+it("ignores fake assignments and tables inside strings, arrays, dotted and nested fields", () => {
+  const source = [
+    'notes = """', '[not_a_table]', 'model = "fake"', '"""',
+    'items = [', '  "# model", # keep array comment', '  "[table]",', ']',
+    'profiles.work.model = "nested"', 'model = "old" # real model',
+    '[model_providers.relay]', 'model = "provider-model"',
+  ].join("\n");
+  const updated = setTomlModel(source, "new");
+  expect(parse(updated)).toEqual({ ...parse(source), model: "new" });
+  expect(updated).toBe(source.replace('model = "old"', 'model = "new"'));
+});
+
+it("inserts a missing root model before tables and preserves CRLF", () => {
+  const source = '# comment\r\n[profiles.default]\r\nmodel = "nested"\r\n';
+  const updated = setTomlModel(source, "root");
+  expect(parse(updated)).toEqual({ ...parse(source), model: "root" });
+  expect(updated).toBe('model = "root"\r\n' + source);
+});
+
+it("refuses invalid TOML instead of masking duplicate model keys", () => {
+  expect(() => setTomlModel('model = "a"\nmodel = "b"', "c")).toThrow();
 });
