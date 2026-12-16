@@ -753,8 +753,10 @@ fn prepare_launch(
             ("codex", Some(provider)) if !wsl => {
                 codex::apply_custom_provider_collaboration_compat(
                     &mut built,
+                    &bin,
                     provider,
                     &channel_env,
+                    &req,
                 )
             }
             _ => Ok(()),
