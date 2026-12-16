@@ -551,6 +551,18 @@ pub(crate) fn register_fork_landing_with_path(
         }
     }
     let row = branch_row(engine, target.as_deref(), &frames, &source, title)?;
+    // 一条消息都读不出来，而源会话是有内容的：这条分支是从空/只剩文件头的副本切
+    // 出来的（评审实测：移走压缩版、只放回一行完整 `session_meta` 的明文后，分叉
+    // 照样报成功，新行 `message_count=0`）。宁可报错回滚，也不登记一条空分支。
+    if row.message_count == 0 && source.message_count > 0 {
+        if let Some(path) = target.as_deref() {
+            return Err(format!(
+                "分支转录本没有可读消息（源会话有 {} 条）: {}",
+                source.message_count,
+                path.display()
+            ));
+        }
+    }
     insert_branch_rows(
         db,
         engine,
