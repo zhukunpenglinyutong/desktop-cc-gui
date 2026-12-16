@@ -342,11 +342,18 @@ async fn handle_v2_event(
             }
         }
         "session.step.ended" => {
-            if let Some(tokens) = data.get("tokens").filter(|tokens| !tokens.is_null()) {
-                let usage = attach_v2_context(v2_usage(tokens), view, &view.context_windows);
+            // Preserve each finished step as a usage boundary, even when
+            // OpenCode omits its token report. The consumer uses the empty
+            // report to mark timing/output pairs incomplete for this turn.
+            let usage = data
+                .get("tokens")
+                .filter(|tokens| !tokens.is_null())
+                .map(|tokens| attach_v2_context(v2_usage(tokens), view, &view.context_windows))
+                .unwrap_or_else(|| json!({}));
+            if !usage.as_object().is_some_and(serde_json::Map::is_empty) {
                 view.last_usage = Some(usage.clone());
-                core.dispatch_event(state, EngineEvent::Usage(usage));
             }
+            core.dispatch_event(state, EngineEvent::Usage(usage));
         }
         "session.step.failed" => {
             if let Some(message) = extract_error_message(&data) {
@@ -412,9 +419,13 @@ fn v2_usage(tokens: &Value) -> Value {
     let input = count(tokens.get("input"));
     let output = count(tokens.get("output"));
     let reasoning = count(tokens.get("reasoning"));
-    let cache_read = tokens.pointer("/cache/read").filter(|value| value.is_number())
+    let cache_read = tokens
+        .pointer("/cache/read")
+        .filter(|value| value.is_number())
         .map(|value| count(Some(value)));
-    let cache_write = tokens.pointer("/cache/write").filter(|value| value.is_number())
+    let cache_write = tokens
+        .pointer("/cache/write")
+        .filter(|value| value.is_number())
         .map(|value| count(Some(value)));
     let mut usage = serde_json::Map::new();
     if tokens.get("input").is_some_and(Value::is_number) {
@@ -1353,9 +1364,10 @@ mod tests {
         struct Sink(Mutex<Vec<Value>>);
         impl Emit for Sink {
             fn emit_json(&self, _: &str, raw: &str) {
-                self.0.lock().unwrap().extend(
-                    serde_json::from_str::<Vec<Value>>(raw).unwrap(),
-                );
+                self.0
+                    .lock()
+                    .unwrap()
+                    .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
             }
         }
         let sink = Arc::new(Sink::default());
@@ -1369,7 +1381,8 @@ mod tests {
         };
         let server = ServerHandle::from_json(&json!({
             "origin":"http://127.0.0.1:1", "api":"v1"
-        })).unwrap();
+        }))
+        .unwrap();
         let mut state = TurnState::new(Some("ses_1".into()));
         let mut view = TurnView::default();
         for tokens in [
@@ -1379,17 +1392,25 @@ mod tests {
             json!({"output":20,"cache":{"read":50}}),
         ] {
             handle_server_event(
-                &core, &mut state, &mut view,
+                &core,
+                &mut state,
+                &mut view,
                 &json!({"type":"message.updated","properties":{"info":{
                     "id":"msg_1","role":"assistant","tokens":tokens
                 }}}),
-                &server, "", "once",
-            ).await;
+                &server,
+                "",
+                "once",
+            )
+            .await;
         }
         core.sink.flush();
         let events = sink.0.lock().unwrap();
-        let usages = events.iter().filter(|event| event["kind"] == "usage")
-            .map(|event| &event["data"]).collect::<Vec<_>>();
+        let usages = events
+            .iter()
+            .filter(|event| event["kind"] == "usage")
+            .map(|event| &event["data"])
+            .collect::<Vec<_>>();
         assert_eq!(usages.len(), 4);
         assert_eq!(usages[0]["input_tokens"], 40);
         assert_eq!(usages[0]["cache_read_input_tokens"], 50);
@@ -1401,6 +1422,58 @@ mod tests {
         assert_eq!(usages[2]["output_tokens"], 0);
         assert!(usages[3].get("input_tokens").is_none());
         assert_eq!(view.last_usage.as_ref(), Some(usages[3]));
+    }
+
+    #[tokio::test]
+    async fn v2_step_ended_without_tokens_emits_boundary_without_replacing_last_usage() {
+        use crate::event_sink::{Emit, EventSink};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Value>>);
+        impl Emit for Sink {
+            fn emit_json(&self, _: &str, raw: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        let core = TurnCore {
+            sink: EventSink::new(sink.clone()),
+            registry: Arc::default(),
+            engine_id: "opencode".into(),
+            run_id: "test".into(),
+            db: None,
+            followup: None,
+        };
+        let server =
+            ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v2"})).unwrap();
+        let mut state = TurnState::new(Some("ses_1".into()));
+        let mut view = TurnView::default();
+        handle_server_event(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({"type":"session.step.ended"}),
+            &server,
+            "",
+            "once",
+        )
+        .await;
+        handle_server_event(&core, &mut state, &mut view, &json!({"type":"session.step.ended","data":{"tokens":{"input":100,"output":30,"cache":{"read":10}}}}), &server, "", "once").await;
+        core.sink.flush();
+        let events = sink.0.lock().unwrap();
+        let usages = events
+            .iter()
+            .filter(|event| event["kind"] == "usage")
+            .collect::<Vec<_>>();
+        assert_eq!(usages.len(), 2);
+        assert_eq!(usages[0]["data"], json!({}));
+        assert_eq!(usages[1]["data"]["output_tokens"], 30);
+        assert_eq!(usages[1]["data"]["cache_read_input_tokens"], 10);
+        assert_eq!(view.last_usage.as_ref(), Some(&usages[1]["data"]));
     }
 
     fn asked() -> Value {
