@@ -232,7 +232,8 @@ export type SetFn<T extends BySessionSlice> = (fn: (s: T) => Partial<T>) => void
 export const runRouting = new Map<string, string>();
 
 /** A reusable new-chat key cannot keep owning an old launch after its tab
- * closes or changes channel. Keep the run and its rows until native adoption. */
+ * closes, changes channel, or retries an interrupted first turn. Keep the run
+ * and its rows until native adoption. */
 interface LaunchRoutingState extends BySessionSlice {
   streamingByKey: Record<string, true>; retryingByKey: Record<string, true>;
 }

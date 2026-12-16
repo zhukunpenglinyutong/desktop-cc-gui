@@ -12,6 +12,7 @@ import {
   EMPTY_SESSION,
   applyPendingStream,
   drainPending,
+  detachPendingLaunch,
   migratePendingStream,
   moveSessionFlag,
   patchSession,
@@ -279,6 +280,22 @@ export function createMessagingActions(
     const previousSend = pendingSends.get(key);
     if (previousSend && (tab.sessionId || get().bySession[key]?.pendingRunId === previousSend.runId)) {
       previousSend.cancelled = true;
+    }
+    // Stop keeps the first turn visible until the user retries. Once a new
+    // launch takes over this reusable key, the stopped turn needs its own
+    // route so its late native id cannot migrate the replacement's rows.
+    if (!tab.sessionId && get().bySession[key]?.interrupted) {
+      set((s) => {
+        const current = s.bySession[key];
+        const detached = detachPendingLaunch(s, key);
+        if (!detached.bySession) return {};
+        const detachedKey = `launch:${current.pendingRunId}:${key}`;
+        return { ...detached, bySession: {
+          ...detached.bySession,
+          [detachedKey]: { ...current, queue: [] },
+          [key]: { ...EMPTY_SESSION, queue: current.queue },
+        } };
+      });
     }
     const pendingSend = { cancelled: false, runId: hookRunId };
     pendingSends.set(key, pendingSend);
@@ -663,10 +680,10 @@ export function createMessagingActions(
       // Stop can precede native spawn while invoke is still in flight; retry
       // the interrupt now that the backend has registered the child.
       // Session adoption may have moved the state, so read the live key.
-      const liveKey = runRouting.get(result.runId) ?? knownKey ?? (
+      const liveKey = runRouting.get(result.runId) ?? (
         result.sessionId && !tab.sessionId
           ? sessionKey(engine, result.sessionId, tab.workspacePath)
-          : key);
+          : knownKey ?? launchKey);
       if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
         finishRunLifecycle(result.runId, "cancelled");
         patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
@@ -787,11 +804,13 @@ export function createMessagingActions(
     });
   }
 
-  function settleInterruptedRun(key: string, runId: string) {
+  function settleInterruptedRun(key: string | undefined, runId: string) {
     finishRunLifecycle(runId, "cancelled");
-    patchSession(set, key, {
-      settledRunIds: rememberSettledRun(get().bySession[key], runId),
-    });
+    if (key && get().bySession[key]) {
+      patchSession(set, key, {
+        settledRunIds: rememberSettledRun(get().bySession[key], runId),
+      });
+    }
     runRouting.delete(runId);
     untrackRun(runId);
     dropRunUsage(runId);
@@ -870,7 +889,14 @@ export function createMessagingActions(
     for (const runId of deadRunIds) {
       // Plugins observing this turn must receive its cancelled terminal state;
       // without it a registered lifecycle never settles.
-      settleInterruptedRun(key, runId);
+      // While Stop awaited IPC, a retry may have detached the first launch
+      // and its session event/receipt may already have adopted a native key.
+      // Settle the run's current owner, never the reusable key captured above.
+      const stoppedKey = runRouting.get(runId) ?? Object.keys(get().bySession).find((candidate) => {
+        const session = get().bySession[candidate];
+        return session.pendingRunId === runId || session.activeRunId === runId || session.settledRunIds?.includes(runId);
+      });
+      settleInterruptedRun(stoppedKey, runId);
     }
     // Refresh without holding Stop: the read can take three loads with
     // backoff, and Stop must complete immediately (every other caller
