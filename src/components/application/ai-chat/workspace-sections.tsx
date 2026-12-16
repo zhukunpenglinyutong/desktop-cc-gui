@@ -308,7 +308,10 @@ export function WorkspaceSection({
   return (
     <div className="flex w-full flex-col gap-2.5">
       {beforeTree}
-      <div className="flex w-full items-center justify-between rounded-2lg border-b border-border-button-default/60 px-2 pb-2">
+      <div
+        {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }}
+        className={cx(dropTargetClasses, "flex-row items-center justify-between border-b border-border-button-default/60 px-2 pb-2")}
+      >
         <span className="text-body-2-medium text-text-secondary">
           {t("chat.workspaces")}
         </span>
@@ -330,11 +333,6 @@ export function WorkspaceSection({
       {!hasGroups && (
         <div {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }} className={dropTargetClasses}>
           {renderRepoList(repos, null)}
-        </div>
-      )}
-      {hasGroups && !sections!.some((section) => section.id === null) && (
-        <div {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }} className={dropTargetClasses}>
-          <span className="px-2 text-body-2-medium text-text-secondary">{t("chat.workspaces")}</span>
         </div>
       )}
       {hasGroups &&

@@ -95,6 +95,16 @@ it("flat workspace lists remain an ungrouped workspace drop target", async () =>
   expect(node.querySelector('[data-workspace-drop-target=""]')).toBeTruthy();
 });
 
+it("the visible workspace header accepts ungrouping when every workspace is grouped", async () => {
+  const grouped = repo("grouped");
+  await act(async () => root.render(<AiChatSidebar repos={[grouped]} sections={[{ id: "g", name: "Group", repos: [grouped] }]} />));
+  const label = [...node.querySelectorAll("span")].find((el) => el.textContent === "chat.workspaces");
+  const header = label?.parentElement;
+  expect(header?.getAttribute("data-workspace-drop-target")).toBe("");
+  expect(header?.className).toContain("data-[drop-hover=true]:bg-background-secondary-hover");
+  expect(node.querySelectorAll('[data-workspace-drop-target=""]')).toHaveLength(1);
+});
+
 it("remembers which workspaces the user expanded", async () => {
   // The bug: expansion lived in component state, so every restart reopened
   // only the first workspace and the user's tree shape was lost.

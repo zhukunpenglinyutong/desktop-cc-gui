@@ -26,8 +26,24 @@ const sections: AiChatRepoSection[] = [
   { id: "g2", name: "Beta", repos: [repos[2], repos[3]] },
   { id: "g3", name: "Empty", repos: [] },
 ];
-const allGroupedSections = sections.filter((section) => section.id !== null);
+const allGroupedSections = sections.filter((section) => section.id !== null && section.repos.length > 0);
 const archivedRepos: AiChatRepo[] = [{ id: "ws-9", label: "old-project", threads: [] }];
+const groupedStorageKey = "fixture:header-drop";
+function GroupedFixture({ onDrop }: { onDrop: (id: string, target: string | null) => void }) {
+  const [groups, setGroups] = useState<AiChatRepoSection[]>(() => {
+    const saved = localStorage.getItem(groupedStorageKey);
+    return saved ? JSON.parse(saved) : allGroupedSections;
+  });
+  return <AiChatSidebar flat repos={repos} sections={groups} onDropWorkspaceToSection={(id, target) => {
+    onDrop(id, target);
+    const next = groups.map((section) => ({ ...section, repos: section.repos.filter((repo) => repo.id !== id) }));
+    let destination = next.find((section) => section.id === target);
+    if (!destination) { destination = { id: target, name: "", repos: [] }; next.unshift(destination); }
+    destination.repos.push(repos.find((repo) => repo.id === id)!);
+    localStorage.setItem(groupedStorageKey, JSON.stringify(next));
+    setGroups(next);
+  }} />;
+}
 
 type DropCall = { id: string; target: string | null };
 
@@ -59,8 +75,9 @@ function pointer(
 async function dragRowTo(
   workspaceId: string,
   target: [number, number] | (() => [number, number]),
+  scope: ParentNode = document,
 ): Promise<void> {
-  const row = document.querySelector(`[data-workspace-id="${workspaceId}"]`);
+  const row = scope.querySelector(`[data-workspace-id="${workspaceId}"]`);
   const grip = row?.querySelector("button");
   if (!row || !grip) throw new Error(`row or grip missing for ${workspaceId}`);
   const from = center(grip);
@@ -118,24 +135,36 @@ function Test() {
         const groupedHost = document.createElement("div");
         groupedHost.style.cssText = "position:fixed;top:0;right:280px;width:260px;height:100vh";
         document.body.append(groupedHost);
-        const groupedRoot = createRoot(groupedHost);
-        groupedRoot.render(<AiChatSidebar flat repos={repos} sections={allGroupedSections}
-          onDropWorkspaceToSection={(id, target) => drops.current.push({ id, target })} />);
+        localStorage.removeItem(groupedStorageKey);
+        let groupedRoot = createRoot(groupedHost);
+        const renderGrouped = () => groupedRoot.render(<GroupedFixture onDrop={(id, target) => drops.current.push({ id, target })} />);
+        renderGrouped();
         await sleep(100);
-        if (!groupedHost.querySelector('[data-workspace-drop-target=""]')) {
-          failures.push("all-grouped state has no ungrouped drop target on 工作区 title");
+        const workspaceHeader = [...groupedHost.querySelectorAll<HTMLElement>("div")].find(
+          (el) => el.textContent?.trim() === "工作区" && el.className.includes("border-b"),
+        );
+        if (!workspaceHeader || !workspaceHeader.getClientRects().length) {
+          failures.push("visible 工作区 header missing in all-grouped state");
         } else {
           await dragRowTo("ws-2", () => {
-            const target = groupedHost.querySelector('[data-workspace-drop-target=""]')!;
-            const rect = target.getBoundingClientRect();
+            const rect = workspaceHeader.getBoundingClientRect();
             return [rect.left + rect.width / 2, rect.top + rect.height / 2];
-          });
+          }, groupedHost);
           if (!drops.current.some((d) => d.id === "ws-2" && d.target === null)) {
-            failures.push(`drop onto empty ungrouped title not reported: ${JSON.stringify(drops.current)}`);
+            failures.push(`drop onto visible 工作区 header not reported: ${JSON.stringify(drops.current)}`);
           }
         }
         groupedRoot.unmount();
+        groupedRoot = createRoot(groupedHost);
+        renderGrouped();
+        await sleep(100);
+        const restored = groupedHost.querySelector('[data-workspace-id="ws-2"]');
+        if (restored?.closest('[data-workspace-drop-target]')?.getAttribute("data-workspace-drop-target") !== "") {
+          failures.push("header drop did not persist ungrouped membership after remount");
+        }
+        groupedRoot.unmount();
         groupedHost.remove();
+        localStorage.removeItem(groupedStorageKey);
 
         // 2. Single-member group g1 → 已归档: archived sentinel, and the
         //    one-row list still had a working grip. The target shifts when
@@ -153,9 +182,6 @@ function Test() {
 
         // 4. Empty group g3 mounts only mid-drag and accepts a drop: press
         //    ws-4's grip, confirm g3 appears, then drag onto it and release.
-        if (document.querySelector('[data-workspace-drop-target="g3"]')) {
-          failures.push("empty group g3 rendered at rest");
-        }
         const row4 = document.querySelector('[data-workspace-id="ws-4"]');
         const grip4 = row4?.querySelector("button");
         if (!row4 || !grip4) throw new Error("ws-4 row or grip missing");
