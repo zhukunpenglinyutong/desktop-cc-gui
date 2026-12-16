@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { APP_SETTINGS_CHANGED_EVENT } from "./settings-events";
 
 /** The transport is the only backend edge this module has. */
-const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+const { invoke, listen } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  listen: vi.fn(async (..._args: unknown[]) => () => {}),
+}));
 vi.mock("./transport", () => ({
   invoke: (...args: unknown[]) => invoke(...args),
-  listen: vi.fn(async () => () => {}),
+  listen: (...args: unknown[]) => listen(...args),
   isWeb: false,
   webToken: null,
   serverVersion: async () => null,
@@ -18,6 +22,7 @@ const settings = (over: Record<string, unknown>) =>
 let ipc: (typeof import("./ipc"))["ipc"];
 beforeEach(async () => {
   invoke.mockReset();
+  listen.mockClear();
   vi.resetModules();
   ({ ipc } = await import("./ipc"));
 });
@@ -42,6 +47,40 @@ describe("app settings cache", () => {
       webAuthKey: "BBBB3333",
     });
     expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the dedicated command for prompt suggestions and invalidates the cache", async () => {
+    invoke.mockResolvedValueOnce(settings({ promptSuggestions: true }));
+    await ipc.getAppSettings();
+    invoke.mockResolvedValueOnce(undefined);
+    await ipc.setPromptSuggestions(false);
+    expect(invoke).toHaveBeenLastCalledWith("set_prompt_suggestions", { enabled: false });
+    invoke.mockResolvedValueOnce(settings({ promptSuggestions: false }));
+    await expect(ipc.getAppSettings()).resolves.toMatchObject({ promptSuggestions: false });
+  });
+
+  it("invalidates cached settings even when the prompt command returns a warning", async () => {
+    invoke.mockResolvedValueOnce(settings({ promptSuggestions: false }));
+    await ipc.getAppSettings();
+    invoke.mockRejectedValueOnce(new Error("rejected settings: terminalShellPath"));
+    await expect(ipc.setPromptSuggestions(true)).rejects.toThrow("terminalShellPath");
+    invoke.mockResolvedValueOnce(settings({ promptSuggestions: true }));
+    await expect(ipc.getAppSettings()).resolves.toMatchObject({ promptSuggestions: true });
+  });
+
+  it("forwards settings://changed to in-window subscribers", async () => {
+    const changed = vi.fn();
+    window.addEventListener(APP_SETTINGS_CHANGED_EVENT, changed);
+    try {
+      const callback = listen.mock.calls.find((call) => call[0] === "settings://changed")?.[1] as
+        | (() => void)
+        | undefined;
+      expect(callback).toBeTypeOf("function");
+      callback?.();
+      expect(changed).toHaveBeenCalledOnce();
+    } finally {
+      window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, changed);
+    }
   });
 
   it("re-reads after a write instead of trusting what was sent", async () => {

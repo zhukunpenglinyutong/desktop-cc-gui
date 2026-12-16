@@ -217,9 +217,8 @@ describe("预测旁路与聊天终态隔离", () => {
     );
     expect(getPromptSuggestion("claude/s-ok")).toBe("无 sessionId 也可命中");
   });
-  it("turn_resumed 缺少 sessionId 时仍通过 reopenSettledRun 解析键并重置建议", () => {
+  it("turn_resumed 缺少 sessionId 时仍通过 reopenSettledRun 解析键", () => {
     beginPromptSuggestionTurn("claude/s-bg", "r-bg");
-    dismissPromptSuggestion("claude/s-bg");
     settledRuns.set("r-bg", { kind: "done" });
     const state = {
       bySession: { "claude/s-bg": { ...EMPTY_SESSION, settledRunIds: ["r-bg"] } },
@@ -240,5 +239,33 @@ describe("预测旁路与聊天终态隔离", () => {
     observePromptSuggestion("claude/s-bg", { kind: "done", engine: "claude", runId: "r-bg", sessionId: "s-bg", seq: 3, data: {} });
     observePromptSuggestion("claude/s-bg", { kind: "prompt_suggestion", engine: "claude", runId: "r-bg", sessionId: "s-bg", seq: 4, data: { text: "续回合新建议" } });
     expect(getPromptSuggestion("claude/s-bg")).toBe("续回合新建议");
+  });
+  it.each(["恢复前", "恢复后"])("同一 runId 的 turn_resumed 保留用户%s已经做出的忽略", (when) => {
+    settledRuns.clear();
+    runRouting.clear();
+    beginPromptSuggestionTurn("claude/s-bg", "r-bg");
+    if (when === "恢复前") dismissPromptSuggestion("claude/s-bg");
+    settledRuns.set("r-bg", { kind: "done" });
+    const state = {
+      bySession: { "claude/s-bg": { ...EMPTY_SESSION, settledRunIds: ["r-bg"] } },
+      streamingByKey: {},
+      archivedSessionKeys: {},
+    };
+    const deps = {
+      set: vi.fn(),
+      get: vi.fn(() => state),
+      drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(),
+      upsertSessionMeta: vi.fn(),
+    };
+    const resumed = { kind: "turn_resumed" as const, engine: "claude", runId: "r-bg", sessionId: "s-bg", seq: 2, data: null };
+    handleEngineEvents([resumed], deps as never);
+    if (when === "恢复后") {
+      dismissPromptSuggestion("claude/s-bg");
+      handleEngineEvents([resumed], deps as never);
+    }
+    observePromptSuggestion("claude/s-bg", { kind: "done", engine: "claude", runId: "r-bg", sessionId: "s-bg", seq: 3, data: {} });
+    observePromptSuggestion("claude/s-bg", { kind: "prompt_suggestion", engine: "claude", runId: "r-bg", sessionId: "s-bg", seq: 4, data: { text: "不应重现" } });
+    expect(getPromptSuggestion("claude/s-bg")).toBeNull();
   });
 });

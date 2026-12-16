@@ -1,4 +1,5 @@
 import { setPromptSuggestionsEnabled } from "../prompt-suggestions";
+import { APP_SETTINGS_CHANGED_EVENT } from "@/lib/settings-events";
 import { normalizeOmpServiceTier } from "@/lib/omp-service-tier";
 import {
   AGENT_STATUS_ROLE,
@@ -906,6 +907,19 @@ export function createSessionActions(
         subscribeTauriEvent(() =>
           listenComputerUseEscape(() => void get().interrupt()),
         ),
+      );
+      // Any surface persisted settings: refresh the in-memory prediction gate
+      // so another window or Web client cannot leave the cache showing a
+      // suggestion after the user turned the feature off.
+      const onSettingsChanged = () => {
+        void ipc
+          .refreshAppSettings()
+          .then((settings) => setPromptSuggestionsEnabled(settings.promptSuggestions === true))
+          .catch(() => {});
+      };
+      window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+      eventTeardowns.push(() =>
+        window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged),
       );
       // Settings' CLI enable switch / channel edits: re-filter history and
       // picker options without a restart.

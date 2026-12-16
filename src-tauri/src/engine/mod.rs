@@ -1040,9 +1040,12 @@ async fn send_message_inner_with_sink(
         let workspace = PathBuf::from(&workspace_path);
         let images = image_paths.clone().unwrap_or_default();
         let effective = effective_prompt(&prompt, prompt_contributions.clone());
+        let allow_prompt_suggestions = user_chat
+            && !no_tools
+            && permission.as_deref() != Some("plan")
+            && allowed_tools.is_none()
+            && prompt_suggestions::enabled();
         let prefs = registry::FollowupPrefs {
-            prompt_suggestions: user_chat && permission.as_deref() != Some("plan")
-                && prompt_suggestions::enabled(),
             model: model.clone(),
             effort: effort.clone(),
             permission: permission.clone(),
@@ -1056,6 +1059,7 @@ async fn send_message_inner_with_sink(
             &state.processes,
             session_id.as_deref(),
             &prefs,
+            allow_prompt_suggestions,
             || images::claude_stdin_message(&effective, &images, &workspace),
         )
         .await?
@@ -1254,6 +1258,7 @@ async fn deliver_to_idle_followup(
     registry: &Arc<ProcessRegistry>,
     session_id: Option<&str>,
     prefs: &registry::FollowupPrefs,
+    allow_prompt_suggestions: bool,
     message: impl FnOnce() -> Result<String, String>,
 ) -> Result<Option<String>, String> {
     let Some(awaiting) = session_id.and_then(|id| registry.take_awaiting_followup(id)) else {
@@ -1272,6 +1277,7 @@ async fn deliver_to_idle_followup(
         return Ok(None);
     }
     let line = message()?;
+    registry.allow_prompt_suggestions(&idle_run, allow_prompt_suggestions);
     if registry.write_line(&idle_run, line).await.is_ok() {
         return Ok(Some(idle_run));
     }
@@ -1676,7 +1682,6 @@ async fn send_reserved(
             // snapshot the launch settings so a later send can detect drift.
             followup: (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| {
                 registry::FollowupPrefs {
-                    prompt_suggestions,
                     model: launch.req.model.clone(),
                     effort: launch.req.effort.clone(),
                     permission: launch.req.permission.clone(),
@@ -1702,6 +1707,9 @@ async fn send_reserved(
         #[cfg(windows)]
         _tree_guard: tree_guard,
     };
+    if engine == "claude" {
+        state.processes.allow_prompt_suggestions(&run_id, prompt_suggestions);
+    }
     let reader = tokio::spawn(run_process_reader(
         stdout,
         ctx,
@@ -1752,6 +1760,9 @@ async fn send_host_stream(
         // A resumed host session is keyed up front (same contract as grok's
         // preassigned id): interrupt by conversation session id must route.
         state.processes.insert_alias(session_id.to_string(), entry);
+    }
+    if engine == "claude" {
+        state.processes.allow_prompt_suggestions(&run_id, prompt_suggestions);
     }
 
     let core = TurnCore {
@@ -3330,10 +3341,12 @@ mod retry_lifecycle_tests {
     #[tokio::test]
     async fn prompt_suggestion_arrives_after_done_without_reopening_the_turn() {
         let emitter = Arc::new(CollectingEmitter::default());
+        let registry = Arc::new(ProcessRegistry::default());
+        registry.allow_prompt_suggestions("prediction-run", true);
         let core = TurnCore {
             prompt_suggestions: true,
             sink: event_sink::EventSink::new(emitter.clone()),
-            registry: Arc::new(ProcessRegistry::default()),
+            registry,
             engine_id: "claude".into(), run_id: "prediction-run".into(), db: None, followup: None,
         };
         let mut state = TurnState::new(Some("s1".into()));
@@ -3358,10 +3371,12 @@ mod retry_lifecycle_tests {
             }}),
         ] {
             let emitter = Arc::new(CollectingEmitter::default());
+            let registry = Arc::new(ProcessRegistry::default());
+            registry.allow_prompt_suggestions("prediction-run", true);
             let core = TurnCore {
                 prompt_suggestions: true,
                 sink: event_sink::EventSink::new(emitter.clone()),
-                registry: Arc::new(ProcessRegistry::default()),
+                registry,
                 engine_id: "claude".into(), run_id: "prediction-run".into(), db: None, followup: None,
             };
             let mut state = TurnState::new(Some("s1".into()));
@@ -3385,10 +3400,14 @@ mod retry_lifecycle_tests {
     async fn prompt_suggestion_is_ignored_when_disabled_or_after_error() {
         for (enabled, failed) in [(false, false), (true, true)] {
             let emitter = Arc::new(CollectingEmitter::default());
+            let registry = Arc::new(ProcessRegistry::default());
+            if enabled {
+                registry.allow_prompt_suggestions("prediction-run", true);
+            }
             let core = TurnCore {
                 prompt_suggestions: enabled,
                 sink: event_sink::EventSink::new(emitter.clone()),
-                registry: Arc::new(ProcessRegistry::default()),
+                registry,
                 engine_id: "claude".into(), run_id: "prediction-run".into(), db: None, followup: None,
             };
             let mut state = TurnState::new(Some("s1".into()));
@@ -3401,9 +3420,37 @@ mod retry_lifecycle_tests {
         }
     }
 
+    #[tokio::test]
+    async fn revoking_prediction_mid_reply_does_not_park_or_forward_late_suggestions() {
+        let emitter = Arc::new(CollectingEmitter::default());
+        let registry = Arc::new(ProcessRegistry::default());
+        registry.allow_prompt_suggestions("prediction-run", true);
+        let core = TurnCore {
+            prompt_suggestions: true,
+            sink: event_sink::EventSink::new(emitter.clone()),
+            registry: Arc::clone(&registry),
+            engine_id: "claude".into(),
+            run_id: "prediction-run".into(),
+            db: None,
+            followup: None,
+        };
+        let mut state = TurnState::new(Some("s1".into()));
+        // Turning the setting off clears the per-run gate without touching the
+        // active reply; Done then closes stdin instead of parking for prediction.
+        registry.cancel_predictions();
+        core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+        assert!(state.saw_done);
+        assert!(state.prompt_suggestion_deadline.is_none());
+        assert!(registry.prediction("prediction-run").is_none());
+        core.dispatch_event(&mut state, EngineEvent::PromptSuggestion(Some("late".into())));
+        core.sink.flush();
+        let events = emitter.0.lock().unwrap();
+        let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["done"]);
+    }
+
     fn test_followup_prefs() -> registry::FollowupPrefs {
         registry::FollowupPrefs {
-            prompt_suggestions: false,
             model: None,
             effort: None,
             permission: None,
@@ -3840,7 +3887,7 @@ mod retry_lifecycle_tests {
         let mut child = idle_followup_child(&registry, "idle-run", "s-1").await;
 
         let delivered =
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), || {
+            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), true, || {
                 Ok("{\"type\":\"user\"}".to_string())
             })
             .await
@@ -3867,6 +3914,42 @@ mod retry_lifecycle_tests {
         assert_eq!(echoed.trim(), "{\"type\":\"user\"}");
     }
 
+    /// Toggling prediction off/on must not retire a Claude process that is
+    /// preserving a background task. The per-turn gate follows the latest send.
+    #[tokio::test]
+    async fn prompt_toggle_reuses_idle_followup_without_killing_background_work() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let mut child = idle_followup_child(&registry, "idle-run", "s-toggle").await;
+
+        let off = deliver_to_idle_followup(
+            &registry,
+            Some("s-toggle"),
+            &test_followup_prefs(),
+            false,
+            || Ok("{\"type\":\"user\"}".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(off.as_deref(), Some("idle-run"));
+        assert!(!registry.prompt_suggestions_allowed("idle-run"));
+        assert!(!registry.get("idle-run").unwrap().killed.load(std::sync::atomic::Ordering::SeqCst));
+
+        registry.set_awaiting_followup("s-toggle", "idle-run", test_followup_prefs());
+        let on = deliver_to_idle_followup(
+            &registry,
+            Some("s-toggle"),
+            &test_followup_prefs(),
+            true,
+            || Ok("{\"type\":\"user\"}".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(on.as_deref(), Some("idle-run"));
+        assert!(registry.prompt_suggestions_allowed("idle-run"));
+        assert!(!registry.get("idle-run").unwrap().killed.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = child.kill().await;
+    }
+
     /// No idle process, or one that can no longer take input, falls back to
     /// the normal launch; the unwritable one is left unregistered as idle.
     #[tokio::test]
@@ -3874,13 +3957,13 @@ mod retry_lifecycle_tests {
         let registry = Arc::new(ProcessRegistry::default());
         let make = || Ok("{}".to_string());
         assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), make)
+            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), true, make)
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
-            deliver_to_idle_followup(&registry, None, &test_followup_prefs(), make)
+            deliver_to_idle_followup(&registry, None, &test_followup_prefs(), false, make)
                 .await
                 .unwrap(),
             None
@@ -3895,7 +3978,7 @@ mod retry_lifecycle_tests {
             .await
             .take();
         assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-2"), &test_followup_prefs(), make)
+            deliver_to_idle_followup(&registry, Some("s-2"), &test_followup_prefs(), true, make)
                 .await
                 .unwrap(),
             None
@@ -3916,7 +3999,7 @@ mod retry_lifecycle_tests {
             model: Some("opus".to_string()),
             ..test_followup_prefs()
         };
-        let delivered = deliver_to_idle_followup(&registry, Some("s-3"), &drifted, || {
+        let delivered = deliver_to_idle_followup(&registry, Some("s-3"), &drifted, true, || {
             panic!("the prompt must not be built for a mismatched process")
         })
         .await
@@ -3952,7 +4035,7 @@ mod retry_lifecycle_tests {
             },
         )
         .await;
-        let delivered = deliver_to_idle_followup(&registry, Some("s-cu"), &test_followup_prefs(), || {
+        let delivered = deliver_to_idle_followup(&registry, Some("s-cu"), &test_followup_prefs(), false, || {
             panic!("the prompt must not reach the computer-use process")
         })
         .await

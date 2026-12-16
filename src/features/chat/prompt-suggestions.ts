@@ -56,12 +56,14 @@ export function migratePromptSuggestionRun(runId: string, key: string): void {
   suggestions.delete(source[0]);
   put(key, source[1]);
 }
-/** 重复 launch 幂等；只有原生后台任务重开回合时才显式重置同一 run。 */
-export function beginPromptSuggestionTurn(key: string, runId: string, restarted = false): void {
+/** 重复 launch 幂等；后台续回合只刷新运行态，不重置用户已做的忽略。 */
+export function beginPromptSuggestionTurn(key: string, runId: string, resumed = false): void {
   if (!enabled) return;
   migratePromptSuggestionRun(runId, key);
-  if (!restarted && suggestions.get(key)?.runId === runId) return;
-  put(key, { runId, status: "running", text: null, dismissed: false });
+  const current = suggestions.get(key);
+  if (!resumed && current?.runId === runId) return;
+  const dismissed = resumed && current?.runId === runId ? current.dismissed : false;
+  put(key, { runId, status: "running", text: null, dismissed });
 }
 export function bindPromptSuggestionRun(placeholderId: string, runId: string): void {
   if (placeholderId === runId) return;

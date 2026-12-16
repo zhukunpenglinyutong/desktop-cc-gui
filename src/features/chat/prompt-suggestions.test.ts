@@ -52,13 +52,31 @@ describe("原生下一句建议", () => {
     observePromptSuggestion("claude/s1", event("prompt_suggestion"));
     expect(getPromptSuggestion("claude/s1")).not.toBeNull();
   });
-  it("后台任务显式重开同一 run 时才重置已忽略状态", () => {
+  it("后台任务重开同一 run 时保留已忽略状态", () => {
     beginPromptSuggestionTurn("claude/s1", "run-1");
     dismissPromptSuggestion("claude/s1");
     beginPromptSuggestionTurn("claude/s1", "run-1", true);
     observePromptSuggestion("claude/s1", event("done"));
     observePromptSuggestion("claude/s1", event("prompt_suggestion"));
-    expect(getPromptSuggestion("claude/s1")).not.toBeNull();
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+  it("重复恢复事件不会让已忽略建议重现", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    beginPromptSuggestionTurn("claude/s1", "run-1", true);
+    dismissPromptSuggestion("claude/s1");
+    beginPromptSuggestionTurn("claude/s1", "run-1", true);
+    observePromptSuggestion("claude/s1", event("done"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion"));
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+  it("真正的新回合使用新 runId，不继承上一回合的忽略状态", () => {
+    beginPromptSuggestionTurn("claude/s1", "run-1");
+    observePromptSuggestion("claude/s1", event("done"));
+    dismissPromptSuggestion("claude/s1");
+    beginPromptSuggestionTurn("claude/s1", "run-2");
+    observePromptSuggestion("claude/s1", event("done", "run-2"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion", "run-2", "新回合建议"));
+    expect(getPromptSuggestion("claude/s1")).toBe("新回合建议");
   });
   it("首次发送从临时会话迁移到原生会话", () => {
     beginPromptSuggestionTurn("new:claude:/workspace", "pending");

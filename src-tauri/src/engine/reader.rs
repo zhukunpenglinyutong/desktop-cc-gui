@@ -521,6 +521,14 @@ impl TurnCore {
             }));
     }
 
+    /// Claude 的预测权限按回合存于 registry：关闭开关、插件/自动发送都会清掉
+    /// 本 run 的门控，而进程本身仍可继续完成正常回复或后台任务。
+    fn prompt_suggestions_active(&self) -> bool {
+        self.prompt_suggestions
+            && (self.engine_id != "claude"
+                || self.registry.prompt_suggestions_allowed(&self.run_id))
+    }
+
     pub(crate) fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
         self.dispatch(state, event, false);
     }
@@ -566,7 +574,7 @@ impl TurnCore {
         if (state.saw_done || state.saw_error)
             && !matches!(
                 event,
-                EngineEvent::PromptSuggestion(_) if self.prompt_suggestions && state.saw_done && !state.saw_error
+                EngineEvent::PromptSuggestion(_) if self.prompt_suggestions_active() && state.saw_done && !state.saw_error
             )
             && !matches!(event,
                 EngineEvent::SessionId(_)
@@ -626,7 +634,7 @@ impl TurnCore {
             EngineEvent::PromptSuggestion(text) => {
                 if !state.saw_done && !state.saw_error && text.is_none() {
                     state.prompt_suggestion_disabled = true;
-                } else if self.prompt_suggestions && state.saw_done && !state.saw_error
+                } else if self.prompt_suggestions_active() && state.saw_done && !state.saw_error
                     && !state.prompt_suggestion_disabled && !state.prompt_suggestion_received
                 {
                     state.prompt_suggestion_received = true;
@@ -1193,7 +1201,7 @@ impl TurnCore {
                     // The turn is over: EOF the interactive stdin so the CLI
                     // exits instead of waiting for a next message forever.
                     if !keep_stdin {
-                        if self.prompt_suggestions
+                        if self.prompt_suggestions_active()
                             && self.engine_id == "claude"
                             && !state.prompt_suggestion_disabled
                             && self.registry.park_prediction(&self.engine_id, &self.run_id, state.native_session_id.as_deref())
@@ -1653,7 +1661,7 @@ pub(crate) async fn run_process_reader(
             continue;
         }
         state.saw_any_output = true;
-        if !(ctx.core.prompt_suggestions && state.saw_done) {
+        if !(ctx.core.prompt_suggestions_active() && state.saw_done) {
             super::activity::output(&ctx.core.run_id, &ctx.core.engine_id);
         }
         if serde_json::from_str::<Value>(trimmed).is_err() {
@@ -2046,6 +2054,7 @@ mod staging_tests {
             )
             .unwrap();
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: event_sink::EventSink::new(Arc::new(Noop)),
             registry: Arc::new(ProcessRegistry::default()),
             engine_id: "agy".into(),
@@ -2296,6 +2305,7 @@ mod terminal_event_tests {
         let pid = child.id().unwrap();
         let child = Arc::new(TokioMutex::new(child));
         let registry = Arc::new(ProcessRegistry::default());
+        registry.allow_prompt_suggestions("prediction-timeout", true);
         let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         registry.insert("prediction-timeout".into(), super::super::registry::ChildEntry {
             child: Some(Arc::clone(&child)), pid, run_id: "prediction-timeout".into(),

@@ -15,6 +15,7 @@ import {
   SettingsSectionLabel,
 } from "@/components/application/settings/settings-rows";
 import { ipc, type AppSettings } from "@/lib/ipc";
+import { APP_SETTINGS_CHANGED_EVENT } from "@/lib/settings-events";
 import { IS_WINDOWS, isWeb, pickFile } from "@/lib/platform";
 import { applyTheme } from "./theme";
 import ChevronDown from "lucide-react/dist/esm/icons/chevron-down";
@@ -120,19 +121,33 @@ function useGeneralSettingsState() {
   // "system" theme follows the OS via a listener bound at the app root
   // (App.tsx → bindSystemThemeSync), so it works without opening Settings.
 
+  // Another surface (Desktop ↔ Web) changed settings: keep the switch in sync
+  // with the persisted value instead of the stale page snapshot.
+  useEffect(() => {
+    const onSettingsChanged = () => {
+      void ipc
+        .refreshAppSettings()
+        .then((latest) => {
+          setSettings((current) =>
+            current ? { ...current, promptSuggestions: latest.promptSuggestions } : current,
+          );
+          setPromptSuggestionsEnabled(latest.promptSuggestions === true);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+    return () => window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+  }, []);
+
   // The controls are optimistic. A completed write must not replace newer
   // screen values with the older snapshot it sent.
   const save = (patch: Partial<AppSettings>) => {
     const revision = patch.alwaysShowReplyDetails == null ? null : ++replyDetailsRevision;
-    const syncPromptSuggestions = patch.promptSuggestions != null;
     generalWrites = generalWrites.then(async () => {
       let latest = settings;
       try {
         latest = await ipc.getAppSettings();
         await ipc.updateAppSettings({ ...latest, ...patch });
-        if (syncPromptSuggestions) {
-          setPromptSuggestionsEnabled(patch.promptSuggestions === true);
-        }
         setError(null);
         return true;
       } catch (e) {
@@ -258,13 +273,22 @@ function useGeneralSettingsState() {
     setPromptSuggestionsBusy(true);
     setSettings({ ...settings, promptSuggestions: value });
     try {
-      if (await save({ promptSuggestions: value })) return;
-      // 后端可能已写入其余设置，只因剔除了失效路径而返回警告。保留 save 的错误提示。
-      const actual = await ipc.refreshAppSettings();
-      setPromptSuggestionsEnabled(actual.promptSuggestions === true);
-      setSettings((current) => current && { ...current, promptSuggestions: actual.promptSuggestions });
-    } catch {
-      setSettings((current) => current ? { ...current, promptSuggestions: previous } : current);
+      await ipc.setPromptSuggestions(value);
+      setPromptSuggestionsEnabled(value);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+      // 命令可能在写盘成功后才因其它设置校验返回警告；按磁盘实际值同步，
+      // 既不让界面停在假状态，也不吞掉原始错误。
+      try {
+        const actual = await ipc.refreshAppSettings();
+        setPromptSuggestionsEnabled(actual.promptSuggestions === true);
+        setSettings((current) => current && { ...current, promptSuggestions: actual.promptSuggestions });
+      } catch (readError) {
+        setSettings((current) => current ? { ...current, promptSuggestions: previous } : current);
+        setPromptSuggestionsEnabled(previous === true);
+        setError([String(e), String(readError)].join("\n"));
+      }
     } finally {
       setPromptSuggestionsBusy(false);
     }

@@ -54,9 +54,10 @@ pub struct ChildEntry {
 /// Launch-time settings of a run parked for a background follow-up turn.
 /// A live process cannot accept new launch flags, so a send whose settings
 /// differ must not be written into it — it falls back to a fresh process.
+/// Prompt suggestions are intentionally not part of this comparison: they are
+/// gated per turn and toggling them must not kill a live background task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FollowupPrefs {
-    pub prompt_suggestions: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission: Option<String>,
@@ -96,6 +97,9 @@ pub struct ProcessRegistry(
     pub(crate) Mutex<HashMap<String, tokio::sync::mpsc::Sender<ToolPermissionDecision>>>,
     /// 已完成、只等待预测的本应用子进程；不占聊天并发槽，不保留会话别名。
     Mutex<HashMap<String, ParkedPrediction>>,
+    /// Claude 当前回合允许转发预测的 run id；关闭开关时整体清空，
+    /// 活跃回复因此不会被杀，但 Done 后不会再停靠等待或转发迟到建议。
+    Mutex<HashSet<String>>,
 );
 
 pub(crate) struct ToolPermissionDecision {
@@ -258,8 +262,44 @@ impl ProcessRegistry {
         true
     }
 
-    /// 保存关闭开关时同步标记取消，进程清理在锁外处理，不能按会话别名误停新回合。
+    /// 当前回合是否允许 Claude 转发预测建议。按 run 分开，插件/自动回合可以
+    /// 单独关闭，不会沿用上一轮用户聊天获得的预测权限。
+    pub(crate) fn allow_prompt_suggestions(&self, run_id: &str, allowed: bool) {
+        let mut allowed_runs = self.7.lock().unwrap_or_else(|e| e.into_inner());
+        if allowed {
+            allowed_runs.insert(run_id.to_string());
+        } else {
+            allowed_runs.remove(run_id);
+        }
+    }
+
+    pub(crate) fn prompt_suggestions_allowed(&self, run_id: &str) -> bool {
+        self.7
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(run_id)
+    }
+
+    fn clear_prompt_suggestions(&self) {
+        self.7.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn prune_prompt_suggestions_gate(&self, run_id: &str) {
+        let active = self.0.lock().map(|map| map.values().any(|entry| entry.run_id == run_id));
+        if !matches!(active, Ok(false)) {
+            return;
+        }
+        let parked = self.6.lock().map(|predictions| predictions.contains_key(run_id));
+        if !matches!(parked, Ok(false)) {
+            return;
+        }
+        self.7.lock().unwrap_or_else(|e| e.into_inner()).remove(run_id);
+    }
+
+    /// 保存关闭开关时同步撤销所有活跃回合的预测权限，并标记取消已停靠的预测尾部；
+    /// 进程清理在锁外处理，不能按会话别名误停正常聊天。
     pub(crate) fn cancel_predictions(self: &Arc<Self>) {
+        self.clear_prompt_suggestions();
         let entries: Vec<_> = self.6.lock().unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|parked| {
@@ -601,19 +641,29 @@ impl ProcessRegistry {
                 map.retain(|_, entry| entry.run_id != key || entry.pid != 0 || entry.child.is_some());
             }
         }
+        self.prune_prompt_suggestions_gate(key);
     }
 
     /// Remove only if the entry is still the same child (pid match): a run
     /// that lost its session key to nothing must not evict another run's
     /// entry that now lives under that key.
     pub(crate) fn remove_if_pid(&self, key: &str, pid: u32) {
+        let mut removed_run = None;
         if let Ok(mut predictions) = self.6.lock() {
-            if predictions.get(key).map(|parked| parked.entry.pid) == Some(pid) { predictions.remove(key); }
+            if predictions.get(key).map(|parked| parked.entry.pid) == Some(pid) {
+                predictions.remove(key);
+                removed_run = Some(key.to_string());
+            }
         }
         if let Ok(mut map) = self.0.lock() {
             if map.get(key).map(|entry| entry.pid) == Some(pid) {
-                map.remove(key);
+                if let Some(entry) = map.remove(key) {
+                    removed_run = Some(entry.run_id);
+                }
             }
+        }
+        if let Some(run_id) = removed_run {
+            self.prune_prompt_suggestions_gate(&run_id);
         }
     }
     /// Backstop for the abort path in `kill`: an aborted reader never
@@ -629,6 +679,7 @@ impl ProcessRegistry {
         if let Ok(mut map) = self.0.lock() {
             map.retain(|_, entry| entry.run_id != run_id || entry.pid != pid);
         }
+        self.prune_prompt_suggestions_gate(run_id);
     }
 
     /// Kill one entry (pid-reuse guarded). Returns false when the child was
@@ -887,7 +938,6 @@ mod registry_tests {
     fn awaiting_followup_is_taken_once_per_session_and_cleared_by_run() {
         let registry = ProcessRegistry::default();
         let prefs = || FollowupPrefs {
-            prompt_suggestions: false,
             model: None,
             effort: None,
             permission: None,
@@ -1204,7 +1254,6 @@ mod registry_tests {
         // Parked for a background follow-up: the process lives on, but its
         // turn already sent done — an observer that missed it must recover.
         let prefs = FollowupPrefs {
-            prompt_suggestions: false,
             model: None,
             effort: None,
             permission: None,
@@ -1395,11 +1444,29 @@ mod registry_tests {
         }
         registry.insert(active.run_id.clone(), active.clone());
         registry.insert_alias("session".into(), active.clone());
+        registry.allow_prompt_suggestions(&active.run_id, true);
         registry.cancel_predictions();
         assert!(claude.killed.load(std::sync::atomic::Ordering::SeqCst));
         assert!(codex.killed.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!active.killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!registry.prompt_suggestions_allowed(&active.run_id));
         assert_eq!(registry.active_run_count(), 1);
+    }
+
+    #[test]
+    fn prompt_suggestion_gate_is_per_run_and_pruned_with_the_process() {
+        let registry = ProcessRegistry::default();
+        registry.insert("run-a".into(), stub_entry("run-a", 31));
+        registry.allow_prompt_suggestions("run-a", true);
+        registry.allow_prompt_suggestions("run-b", false);
+        assert!(registry.prompt_suggestions_allowed("run-a"));
+        assert!(!registry.prompt_suggestions_allowed("run-b"));
+
+        registry.remove_run_if_pid("run-a", 31);
+        assert!(!registry.prompt_suggestions_allowed("run-a"));
+        registry.allow_prompt_suggestions("run-b", true);
+        registry.clear_prompt_suggestions();
+        assert!(!registry.prompt_suggestions_allowed("run-b"));
     }
 
     #[test]

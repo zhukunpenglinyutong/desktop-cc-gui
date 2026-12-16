@@ -5,17 +5,26 @@ import type { AppSettings } from "@/lib/ipc";
 
 // GeneralSection reads settings on mount; updateAppSettings is the
 // persistence assertion point; readFontFile delivers the uploaded bytes.
-const { getAppSettings, refreshAppSettings, updateAppSettings, readFontFile, pickFile, platform } = vi.hoisted(() => ({
+const {
+  getAppSettings,
+  refreshAppSettings,
+  updateAppSettings,
+  setPromptSuggestions,
+  readFontFile,
+  pickFile,
+  platform,
+} = vi.hoisted(() => ({
   platform: { isWeb: false },
   getAppSettings: vi.fn(),
   refreshAppSettings: vi.fn(),
   updateAppSettings: vi.fn(async () => null),
+  setPromptSuggestions: vi.fn(async () => undefined),
   readFontFile: vi.fn(async () => btoa("\x00\x01\x00\x00fake-font-bytes")),
   pickFile: vi.fn(async () => null as string | null),
 }));
 vi.mock("@/lib/ipc", () => ({
   ipc: new Proxy(
-    { getAppSettings, refreshAppSettings, updateAppSettings, readFontFile },
+    { getAppSettings, refreshAppSettings, updateAppSettings, setPromptSuggestions, readFontFile },
     {
       get: (target, prop) =>
         prop in target ? Reflect.get(target, prop) : async () => null,
@@ -38,6 +47,7 @@ vi.mock("@/lib/transport", async (importOriginal) => ({
 }));
 
 import i18n from "@/lib/i18n";
+import { APP_SETTINGS_CHANGED_EVENT } from "@/lib/settings-events";
 import {
   applyFontPreferences,
   codeFontStack,
@@ -364,6 +374,7 @@ describe("General section rows", () => {
     document.documentElement.style.removeProperty("--font-inter");
     document.documentElement.style.removeProperty("--font-mono-source");
     updateAppSettings.mockClear();
+    setPromptSuggestions.mockClear();
     readFontFile.mockClear();
     pickFile.mockReset();
     pickFile.mockResolvedValue(null);
@@ -390,7 +401,8 @@ describe("General section rows", () => {
   it("旧设置的下一句开关默认关闭，成功保存后开启预测", async () => {
     expect(predictionSwitch().checked).toBe(false);
     await press(predictionSwitch());
-    expect(updateAppSettings).toHaveBeenLastCalledWith(expect.objectContaining({ promptSuggestions: true }));
+    expect(setPromptSuggestions).toHaveBeenCalledExactlyOnceWith(true);
+    expect(updateAppSettings).not.toHaveBeenCalled();
     expect(predictionSwitch().checked).toBe(true);
     beginPromptSuggestionTurn("claude/s1", "run-1");
     const base = { runId: "run-1", engine: "claude", sessionId: "s1", seq: 1, data: { text: "继续测试" } };
@@ -406,7 +418,7 @@ describe("General section rows", () => {
       await mount({ promptSuggestions: true });
       seedSuggestion();
     }
-    updateAppSettings.mockRejectedValueOnce(new Error("rejected settings: terminalShellPath"));
+    setPromptSuggestions.mockRejectedValueOnce(new Error("rejected settings: terminalShellPath"));
     refreshAppSettings.mockResolvedValueOnce({ ...SETTINGS, promptSuggestions: enabled });
     await press(predictionSwitch());
     expect(predictionSwitch().checked).toBe(enabled);
@@ -422,7 +434,7 @@ describe("General section rows", () => {
   });
 
   it("写入与回读都失败时解除禁用并保留原始错误", async () => {
-    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    setPromptSuggestions.mockRejectedValueOnce(new Error("write failed"));
     refreshAppSettings.mockRejectedValueOnce(new Error("read failed"));
     await press(predictionSwitch());
     expect(predictionSwitch().checked).toBe(false);
@@ -431,7 +443,7 @@ describe("General section rows", () => {
   });
 
   it("下一句开关保存失败时恢复原值，并显示错误", async () => {
-    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    setPromptSuggestions.mockRejectedValueOnce(new Error("write failed"));
     await press(predictionSwitch());
     expect(predictionSwitch().checked).toBe(false);
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("write failed");
@@ -445,14 +457,14 @@ describe("General section rows", () => {
     container.remove();
     await mount({ promptSuggestions: true });
     seedSuggestion();
-    let resolveSave!: (value: null) => void;
-    updateAppSettings.mockImplementationOnce(() => new Promise<null>((resolve) => { resolveSave = resolve; }));
+    let resolveSave!: (value: undefined) => void;
+    setPromptSuggestions.mockImplementationOnce(() => new Promise<undefined>((resolve) => { resolveSave = resolve; }));
     await press(predictionSwitch());
     expect(predictionSwitch().disabled).toBe(true);
     expect(getPromptSuggestion("claude/s1")).toBe("继续测试");
     await press(predictionSwitch());
-    expect(updateAppSettings).toHaveBeenCalledOnce();
-    await act(async () => resolveSave(null));
+    expect(setPromptSuggestions).toHaveBeenCalledOnce();
+    await act(async () => resolveSave(undefined));
     expect(predictionSwitch().disabled).toBe(false);
     expect(predictionSwitch().checked).toBe(false);
     expect(getPromptSuggestion("claude/s1")).toBeNull();
@@ -463,11 +475,25 @@ describe("General section rows", () => {
     container.remove();
     await mount({ promptSuggestions: true });
     seedSuggestion();
-    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    setPromptSuggestions.mockRejectedValueOnce(new Error("write failed"));
     await press(predictionSwitch());
     expect(predictionSwitch().checked).toBe(true);
     expect(predictionSwitch().disabled).toBe(false);
     expect(getPromptSuggestion("claude/s1")).toBe("继续测试");
+  });
+
+  it("同步其它端保存的下一句开关并清除旧建议", async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    await mount({ promptSuggestions: true });
+    seedSuggestion();
+    refreshAppSettings.mockResolvedValueOnce({ ...SETTINGS, promptSuggestions: false });
+    await act(async () => {
+      window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
+      await Promise.resolve();
+    });
+    expect(predictionSwitch().checked).toBe(false);
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
   });
 
   it("independent px sizes and weight persist and restore before paint", async () => {
