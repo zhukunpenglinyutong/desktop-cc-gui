@@ -585,6 +585,20 @@ fn launch_provider_selection(provider_id: Option<&str>, wsl: bool) -> Option<&st
     }
 }
 
+fn resolve_launch_model(
+    engine: &str,
+    wsl: bool,
+    model: Option<String>,
+    provider: Option<&Value>,
+    channel_env: &HashMap<String, String>,
+) -> Option<String> {
+    if engine == "claude" && !(wsl && provider.is_none()) {
+        claude_channel::resolve_model(model.as_deref(), provider, channel_env)
+    } else {
+        model
+    }
+}
+
 fn prepare_launch(
     engine: &str,
     workspace_path: &str,
@@ -661,11 +675,8 @@ fn prepare_launch(
     let settings = crate::settings::read_settings().unwrap_or_default();
     // An explicit empty selection requests the channel's default.
     let model = launch_model_selection(model, provider_id.as_deref(), wsl, settings.default_models.get(engine));
-    let model = if engine == "claude" {
-        claude_channel::resolve_model(model.as_deref(), provider.as_ref(), &channel_env)
-    } else {
-        model
-    };
+    // WSL Claude resolves aliases in the remote CLI; the desktop map is local-only.
+    let model = resolve_launch_model(engine, wsl, model, provider.as_ref(), &channel_env);
     if let Some(id) = model
         .as_deref()
         .filter(|id| !crate::provider_models::is_chat_model_id(id))
@@ -2483,6 +2494,31 @@ mod codebuddy_launch_tests {
         }
         assert_eq!(launch_provider_selection(Some("bound"), true), Some("bound"));
         assert_eq!(launch_provider_selection(None, false), None);
+    }
+
+    #[test]
+    fn remote_claude_without_channel_keeps_remote_aliases_in_launch_args() {
+        let native_aliases = HashMap::from([
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), "local-opus".into()),
+            ("ANTHROPIC_MODEL".into(), "local-default".into()),
+        ]);
+        for (selected, expected) in [(Some("opus"), "opus"), (Some("default"), "default")] {
+            let selected = launch_model_selection(
+                selected.map(str::to_string), None, true, Some(&"desktop-default".to_string()),
+            );
+            let req = SendRequest {
+                session_id: None, workspace: PathBuf::from("."), prompt: "hello".into(),
+                prompt_contributions: Vec::new(), native_compact: false, images: Vec::new(),
+                model: resolve_launch_model("claude", true, selected, None, &native_aliases),
+                effort: None, service_tier: None, permission: None, additional_dirs: Vec::new(),
+                provider_id: None, computer_use: None, memory_bot: None, allowed_tools: None, no_tools: false,
+            };
+            let built = claude::ClaudeEngine::new().build_command(&req, "claude").unwrap();
+            let args: Vec<_> = built.command.as_std().get_args()
+                .map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert_eq!(args.windows(2).find(|pair| pair[0] == "--model")
+                .map(|pair| pair[1].as_str()), Some(expected));
+        }
     }
 
     struct ScratchHome {
