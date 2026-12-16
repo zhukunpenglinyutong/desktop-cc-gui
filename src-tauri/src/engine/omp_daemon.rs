@@ -3577,7 +3577,7 @@ rl.on("close", () => {
         req.effort = None;
         let core = TurnCore {
             sink, registry: registry.clone(), engine_id: "omp".into(), run_id: run.into(),
-            db: None, followup: None,
+            db: None, session_origin: None, followup: None,
         };
         let task = tokio::spawn(run_daemon_turn(core, req, spec, daemon.clone(), killed, 1));
         let entry = registry.get(run).unwrap();
@@ -3657,6 +3657,7 @@ rl.on("close", () => {
             engine_id: "omp".into(),
             run_id: "run-refused".into(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         let mut req = super::tests::sample_req();

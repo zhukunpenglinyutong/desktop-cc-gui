@@ -63,7 +63,12 @@ export function ChatPageDialogs({
           hint={dialog.session.engine === "claude" && !dialog.session.remote ? t("chat.renameClaudeSessionHint") : undefined}
           onSubmit={(title) => {
             onClose();
-            void renameSession(dialog.session.engine, dialog.session.sessionId, title);
+            void renameSession(
+              dialog.session.engine,
+              dialog.session.sessionId,
+              title,
+              dialog.session.workspacePath,
+            );
           }}
           onCancel={onClose}
         />

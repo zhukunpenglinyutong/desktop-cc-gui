@@ -244,14 +244,19 @@ pub(super) fn taken_titles(
              FROM sessions s
              LEFT JOIN session_custom_titles t
                ON t.engine = s.engine AND t.session_id = s.session_id
+              AND t.workspace_path = s.workspace_path
              WHERE s.engine = ?1
              UNION ALL
              SELECT t.title, NULL
              FROM session_custom_titles t
+             JOIN session_announcements a
+               ON a.engine = t.engine AND a.session_id = t.session_id
+              AND a.workspace_path = t.workspace_path
              WHERE t.engine = ?1
                AND NOT EXISTS (
                    SELECT 1 FROM sessions s
                    WHERE s.engine = t.engine AND s.session_id = t.session_id
+                     AND s.workspace_path = t.workspace_path
                )",
         )
         .map_err(|e| format!("读取会话标题失败: {e}"))?;

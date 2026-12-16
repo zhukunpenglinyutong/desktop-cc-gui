@@ -597,16 +597,18 @@ impl Db {
         &self,
         engine: &str,
         session_id: &str,
+        workspace_path: &str,
     ) -> Result<(), String> {
         self.0
             .lock()
             .execute(
-                "INSERT OR IGNORE INTO session_announcements(engine, session_id)
-                 SELECT ?1, ?2
+                "INSERT OR IGNORE INTO session_announcements(engine, session_id, workspace_path)
+                 SELECT ?1, ?2, ?3
                  WHERE NOT EXISTS (
-                     SELECT 1 FROM sessions WHERE engine=?1 AND session_id=?2
+                     SELECT 1 FROM sessions
+                     WHERE engine=?1 AND session_id=?2 AND workspace_path=?3
                  )",
-                rusqlite::params![engine, session_id],
+                rusqlite::params![engine, session_id, workspace_path],
             )
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -1013,6 +1015,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS session_custom_titles(
             engine TEXT NOT NULL,
             session_id TEXT NOT NULL,
+            workspace_path TEXT NOT NULL,
             title TEXT NOT NULL,
             PRIMARY KEY(engine, session_id)
         );
@@ -1022,6 +1025,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS session_announcements(
             engine TEXT NOT NULL,
             session_id TEXT NOT NULL,
+            workspace_path TEXT NOT NULL,
             PRIMARY KEY(engine, session_id)
         );
         -- App-owned archive markers. CLI transcripts remain untouched; the
@@ -1216,6 +1220,36 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             ON pending_memory_writes(target, bot_id);
         ",
     )?;
+    // Additive migration for review builds that created the two tables
+    // above without their workspace identity. Indexed rows can recover the
+    // workspace; an unattributable pending row is not safe to keep.
+    for table in ["session_custom_titles", "session_announcements"] {
+        let has_workspace = conn
+            .prepare(&format!("PRAGMA table_info({table})"))?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .flatten()
+            .any(|name| name == "workspace_path");
+        if !has_workspace {
+            conn.execute(
+                &format!(
+                    "ALTER TABLE {table} ADD COLUMN workspace_path TEXT NOT NULL DEFAULT ''"
+                ),
+                [],
+            )?;
+        }
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET workspace_path=COALESCE(
+                    (SELECT s.workspace_path FROM sessions s
+                     WHERE s.engine={table}.engine AND s.session_id={table}.session_id
+                       AND s.workspace_path<>''),
+                    ''
+                 ) WHERE workspace_path=''"
+            ),
+            [],
+        )?;
+        conn.execute(&format!("DELETE FROM {table} WHERE workspace_path=''"), [])?;
+    }
     // NB: no `cache_version` meta row — it was written but never read; cache
     // freshness is carried by the scanner's stat signature (see CACHE_VERSION).
     retire_usage_ledger(conn)?;

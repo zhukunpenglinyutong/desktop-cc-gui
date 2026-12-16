@@ -326,6 +326,7 @@ export interface ChatStore {
     engine: string,
     sessionId: string,
     title: string,
+    workspacePath?: string,
   ) => Promise<void>;
   /** Send /compact to compress conversation context. `trigger` records who
    *  asked: the composer action/command ("manual") or the per-session

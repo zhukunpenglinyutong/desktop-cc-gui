@@ -547,6 +547,42 @@ describe("closed history budget after asynchronous updates", () => {
     expect(useChatStore.getState().bySession[key]?.messages.length ?? 0).toBe(0);
   });
 
+  it("marks the first optimistic row remote before a plugin source lists it", async () => {
+    const nativeId = "remote-native";
+    useChatStore.setState({ activeEngine: engine });
+    useChatStore.getState().startNewChat(WS);
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({
+      runId,
+      sessionId: null,
+    });
+    await useChatStore.getState().send("hello", []);
+    vi.mocked(ipc.renameSession).mockClear();
+
+    emit([
+      {
+        ...event,
+        sessionId: null,
+        seq: 1,
+        kind: "session",
+        data: nativeId,
+        remote: true,
+      },
+    ]);
+
+    const optimistic = useChatStore
+      .getState()
+      .sessions.find((session) => session.sessionId === nativeId);
+    expect(optimistic?.remote).toBe(true);
+    await useChatStore.getState().renameSession(engine, nativeId, "远程新名");
+    expect(ipc.renameSession).not.toHaveBeenCalled();
+    expect(useChatStore.getState().actionError).toContain("不支持重命名远程会话");
+    useChatStore.setState({
+      sessions: useChatStore
+        .getState()
+        .sessions.filter((session) => session.sessionId !== nativeId),
+    });
+  });
+
   it("follows a closed first turn when the send response assigns the native id", async () => {
     const tab = { engine, sessionId: null, workspacePath: WS };
     useChatStore.setState({ activeEngine: engine, active: tab, openTabs: [tab] });

@@ -1057,6 +1057,7 @@ mod tests {
             engine_id: "omp".to_string(),
             run_id: "test-run".to_string(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         (core, registry, emitter)

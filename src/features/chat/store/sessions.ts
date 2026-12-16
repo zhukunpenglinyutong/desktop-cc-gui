@@ -1717,15 +1717,15 @@ export function createSessionActions(
       }
     },
 
-    renameSession: async (engine, sessionId, title) => {
+    renameSession: async (engine, sessionId, title, workspacePath) => {
       try {
-        const remote = get().sessions.some(
+        const target = get().sessions.find(
           (session) =>
             session.engine === engine &&
             session.sessionId === sessionId &&
-            session.remote,
+            (!workspacePath || session.workspacePath === workspacePath),
         );
-        if (remote) {
+        if (target?.remote) {
           set({
             actionError: errorText(
               "CCGUI_SESSION_REMOTE_RENAME_UNSUPPORTED",
@@ -1733,7 +1733,13 @@ export function createSessionActions(
           });
           return;
         }
-        await ipc.renameSession(engine, sessionId, title, false);
+        await ipc.renameSession(
+          engine,
+          sessionId,
+          title,
+          false,
+          target?.workspacePath,
+        );
         set((s) => ({
           sessions: setSessionCustomTitle(s.sessions, engine, sessionId, title),
           actionError: null,

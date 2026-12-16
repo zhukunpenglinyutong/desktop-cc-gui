@@ -770,7 +770,7 @@ fn prune_missing_file_sessions(
         out
     };
     let mut attached: HashMap<PathBuf, bool> = HashMap::new();
-    let mut dead: Vec<(String, String)> = Vec::new();
+    let mut dead: Vec<(String, String, String)> = Vec::new();
     for (engine, session_id, file_path, workspace_path) in rows {
         let path = PathBuf::from(&file_path);
         if live.contains(&path)
@@ -786,25 +786,38 @@ fn prune_missing_file_sessions(
         if matches!(engine.as_str(), "qoder" | "qoder-cn")
             && qoder_transcript_conflicts_with_workspace(&path, Path::new(&workspace_path))
         {
-            dead.push((engine, session_id));
+            dead.push((engine, session_id, workspace_path));
             continue;
         }
         if definitely_missing(&path, &mut attached) {
-            dead.push((engine, session_id));
+            dead.push((engine, session_id, workspace_path));
         }
     }
     if dead.is_empty() {
         return Ok(false);
     }
-    let conn = db.0.lock();
-    for (engine, id) in &dead {
-        conn.execute(
-            "DELETE FROM sessions WHERE engine=?1 AND session_id=?2",
-            rusqlite::params![engine, id],
+    let mut conn = db.0.lock();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for (engine, id, workspace_path) in &dead {
+        tx.execute(
+            "DELETE FROM sessions
+             WHERE engine=?1 AND session_id=?2 AND workspace_path=?3",
+            rusqlite::params![engine, id, workspace_path],
         )
         .map_err(|e| e.to_string())?;
-        crate::engine::plan_review::delete_reviews_for_session(&conn, engine, id)?;
+        for table in ["session_custom_titles", "session_announcements"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table}
+                     WHERE engine=?1 AND session_id=?2 AND workspace_path=?3"
+                ),
+                rusqlite::params![engine, id, workspace_path],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        crate::engine::plan_review::delete_reviews_for_session(&tx, engine, id)?;
     }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -872,8 +885,9 @@ fn upsert_rows(
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
-            "DELETE FROM session_announcements WHERE engine=?1 AND session_id=?2",
-            rusqlite::params![row.engine, row.session_id],
+            "DELETE FROM session_announcements
+             WHERE engine=?1 AND session_id=?2 AND workspace_path=?3",
+            rusqlite::params![row.engine, row.session_id, row.workspace_path],
         )
         .map_err(|e| e.to_string())?;
         if row.engine == "codex" && tier1.codex_imports.contains(&row.session_id) {
@@ -2433,12 +2447,30 @@ pub(super) mod tests {
         scan_with(&db, || {})?;
         assert_eq!(session_count(&db, "codex", "keep"), 1);
         assert_eq!(session_count(&db, "codex", "gone"), 1);
+        db.0.lock()
+            .execute(
+                "INSERT INTO session_custom_titles(engine, session_id, workspace_path, title)
+                 VALUES('codex', 'gone', ?1, '计划 (fork #1)')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
         // Delete outside the app: the next scan drops the dead row and keeps
         // the unchanged (reused) one.
         std::fs::remove_file(&gone).map_err(|e| e.to_string())?;
         scan_with(&db, || {})?;
         assert_eq!(session_count(&db, "codex", "gone"), 0);
         assert_eq!(session_count(&db, "codex", "keep"), 1);
+        let gone_title: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM session_custom_titles
+                  WHERE engine='codex' AND session_id='gone'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(gone_title, 0);
         // Deleting again (already gone) is harmless.
         scan_with(&db, || {})?;
         assert_eq!(session_count(&db, "codex", "keep"), 1);
@@ -2477,6 +2509,14 @@ pub(super) mod tests {
                 )
                 .map_err(|e| e.to_string())?;
             }
+            for id in ["ghost", "unc"] {
+                conn.execute(
+                    "INSERT INTO session_custom_titles(engine, session_id, workspace_path, title)
+                     VALUES('claude', ?1, ?2, '保留名称')",
+                    rusqlite::params![id, workspace.to_string_lossy()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
         let candidates = vec![Candidate {
             engine: "claude",
@@ -2494,6 +2534,22 @@ pub(super) mod tests {
         // `\\?\C:\...` is a LOCAL extended-length path: still GC-eligible.
         assert_eq!(session_count(&db, "claude", "extended-local"), 0);
         assert_eq!(session_count(&db, "opencode", "synthetic"), 1);
+        let title_count = |id: &str| -> i64 {
+            db.0.lock()
+                .query_row(
+                    "SELECT COUNT(*) FROM session_custom_titles
+                      WHERE engine='claude' AND session_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(title_count("ghost"), 0);
+        assert_eq!(
+            title_count("unc"),
+            1,
+            "offline UNC storage keeps its app-owned title"
+        );
         // Idempotent: nothing left to prune.
         assert!(!prune_missing_file_sessions(&db, &candidates)?);
         drop(db);

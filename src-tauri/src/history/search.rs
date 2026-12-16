@@ -642,7 +642,9 @@ fn fts_search(
          FROM best b
          JOIN messages_fts ON messages_fts.rowid = b.id AND messages_fts MATCH ?2
          JOIN sessions s ON s.engine = b.engine AND s.session_id = b.session_id
-         LEFT JOIN session_custom_titles t ON t.engine = s.engine AND t.session_id = s.session_id
+         LEFT JOIN session_custom_titles t
+           ON t.engine = s.engine AND t.session_id = s.session_id
+          AND t.workspace_path = s.workspace_path
          LEFT JOIN workspaces w ON w.path = s.workspace_path
          WHERE b.rn = 1
          ORDER BY b.rank ASC, s.updated_at DESC, b.engine, b.session_id
@@ -695,7 +697,9 @@ fn like_search(
              WHERE {likes} AND {VISIBLE_INDEXED_ROW}
          ) m
          JOIN sessions s ON s.engine = m.engine AND s.session_id = m.session_id
-         LEFT JOIN session_custom_titles t ON t.engine = s.engine AND t.session_id = s.session_id
+         LEFT JOIN session_custom_titles t
+           ON t.engine = s.engine AND t.session_id = s.session_id
+          AND t.workspace_path = s.workspace_path
          LEFT JOIN workspaces w ON w.path = s.workspace_path
          WHERE m.rn = 1
          ORDER BY s.updated_at DESC, m.engine, m.session_id

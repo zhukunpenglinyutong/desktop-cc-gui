@@ -41,6 +41,10 @@ export interface EngineEventPayload {
    *  report could not be timed; consumers fall back to report-to-report
    *  timing. Since SDK 0.3.15. */
   genMs?: number;
+  /** Launch-time source of a `session` event. True means the run started in
+   *  a remote workspace, even before a plugin session source has listed the
+   *  transcript and attached its remotePath. */
+  remote?: boolean;
 }
 
 /** Batched engine events arrive as an array under a single event name. */

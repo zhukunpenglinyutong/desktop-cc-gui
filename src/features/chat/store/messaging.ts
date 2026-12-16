@@ -629,6 +629,7 @@ export function createMessagingActions(
             result.sessionId,
             tab.workspacePath,
             firstLineTitle(prompt),
+            result.remote === true,
           ),
         );
         const createdTab = { ...tab, sessionId: result.sessionId };

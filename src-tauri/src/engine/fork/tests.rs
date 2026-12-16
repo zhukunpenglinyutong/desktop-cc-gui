@@ -592,12 +592,12 @@ fn fork_numbers_do_not_count_grandchildren_as_siblings() {
 #[test]
 fn pending_custom_titles_participate_in_fork_numbering() {
     let (dir, db) = naming_db("ccgui-fork-pending-title");
-    db.record_session_announcement("codex", "pending")
+    db.record_session_announcement("codex", "pending", "/ws")
         .unwrap();
     db.0.lock()
         .execute(
-            "INSERT INTO session_custom_titles(engine, session_id, title)
-             VALUES('codex', 'pending', '计划 (fork #1)')",
+            "INSERT INTO session_custom_titles(engine, session_id, workspace_path, title)
+             VALUES('codex', 'pending', '/ws', '计划 (fork #1)')",
             [],
         )
         .unwrap();
@@ -606,6 +606,14 @@ fn pending_custom_titles_participate_in_fork_numbering() {
         next_fork_title(&db, "codex", "计划").unwrap(),
         "计划 (fork #2)",
         "a saved title that exists only in the pending override table must reserve its number"
+    );
+    db.0.lock()
+        .execute("DELETE FROM session_announcements", [])
+        .unwrap();
+    assert_eq!(
+        next_fork_title(&db, "codex", "计划").unwrap(),
+        "计划 (fork #1)",
+        "without an indexed row or a valid pending announcement, an orphan title reserves no number"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
