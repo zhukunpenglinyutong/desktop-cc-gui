@@ -344,9 +344,14 @@ export function useChatSidebar({
         } else if (action === "refresh") {
           // reloadSession refuses a session the host still runs, and settles
           // one whose run is already gone before it re-reads the history.
-          dismissCenterSurfaces();
-          void reloadSession(session);
-          void selectSession(session.engine, session.sessionId, session.workspacePath);
+          // Leave the current view (and B's unread marker) alone until the
+          // refresh is accepted: a refused or failed check must not switch.
+          void reloadSession(session, {
+            onAccepted: () => {
+              dismissCenterSurfaces();
+              void selectSession(session.engine, session.sessionId, session.workspacePath);
+            },
+          });
         } else if (action === "archive") {
           void archiveSession(session);
         } else if (action === "delete") {

@@ -38,6 +38,7 @@ vi.mock("@/lib/ipc", () => ({
     listArchivedSessions: vi.fn(async () => []),
     listPlanReviews: vi.fn(async () => []),
     liveRuns: vi.fn(async () => []),
+    computerUseSetActive: vi.fn(async () => {}),
     archiveSession: vi.fn(async () => {}),
     restoreSession: vi.fn(async () => {}),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
@@ -1831,6 +1832,265 @@ describe("reloadSession on a session that still shows as running", () => {
     expect(ipc.liveRuns).not.toHaveBeenCalled();
     expect(ipc.loadSessionPage).not.toHaveBeenCalled();
     expect(useChatStore.getState().actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+  });
+
+  const event = { engine: "claude", sessionId: "stuck" } as const;
+  const texts = () => useChatStore.getState().bySession[key].messages.map((message) => message.text);
+  const emptyPage = { messages: [], nextBefore: null, subagentHistory: [] };
+
+  describe("sends that wait for their acknowledgment", () => {
+    const tab = { engine: "claude", sessionId: "stuck", workspacePath: WS };
+
+    beforeEach(() => {
+      vi.mocked(ipc.loadSessionPage).mockResolvedValue(emptyPage);
+      useChatStore.setState({ activeEngine: "claude", openTabs: [tab], active: tab });
+    });
+
+    it("keeps a send whose provisional run id the host does not know yet", async () => {
+      useChatStore.setState({
+        bySession: { [key]: { ...EMPTY_SESSION, messages: [row(1, "Earlier answer")] } },
+        streamingByKey: {},
+      });
+      const finished: string[] = [];
+      const dispose = registerTurnHooks("test.refresh-unacked", {
+        afterTurn: (turn) => { finished.push(turn.status); },
+      });
+      const launch = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
+      vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
+      vi.mocked(ipc.liveRuns).mockResolvedValue([]);
+      try {
+        const sending = useChatStore.getState().send("Next question", []);
+        await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+        const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+        expect(runRouting.get(runId)).toBe(key);
+
+        await useChatStore.getState().reloadSession(target);
+
+        let state = useChatStore.getState();
+        expect(ipc.liveRuns).not.toHaveBeenCalled();
+        expect(state.actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+        expect(runRouting.get(runId)).toBe(key);
+        expect(state.streamingByKey[key]).toBe(true);
+        expect(texts()).toContain("Next question");
+
+        launch.resolve({ runId, sessionId: "stuck" });
+        await sending;
+        handleEngineEvents([
+          { ...event, runId, seq: 1, kind: "delta", data: "Fresh reply" },
+          { ...event, runId, seq: 2, kind: "done", data: { usage: null } },
+        ], engineDeps());
+        await Promise.resolve();
+
+        state = useChatStore.getState();
+        expect(texts()).toEqual(["Earlier answer", "Next question", "Fresh reply"]);
+        expect(state.streamingByKey[key]).toBeFalsy();
+        expect(finished).toEqual(["completed"]);
+      } finally {
+        launch.resolve({ runId: "unused", sessionId: null });
+        dispose();
+        vi.mocked(ipc.liveRuns).mockReset();
+      }
+    });
+
+    it.each(["before", "during"] as const)(
+      "keeps a replacement still in beforeTurn when it starts %s the host check", async (when) => {
+        routeRun("run-dead", key);
+        const preparation = Promise.withResolvers<void>();
+        let preparing = 0;
+        const dispose = registerTurnHooks("test.refresh-before-turn", {
+          beforeTurn: () => {
+            preparing++;
+            return preparation.promise;
+          },
+        });
+        const answer = Promise.withResolvers<string[]>();
+        vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+        let sending: Promise<void> | undefined;
+        try {
+          if (when === "before") {
+            sending = useChatStore.getState().send("Replacement", []);
+            await vi.waitFor(() => expect(preparing).toBe(1));
+          }
+          const refresh = useChatStore.getState().reloadSession(target);
+          if (when === "during") {
+            sending = useChatStore.getState().send("Replacement", []);
+            await vi.waitFor(() => expect(preparing).toBe(1));
+          }
+          answer.resolve([]);
+          await refresh;
+
+          const state = useChatStore.getState();
+          if (when === "before") expect(ipc.liveRuns).not.toHaveBeenCalled();
+          expect(state.actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+          expect(runRouting.get("run-dead")).toBe(key);
+          expect(state.streamingByKey[key]).toBe(true);
+          expect(state.bySession[key].streaming).toBe(true);
+          expect(texts()).toContain("Replacement");
+        } finally {
+          preparation.resolve();
+          await sending;
+          dispose();
+        }
+      });
+  });
+
+  it("discards a host answer when the same run resumes and streams during the check", async () => {
+    routeRun("run-dead", key);
+    const answer = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+
+    const refresh = useChatStore.getState().reloadSession(target);
+    handleEngineEvents([
+      { ...event, runId: "run-dead", seq: 1, kind: "turn_resumed", data: null },
+      { ...event, runId: "run-dead", seq: 2, kind: "delta", data: " and fresh text" },
+    ], engineDeps());
+    answer.resolve([]);
+    await refresh;
+
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(runRouting.get("run-dead")).toBe(key);
+    expect(useChatStore.getState().streamingByKey[key]).toBe(true);
+    expect(useChatStore.getState().actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+    handleEngineEvents([{ ...event, runId: "run-dead", seq: 3, kind: "done", data: { usage: null } }], engineDeps());
+    expect(texts().join("")).toContain("and fresh text");
+    expect(useChatStore.getState().streamingByKey[key]).toBeFalsy();
+  });
+
+  it("discards a host answer when a replacement starts and finishes during the check", async () => {
+    routeRun("run-dead", key);
+    const answer = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+
+    const refresh = useChatStore.getState().reloadSession(target);
+    handleEngineEvents([
+      { ...event, runId: "run-quick", seq: 1, kind: "delta", data: "Quick reply" },
+      { ...event, runId: "run-quick", seq: 2, kind: "done", data: { usage: null } },
+    ], engineDeps());
+    expect(runRouting.has("run-quick")).toBe(false);
+    answer.resolve([]);
+    await refresh;
+
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(runRouting.get("run-dead")).toBe(key);
+    expect(texts().join("")).toContain("Quick reply");
+    expect(useChatStore.getState().actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+  });
+
+  it("retires only the questions and tool approvals of the confirmed dead run", async () => {
+    const card = (seq: number, runId: string, permission = false) => ({
+      seq, role: "question", text: permission ? "Bash" : "Pick one", ts: null,
+      question: {
+        runId, requestId: `req-${seq}`, questions: [],
+        ...(permission ? { permission: { toolName: "Bash", input: { command: "ls" } } } : {}),
+        status: "pending" as const,
+      },
+    });
+    useChatStore.setState({
+      bySession: {
+        [key]: {
+          ...EMPTY_SESSION,
+          streaming: true,
+          messages: [row(1, "Half an answer", true), card(2, "run-dead"), card(3, "run-dead", true), card(4, "run-elsewhere")],
+        },
+      },
+    });
+    routeRun("run-dead", key);
+    vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({ messages: [row(1, "Full answer")], nextBefore: null, subagentHistory: [] });
+
+    await useChatStore.getState().reloadSession(target);
+
+    const messages = useChatStore.getState().bySession[key].messages;
+    expect(messages.filter((message) => message.question?.status === "pending").map((message) => message.question?.runId))
+      .toEqual(["run-elsewhere"]);
+    expect(messages.map((message) => message.text)).toEqual(["Full answer", "Pick one"]);
+    expect(useChatStore.getState().actionError).toBeNull();
+  });
+
+  describe("the selection callback", () => {
+    it.each([
+      ["the host still runs the turn", () => vi.mocked(ipc.liveRuns).mockResolvedValueOnce(["run-x"])],
+      ["the host check fails", () => vi.mocked(ipc.liveRuns).mockRejectedValueOnce(new Error("host unreachable"))],
+    ])("is not called when %s", async (_case, answer) => {
+      routeRun("run-x", key);
+      answer();
+      const onAccepted = vi.fn();
+
+      await useChatStore.getState().reloadSession(target, { onAccepted });
+
+      expect(onAccepted).not.toHaveBeenCalled();
+      expect(useChatStore.getState().actionError).toBeTruthy();
+    });
+
+    it("is called once the refresh is accepted", async () => {
+      routeRun("run-dead", key);
+      vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(emptyPage);
+      const onAccepted = vi.fn(() => {
+        expect(useChatStore.getState().bySession[key].loading).toBe(true);
+      });
+
+      await useChatStore.getState().reloadSession(target, { onAccepted });
+
+      expect(onAccepted).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("drops the check when the session is deleted while the host is asked", async () => {
+    routeRun("run-dead", key);
+    const answer = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+    const onAccepted = vi.fn();
+
+    const refresh = useChatStore.getState().reloadSession(target, { onAccepted });
+    await useChatStore.getState().deleteSession("claude", "stuck");
+    answer.resolve([]);
+    await refresh;
+
+    const state = useChatStore.getState();
+    expect(state.bySession[key]).toBeUndefined();
+    expect(state.streamingByKey[key]).toBeUndefined();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(state.actionError).toBeNull();
+  });
+
+  describe("the global Esc-to-stop", () => {
+    beforeEach(() => vi.mocked(ipc.computerUseSetActive!).mockClear());
+
+    it("is released when refresh settles the last computer-use turn", async () => {
+      useChatStore.setState((s) => ({
+        bySession: { [key]: { ...s.bySession[key], activeComputerUse: true } },
+      }));
+      routeRun("run-dead", key);
+      vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(emptyPage);
+
+      await useChatStore.getState().reloadSession(target);
+
+      expect(useChatStore.getState().streamingByKey[key]).toBeFalsy();
+      expect(ipc.computerUseSetActive).toHaveBeenCalledWith(false);
+    });
+
+    it("stays armed while another computer-use turn still runs", async () => {
+      const other = "claude/other";
+      useChatStore.setState((s) => ({
+        bySession: {
+          [key]: { ...s.bySession[key], activeComputerUse: true },
+          [other]: { ...EMPTY_SESSION, streaming: true, activeComputerUse: true },
+        },
+        streamingByKey: { [key]: true, [other]: true },
+      }));
+      routeRun("run-dead", key);
+      routeRun("run-other", other);
+      vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(emptyPage);
+
+      await useChatStore.getState().reloadSession(target);
+
+      expect(useChatStore.getState().streamingByKey[key]).toBeFalsy();
+      expect(ipc.computerUseSetActive).not.toHaveBeenCalled();
+    });
   });
 });
 

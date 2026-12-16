@@ -30,8 +30,12 @@ import {
   appendToolMessages,
   applyPendingStream,
   bufferStreamPart,
+  cancelPendingQuestions,
   drainPending,
   dropDeadRun,
+  hasUnackedSend,
+  noteSessionActivity,
+  watchSessionActivity,
   staleRunKey,
   migratePendingStream,
   moveSessionFlag,
@@ -1270,12 +1274,15 @@ export function settleOrphanedRuns(
     if (buffered && !runningKeys.has(key)) bufferStreamPart(key, "delta", buffered, null);
     finishRunLifecycle(runId, "failed");
   }
+  let releaseComputerUse = false;
   set((s) => {
     let streamingByKey = s.streamingByKey;
     let retryingByKey = s.retryingByKey;
     let bySession = s.bySession;
+    let settledComputerUse = false;
     for (const [runId, key] of orphaned) {
       if (runningKeys.has(key)) continue;
+      if (bySession[key]?.streaming && bySession[key]?.activeComputerUse) settledComputerUse = true;
       retryingKeys.delete(key);
       const pending = drainPending(key);
       streamingByKey = setSessionFlag(streamingByKey, key, false);
@@ -1291,8 +1298,14 @@ export function settleOrphanedRuns(
         };
       }
     }
+    // The dead turn's done never comes (and a late one is filtered as
+    // settled), so onDone cannot release the global Esc-to-stop. Release it
+    // here, unless another computer-use turn still runs.
+    releaseComputerUse = settledComputerUse &&
+      !Object.values(bySession).some((cur) => cur?.streaming && cur.activeComputerUse);
     return { bySession, streamingByKey, retryingByKey };
   });
+  if (releaseComputerUse) void ipc.computerUseSetActive?.(false)?.catch(() => {});
 }
 
 /** Refresh rendering on a session that still shows as running. A run whose
@@ -1300,20 +1313,35 @@ export function settleOrphanedRuns(
  * silent-TTL sweep, so the refresh would be refused for up to 30 minutes.
  * Ask the host now instead: when it runs none of the session's routed runs,
  * settle them the same way the sweep does and report the session idle.
- * Returns false while the host still runs one of them, or when no run is
- * routed to the session (a send can still be waiting for its run id).
+ *
+ * Returns false (and changes nothing) when the answer cannot be trusted:
+ * the host still runs one of the runs, no run is routed, a send still waits
+ * for its acknowledgment (the host does not know its provisional id yet),
+ * any turn activity reached the session while the host was asked, or
+ * `stillWanted` says the refresh was abandoned (the session was deleted).
  * Throws when the host cannot answer; the caller keeps the session running. */
 export async function settleDeadRunsForSession(
   set: (fn: (s: ChatStore) => Partial<ChatStore>) => void,
   key: string,
+  stillWanted: () => boolean = () => true,
 ): Promise<boolean> {
+  if (hasUnackedSend(key)) return false;
   const runIds = routedRunsFor(key);
   if (runIds.length === 0) return false;
-  const alive = new Set(await ipc.liveRuns(runIds));
+  const activity = watchSessionActivity(key);
+  let alive: Set<string>;
+  try {
+    alive = new Set(await ipc.liveRuns(runIds));
+  } finally {
+    activity.stop();
+  }
+  if (!stillWanted()) return false;
   if (runIds.some((runId) => alive.has(runId))) return false;
-  // A turn sent while the host was asked is not in its answer. Settling now
-  // would clear the running flag that this new turn owns.
-  if (routedRunsFor(key).some((runId) => !runIds.includes(runId))) return false;
+  // A turn that resumed, streamed, started or even finished while the host
+  // was asked is not in its answer. Settling now would remove its route,
+  // fail its plugin turn and replace its fresh reply with older history.
+  // (routeRun notes activity, so a newly routed run also marks it dirty.)
+  if (activity.dirty || hasUnackedSend(key)) return false;
   const dead: Array<[string, string]> = [];
   for (const runId of runIds) {
     // A run that settled while the host was asked is no longer routed.
@@ -1321,14 +1349,23 @@ export async function settleDeadRunsForSession(
     dropDeadRun(runId);
     dead.push([runId, key]);
   }
+  const deadRunIds = dead.map(([runId]) => runId);
+  const loopRunId = askLoops.get(key)?.runId;
+  if (loopRunId && deadRunIds.includes(loopRunId)) askLoops.delete(key);
   settleOrphanedRuns(set, dead);
   // Fold the dead run's unflushed text in now. A later frame flush would
-  // change `messages` under the refresh and make it drop its result.
+  // change `messages` under the refresh and make it drop its result. A
+  // question or tool approval of a confirmed dead run can never be
+  // answered: retire it, so the reload does not keep it over the composer.
+  // Cards of other runs stay as they are.
   const pending = drainPending(key);
   set((s) => {
     const cur = s.bySession[key];
     if (!cur) return {};
-    const messages = settleLiveRows(applyPendingStream(cur, pending, cur.activeModel, cur.activeEffort));
+    const messages = cancelPendingQuestions(
+      settleLiveRows(applyPendingStream(cur, pending, cur.activeModel, cur.activeEffort)),
+      deadRunIds,
+    );
     return messages === cur.messages ? {} : { bySession: { ...s.bySession, [key]: { ...cur, messages } } };
   });
   return true;
@@ -2129,6 +2166,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
     Object.keys(state.bySession).find((candidate) =>
       state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     ) ?? evictedKey;
+  if (key) noteSessionActivity(key);
   if (!key || state.archivedSessionKeys?.[key]) return;
   settledRuns.delete(event.runId);
   deps.set((s) => {
@@ -2304,6 +2342,8 @@ export function handleEngineEvents(
       }
       continue;
     }
+    // An open refresh check for this session must not trust its answer now.
+    noteSessionActivity(key);
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
     if (!settled && (event.kind === "done" || event.kind === "error")) {
       recordTerminal(event.runId, event.kind);

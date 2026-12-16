@@ -1,4 +1,4 @@
-import { ipc, type Message } from "@/lib/ipc";
+import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
@@ -11,6 +11,7 @@ import {
 import {
   EMPTY_SESSION,
   applyPendingStream,
+  cancelPendingQuestions,
   drainPending,
   moveSessionFlag,
   patchSession,
@@ -23,6 +24,7 @@ import {
   settledRuns,
   setSessionFlag,
   settleLiveRows,
+  trackUnackedSend,
   untrackRun,
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
@@ -307,6 +309,9 @@ export function createMessagingActions(
     if (previousSend) previousSend.cancelled = true;
     const pendingSend = { cancelled: false, runId: hookRunId };
     pendingSends.set(key, pendingSend);
+    // Until the host acknowledges the send, it does not know this run, and a
+    // refresh must not read an empty liveRuns answer as "the turn is gone".
+    const releaseUnacked = trackUnackedSend(key, hookRunId);
     // Optimistic user message, right away: the hooks below can take up to
     // their timeout, and the turn must be visible (and stoppable) meanwhile.
     set((s) => ({
@@ -364,7 +369,10 @@ export function createMessagingActions(
         occurredAt: new Date().toISOString(),
       };
       await runBeforeSwitch(switchEvent);
-      if (pendingSend.cancelled) return;
+      if (pendingSend.cancelled) {
+        releaseUnacked();
+        return;
+      }
     }
     const scope = sessionContributionScope(engine, tab.sessionId, tab.workspacePath);
     const beforeTurn = await collectBeforeTurnContributions({
@@ -375,7 +383,10 @@ export function createMessagingActions(
       workspace,
       occurredAt: new Date().toISOString(),
     });
-    if (pendingSend.cancelled) return;
+    if (pendingSend.cancelled) {
+      releaseUnacked();
+      return;
+    }
     // Retire old owners and withdraw their native-history instructions once.
     const prepared = prepareSessionContributions(
       get().sessionContributions,
@@ -682,6 +693,7 @@ export function createMessagingActions(
       void get().refreshSessionUsage(failedKey);
       if (!get().bySession[failedKey]?.interrupted) drainQueue(failedKey);
     } finally {
+      releaseUnacked();
       if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
     }
   }
@@ -715,21 +727,6 @@ export function createMessagingActions(
     }));
     void sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
-    });
-  }
-
-  function cancelPendingQuestions(messages: Message[], runId?: string): Message[] {
-    return messages.map((message) => {
-      const question = message.question;
-      if (question?.status !== "pending" || (runId && question.runId !== runId)) return message;
-      return {
-        ...message,
-        question: {
-          ...question,
-          status: "cancelled",
-          ...(question.permission ? { permission: { toolName: question.permission.toolName } } : {}),
-        },
-      };
     });
   }
 
@@ -792,7 +789,7 @@ export function createMessagingActions(
       if (!shared) settleInterruptedSession(key);
       else {
         const messages = get().bySession[key]?.messages;
-        if (messages) patchSession(set, key, { messages: cancelPendingQuestions(messages, runId) });
+        if (messages) patchSession(set, key, { messages: cancelPendingQuestions(messages, [runId]) });
       }
       settleInterruptedRun(key, runId);
       if (!shared) void get().refreshSessionUsage(key);

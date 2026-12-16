@@ -595,6 +595,10 @@ export function createSessionActions(
     turnSettled,
   } = deps;
   let historyReloadId = 0;
+  // Refreshes waiting for the host's liveRuns answer, per session key.
+  // deleteSession drops the entry, so a late answer cannot recreate the
+  // deleted session's state or read its history.
+  const refreshChecks = new Map<string, object>();
 
   const ownsRead = (key: string, id: number) =>
     get().bySession[key]?.historyReadId === id && !get().archivedSessionKeys[key];
@@ -1345,7 +1349,7 @@ export function createSessionActions(
       }
     },
 
-    reloadSession: async (session) => {
+    reloadSession: async (session, options) => {
       const { engine, sessionId, workspacePath } = session;
       const key = sessionKey(engine, sessionId, workspacePath);
       const isRunning = () => Boolean(get().streamingByKey[key] || get().bySession[key]?.streaming);
@@ -1353,25 +1357,40 @@ export function createSessionActions(
         // The session can show as running after its run is gone (a done/error
         // that never arrived). Ask the host before refusing, so a stuck
         // window can be re-read without stopping a live run or restarting.
+        const check = {};
+        refreshChecks.set(key, check);
+        const stillWanted = () => refreshChecks.get(key) === check;
         let idle = false;
+        let abandoned = false;
         try {
-          idle = await settleDeadRunsForSession(set, key);
+          idle = await settleDeadRunsForSession(set, key, stillWanted);
         } catch (error) {
-          set({ actionError: i18n.t("chat.sessionRefreshCheckFailed", { error: errorText(error) }) });
+          if (stillWanted()) {
+            set({ actionError: i18n.t("chat.sessionRefreshCheckFailed", { error: errorText(error) }) });
+          }
           return;
+        } finally {
+          abandoned = !stillWanted();
+          if (!abandoned) refreshChecks.delete(key);
         }
+        // Deleted, or a newer refresh took over, while the host was asked.
+        if (abandoned) return;
         if (!idle || isRunning()) {
           set({ actionError: i18n.t("chat.sessionRefreshRunning") });
           return;
         }
       }
       const existing = get().bySession[key];
-      if (existing?.loading || get().archivedSessionKeys[key]) return;
+      if (existing?.loading || get().archivedSessionKeys[key]) {
+        options?.onAccepted?.();
+        return;
+      }
       // A status append replaces `messages`, which would make every `unchanged`
       // check below fail and drop this refresh without any feedback.
       cancelStatusRefresh(key);
       patchSession(set, key, { loading: true, error: null, historyReadId: undefined, historyReloadId: ++historyReloadId });
       set({ actionError: null });
+      options?.onAccepted?.();
       const snapshot = get().bySession[key];
       const plansPromise = ipc.listPlanReviews(engine, sessionId).catch(() => null);
       const unchanged = () => {
@@ -1621,6 +1640,7 @@ export function createSessionActions(
       }
       set({ actionError: null });
       const key = sessionKey(engine, sessionId, "");
+      refreshChecks.delete(key);
       const tab = get().openTabs.find(
         (t) => t.engine === engine && t.sessionId === sessionId,
       );

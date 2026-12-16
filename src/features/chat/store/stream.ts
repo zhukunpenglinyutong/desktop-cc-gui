@@ -247,6 +247,7 @@ const RUN_ORPHAN_TTL_MS = 30 * 60_000;
 export function routeRun(runId: string, key: string): Array<[string, string]> {
   runRouting.set(runId, key);
   runActivity.set(runId, Date.now());
+  noteSessionActivity(key);
   return staleRuns();
 }
 
@@ -299,6 +300,80 @@ export function dropDeadRun(runId: string): string | undefined {
   const key = runRouting.get(runId);
   runRouting.delete(runId);
   return key;
+}
+
+/** Sends whose ipc.sendMessage has not answered yet. The host does not know
+ * their provisional run id, so a liveRuns answer cannot speak for them.
+ * Keyed by the pre-send session key; the provisional id finds the send after
+ * an early session event moved its route to the native key. */
+const unackedSends = new Set<{ key: string; runId: string }>();
+
+/** Register a send that waits for its acknowledgment. Call the returned
+ * function once, when the send is acknowledged, fails or is abandoned. */
+export function trackUnackedSend(key: string, runId: string): () => void {
+  const entry = { key, runId };
+  unackedSends.add(entry);
+  noteSessionActivity(key);
+  return () => {
+    unackedSends.delete(entry);
+  };
+}
+
+/** True while a send to this session still waits for its acknowledgment. */
+export function hasUnackedSend(key: string): boolean {
+  for (const send of unackedSends) {
+    if (send.key === key || runRouting.get(send.runId) === key) return true;
+  }
+  return false;
+}
+
+/** Open refresh checks, per session key. Any turn activity on the key while
+ * the host is asked makes the answer stale. Entries live only while a check
+ * waits, so the map stays bounded. */
+const activityWatches = new Map<string, Set<{ dirty: boolean }>>();
+
+/** Watch a session for turn activity while the host is asked about it. */
+export function watchSessionActivity(key: string): { readonly dirty: boolean; stop: () => void } {
+  const watch = { dirty: false };
+  let watches = activityWatches.get(key);
+  if (!watches) activityWatches.set(key, (watches = new Set()));
+  watches.add(watch);
+  return {
+    get dirty() {
+      return watch.dirty;
+    },
+    stop: () => {
+      watches.delete(watch);
+      if (watches.size === 0 && activityWatches.get(key) === watches) activityWatches.delete(key);
+    },
+  };
+}
+
+/** A send, a routed run or an engine event touched this session. */
+export function noteSessionActivity(key: string) {
+  const watches = activityWatches.get(key);
+  if (!watches) return;
+  for (const watch of watches) watch.dirty = true;
+}
+
+/** Mark the pending questions and tool approvals of the given runs (or of
+ * every run, without `runIds`) as cancelled: nothing can answer them. */
+export function cancelPendingQuestions(messages: Message[], runIds?: readonly string[]): Message[] {
+  let changed = false;
+  const next = messages.map((message) => {
+    const question = message.question;
+    if (question?.status !== "pending" || (runIds && !runIds.includes(question.runId))) return message;
+    changed = true;
+    return {
+      ...message,
+      question: {
+        ...question,
+        status: "cancelled" as const,
+        ...(question.permission ? { permission: { toolName: question.permission.toolName } } : {}),
+      },
+    };
+  });
+  return changed ? next : messages;
 }
 
 /** One ordered stream chunk. Thinking and text deltas interleave within a

@@ -163,8 +163,10 @@ export interface ChatStore {
     sessionId: string,
     workspacePath: string,
   ) => Promise<void>;
-  /** Re-read one native transcript without changing the active tab or composer. */
-  reloadSession: (session: SessionMeta) => Promise<void>;
+  /** Re-read one native transcript without changing the active tab or composer.
+   *  `onAccepted` runs once the refresh is accepted: never when the session
+   *  still runs, the host check fails, or the session is deleted meanwhile. */
+  reloadSession: (session: SessionMeta, options?: { onAccepted?: () => void }) => Promise<void>;
   /** 会话分叉：以某条历史消息为分叉点，开一个继承上下文的新会话 tab。
    *  后端**点击即落盘**（写好继承的前缀转录本并登记新会话），返回的新 tab
    *  可以直接读历史。`anchor` 省略即从来源会话末尾（完整轮次边界）分叉。 */
