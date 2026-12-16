@@ -459,6 +459,34 @@ describe("useEngineModels channel models", () => {
 });
 
 describe("useEngineModels pin effect", () => {
+  it("shows an explicitly bound remote session channel and offers the official channel to detach it", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [{ id: "official-model" }], authoritative: true, remote: true,
+    } as unknown as EngineCatalog);
+    await render({
+      models: {}, displayedModels: { omp: "official-model" }, providers: { omp: "channel-A" },
+      pinModels: noopPin, workspacePath: WS_REMOTE,
+    });
+    expect(latest.selectedChannels.omp).toBe("channel-A");
+    expect(latest.channelsByEngine.omp).toEqual([
+      { id: PSEUDO_LOCAL, label: expect.any(String) },
+      { id: "channel-A", label: "channel-A" },
+    ]);
+  });
+
+  it("keeps a saved remote model choice when the remote catalog is empty", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [], authoritative: true, remote: true,
+    } as unknown as EngineCatalog);
+    await render({
+      models: {}, displayedModels: { omp: "remote-choice" }, pinModels: noopPin,
+      workspacePath: WS_REMOTE,
+    });
+    expect(latest.modelsByEngine.omp).toEqual([]);
+    expect(latest.selectedModels.omp).toBe("remote-choice");
+    expect(latest.modelResets).toEqual({});
+  });
+
   it("等待工作区目录时保留远程会话模型，避免按本机白名单重置", async () => {
     const remote = Promise.withResolvers<EngineCatalog>();
     engines = [engineInfo("claude", true)];

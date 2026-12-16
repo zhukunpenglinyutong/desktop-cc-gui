@@ -372,7 +372,7 @@ export function useEngineModels(
         ? channelId(defaultProviders[engineId] || section?.current)
         : undefined;
       const selectedChannel = context === "remote"
-        ? PSEUDO_LOCAL
+        ? providers[engineId] ? channelId(providers[engineId]) : PSEUDO_LOCAL
         : defaultChannel && providers[engineId]
           ? channelId(providers[engineId])
           : defaultChannel;
@@ -395,7 +395,9 @@ export function useEngineModels(
         selectedChannel !== PSEUDO_DISABLED;
       channelsByEngine[engineId] = context === "local" && (entries.length || hasCustomBinding)
         ? [official, ...entries.map((entry) => ({ id: entry.id, label: entry.name }))]
-        : [];
+        : context === "remote" && hasCustomBinding
+          ? [official, { id: selectedChannel, label: selectedChannel }]
+          : [];
     }
     return { policies, defaultPolicies, channelsByEngine, selectedChannels };
   }, [engines, cliConfig, context, catalogs, customModels, providers, defaultProviders, channelModels, t]);
@@ -412,7 +414,10 @@ export function useEngineModels(
       const channel = selectedChannels[engineId];
       const { id, known } = modelSelection(engineId, stored, policy, channel);
       const invalid = Boolean(stored) && policy.hasWhitelist && !known;
-      const keepStored = isChatModelId(id) && !invalid && (!policy.remote || known);
+      // An empty remote catalog means the workspace CLI is temporarily
+      // unavailable. It cannot invalidate a previously saved remote choice.
+      const keepStored = isChatModelId(id) && !invalid &&
+        (!policy.remote || known || policy.options.length === 0);
       const selected = keepStored ? id : policy.options[0]?.id ?? "";
       selectedModels[engineId] = selected;
       modelsByEngine[engineId] = policy.options;
