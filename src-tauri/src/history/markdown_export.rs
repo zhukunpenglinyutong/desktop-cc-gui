@@ -331,6 +331,25 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_recovery_blocks_replacement_even_when_the_write_token_is_consumed() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let target = scratch.path("report.md");
+        let record = scratch.path("report.md.ccgui-export-recovery.json");
+        let original = b"original export\0\xff";
+        let recovery = b"previous unresolved recovery metadata";
+        fs::write(&target, original).unwrap();
+        fs::write(&record, recovery).unwrap();
+        let exports = MarkdownExports::default();
+        let token = exports.authorize(Some(target.clone()), None).unwrap().unwrap();
+        let error = exports.take(&token).unwrap().write("replacement").unwrap_err();
+        assert!(error.contains(&record.display().to_string()));
+        assert!(exports.take(&token).is_err());
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert_eq!(fs::read(&record).unwrap(), recovery);
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 2);
+    }
+
+    #[test]
     fn new_target_publication_is_exclusive_even_after_final_check() {
         let scratch = crate::plugins::test_support::Scratch::new();
         let target = scratch.path("race.md");

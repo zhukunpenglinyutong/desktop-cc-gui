@@ -751,7 +751,7 @@ fn replacement_error(error: std::io::Error, preserved_path: Option<&Path>) -> Re
     ReplaceExistingError { error, preserved_path: preserved_path.map(Path::to_path_buf) }
 }
 
-fn finish_swapped_replacement(
+pub(crate) fn finish_swapped_replacement(
     temp: &Path, matched: std::io::Result<bool>, rollback: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<(), ReplaceExistingError> {
     if matches!(&matched, Ok(true)) {
@@ -791,6 +791,15 @@ fn failed_rollback_reports_and_preserves_original_bytes_at_temp_path() {
     assert!(error.to_string().contains(&temp.display().to_string()));
     assert_eq!(std::fs::read(&temp).unwrap(), original);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Determine the original's possible recovery location before replacement so
+/// the export caller can durably record it before any original is displaced.
+pub(crate) fn export_displaced_path(temp: &Path) -> PathBuf {
+    #[cfg(windows)]
+    return temp.with_extension("original");
+    #[cfg(not(windows))]
+    return temp.to_path_buf();
 }
 
 /// Atomically exchange a staged export with the selected file, then verify the
@@ -840,22 +849,27 @@ pub(crate) fn replace_existing_if_unchanged(
         fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16,
             flags: u32, exclude: *mut std::ffi::c_void, reserved: *mut std::ffi::c_void) -> i32;
     }
-    let displaced = path.with_file_name(format!(".ccgui-displaced-{}.tmp", uuid::Uuid::new_v4()));
+    let displaced = export_displaced_path(temp);
     let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
     let target_w = wide(path); let staged_w = wide(temp); let backup_w = wide(&displaced);
     if unsafe { ReplaceFileW(target_w.as_ptr(), staged_w.as_ptr(), backup_w.as_ptr(), 1, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
-        return Err(replacement_error(std::io::Error::last_os_error(), None));
+        let error = std::io::Error::last_os_error();
+        // ReplaceFileW can fail after moving the original into its backup.
+        // Preserve the recovery record unless that backup is definitely absent.
+        let preserved = !matches!(std::fs::symlink_metadata(&displaced),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+        return Err(replacement_error(error, preserved.then_some(displaced.as_path())));
     }
     let matched = destination_matches(&displaced, expected, expected_hash);
     if matches!(&matched, Ok(true)) {
         std::fs::remove_file(&displaced).map_err(|e| replacement_error(e, Some(&displaced)))
     } else {
-        let rejected = path.with_file_name(format!(".ccgui-rejected-{}.tmp", uuid::Uuid::new_v4()));
-        let target_w = wide(path); let backup_w = wide(&displaced); let rejected_w = wide(&rejected);
+        // Forward replacement consumed temp. Reuse its recorded path for the
+        // rejected export so the caller's common stage cleanup handles it.
+        let target_w = wide(path); let backup_w = wide(&displaced); let rejected_w = wide(temp);
         if unsafe { ReplaceFileW(target_w.as_ptr(), backup_w.as_ptr(), rejected_w.as_ptr(), 1, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
             return Err(replacement_error(std::io::Error::other(format!("export conflict; displaced target preserved at {}: {}", displaced.display(), std::io::Error::last_os_error())), Some(&displaced)));
         }
-        let _ = std::fs::remove_file(rejected);
         match matched {
             Err(error) => Err(replacement_error(error, None)),
             Ok(false) => Err(replacement_error(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "The export target changed after selection"), None)),

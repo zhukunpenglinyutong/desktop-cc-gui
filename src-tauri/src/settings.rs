@@ -696,6 +696,18 @@ pub(crate) fn atomic_export_checked(
     existing: Option<&std::fs::Metadata>,
     check: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    atomic_export_checked_with_replace(target, content, existing, check,
+        crate::history::edit::replace_existing_if_unchanged)
+}
+
+fn atomic_export_checked_with_replace(
+    target: &std::path::Path,
+    content: &str,
+    existing: Option<&std::fs::Metadata>,
+    check: impl FnOnce() -> Result<(), String>,
+    replace: impl FnOnce(&std::path::Path, &std::path::Path, &std::fs::Metadata, &str)
+        -> Result<(), crate::history::edit::ReplaceExistingError>,
+) -> Result<(), String> {
     let expected_hash = if existing.is_some() {
         Some(export_file_hash(target).map_err(|error| {
             match std::fs::symlink_metadata(target) {
@@ -716,12 +728,16 @@ pub(crate) fn atomic_export_checked(
     let tmp = target.parent().ok_or("Missing export directory")?
         .join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut preserved_path = None;
+    let mut recovery_record = None;
     let source = existing.map(|_| std::fs::File::open(target)
         .map_err(|e| format!("open export security metadata: {e}"))).transpose()?;
-    let result = write_export_staged(&tmp, content, #[cfg(unix)] mode, source.as_ref()).and_then(|()| {
+    let mut result = write_export_staged(&tmp, content, #[cfg(unix)] mode, source.as_ref()).and_then(|()| {
         check()?;
         if existing.is_some() {
-            crate::history::edit::replace_existing_if_unchanged(
+            // Persist before the swap: recovery must not depend on another
+            // successful write/rename after rollback has already failed.
+            recovery_record = Some(create_export_recovery_record(target, &tmp)?);
+            replace(
                 &tmp, target, existing.expect("checked above"), expected_hash.as_deref().expect("checked above"),
             ).map_err(|e| {
                 preserved_path = e.preserved_path.clone();
@@ -732,15 +748,80 @@ pub(crate) fn atomic_export_checked(
         }
     });
     // rename consumes the stage; hard_link and failed publication leave it.
-    if preserved_path.as_deref() == Some(tmp.as_path()) {
-        return result;
+    let mut keep_record = preserved_path.is_some();
+    if preserved_path.as_deref() != Some(tmp.as_path()) {
+        if let Err(e) = std::fs::remove_file(&tmp) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                keep_record = true;
+                result = Err(format!("{}; remove staged export {}: {e}",
+                    result.err().unwrap_or_else(|| "Export written".into()), tmp.display()));
+            }
+        }
     }
-    match std::fs::remove_file(&tmp) {
-        Ok(()) => result,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => result,
-        Err(e) => Err(format!("{}; remove staged export {}: {e}",
-            result.err().unwrap_or_else(|| "Export written".into()), tmp.display())),
+    if let Some(record) = recovery_record {
+        if keep_record {
+            return Err(format!("{}; recovery record retained at {} (target and recovery paths)",
+                result.err().unwrap_or_else(|| "Export written".into()), record.display()));
+        }
+        if let Err(e) = std::fs::remove_file(&record) {
+            return Err(format!("{}; remove export recovery record {}: {e}",
+                result.err().unwrap_or_else(|| "Export written".into()), record.display()));
+        }
     }
+    result
+}
+
+/// Like native edit backups, recovery metadata is discoverable beside the
+/// selected file. create_new refuses to overwrite an earlier unresolved export
+/// (including a symlink); no transcript bytes are copied into the record.
+fn create_export_recovery_record(target: &std::path::Path, staged: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    #[derive(Serialize)]
+    struct RecoveryRecord<'a> {
+        version: u8,
+        target: &'a std::path::Path,
+        staged: &'a std::path::Path,
+        original: std::path::PathBuf,
+    }
+    let mut name = target.file_name().ok_or("Missing export filename")?.to_os_string();
+    name.push(".ccgui-export-recovery.json");
+    let record = target.with_file_name(name);
+    let bytes = serde_json::to_vec_pretty(&RecoveryRecord {
+        version: 1, target, staged,
+        original: crate::history::edit::export_displaced_path(staged),
+    }).map_err(|e| format!("encode export recovery record: {e}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x4000_0000 | 0x0002_0000 | 0x0004_0000).share_mode(0);
+    }
+    let mut file = options.open(&record)
+        .map_err(|e| format!("create export recovery record {}; resolve any previous recovery before retrying: {e}", record.display()))?;
+    let result = (|| {
+        crate::history::edit::secure_private_file(&file)?;
+        file.write_all(&bytes).and_then(|()| file.sync_all())
+            .map_err(|e| format!("write export recovery record {}: {e}", record.display()))?;
+        #[cfg(unix)]
+        std::fs::File::open(target.parent().ok_or("Missing export directory")?)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|e| format!("flush export recovery directory: {e}"))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = result {
+        return match std::fs::remove_file(&record) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(format!("{error}; remove incomplete recovery record {}: {cleanup}", record.display())),
+        };
+    }
+    Ok(record)
 }
 
 fn export_file_hash(path: &std::path::Path) -> Result<String, String> {
@@ -1304,6 +1385,114 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ccgui-atomic-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn export_recovery_record_is_private_discoverable_and_refuses_overwrite() {
+        let dir = write_scratch();
+        let target = dir.join("report.md");
+        let staged = dir.join(".ccgui-write-random.tmp");
+        let record = create_export_recovery_record(&target, &staged).unwrap();
+        assert_eq!(record, dir.join("report.md.ccgui-export-recovery.json"));
+        let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(metadata["target"], target.to_string_lossy().as_ref());
+        assert_eq!(metadata["staged"], staged.to_string_lossy().as_ref());
+        assert!(create_export_recovery_record(&target, &staged).is_err());
+        #[cfg(unix)]
+        assert_eq!(mode_of(&record), 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_rollback_failure_keeps_preflushed_record_and_exact_original() {
+        // Exercise the macOS/Linux post-exchange branch on every test host,
+        // including metadata validation errors as well as a mismatching file.
+        for (validation_error, original_at_stage) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = write_scratch();
+            let target = dir.join("报告.md");
+            let record = dir.join("报告.md.ccgui-export-recovery.json");
+            let original = b"previous export\0\xff";
+            std::fs::write(&target, original).unwrap();
+            let selected = std::fs::metadata(&target).unwrap();
+            let mut recorded_before_swap = Vec::new();
+            let error = atomic_export_checked_with_replace(&target, "new export", Some(&selected), || Ok(()),
+                |temp, target, _, _| {
+                    recorded_before_swap = std::fs::read(&record).unwrap();
+                    let metadata: serde_json::Value = serde_json::from_slice(&recorded_before_swap).unwrap();
+                    let native_displaced = crate::history::edit::export_displaced_path(temp);
+                    assert_eq!(metadata["original"], native_displaced.to_string_lossy().as_ref());
+                    // Force macOS's original-at-stage state even on Windows,
+                    // so the shared cleanup must retain that exact temp file.
+                    let displaced = if original_at_stage { temp.to_path_buf() } else { native_displaced };
+                    assert_eq!(std::fs::read(target).unwrap(), original, "record precedes displacement");
+                    let holding = dir.join("simulated-swap");
+                    std::fs::rename(target, &holding).unwrap();
+                    std::fs::rename(temp, target).unwrap();
+                    std::fs::rename(&holding, &displaced).unwrap();
+                    let matched = if validation_error {
+                        Err(std::io::Error::other("simulated validation error"))
+                    } else { Ok(false) };
+                    crate::history::edit::finish_swapped_replacement(&displaced, matched, || {
+                        std::fs::write(target, "external winner").unwrap();
+                        Err(std::io::Error::other("simulated rollback failure"))
+                    })
+                }).unwrap_err();
+            assert!(error.contains("rollback failed"));
+            assert!(error.contains(&record.display().to_string()));
+            assert_eq!(std::fs::read(&record).unwrap(), recorded_before_swap);
+            // Recover using only the selected filename after discarding the
+            // one-shot error/token: the random staging name is in the record.
+            let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            let field = if original_at_stage { "staged" } else { "original" };
+            let displaced = std::path::Path::new(metadata[field].as_str().unwrap());
+            assert!(error.contains(&displaced.display().to_string()));
+            assert_eq!(std::fs::read(displaced).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "external winner");
+            let current = std::fs::metadata(&target).unwrap();
+            assert!(atomic_export_checked(&target, "retry", Some(&current), || Ok(())).is_err());
+            assert_eq!(std::fs::read(displaced).unwrap(), original);
+            assert_eq!(std::fs::read(&record).unwrap(), recorded_before_swap);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no extra staged exports survive");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn export_conflict_with_successful_rollback_removes_record_and_stage() {
+        let dir = write_scratch();
+        let target = dir.join("report.md");
+        std::fs::write(&target, "original").unwrap();
+        let selected = std::fs::metadata(&target).unwrap();
+        let error = atomic_export_checked_with_replace(&target, "new", Some(&selected), || Ok(()),
+            |temp, target, _, _| {
+                let holding = dir.join("simulated-swap");
+                std::fs::rename(target, &holding).unwrap();
+                std::fs::rename(temp, target).unwrap();
+                std::fs::rename(&holding, temp).unwrap();
+                crate::history::edit::finish_swapped_replacement(temp, Ok(false), || {
+                    std::fs::rename(target, &holding)?;
+                    std::fs::rename(temp, target)?;
+                    std::fs::rename(&holding, temp)
+                })
+            }).unwrap_err();
+        assert!(error.contains("changed after selection"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn successful_export_replacement_removes_staging_files() {
+        let dir = write_scratch();
+        let target = dir.join("report.md");
+        std::fs::write(&target, "old").unwrap();
+        let selected = std::fs::metadata(&target).unwrap();
+        atomic_export_checked(&target, "new", Some(&selected), || Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let leftovers = std::fs::read_dir(&dir).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(leftovers.len(), 1);
+        assert_eq!(leftovers[0].file_name(), "report.md");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
