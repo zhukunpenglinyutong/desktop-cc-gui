@@ -113,10 +113,8 @@ export interface Message {
   args?: unknown;
   /** Tool execution result/output; shown in the tool panel. */
   result?: unknown;
-  /** The engine's id for this tool call, when it reported one. Runtime-only:
-   *  a live result patch pairs to its call on this, so parallel calls of one
-   *  tool (four `TaskCreate` in a batch) each settle their own row. History
-   *  rows do not carry it — the backend pairs results by id while folding. */
+  /** Engine call id, shared by live events and transcript rows when available.
+   *  An observer may receive only the result of an already running call. */
   toolCallId?: string;
   todos?: TodosPayload;
   ts: string | null;
@@ -146,6 +144,9 @@ export interface Message {
   cacheReadReported?: boolean;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
+  /** Runtime-only grouping for output received without a local prompt.
+   *  Retained when history loading renumbers a live row. */
+  observedTurn?: number;
   /** Stable callback identity if a live question or grant moved after history was loaded. */
   actionSeq?: number;
   /** Permission-denial card state (role "grant"): the CLI denied a tool call
@@ -653,6 +654,9 @@ export interface AppSettings {
   /** Thinking-process row behavior once its thinking settles: true/absent =
    *  auto-fold (default), false = stay expanded until the user folds it. */
   thinkingAutoCollapse?: boolean | null;
+  /** 始终显示回复明细 (设置 → 通用 → 行为): false/absent = reveal on hover
+   *  (default), true = keep per-reply metadata visible under completed replies. */
+  alwaysShowReplyDetails?: boolean | null;
   /** System notifications master switch (设置 → 通用 → 行为 → 系统通知): true/absent = enabled (default). */
   notificationsEnabled?: boolean | null;
   notificationSoundEnabled?: boolean | null;

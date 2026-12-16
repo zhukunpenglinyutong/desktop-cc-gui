@@ -114,6 +114,33 @@ describe("usage accounting", () => {
     });
   });
 
+  it.each(["done", "error"] as const)("never writes a tool-only turn's %s onto the previous reply", (kind) => {
+    const old = { seq: 2, role: "assistant", text: "旧回复", ts: null,
+      model: "first", usage: report(100, 33), durationMs: 3900 };
+    useChatStore.setState({
+      bySession: { [KEY]: {
+        ...session(), turnStartedAt: Date.now() - 12000, activeModel: "second",
+        messages: [old, { seq: 3, role: "user", text: "继续", ts: null }],
+      } },
+    });
+    handleEngineEvents([
+      event("message", 1, { role: "tool", text: "Read" }),
+      event(kind, 2, kind === "done" ? { usage: report(200, 8) } : "failed"),
+    ], deps());
+    expect(session().streaming).toBe(false);
+    expect(session().messages[0]).toBe(old);
+  });
+
+  it.each([null, { model_context_window: 128000 }])(
+    "keeps previous occupancy out of a new reply with no token report (%j)",
+    (usage) => {
+      useChatStore.setState({ bySession: { [KEY]: { ...session(), usage: report(100, 33) } } });
+      handleEngineEvents([event("done", 1, { usage })], deps());
+      expect(parseUsage(session().usage)).toMatchObject({ input: 100, output: 33 });
+      expect(parseUsage(session().messages.at(-1)?.usage)).toBeNull();
+    },
+  );
+
   it("sums the reply's reports for the strip and keeps occupancy separate", () => {
     handleEngineEvents([event("usage", 2, report(1000, 40))], deps());
     handleEngineEvents([event("usage", 3, report(500, 10))], deps());

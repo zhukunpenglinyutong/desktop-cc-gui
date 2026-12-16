@@ -992,6 +992,9 @@ export const en: Messages = {
     thinkingAutoCollapse: "Fold thinking when it finishes",
     thinkingAutoCollapseDesc:
       "Turn off to keep the thinking process expanded during the turn; click the header to fold it manually",
+    alwaysShowReplyDetails: "Always show reply details",
+    alwaysShowReplyDetailsDesc:
+      "Keep time, duration, token usage and model visible under every completed reply; when off, hover a reply to reveal them",
     notificationsEnabled: "Send system notifications",
     notificationsEnabledDesc: "Send OS notifications when a turn finishes or requires user interaction",
     notificationSoundEnabled: "Notification sound",
@@ -1670,6 +1673,7 @@ export const en: Messages = {
     openFailed: "Could not open the git repository: {{message}}",
     retryStatus: "Try again",
     diffTooLarge: "Diff too large, truncated",
+    diffUnavailable: "The diff is unavailable. Click the file in Changes to try again.",
     noChanges: "No changes",
     uncommittedChanges: "uncommitted changes",
     newFile: "New",
