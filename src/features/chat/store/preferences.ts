@@ -59,7 +59,34 @@ export function createPreferenceActions(
       if (!changed) return { providers };
       const models = { ...state.models };
       delete models[engine];
-      return { providers, models };
+      const active = state.active?.engine === engine ? state.active : null;
+      if (!active || active.sessionId !== null) return { providers, models };
+      const key = sessionKey(engine, null, active.workspacePath);
+      const current = state.bySession[key];
+      // A failed first launch has no native session to own its selector. Once
+      // the default channel changes, discard that failed round's request and
+      // the pending tab override so the retry follows the new channel default.
+      if (!current?.error || current.streaming) return { providers, models };
+      const bySession = {
+        ...state.bySession,
+        [key]: {
+          ...current,
+          activeModel: undefined,
+          requestedModel: undefined,
+          reportedModel: undefined,
+          activeProvider: undefined,
+        },
+      };
+      const openTabs = state.openTabs.map((tab) =>
+        tab.engine === engine && tab.sessionId === null && tab.workspacePath === active.workspacePath
+          ? { ...tab, model: undefined, provider: undefined, launchId: undefined }
+          : tab,
+      );
+      const nextActive = state.active && state.active.sessionId === null &&
+        state.active.engine === engine && state.active.workspacePath === active.workspacePath
+        ? { ...state.active, model: undefined, provider: undefined, launchId: undefined }
+        : state.active;
+      return { providers, models, bySession, openTabs, active: nextActive };
     });
     if (changed) {
       await persistSettings((settings) => {

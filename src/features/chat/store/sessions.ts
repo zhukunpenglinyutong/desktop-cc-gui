@@ -1069,6 +1069,7 @@ export function createSessionActions(
         const unseen = { ...s.unseen };
         const streamingByKey = { ...s.streamingByKey };
         const retryingByKey = { ...s.retryingByKey };
+        const channelChangedKeys = new Set<string>();
         for (const key of Object.keys(archivedSessionKeys)) {
           delete bySession[key];
           delete drafts[key];
@@ -1080,17 +1081,26 @@ export function createSessionActions(
           const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
           const current = bySession[key];
           if (!current) continue;
+          const channelChanged =
+            meta.provider != null &&
+            current.activeProvider != null &&
+            current.activeProvider !== meta.provider &&
+            !current.streaming;
+          if (channelChanged) channelChangedKeys.add(key);
           bySession[key] = {
             ...current,
             // Saved selectors drive the next send, not the model already running.
-            activeModel: current.streaming && current.activeModel != null
-              ? current.activeModel
-              : meta.model ?? current.activeModel,
+            activeModel: channelChanged
+              ? meta.model ?? ""
+              : current.streaming && current.activeModel != null
+                ? current.activeModel
+                : meta.model ?? current.activeModel,
             // The launch record follows the saved selector too, but keeps
             // what the running turn sent: the engine's reported name must
             // never become the next request (#1554).
-            requestedModel:
-              current.streaming && current.requestedModel
+            requestedModel: channelChanged
+              ? meta.model ?? ""
+              : current.streaming && current.requestedModel
                 ? current.requestedModel
                 : meta.model ?? current.requestedModel,
             activeEffort: meta.effort ?? current.activeEffort,
@@ -1102,17 +1112,26 @@ export function createSessionActions(
             tab.sessionId === null ||
             !archivedSessionKeys[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)],
         );
-        const syncedTabs = survivingTabs.map((tab) => syncWindowsAgyTab(tab, sessions));
+        const syncedTabs = survivingTabs.map((tab) => {
+          const synced = syncWindowsAgyTab(tab, sessions);
+          const key = sessionKey(synced.engine, synced.sessionId, synced.workspacePath);
+          return channelChangedKeys.has(key) ? { ...synced, model: undefined } : synced;
+        });
         const openTabs = syncedTabs.some((tab, index) => tab !== survivingTabs[index])
           ? dedupeTabs(syncedTabs)
           : survivingTabs;
+        const syncedActive = s.active && syncWindowsAgyTab(s.active, sessions);
         const active =
           s.active?.sessionId &&
           archivedSessionKeys[
             sessionKey(s.active.engine, s.active.sessionId, s.active.workspacePath)
           ]
             ? (openTabs[0] ?? null)
-            : s.active && syncWindowsAgyTab(s.active, sessions);
+            : syncedActive && channelChangedKeys.has(
+                sessionKey(syncedActive.engine, syncedActive.sessionId, syncedActive.workspacePath),
+              )
+              ? { ...syncedActive, model: undefined }
+              : syncedActive;
         persistTabs(openTabs, active);
         return {
           sessions: visible,
