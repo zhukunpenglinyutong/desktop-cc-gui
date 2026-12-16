@@ -205,6 +205,7 @@ export const en: Messages = {
     archiveRunning: "Stop the running session before archiving it.",
     renameSession: "Rename session",
     nativeSessionUpdateFailed: "The Claude session could not be updated. Check the details, stop any external CLI using it, and retry.",
+    sessionDeleteRefused: "The session location could not be verified. The session and its backups were kept.",
     nativeSessionBusy: "Stop the running Claude session, or wait for its save to finish, before renaming or deleting it.",
     nativeTitleIndexFailed: "The Claude title was saved, but the local index update failed. Refresh the session list to check the name.",
     renameClaudeSessionHint: "The name syncs to Claude CLI. Leave it blank to restore the default title. Stop any external CLI using this session first.",
