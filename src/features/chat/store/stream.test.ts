@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Message } from "@/lib/ipc";
 import {
   appendToolMessages, applyStreamParts, settleLiveRows, settleLiveRowsForRun, EMPTY_SESSION, type BySessionSlice,
-  setSessionFlag, moveSessionFlag,
+  setSessionFlag, moveSessionFlag, bufferStreamPart, drainPendingRun,
 } from "./stream";
 
 describe("session flags", () => {
@@ -30,6 +30,23 @@ function harness() {
 }
 
 describe("single tool events across flushes", () => {
+  it("flushes and settles only a stopped run while another run remains buffered", () => {
+    const session = { ...EMPTY_SESSION, messages: [] };
+    bufferStreamPart("k", "delta", "A text", null, null, "A");
+    bufferStreamPart("k", "delta", "B text", null, null, "B");
+
+    const afterStop = settleLiveRowsForRun(drainPendingRun(session, "k", "A"), "A");
+    expect(afterStop).toHaveLength(1);
+    expect(afterStop[0]).toMatchObject({ text: "A text", runId: "A", live: false });
+
+    const afterB = applyStreamParts(afterStop, [{ kind: "delta", text: "B text", runId: "B" }], null);
+    expect(afterB).toHaveLength(2);
+    expect(afterB[1]).toMatchObject({ text: "B text", runId: "B", live: true });
+    expect(settleLiveRowsForRun(afterB, "B").every((message) => !message.live)).toBe(true);
+    expect(afterB.map((message) => message.text).join("")).toContain("A textB text");
+    drainPendingRun({ ...session, messages: afterB }, "k", "B");
+  });
+
   it("settles only the tool's run while preserving concurrent and history rows", () => {
     const history: Message = Object.freeze({ seq: 1, role: "assistant", text: "history", live: true, ts: null });
     const other: Message = Object.freeze({ seq: 2, role: "assistant", text: "other", runId: "other", live: true, ts: null });

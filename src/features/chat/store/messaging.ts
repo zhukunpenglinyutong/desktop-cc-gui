@@ -12,6 +12,7 @@ import {
   EMPTY_SESSION,
   applyPendingStream,
   drainPending,
+  drainPendingRun,
   moveSessionFlag,
   patchSession,
   resolveLaunchModel,
@@ -23,6 +24,7 @@ import {
   settledRuns,
   setSessionFlag,
   settleLiveRows,
+  settleLiveRowsForRun,
   untrackRun,
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
@@ -791,8 +793,14 @@ export function createMessagingActions(
         || [...runRouting].some(([other, route]) => other !== runId && route === key);
       if (!shared) settleInterruptedSession(key);
       else {
-        const messages = get().bySession[key]?.messages;
-        if (messages) patchSession(set, key, { messages: cancelPendingQuestions(messages, runId) });
+        const session = get().bySession[key];
+        if (session) {
+          const messages = settleLiveRowsForRun(
+            drainPendingRun(session, key, runId),
+            runId,
+          );
+          patchSession(set, key, { messages: cancelPendingQuestions(messages, runId) });
+        }
       }
       settleInterruptedRun(key, runId);
       if (!shared) void get().refreshSessionUsage(key);

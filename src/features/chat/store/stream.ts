@@ -458,6 +458,19 @@ export function drainPending(key: string): PendingStream | null {
   return pending;
 }
 
+/** Flush one run's buffered text while leaving concurrent runs queued. */
+export function drainPendingRun(session: SessionState, key: string, runId: string): Message[] {
+  const pending = pendingStreams.get(key);
+  if (!pending) return session.messages;
+  const owned = pending.parts.filter((part) => part.runId === runId);
+  const remaining = pending.parts.filter((part) => part.runId !== runId);
+  if (remaining.length) pendingStreams.set(key, { ...pending, parts: remaining });
+  else pendingStreams.delete(key);
+  return owned.length
+    ? applyPendingStream(session, { ...pending, parts: owned })
+    : session.messages;
+}
+
 /** Move unflushed stream chunks when a session's key changes (pending tab
  * adopts its native id), or the next flush resurrects the old key with
  * orphaned content. */
