@@ -623,6 +623,29 @@ describe("closed history budget after asynchronous updates", () => {
 describe("stop during an in-flight send", () => {
   beforeEach(resetStore);
 
+  it("does not send an existing-session turn stopped while beforeTurn is waiting", async () => {
+    const tab = { engine: "codex", sessionId: "codex-session-42", workspacePath: WS };
+    useChatStore.setState({ activeEngine: "codex", openTabs: [tab], active: tab });
+    const preparation = Promise.withResolvers<void>();
+    const dispose = registerTurnHooks("test.stop-existing-session-preparation", {
+      beforeTurn: () => preparation.promise,
+    });
+    const sending = useChatStore.getState().send("hello", []);
+    try {
+      await vi.waitFor(() => expect(
+        useChatStore.getState().bySession["codex/codex-session-42"]?.streaming,
+      ).toBe(true));
+      await useChatStore.getState().interrupt();
+      preparation.resolve();
+      await sending;
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+    } finally {
+      preparation.resolve();
+      await sending;
+      dispose();
+    }
+  });
+
   it("kills the run when Stop is pressed before sendMessage resolves", async () => {
     // Existing resumed session: the tab already carries a native id, so the
     // send takes the run-routing branch (no id adoption).

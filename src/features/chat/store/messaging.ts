@@ -158,7 +158,10 @@ export function createMessagingActions(
   // Keep cancellation attached to the send waiting on hooks or its ACK.
   const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
   function pendingSendForKey(key: string) {
-    return [...pendingSends.values()].find((pending) =>
+    // During beforeTurn, an existing session has neither a native run route
+    // nor pendingRunId yet. The send is already indexed by its session key,
+    // so Stop must consult that preparation owner directly.
+    return pendingSends.get(key) ?? [...pendingSends.values()].find((pending) =>
       runRouting.get(pending.runId) === key || get().bySession[key]?.pendingRunId === pending.runId);
   }
 
