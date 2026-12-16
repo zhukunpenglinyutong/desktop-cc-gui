@@ -31,6 +31,12 @@ function row(role: string, text: string, extra?: Partial<Message>): Message {
 }
 
 describe("Markdown conversation", () => {
+  it.each(["\u2028", "\u2029"])("exports text containing Unicode line separator %s without throwing", (separator) => {
+    const text = "hello" + separator + "world";
+    const output = formatConversationMarkdown(session, [markdownTurn(row("user", text))!], labels);
+    expect(output).toContain(text);
+  });
+
   it.each([
     "- ~~~js\n  const x=1;\n  ~~~",
     "- ~~~js\n  > literal\n  ~~~",
