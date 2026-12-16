@@ -729,65 +729,101 @@ pub(crate) fn replace_existing(temp: &Path, path: &Path) -> std::io::Result<()> 
     std::fs::rename(temp, path)
 }
 
+#[derive(Debug)]
+pub(crate) struct ReplaceExistingError { pub error: std::io::Error, pub preserved_path: Option<PathBuf> }
+impl std::fmt::Display for ReplaceExistingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.error.fmt(f) }
+}
+impl std::error::Error for ReplaceExistingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.error) }
+}
+fn replacement_error(error: std::io::Error, preserved_path: Option<&Path>) -> ReplaceExistingError {
+    ReplaceExistingError { error, preserved_path: preserved_path.map(Path::to_path_buf) }
+}
+
+fn finish_swapped_replacement(
+    temp: &Path, matched: std::io::Result<bool>, rollback: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), ReplaceExistingError> {
+    if matches!(&matched, Ok(true)) {
+        return std::fs::remove_file(temp).map_err(|e| replacement_error(e, Some(temp)));
+    }
+    if let Err(rollback_error) = rollback() {
+        return Err(replacement_error(std::io::Error::other(format!(
+            "export conflict; rollback failed, original file preserved at {}: {rollback_error}", temp.display()
+        )), Some(temp)));
+    }
+    match matched {
+        Err(error) => Err(replacement_error(error, None)),
+        Ok(false) => Err(replacement_error(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists, "The export target changed after selection"
+        ), None)),
+        Ok(true) => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_rollback_reports_and_preserves_original_bytes_at_temp_path() {
+    let dir = std::env::temp_dir().join(format!("ccgui-replace-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("target");
+    let temp = dir.join("stage.tmp");
+    let original = b"original bytes\0\xff";
+    std::fs::write(&target, b"staged export").unwrap();
+    std::fs::write(&temp, original).unwrap(); // state after the atomic swap
+    let result = finish_swapped_replacement(&temp, Ok(false), || {
+        // Simulate an external writer occupying the target and a failed rollback.
+        std::fs::write(&target, b"external change").unwrap();
+        Err(std::io::Error::other("simulated rollback failure"))
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error.preserved_path.as_deref(), Some(temp.as_path()));
+    assert!(error.to_string().contains(&temp.display().to_string()));
+    assert_eq!(std::fs::read(&temp).unwrap(), original);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Atomically exchange a staged export with the selected file, then verify the
 /// displaced object. A writer that wins after the final path check is put back
 /// byte-for-byte and the staged export is discarded as a conflict.
 #[cfg(target_os = "linux")]
 pub(crate) fn replace_existing_if_unchanged(
     temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str,
-) -> std::io::Result<()> {
+) -> Result<(), ReplaceExistingError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let from = CString::new(temp.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("NUL in staged path"))?;
-    let to = CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("NUL in target path"))?;
+    let from = CString::new(temp.as_os_str().as_bytes()).map_err(|_| replacement_error(std::io::Error::other("NUL in staged path"), None))?;
+    let to = CString::new(path.as_os_str().as_bytes()).map_err(|_| replacement_error(std::io::Error::other("NUL in target path"), None))?;
     if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE) } != 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(replacement_error(std::io::Error::last_os_error(), None));
     }
     let matched = destination_matches(temp, expected, expected_hash);
-    if matches!(&matched, Ok(true)) {
-        std::fs::remove_file(temp)
-    } else {
-        if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE) } != 0 {
-            return Err(std::io::Error::other(format!("export conflict; restore displaced target {}: {}", temp.display(), std::io::Error::last_os_error())));
-        }
-        match matched {
-            Err(error) => Err(error),
-            Ok(false) => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "The export target changed after selection")),
-            Ok(true) => unreachable!(),
-        }
-    }
+    finish_swapped_replacement(temp, matched, || {
+        if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE) } != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    })
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn replace_existing_if_unchanged(
     temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str,
-) -> std::io::Result<()> {
+) -> Result<(), ReplaceExistingError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let from = CString::new(temp.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("NUL in staged path"))?;
-    let to = CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("NUL in target path"))?;
+    let from = CString::new(temp.as_os_str().as_bytes()).map_err(|_| replacement_error(std::io::Error::other("NUL in staged path"), None))?;
+    let to = CString::new(path.as_os_str().as_bytes()).map_err(|_| replacement_error(std::io::Error::other("NUL in target path"), None))?;
     if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(replacement_error(std::io::Error::last_os_error(), None));
     }
     let matched = destination_matches(temp, expected, expected_hash);
-    if matches!(&matched, Ok(true)) {
-        std::fs::remove_file(temp)
-    } else {
-        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 {
-            return Err(std::io::Error::other(format!("export conflict; restore displaced target {}: {}", temp.display(), std::io::Error::last_os_error())));
-        }
-        match matched {
-            Err(error) => Err(error),
-            Ok(false) => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "The export target changed after selection")),
-            Ok(true) => unreachable!(),
-        }
-    }
+    finish_swapped_replacement(temp, matched, || {
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    })
 }
 
 #[cfg(windows)]
 pub(crate) fn replace_existing_if_unchanged(
     temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str,
-) -> std::io::Result<()> {
+) -> Result<(), ReplaceExistingError> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -798,21 +834,21 @@ pub(crate) fn replace_existing_if_unchanged(
     let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
     let target_w = wide(path); let staged_w = wide(temp); let backup_w = wide(&displaced);
     if unsafe { ReplaceFileW(target_w.as_ptr(), staged_w.as_ptr(), backup_w.as_ptr(), 1, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(replacement_error(std::io::Error::last_os_error(), None));
     }
     let matched = destination_matches(&displaced, expected, expected_hash);
     if matches!(&matched, Ok(true)) {
-        std::fs::remove_file(&displaced)
+        std::fs::remove_file(&displaced).map_err(|e| replacement_error(e, Some(&displaced)))
     } else {
         let rejected = path.with_file_name(format!(".ccgui-rejected-{}.tmp", uuid::Uuid::new_v4()));
         let target_w = wide(path); let backup_w = wide(&displaced); let rejected_w = wide(&rejected);
         if unsafe { ReplaceFileW(target_w.as_ptr(), backup_w.as_ptr(), rejected_w.as_ptr(), 1, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
-            return Err(std::io::Error::other(format!("export conflict; displaced target preserved at {}: {}", displaced.display(), std::io::Error::last_os_error())));
+            return Err(replacement_error(std::io::Error::other(format!("export conflict; displaced target preserved at {}: {}", displaced.display(), std::io::Error::last_os_error())), Some(&displaced)));
         }
         let _ = std::fs::remove_file(rejected);
         match matched {
-            Err(error) => Err(error),
-            Ok(false) => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "The export target changed after selection")),
+            Err(error) => Err(replacement_error(error, None)),
+            Ok(false) => Err(replacement_error(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "The export target changed after selection"), None)),
             Ok(true) => unreachable!(),
         }
     }
@@ -821,8 +857,8 @@ pub(crate) fn replace_existing_if_unchanged(
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn replace_existing_if_unchanged(
     _temp: &Path, _path: &Path, _expected: &Metadata, _expected_hash: &str,
-) -> std::io::Result<()> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "atomic conflict-safe replacement is unavailable"))
+) -> Result<(), ReplaceExistingError> {
+    Err(replacement_error(std::io::Error::new(std::io::ErrorKind::Unsupported, "atomic conflict-safe replacement is unavailable"), None))
 }
 
 fn destination_matches(path: &Path, expected: &Metadata, expected_hash: &str) -> std::io::Result<bool> {

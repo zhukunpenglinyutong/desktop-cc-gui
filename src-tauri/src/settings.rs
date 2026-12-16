@@ -680,17 +680,24 @@ pub(crate) fn atomic_export_checked(
     };
     let tmp = target.parent().ok_or("Missing export directory")?
         .join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut preserved_path = None;
     let result = write_staged(&tmp, content, #[cfg(unix)] mode, existing).and_then(|()| {
         check()?;
         if existing.is_some() {
             crate::history::edit::replace_existing_if_unchanged(
                 &tmp, target, existing.expect("checked above"), expected_hash.as_deref().expect("checked above"),
-            ).map_err(|e| format!("Replace export: {e}"))
+            ).map_err(|e| {
+                preserved_path = e.preserved_path.clone();
+                format!("Replace export: {e}{}", e.preserved_path.as_ref().map(|path| format!("; recoverable file preserved at {}", path.display())).unwrap_or_default())
+            })
         } else {
             std::fs::hard_link(&tmp, target).map_err(|e| format!("Create export without overwrite: {e}"))
         }
     });
     // rename consumes the stage; hard_link and failed publication leave it.
+    if preserved_path.as_deref() == Some(tmp.as_path()) {
+        return result;
+    }
     match std::fs::remove_file(&tmp) {
         Ok(()) => result,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => result,
