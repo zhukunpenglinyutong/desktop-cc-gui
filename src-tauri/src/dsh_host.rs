@@ -556,8 +556,7 @@ pub(crate) async fn host_call_rpc(
     decode_rpc_response(method, flattened)
 }
 
-/// DSH 从 0.2.3-alpha.3 起迁移了目录接口。仅未注册的 HTTP 路由可回退，
-/// 已返回 RPC 响应的业务错误、鉴权失败和网络错误均保留原意。
+/// DSH 从 0.2.3-alpha.3 起迁移了目录接口。仅在 HTTP 路由缺失或网关明确报告方法未导出时回退。
 pub(crate) async fn model_catalog(origin: &str) -> Result<Value, String> {
     let method = "models/catalog";
     let (status, envelope) = host_post(origin, method, json!({})).await?;
@@ -569,12 +568,20 @@ pub(crate) async fn model_catalog(origin: &str) -> Result<Value, String> {
         && envelope["type"] == "server-response"
         && result["ok"] == false
         && error["code"] == "gateway/invocation-unavailable"
-        && error["message"]
-            == "typert gateway: models/catalog: no active Remote method exports this endpoint";
-    if missing_method || (status == 404 && envelope["type"] != "server-response") {
-        return host_call(origin, "session/modelCatalog", json!({})).await;
+        && error["message"].as_str().is_some_and(|message| {
+            let reason = "no active Remote method exports this endpoint";
+            let message = message.trim_end_matches(['.', ' ']);
+            message == reason || message.ends_with(&format!("{method}: {reason}"))
+        });
+    let catalog = if missing_method || (status == 404 && envelope["type"] != "server-response") {
+        host_call(origin, "session/modelCatalog", json!({})).await?
+    } else {
+        decode_rpc_response(method, (status, envelope)).map_err(|error| error.message)?
+    };
+    if !catalog["groups"].is_array() {
+        return Err("DSH 模型目录响应缺少有效的 groups 数组".to_string());
     }
-    decode_rpc_response(method, (status, envelope)).map_err(|error| error.message)
+    Ok(catalog)
 }
 
 fn decode_rpc_response(
@@ -1247,6 +1254,7 @@ pub async fn dsh_host_start(
 ) -> Result<DshHostStatus, String> {
     let settings = crate::settings::read_settings().unwrap_or_default();
     ensure_host(&state.dsh_host, &settings).await?;
+    crate::engine::models::invalidate_local_catalog("dsh");
     Ok(status_snapshot(&state.dsh_host, &settings).await)
 }
 
@@ -1257,6 +1265,7 @@ pub async fn dsh_host_stop(state: tauri::State<'_, crate::AppState>) -> Result<O
     // Only our own child is ever stopped. Whatever else answers on the port
     // (a host the user started, another app) is reported, never killed.
     let had_child = state.dsh_host.kill_spawned();
+    crate::engine::models::invalidate_local_catalog("dsh");
     for _ in 0..STOP_SETTLE_ATTEMPTS {
         if matches!(probe_describe(&cfg.origin).await, ProbeOutcome::Down(_)) {
             return Ok(OkResult { ok: true });
@@ -1329,6 +1338,51 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn dsh_catalog_rejects_invalid_responses_and_propagates_legacy_errors() {
+        use axum::{http::StatusCode, routing::post, Router};
+
+        let invalid = r#"{"type":"server-response","result":{"ok":true,"value":null}}"#;
+        let denied = r#"{"type":"server-response","result":{"ok":false,"error":{"message":"denied"}}}"#;
+        for (legacy, status, body, expected) in [
+            (false, 200, "bad json", "非 server-response"),
+            (false, 200, invalid, "groups"),
+            (true, 200, invalid, "groups"),
+            (true, 200, denied, "denied"),
+            (true, 401, "", "401"),
+            (true, 404, "", "404"),
+            (true, 500, "", "500"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let reply = move || async move { (StatusCode::from_u16(status).unwrap(), body) };
+            let app = if legacy {
+                Router::new().route("/api/session/modelCatalog", post(reply))
+            } else {
+                Router::new().route("/api/models/catalog", post(reply))
+            };
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = model_catalog(&origin).await.unwrap_err();
+            server.abort();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dsh_catalog_does_not_retry_disconnected_host() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            drop(listener.accept().await.unwrap());
+            listener
+        });
+        assert!(model_catalog(&origin).await.is_err());
+        let listener = server.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err());
+    }
 
     #[test]
     fn autostart_needs_the_switch_the_enabled_engine_and_a_binary() {

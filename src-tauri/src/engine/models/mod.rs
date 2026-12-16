@@ -566,7 +566,11 @@ pub async fn list_engine_models(
                     from_probe: probed,
                 }
             }
-            "dsh" => cached((dsh_catalog().await?, true)),
+            "dsh" => {
+                let catalog = dsh_catalog().await?;
+                let cacheable = !catalog.models.is_empty();
+                cached((catalog, cacheable))
+            }
             "agy" => authoritative(agy_catalog().await),
             "opencode" => cached(opencode_catalog().await),
             "qoder" => cached((qoder_catalog("qoder").await?, true)),
@@ -611,30 +615,35 @@ async fn dsh_catalog() -> Result<EngineCatalog, String> {
 
 async fn dsh_catalog_at(origin: &str) -> Result<EngineCatalog, String> {
     let catalog = crate::dsh_host::model_catalog(origin).await?;
-    Ok(EngineCatalog::authoritative(flatten_llm_models(
-        &catalog,
-        catalog.get("default"),
-    )))
+    Ok(EngineCatalog::authoritative(flatten_llm_models(&catalog)))
 }
 
-/// DSH catalog value `{groups: [{id, name, models: [{id, name,
-/// description, default}]}], default: {provider, model}}` → flat catalog
-/// entries with `provider/model` selector ids. The host's current model
-/// (`default`) or the group-marked default leads.
-fn flatten_llm_models(
-    catalog: &serde_json::Value,
-    describe: Option<&serde_json::Value>,
-) -> Vec<EngineModel> {
-    let current = describe.and_then(|value| {
-        let provider = value.get("provider")?.as_str()?.trim();
-        let model = value.get("model")?.as_str()?.trim();
-        if provider.is_empty() || model.is_empty() {
-            return None;
-        }
-        Some(format!("{provider}/{model}"))
-    });
+/// 选择器和图片发送共用宿主默认值，顶层配置优先于分组中的默认标记。
+pub(super) fn dsh_default(catalog: &serde_json::Value) -> Option<(&str, &str)> {
+    fn pair<'a>(
+        provider: &'a serde_json::Value,
+        model: &'a serde_json::Value,
+    ) -> Option<(&'a str, &'a str)> {
+        let provider = provider.as_str()?.trim();
+        let model = model.as_str()?.trim();
+        (!provider.is_empty() && !model.is_empty()).then_some((provider, model))
+    }
+    let default = &catalog["default"];
+    pair(&default["provider"], &default["model"]).or_else(|| {
+        catalog["groups"].as_array()?.iter().find_map(|group| {
+            group["models"].as_array()?.iter().find_map(|model| {
+                if model["default"] == true {
+                    pair(&group["id"], &model["id"])
+                } else {
+                    None
+                }
+            })
+        })
+    })
+}
+
+fn flatten_llm_models(catalog: &serde_json::Value) -> Vec<EngineModel> {
     let mut models = Vec::new();
-    let mut default_id = current;
     for group in catalog
         .get("groups")
         .and_then(serde_json::Value::as_array)
@@ -661,11 +670,6 @@ fn flatten_llm_models(
                 continue;
             }
             let id = format!("{provider}/{model_id}");
-            if default_id.is_none()
-                && model.get("default").and_then(serde_json::Value::as_bool) == Some(true)
-            {
-                default_id = Some(id.clone());
-            }
             models.push(EngineModel {
                 id,
                 name: model
@@ -685,14 +689,14 @@ fn flatten_llm_models(
             });
         }
     }
-    // The frontend auto-selects the leading entry when nothing is pinned:
-    // make it the host's current (or the catalog's default) model.
-    if let Some(default_id) = default_id {
-        if let Some(index) = models.iter().position(|model| model.id == default_id) {
-            models.rotate_left(index);
-        }
-    }
-    models
+    let default = dsh_default(catalog).map(|(provider, model)| EngineModel {
+        id: format!("{provider}/{model}"),
+        provider: provider.to_string(),
+        name: None,
+        description: None,
+        context_window: None,
+    });
+    with_default_first(models, default)
 }
 
 async fn codex_catalog() -> (EngineCatalog, bool) {
@@ -986,6 +990,19 @@ pub(super) fn with_default_first(
 mod tests {
     use super::*;
 
+    #[test]
+    fn dsh_catalog_preserves_unlisted_default() {
+        let catalog = serde_json::json!({
+            "default": {"provider": "custom", "model": "v1"},
+            "groups": [{"id": "a", "models": [{"id": "one", "default": true}]}]
+        });
+        assert!(flatten_llm_models(&serde_json::json!({"groups": []})).is_empty());
+        let models = flatten_llm_models(&catalog);
+        assert_eq!(models[0].id, "custom/v1");
+        assert_eq!(models[0].provider, "custom");
+        assert_eq!(models[1].id, "a/one");
+    }
+
     #[tokio::test]
     async fn dsh_catalog_routes_and_default_selection() {
         use axum::{http::StatusCode, routing::post, Json, Router};
@@ -996,6 +1013,8 @@ mod tests {
             (200, None, false),
             (404, None, true),
             (200, Some(missing), true),
+            (404, Some(missing), true),
+            (404, Some("no active Remote method exports this endpoint."), true),
             (200, Some("only owner Peers answer forwarded Remote events"), false),
             (404, Some("provider missing"), false),
             (401, None, false),
@@ -1023,11 +1042,12 @@ mod tests {
                         return (status, "not found".to_owned());
                     }
                 }
+                let provider = if legacy { " " } else { "b" };
                 let value = json!({
-                    "default": {"provider": "b", "model": "two"},
+                    "default": {"provider": provider, "model": "two"},
                     "groups": [
                         {"id": "a", "models": [{"id": "one"}]},
-                        {"id": "b", "models": [{"id": "two"}]}
+                        {"id": "b", "models": [{"id": "two", "default": true}, {"id": "three"}]}
                     ]
                 });
                 let response = json!({
@@ -1038,7 +1058,13 @@ mod tests {
             let app = Router::new().route("/api/{*method}", post(handler));
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let result = dsh_catalog_at(&origin).await;
-            let selection = crate::engine::dsh_images::current_selection(&origin, None).await;
+            use crate::engine::dsh_images::current_selection;
+            let requested = if legacy { Some("acme/ ") } else { None };
+            let selection = current_selection(&origin, requested).await;
+            assert_eq!(
+                current_selection(&origin, Some(" x / y/z ")).await,
+                Some(("x".into(), "y/z".into()))
+            );
             server.abort();
             for _ in 0..2 {
                 assert_eq!(calls.try_recv().unwrap(), "models/catalog");
@@ -1051,7 +1077,7 @@ mod tests {
                 let catalog = result.unwrap();
                 assert!(catalog.authoritative);
                 let ids: Vec<_> = catalog.models.iter().map(|m| m.id.as_str()).collect();
-                assert_eq!(ids, ["b/two", "a/one"]);
+                assert_eq!(ids, ["b/two", "a/one", "b/three"]);
                 assert_eq!(selection, Some(("b".into(), "two".into())));
             } else {
                 let error = result.err().unwrap();

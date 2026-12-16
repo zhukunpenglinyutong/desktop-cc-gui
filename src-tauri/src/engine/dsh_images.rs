@@ -105,20 +105,15 @@ pub(crate) async fn current_selection(
     requested_model: Option<&str>,
 ) -> Option<(String, String)> {
     if let Some((provider, model)) = requested_model
-        .filter(|model| model.contains('/'))
         .and_then(|model| model.split_once('/'))
+        .map(|(provider, model)| (provider.trim(), model.trim()))
     {
         if !provider.is_empty() && !model.is_empty() {
             return Some((provider.to_string(), model.to_string()));
         }
     }
     let catalog = crate::dsh_host::model_catalog(origin).await.ok()?;
-    let default = catalog.get("default")?;
-    let provider = default.get("provider")?.as_str()?.trim();
-    let model = default.get("model")?.as_str()?.trim();
-    if provider.is_empty() || model.is_empty() {
-        return None;
-    }
+    let (provider, model) = super::models::dsh_default(&catalog)?;
     Some((provider.to_string(), model.to_string()))
 }
 
