@@ -1215,6 +1215,9 @@ mod tests {
         let ordinary = r#"<CCGUI_INTERNAL_b>{"note":"visiblephrase"}</CCGUI_INTERNAL_b>"#;
         let body = format!("summary {accepted} {ordinary}");
         let lines = vec![
+            // #1624 的归属解析按会话 id 核对 codex rollout；这份合成记录也要带
+            // 可用的 `session_meta`，否则只能验证"无法确认归属"而不是压缩摘要折叠。
+            serde_json::json!({"type":"session_meta","payload":{"id":"compacted","cwd":"/ws"}}).to_string(),
             serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}).to_string(),
             serde_json::json!({"type":"response_item","payload":{
                 "type":"message","id":"m2","role":"assistant",

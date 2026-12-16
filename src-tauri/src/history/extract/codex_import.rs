@@ -523,7 +523,8 @@ mod tests {
             &extractor_for("codex", ImageMode::SkipDataUrls),
             &HashSet::new(),
             |_, row| acc.accept(row),
-        );
+        )
+        .unwrap();
         acc.finish()
     }
 
@@ -570,6 +571,7 @@ mod tests {
             &extractor_for("codex", ImageMode::Collect),
             &HashSet::new(),
         )
+        .unwrap()
         .messages;
 
         assert_eq!(
@@ -615,6 +617,7 @@ mod tests {
                 &extractor_for("codex", ImageMode::Collect),
                 &HashSet::new(),
             )
+            .unwrap()
             .messages;
             assert_eq!(
                 rows[0].usage.as_ref().unwrap()["total_tokens"],
@@ -653,6 +656,7 @@ mod tests {
                 &extractor_for("codex", ImageMode::Collect),
                 &HashSet::new(),
             )
+            .unwrap()
             .messages;
             assert_eq!(rows[0].role, "user");
             assert_eq!(rows[0].text, "/compact");
@@ -699,6 +703,7 @@ mod tests {
                 &extractor_for("codex", ImageMode::Collect),
                 &frames,
             )
+            .unwrap()
             .messages;
             let marker = rows
                 .iter()
@@ -707,7 +712,7 @@ mod tests {
             let paired = matches!(case, "identified" | "missing_latest");
             assert_eq!(marker.compact_command_seq, paired.then_some(1), "{case}");
             assert_eq!(
-                user_row_lines("codex", input.as_bytes(), &frames),
+                user_row_lines("codex", input.as_bytes(), &frames).unwrap(),
                 [1, next, usize::MAX]
             );
             if matches!(case, "wrong_marker_id" | "wrong_response") {
@@ -728,7 +733,8 @@ mod tests {
             codex_log(&lines).as_bytes(),
             &extractor_for("codex", ImageMode::Collect),
             &HashSet::new(),
-        );
+        )
+        .unwrap();
         assert_eq!(parsed.messages.len(), 1);
         assert_eq!(
             parsed.messages[0].usage.as_ref().unwrap()["total_tokens"],
@@ -757,6 +763,7 @@ mod tests {
             &extractor_for("codex", ImageMode::Collect),
             &HashSet::new(),
         )
+        .unwrap()
         .messages;
 
         assert_eq!(
@@ -791,6 +798,7 @@ mod tests {
             &extractor_for("codex", ImageMode::Collect),
             &HashSet::new(),
         )
+        .unwrap()
         .messages;
         // The `/compact` row stays: a fork cut counts it.
         assert_eq!(
@@ -822,6 +830,7 @@ mod tests {
             &extractor_for("codex", ImageMode::Collect),
             &HashSet::new(),
         )
+        .unwrap()
         .messages;
         let scan = codex_scan(&plain);
         assert_eq!(scan.message_count, plain_rows.len() as i64);
@@ -844,6 +853,7 @@ mod tests {
                 &extractor_for("codex", ImageMode::Collect),
                 &HashSet::new(),
             )
+            .unwrap()
             .messages;
             assert_eq!(rows.len(), 1, "{summary:?}");
             assert_eq!(rows[0].role, COMPACT_SUMMARY_ROLE);
