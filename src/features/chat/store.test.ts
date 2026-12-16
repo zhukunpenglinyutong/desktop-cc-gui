@@ -30,6 +30,7 @@ vi.mock("@/lib/ipc", () => ({
     closeIdleCodeBuddy: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
+    rememberSessionProvider: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
     listPendingPlanReviews: vi.fn(async () => []),
@@ -282,6 +283,46 @@ describe("per-session composer selection", () => {
     expect(vi.mocked(ipc.sendMessage)).toHaveBeenCalledWith(
       expect.objectContaining({ model: "kimi-k3", effort: null }),
     );
+  });
+
+  it("does not persist pending metadata from a failed draft send on the next run", async () => {
+    useChatStore.setState({ activeEngine: "omp", providers: { omp: "default-channel" } });
+    useChatStore.getState().startNewChat(WS);
+    await useChatStore.getState().setModel("omp", "picked-model");
+    await useChatStore.getState().setEffort("omp", "high");
+    const draft = useChatStore.getState().active!;
+    useChatStore.setState({
+      active: { ...draft, provider: "picked-channel" },
+      openTabs: [{ ...draft, provider: "picked-channel" }],
+    });
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("launch failed"));
+    await useChatStore.getState().send("first", []);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ model: "picked-model", effort: "high", providerId: "picked-channel" }));
+
+    useChatStore.getState().closeTab("omp", null, WS);
+    useChatStore.setState({ providers: {} });
+    useChatStore.getState().startNewChat(WS, "omp");
+    await useChatStore.getState().setModel("omp", "second-model");
+    await useChatStore.getState().setEffort("omp", "low");
+    const secondDraft = useChatStore.getState().active!;
+    useChatStore.setState({
+      active: { ...secondDraft, provider: "second-channel" },
+      openTabs: [{ ...secondDraft, provider: "second-channel" }],
+    });
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "backend-clean-run", sessionId: null });
+    await useChatStore.getState().send("second", []);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ model: "second-model", effort: "low", providerId: "second-channel" }));
+    handleEngineEvents([{
+      engine: "omp", runId: "backend-clean-run", sessionId: null, seq: 1, kind: "session", data: "native-session",
+    }], engineDeps());
+
+    expect(useChatStore.getState().bySession["omp/native-session"]).toBeDefined();
+    expect(ipc.rememberSessionModel).not.toHaveBeenCalledWith("omp", "native-session", "picked-model");
+    expect(ipc.rememberSessionEffort).not.toHaveBeenCalledWith("omp", "native-session", "high");
+    expect(ipc.rememberSessionProvider).not.toHaveBeenCalledWith("omp", "native-session", "picked-channel");
+    expect(ipc.rememberSessionModel).toHaveBeenCalledWith("omp", "native-session", "second-model");
+    expect(ipc.rememberSessionEffort).toHaveBeenCalledWith("omp", "native-session", "low");
+    expect(ipc.rememberSessionProvider).toHaveBeenCalledWith("omp", "native-session", "second-channel");
   });
 
   it("retargeting a pending tab to another engine drops the old overrides", async () => {

@@ -31,6 +31,7 @@ import { mergeUsage, parseUsage } from "../usage";
 import { moveComposerState } from "./attachments";
 import {
   bindRunLifecycle,
+  rebindPendingSessionMetadata,
   finishRunLifecycle,
   handleEngineEvents,
   interruptingRunTerminals,
@@ -41,6 +42,7 @@ import {
   patchGrantBySeq,
   registerPendingRunLifecycle,
   replayBufferedEngineEvents,
+  clearPendingSessionMetadata,
   rememberModelForRun,
   rememberEffortForRun,
   patchQuestionByRequestId,
@@ -248,6 +250,7 @@ export function createMessagingActions(
       patchSession(set, key, { error: i18n.t(cuaRefusal) });
       return;
     }
+    const hookRunId = newId();
     // Resolve BEFORE the optimistic rows land: the patch below writes
     // requestedModel, and a resolver reading it afterwards would see its own
     // write instead of the session's own record.
@@ -269,7 +272,7 @@ export function createMessagingActions(
           .rememberSessionModel(engine, tab.sessionId, model)
           .catch(() => {});
       } else {
-        rememberModelForRun(key, model);
+        rememberModelForRun(hookRunId, model);
       }
     }
     const effort =
@@ -284,7 +287,7 @@ export function createMessagingActions(
           .rememberSessionEffort?.(engine, tab.sessionId, effort)
           ?.catch(() => {});
       } else {
-        rememberEffortForRun(key, effort);
+        rememberEffortForRun(hookRunId, effort);
       }
     }
     const provider =
@@ -299,12 +302,11 @@ export function createMessagingActions(
           .rememberSessionProvider?.(engine, tab.sessionId, provider)
           ?.catch(() => {});
       } else {
-        rememberProviderForRun(key, provider);
+        rememberProviderForRun(hookRunId, provider);
       }
     }
     // Optimistic user message.
     const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
-    const hookRunId = newId();
     const previousSend = pendingSends.get(key);
     if (previousSend) previousSend.cancelled = true;
     const pendingSend = { cancelled: false, runId: hookRunId };
@@ -455,6 +457,7 @@ export function createMessagingActions(
       // Rekey the pre-registered lifecycle to the real run id (a no-op when an
       // early event already bound it) and adopt the native session id.
       bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
+      rebindPendingSessionMetadata(hookRunId, result.runId);
       settleLaunch(result.sessionId ?? tab.sessionId);
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
@@ -514,6 +517,8 @@ export function createMessagingActions(
             .rememberSessionProvider?.(engine, result.sessionId, provider)
             ?.catch(() => {});
         }
+        clearPendingSessionMetadata(hookRunId);
+        clearPendingSessionMetadata(result.runId);
         if (!settled) void reapOrphanedRuns(set, routeRun(result.runId, newKey));
         // Whether this set is the one that hands the active tab its native
         // id: when the session event beat this response, onSession already
@@ -647,6 +652,9 @@ export function createMessagingActions(
           ? sessionKey(engine, result.sessionId, tab.workspacePath)
           : key);
       if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
+        clearPendingSessionMetadata(hookRunId);
+        clearPendingSessionMetadata(requestedRunId);
+        clearPendingSessionMetadata(result.runId);
         finishRunLifecycle(result.runId, "cancelled");
         patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
         runRouting.delete(result.runId);
@@ -657,6 +665,8 @@ export function createMessagingActions(
         await ipc.interruptSession(result.runId).catch(() => false);
       }
     } catch (error) {
+      clearPendingSessionMetadata(hookRunId);
+      clearPendingSessionMetadata(requestedRunId);
       finishRunLifecycle(hookRunId, "failed", String(error));
       settleLaunch();
       // An authoritative terminal event already completed this turn. Its

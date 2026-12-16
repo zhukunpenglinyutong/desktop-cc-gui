@@ -931,24 +931,41 @@ const pendingSessionEfforts = new Map<string, string>();
 const pendingSessionProviders = new Map<string, string>();
 
 export function rememberModelForRun(
-  key: string,
+  runId: string,
   model: string | null | undefined,
 ) {
-  if (model) pendingSessionModels.set(key, model);
+  if (model) pendingSessionModels.set(runId, model);
 }
 
 export function rememberEffortForRun(
-  key: string,
+  runId: string,
   effort: string | null | undefined,
 ) {
-  if (effort) pendingSessionEfforts.set(key, effort);
+  if (effort) pendingSessionEfforts.set(runId, effort);
 }
 
 export function rememberProviderForRun(
-  key: string,
+  runId: string,
   provider: string | null | undefined,
 ) {
-  if (provider) pendingSessionProviders.set(key, provider);
+  if (provider) pendingSessionProviders.set(runId, provider);
+}
+
+export function clearPendingSessionMetadata(runId: string) {
+  pendingSessionModels.delete(runId);
+  pendingSessionEfforts.delete(runId);
+  pendingSessionProviders.delete(runId);
+}
+
+export function rebindPendingSessionMetadata(fromRunId: string, toRunId: string) {
+  if (fromRunId === toRunId) return;
+  const model = pendingSessionModels.get(fromRunId);
+  const effort = pendingSessionEfforts.get(fromRunId);
+  const provider = pendingSessionProviders.get(fromRunId);
+  if (model !== undefined) pendingSessionModels.set(toRunId, model);
+  if (effort !== undefined) pendingSessionEfforts.set(toRunId, effort);
+  if (provider !== undefined) pendingSessionProviders.set(toRunId, provider);
+  clearPendingSessionMetadata(fromRunId);
 }
 
 function onSession(
@@ -1023,29 +1040,21 @@ function onSession(
       ? pendingKey
       : key;
 
-  const sentModel =
-    pendingSessionModels.get(fromKey) ?? pendingSessionModels.get(key);
+  const sentModel = pendingSessionModels.get(event.runId);
   if (sentModel) {
-    pendingSessionModels.delete(fromKey);
-    pendingSessionModels.delete(key);
     void ipc
       .rememberSessionModel?.(event.engine, nativeId, sentModel)
       ?.catch(() => {});
   }
-  const sentEffort =
-    pendingSessionEfforts.get(fromKey) ?? pendingSessionEfforts.get(key);
+  const sentEffort = pendingSessionEfforts.get(event.runId);
   if (sentEffort) {
-    pendingSessionEfforts.delete(fromKey);
-    pendingSessionEfforts.delete(key);
     void ipc
       .rememberSessionEffort?.(event.engine, nativeId, sentEffort)
       ?.catch(() => {});
   }
-  const sentProvider =
-    pendingSessionProviders.get(fromKey) ?? pendingSessionProviders.get(key);
+  const sentProvider = pendingSessionProviders.get(event.runId);
+  clearPendingSessionMetadata(event.runId);
   if (sentProvider) {
-    pendingSessionProviders.delete(fromKey);
-    pendingSessionProviders.delete(key);
     void ipc
       .rememberSessionProvider?.(event.engine, nativeId, sentProvider)
       ?.catch(() => {});
@@ -1488,6 +1497,7 @@ function onError(
   deps.markUnseenIfBackground(key);
   dispatchNormalized(event);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
+  clearPendingSessionMetadata(event.runId);
   if (!prev.interrupted) {
     if (looksLikeDisconnection(rawError)) {
       void notifyInterrupted(key, errorMessage);
@@ -2183,6 +2193,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const cancelled = prev.interrupted;
   dispatchNormalized(event, { status: cancelled ? "cancelled" : "completed" });
   finishRunLifecycle(event.runId, cancelled ? "cancelled" : "completed", undefined, event.sessionId);
+  clearPendingSessionMetadata(event.runId);
   untrackRun(event.runId);
   // Native file changed; refresh list cache in background.
   void ipc.rescanSessions().catch(() => {});
