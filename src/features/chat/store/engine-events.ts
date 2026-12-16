@@ -244,8 +244,12 @@ function bindUnboundRun(event: ChatEngineEvent): boolean {
   let match: string | undefined;
   for (const [placeholder, lifecycle] of pendingRuns) {
     if (lifecycle.engine !== event.engine) continue;
+    // A new-session send has no native identity yet. Engine events are
+    // broadcast across clients, so even a unique pending send cannot claim
+    // an event until its own send result supplies the run id. Keep it
+    // buffered for replay after that result resolves.
+    if (lifecycle.sessionId === null) continue;
     if (
-      lifecycle.sessionId !== null &&
       // Engine events broadcast to every attached client. A pending send that
       // already knows its native session must only adopt events carrying that
       // exact id: an identity-less event can belong to a foreign run (a phone
@@ -2226,13 +2230,16 @@ export function handleEngineEvents(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     );
     if (key) touchRun(event.runId);
+    if (!key && [...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
+      // A native session id alone does not prove which local send owns a
+      // broadcast event. Hold it until the send result binds its run id.
+      bufferEarlyEvent(event);
+      continue;
+    }
     if (!key && event.sessionId) {
       key = sessionKey(event.engine, event.sessionId, "");
     }
     if (!key) {
-      if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
-        bufferEarlyEvent(event);
-      }
       continue;
     }
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
