@@ -134,7 +134,7 @@ function containFence(text: string): string {
         continue;
       }
     }
-    const quoted = /^(?: {0,3}>[ \t]?)*(.*)$/.exec(line)!;
+    const quoted = /^(?: {0,3}>[ \t]?)*([\s\S]*)$/.exec(line)!;
     const quotePrefix = line.slice(0, line.length - quoted[1].length);
     const body = quoted[1];
     const list = /^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)(.*)$/.exec(body);
