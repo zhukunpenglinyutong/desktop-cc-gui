@@ -545,4 +545,25 @@ describe("session editor recovery and wrapping", () => {
     expect(container.querySelector(".cm-editor")).not.toBeNull();
     expect(EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!.state.doc.toString()).toBe("# 새 제목");
   });
+
+  // The preview has to ask the *content* where it came from. The reader that
+  // served this body may be gone (or may have declined the path since), so a
+  // path-keyed set answers the wrong question — this body's relative image
+  // would be resolved against the local disk and 404 at best, or point at an
+  // unrelated local file at worst.
+  it("passes the body's own source to the preview, not the path", async () => {
+    const path = "/repo/README.md";
+    const content: FileContent = {
+      kind: "text", text: "![示意图](./pic.png)", dataUrl: null, truncated: false, readOnly: true,
+    };
+    useFilesStore.setState({
+      openFiles: [path], activeFilePath: path,
+      fileStates: { [path]: { path, content, loading: false, error: null, loadNonce: 1, name: "README.md" } },
+    });
+    await act(async () => root.render(<EditorPane path={path} />));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 300)); });
+
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toContain("示意图");
+  }, 60_000);
 });
