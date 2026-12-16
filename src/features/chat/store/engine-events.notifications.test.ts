@@ -111,6 +111,45 @@ describe("engine-events notifications", () => {
     });
   });
 
+  it.each(["done", "error"] as const)("keeps the shared session running and queue parked when %s settles while another run is active", (kind) => {
+    const { state, deps } = createDeps(false, "r-1");
+    state.bySession[KEY].messages.push({
+      role: "assistant", text: "other run", ts: "3", seq: 3, live: true, runId: "r-2",
+    });
+    runRouting.set("r-2", KEY);
+
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "codex", seq: 4, kind,
+      data: kind === "done" ? { usage: null } : "Engine failed",
+    } as never], deps);
+
+    expect(state.bySession[KEY].streaming).toBe(true);
+    expect(state.streamingByKey[KEY]).toBe(true);
+    expect(state.bySession[KEY].messages.find((row) => row.runId === "r-2")?.live).toBe(true);
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+  });
+
+  it("ignores a duplicate turn_resumed after resumed output and usage arrive", () => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "codex", seq: 3, kind: "done", data: { usage: null },
+    }], deps);
+    const resume = { runId: "r-1", sessionId: "s-1", engine: "codex", seq: 4, kind: "turn_resumed" as const, data: null };
+    handleEngineEvents([resume], deps);
+    handleEngineEvents([
+      { ...resume, seq: 5, kind: "message", data: { role: "assistant", text: "new output" } },
+      { ...resume, seq: 6, kind: "usage", genMs: 250, data: { input_tokens: 4, output_tokens: 7 } },
+    ], deps);
+    const resumedRow = state.bySession[KEY].messages.at(-1);
+    handleEngineEvents([{ ...resume, seq: 7 }], deps);
+
+    expect(state.bySession[KEY].messages.at(-1)).toBe(resumedRow);
+    expect(resumedRow).toMatchObject({ text: "new output", runId: "r-1" });
+    expect(hasRunGenerationMetrics("r-1")).toBe(true);
+    expect(state.bySession[KEY].streaming).toBe(true);
+    dropRunUsage("r-1");
+  });
+
   it("settles a late question by run and request after error without touching a newer run", () => {
     const { state, deps } = createDeps(false);
     const event = { sessionId: "s-1", engine: "claude" };
