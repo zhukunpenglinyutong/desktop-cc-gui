@@ -496,6 +496,7 @@ export const zh = {
     compactContextTooltip: "向会话发送 /compact 以压缩精简历史上下文",
     compacting: "压缩中…",
     compactingContext: "正在压缩上下文",
+    compactionRequested: "已请求压缩上下文",
     compactedContext: "已压缩上下文",
     slashGroupApp: "内置",
     slashKindApp: "内置",

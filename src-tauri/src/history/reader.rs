@@ -696,6 +696,7 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
         },
         ts: message.ts.clone(),
         path: None,
+        compact_command_seq: None,
         tool_call_id: message.tool_call_id.clone(),
         args: if delegation {
             message.args.clone()
@@ -3576,6 +3577,7 @@ mod tests {
             text: String::new(),
             ts: None,
             path: None,
+            compact_command_seq: None,
             tool_call_id: None,
             args: None,
             result: None,
@@ -4493,6 +4495,7 @@ mod tests {
             text: "ok".into(),
             ts: None,
             path: None,
+            compact_command_seq: None,
             tool_call_id: None,
             args,
             result,

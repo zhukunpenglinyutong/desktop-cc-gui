@@ -31,6 +31,9 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub seq: i64,
+    /// Only present on a summary paired with a command in the same native turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_command_seq: Option<i64>,
     pub role: String,
     pub text: String,
     pub ts: Option<String>,

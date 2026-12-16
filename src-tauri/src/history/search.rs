@@ -1226,11 +1226,11 @@ mod tests {
             &super::super::internal_frame_hash(accepted),
             "/ws",
         ).unwrap();
-        // The file itself never changes; the stat bump stands in for the scan
-        // that follows a registration.
-        db.0.lock()
-            .execute("UPDATE sessions SET file_mtime_ms=file_mtime_ms+1", [])
-            .unwrap();
+        // Registration alone invalidates the index. Even before it is rebuilt,
+        // the old content must not be searchable through either search path.
+        for term in ["hiddenphrase", "保密"] {
+            assert!(search(&db, term, None, None).unwrap().hits.is_empty(), "{term}");
+        }
         assert_eq!(index_pending(&db).unwrap(), 1);
         for term in ["hiddenphrase", "保密"] {
             assert!(search(&db, term, None, None).unwrap().hits.is_empty(), "{term}");

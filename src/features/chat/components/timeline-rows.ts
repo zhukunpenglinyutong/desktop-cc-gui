@@ -140,17 +140,13 @@ export function buildRows(messages: Message[]): TimelineRow[] {
       i++;
       continue;
     }
-    // The compaction command keeps its place as a grey line in the transcript.
-    // A row that already carries the summary of its own compaction is that
-    // compaction finished, so it draws one past-tense line instead of the
-    // in-progress one next to a second line for the summary. Both rows stay in
-    // the store: fork cuts count the user row.
+    // Even adjacent rows can belong to separate requests. Require the parser's
+    // link and raw adjacency, including prompts hidden by the timeline.
     if (isCompactCommandRow(message)) {
-      let next = i + 1;
-      while (next < messages.length && isHiddenRow(messages[next])) next++;
-      const merged = next < messages.length && isCompactSummaryRow(messages[next]);
+      const next = messages[i + 1];
+      const merged = next?.compactCommandSeq === message.seq && isCompactSummaryRow(next);
       rows.push(getCurtainRow(message, merged));
-      i = merged ? next + 1 : i + 1;
+      i += merged ? 2 : 1;
       continue;
     }
     // A reloaded transcript's compaction summary is the same grey line, in
