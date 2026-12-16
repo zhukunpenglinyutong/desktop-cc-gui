@@ -45,6 +45,9 @@ export interface SessionState {
   turnStartedAt: number | null;
   /** First-launch owner, retained across channel detachment and native adoption. */
   pendingRunId?: string;
+  /** Run currently allowed to mutate this session. Late events from an older
+   * request must never settle, migrate, or drain a newer turn. */
+  activeRunId?: string;
   activeModel?: string | null;
   /** The model id this app last SENT for the session — the request side.
    *  `activeModel` also takes what the engine reported RUNNING, and a gateway
@@ -107,6 +110,7 @@ export const EMPTY_SESSION: SessionState = {
   loading: false,
   streaming: false,
   turnStartedAt: null,
+  activeRunId: undefined,
   activeModel: null,
   requestedModel: null,
   reportedModel: null,

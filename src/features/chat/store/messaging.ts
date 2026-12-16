@@ -309,6 +309,7 @@ export function createMessagingActions(
       ],
       {
         streaming: true,
+        activeRunId: hookRunId,
         observedTurn: undefined,
         error: null,
         interrupted: false,
@@ -484,6 +485,8 @@ export function createMessagingActions(
       // forever and no one clears its streaming flag. If onSession already
       // migrated the state, bySession[key] is gone and this stays a no-op.
       const sourceKey = knownKey ?? launchKey;
+      const sourceSession = get().bySession[sourceKey];
+      if (sourceSession?.activeRunId && sourceSession.activeRunId !== result.runId) return;
       const ownsPendingTab = sourceKey === key && get().openTabs.some((t) => t.launchId === hookRunId);
       const ownsComposer = ownsPendingTab || sourceKey === detachedKey;
       const pending = get().bySession[sourceKey];
@@ -671,6 +674,8 @@ export function createMessagingActions(
       // late transport error must not fail another turn using the same key.
       if (settledRuns.has(requestedRunId)) return;
       const failedKey = runRouting.get(requestedRunId) ?? key;
+      const failedSession = get().bySession[failedKey];
+      if (failedSession?.activeRunId && failedSession.activeRunId !== requestedRunId) return;
       runRouting.delete(requestedRunId);
       untrackRun(requestedRunId);
       dropRunUsage(requestedRunId);
@@ -708,10 +713,12 @@ export function createMessagingActions(
   }
 
   /** After a turn ends, send the oldest queued message for that session. */
-  function drainQueue(key: string) {
+  function drainQueue(key: string, completedRunId?: string) {
     const s = get();
     const session = s.bySession[key];
     if (!session || session.streaming || session.queue.length === 0) return;
+    if (completedRunId && session.activeRunId && session.activeRunId !== completedRunId) return;
+    if (!completedRunId && session.activeRunId) return;
     const tab = s.openTabs.find(
       (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
     );
