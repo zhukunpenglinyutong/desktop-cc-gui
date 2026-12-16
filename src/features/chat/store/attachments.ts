@@ -1,3 +1,5 @@
+import type { PastedTextAttachments } from "@/lib/ipc";
+
 /**
  * Per-session composer attachments: the images waiting to be sent with the
  * next message of one conversation, plus their chip thumbnails.
@@ -32,6 +34,8 @@ export interface AttachmentPreview {
 /** One session's pending attachments. `error` is the paste/import banner,
  *  scoped the same way: a rejection in session A must not paint session B. */
 export interface ComposerAttachments {
+  /** Original text for each converted mention still in the draft. */
+  pastedTexts?: PastedTextAttachments;
   images: string[];
   previews: Record<string, AttachmentPreview>;
   error: string | null;
@@ -62,6 +66,7 @@ export function isEmptyAttachments(value: ComposerAttachments | undefined): bool
     value === undefined ||
     (value.images.length === 0 &&
       Object.keys(value.previews).length === 0 &&
+      Object.keys(value.pastedTexts ?? {}).length === 0 &&
       value.error === null)
   );
 }
@@ -97,6 +102,9 @@ export function moveComposerAttachments(
   next[toKey] = {
     images,
     previews: { ...from.previews, ...to.previews },
+    ...(from.pastedTexts || to.pastedTexts
+      ? { pastedTexts: { ...from.pastedTexts, ...to.pastedTexts } }
+      : {}),
     error: to.error ?? from.error,
   };
   return next;

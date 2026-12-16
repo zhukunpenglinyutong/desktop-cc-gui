@@ -1,0 +1,55 @@
+name: Export and pasted text regressions
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [pr/long-paste-and-markdown-export]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regressions:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libasound2-dev libpipewire-0.3-dev libgbm-dev
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Frontend export and retry regressions
+        run: pnpm exec vitest run src/features/chat/export-markdown.test.ts src/features/chat/export-session-markdown.test.ts src/features/chat/store.test.ts src/features/chat/grant.test.tsx src/features/chat/components/resolve-fork-anchor.test.ts src/features/chat/store/engine-events.lifecycle.test.ts
+      - run: pnpm build
+      - name: Export, freshness and provenance regressions
+        working-directory: src-tauri
+        run: |
+          cargo test --locked --lib markdown_export
+          cargo test --locked --lib agent_provenance_tests
+          cargo test --locked --lib agent_provenance_uses_claude
+          cargo test --locked --lib agent_provenance_with_image
+          cargo test --locked --lib force_reload_opencode
+          cargo test --locked --lib opencode
+          cargo test --locked --lib live_and_reloaded_bot_turn
+          cargo test --locked --lib pasted_text
+          cargo test --locked --test ask_live --no-run
+      - name: Repeat concurrent first-use twelve times
+        working-directory: src-tauri
+        run: |
+          for attempt in $(seq 1 12); do
+            cargo test --locked --lib engine::pasted_text::tests::concurrent_writes_stay_inside_the_retention_cap -- --exact || exit 1
+          done

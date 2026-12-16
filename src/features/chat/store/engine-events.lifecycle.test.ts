@@ -250,6 +250,30 @@ describe("incremental internal frame routing", () => {
     expect(owned).toHaveBeenCalledWith(expect.objectContaining({ payload: { ok: true } }));
   });
 
+  it("retains host provenance registered before the session id arrives", async () => {
+    const frame = '<CCGUI_INTERNAL_agentpromptv1>{"ccguiAgentPromptHash":"' + "a".repeat(64) + '"}</CCGUI_INTERNAL_agentpromptv1>';
+    const settle = registerPendingRunLifecycle("host-pending", {
+      turnId: "host", engine: "claude", sessionId: null, workspace, captures: [], acceptedFrames: [frame],
+    });
+    expect(ipc.recordAcceptedInternalFrames).not.toHaveBeenCalled();
+    settle("host-session");
+    await vi.waitFor(() => expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledWith("claude", "host-session", [frame], workspace.path));
+  });
+
+  it("persists the effective prompt identity returned after early session and terminal events", async () => {
+    const frame = '<CCGUI_INTERNAL_agentpromptv1>{"ccguiAgentPromptHash":"' + "b".repeat(64) + '"}</CCGUI_INTERNAL_agentpromptv1>';
+    const settle = registerPendingRunLifecycle("late-prompt", {
+      turnId: "late", engine: "claude", sessionId: null, workspace, captures: [], acceptedFrames: [],
+    });
+    bindRunLifecycle("late-prompt", "late-run", "native-late");
+    finishRunLifecycle("late-run", "completed");
+    expect(ipc.recordAcceptedInternalFrames).not.toHaveBeenCalled();
+    settle("native-late", [frame]);
+    expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledExactlyOnceWith("claude", "native-late", [frame], workspace.path);
+    settle("native-late", [frame]);
+    expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledTimes(1);
+  });
+
   it("persists only a validator-accepted frame after the native session is known", async () => {
     const accepted = '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>';
     const acceptedAlso = '<CCGUI_INTERNAL_abc123>{"ok":true,"n":2}</CCGUI_INTERNAL_abc123>';

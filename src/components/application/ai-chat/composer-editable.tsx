@@ -11,6 +11,7 @@ import {
   insertTextAtCaret,
 } from "@/components/application/ai-chat/file-tags";
 import { readClipboardFiles } from "@/components/application/ai-chat/clipboard-files";
+import { isLongTextPaste, pendingPastedTextMention } from "./pasted-text-mention";
 import { ipc } from "@/lib/ipc";
 import { isWeb } from "@/lib/transport";
 import { type FileMentionMenuHandle } from "@/components/application/ai-chat/file-mention-menu";
@@ -53,6 +54,7 @@ export function ComposerEditable({
   onSubmit,
   onPasteImages,
   onPastePaths,
+  onPasteLongText,
   manualHeightPx,
   placeholder,
 }: {
@@ -91,6 +93,8 @@ export function ComposerEditable({
    *  (images become attachments, other files `@path` mentions at the caret).
    *  Absent = no active session: pasted files stay ignored. */
   onPastePaths?: (paths: string[]) => void;
+  /** Only present for drafts whose engine can read a host-local attachment. */
+  onPasteLongText?: (pending: string, text: string) => void;
   /** Explicit editable-area height; null = auto-grow layout. */
   manualHeightPx: number | null;
   /** 覆盖占位提示。发送被前置条件挡住时用它说明缺什么——默认文案写着
@@ -154,9 +158,9 @@ export function ComposerEditable({
       }}
       onCompositionEnd={() => {
         isComposingRef.current = false;
-        setIsComposing(false);
         // Composition commits text without an input event in WKWebView.
         emitChange();
+        setIsComposing(false);
         syncTags();
         updateTriggers();
       }}
@@ -239,9 +243,12 @@ export function ComposerEditable({
         event.preventDefault();
         const el = editableRef.current;
         if (!el) return;
-        insertTextAtCaret(el, text);
+        const pending = onPasteLongText && isLongTextPaste(text) ? pendingPastedTextMention() : null;
+        resetHistoryNavigation();
+        insertTextAtCaret(el, pending ?? text);
         emitChange();
         syncTags();
+        if (pending) onPasteLongText?.(pending, text);
       }}
       style={manualHeightPx != null ? { height: manualHeightPx } : undefined}
       className={cx(

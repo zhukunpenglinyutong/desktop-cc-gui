@@ -3,6 +3,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SessionTabStrip, type SessionTabItem } from "./SessionTabStrip";
 import { TabStripContextMenu } from "./TabStripContextMenu";
+import { exportSessionMarkdown } from "../export-session-markdown";
+
+vi.mock("../export-session-markdown", () => ({ exportSessionMarkdown: vi.fn() }));
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform")>()),
+  isWeb: false,
+}));
 
 vi.mock("react-i18next", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react-i18next")>();
@@ -110,6 +117,36 @@ it("keeps tab right-click on the tab menu, not the new-tab menu", async () => {
   expect(menuItems()).not.toContain("chat.newBrowser");
 });
 
+it("exports the right-clicked conversation and skips draft and file tabs", async () => {
+  const target = { engine: "claude", sessionId: "b-id", workspacePath: "C:/repo" };
+  await render({
+    tabs: [
+      TABS[0],
+      { ...TABS[1], session: target },
+      { key: "new:c", label: "Draft", streaming: false, session: { ...target, sessionId: null } },
+      { key: "file:d", label: "File", streaming: false },
+    ],
+  });
+  const open = async (key: string) => {
+    const tab = node.querySelector('[data-tab-key="' + key + '"]')!;
+    await act(async () => tab.dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true, cancelable: true, clientX: 30, clientY: 15,
+    })));
+  };
+
+  for (const key of ["new:c", "file:d"]) {
+    await open(key);
+    expect(menuItems()).not.toContain("chat.exportMarkdown");
+    await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+  }
+  await open("b");
+  const entry = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+    (item) => item.textContent === "chat.exportMarkdown",
+  )!;
+  await act(async () => entry.click());
+  expect(exportSessionMarkdown).toHaveBeenCalledExactlyOnceWith({ ...target, title: "Beta" });
+});
+
 it("offers no menu when onNewBrowser is omitted", async () => {
   await render({ onNewBrowser: undefined });
 
@@ -172,6 +209,7 @@ it("renders batch close and split options on session tab right-click", async () 
     "chat.closeAllTabs",
     "chat.splitRight",
     "chat.splitDown",
+    "chat.exportMarkdown",
   ]);
 
   const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];

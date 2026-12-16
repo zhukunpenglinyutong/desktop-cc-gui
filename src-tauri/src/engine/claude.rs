@@ -96,6 +96,10 @@ impl Engine for ClaudeEngine {
         true
     }
 
+    fn pasted_text_file_permissions(&self) -> &'static [&'static str] {
+        &["bypass"]
+    }
+
     fn supports_images(&self) -> bool {
         true
     }

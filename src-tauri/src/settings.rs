@@ -621,22 +621,214 @@ pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), 
 }
 
 pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let owner_exec = std::fs::metadata(target)
+            .map(|meta| meta.permissions().mode() & 0o100)
+            .unwrap_or(0);
+        0o600 | owner_exec
+    };
+    atomic_replace_with_mode(target, content, #[cfg(unix)] mode, None)
+}
+
+fn atomic_replace_with_mode(
+    target: &std::path::Path,
+    content: &str,
+    #[cfg(unix)] mode: u32,
+    existing: Option<&std::fs::Metadata>,
+) -> Result<(), String> {
     let dir = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = write_staged(&tmp, target, content).and_then(|()| {
+    // An export filename can already use the filesystem's full component limit.
+    let tmp = dir.join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let result = write_staged(&tmp, content, #[cfg(unix)] mode, existing).and_then(|()| {
         std::fs::rename(&tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
     });
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+fn write_export_staged(
+    tmp: &std::path::Path,
+    content: &str,
+    existing: Option<&std::fs::File>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if let Some(source) = existing {
+        // Do this after writing: writes can clear special mode bits. On macOS
+        // fcopyfile copies the ACL and its effective mode; chmod afterward
+        // changes the ACL mask, so leave all security metadata to this helper.
+        crate::history::edit::preserve_source_permissions(source, &file)?;
+    } else {
+        // Unix export stages must clear inherited ACLs before publication. On
+        // Windows, user-selected exports need the destination directory's
+        // inherited DACL; the private DACL helper is reserved for internal
+        // backups and is not suitable for a file hard-linked into that path.
+        #[cfg(not(windows))]
+        crate::history::edit::secure_private_file(&file)?;
+    }
+    file.write_all(content.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    file.sync_all().map_err(|e| format!("flush {}: {e}", tmp.display()))
+}
+
+/// The save dialog authorizes one target state. Recheck after staging; a new
+/// target is published with hard_link's atomic no-overwrite semantics.
+pub(crate) fn atomic_export_checked(
+    target: &std::path::Path,
+    content: &str,
+    existing: Option<&std::fs::Metadata>,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    atomic_export_checked_with_replace(target, content, existing, check,
+        crate::history::edit::replace_existing_if_unchanged)
+}
+
+fn atomic_export_checked_with_replace(
+    target: &std::path::Path,
+    content: &str,
+    existing: Option<&std::fs::Metadata>,
+    check: impl FnOnce() -> Result<(), String>,
+    replace: impl FnOnce(&std::path::Path, &std::path::Path, &std::fs::Metadata, &str)
+        -> Result<(), crate::history::edit::ReplaceExistingError>,
+) -> Result<(), String> {
+    let expected_hash = if existing.is_some() {
+        Some(export_file_hash(target).map_err(|error| {
+            match std::fs::symlink_metadata(target) {
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
+                    format!("The export target changed after selection; choose the destination again: {metadata_error}")
+                }
+                _ => error,
+            }
+        })?)
+    } else {
+        None
+    };
+    let tmp = target.parent().ok_or("Missing export directory")?
+        .join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut preserved_path = None;
+    let mut recovery_record = None;
+    let source = existing.map(|_| std::fs::File::open(target)
+        .map_err(|e| format!("open export security metadata: {e}"))).transpose()?;
+    let mut result = write_export_staged(&tmp, content, source.as_ref()).and_then(|()| {
+        check()?;
+        if existing.is_some() {
+            // Persist before the swap: recovery must not depend on another
+            // successful write/rename after rollback has already failed.
+            recovery_record = Some(create_export_recovery_record(target, &tmp)?);
+            replace(
+                &tmp, target, existing.expect("checked above"), expected_hash.as_deref().expect("checked above"),
+            ).map_err(|e| {
+                preserved_path = e.preserved_path.clone();
+                format!("Replace export: {e}{}", e.preserved_path.as_ref().map(|path| format!("; recoverable file preserved at {}", path.display())).unwrap_or_default())
+            })
+        } else {
+            std::fs::hard_link(&tmp, target).map_err(|e| format!("Create export without overwrite: {e}"))
+        }
+    });
+    // rename consumes the stage; hard_link and failed publication leave it.
+    let mut keep_record = preserved_path.is_some();
+    if preserved_path.as_deref() != Some(tmp.as_path()) {
+        if let Err(e) = std::fs::remove_file(&tmp) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                keep_record = true;
+                result = Err(format!("{}; remove staged export {}: {e}",
+                    result.err().unwrap_or_else(|| "Export written".into()), tmp.display()));
+            }
+        }
+    }
+    if let Some(record) = recovery_record {
+        if keep_record {
+            return Err(format!("{}; recovery record retained at {} (target and recovery paths)",
+                result.err().unwrap_or_else(|| "Export written".into()), record.display()));
+        }
+        if let Err(e) = std::fs::remove_file(&record) {
+            return Err(format!("{}; remove export recovery record {}: {e}",
+                result.err().unwrap_or_else(|| "Export written".into()), record.display()));
+        }
+    }
+    result
+}
+
+/// Like native edit backups, recovery metadata is discoverable beside the
+/// selected file. create_new refuses to overwrite an earlier unresolved export
+/// (including a symlink); no transcript bytes are copied into the record.
+fn create_export_recovery_record(target: &std::path::Path, staged: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    #[derive(Serialize)]
+    struct RecoveryRecord<'a> {
+        version: u8,
+        target: &'a std::path::Path,
+        staged: &'a std::path::Path,
+        original: std::path::PathBuf,
+    }
+    use sha2::{Digest, Sha256};
+    let target_name = target.file_name().ok_or("Missing export filename")?;
+    let digest = Sha256::digest(target_name.to_string_lossy().as_bytes());
+    let suffix = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let record = target.with_file_name(format!(".ccgui-export-recovery-{suffix}.json"));
+    let bytes = serde_json::to_vec_pretty(&RecoveryRecord {
+        version: 1, target, staged,
+        original: crate::history::edit::export_displaced_path(staged),
+    }).map_err(|e| format!("encode export recovery record: {e}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x4000_0000 | 0x0002_0000 | 0x0004_0000).share_mode(0);
+    }
+    let mut file = options.open(&record)
+        .map_err(|e| format!("create export recovery record {}; resolve any previous recovery before retrying: {e}", record.display()))?;
+    let result = (|| {
+        crate::history::edit::secure_private_file(&file)?;
+        file.write_all(&bytes).and_then(|()| file.sync_all())
+            .map_err(|e| format!("write export recovery record {}: {e}", record.display()))?;
+        #[cfg(unix)]
+        std::fs::File::open(target.parent().ok_or("Missing export directory")?)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|e| format!("flush export recovery directory: {e}"))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = result {
+        return match std::fs::remove_file(&record) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(format!("{error}; remove incomplete recovery record {}: {cleanup}", record.display())),
+        };
+    }
+    Ok(record)
+}
+
+fn export_file_hash(path: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Read export target: {e}"))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|e| format!("Read export target: {e}"))?;
+        if count == 0 { break; }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 /// The file a write to `path` should land in: the symlink's target when
@@ -658,28 +850,39 @@ fn write_target(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
     })
 }
 
-fn write_staged(tmp: &std::path::Path, target: &std::path::Path, content: &str) -> Result<(), String> {
+fn write_staged(tmp: &std::path::Path, content: &str, #[cfg(unix)] mode: u32, existing: Option<&std::fs::Metadata>) -> Result<(), String> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(tmp)
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        // Set explicitly: a mode passed to open() is narrowed by the umask.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(tmp)
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    #[cfg(not(unix))]
+    let _ = existing;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(existing) = existing {
+            // Ownership must precede mode: chown can clear set-id bits.
+            rustix::fs::fchown(&file,
+                Some(rustix::fs::Uid::from_raw(existing.uid())),
+                Some(rustix::fs::Gid::from_raw(existing.gid())),
+            ).map_err(|e| format!("preserve export ownership {}: {e}", tmp.display()))?;
+        }
+        // Set the final mode after writing. open() applies the umask and
+        // writing can clear special mode bits on an existing export.
         use std::os::unix::fs::PermissionsExt;
-        let owner_exec = std::fs::metadata(target)
-            .map(|meta| meta.permissions().mode() & 0o100)
-            .unwrap_or(0);
-        let mode = 0o600 | owner_exec;
         file.set_permissions(std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
     }
-    #[cfg(not(unix))]
-    let _ = target;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("write {}: {e}", tmp.display()))
+    file.sync_all().map_err(|e| format!("flush {}: {e}", tmp.display()))
 }
 
 /// One-time import of the legacy app's sidebar groups. Group definitions
@@ -1170,11 +1373,178 @@ pub(crate) fn announce_settings(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest as _;
 
     fn write_scratch() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ccgui-atomic-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn export_recovery_record_is_private_discoverable_and_refuses_overwrite() {
+        let dir = write_scratch();
+        let target = dir.join("report.md");
+        let staged = dir.join(".ccgui-write-random.tmp");
+        let record = create_export_recovery_record(&target, &staged).unwrap();
+        assert_eq!(record, dir.join(format!(".ccgui-export-recovery-{}.json", sha2::Sha256::digest(b"report.md").iter().map(|byte| format!("{byte:02x}")).collect::<String>())));
+        let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(metadata["target"], target.to_string_lossy().as_ref());
+        assert_eq!(metadata["staged"], staged.to_string_lossy().as_ref());
+        assert!(create_export_recovery_record(&target, &staged).is_err());
+        #[cfg(unix)]
+        assert_eq!(mode_of(&record), 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_overwrite_supports_near_limit_target_names() {
+        let dir = write_scratch();
+        let name = format!("{}.md", "a".repeat(251));
+        assert_eq!(name.len(), 254);
+        let target = dir.join(&name);
+        let staged = dir.join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
+        let record = create_export_recovery_record(&target, &staged).unwrap();
+        for path in [&staged, &record, &crate::history::edit::export_displaced_path(&staged)] {
+            assert!(path.file_name().unwrap().to_string_lossy().len() <= 100, "{}", path.display());
+        }
+        std::fs::remove_file(&record).unwrap();
+
+        // Keep the live path comfortably below Win32 MAX_PATH. The long
+        // component above is validated without creating it on disk.
+        let live_name = "near-limit.md";
+        let target = dir.join(live_name);
+        let staged = dir.join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&target, "old").unwrap();
+        let selected = std::fs::metadata(&target).unwrap();
+        atomic_export_checked(&target, "new", Some(&selected), || Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_rollback_failure_keeps_preflushed_record_and_exact_original() {
+        // Exercise the macOS/Linux post-exchange branch on every test host,
+        // including metadata validation errors as well as a mismatching file.
+        for (validation_error, original_at_stage) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = write_scratch();
+            let target = dir.join("报告.md");
+            let record = dir.join(format!(".ccgui-export-recovery-{}.json", sha2::Sha256::digest("报告.md".as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>()));
+            let original = b"previous export\0\xff";
+            std::fs::write(&target, original).unwrap();
+            let selected = std::fs::metadata(&target).unwrap();
+            let mut recorded_before_swap = Vec::new();
+            let error = atomic_export_checked_with_replace(&target, "new export", Some(&selected), || Ok(()),
+                |temp, target, _, _| {
+                    recorded_before_swap = std::fs::read(&record).unwrap();
+                    let metadata: serde_json::Value = serde_json::from_slice(&recorded_before_swap).unwrap();
+                    let native_displaced = crate::history::edit::export_displaced_path(temp);
+                    assert_eq!(metadata["original"], native_displaced.to_string_lossy().as_ref());
+                    // Force macOS's original-at-stage state even on Windows,
+                    // so the shared cleanup must retain that exact temp file.
+                    let displaced = if original_at_stage { temp.to_path_buf() } else { native_displaced };
+                    assert_eq!(std::fs::read(target).unwrap(), original, "record precedes displacement");
+                    let holding = dir.join("simulated-swap");
+                    std::fs::rename(target, &holding).unwrap();
+                    std::fs::rename(temp, target).unwrap();
+                    std::fs::rename(&holding, &displaced).unwrap();
+                    let matched = if validation_error {
+                        Err(std::io::Error::other("simulated validation error"))
+                    } else { Ok(false) };
+                    crate::history::edit::finish_swapped_replacement(&displaced, matched, || {
+                        std::fs::write(target, "external winner").unwrap();
+                        Err(std::io::Error::other("simulated rollback failure"))
+                    })
+                }).unwrap_err();
+            assert!(error.contains("rollback failed"));
+            assert!(error.contains(&record.display().to_string()));
+            assert_eq!(std::fs::read(&record).unwrap(), recorded_before_swap);
+            // Recover using only the selected filename after discarding the
+            // one-shot error/token: the random staging name is in the record.
+            let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            let field = if original_at_stage { "staged" } else { "original" };
+            let displaced = std::path::Path::new(metadata[field].as_str().unwrap());
+            assert!(error.contains(&displaced.display().to_string()));
+            assert_eq!(std::fs::read(displaced).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "external winner");
+            let current = std::fs::metadata(&target).unwrap();
+            assert!(atomic_export_checked(&target, "retry", Some(&current), || Ok(())).is_err());
+            assert_eq!(std::fs::read(displaced).unwrap(), original);
+            assert_eq!(std::fs::read(&record).unwrap(), recorded_before_swap);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no extra staged exports survive");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn export_conflict_with_successful_rollback_removes_record_and_stage() {
+        let dir = write_scratch();
+        let target = dir.join("report.md");
+        std::fs::write(&target, "original").unwrap();
+        let selected = std::fs::metadata(&target).unwrap();
+        let error = atomic_export_checked_with_replace(&target, "new", Some(&selected), || Ok(()),
+            |temp, target, _, _| {
+                let holding = dir.join("simulated-swap");
+                std::fs::rename(target, &holding).unwrap();
+                std::fs::rename(temp, target).unwrap();
+                std::fs::rename(&holding, temp).unwrap();
+                crate::history::edit::finish_swapped_replacement(temp, Ok(false), || {
+                    std::fs::rename(target, &holding)?;
+                    std::fs::rename(temp, target)?;
+                    std::fs::rename(&holding, temp)
+                })
+            }).unwrap_err();
+        assert!(error.contains("changed after selection"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn successful_export_replacement_removes_staging_files() {
+        let dir = write_scratch();
+        let target = dir.join("report.md");
+        std::fs::write(&target, "old").unwrap();
+        let selected = std::fs::metadata(&target).unwrap();
+        atomic_export_checked(&target, "new", Some(&selected), || Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let leftovers = std::fs::read_dir(&dir).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(leftovers.len(), 1);
+        assert_eq!(leftovers[0].file_name(), "report.md");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_staging_never_chmods_copied_security_metadata() {
+        // Run on every host: Windows CI must also guard the macOS contract.
+        // Behavioral ACL coverage below only runs on macOS.
+        let source = include_str!("settings.rs");
+        let staging = source.split_once("fn write_export_staged(").unwrap().1
+            .split_once("pub(crate) fn atomic_export_checked(").unwrap().0;
+        assert!(staging.contains("crate::history::edit::preserve_source_permissions(source, &file)?;"));
+        assert!(!staging.contains("set_permissions("),
+            "export staging must leave mode and ACL preservation to the shared helper");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_overwrite_preserves_unix_ownership_and_special_mode_bits() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = write_scratch();
+        let target = dir.join("report.md");
+        for mode in [0o600, 0o640, 0o750, 0o6750] {
+            std::fs::write(&target, "old").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+            let before = std::fs::metadata(&target).unwrap();
+            assert_eq!(before.mode() & 0o7777, mode, "fixture mode");
+            atomic_export_checked(&target, "new export", Some(&before), || Ok(())).unwrap();
+            let after = std::fs::metadata(&target).unwrap();
+            assert_eq!(after.mode() & 0o7777, mode);
+            assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "new export");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -1224,6 +1594,82 @@ mod tests {
         atomic_write(&path, "{}").unwrap();
         assert_eq!(mode_of(&path), 0o600);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn export_overwrite_preserves_everyone_deny_write_acl() {
+        use std::ffi::{CStr, CString};
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn acl_from_text(text: *const libc::c_char) -> *mut libc::c_void;
+            fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
+            fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+            fn acl_to_text(acl: *mut libc::c_void, len: *mut libc::ssize_t) -> *mut libc::c_char;
+            fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+        }
+        fn text_for(file: &std::fs::File) -> String {
+            let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+            assert!(!acl.is_null(), "fixture must have an extended ACL: {}", std::io::Error::last_os_error());
+            let text = unsafe { acl_to_text(acl, std::ptr::null_mut()) };
+            assert!(!text.is_null(), "read ACL text: {}", std::io::Error::last_os_error());
+            let value = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+            unsafe { acl_free(text.cast()); acl_free(acl); }
+            value
+        }
+        let scratch = write_scratch();
+        let target = scratch.join("export.json");
+        std::fs::write(&target, "old").unwrap();
+        let source = std::fs::OpenOptions::new().read(true).write(true).open(&target).unwrap();
+        let spec = CString::new("everyone deny write").unwrap();
+        let acl = unsafe { acl_from_text(spec.as_ptr()) };
+        assert!(!acl.is_null(), "create everyone deny ACL: {}", std::io::Error::last_os_error());
+        assert_eq!(unsafe { acl_set_fd(source.as_raw_fd(), acl) }, 0, "install ACL fixture: {}", std::io::Error::last_os_error());
+        unsafe { acl_free(acl); }
+        let before = text_for(&source);
+        assert!(before.contains("everyone deny") && before.contains("write"), "fixture ACL: {before}");
+        let original = source.metadata().unwrap();
+        atomic_export_checked(&target, "new sensitive export", Some(&original), || Ok(())).unwrap();
+        let saved = std::fs::File::open(&target).unwrap();
+        assert_eq!(text_for(&saved), before, "the entire ACL must survive unchanged");
+        use std::os::unix::fs::MetadataExt;
+        let updated = saved.metadata().unwrap();
+        assert_eq!(updated.mode() & 0o7777, original.mode() & 0o7777);
+        assert_eq!((updated.uid(), updated.gid()), (original.uid(), original.gid()));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new sensitive export");
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn new_export_clears_inherited_acl_before_publishing() {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn acl_from_text(text: *const libc::c_char) -> *mut libc::c_void;
+            fn acl_set_file(path: *const libc::c_char, ty: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
+            fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+            fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+        }
+        let scratch = write_scratch();
+        let dir = scratch.join("inherited");
+        std::fs::create_dir(&dir).unwrap();
+        let spec = CString::new("everyone allow read file_inherit directory_inherit").unwrap();
+        let acl = unsafe { acl_from_text(spec.as_ptr()) };
+        assert!(!acl.is_null(), "create inheritable ACL: {}", std::io::Error::last_os_error());
+        let path = CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        // Darwin defines ACL_TYPE_EXTENDED as 0x00000100.
+        assert_eq!(unsafe { acl_set_file(path.as_ptr(), 0x0000_0100, acl) }, 0, "install inherited ACL fixture: {}", std::io::Error::last_os_error());
+        unsafe { acl_free(acl); }
+        let target = dir.join("new-export.json");
+        atomic_export_checked(&target, "sensitive export", None, || Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "sensitive export");
+        let file = std::fs::File::open(&target).unwrap();
+        let inherited = unsafe { acl_get_fd(file.as_raw_fd()) };
+        assert!(inherited.is_null(), "new export must have no extended ACL: {}", std::io::Error::last_os_error());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(scratch);
     }
 
     /// Dotfile managers (stow, chezmoi) keep configs as symlinks: write

@@ -24,7 +24,7 @@ pub fn parse_session_file(
         return Ok(super::agy::parse_agy_session(path, accepted_internal_frames));
     }
     if engine == "opencode" {
-        return Ok(parse_opencode_session(path, accepted_internal_frames));
+        return parse_opencode_session(path, accepted_internal_frames);
     }
     let reader = open_line_reader(engine, path)?;
     Ok(collect_session(
@@ -32,6 +32,37 @@ pub fn parse_session_file(
         &extractor_for(engine, ImageMode::Collect),
         accepted_internal_frames,
     ))
+}
+
+/// Strict Claude parsing used by Markdown export. The history view keeps its
+/// line-level tolerance, while export must reject an incomplete transcript.
+pub(crate) fn parse_claude_session_for_export(
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    let reader = open_line_reader("claude", path)?;
+    let extract = extractor_for("claude", ImageMode::Collect);
+    let mut rows = Vec::new();
+    for (line, text) in reader.lines().enumerate() {
+        let text = text.map_err(|error| {
+            format!("read Claude transcript {} line {}: {error}", path.display(), line + 1)
+        })?;
+        if text.trim().is_empty() {
+            continue;
+        }
+        let value = serde_json::from_str::<Value>(text.trim()).map_err(|error| {
+            format!("incomplete Claude transcript {} line {}: {error}", path.display(), line + 1)
+        })?;
+        for row in extract(&value) {
+            if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
+                rows.push(row);
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Err(format!("incomplete Claude transcript {}: no messages parsed", path.display()));
+    }
+    Ok(fold_rows(rows))
 }
 
 /// Everything the sidebar needs from a scan: title/preview/timestamps/count.
@@ -59,7 +90,7 @@ pub fn scan_summary_file(
         return Ok(super::agy::scan_agy_summary(path, accepted_internal_frames));
     }
     if engine == "opencode" {
-        return Ok(scan_opencode_summary(path, accepted_internal_frames));
+        return scan_opencode_summary(path, accepted_internal_frames);
     }
     let reader = open_line_reader(engine, path)?;
     let mut acc = ScanAcc::default();
@@ -861,6 +892,16 @@ pub fn internal_frame_hash(frame: &str) -> String {
     format!("{:x}", Sha256::digest(frame.as_bytes()))
 }
 
+/// Prompt identity canonicalizes text line endings only. Never trim or fold
+/// whitespace: a changed user body must not authorize a private frame.
+pub(crate) fn normalize_text_line_endings(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+pub(crate) fn agent_prompt_hash(prompt: &str) -> String {
+    internal_frame_hash(&normalize_text_line_endings(prompt))
+}
+
 /// Largest frame the host will ever record an identity for. A capture may
 /// declare a smaller `maxBytes`; this is the absolute ceiling that keeps a
 /// hostile/buggy caller from filling the table with arbitrary text.
@@ -886,7 +927,12 @@ pub fn recordable_internal_frame_hash(frame: &str) -> Option<String> {
     if payload.contains(&close) {
         return None;
     }
-    serde_json::from_str::<Value>(payload).ok()?;
+    let payload = serde_json::from_str::<Value>(payload).ok()?;
+    if nonce == "agentpromptv1" {
+        let hash = payload.get("ccguiAgentPromptHash")?.as_str()?;
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        return Some(format!("agent:{hash}"));
+    }
     Some(internal_frame_hash(frame))
 }
 
@@ -942,6 +988,51 @@ pub(super) fn strip_recorded_internal_frames(
     }
     out.trim().to_string()
 }
+/// Agent provenance is the exact host-sent prompt, not a generated-looking marker.
+/// Old transcripts without a recorded identity are preserved, including templates.
+pub(crate) fn strip_recorded_agent_prompt(text: &str, accepted: &HashSet<String>) -> String {
+    let normalized = normalize_text_line_endings(text);
+    let normalized = strip_internal_prompt_tail(&normalized);
+    if !accepted.contains(&format!("agent:{}", agent_prompt_hash(normalized))) {
+        return text.to_string();
+    }
+    let Some((body, end)) = normalized.rsplit_once("\n<!-- ccgui:agent-end:") else { return text.to_string() };
+    let Some(end) = end.strip_suffix(" -->") else { return text.to_string() };
+    let Some((id, length)) = end.split_once(':') else { return text.to_string() };
+    if uuid::Uuid::parse_str(id).is_err() { return text.to_string(); }
+    let Ok(length) = length.parse::<usize>() else { return text.to_string() };
+    let prefix = format!("\n\n<!-- ccgui:agent-start:{id} -->\n");
+    let Some(start) = body.rfind(&prefix) else { return text.to_string() };
+    if body[start..].encode_utf16().count() != length { return text.to_string(); }
+    normalized[..start].to_string()
+}
+
+#[cfg(test)]
+mod agent_provenance_tests {
+    use super::*;
+    #[test]
+    fn only_the_exact_recorded_prompt_loses_its_host_tail() {
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate");
+        let prompt = format!("Question\n```ts\n你好{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let record = format!("<CCGUI_INTERNAL_agentpromptv1>{}</CCGUI_INTERNAL_agentpromptv1>", serde_json::json!({"ccguiAgentPromptHash":internal_frame_hash(&prompt)}));
+        let accepted = HashSet::from([recordable_internal_frame_hash(&record).unwrap()]);
+        assert_eq!(strip_recorded_agent_prompt(&prompt, &accepted), "Question\n```ts\n你好");
+        assert_eq!(strip_recorded_agent_prompt(&prompt, &HashSet::new()), prompt);
+        let quoted = format!("Example template:\n{prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&quoted, &accepted), quoted);
+        assert_eq!(strip_recorded_agent_prompt(&prompt.replace("\n", "\r\n"), &accepted), "Question\n```ts\n你好");
+        let long_prompt = format!("{}{prompt}", "\"\\你好".repeat(100_000));
+        let record = format!("<CCGUI_INTERNAL_agentpromptv1>{}</CCGUI_INTERNAL_agentpromptv1>", serde_json::json!({"ccguiAgentPromptHash":internal_frame_hash(&long_prompt)}));
+        assert!(record.len() < 256);
+        let long_accepted = HashSet::from([recordable_internal_frame_hash(&record).unwrap()]);
+        assert!(strip_recorded_agent_prompt(&long_prompt, &long_accepted).ends_with("Question\n```ts\n你好"));
+        assert_eq!(strip_recorded_agent_prompt(&format!("{prompt}\n\n[CCGUI internal request-tail]\nplugin"), &accepted), "Question\n```ts\n你好");
+        let after = format!("{prompt}\nReal question");
+        assert_eq!(strip_recorded_agent_prompt(&after, &accepted), after);
+    }
+}
+
 /// Remove host-only prompt tails and only those internal frames whose exact
 /// identities were accepted by a live capture validator.
 fn normalize_extracted_row(
@@ -968,6 +1059,7 @@ fn normalize_extracted_row(
     if row.role != "user" {
         return Some(row);
     }
+    row.text = strip_recorded_agent_prompt(&row.text, accepted_internal_frames);
     let visible = strip_internal_prompt_tail(&row.text);
     let text = super::clean_user_turn(visible);
     if super::is_injected_user_context(&text) {
@@ -2143,39 +2235,40 @@ const MAX_OPENCODE_PARTS_PER_MESSAGE: usize = 512;
 /// Scan-mode cap on one part file — tool outputs run to MB and the scanner
 /// only keeps title/preview/count.
 const SCAN_OPENCODE_PART_BYTES: u64 = 256 * 1024;
+/// Summary reads allow a larger serialized tool part so its useful metadata
+/// can survive; the potentially huge output is removed before row extraction.
+const SCAN_OPENCODE_PART_READ_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Read one small JSON file; `byte_cap` bounds the read (truncated JSON
-/// fails to parse and is skipped).
-fn read_json_file(path: &Path, byte_cap: Option<u64>) -> Option<Value> {
+/// A missing child directory is OpenCode's representation of zero records.
+/// All other I/O, malformed JSON and budget exhaustion are incomplete reads.
+fn read_json_file(path: &Path, byte_cap: Option<u64>) -> Result<Value, String> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = String::new();
-    match byte_cap {
-        Some(cap) => {
-            file.take(cap).read_to_string(&mut buf).ok()?;
-        }
-        None => {
-            file.read_to_string(&mut buf).ok()?;
-        }
+    let file = std::fs::File::open(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(byte_cap.unwrap_or(u64::MAX).saturating_add(1))
+        .read_to_end(&mut bytes).map_err(|e| format!("Read {}: {e}", path.display()))?;
+    if byte_cap.is_some_and(|cap| bytes.len() as u64 > cap) {
+        return Err(format!("Incomplete OpenCode read: {} exceeds part budget", path.display()));
     }
-    serde_json::from_str(&buf).ok()
+    serde_json::from_slice(&bytes).map_err(|e| format!("Parse {}: {e}", path.display()))
 }
 
-/// Sorted `.json` entries of `dir`, capped.
-fn opencode_list_json(dir: &Path, cap: usize) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                paths.push(path);
-            }
+fn opencode_list_json(dir: &Path, cap: usize) -> Result<Vec<PathBuf>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Read OpenCode directory {}: {e}", dir.display())),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| format!("Read OpenCode entry {}: {e}", dir.display()))?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            paths.push(path);
+            if paths.len() > cap { return Err(format!("Incomplete OpenCode read: {} exceeds record budget", dir.display())); }
         }
     }
-    // msg_/prt_ ids are timestamp-prefixed, so name order is chronological.
     paths.sort();
-    paths.truncate(cap);
-    paths
+    Ok(paths)
 }
 
 /// Epoch-millis field as the string form `LineRow.ts` carries.
@@ -2219,122 +2312,84 @@ fn opencode_rows(
     images: ImageMode,
     part_byte_cap: Option<u64>,
     accepted_internal_frames: &HashSet<String>,
-) -> LineRows {
+) -> Result<LineRows, String> {
     let messages = match super::split_opencode_db_path(session_path) {
-        Some((db, session_id)) => opencode_db_messages(&db, &session_id, part_byte_cap),
-        None => opencode_tree_messages(session_path, part_byte_cap),
+        Some((db, session_id)) => opencode_db_messages(&db, &session_id, part_byte_cap)?,
+        None => opencode_tree_messages(session_path, part_byte_cap)?,
     };
     let mut out = Vec::new();
     for (message, parts) in messages {
-        out.extend(opencode_message_rows(
-            &message,
-            &parts,
-            images,
-            accepted_internal_frames,
-        ));
-    }
-    out
-}
-
-/// One session's `(message, parts)` pairs from the legacy JSON storage tree:
-/// `message/<sessionId>/<messageId>.json` plus `part/<messageId>/<partId>.json`.
-fn opencode_tree_messages(
-    session_meta: &Path,
-    part_byte_cap: Option<u64>,
-) -> Vec<(Value, Vec<Value>)> {
-    let Some(storage) = opencode_storage_root(session_meta) else {
-        return Vec::new();
-    };
-    let Some(session_id) = session_meta.file_stem().and_then(|s| s.to_str()) else {
-        return Vec::new();
-    };
-    let message_dir = storage.join("message").join(session_id);
-    // Sort by time.created (name order only works while ids stay
-    // timestamp-prefixed); stable fallback is the filename.
-    let mut messages: Vec<(i64, PathBuf, Value)> =
-        opencode_list_json(&message_dir, MAX_OPENCODE_MESSAGES)
-            .into_iter()
-            .filter_map(|path| {
-                let value = read_json_file(&path, None)?;
-                let created = value
-                    .get("time")
-                    .and_then(|t| t.get("created"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(i64::MAX);
-                Some((created, path, value))
-            })
-            .collect();
-    messages.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    messages
-        .into_iter()
-        .map(|(_, _, message)| {
-            let message_id = message.get("id").and_then(Value::as_str).unwrap_or("");
-            let part_dir = storage.join("part").join(message_id);
-            let parts = opencode_list_json(&part_dir, MAX_OPENCODE_PARTS_PER_MESSAGE)
-                .into_iter()
-                .filter_map(|path| read_json_file(&path, part_byte_cap))
-                .collect();
-            (message, parts)
-        })
-        .collect()
-}
-
-/// One session's `(message, parts)` pairs from the OpenCode ≥1.18 SQLite
-/// database. `message.data` / `part.data` hold the same JSON shapes the tree
-/// files did; ids and ordering live in columns. `part_byte_cap` skips
-/// oversized parts in scan mode — the tree reader truncates such a file and
-/// fails to parse it, so both paths drop the part.
-fn opencode_db_messages(
-    db: &Path,
-    session_id: &str,
-    part_byte_cap: Option<u64>,
-) -> Vec<(Value, Vec<Value>)> {
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) =
-        conn.prepare("SELECT id, data FROM message WHERE session_id=?1 ORDER BY time_created, id LIMIT ?2")
-    else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map(
-        rusqlite::params![session_id, MAX_OPENCODE_MESSAGES as i64],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-    ) else {
-        return Vec::new();
-    };
-    let mut raw: Vec<(String, Value)> = Vec::new();
-    for row in rows.flatten() {
-        let (message_id, data) = row;
-        if let Ok(value) = serde_json::from_str::<Value>(&data) {
-            raw.push((message_id, value));
+        if !matches!(message.get("role").and_then(Value::as_str), Some("user" | "assistant")) {
+            return Err(format!("Incomplete OpenCode read {}: invalid message role", session_path.display()));
         }
+        if parts.is_empty() || parts.iter().any(|part| !part.get("type").is_some_and(Value::is_string)) {
+            return Err(format!("Incomplete OpenCode read {}: missing or invalid message parts", session_path.display()));
+        }
+        if parts.iter().any(|part| part.get("type").and_then(Value::as_str) == Some("text")
+            && !part.get("text").is_some_and(Value::is_string)) {
+            return Err(format!("Incomplete OpenCode read {}: text part requires a string text payload", session_path.display()));
+        }
+        out.extend(opencode_message_rows(&message, &parts, images, accepted_internal_frames));
     }
-    let Ok(mut part_stmt) =
-        conn.prepare("SELECT data FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2")
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(raw.len());
-    for (message_id, message) in raw {
-        let parts = part_stmt
-            .query_map(
-                rusqlite::params![message_id, MAX_OPENCODE_PARTS_PER_MESSAGE as i64],
-                |r| r.get::<_, String>(0),
-            )
-            .map(|rows| {
-                rows.flatten()
-                    .filter(|data| part_byte_cap.is_none_or(|cap| data.len() as u64 <= cap))
-                    .filter_map(|data| serde_json::from_str::<Value>(&data).ok())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+    Ok(out)
+}
+
+fn opencode_tree_messages(session_meta: &Path, part_byte_cap: Option<u64>) -> Result<Vec<(Value, Vec<Value>)>, String> {
+    let storage = opencode_storage_root(session_meta).ok_or("Invalid OpenCode storage layout")?;
+    let session_id = session_meta.file_stem().and_then(|s| s.to_str()).ok_or("Invalid OpenCode session id")?;
+    read_json_file(session_meta, None)?;
+    let mut messages = Vec::new();
+    for path in opencode_list_json(&storage.join("message").join(session_id), MAX_OPENCODE_MESSAGES)? {
+        let value = read_json_file(&path, None)?;
+        let created = value.get("time").and_then(|t| t.get("created")).and_then(Value::as_i64).unwrap_or(i64::MAX);
+        messages.push((created, path, value));
+    }
+    messages.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = Vec::new();
+    for (_, _, message) in messages {
+        let id = message.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or("OpenCode message missing id")?;
+        let mut parts = Vec::new();
+        for path in opencode_list_json(&storage.join("part").join(id), MAX_OPENCODE_PARTS_PER_MESSAGE)? {
+            parts.push(read_json_file(&path, part_byte_cap)?);
+        }
         out.push((message, parts));
     }
-    out
+    Ok(out)
+}
+
+fn opencode_db_messages(db: &Path, session_id: &str, part_byte_cap: Option<u64>) -> Result<Vec<(Value, Vec<Value>)>, String> {
+    let read = || -> Result<_, String> {
+        let mut conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+        // One snapshot across message/part queries, including a concurrent WAL writer.
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)", [session_id], |r| r.get::<_, bool>(0))
+            .map_err(|e| e.to_string())?;
+        if !exists { return Err("OpenCode session no longer exists".into()); }
+        let mut stmt = tx.prepare("SELECT id, data FROM message WHERE session_id=?1 ORDER BY time_created, id LIMIT ?2").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(rusqlite::params![session_id, (MAX_OPENCODE_MESSAGES + 1) as i64],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+        let mut raw = Vec::new();
+        for row in rows {
+            let (id, data) = row.map_err(|e| e.to_string())?;
+            raw.push((id, serde_json::from_str::<Value>(&data).map_err(|e| format!("message JSON: {e}"))?));
+            if raw.len() > MAX_OPENCODE_MESSAGES { return Err("Incomplete OpenCode read: message budget exceeded".into()); }
+        }
+        let mut parts_stmt = tx.prepare("SELECT data FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2").map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for (id, message) in raw {
+            let rows = parts_stmt.query_map(rusqlite::params![id, (MAX_OPENCODE_PARTS_PER_MESSAGE + 1) as i64], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            let mut parts = Vec::new();
+            for row in rows {
+                let data = row.map_err(|e| e.to_string())?;
+                if part_byte_cap.is_some_and(|cap| data.len() as u64 > cap) { return Err("Incomplete OpenCode read: part byte budget exceeded".into()); }
+                parts.push(serde_json::from_str::<Value>(&data).map_err(|e| format!("part JSON: {e}"))?);
+                if parts.len() > MAX_OPENCODE_PARTS_PER_MESSAGE { return Err("Incomplete OpenCode read: part budget exceeded".into()); }
+            }
+            out.push((message, parts));
+        }
+        Ok(out)
+    };
+    read().map_err(|e| format!("Read OpenCode {} session {session_id}: {e}", db.display()))
 }
 
 /// Project one OpenCode `(message, parts)` pair onto extracted rows. Shared by
@@ -2478,34 +2533,81 @@ fn opencode_message_rows(
 fn parse_opencode_session(
     path: &Path,
     accepted_internal_frames: &HashSet<String>,
-) -> ParsedSession {
-    fold_rows(opencode_rows(
+) -> Result<ParsedSession, String> {
+    Ok(fold_rows(opencode_rows(
         path,
         ImageMode::Collect,
         None,
         accepted_internal_frames,
-    ))
+    )?))
 }
 
 fn scan_opencode_summary(
     path: &Path,
     accepted_internal_frames: &HashSet<String>,
-) -> ScanSummary {
+) -> Result<ScanSummary, String> {
     let mut acc = ScanAcc::default();
-    for row in opencode_rows(
+    let mut rows = opencode_rows(
         path,
         ImageMode::SkipDataUrls,
-        Some(SCAN_OPENCODE_PART_BYTES),
+        Some(SCAN_OPENCODE_PART_READ_BYTES),
         accepted_internal_frames,
-    ) {
+    )?;
+    for row in &mut rows {
+        if row.role == "tool" && row.result.as_ref().is_some_and(|result| result.to_string().len() > SCAN_OPENCODE_PART_BYTES as usize) {
+            row.result = None;
+        }
+    }
+    for row in rows {
         acc.accept(row);
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_errors_and_incomplete_reads_are_not_empty_sessions() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let missing = scratch.path("opencode.db");
+        let address = super::super::opencode_db_session_path(&missing, "empty");
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).is_err());
+        std::fs::write(&missing, "not sqlite").unwrap();
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).is_err());
+        let (dir, db) = opencode_db_fixture();
+        let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        for malformed in [r#"{"type":"text"}"#, r#"{"type":"text","text":123}"#] {
+            conn.execute("UPDATE part SET data=?1 WHERE id='prt_05'", [malformed]).unwrap();
+            assert!(parse_session_file("opencode", &address, &HashSet::new())
+                .err().unwrap().contains("text part requires a string"));
+        }
+        conn.execute("UPDATE part SET data='{broken' WHERE id='prt_05'", []).unwrap();
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).err().unwrap().contains("part JSON"));
+        conn.execute("DELETE FROM part", []).unwrap();
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).err().unwrap().contains("missing or invalid message parts"));
+        conn.execute("DELETE FROM message", []).unwrap();
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).unwrap().messages.is_empty());
+        let absent = super::super::opencode_db_session_path(&db, "absent");
+        assert!(parse_session_file("opencode", &absent, &HashSet::new()).is_err());
+        conn.execute("DROP TABLE part", []).unwrap();
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).is_err());
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+        let (dir, meta) = opencode_fixture();
+        let storage = opencode_storage_root(&meta).unwrap();
+        let part = opencode_list_json(&storage.join("part/msg_1000"), MAX_OPENCODE_PARTS_PER_MESSAGE).unwrap();
+        assert!(!part.is_empty());
+        std::fs::write(&part[0], "{broken").unwrap();
+        assert!(parse_session_file("opencode", &meta, &HashSet::new()).is_err());
+        assert!(opencode_list_json(&storage.join("message/ses_x"), 0).is_err());
+        let huge = scratch.path("huge.json");
+        std::fs::write(&huge, r#"{"text":"oversized"}"#).unwrap();
+        assert!(read_json_file(&huge, Some(4)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn normalization_hides_internal_prompt_contributions_from_user_history() {
@@ -4447,10 +4549,7 @@ mod tests {
         assert_eq!(parsed.messages[0].text, "hello opencode");
         assert_eq!(parsed.messages[2].text, "read");
         assert_eq!(parsed.messages[2].path.as_deref(), Some("src/main.rs"));
-        assert_eq!(
-            parsed.messages[2].result,
-            Some(serde_json::json!("file body"))
-        );
+        assert_eq!(parsed.messages[2].result, Some(serde_json::json!("file body")));
         let answer = &parsed.messages[3];
         assert_eq!(answer.text, "done");
         assert_eq!(answer.model.as_deref(), Some("claude-sonnet-4-5"));
@@ -4468,12 +4567,18 @@ mod tests {
     #[test]
     fn opencode_scan_summary_from_storage_tree() {
         let (dir, meta) = opencode_fixture();
+        let tool_part = opencode_storage_root(&meta).unwrap().join("part/msg_2000/prt_02.json");
+        let mut tool: Value = serde_json::from_slice(&std::fs::read(&tool_part).unwrap()).unwrap();
+        tool["state"]["output"] = Value::String("x".repeat(270_000));
+        std::fs::write(&tool_part, tool.to_string()).unwrap();
         let summary = scan_summary_file("opencode", &meta, &HashSet::new()).unwrap();
         assert_eq!(summary.title, "hello opencode");
         assert_eq!(summary.preview, "done");
         assert_eq!(summary.first_ts, Some(1_700_000_000_000));
         assert_eq!(summary.last_ts, Some(1_700_000_001_000));
         assert_eq!(summary.message_count, 4);
+        let full = parse_session_file("opencode", &meta, &HashSet::new()).unwrap();
+        assert_eq!(full.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 270_000);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4549,7 +4654,9 @@ mod tests {
         let db = dir.join("opencode.db");
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
-            "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            "CREATE TABLE session(id TEXT PRIMARY KEY);
+             INSERT INTO session VALUES('ses_db');
+             CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
                 time_created INTEGER NOT NULL, data TEXT NOT NULL);
              CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
                 time_created INTEGER NOT NULL, data TEXT NOT NULL);",
@@ -4621,16 +4728,16 @@ mod tests {
     fn opencode_db_parse_reads_sqlite_rows() {
         let (dir, db) = opencode_db_fixture();
         let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("UPDATE part SET data=?1 WHERE id='prt_03'", [serde_json::json!({"type":"tool","callID":"c1","tool":"read","state":{"status":"completed","input":{"path":"src/main.rs"},"output":"x".repeat(270_000)}}).to_string()]).unwrap();
+        drop(conn);
         let parsed = parse_session_file("opencode", &address, &HashSet::new()).unwrap();
         let roles: Vec<&str> = parsed.messages.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user", "thinking", "tool", "assistant"]);
         assert_eq!(parsed.messages[0].text, "hello opencode");
         assert_eq!(parsed.messages[2].text, "read");
         assert_eq!(parsed.messages[2].path.as_deref(), Some("src/main.rs"));
-        assert_eq!(
-            parsed.messages[2].result,
-            Some(serde_json::json!("file body"))
-        );
+        assert_eq!(parsed.messages[2].result, Some(serde_json::json!("x".repeat(270_000))));
         let answer = &parsed.messages[3];
         assert_eq!(answer.text, "done");
         assert_eq!(answer.model.as_deref(), Some("claude-sonnet-4-5"));
@@ -4648,6 +4755,7 @@ mod tests {
         assert_eq!(summary.first_ts, Some(1_700_000_000_000));
         assert_eq!(summary.last_ts, Some(1_700_000_001_000));
         assert_eq!(summary.message_count, 4);
+        assert_eq!(parsed.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 270_000);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -773,6 +773,7 @@ mod tests {
                     available: true,
                     enabled: true,
                     supports_images: true,
+                    pasted_text_file_permissions: Vec::new(),
                     supports_computer_use: false,
                     supports_memory: false,
                     supports_effort: true,

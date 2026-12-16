@@ -12,6 +12,7 @@ import { resetMissionStore, useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { useChatStore } from "./store";
+import { exportSessionMarkdown } from "./export-session-markdown";
 import { UNBOUND_DRAFT_KEY } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
 import { sessionFileLocation, useChatSidebar } from "./use-chat-sidebar";
@@ -19,6 +20,7 @@ import { sessionFileLocation, useChatSidebar } from "./use-chat-sidebar";
 import * as platform from "@/lib/platform";
 
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(async () => true) }));
+vi.mock("./export-session-markdown", () => ({ exportSessionMarkdown: vi.fn() }));
 
 vi.mock("@/lib/ipc", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc")>()),
@@ -721,6 +723,11 @@ describe("会话右键：终端续接与文件定位", () => {
     await act(async () => handle.handleThreadAction(`claude/${CLAUDE.sessionId}`, "copyClaudeResume"));
     expect(copyText).toHaveBeenCalledTimes(2);
     expect(useChatStore.getState().actionError).toBeNull();
+  });
+
+  it("exports the requested sidebar session with its original metadata", async () => {
+    await act(async () => handle.handleThreadAction("codex/r-1", "exportMarkdown"));
+    expect(exportSessionMarkdown).toHaveBeenCalledExactlyOnceWith(REMOTE);
   });
 
   it("本地给原文件路径，OpenCode 数据库会话给真实 db 文件，远端给环境内路径", () => {

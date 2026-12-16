@@ -1,4 +1,4 @@
-import type { Message, TodosPayload } from "@/lib/ipc";
+import type { Message, PastedTextAttachments, TodosPayload } from "@/lib/ipc";
 import type { ResponseCheckState } from "../response-check";
 
 /**
@@ -15,6 +15,8 @@ export interface QueuedMessage {
   /** Computer-use send: the flag rides the queue so the drained turn still
    *  mounts the driver instead of silently running text-only. */
   computerUse?: boolean;
+  /** The original clipboard bytes can restore a pruned attachment at send. */
+  pastedTexts?: PastedTextAttachments;
 }
 
 /** One step of queue reorder. Directions are relative to the queue card,

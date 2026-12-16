@@ -1,6 +1,7 @@
 import { ipc, type Message } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
+import { sha256Hex } from "@/lib/sha256";
 import i18n from "@/lib/i18n";
 import {
   dedupeTabs,
@@ -53,7 +54,9 @@ import { movePendingPlanReviews, patchPlanReview, planReviewsIn, updatePendingPl
 import { effectivePermission } from "./permissions";
 import {
   buildBotBlock,
+  frameLegacyAgentBlock,
   hasAgentBlock,
+  stripAppendedAgentBlock,
 } from "../components/agent-block";
 import {
   clearSelectedBot,
@@ -161,6 +164,10 @@ export function createMessagingActions(
   // A replacement turn can reset the session's shared interrupted flag.
   // Keep cancellation attached to the send waiting on hooks or its ACK.
   const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
+  // Only the newest user turn per cached session is retryable. Bound originals
+  // independently of transcript length, and let eviction release them.
+  const pasteRecovery = new WeakMap<Message, NonNullable<SendOptions["pastedTexts"]>>();
+  const MAX_RETRY_PASTE_BYTES = 2 * 1024 * 1024;
 
   /**
    * Send a prompt to a specific tab. Unlike the public `send` action this is
@@ -193,9 +200,11 @@ export function createMessagingActions(
     // Built-in resolve failures are re-flagged after the optimistic-turn
     // patch below (which resets `error` for the new turn).
     let agentResolveError: string | null = null;
+    let hostAppendedBot = options?.hostAppendedBot === true;
     if (selectedBot && !prompt.startsWith("/") && !hasAgentBlock(prompt)) {
       if (selectedBot.block) {
-        prompt += `\n\n${selectedBot.block}`;
+        prompt += frameLegacyAgentBlock(selectedBot.block);
+        hostAppendedBot = true;
       } else if (selectedBot.source === "builtIn") {
         // Built-in picks store no prompt: resolve the current catalog prompt
         // at send time. A since-disabled catalog entry fails the resolve —
@@ -212,6 +221,7 @@ export function createMessagingActions(
           });
           freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
           prompt += `\n\n${block}`;
+          hostAppendedBot = true;
         } catch {
           clearSelectedBot(tab.workspacePath, tab.sessionId);
           agentResolveError = i18n.t("chat.agentUnavailable");
@@ -222,6 +232,7 @@ export function createMessagingActions(
           const block = await buildBotPromptBlock(bot, { memoryToolAvailable });
           freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
           prompt += `\n\n${block}`;
+          hostAppendedBot = true;
         } else {
           // The bot was deleted between picking and sending. Say so instead
           // of silently sending a bare prompt the user did not ask for.
@@ -319,6 +330,7 @@ export function createMessagingActions(
         {
           role: "user",
           text: prompt,
+          ...(hostAppendedBot ? { forkText: stripAppendedAgentBlock(prompt).trimEnd(), hostAppendedBot: true } : {}),
           ts: new Date().toISOString(),
           images: images.length ? [...images] : undefined,
         },
@@ -344,72 +356,89 @@ export function createMessagingActions(
         responseCheck: null,
       },
     );
-    // A pending switch prepares its handoff in beforeSwitch, which must run
-    // before the turn's contributions are collected so the first target turn
-    // carries the handoff (and not the second one).
-    const pendingSwitch = get().pendingRuntimeSwitch;
-    let switchEvent: RuntimeSwitchEvent | null = null;
-    if (
-      pendingSwitch &&
-      pendingSwitch.targetEngine === engine &&
-      pendingSwitch.workspacePath === tab.workspacePath
-    ) {
-      switchEvent = {
-        switchId: hookRunId,
-        sourceEngine: pendingSwitch.sourceEngine,
-        targetEngine: pendingSwitch.targetEngine,
-        sourceSessionId: pendingSwitch.sourceSessionId,
-        targetSessionId: tab.sessionId,
+    let settleLaunch: ((sessionId?: string | null, frames?: string[]) => void) | undefined;
+    const requestedRunId = hookRunId;
+    try {
+      const userRow = get().bySession[key]?.messages.at(-1);
+      for (const row of get().bySession[key].messages) pasteRecovery.delete(row);
+      if (userRow && options?.pastedTexts) {
+        const originals = Object.entries(options.pastedTexts).filter(([mention]) => prompt.includes(mention));
+        const bytes = new TextEncoder().encode(JSON.stringify(originals)).length;
+        if (bytes <= MAX_RETRY_PASTE_BYTES) {
+          pasteRecovery.set(userRow, structuredClone(Object.fromEntries(originals)));
+        }
+      }
+      // A pending switch prepares its handoff in beforeSwitch, which must run
+      // before the turn's contributions are collected so the first target turn
+      // carries the handoff (and not the second one).
+      const pendingSwitch = get().pendingRuntimeSwitch;
+      let switchEvent: RuntimeSwitchEvent | null = null;
+      if (
+        pendingSwitch &&
+        pendingSwitch.targetEngine === engine &&
+        pendingSwitch.workspacePath === tab.workspacePath
+      ) {
+        switchEvent = {
+          switchId: hookRunId,
+          sourceEngine: pendingSwitch.sourceEngine,
+          targetEngine: pendingSwitch.targetEngine,
+          sourceSessionId: pendingSwitch.sourceSessionId,
+          targetSessionId: tab.sessionId,
+          workspace,
+          occurredAt: new Date().toISOString(),
+        };
+        await runBeforeSwitch(switchEvent);
+        if (pendingSend.cancelled) return;
+      }
+      const scope = sessionContributionScope(engine, tab.sessionId, tab.workspacePath);
+      const beforeTurn = await collectBeforeTurnContributions({
+        runId: hookRunId,
+        turnId: hookRunId,
+        engine,
+        sessionId: tab.sessionId,
         workspace,
         occurredAt: new Date().toISOString(),
-      };
-      await runBeforeSwitch(switchEvent);
+      });
       if (pendingSend.cancelled) return;
-    }
-    const scope = sessionContributionScope(engine, tab.sessionId, tab.workspacePath);
-    const beforeTurn = await collectBeforeTurnContributions({
-      runId: hookRunId,
-      turnId: hookRunId,
-      engine,
-      sessionId: tab.sessionId,
-      workspace,
-      occurredAt: new Date().toISOString(),
-    });
-    if (pendingSend.cancelled) return;
-    // Retire old owners and withdraw their native-history instructions once.
-    const prepared = prepareSessionContributions(
-      get().sessionContributions,
-      scope,
-      beforeTurn.promptContributions,
-      tab.sessionId !== null,
-    );
-    if (prepared.next) set({ sessionContributions: prepared.next });
-    const promptContributions = prepared.promptContributions;
-    // Register the run lifecycle BEFORE the send: a fast engine's
-    // session/delta/done events may outrun the send result, and unregistered
-    // events would lose their runtime and afterTurn delivery.
-    const settleLaunch = registerPendingRunLifecycle(hookRunId, {
-      turnId: hookRunId,
-      engine,
-      sessionId: tab.sessionId,
-      workspace,
-      captures: beforeTurn.internalMessageCaptures.filter(isInternalMessageCaptureActive),
-    });
-    // Refresh independently: a slow history read must not delay sending or Stop.
-    void get().refreshSessionUsage(key);
-    // Stop and early events must address the same lifecycle registered above.
-    const requestedRunId = hookRunId;
-    void reapOrphanedRuns(set, routeRun(requestedRunId, key));
-    if (agentResolveError) {
-      patchSession(set, key, { error: agentResolveError });
-    }
-    if (options?.computerUse) {
-      // Arm the global Esc-to-stop for this run: the escape hatch out of a
-      // machine-driving turn. Disarmed when the turn settles (onDone / a
-      // failed spawn), so the system-wide hotkey never outlives the run.
-      void ipc.computerUseSetActive?.(true)?.catch(() => {});
-    }
-    try {
+      // Retire old owners and withdraw their native-history instructions once.
+      const prepared = prepareSessionContributions(
+        get().sessionContributions,
+        scope,
+        beforeTurn.promptContributions,
+        tab.sessionId !== null,
+      );
+      if (prepared.next) set({ sessionContributions: prepared.next });
+      const promptContributions = prepared.promptContributions;
+      // Register the run lifecycle BEFORE the send: a fast engine's
+      // session/delta/done events may outrun the send result, and unregistered
+      // events would lose their runtime and afterTurn delivery.
+      // This matches the backend and AGY reader: normalize line endings only,
+      // preserving leading and trailing user text so changed bodies never match.
+      const agentPromptHash = hostAppendedBot
+        ? sha256Hex(prompt.replace(/\r\n?/g, "\n"))
+        : null;
+      if (pendingSend.cancelled) return;
+      settleLaunch = registerPendingRunLifecycle(hookRunId, {
+        turnId: hookRunId,
+        engine,
+        sessionId: tab.sessionId,
+        workspace,
+        captures: beforeTurn.internalMessageCaptures.filter(isInternalMessageCaptureActive),
+        acceptedFrames: [],
+      });
+      // Refresh independently: a slow history read must not delay sending or Stop.
+      void get().refreshSessionUsage(key);
+      // Stop and early events must address the same lifecycle registered above.
+      void reapOrphanedRuns(set, routeRun(requestedRunId, key));
+      if (agentResolveError) {
+        patchSession(set, key, { error: agentResolveError });
+      }
+      if (options?.computerUse) {
+        // Arm the global Esc-to-stop for this run: the escape hatch out of a
+        // machine-driving turn. Disarmed when the turn settles (onDone / a
+        // failed spawn), so the system-wide hotkey never outlives the run.
+        void ipc.computerUseSetActive?.(true)?.catch(() => {});
+      }
       // Read-only launch observation, after the lifecycle registration so a
       // fast engine's events cannot precede it, and before the send so the
       // hook sees the turn start rather than its result. Same turnId as
@@ -429,6 +458,7 @@ export function createMessagingActions(
         sessionId: tab.sessionId,
         prompt,
         promptContributions,
+        ...(options?.pastedTexts ? { pastedTexts: options.pastedTexts } : {}),
         nativeCompact: options?.nativeCompact === true,
         imagePaths: images.length ? images : null,
         model,
@@ -442,6 +472,22 @@ export function createMessagingActions(
         computerUse: options?.computerUse === true,
         memoryBot: memoryToolAvailable ? pinnedBot.id : null,
       });
+      if (userRow && result.forkText !== undefined) {
+        const recovery = pasteRecovery.get(userRow);
+        const forkText = (hostAppendedBot ? stripAppendedAgentBlock(result.forkText) : result.forkText).trim();
+        set((s) => {
+          // Early session events may already have moved this row to a native key.
+          const owner = Object.keys(s.bySession).find((candidate) => s.bySession[candidate].messages.includes(userRow));
+          if (!owner) return {};
+          const current = s.bySession[owner];
+          const updated = { ...userRow, forkText };
+          if (recovery) {
+            pasteRecovery.delete(userRow);
+            pasteRecovery.set(updated, recovery);
+          }
+          return { bySession: { ...s.bySession, [owner]: { ...current, messages: current.messages.map((row) => row === userRow ? updated : row) } } };
+        });
+      }
       confirmPromptContributions(promptContributions);
       if (switchEvent) {
         set((s) => ({
@@ -453,7 +499,9 @@ export function createMessagingActions(
       // Rekey the pre-registered lifecycle to the real run id (a no-op when an
       // early event already bound it) and adopt the native session id.
       bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
-      settleLaunch(result.sessionId ?? tab.sessionId);
+      settleLaunch(result.sessionId ?? tab.sessionId, hostAppendedBot ? [
+        `<CCGUI_INTERNAL_agentpromptv1>${JSON.stringify({ ccguiAgentPromptHash: result.agentPromptHash ?? agentPromptHash })}</CCGUI_INTERNAL_agentpromptv1>`,
+      ] : []);
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
         runRouting.delete(requestedRunId);
@@ -656,7 +704,7 @@ export function createMessagingActions(
       }
     } catch (error) {
       finishRunLifecycle(hookRunId, "failed", String(error));
-      settleLaunch();
+      settleLaunch?.();
       // An authoritative terminal event already completed this turn. Its
       // late transport error must not fail another turn using the same key.
       if (settledRuns.has(requestedRunId)) return;
@@ -715,6 +763,7 @@ export function createMessagingActions(
     }));
     void sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
+      pastedTexts: head.pastedTexts,
     });
   }
 
@@ -996,6 +1045,12 @@ export function createMessagingActions(
       const messages = s.bySession[key]?.messages ?? [];
       const lastUser = [...messages].reverse().find((m) => m.role === "user");
       if (!lastUser) return;
+      const pastedTexts = pasteRecovery.get(lastUser);
+      const pasteMentions = lastUser.text.match(/@(?:"[^"\r\n]*[\\/]pasted-texts[\\/]paste-[^"\r\n]+\.txt"|[^\s"]*[\\/]pasted-texts[\\/]paste-[^\s"]+\.txt)/g) ?? [];
+      if (pasteMentions.some((mention) => !pastedTexts?.[mention])) {
+        patchSession(set, key, { error: i18n.t("chat.longPasteReattach") });
+        return;
+      }
       const tab =
         s.openTabs.find(
           (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
@@ -1003,6 +1058,8 @@ export function createMessagingActions(
       if (tab)
         await sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
           computerUse: s.bySession[key]?.activeComputerUse === true,
+          hostAppendedBot: lastUser.hostAppendedBot,
+          ...(pastedTexts ? { pastedTexts } : {}),
         });
     },
 
@@ -1029,6 +1086,7 @@ export function createMessagingActions(
                   images,
                   queuedAt: Date.now(),
                   computerUse: options?.computerUse === true,
+                  ...(options?.pastedTexts ? { pastedTexts: options.pastedTexts } : {}),
                 },
               ],
             },

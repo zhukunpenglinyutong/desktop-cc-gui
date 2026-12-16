@@ -102,6 +102,9 @@ export interface QuestionSpec {
 export const AGENT_STATUS_ROLE = "__agent_status__";
 
 export interface Message {
+  /** Live anchor after native paste recovery; reload already returns this text. */
+  forkText?: string;
+  hostAppendedBot?: boolean;
   seq: number;
   /** On a confirmed compaction summary, the command's seq in this transcript. */
   compactCommandSeq?: number;
@@ -205,6 +208,8 @@ export interface Workspace {
   kind?: "worktree";
   /** Parent workspace id; only set when kind="worktree". */
   parentId?: string;
+  /** The selected engine runs off-host and cannot read local attachments. */
+  remote?: boolean;
   /** Opaque per-workspace metadata written by host-capability callers
    *  (e.g. { wsl: { hostId, distro } } from the wsl plugin); absent for
    *  ordinary directories. */
@@ -310,6 +315,8 @@ export interface PrPreview {
   dirConflict: boolean;
 }
 
+export type PastedTextAttachments = Record<string, { inserted: string; original: string }>;
+
 export interface EngineInfo {
   id: string;
   available: boolean;
@@ -317,6 +324,8 @@ export interface EngineInfo {
    * picker and history lists; running sessions are unaffected. */
   enabled: boolean;
   supportsImages: boolean;
+  /** Local modes that can read pasted text in the app data directory. */
+  pastedTextFilePermissions?: string[];
   supportsEffort?: boolean;
   /** Whether the engine can mount the app's computer-use driver (an MCP
    *  server it accepts at launch). The composer's `/ccgui-cua` refuses on
@@ -498,6 +507,9 @@ export interface RunActivitySnapshot {
 export interface SendResult {
   runId: string;
   sessionId: string | null;
+  /** Effective prompt identity after native paste recovery, before engine annotations. */
+  agentPromptHash?: string;
+  forkText?: string;
 }
 
 /** 会话分叉：`fork_session` 的返回。命令返回时分叉会话**已经落盘**（前缀转录本
@@ -1643,6 +1655,7 @@ export const ipc = {
       visibility: "internal";
       persistence: "turn" | "session";
     }>;
+    pastedTexts?: PastedTextAttachments;
     /** ccgui 自己拦下来的 `/compact`（底部按钮或内置 app 命令）：OMP 改走
      *  原生 compact RPC 命令。用户自定义的同名目录命令不会带这个标记，
      *  仍然作为普通提示词发给 CLI。 */
@@ -1756,6 +1769,7 @@ export const ipc = {
    * can flow through the same path-based image pipeline as picked files. */
   savePastedImage: (dataBase64: string, extension: string) =>
     invoke<string>("save_pasted_image", { dataBase64, extension }),
+  savePastedText: (text: string) => invoke<string>("save_pasted_text", { text }),
   /** Copy explicitly user-picked files into the app sandbox and return the
    * new paths (same order). Picked paths live outside the sandbox, so the
    * engines' path-based image pipeline cannot read them in place. */
@@ -1782,6 +1796,16 @@ export const ipc = {
       }),
     ),
   // history
+  beginMarkdownExport: (
+    title: string,
+    filename: string,
+    remote?: { workspacePath: string; engine: string; sessionId: string; remotePath?: string },
+  ) => invoke<string | null>("begin_markdown_export", { title, filename, remote }),
+  loadMarkdownPage: (token: string, beforeSeq?: number | null) =>
+    invoke<SessionPage>("load_markdown_page", { token, beforeSeq }),
+  exportMarkdownFile: (token: string, content: string) =>
+    invoke<void>("export_markdown_file", { token, content }),
+  discardMarkdownExport: (token: string) => invoke<void>("discard_markdown_export", { token }),
   listSessions: () => invoke<SessionMeta[]>("list_sessions"),
   listArchivedSessions: () => invoke<SessionMeta[]>("list_archived_sessions"),
   archiveSession: (session: SessionMeta) =>

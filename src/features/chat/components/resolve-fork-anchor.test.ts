@@ -1,7 +1,10 @@
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { resolveForkAnchors } from "./MessageTimeline";
+import { normalizeForkText, resolveForkAnchors } from "./MessageTimeline";
 import type { Message } from "@/lib/ipc";
+
+import { buildBotBlock } from "./agent-block";
+import { sha256Hex } from "@/lib/sha256";
 
 const msg = (seq: number, role: string, text: string): Message => ({
   seq,
@@ -79,6 +82,41 @@ describe("resolveForkAnchors", () => {
 
   it("returns null for an empty list", () => {
     expect(anchorFor([], msg(1, "assistant", "x"))).toBeNull();
+  });
+});
+
+describe("resolveForkAnchors", () => {
+  it.each(["LF", "CRLF", "bare CR"])("normalizes only line endings for live/reloaded fork anchors (%s)", (kind) => {
+    const ending = kind === "LF" ? String.fromCharCode(10) : kind === "CRLF" ? String.fromCharCode(13, 10) : String.fromCharCode(13);
+    const liveText = "  first" + ending + "second  ";
+    const reloadText = "  first\nsecond  ";
+    const live = [msg(1, "user", liveText), msg(2, "assistant", "answer")];
+    const reload = [msg(1, "user", reloadText), msg(2, "assistant", "answer")];
+    const before = resolveForkAnchors(live).get(live[0])!;
+    const after = resolveForkAnchors(reload).get(reload[0])!;
+    expect(sha256Hex(normalizeForkText(before.text))).toBe(sha256Hex(after.text));
+    expect(before.text).toBe(liveText);
+    expect(after.text).toBe(reloadText);
+    expect(sha256Hex("  first\nsecond!  ")).not.toBe(sha256Hex(after.text));
+  });
+
+  it("keeps the same bot turn identity and duplicate occurrence before and after reload", () => {
+    const block = buildBotBlock({ name: "Bot", body: "private" });
+    const live = [
+      { ...msg(1, "user", "Question" + block), forkText: "Question" },
+      msg(2, "assistant", "First answer"),
+      { ...msg(3, "user", "Question" + block), forkText: "Question" },
+      msg(4, "assistant", "Second answer"),
+    ];
+    const reload = live.map((row) => row.role === "user" ? msg(row.seq, row.role, "Question") : { ...row });
+    for (const index of [0, 1, 2, 3]) {
+      const before = resolveForkAnchors(live).get(live[index])!;
+      const after = resolveForkAnchors(reload).get(reload[index])!;
+      expect(before).toEqual(after);
+      expect(sha256Hex(before.text)).toBe(sha256Hex(after.text));
+    }
+    expect(resolveForkAnchors(live).get(live[1])?.tail).toBe(1);
+    expect(resolveForkAnchors(live).get(live[3])?.tail).toBe(0);
   });
 
   it("matches a backward search and a suffix count for every row, even with repeated text and seq", () => {

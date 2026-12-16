@@ -18,6 +18,7 @@ import { QuestionDock, usePendingQuestion } from "./QuestionDock";
 import { PlanReviewDock, usePendingPlanReview } from "./PlanReviewDock";
 import { ErrorBanner } from "./ErrorBanner";
 import { sessionKey } from "../store";
+import { canAttachPastedText } from "../store/permissions";
 import { centerColumnClass } from "../chat-column";
 import { ComposerSlotExtras } from "@/features/plugins/boundary/composer-slot-extras";
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
@@ -146,6 +147,8 @@ function ActiveRunStatus({ active }: { active: ActiveSession | null }) {
 /** Composer with its slot menus, disabled state, and image-paste wiring. */
 function FooterComposer({
   active,
+  pastedTextDraftKey,
+  allowPastedTextFiles,
   draft,
   onDraftChange,
   onSubmit,
@@ -163,6 +166,8 @@ function FooterComposer({
   onPastePaths,
 }: {
   active: ActiveSession | null;
+  pastedTextDraftKey?: string;
+  allowPastedTextFiles: boolean;
   draft: string;
   onDraftChange: (value: string) => void;
   onSubmit: (value: string) => void;
@@ -211,6 +216,8 @@ function FooterComposer({
       onPasteImages={supportsImages ? onPasteImages : undefined}
       onPastePaths={onPastePaths}
       workspacePath={active?.workspacePath}
+      pastedTextDraftKey={pastedTextDraftKey}
+      allowPastedTextFiles={allowPastedTextFiles}
       engine={active?.engine}
     />
   );
@@ -572,6 +579,10 @@ export function ConversationFooter({
   // A plan revision awaiting the user's decision takes the same slot; the
   // backend serializes native waiting points, so at most one is pending.
   const pendingPlan = usePendingPlanReview();
+  const pastedTextDraftKey = active?.workspacePath && !workspaces.some((w) => w.path === active.workspacePath && w.remote)
+    ? sessionKey(active.engine, active.sessionId, active.workspacePath)
+    : undefined;
+  const allowPastedTextFiles = useChatStore((s) => canAttachPastedText(s.engines, active, s.permission, workspaces));
 
   // The draft prop is the store's per-session value, so watching it covers
   // every change source at once: typing, submit-clear, and session switches
@@ -619,6 +630,8 @@ export function ConversationFooter({
         ) : (
           <FooterComposer
             active={active}
+            pastedTextDraftKey={pastedTextDraftKey}
+            allowPastedTextFiles={allowPastedTextFiles}
             draft={draft}
             onDraftChange={onDraftChange}
             onSubmit={onSubmit}
