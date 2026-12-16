@@ -54,6 +54,11 @@ interface RunRows {
 }
 const runRowsCache = new WeakMap<Message[], RunRows>();
 
+// A refresh appends receipts under new local sequence numbers. Retain the
+// dispatch each receipt followed in the source transcript, including when
+// the live dispatch and engine transcript use different clocks.
+export const statusRowDispatches = new WeakMap<Message, ReadonlyMap<string, Message | null>>();
+
 export function runRowsOf(messages: Message[]): RunRows {
   const cached = runRowsCache.get(messages);
   if (cached) return cached;

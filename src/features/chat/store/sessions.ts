@@ -67,6 +67,7 @@ import {
   isCompleteJobsRoster,
   type AgentTaskStepState,
 } from "../components/agent-task-steps";
+import { statusRowDispatches } from "../components/agent-task-steps/history";
 
 // Match the Windows host paths even when the UI runs in a remote browser.
 function windowsAgyWorkspace(tab: ActiveSession, sessions: SessionMeta[]) {
@@ -512,6 +513,14 @@ function freshStatusRows(
     if (!message) continue;
     const appended = { ...message, seq: seq++, role: AGENT_STATUS_ROLE, text: "" };
     transcriptRows.add(appended);
+    const dispatches = new Map<string, Message | null>();
+    for (const job of jobs) {
+      const dispatchesBeforeReceipt = transcript.slice(0, transcript.indexOf(source)).filter((row) =>
+        row.role === "tool" && dispatchRefsFromArgs(row.args).some((ref) => ref.id === job.id),
+      );
+      dispatches.set(job.id, dispatchesBeforeReceipt.at(-1) ?? null);
+    }
+    statusRowDispatches.set(appended, dispatches);
     statusRowSources.set(appended, {
       seq: statusRowSources.get(source)?.seq ?? source.seq,
       signature,
