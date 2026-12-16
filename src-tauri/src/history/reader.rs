@@ -457,6 +457,7 @@ fn message_footprint(m: &Message) -> usize {
         + m.images.iter().map(|i| i.len()).sum::<usize>()
         + m.ts.as_deref().map(str::len).unwrap_or(0)
         + m.path.as_deref().map(str::len).unwrap_or(0)
+        + m.tool_call_id.as_deref().map(str::len).unwrap_or(0)
         + m.model.as_deref().map(str::len).unwrap_or(0)
         + m.effort.as_deref().map(str::len).unwrap_or(0)
         + m.args.as_ref().map(value_footprint).unwrap_or(0)
@@ -708,6 +709,7 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
         },
         ts: message.ts.clone(),
         path: None,
+        tool_call_id: message.tool_call_id.clone(),
         args: if delegation {
             message.args.clone()
         } else {
@@ -1269,6 +1271,7 @@ pub(super) fn delete_session_blocking(
         "session_models",
         "session_efforts",
         "session_providers",
+        "session_workspaces",
         "session_archives",
     ] {
         tx.execute(
@@ -3679,6 +3682,7 @@ mod tests {
             text: String::new(),
             ts: None,
             path: None,
+            tool_call_id: None,
             args: None,
             result: None,
             todos: None,
@@ -4595,6 +4599,7 @@ mod tests {
             text: "ok".into(),
             ts: None,
             path: None,
+            tool_call_id: None,
             args,
             result,
             todos: None,
@@ -4621,6 +4626,9 @@ mod tests {
         let bare = ParsedSession {
             messages: vec![row(None, None)],
         };
+        let mut identified = row(None, None);
+        identified.tool_call_id = Some("c".repeat(256));
+        assert_eq!(message_footprint(&identified), parsed_footprint(&bare) + 256);
         assert!(
             parsed_footprint(&full) > parsed_footprint(&bare) + 39_000,
             "the payloads, not the row, drive the footprint",

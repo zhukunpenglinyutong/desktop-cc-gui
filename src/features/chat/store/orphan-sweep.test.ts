@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "../store";
-import { reapOrphanedRuns } from "./engine-events";
+import { reapOrphanedRuns, settledRuns } from "./engine-events";
 import { sessionKey } from "./persistence";
-import { EMPTY_SESSION, routeRun, runRouting, touchRun, untrackRun } from "./stream";
+import { bufferStreamPart, drainPending, EMPTY_SESSION, routeRun, runRouting, touchRun, untrackRun } from "./stream";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -55,6 +55,8 @@ describe("orphan sweep", () => {
   });
 
   afterEach(() => {
+    drainPending(SILENT);
+    settledRuns.clear();
     for (const runId of routed.splice(0)) untrackRun(runId);
     vi.useRealTimers();
   });
@@ -72,6 +74,33 @@ describe("orphan sweep", () => {
     // Re-stamped as alive: the very next routing does not ask again.
     await reap(route("run-after", OTHER));
     expect(liveRuns).toHaveBeenCalledTimes(1);
+  });
+
+  it("drains pending text once and settles the last segment of a dead run", async () => {
+    liveRuns.mockResolvedValue([]);
+    useChatStore.setState({
+      bySession: { [SILENT]: { ...EMPTY_SESSION, streaming: true,
+        messages: [{ seq: 1, role: "assistant", text: "部分", live: true, ts: null }] } },
+    });
+    bufferStreamPart(SILENT, "delta", "回复🙂", null);
+    await reap(route("run-next", OTHER));
+    const session = useChatStore.getState().bySession[SILENT];
+    expect(session.streaming).toBe(false);
+    expect(session.messages).toMatchObject([{ text: "部分回复🙂", live: false }]);
+    expect(drainPending(SILENT)).toBeNull();
+    expect(settledRuns.get("run-silent")?.kind).toBe("error");
+  });
+
+  it("does not consume the replacement turn while waiting for the host", async () => {
+    const answer = Promise.withResolvers<string[]>();
+    liveRuns.mockReturnValueOnce(answer.promise);
+    const reaping = reap(route("other-run", OTHER));
+    route("replacement", SILENT);
+    bufferStreamPart(SILENT, "delta", "new turn", null);
+    answer.resolve([]);
+    await reaping;
+    expect(streaming(SILENT)).toBe(true);
+    expect(drainPending(SILENT)?.parts).toEqual([{ kind: "delta", text: "new turn" }]);
   });
 
   it("settles a silent run the host no longer runs", async () => {

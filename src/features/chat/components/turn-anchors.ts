@@ -109,10 +109,19 @@ export function indexTurnAnchors(neighbors: readonly Message[]) {
   const previous = new Map<Message, ForkAnchorTarget>();
   let current: ForkAnchorTarget | null = null;
   let preceding: ForkAnchorTarget | null = null;
+  let previousOutput: Message | undefined;
   for (const row of neighbors) {
     if (row.role === "user") {
       preceding = current;
       current = userAnchors.get(row)!;
+      previousOutput = undefined;
+    } else if (row.role === "assistant" || row.role === "tool" || row.role === "thinking") {
+      // A late observed turn without its prompt must not inherit an older fork point.
+      if (previousOutput && row.observedTurn !== previousOutput.observedTurn) {
+        current = null;
+        preceding = null;
+      }
+      previousOutput = row;
     }
     if (current) fork.set(row, current);
     if (preceding) previous.set(row, preceding);

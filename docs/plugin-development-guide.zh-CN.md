@@ -339,7 +339,11 @@ SDK 0.4.2 起，`RuntimeSwitchEvent` 包含必填 `switchId`，同一次启动�
 
 `TurnHooks.onRuntimeEvent` 接收宿主可确定的 `NormalizedRuntimeEvent`：`file-changed`、`command-started`、`command-finished`、`tool-finished`、`permission-requested`、`assistant-completed`、`turn-cancelled`、`turn-failed`、`runtime-exited`。公共字段包括 `eventId/runId/turnId/engine/sessionId/workspaceId/workspacePath/occurredAt/kind`；只有 adapter 确定知道的命令、退出码、文件变化和状态才会出现，宿主不会从模型正文推断事实。
 
-`file-changed` 自 SDK 0.3.27 起可选携带 `preview`（权限仍为 `runtime.events.read`）：多文件编辑优先取引擎结果里的 `details.perFileResults[]`（逐文件绑定各自的 `path` 与 `diff`，某项缺 `diff` 时不回退到合并原文）；单文件优先取 `details.diff`，否则把编辑类工具参数里的 `patch` / `diff`、`input`（apply_patch / OMP hashline 的 patch 原文）、`content`、`old_string` + `new_string` 或 `edits[]` 整理成展示文本（新内容按 `+` 行、old→new 按 `-`/`+` 行），上限 8 KB，不是可直接应用的 patch；失败结果（`isError` / `is_error`）与非文件 URI 目标（`proc://`、`xd://`、`agent://` 等）不发 `file-changed`，降级为 `tool-finished`；没有逐文件 diff 的多文件调用省略 `preview`。OMP hashline / apply_patch 的路径从 `input` 的 `[path#TAG]`、`*** Add/Update/Delete/Edit File:`、`*** Move to:` 头解析，并兼容结果里的 `details.path` / `details.resolvedPath`；一次调用改多个文件时按工作区相对路径去重后各发一条 `file-changed`（`eventId` 带 `:file:<index>` 后缀）。终端命令间接改的文件依然不会产生 `file-changed`。
+`file-changed` 自 SDK 0.3.27 起可选携带 `preview`，权限为 `runtime.events.read`。同一次调用内，宿主按工作区相对路径去重，多个文件分别发送事件，`eventId` 带 `:file:<index>` 后缀。工作区外的文件保留绝对路径。Windows 工作区的路径分隔符统一为 `/`。同一文件的多次编辑分别通知。OMP hashline / apply_patch 的路径可来自 `input` 的 `[path#TAG]`、`*** Add/Update/Delete/Edit File:`、`*** Move to:` 头，也可来自结果的 `details.path` / `details.resolvedPath`。
+
+- 多文件编辑优先取引擎的 `details.perFileResults[]`。每个文件只用自己的差异，同一路径有多条记录时优先取带差异的记录。缺少逐文件差异时省略 `preview`，避免混入其他文件的内容。
+- 单文件编辑优先取 `details.diff`。普通成功结果还可以从工具参数的 `patch` / `diff`、`input`、`content`、`old_string` 和 `new_string` 或 `edits[]` 生成预览。新增行以 `+` 开头，删除行以 `-` 开头，预览最多保留 8192 个 UTF-16 码元，并在截断时附上提示。请勿将展示文本直接作为补丁应用。
+- 调用明确失败（如 `isError` / `is_error`）时，只为引擎确认已写入的部分发送 `file-changed`，不从请求参数推断写入。没有确认写入的文件时发送 `tool-finished`。非文件 URI（`proc://`、`xd://`、`agent://` 等）和终端命令间接修改的文件不产生 `file-changed`。
 
 `beforeSwitch` / `beforeTurn` 准备期间被用户 Stop 的发送，不再触发 `onTurnStarted` 或启动后端回合。发送已经启动但响应迟到时，取消只清理该次发送的 `runId`；同一会话中后续启动的替代回合不受影响。
 
