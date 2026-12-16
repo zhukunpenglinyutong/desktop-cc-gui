@@ -40,9 +40,9 @@ struct TurnView {
     part_types: HashMap<(String, String), String>,
     /// Usage from the latest finished assistant message (Done snapshot).
     last_usage: Option<Value>,
-    /// Completed assistant messages whose usage snapshot was already emitted.
-    /// OpenCode can replay `message.updated` for the same message.
-    usage_message_ids: std::collections::HashSet<String>,
+    /// Latest emitted usage snapshot per assistant message. OpenCode can replay
+    /// `message.updated`, and may also update token counts for the same message.
+    usage_message_snapshots: HashMap<String, Value>,
     /// `"provider/model"` → effective context window, read once per turn from
     /// the server's merged config. opencode's usage payload carries only token
     /// counts, so the window has to be attached from here or the gauge falls
@@ -949,8 +949,17 @@ async fn handle_server_event(
             // Finished assistant messages carry the authoritative token usage.
             if let Some(tokens) = info.get("tokens").filter(|t| !t.is_null()) {
                 let message_id = info.get("id").and_then(Value::as_str);
-                if message_id.is_none_or(|id| view.usage_message_ids.insert(id.to_string())) {
-                    let usage = attach_context_window(v2_usage(tokens), &info, &view.context_windows);
+                let usage = attach_context_window(v2_usage(tokens), &info, &view.context_windows);
+                let should_emit = message_id.is_none_or(|id| {
+                    if view.usage_message_snapshots.get(id) == Some(&usage) {
+                        false
+                    } else {
+                        view.usage_message_snapshots
+                            .insert(id.to_string(), usage.clone());
+                        true
+                    }
+                });
+                if should_emit {
                     view.last_usage = Some(usage.clone());
                     core.dispatch_event(state, EngineEvent::Usage(usage));
                 }
@@ -1507,6 +1516,34 @@ mod tests {
         assert_eq!(usages.len(), 2);
         assert_eq!(usages[0]["data"]["input_tokens"], 50);
         assert_eq!(usages[1]["data"]["input_tokens"], 63);
+    }
+
+    #[tokio::test]
+    async fn v1_updated_message_usage_replaces_earlier_snapshot() {
+        use crate::event_sink::{Emit, EventSink};
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Value>>);
+        impl Emit for Sink {
+            fn emit_json(&self, _: &str, raw: &str) {
+                self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        let core = TurnCore { sink: EventSink::new(sink.clone()), registry: Arc::default(),
+            engine_id: "opencode".into(), run_id: "test".into(), db: None, followup: None };
+        let server = ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v1"})).unwrap();
+        let (mut state, mut view) = (TurnState::new(Some("ses_1".into())), TurnView::default());
+        for input in [50, 63] {
+            handle_server_event(&core, &mut state, &mut view, &json!({"type":"message.updated","properties":{"info":{"id":"msg_a","role":"assistant","tokens":{"input":input}}}}), &server, "", "once").await;
+        }
+        core.sink.flush();
+        let events = sink.0.lock().unwrap();
+        let usages = events.iter().filter(|event| event["kind"] == "usage").collect::<Vec<_>>();
+        assert_eq!(usages.len(), 2);
+        assert_eq!(usages[0]["data"]["input_tokens"], 50);
+        assert_eq!(usages[1]["data"]["input_tokens"], 63);
+        assert_eq!(view.last_usage.as_ref(), Some(&usages[1]["data"]));
     }
 
     fn asked() -> Value {
