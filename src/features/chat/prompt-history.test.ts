@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { clearPromptHistory, getPromptPasteRecovery, recordPrompt } from "./prompt-history";
+import { clearPromptHistory, deletePrompt, getPromptPasteRecovery, recordPrompt } from "./prompt-history";
 
 describe("prompt history paste recovery", () => {
   beforeEach(() => {
@@ -24,6 +24,23 @@ describe("prompt history paste recovery", () => {
     recordPrompt(prompt, { "[pasted text 1]": { inserted: "[pasted text 1]", original: "pasted contents" } });
 
     clearPromptHistory();
+
+    expect(getPromptPasteRecovery(prompt)).toBeUndefined();
+  });
+
+  it("clears paste recovery when its prompt is evicted past the history cap", () => {
+    const evicted = "prompt 0 [paste]";
+    recordPrompt(evicted, { "[paste]": { inserted: "[paste]", original: "pasted contents" } });
+    for (let index = 1; index <= 200; index += 1) recordPrompt(`prompt ${index}`);
+
+    expect(getPromptPasteRecovery(evicted)).toBeUndefined();
+  });
+
+  it("clears paste recovery when its prompt is deleted", () => {
+    const prompt = "summarize [pasted text 1]";
+    recordPrompt(prompt, { "[pasted text 1]": { inserted: "[pasted text 1]", original: "pasted contents" } });
+
+    deletePrompt(prompt);
 
     expect(getPromptPasteRecovery(prompt)).toBeUndefined();
   });

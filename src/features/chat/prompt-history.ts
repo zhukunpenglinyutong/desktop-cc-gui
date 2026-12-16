@@ -58,7 +58,13 @@ export function recordPrompt(text: string, pastedTexts?: PastedTextAttachments):
     if (Object.keys(retained).length) pasteRecovery.set(entry, structuredClone(retained));
     else pasteRecovery.delete(entry);
   } else pasteRecovery.delete(entry);
-  while (items.length > MAX_ITEMS) items.shift();
+  while (items.length > MAX_ITEMS) {
+    const evicted = items.shift();
+    if (evicted && !items.includes(evicted)) pasteRecovery.delete(evicted);
+  }
+  for (const key of pasteRecovery.keys()) {
+    if (!items.includes(key)) pasteRecovery.delete(key);
+  }
   const counts = getPromptCounts();
   counts[entry] = (counts[entry] ?? 0) + 1;
   writeStored(ITEMS_KEY, JSON.stringify(items));
@@ -76,6 +82,7 @@ export function deletePrompt(text: string): void {
   const index = items.indexOf(text);
   if (index === -1) return;
   items.splice(index, 1);
+  pasteRecovery.delete(text);
   const counts = getPromptCounts();
   delete counts[text];
   writeStored(ITEMS_KEY, JSON.stringify(items));
