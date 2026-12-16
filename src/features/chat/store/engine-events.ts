@@ -1440,6 +1440,9 @@ function onError(
   // Fold unflushed chunks into rows and settle them: the turn stops here,
   // and the scheduled flush must not write them in after the fact.
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
+  const anotherRunIsActive = [...runRouting.entries()].some(
+    ([runId, routedKey]) => runId !== event.runId && routedKey === key,
+  );
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
@@ -1470,13 +1473,13 @@ function onError(
           ...cur,
           messages,
           error: errorMessage,
-          streaming: false,
-          turnStartedAt: null,
+          streaming: anotherRunIsActive,
+          turnStartedAt: anotherRunIsActive ? cur.turnStartedAt : null,
           turnUsage: null,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, anotherRunIsActive),
       retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
@@ -1502,7 +1505,7 @@ function onError(
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked.
-  if (!prev.interrupted) deps.drainQueue(key);
+  if (!prev.interrupted && !anotherRunIsActive) deps.drainQueue(key);
   deps.refreshSubagentStatus?.(key);
 }
 
@@ -2034,6 +2037,9 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   if (askLoops.get(key)?.runId === event.runId) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
+  const anotherRunIsActive = [...runRouting.entries()].some(
+    ([runId, routedKey]) => runId !== event.runId && routedKey === key,
+  );
   const data = event.data as { usage: unknown };
   const doneBilling = parseUsage(data.usage);
   const usageTotals = turnUsageTotals.get(event.runId);
@@ -2169,15 +2175,15 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           ...cur,
           messages,
           error: null,
-          streaming: false,
-          turnStartedAt: null,
+          streaming: anotherRunIsActive,
+          turnStartedAt: anotherRunIsActive ? cur.turnStartedAt : null,
           usage: settledUsage,
           turnUsage: null,
           interrupted: false,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, anotherRunIsActive),
       retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
@@ -2195,7 +2201,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   deps.turnSettled?.(key);
   // An interrupted turn settles here too: keep the queue parked — the user
   // stopped the session, the next message is theirs to send.
-  if (!prev.interrupted) {
+  if (!prev.interrupted && !anotherRunIsActive) {
     const finalMessages = deps.get().bySession[key]?.messages ?? [];
     // A card this turn ended on (question, plan review, trailing grant) may
     // have raised its own notice already; notifyTurnComplete skips the second.
@@ -2224,6 +2230,9 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
  *  forget the terminal fact and re-adopt it as running — the follow-up's
  *  events then flow like any live turn and its own `done` settles it again. */
 function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
+  // The first resume installs live routing. Replayed resume notifications for
+  // that same run must not clear rows or metrics produced since then.
+  if (runRouting.has(event.runId)) return;
   const state = deps.get();
   const evictedKey = settledRuns.get(event.runId)?.evictedKey;
   const key =
