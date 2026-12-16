@@ -396,6 +396,53 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), original);
     }
 
+    #[tokio::test]
+    async fn corrupted_claude_transcript_with_no_messages_preserves_destination_bytes() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let target = scratch.path("corrupt-full.md");
+        let original = b"old export\0bytes\xff";
+        fs::write(&target, original).unwrap();
+        let exports = MarkdownExports::default();
+        let token = exports.authorize(Some(target.clone()), None).unwrap().unwrap();
+        let export = exports.snapshot_export(&token).unwrap();
+        let result = export.snapshot_page(None, async {
+            reader::markdown_snapshot_from_bytes(
+                &scratch.0,
+                "claude",
+                &Default::default(),
+                br#"{\"type\":\"assistant\",\"message\":{"#,
+            )
+        }).await;
+        assert!(result.is_err_and(|error| error.contains("incomplete Claude transcript")));
+        assert_eq!(fs::read(&target).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn partially_corrupted_claude_transcript_preserves_destination_bytes() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let target = scratch.path("corrupt-partial.md");
+        let original = b"previous complete export\0\xfe";
+        fs::write(&target, original).unwrap();
+        let exports = MarkdownExports::default();
+        let token = exports.authorize(Some(target.clone()), None).unwrap().unwrap();
+        let export = exports.snapshot_export(&token).unwrap();
+        let transcript = concat!(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"keep this"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"truncated"}]"#
+        );
+        let result = export.snapshot_page(None, async {
+            reader::markdown_snapshot_from_bytes(
+                &scratch.0,
+                "claude",
+                &Default::default(),
+                transcript.as_bytes(),
+            )
+        }).await;
+        assert!(result.is_err_and(|error| error.contains("incomplete Claude transcript")));
+        assert_eq!(fs::read(&target).unwrap(), original);
+    }
+
     #[test]
     fn an_open_dialog_grant_cannot_authorize_an_export() {
         let app = tauri::test::mock_builder()

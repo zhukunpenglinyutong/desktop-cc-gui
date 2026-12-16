@@ -823,6 +823,12 @@ pub(super) fn local_markdown_snapshot(
 ) -> Result<Arc<CachedSession>, String> {
     let path = session_file_path(db, engine, session_id)?;
     let (frames, signature) = db.accepted_internal_frames(engine, session_id)?;
+    if engine == "claude" {
+        let mut parsed = super::extract::parse_claude_session_for_export(&path, &frames)?;
+        super::images::externalize_messages(&mut parsed.messages);
+        let fold = subagent_fold(&parsed.messages);
+        return Ok(Arc::new(CachedSession { parsed, fold, footprint: 0 }));
+    }
     cached_session(engine, &path, &frames, &signature, true)
 }
 
@@ -978,7 +984,11 @@ pub(super) fn markdown_snapshot_from_bytes(
     drop(file);
     let parsed = written.map_err(|e| format!("写入导出快照失败: {e}"))
         .and_then(|()| {
-            let mut parsed = parse_session_file(engine, &path, accepted_frames)?;
+            let mut parsed = if engine == "claude" {
+                super::extract::parse_claude_session_for_export(&path, accepted_frames)?
+            } else {
+                parse_session_file(engine, &path, accepted_frames)?
+            };
             parsed.messages.retain(|message| matches!(message.role.as_str(), "user" | "assistant"));
             super::images::externalize_messages(&mut parsed.messages);
             Ok(parsed)

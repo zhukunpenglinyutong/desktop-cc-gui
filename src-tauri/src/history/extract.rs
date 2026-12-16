@@ -34,6 +34,37 @@ pub fn parse_session_file(
     ))
 }
 
+/// Strict Claude parsing used by Markdown export. The history view keeps its
+/// line-level tolerance, while export must reject an incomplete transcript.
+pub(crate) fn parse_claude_session_for_export(
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    let reader = open_line_reader("claude", path)?;
+    let extract = extractor_for("claude", ImageMode::Collect);
+    let mut rows = Vec::new();
+    for (line, text) in reader.lines().enumerate() {
+        let text = text.map_err(|error| {
+            format!("read Claude transcript {} line {}: {error}", path.display(), line + 1)
+        })?;
+        if text.trim().is_empty() {
+            continue;
+        }
+        let value = serde_json::from_str::<Value>(text.trim()).map_err(|error| {
+            format!("incomplete Claude transcript {} line {}: {error}", path.display(), line + 1)
+        })?;
+        for row in extract(&value) {
+            if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
+                rows.push(row);
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Err(format!("incomplete Claude transcript {}: no messages parsed", path.display()));
+    }
+    Ok(fold_rows(rows))
+}
+
 /// Everything the sidebar needs from a scan: title/preview/timestamps/count.
 /// 标题和消息摘要在同一次流式读取中提取，不加载完整消息或图片数据。
 pub struct ScanSummary {
