@@ -110,6 +110,7 @@ function containFence(text: string): string {
   let fence = "";
   let indent = 0;
   let quote = "";
+  let listIndent = 0;
   for (const line of text.split("\n")) {
     if (fence) {
       // Fence contents are opaque. A greater-than after list indentation is
@@ -138,10 +139,16 @@ function containFence(text: string): string {
     const quotePrefix = line.slice(0, line.length - quoted[1].length);
     const body = quoted[1];
     const list = /^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)(.*)$/.exec(body);
-    const marker = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(list ? list[2] : body);
+    if (list) listIndent = list[1].length;
+    else if (body.trim() && body.search(/\S/) < listIndent) listIndent = 0;
+    const continuationIndent = !list && listIndent > 0 && body.startsWith(" ".repeat(listIndent))
+      ? listIndent
+      : 0;
+    const markerBody = continuationIndent ? body.slice(continuationIndent) : list ? list[2] : body;
+    const marker = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(markerBody);
     if (!marker || (marker[1][0] === "\x60" && marker[2].includes("\x60"))) continue;
     fence = marker[1];
-    indent = list ? list[1].length : 0;
+    indent = list ? list[1].length : continuationIndent;
     quote = quotePrefix;
   }
   return fence ? text + "\n" + quote + " ".repeat(indent) + fence : text;
