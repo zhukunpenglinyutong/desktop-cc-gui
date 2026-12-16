@@ -403,6 +403,76 @@ fn earlier_delete_conflicts_with_later_delete_in_preview_and_confirmation() {
 }
 
 #[test]
+fn ambiguous_codex_turn_still_invalidates_an_earlier_delete_snapshot() {
+    let ws = Workspace::new();
+    let mut first = ws.turn();
+    first.engine = "codex".into();
+    first.codex_turn_id = Some("delete-first".into());
+    let deletion = |turn: &mut Turn, id: &str, bytes: &str| {
+        let item = json!({"id":id,"status":"completed",
+            "changes":[{"path":"list.txt","kind":{"type":"delete"},"diff":bytes}]});
+        tools::codex_changes(turn, &item, true);
+    };
+    deletion(&mut first, "delete-first", "v1\n");
+    ws.save(&mut first, "first-session", FIRST);
+    let approved = preview(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST)).unwrap();
+    assert_eq!(approved.files, ["list.txt"]);
+
+    fs::write(ws.0.join("list.txt"), "v2\n").unwrap();
+    let mut second = ws.turn();
+    second.engine = "codex".into();
+    second.codex_turn_id = Some("delete-second".into());
+    deletion(&mut second, "delete-second", "v2\n");
+    // Two user entries in this native run make transcript attribution ambiguous.
+    ws.append_transcript(&second.db, "codex", "second-session", &[
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"delete-second"}}),
+        json!({"type":"response_item","timestamp":SECOND,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":PROMPT}]}}),
+        json!({"type":"response_item","timestamp":SECOND,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":PROMPT}]}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"delete-second"}}),
+    ]);
+    fs::remove_file(ws.0.join("list.txt")).unwrap();
+    persistence::save(&second, "second-session", &ws.0).unwrap();
+    let stale = preview(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST)).unwrap();
+    assert!(stale.files.is_empty());
+    assert_eq!(stale.conflicts, ["list.txt"]);
+    let report = restore(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST), &approved.files).unwrap();
+    assert!(report.reverted.is_empty());
+    assert_eq!(report.conflicts, ["list.txt"]);
+    assert!(!ws.0.join("list.txt").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn case_variant_later_delete_conflicts_with_earlier_preview_and_restore() {
+    let ws = Workspace::new();
+    let mut first = ws.turn();
+    first.engine = "codex".into();
+    first.codex_turn_id = Some("delete-first".into());
+    let item = json!({"id":"delete-first","status":"completed",
+        "changes":[{"path":"list.txt","kind":{"type":"delete"},"diff":"v1\n"}]});
+    tools::codex_changes(&mut first, &item, true);
+    ws.save(&mut first, "first-session", FIRST);
+    let approved = preview(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST)).unwrap();
+    assert_eq!(approved.files, ["list.txt"]);
+    fs::write(ws.0.join("list.txt"), "v2\n").unwrap();
+    let mut second = ws.turn();
+    second.engine = "codex".into();
+    second.codex_turn_id = Some("delete-second".into());
+    let item = json!({"id":"delete-second","status":"completed",
+        "changes":[{"path":"LIST.txt","kind":{"type":"delete"},"diff":"v2\n"}]});
+    tools::codex_changes(&mut second, &item, true);
+    ws.save(&mut second, "second-session", SECOND);
+    fs::remove_file(ws.0.join("list.txt")).unwrap();
+    let stale = preview(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST)).unwrap();
+    assert!(stale.files.is_empty());
+    assert_eq!(stale.conflicts, ["list.txt"]);
+    let report = restore(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST), &approved.files).unwrap();
+    assert!(report.reverted.is_empty());
+    assert_eq!(report.conflicts, ["list.txt"]);
+    assert!(!ws.0.join("list.txt").exists());
+}
+
+#[test]
 fn a_result_that_does_not_match_the_expected_write_is_skipped() {
     let ws = Workspace::new();
     let mut turn = ws.turn();
