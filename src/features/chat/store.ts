@@ -131,6 +131,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     if (context) noteSessionEnded(context);
   };
 
+  let invalidateQueueHeadPreparation = (_key: string) => {};
   const {
     activateTab,
     stampActiveTab,
@@ -139,15 +140,16 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     forgetClosedTabs,
     onClosedTabChange,
     ...tabActions
-  } = createTabActions({ set, get, sessionEnded });
+  } = createTabActions({ set, get, sessionEnded, invalidateQueuePreparation: (key) => invalidateQueueHeadPreparation(key) });
   eventTeardowns.push(api.subscribe(onClosedTabChange));
-  const { drainQueue, markUnseenIfBackground, ...messagingActions } =
+  const { drainQueue, markUnseenIfBackground, invalidateQueuePreparation, ...messagingActions } =
     createMessagingActions({
       set,
       get,
       loadHistoryPage,
       subscribe: (listener) => useChatStore.subscribe(listener),
     });
+  invalidateQueueHeadPreparation = invalidateQueuePreparation;
   const sessionActions = createSessionActions({
     set,
     get,

@@ -40,6 +40,7 @@ import type { StoreGet, StoreSet } from "./context";
 export interface TabDeps {
   set: StoreSet;
   get: StoreGet;
+  invalidateQueuePreparation?: (key: string) => void;
   /** 离开一个会话（关标签 / 切走）时的钩子：后台复盘用它补一次收尾
    *  （features/bots/memory-review.ts）。 */
   sessionEnded?: (engine: string, sessionId: string, workspacePath: string) => void;
@@ -530,6 +531,7 @@ export function createTabActions(
 
     closeTab: (engine, sessionId, workspacePath) => {
       if (getConversationModeState().isTabCloseBlocked(sessionKey(engine, sessionId, workspacePath), workspacePath)) return;
+      deps.invalidateQueuePreparation?.(sessionKey(engine, sessionId, workspacePath));
       dispatchSessionClosed(
         sessionLifecycleBase(get, { engine, sessionId, workspacePath }),
       );
