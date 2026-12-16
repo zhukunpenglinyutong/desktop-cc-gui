@@ -91,6 +91,9 @@ interface RunLifecycle {
   acceptedFrames?: string[];
   launchSettled?: boolean;
   deferredAfterTurn?: AfterTurnEvent;
+  independent?: boolean;
+  contributionScope?: string;
+  routeKey?: string;
 }
 
 interface CaptureBuffer {
@@ -958,6 +961,7 @@ function onSession(
   // for its full TTL.
   if (event.engine === "claude") invalidateSlashCommandCatalog();
   const lifecycle = runLifecycles.get(event.runId);
+  const independent = lifecycle?.independent === true;
   if (lifecycle) {
     lifecycle.sessionId = nativeId;
     persistAcceptedFrames(lifecycle);
@@ -980,7 +984,7 @@ function onSession(
   // onto an unrelated tab's workspace. Adopt only a unique candidate;
   // otherwise fall back to the active tab's workspace.
   const tab =
-    owner ?? (pendingCandidates.length === 1 ? pendingCandidates[0] : undefined);
+    independent ? undefined : owner ?? (pendingCandidates.length === 1 ? pendingCandidates[0] : undefined);
   // 插件轮次（ctx.sessions.startRun）不占标签页：工作区要从轮次路由键
   // （`new:<engine>:<workspacePath>`）取。回落成「当前激活工作区」会让新行
   // 先挂在用户正看着的仓库下（点同步才归位），还可能把前台的待发标签页
@@ -998,7 +1002,7 @@ function onSession(
   // emitSessionSelectionChanged matches the retained payload on
   // engine+sessionId — so it needs a fresh activation emit below.
   const activeAdoptsPending =
-    state.active?.engine === event.engine &&
+    !independent && state.active?.engine === event.engine &&
     state.active.sessionId === null &&
     state.active.workspacePath === workspacePath;
   // The event can resolve straight to the native key when it beat the send
@@ -1057,6 +1061,7 @@ function onSession(
       event.engine,
       workspacePath,
       nativeId,
+      lifecycle?.contributionScope,
     );
     return next ? { sessionContributions: next } : {};
   });
@@ -1081,6 +1086,8 @@ function onSession(
         ...cur,
         ...prev,
         messages,
+        continuation: undefined,
+        rewindAttachments: undefined,
         usage: cur?.usage ?? prev.usage,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
         settledRunIds: [
@@ -1097,7 +1104,7 @@ function onSession(
     // must never touch the draft: the user is typing the next message while
     // this event lands. When the keys differ, the pending draft follows the
     // tab, but never over an already-typed native draft.
-    if (fromKey !== newKey && drafts[fromKey] !== undefined) {
+    if (!independent && fromKey !== newKey && drafts[fromKey] !== undefined) {
       if (drafts[newKey] === undefined) drafts[newKey] = drafts[fromKey];
       delete drafts[fromKey];
     }
@@ -1105,11 +1112,11 @@ function onSession(
     // composer reads the native key afterwards, so chips left under `new:`
     // would vanish from the very conversation that sent them. The recorded
     // move also redirects a picture that is still being saved.
-    const attachments = moveComposerState(s, fromKey, newKey);
+    const attachments = independent ? {} : moveComposerState(s, fromKey, newKey);
     const streamingByKey = moveSessionFlag(s.streamingByKey, fromKey, newKey);
     const retryingByKey = moveSessionFlag(s.retryingByKey, fromKey, newKey);
     const activeNext =
-      s.active &&
+      !independent && s.active &&
       s.active.engine === event.engine &&
       s.active.sessionId === null &&
       s.active.workspacePath === workspacePath
@@ -1135,7 +1142,7 @@ function onSession(
     const openTabs = dedupeTabs(
       s.openTabs.map((t) => {
         if (
-          stamped ||
+          independent || stamped ||
           t.engine !== event.engine ||
           t.sessionId !== null ||
           t.workspacePath !== workspacePath
@@ -1177,10 +1184,10 @@ function onSession(
   }
   // The pinned agent followed the draft key; move it onto the native id so
   // the next send in this tab injects it again.
-  migrateSelectedBot(workspacePath, nativeId);
+  if (!independent) migrateSelectedBot(workspacePath, nativeId, event.engine);
   // The auto-compaction threshold/toggle follows the draft too: a value set on
   // a brand-new chat must survive the adoption of the native session id.
-  migrateAutoCompactSettings(
+  if (!independent) migrateAutoCompactSettings(
     sessionKey(event.engine, null, workspacePath),
     newKey,
   );
@@ -2235,7 +2242,7 @@ export function handleEngineEvents(
           deps.set,
           routeRun(
             event.runId,
-            sessionKey(
+            lifecycle.routeKey ?? sessionKey(
               lifecycle.engine,
               lifecycle.sessionId,
               lifecycle.workspace.path,

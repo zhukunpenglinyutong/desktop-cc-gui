@@ -74,7 +74,7 @@ describe("sendPrompt with a built-in agent pinned", () => {
     });
     // Re-seed the in-memory selection too: a previous test's clear()
     // removes the entry from both the store and localStorage.
-    selectSelectedBot(WS, null, BUILT_IN_PICK);
+    selectSelectedBot(WS, null, BUILT_IN_PICK, "claude");
   });
 
   it("resolves the catalog prompt at send time and appends the block", async () => {
@@ -115,7 +115,7 @@ describe("sendPrompt with a built-in agent pinned", () => {
       prompt: string;
     };
     expect(sent.prompt).toBe("hi");
-    expect(getSelectedBot(WS, null)).toBeNull();
+    expect(getSelectedBot(WS, null, "claude")).toBeNull();
     const key = sessionKey("claude", null, WS);
     expect(useChatStore.getState().bySession[key]?.error).toBeTruthy();
 

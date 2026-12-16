@@ -157,6 +157,8 @@ export async function startPluginChatRun(
     }
     // send 走宿主聊天发送路径：会话进侧栏、流式进 bySession、可停。
     await store.send(prompt, [], {
+      allowRewindContext: false,
+      includeSelectedBot: sessionId !== null,
       onStarted: (info) => {
         handle = { ...info, sessionId: info.sessionId ?? sessionId };
         runs.set(info.runId, { pluginId, engine, workspacePath, sessionId: handle.sessionId });

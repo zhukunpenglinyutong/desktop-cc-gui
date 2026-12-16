@@ -440,6 +440,11 @@ fn handle_notification(
         return Handled::Ignore;
     }
     match method {
+        "turn/started" => {
+            if let Some(id) = params.pointer("/turn/id").and_then(Value::as_str) {
+                super::snapshot::identify_codex_turn(&core.run_id, id);
+            }
+        }
         "item/agentMessage/delta" => {
             if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
@@ -725,6 +730,7 @@ fn handle_item(
             }
         }
         "fileChange" => {
+            super::snapshot::codex_changes(&core.run_id, item, completed);
             handle_file_change(core, state, view, item, completed);
         }
         "mcpToolCall" => {
@@ -1523,8 +1529,7 @@ fn settled_command_result(item: &Value) -> Value {
     }
 }
 
-// ==================== plan review (next_turn) ====================
-
+// ==================== plan review (next_turn) =============
 /// The fixed execution instruction carried by an approval: the decision
 /// itself transports no user text, so everything the model needs to start
 /// executing lives in this one constant — any user text on the approve path
@@ -1775,8 +1780,7 @@ fn spawn_app_server(command: &mut Command, workspace: &Path) -> Result<SpawnedCo
     })
 }
 
-// ==================== turn driver ====================
-
+// ==================== turn driver =============
 /// Run one app-server turn and settle it exactly like the sibling drivers: a
 /// question left parked by an interrupted run is resolved first, then the turn
 /// reports either the engine's error or its own Done.
@@ -2307,6 +2311,9 @@ async fn pump_turn_to_end(
 ) -> Result<(), String> {
     // A compact turn's id may still be in flight on the notification stream.
     view.turn_id = started.turn_id.clone();
+    if let Some(id) = view.turn_id.as_deref() {
+        super::snapshot::identify_codex_turn(&core.run_id, id);
+    }
     let mut interrupt = started.clone();
     server
         .pump(
@@ -3158,7 +3165,7 @@ mod tests {
         let peer = r#"
 const assert = require('node:assert/strict');
 const mode = process.argv[1];
-const resumed = mode !== 'new';
+const resumed = mode === 'resume' || mode === 'decision';
 const methods = ['initialize', resumed ? 'thread/resume' : 'thread/start'];
 if (mode === 'decision') methods.push('thread/turns/list');
 methods.push('turn/start');
@@ -3183,7 +3190,17 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     result = {data: [{id: 'plan-turn', items: [{id: 'plan-1', type: 'plan', text: '# Plan'}]}]};
   } else {
     assert.equal(params.threadId, 'thread-123');
-    assert.equal(params.input[0].text, 'Continue the conversation');
+    if (mode === 'rewind') {
+      assert.ok(params.input[0].text.startsWith('Edited message'));
+      assert.ok(params.input[0].text.includes('Recent answer'));
+      assert.ok(Buffer.byteLength(JSON.stringify(params.input[0].text)) < 25 * 1024);
+      assert.equal(params.input.length, 2);
+      assert.equal(params.input[1].type, 'localImage');
+      assert.ok(params.input[1].path.endsWith('current.png'));
+    } else {
+      assert.equal(params.input[0].text, 'Continue the conversation');
+      assert.equal(params.input.length, 1);
+    }
     assert.equal(params.history, undefined);
     if (resumed) {
       // A plain resumed turn restates Default too: an earlier planning turn
@@ -3201,7 +3218,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   });
 });
 "#;
-        for mode in ["new", "resume", "decision"] {
+        for mode in ["new", "resume", "decision", "rewind"] {
             let mut child = Command::new("node")
                 .args(["-e", peer, mode])
                 .stdin(Stdio::piped())
@@ -3211,13 +3228,18 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                 .expect("protocol test requires the project's Node runtime");
             let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
             let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+            let rewind = mode == "rewind";
             let req = SendRequest {
-                session_id: (mode != "new").then(|| "thread-123".into()),
+                session_id: matches!(mode, "resume" | "decision").then(|| "thread-123".into()),
                 workspace: std::env::temp_dir(),
-                prompt: "Continue the conversation".into(),
+                prompt: if rewind {
+                    format!("Edited message\n\n[CCGUI internal request-tail]\nRecent answer {}", "x".repeat(23 * 1024))
+                } else {
+                    "Continue the conversation".into()
+                },
                 prompt_contributions: Vec::new(),
                 native_compact: false,
-                images: Vec::new(),
+                images: if rewind { vec!["current.png".into()] } else { Vec::new() },
                 model: None,
                 effort: None,
                 service_tier: None,
@@ -4212,8 +4234,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         assert_eq!(state.native_session_id.as_deref(), Some("parent"));
     }
 
-    // ==================== plan approval (next_turn) ====================
-
+    // ==================== plan approval (next_turn) =============
     fn plan_view() -> TurnView {
         TurnView {
             plan_mode: true,

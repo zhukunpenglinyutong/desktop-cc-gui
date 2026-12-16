@@ -206,7 +206,7 @@ async fn handshake_and_prompt(
             Some(jsonrpc_result_response(id, json!({ "action": "decline" })))
         }
         AcpLine::AgentRequest { id, method, params } => {
-            Some(answer_agent_request(&workspace, id, method, params))
+            Some(answer_agent_request(&workspace, id, method, params, &core.run_id))
         }
         _ => None,
     };

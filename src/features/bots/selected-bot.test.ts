@@ -114,6 +114,39 @@ describe("selected-bot store", () => {
     expect(store.getSelectedBot("/ws", null)?.block).toBeUndefined();
   });
 
+  it("restores a parked draft with its exact frozen block across persistence", async () => {
+    const store = await freshStore();
+    store.selectSelectedBot("/ws", null, { id: "draft", name: "Draft", avatar: { type: "emoji", value: "📝" } });
+    store.freezeSelectedBotBlock("/ws", null, "frozen draft instructions");
+    const saved = store.getSelectedBot("/ws", null);
+    store.restoreSelectedBot("/ws", null, null);
+    expect(store.getSelectedBot("/ws", null)).toBeNull();
+    store.restoreSelectedBot("/ws", null, saved);
+    expect(store.getSelectedBot("/ws", null)).toEqual(saved);
+    const restored = await freshStore();
+    expect(restored.getSelectedBot("/ws", null)).toEqual(saved);
+  });
+
+  it("versions selection changes independently of prompt freezes and other threads", async () => {
+    const store = await freshStore();
+    const pick = { id: "a", name: "A", avatar: { type: "emoji" as const, value: "🤖" } };
+    store.selectSelectedBot("/ws", "s1", pick);
+    const version = store.getSelectedBotSelectionVersion("/ws", "s1");
+    store.freezeSelectedBotBlock("/ws", "s1", "frozen A");
+    store.refreshSelectedBotBlock("/ws", "s1");
+    store.selectSelectedBot("/ws", "s2", pick);
+    expect(store.getSelectedBotSelectionVersion("/ws", "s1")).toBe(version);
+    store.selectSelectedBot("/ws", "s1", { ...pick, id: "b" });
+    store.selectSelectedBot("/ws", "s1", pick);
+    const reselected = store.getSelectedBotSelectionVersion("/ws", "s1");
+    expect(reselected).toBeGreaterThan(version);
+    store.restoreSelectedBot("/ws", "s1", pick);
+    expect(store.getSelectedBotSelectionVersion("/ws", "s1")).toBeGreaterThan(reselected);
+    const restored = store.getSelectedBotSelectionVersion("/ws", "s1");
+    store.clearSelectedBot("/ws", "s1");
+    expect(store.getSelectedBotSelectionVersion("/ws", "s1")).toBeGreaterThan(restored);
+  });
+
   it("forgets a deleted bot in every thread", async () => {
     const store = await freshStore();
     for (const [root, session] of [

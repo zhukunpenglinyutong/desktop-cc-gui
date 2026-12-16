@@ -1,11 +1,15 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import "@/lib/i18n";
+import i18n from "@/lib/i18n";
+import { ipc } from "@/lib/ipc";
+import { clearSelectedBot, freezeSelectedBotBlock, selectSelectedBot } from "@/features/bots/selected-bot";
+import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { ChatConversation } from "./components/ChatConversation";
 import { useChatStore } from "./store";
 import { NO_ATTACHMENT_MOVES } from "./store/attachments";
 import { sessionKey, type ActiveSession } from "./store/persistence";
+import { promptFits } from "./store/rewind-context";
 import { EMPTY_SESSION } from "./store/stream";
 
 vi.mock("@/lib/ipc", () => ({
@@ -77,21 +81,29 @@ vi.mock("@/features/chat/components/MessageTimeline", () => ({
 const footerState = vi.hoisted(() => ({
   images: [] as string[],
   draft: "",
+  onSubmit: null as null | ((draft: string) => void),
   onPasteImages: null as null | ((files: File[]) => void),
+  onEditQueued: null as null | ((id: string) => void),
 }));
 vi.mock("@/features/chat/components/ConversationFooter", () => ({
   ConversationFooter: ({
     images,
     draft,
+    onSubmit,
     onPasteImages,
+    onEditQueued,
   }: {
     images: string[];
     draft: string;
+    onSubmit: (draft: string) => void;
     onPasteImages: (files: File[]) => void;
+    onEditQueued: (id: string) => void;
   }) => {
     footerState.images = images;
     footerState.draft = draft;
+    footerState.onSubmit = onSubmit;
     footerState.onPasteImages = onPasteImages;
+    footerState.onEditQueued = onEditQueued;
     return <div data-testid="footer" />;
   },
 }));
@@ -141,6 +153,134 @@ describe("composer attachments are scoped to their session", () => {
     expect(footerState.images).toHaveLength(1);
   }
 
+  it("preserves typed text and pictures when a queued edit is blocked", () => {
+    const item = { id: "q", text: "queued text", images: ["queued.png"], queuedAt: 0 };
+    useChatStore.setState((s) => ({
+      bySession: { ...s.bySession, [KEY_A]: { ...EMPTY_SESSION, queue: [item] } },
+      drafts: { [KEY_A]: "already typing" },
+      composerAttachments: { [KEY_A]: { images: ["mine.png"], previews: {}, error: null } },
+    }));
+    render(A);
+    act(() => footerState.onEditQueued?.(item.id));
+    const state = useChatStore.getState();
+    expect(state.drafts[KEY_A]).toBe("already typing");
+    expect(state.composerAttachments[KEY_A].images).toEqual(["mine.png"]);
+    expect(state.bySession[KEY_A].queue).toEqual([item]);
+    expect(state.bySession[KEY_A].error).toBeTruthy();
+
+    act(() => {
+      state.setDraft(KEY_A, "");
+      state.setComposerAttachments(KEY_A, null);
+      footerState.onEditQueued?.(item.id);
+    });
+    expect(footerState.draft).toBe("queued text");
+    expect(footerState.images).toEqual(["queued.png"]);
+    expect(useChatStore.getState().bySession[KEY_A].queue).toEqual([]);
+  });
+
+  it("shows a warning on the conversation that sent reduced images", () => {
+    useChatStore.setState((s) => ({ bySession: {
+      ...s.bySession, [KEY_A]: { ...EMPTY_SESSION, adjustedImages: 2 },
+    } }));
+    render(A);
+    expect(container.querySelector('[role="status"]')?.textContent).toContain("2");
+    render(B);
+    expect(container.querySelector('[role="status"]')?.textContent ?? "").not.toContain("2");
+  });
+
+  it("keeps a draft and its images when the assistant preset makes the send too large", async () => {
+    const draft = "x".repeat(61 * 1024);
+    const botBlock = "y".repeat(4 * 1024);
+    const images = ["draft.png"];
+    expect(promptFits(draft)).toBe(true);
+    expect(promptFits(`${draft}\n\n${botBlock}`)).toBe(false);
+    selectSelectedBot(WS, A.sessionId, {
+      id: "large-preset",
+      name: "Preset",
+      avatar: { type: "emoji", value: "🎨" },
+      source: "builtIn",
+    });
+    freezeSelectedBotBlock(WS, A.sessionId, botBlock);
+    useChatStore.setState({
+      drafts: { [KEY_A]: draft },
+      composerAttachments: { [KEY_A]: { images, previews: {}, error: null } },
+    });
+    render(A);
+    await act(async () => footerState.onSubmit?.(draft));
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().bySession[KEY_A].error).toBe(i18n.t("chat.promptTooLarge"));
+    expect(footerState.draft).toBe(draft);
+    expect(footerState.images).toEqual(images);
+  });
+
+  it("keeps accepted text and images in the failed timeline row and retries that row", async () => {
+    const draft = "正文需要能从失败消息重试";
+    const images = ["/sandbox/failed-send.png"];
+    useChatStore.setState({
+      drafts: { [KEY_A]: draft },
+      composerAttachments: { [KEY_A]: { images, previews: {}, error: null } },
+    });
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("IPC launch rejected"));
+    render(A);
+
+    await act(async () => {
+      footerState.onSubmit?.(draft);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(useChatStore.getState().bySession[KEY_A]?.error).toBe("Error: IPC launch rejected"));
+    });
+
+    const failedState = useChatStore.getState();
+    const failedMessage = failedState.bySession[KEY_A].messages.findLast((row) => row.role === "user");
+    expect(failedState.drafts[KEY_A]).toBe("");
+    expect(failedState.composerAttachments[KEY_A]?.images ?? []).toEqual([]);
+    expect(failedMessage).toMatchObject({ role: "user", text: draft, images });
+
+    await act(async () => {
+      await useChatStore.getState().resendLastUser(KEY_A);
+    });
+
+    expect(ipc.sendMessage).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      prompt: failedMessage!.text,
+      imagePaths: images,
+    }));
+    expect(useChatStore.getState().bySession[KEY_A].messages.filter((row) => row.role === "user")).toHaveLength(2);
+  });
+
+  it("sends a valid visible prompt with a separately budgeted plugin contribution", async () => {
+    const draft = "u".repeat(60 * 1024);
+    const contribution = "p".repeat(10 * 1024);
+    expect(promptFits(draft)).toBe(true);
+    expect(draft.length + contribution.length).toBeGreaterThan(64 * 1024);
+
+    const dispose = registerTurnHooks("test.send-size-contribution", {
+      beforeTurn: () => ({
+        promptContributions: [{
+          id: "test:large-contribution",
+          content: contribution,
+          placement: "request-tail",
+          visibility: "internal",
+          persistence: "turn",
+        }],
+      }),
+    });
+    try {
+      render(A);
+      await act(async () => {
+        footerState.onSubmit?.(draft);
+        await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      });
+
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+        prompt: draft,
+        promptContributions: expect.arrayContaining([
+          expect.objectContaining({ id: "test:large-contribution", content: contribution }),
+        ]),
+      }));
+    } finally {
+      dispose();
+    }
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
@@ -165,6 +305,7 @@ describe("composer attachments are scoped to their session", () => {
 
   afterEach(() => {
     act(() => root.unmount());
+    clearSelectedBot(WS, A.sessionId);
     container.remove();
     useChatStore.setState({
       active: null,
