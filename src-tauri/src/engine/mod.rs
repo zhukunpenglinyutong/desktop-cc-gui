@@ -3559,6 +3559,93 @@ mod retry_lifecycle_tests {
         assert_eq!(events[3]["data"], "background task finished");
     }
 
+    /// 后台 subagent 的输出（带 `parent_tool_use_id`）在主轮次 result 之后
+    /// 到达时，不得被当成主轮次 follow-up 补发 `turn_resumed`，也不得把它
+    /// 的工具行混进主时间线；只有真正的主轮次 follow-up 才重新打开 run
+    /// （issue #1641）。
+    #[tokio::test]
+    async fn claude_background_subagent_stream_does_not_resume_main_turn() {
+        let sub = |line: Value| {
+            let mut line = line;
+            line["parent_tool_use_id"] = serde_json::json!("toolu_bg_agent");
+            line
+        };
+        let events = replay_engine_output(
+            "claude",
+            Box::new(claude::ClaudeEngine::new()),
+            &[
+                serde_json::json!({"type":"system","subtype":"init"}),
+                claude_tasks_changed(&["bg-agent"]),
+                claude_text_delta("main started"),
+                claude_result(),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"message_start","message":{"id":"msg_sub"}}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_start","index":0,"content_block":{
+                        "type":"tool_use","id":"toolu_sub_bash","name":"Bash"
+                    }}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_delta","index":0,"delta":{
+                        "type":"input_json_delta",
+                        "partial_json":"{\"command\":\"echo sub\"}"
+                    }}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_stop","index":0}
+                })),
+                sub(serde_json::json!({
+                    "type":"user",
+                    "message":{"role":"user","content":[{
+                        "type":"tool_result","tool_use_id":"toolu_sub_bash","content":"sub output"
+                    }]}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_delta","index":1,"delta":{
+                        "type":"text_delta","text":"subagent working"
+                    }}
+                })),
+                serde_json::json!({
+                    "type":"system","subtype":"task_notification",
+                    "task_id":"bg-agent","status":"completed"
+                }),
+                claude_tasks_changed(&[]),
+                serde_json::json!({"type":"system","subtype":"init"}),
+                claude_text_delta("background agent finished"),
+                claude_result(),
+            ],
+        )
+        .await;
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["delta", "done", "turn_resumed", "delta", "done"],
+            "{events:?}"
+        );
+        let text: String = events
+            .iter()
+            .filter(|event| event["kind"] == "delta")
+            .filter_map(|event| event["data"].as_str())
+            .collect();
+        assert_eq!(text, "main startedbackground agent finished", "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.to_string().contains("toolu_sub_bash")
+                    || event.to_string().contains("subagent working")),
+            "subagent activity leaked into the main timeline: {events:?}"
+        );
+    }
+
     /// Raw stream captured from the real CLI (`run_in_background` Bash,
     /// `sleep 8`): the first result fires while the task runs, the follow-up
     /// turn arrives after `task_notification` and must reach the user.

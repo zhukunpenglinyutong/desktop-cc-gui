@@ -295,6 +295,18 @@ impl Engine for ClaudeEngine {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        // Subagent (Task/Agent) lines share this stdout with the main turn but
+        // carry `parent_tool_use_id`. They are not main-turn output: parsing
+        // them leaks subagent deltas and tool rows into the main timeline, and
+        // makes a parked background run look like its follow-up started
+        // (`turn_resumed`) the moment the subagent does anything (#1641).
+        if value
+            .get("parent_tool_use_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            return;
+        }
         let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
         match event_type {
             "system" => {
@@ -2439,5 +2451,96 @@ mod tests {
         assert!(!args
             .windows(2)
             .any(|w| w == ["--permission-mode", "acceptEdits"]));
+    }
+
+    /// 子代理（`parent_tool_use_id` 非空）的流事件不属于主轮次：不得产出
+    /// delta / 工具行 / 模型报告，否则后台 subagent 会把已落定的主轮次重新
+    /// 拉回 streaming，并把它的工具输出混进主时间线（issue #1641）。
+    #[test]
+    fn subagent_stream_lines_are_ignored() {
+        let agent = "toolu_subagent_parent";
+        let lines = [
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {"type": "message_start", "message": {"id": "msg_sub"}},
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {
+                        "type": "tool_use", "id": "toolu_sub_bash", "name": "Bash"
+                    }
+                },
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta", "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": "{\"command\":\"echo sub\"}"
+                    }
+                },
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {"type": "content_block_stop", "index": 0},
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta", "index": 1,
+                    "delta": {"type": "text_delta", "text": "subagent answer"}
+                },
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "message": {"role": "assistant", "model": "claude-haiku-sub"},
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "user",
+                "message": {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_sub_bash",
+                    "content": "sub output"
+                }]},
+                "parent_tool_use_id": agent,
+            }),
+        ];
+        let engine = ClaudeEngine::new();
+        for line in lines {
+            let mut out = Vec::new();
+            engine.parse_line(&line.to_string(), &mut out);
+            assert!(
+                out.is_empty(),
+                "subagent line leaked into main turn: {line} -> {out:?}"
+            );
+        }
+
+        // 主轮次（parent_tool_use_id 为 null）仍照常解析。
+        let mut out = Vec::new();
+        engine.parse_line(
+            &serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta", "index": 0,
+                    "delta": {"type": "text_delta", "text": "main"}
+                },
+                "parent_tool_use_id": null,
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(
+            matches!(out.as_slice(), [EngineEvent::Delta(text)] if text == "main"),
+            "{out:?}"
+        );
     }
 }
