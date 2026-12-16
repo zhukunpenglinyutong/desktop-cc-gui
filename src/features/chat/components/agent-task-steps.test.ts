@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
 import {
   deriveAgentTaskSteps,
+  deriveEditedFiles,
   deriveMainFlowSteps,
   deriveSessionRunGraph,
   groupMainPhases,
@@ -18,6 +19,26 @@ function tool(seq: number, text: string, args?: unknown, result?: unknown): Mess
 function claudeTask(seq: number, task: Record<string, unknown>): Message {
   return { seq, role: AGENT_STATUS_ROLE, text: "", ts: new Date(seq * 1000).toISOString(), result: { claudeTask: task } };
 }
+
+describe("merged edit receipts", () => {
+  it("normalizes aliases and accepts result-only edit paths", () => {
+    const rows = [tool(1, "edit", undefined, { details: { perFileResults: [
+      { path: "src/a.ts" }, { path: "/ws/src/a.ts", diff: "+one" },
+    ] } })];
+    expect(deriveEditedFiles(rows, "/ws")).toEqual(["src/a.ts"]);
+  });
+
+  it("omits rejected edits while retaining confirmed partial writes", () => {
+    const rows = [
+      { ...tool(1, "edit", { path: "rejected.ts" }, { isError: true }), path: "rejected.ts" },
+      tool(2, "edit", undefined, { details: { rejected: "some edits rejected", perFileResults: [
+        { path: "/ws/applied.ts", diff: "+one" },
+        { path: "/ws/rejected.ts", rejected: true },
+      ] } }),
+    ];
+    expect(deriveEditedFiles(rows, "/ws")).toEqual(["applied.ts"]);
+  });
+});
 
 describe("native Claude task reports", () => {
   it("never authorizes native control using another task id found in command output", () => {

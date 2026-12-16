@@ -696,12 +696,12 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
         },
         ts: message.ts.clone(),
         path: None,
+        tool_call_id: message.tool_call_id.clone(),
         args: if delegation {
             message.args.clone()
         } else {
             None
         },
-        tool_call_id: message.tool_call_id.clone(),
         // Status snapshots and result presence matter; the full output still
         // lives in the paginated timeline and need not cross IPC twice.
         result: if delegation {
@@ -1262,6 +1262,7 @@ pub(super) fn delete_session_blocking(
         "session_models",
         "session_efforts",
         "session_providers",
+        "session_workspaces",
         "session_archives",
     ] {
         tx.execute(
@@ -3579,8 +3580,8 @@ mod tests {
             text: String::new(),
             ts: None,
             path: None,
-            args: None,
             tool_call_id: None,
+            args: None,
             result: None,
             todos: None,
             usage: None,
@@ -4496,8 +4497,8 @@ mod tests {
             text: "ok".into(),
             ts: None,
             path: None,
-            args,
             tool_call_id: None,
+            args,
             result,
             todos: None,
             usage: Some(json!({ "input_tokens": 10 })),
@@ -4523,6 +4524,9 @@ mod tests {
         let bare = ParsedSession {
             messages: vec![row(None, None)],
         };
+        let mut identified = row(None, None);
+        identified.tool_call_id = Some("c".repeat(256));
+        assert_eq!(message_footprint(&identified), parsed_footprint(&bare) + 256);
         assert!(
             parsed_footprint(&full) > parsed_footprint(&bare) + 39_000,
             "the payloads, not the row, drive the footprint",

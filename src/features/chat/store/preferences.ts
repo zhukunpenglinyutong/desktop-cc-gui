@@ -38,6 +38,7 @@ export function createPreferenceActions(
   | "setThreadLimit"
   | "setSendShortcut"
   | "setThinkingAutoCollapse"
+  | "setAlwaysShowReplyDetails"
   | "setWideLayout"
 > {
   const { set, get, stampActiveTab } = deps;
@@ -145,6 +146,9 @@ export function createPreferenceActions(
     },
     setThinkingAutoCollapse: (autoCollapse) => {
       set({ thinkingAutoCollapse: autoCollapse });
+    },
+    setAlwaysShowReplyDetails: (alwaysShow) => {
+      set({ alwaysShowReplyDetails: alwaysShow });
     },
     setWideLayout: (wide) => {
       set({ wideLayout: wide });

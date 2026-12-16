@@ -12,6 +12,14 @@ pub(crate) fn agy_home() -> PathBuf {
 
 pub struct AgyEngine;
 
+/// A resumed tab's path may itself come from an incorrect history index.
+/// Only a new, local conversation has an independent workspace choice.
+#[cfg(any(windows, test))]
+pub(super) fn creation_workspace(engine: &str, req: &SendRequest, remote: bool) -> Option<String> {
+    (engine == "agy" && !remote && req.session_id.is_none())
+        .then(|| req.workspace.to_string_lossy().into_owned())
+}
+
 /// 提取并规范化上下文窗口字段
 fn attach_context_window(mut usage: Value) -> Value {
     if usage.get("model_context_window").is_some() {
@@ -387,6 +395,19 @@ mod tests {
         let bypass = argv(&req(Some("bypass")));
         assert!(bypass.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(!bypass.contains(&"--mode".to_string()));
+    }
+
+    #[test]
+    fn agy_only_binds_new_local_conversations() {
+        let mut request = req(None);
+        assert_eq!(
+            creation_workspace("agy", &request, false).as_deref(),
+            Some("/tmp/ws")
+        );
+        assert_eq!(creation_workspace("agy", &request, true), None);
+        assert_eq!(creation_workspace("claude", &request, false), None);
+        request.session_id = Some("existing".into());
+        assert_eq!(creation_workspace("agy", &request, false), None);
     }
 
     #[test]

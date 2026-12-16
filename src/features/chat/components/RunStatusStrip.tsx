@@ -298,7 +298,7 @@ export const RunStatusStrip = memo(function RunStatusStrip(props: RunStatusStrip
 });
 
 function SessionRunStatus({
-  sessionKey, engine, className, integrated = false, onStop, awaiting,
+  sessionKey, engine, workspacePath, className, integrated = false, onStop, awaiting,
 }: RunStatusStripProps) {
   const { t } = useTranslation();
   const grantNavigation = useContext(GrantNavigationContext);
@@ -311,9 +311,9 @@ function SessionRunStatus({
     () => deriveSessionRunGraph(messages, subagentHistory, streaming, engine),
     [messages, subagentHistory, streaming, engine],
   );
-  const files = useMemo(() => deriveEditedFiles(turn), [turn]);
+  const files = useMemo(() => deriveEditedFiles(turn, workspacePath), [turn, workspacePath]);
   const todos = useMemo(() => deriveRunTodos(messages, subagentHistory), [messages, subagentHistory]);
-  const buildEditStats = useMemo(createEditLineStatsBuilder, []);
+  const buildEditStats = useMemo(() => createEditLineStatsBuilder(workspacePath), [workspacePath]);
   const lineStats = useMemo(() => {
     const stats = [...buildEditStats(turn).values()];
     return stats.length ? stats.reduce(

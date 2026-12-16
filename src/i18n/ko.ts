@@ -948,6 +948,9 @@ export const ko: Messages = {
     sendShortcutCmdEnterCtrl: "Ctrl+Enter",
     thinkingAutoCollapse: "생각이 끝나면 접기",
     thinkingAutoCollapseDesc: "끄면 생각이 끝난 뒤에도 사고 과정을 펼쳐 둡니다(레이아웃 변동 없음). 제목을 눌러 직접 접을 수 있습니다",
+    alwaysShowReplyDetails: "응답 세부 정보 항상 표시",
+    alwaysShowReplyDetailsDesc:
+      "켜면 완료된 모든 응답 아래에 시간, 소요 시간, 사용량 및 모델을 항상 표시합니다. 끄면 응답에 마우스를 올릴 때만 표시됩니다",
     notificationsEnabled: "시스템 알림 보내기",
     notificationsEnabledDesc: "턴이 끝나거나 사용자 상호작용이 필요할 때 OS 알림을 보냅니다",
     notificationSoundEnabled: "알림 소리",
@@ -1558,6 +1561,7 @@ export const ko: Messages = {
     openFailed: "Git 저장소를 열 수 없습니다: {{message}}",
     retryStatus: "다시 시도",
     diffTooLarge: "차이가 너무 커서 일부만 표시합니다",
+    diffUnavailable: "변경 내용을 표시할 수 없습니다. 변경 목록에서 파일을 다시 클릭하세요.",
     noChanges: "변경 사항 없음",
     uncommittedChanges: "커밋하지 않은 변경 사항",
     newFile: "새 파일",

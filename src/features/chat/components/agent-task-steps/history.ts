@@ -1,5 +1,6 @@
 import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { type Message } from "@/lib/ipc";
+import { editedFileRows } from "../../edit-results";
 import type { AgentTaskStepState, MainFlowStep, SubagentRef } from "./types";
 
 export const argText = (value: unknown) =>
@@ -64,7 +65,7 @@ export function runRowsOf(messages: Message[]): RunRows {
       const entry = { row, index: i };
       index.tools.push(entry);
       index.signals.push(entry);
-      if (row.path && isEditToolLabel(row.text) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(row.path)) {
+      if (isEditToolLabel(row.text)) {
         index.edits.push(row);
       }
     } else if (row.role === AGENT_STATUS_ROLE || row.result != null) {
@@ -75,8 +76,10 @@ export function runRowsOf(messages: Message[]): RunRows {
   return index;
 }
 
-export function editToolRows(messages: Message[]): readonly Message[] {
-  return runRowsOf(messages).edits;
+export function editToolRows(messages: Message[], workspacePath?: string): readonly Message[] {
+  const rows: Message[] = [];
+  for (const message of runRowsOf(messages).edits) rows.push(...editedFileRows(message, workspacePath ?? ""));
+  return rows;
 }
 
 /** Per-message inputs of the fold. A message's args/result never change in
@@ -125,8 +128,8 @@ export function sameSummaryHistory(a: Message[], b: Message[]): boolean {
 }
 
 /** Unique file targets from edit-class tool calls, in first-edit order. */
-export function deriveEditedFiles(messages: Message[]): string[] {
-  return [...new Set(editToolRows(messages).map((message) => message.path!))];
+export function deriveEditedFiles(messages: Message[], workspacePath?: string): string[] {
+  return [...new Set(editToolRows(messages, workspacePath).map((message) => message.path!))];
 }
 
 export function parseTimestampMs(ts: string | null | undefined): number | undefined {

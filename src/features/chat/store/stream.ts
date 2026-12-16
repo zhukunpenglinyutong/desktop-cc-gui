@@ -33,9 +33,13 @@ export interface SessionState {
   historyReloadId?: number;
   /** First-page/pagination read still owned by this particular cached entry. */
   historyReadId?: number;
+  /** Final receipts for calls outside the loaded window while a page is in flight. */
+  historyReceipts?: ReadonlyMap<string, ToolMessageInput>;
   /** Reload history on reopen. Pending controls and unsent input can outlive it. */
   historyEvicted?: boolean;
   streaming: boolean;
+  /** Local identity of an observed turn (no optimistic user row on this client). */
+  observedTurn?: number;
   /** Epoch ms when the current streaming turn began; drives the tail
    * indicator's elapsed timer so it survives the indicator's unmount/remount
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */
@@ -240,7 +244,7 @@ const RUN_ORPHAN_TTL_MS = 30 * 60_000;
 /** Route a run to its session key and stamp its activity. Returns the
  * `[runId, sessionKey]` pairs silent past the TTL: orphan candidates, still
  * routed until the caller confirms with the host (reapOrphanedRuns) and
- * drops them via dropOrphanRun. */
+ * drops them via settleOrphanedRuns. */
 export function routeRun(runId: string, key: string): Array<[string, string]> {
   runRouting.set(runId, key);
   runActivity.set(runId, Date.now());
@@ -271,15 +275,12 @@ function staleRuns(): Array<[string, string]> {
   return stale;
 }
 
-/** Drop a run the host no longer runs, unless it spoke or settled since it
- * was reported stale. Returns the session key it was routed to. */
-export function dropOrphanRun(runId: string): string | undefined {
+/** A run may have spoken, moved or settled while the host was checking it.
+ * Only a still-silent run can be retired by the sweep. */
+export function staleRunKey(runId: string): string | undefined {
   const seenAt = runActivity.get(runId);
   if (seenAt === undefined || Date.now() - seenAt < RUN_ORPHAN_TTL_MS) return undefined;
-  runActivity.delete(runId);
-  const key = runRouting.get(runId);
-  runRouting.delete(runId);
-  return key;
+  return runRouting.get(runId);
 }
 
 /** One ordered stream chunk. Thinking and text deltas interleave within a
@@ -330,6 +331,40 @@ export function historyBeforeTextGrowth(messages: Message[]): Message[] {
   return textGrowthBase.get(messages) ?? messages;
 }
 
+// When an observer sees only text, a trailing compaction and matching prefix
+// can mean either the same completed reply or a stale page from a prior turn.
+// Show it once. Keep the originals on the marker, since a model event can
+// replace live rows. Only a continuation of the same live segment may split it.
+type ReplyOverlap = { saved: Message[]; live: Message[]; distance: number };
+const tentativeReplies = new WeakMap<Message, ReplyOverlap>();
+
+export function rememberReplyOverlap(marker: Message, overlap: ReplyOverlap) {
+  tentativeReplies.set(marker, overlap);
+}
+
+function resumeAfterCompaction(messages: Message[], turn: number): Message[] {
+  // A historical plan may have loaded after the transcript. Live plan
+  // requests settle the segment, which the live check below still enforces.
+  let end = messages.length;
+  while (end && messages[end - 1].planReview) end--;
+  if (!end) return messages;
+  const pair = tentativeReplies.get(messages[end - 1]);
+  if (!pair) return messages;
+  const start = end - pair.distance;
+  if (start < 0 || pair.live.some((row, i) => {
+    const current = messages[start + i];
+    return !current.live || current.observedTurn !== turn || row.observedTurn !== turn ||
+      current.text !== row.text || current.role !== row.role;
+  })) return messages;
+  const out = messages.slice();
+  for (const [i, row] of pair.live.entries()) {
+    const current = messages[start + i];
+    out.push({ ...row, model: current.model, seq: out[out.length - 1].seq + 1 });
+    out[start + i] = current.seq === pair.saved[i].seq ? pair.saved[i] : { ...pair.saved[i], seq: current.seq };
+  }
+  return out;
+}
+
 /** Fold stream parts into the message list in place. omp interleaves the
  *  thinking and text channels within ONE assistant message (GLM emits
  *  reasoning deltas between text deltas), so each channel must grow a
@@ -345,19 +380,21 @@ export function applyStreamParts(
   parts: StreamPart[],
   model: string | null,
   effort: string | null = null,
+  observedTurn?: number,
 ): Message[] {
-  let out = messages;
-  let sameStructure = true;
+  let out = observedTurn != null && parts.some(part => part.text)
+    ? resumeAfterCompaction(messages, observedTurn)
+    : messages;
+  let sameStructure = out === messages;
   for (const part of parts) {
     if (!part.text) continue;
     const role = part.kind === "thinking" ? "thinking" : "assistant";
     // Scan back over live rows (the other channel) to this channel's row;
-    // stop at the first settled conversational row. Background status
-    // can arrive mid-stream without splitting the assistant's reply.
+    // stop at the first settled row — everything before it is history.
     let target = -1;
     for (let i = out.length - 1; i >= 0; i--) {
       if (out[i].role === AGENT_STATUS_ROLE) continue;
-      if (out[i].live) {
+      if (out[i].live && out[i].observedTurn === observedTurn) {
         if (out[i].role === role) {
           target = i;
           break;
@@ -372,19 +409,15 @@ export function applyStreamParts(
       const grown = { ...last, text: last.text + part.text };
       if (role === "assistant") {
         const before = replyFactsOf(last);
-        // A Unicode code point can straddle two chunks. Include the last
-        // UTF-16 code unit when classifying growth at that boundary.
-        const after = before === (NON_BLANK | HAS_CONTENT)
-          ? before
-          : before | textFacts(last.text.slice(-1) + part.text);
+        const after = before === (NON_BLANK | HAS_CONTENT) ? before : before | textFacts(last.text.slice(-1) + part.text);
         if (before !== after) sameStructure = false;
         replyFacts.set(grown, after);
       }
       out[target] = grown;
       continue;
     }
-    sameStructure = false;
     const seq = out.length ? out[out.length - 1].seq + 1 : 1;
+    sameStructure = false;
     if (out === messages) out = messages.slice();
     out.push({
       seq,
@@ -392,11 +425,27 @@ export function applyStreamParts(
       text: part.text,
       ts: new Date().toISOString(),
       live: true,
+      ...(observedTurn != null && { observedTurn }),
       ...(role === "assistant" ? { model, effort } : {}),
     });
   }
   if (sameStructure && out !== messages) textGrowthBase.set(out, historyBeforeTextGrowth(messages));
   return out;
+}
+
+/** Preserve turn ownership whether a frame, tool, card, history read or
+ * terminal event drains the buffered text first. */
+export function applyPendingStream(
+  session: SessionState,
+  pending: PendingStream | null,
+  fallbackModel: string | null = null,
+  fallbackEffort: string | null = null,
+): Message[] {
+  if (!pending) return session.messages;
+  return applyStreamParts(
+    session.messages, pending.parts, pending.model ?? fallbackModel,
+    pending.effort ?? fallbackEffort, session.observedTurn,
+  );
 }
 
 /** Clear the live flag on every row; identity-preserving when nothing is
@@ -469,6 +518,15 @@ export interface ToolMessageInput {
   toolCallId?: string | null;
 }
 
+export function applyHistoryReceipts(rows: Message[], receipts: SessionState["historyReceipts"]): Message[] {
+  if (!receipts?.size) return rows;
+  return rows.map(row => {
+    const receipt = row.role === "tool" && row.toolCallId && receipts.get(row.toolCallId);
+    if (!receipt) return row;
+    return { ...row, result: receipt.result, ...(receipt.todos && { todos: receipt.todos }) };
+  });
+}
+
 export function sameToolValue(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   const pending: Array<[unknown, unknown]> = [[left, right]];
@@ -512,9 +570,8 @@ export function appendToolMessages<T extends BySessionSlice>(
   const pending = drainPending(key);
   set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
-    let messages = pending
-      ? applyStreamParts(prev.messages, pending.parts, pending.model ?? model)
-      : prev.messages;
+    let messages = applyPendingStream(prev, pending, model);
+    let receipts: Map<string, ToolMessageInput> | undefined;
     const writable = () => {
       if (messages === prev.messages) messages = messages.slice();
     };
@@ -555,8 +612,8 @@ export function appendToolMessages<T extends BySessionSlice>(
       if (message.toolCallId && callRows.has(message.toolCallId)) callRows.set(message.toolCallId, index);
       if (message.args == null) emptyTools.get(message.text)?.indices.push(index);
     };
-    // Index in the same pass when patches need lookup tables. Existing-call
-    // patches do not settle live text; a new call settles it at its position.
+    // Index patches without settling live text. A new tool call below ends the
+    // conversational segment; a receipt for an existing call does not.
     for (let i = 0; i < messages.length; i++) {
       const message = messages[i];
       if (hasPatches) indexMessage(message, i);
@@ -570,6 +627,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         }
         const message: Message = {
           role: "tool",
+          ...(prev.observedTurn != null && { observedTurn: prev.observedTurn }),
           text,
           path: path ?? null,
           ts: new Date().toISOString(),
@@ -589,7 +647,15 @@ export function appendToolMessages<T extends BySessionSlice>(
         target = callRows.get(toolCallId) ?? -1;
         // An explicit but unknown id is not permission to patch a same-name
         // call. This can be a late receipt for a row outside loaded history.
-        if (target < 0) continue;
+        if (target < 0) {
+          if (prev.loading && prev.historyReadId != null && !partialResult && result !== undefined) {
+            receipts ??= new Map(prev.historyReceipts);
+            receipts.set(toolCallId, tool);
+            // A normal history read fetches at most 100 rows.
+            if (receipts.size > 100) receipts.delete(receipts.keys().next().value!);
+          }
+          continue;
+        }
       }
       // Command output can only update its original call, even if that row
       // is missing from the loaded history.
@@ -615,10 +681,13 @@ export function appendToolMessages<T extends BySessionSlice>(
         }
       }
       if (target < 0) continue;
-      // Updating an existing call is not a conversational boundary. Output
-      // can arrive between chunks of the same Markdown document.
       for (const index of indicesBySeq.get(messages[target].seq) ?? [target]) {
         const message = messages[index];
+        // Legacy histories with duplicate sequence numbers share argument
+        // patches and plain text that fills an empty row. Never copy a
+        // structured receipt across ids or overwrite another call's result.
+        if (toolCallId && message.toolCallId !== toolCallId && result !== undefined &&
+            (partialResult || typeof result !== "string" || message.result !== undefined)) continue;
         const patchFields = result !== undefined
           ? { result, ...(todos ? { todos } : {}) }
           : {
@@ -631,8 +700,9 @@ export function appendToolMessages<T extends BySessionSlice>(
         messages[index] = { ...message, ...patchFields };
       }
     }
-    if (messages === prev.messages) return s;
-    return { bySession: { ...s.bySession, [key]: { ...prev, messages } } } as Partial<T>;
+    if (messages === prev.messages && !receipts) return s;
+    const next = { ...prev, messages, ...(receipts && { historyReceipts: receipts }) };
+    return { bySession: { ...s.bySession, [key]: next } } as Partial<T>;
   });
 }
 
@@ -657,7 +727,7 @@ export function flushPendingStreams<T extends BySessionSlice>(set: SetFn<T>) {
       const prev = bySession[key] ?? EMPTY_SESSION;
       bySession[key] = {
         ...prev,
-        messages: applyStreamParts(prev.messages, pending.parts, pending.model),
+        messages: applyPendingStream(prev, pending),
       };
     }
     return { bySession } as Partial<T>;

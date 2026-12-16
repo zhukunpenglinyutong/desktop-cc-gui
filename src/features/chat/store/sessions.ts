@@ -28,7 +28,10 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
-import { applyStreamParts, drainPending, EMPTY_SESSION, patchSession, sameToolValue } from "./stream";
+import {
+  applyHistoryReceipts, applyPendingStream, drainPending, EMPTY_SESSION,
+  patchSession, rememberReplyOverlap, sameToolValue,
+} from "./stream";
 import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
 import {
   mergePlanReviewHistory,
@@ -56,6 +59,7 @@ import {
 } from "./session-utils";
 import type { ChatStore } from "./types";
 import type { LoadHistoryPage, StoreGet, StoreSet } from "./context";
+import { isCompactSummaryRow } from "../internal-rows";
 import {
   agentState,
   deriveAgentTaskSteps,
@@ -186,9 +190,12 @@ function appendAfterHistory(history: Message[], rows: Message[]): Message[] {
 }
 
 function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
-  if (saved.role !== incoming.role || saved.text !== incoming.text) return false;
+  if (saved.role !== incoming.role) return false;
+  if (saved.role === "tool" && saved.toolCallId && incoming.toolCallId) {
+    return saved.toolCallId === incoming.toolCallId;
+  }
+  if (saved.text !== incoming.text) return false;
   if (saved.role === "tool") {
-    if (saved.toolCallId && incoming.toolCallId) return saved.toolCallId === incoming.toolCallId;
     return (saved.path ?? null) === (incoming.path ?? null) && sameToolValue(saved.args, incoming.args)
       && (saved.result === undefined || incoming.result === undefined || sameToolValue(saved.result, incoming.result));
   }
@@ -204,22 +211,52 @@ function mergeFirstPage(history: Message[], live: Message[], priorCount: number)
   // controls and plans survive from that window; preserve all new arrivals.
   const tail = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
   const incoming = tail.filter(m => !m.planReview && !m.question && !m.grant);
-  let overlap = Math.min(history.length, incoming.length);
+  if (!incoming.length) return appendAfterHistory(history, tail);
+  // A compaction marker exists only on disk. Compare the surrounding messages
+  // in order, retaining their original positions so we can restore every marker.
+  const positions: number[] = [];
+  for (let i = 0; i < history.length; i++) {
+    if (!isCompactSummaryRow(history[i])) positions.push(i);
+  }
+  let overlap = Math.min(positions.length, incoming.length);
   for (; overlap > 0; overlap--) {
-    const start = history.length - overlap;
+    const start = positions.length - overlap;
     let i = 0;
-    while (i < overlap && matchesTranscriptRow(history[start + i], incoming[i])) i++;
+    while (i < overlap && matchesTranscriptRow(history[positions[start + i]], incoming[i])) i++;
     if (i === overlap) break;
   }
   if (!overlap) return appendAfterHistory(history, tail);
-  let index = history.length - overlap;
-  const merged = tail.map(row => {
-    if (row.planReview || row.question || row.grant || index === history.length) return row;
+  const start = positions[positions.length - overlap];
+  const tentative = isCompactSummaryRow(history[history.length - 1]) &&
+    incoming[0].observedTurn != null && incoming.every(m => m.live);
+  // Never consume just the thinking or text half of an observed live segment.
+  if (tentative && (overlap !== incoming.length || positions.at(-1) !== start + overlap - 1)) {
+    return appendAfterHistory(history, tail);
+  }
+  const merged: Message[] = [];
+  let index = start;
+  for (const row of tail) {
+    if (row.planReview || row.question || row.grant || index === history.length) {
+      merged.push(row);
+      continue;
+    }
     // Keep runtime-only fields (live segments, tool ids) for future patches.
     const saved = history[index++];
-    return { ...saved, ...row, seq: saved.seq };
-  });
-  return appendAfterHistory(history.slice(0, -overlap), merged);
+    merged.push({ ...saved, ...row, seq: saved.seq });
+    while (index < history.length && isCompactSummaryRow(history[index])) {
+      merged.push(history[index++]);
+    }
+  }
+  const result = appendAfterHistory(history.slice(0, start), merged);
+  if (tentative && isCompactSummaryRow(result[result.length - 1])) {
+    // The page may be shared by concurrent readers. Scope the association to this merge.
+    const marker = { ...result[result.length - 1] };
+    result[result.length - 1] = marker;
+    rememberReplyOverlap(marker, {
+      saved: history.slice(start, start + overlap), live: incoming, distance: history.length - start,
+    });
+  }
+  return result;
 }
 
 type StatusRefreshTask = {
@@ -988,6 +1025,7 @@ export function createSessionActions(
           archivedWorkspaces: settings.archivedWorkspaces ?? [],
           sendShortcut: settings.composerSendShortcut ?? "enter",
           thinkingAutoCollapse: settings.thinkingAutoCollapse ?? true,
+          alwaysShowReplyDetails: settings.alwaysShowReplyDetails ?? false,
           wideLayout: settings.chatWideLayout ?? false,
         });
       }
@@ -1259,15 +1297,15 @@ export function createSessionActions(
       try {
         const page = await loadHistoryPage(engine, sessionId, workspacePath, 100);
         if (!ownsRead(key, readId)) return;
-        markTranscriptRows(page.messages);
-        markTranscriptRows(page.subagentHistory);
         const current = get().bySession[key];
+        const history = applyHistoryReceipts(page.messages, current.historyReceipts);
+        markTranscriptRows(history);
+        markTranscriptRows(page.subagentHistory);
         const pending = drainPending(key);
-        const liveMessages = pending
-          ? applyStreamParts(current.messages, pending.parts, pending.model, pending.effort)
-          : current.messages;
+        const liveMessages = applyPendingStream(current, pending);
         patchSession(set, key, {
-          messages: mergeFirstPage(page.messages, liveMessages, existing?.messages.length ?? 0),
+          messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
+          historyReceipts: undefined,
           historyEvicted: false,
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
@@ -1302,7 +1340,7 @@ export function createSessionActions(
         });
       } catch (error) {
         if (ownsRead(key, readId)) {
-          patchSession(set, key, { loading: false, error: get().bySession[key].error ?? String(error) });
+          patchSession(set, key, { loading: false, historyReceipts: undefined, error: get().bySession[key].error ?? String(error) });
         }
       }
     },
@@ -1497,19 +1535,19 @@ export function createSessionActions(
           state.nextBefore,
         );
         if (!ownsRead(targetKey, readId)) return;
-        markTranscriptRows(page.messages);
+        const current = get().bySession[targetKey];
+        const history = applyHistoryReceipts(page.messages, current.historyReceipts);
+        markTranscriptRows(history);
         markTranscriptRows(page.subagentHistory);
         patchSession(set, targetKey, {
-          messages: [
-            ...page.messages,
-            ...(get().bySession[targetKey] ?? EMPTY_SESSION).messages,
-          ],
+          messages: [...history, ...current.messages],
+          historyReceipts: undefined,
           nextBefore: page.nextBefore,
           subagentHistory: page.subagentHistory,
           loading: false,
         });
       } catch {
-        if (ownsRead(targetKey, readId)) patchSession(set, targetKey, { loading: false });
+        if (ownsRead(targetKey, readId)) patchSession(set, targetKey, { loading: false, historyReceipts: undefined });
       }
     },
 
