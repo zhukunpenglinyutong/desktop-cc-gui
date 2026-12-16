@@ -308,6 +308,27 @@ describe("subagent counting", () => {
     expect(deriveAgentTaskSteps(reloaded, false, "omp").map((s) => s.state)).toEqual([expected, "active"]);
   });
 
+  it("matches unbound OMP receipts to a same-name retry by transcript dispatch order", () => {
+    const dispatch = (seq: number, task: string, ts: string): Message => ({
+      ...tool(seq, "task", { tasks: [{ name: "Worker", task }] }), ts,
+    });
+    const receipt = (seq: number, state: string, ts: string): Message => ({
+      seq, role: AGENT_STATUS_ROLE, text: "", ts,
+      result: { details: { jobs: [{ id: "Worker", status: state }] } },
+    });
+    const first = dispatch(1, "first attempt", "2026-12-16T00:00:00Z");
+    const failed = receipt(2, "failed", "2026-12-16T00:09:00Z");
+    const retry = dispatch(4, "retry", "2026-12-16T00:10:00Z");
+    const completed = receipt(5, "completed", "2026-12-16T00:10:30Z");
+    const steps = (rows: Message[]) => deriveAgentTaskSteps(rows, false, "omp").map(({ state }) => state);
+
+    expect(steps([first, failed, retry, completed])).toEqual(["failed", "complete"]);
+    // Even if a delayed, unowned receipt is serialized between the prior
+    // failure and retry dispatch, it cannot overwrite the retry's state.
+    expect(steps([first, failed, receipt(3, "completed", "2026-12-16T00:09:30Z"), retry]))
+      .toEqual(["complete", "active"]);
+  });
+
   it("keeps fresh hidden OMP status visible for a retry with a distinct runtime id", () => {
     const first = tool(1, "task", { tasks: [{ name: "Worker" }] }, {
       details: { progress: [{ index: 0, id: "Worker", status: "failed" }] },

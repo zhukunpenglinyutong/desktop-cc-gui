@@ -1,6 +1,6 @@
 import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { type Message } from "@/lib/ipc";
-import { argText, factsOf, parseTimestampMs, runRowsOf, topLevelResultText } from "./history";
+import { argText, factsOf, parseTimestampMs, runRowsOf, statusRowDispatches, topLevelResultText } from "./history";
 import {
   dispatchIdsFromProgress,
   dispatchRefsByIndex,
@@ -71,6 +71,7 @@ export function deriveAgentTaskSteps(
   const runtimeDispatches = new Map<string, SubagentRef>();
   const refsByMessage = new Map<Message, SubagentRef[]>();
   const dispatchesByMessage = new Map<Message, (SubagentRef | undefined)[]>();
+  const dispatchMessages = new Map<SubagentRef, Message>();
   const dispatchesByCall = new Map<string, (SubagentRef | undefined)[] | null>();
   // History rows carry no `toolCallId`; a hidden dispatch result re-read from
   // the transcript binds by its own `tasks[]` arguments instead. Distinct
@@ -92,6 +93,7 @@ export function deriveAgentTaskSteps(
     dispatchesByMessage.set(message, refs);
     for (const ref of refs) {
       if (!ref) continue;
+      dispatchMessages.set(ref, message);
       if (dispatchNames.has(ref.id)) repeatedNames.add(ref.id);
       dispatchNames.add(ref.id);
     }
@@ -116,9 +118,9 @@ export function deriveAgentTaskSteps(
   const priorTerminalTime = new Map<string, number>();
   const redispatchTime = new Map<string, number>();
   // Hidden OMP status rows contain a job name and receipt time, but no dispatch
-  // identity. Once a terminal generation is retried under the same runtime id,
-  // such a row cannot safely be assigned to either generation. The new run's
-  // own tool result (or a hidden copy bound to that dispatch) still updates it.
+  // identity. A same-name retry needs either a dispatch binding from the
+  // source transcript or a timestamp at/after the retry, never a receipt in
+  // the gap between the old terminal report and the new dispatch.
   const ambiguousStatusIds = new Set<string>();
   const archived = new Map<SubagentRef, {
     state: AgentTaskStepState; result?: string; activity?: AgentTaskStep["activity"]; model?: string;
@@ -140,6 +142,7 @@ export function deriveAgentTaskSteps(
           if (time !== undefined) priorTerminalTime.set(id, time);
           const dispatchTime = parseTimestampMs(message.ts);
           if (dispatchTime !== undefined) redispatchTime.set(id, dispatchTime);
+          else redispatchTime.delete(id);
           archived.set(previous, { state: terminal, result: results.get(previousId), activity: reportedSteps.get(previousId), model: reportedModels.get(previousId) });
           states.delete(previousId);
           observed.delete(previousId);
@@ -170,7 +173,16 @@ export function deriveAgentTaskSteps(
       const boundToCurrentRun = boundRefs?.some((ref) =>
         ref && !archived.has(ref) && (runtimeIds.get(ref) ?? ref.id) === id,
       );
+      if (boundToCurrentRun) return true;
       if (ambiguousStatusIds.has(id) && !boundToCurrentRun) {
+        const sourceDispatches = statusRowDispatches.get(message);
+        if (sourceDispatches) {
+          const owner = owners.get(id);
+          const sourceDispatch = sourceDispatches.get(id);
+          const currentDispatch = owner && dispatchMessages.get(owner);
+          return !!sourceDispatch && !!currentDispatch &&
+            JSON.stringify(sourceDispatch.args ?? null) === JSON.stringify(currentDispatch.args ?? null);
+        }
         const previousTerminal = priorTerminalTime.get(id);
         const currentDispatch = redispatchTime.get(id);
         if (
@@ -178,7 +190,7 @@ export function deriveAgentTaskSteps(
           previousTerminal === undefined ||
           currentDispatch === undefined ||
           reportTime <= previousTerminal ||
-          reportTime >= currentDispatch
+          reportTime < currentDispatch
         ) return false;
       }
       return !(reportTime !== undefined && priorTerminalTime.has(id) && reportTime <= priorTerminalTime.get(id)!);
