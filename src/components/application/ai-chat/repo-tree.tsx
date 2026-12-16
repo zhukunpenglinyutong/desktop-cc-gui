@@ -719,8 +719,8 @@ function prefersReducedMotion(): boolean {
 }
 
 /** Height disclosure shared by the sidebar's expandable regions (repo thread
- *  lists, the WORKTREES group, workspace groups): the grid track goes
- *  1fr ⇄ 0fr so the region's real box grows and shrinks and the rows below
+ *  lists, the WORKTREES group, workspace groups): measured height transitions
+ *  grow and shrink the region's real box so the rows below
  *  are pushed smoothly. Content stays mounted until the close animation ends
  *  (instant unmount pops; unmount + opacity fade leaves a compositor ghost),
  *  then drops out of the DOM and the a11y tree. Reduced motion cuts straight
@@ -744,13 +744,25 @@ export function SidebarDisclosure({
   const [mounted, setMounted] = useState(expanded);
   const [contentHeight, setContentHeight] = useState<number | null>(expanded ? null : 0);
   const [transitionMs, setTransitionMs] = useState(240);
+  const [heightTransitioning, setHeightTransitioning] = useState(false);
+  const [lazyMounting, setLazyMounting] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
   const expandedRef = useRef(expanded);
+  const previousExpanded = useRef(expanded);
   const unmountTimer = useRef<number | null>(null);
+  const lazyMountFrame = useRef<number | null>(null);
   const transitionStart = useRef<{ height: number; at: number; expanded: boolean } | null>(null);
   const reducedMotion = prefersReducedMotion();
 
   useLayoutEffect(() => {
+    if (lazyMountFrame.current !== null) {
+      window.cancelAnimationFrame(lazyMountFrame.current);
+      lazyMountFrame.current = null;
+    }
+    if (previousExpanded.current !== expanded) {
+      previousExpanded.current = expanded;
+      setHeightTransitioning(!reducedMotion);
+    }
     if (unmountTimer.current !== null) {
       window.clearTimeout(unmountTimer.current);
       unmountTimer.current = null;
@@ -759,9 +771,37 @@ export function SidebarDisclosure({
     if (expanded) {
       expandedRef.current = true;
       if (!mounted) {
+        setLazyMounting(!reducedMotion);
+        setContentHeight(0);
+        setHeightTransitioning(false);
+        setTransitionMs(240);
         setMounted(true);
+        if (!reducedMotion) {
+          // One paint at 0px / 0ms establishes the before-change style for
+          // lazy content. Keep the resize observer out until expansion starts.
+          lazyMountFrame.current = window.requestAnimationFrame(() => {
+            lazyMountFrame.current = window.requestAnimationFrame(() => {
+              lazyMountFrame.current = null;
+              if (!expandedRef.current) {
+                setLazyMounting(false);
+                return;
+              }
+              const content = contentRef.current;
+              if (!content) {
+                setLazyMounting(false);
+                return;
+              }
+              const height = content.scrollHeight;
+              transitionStart.current = { height, at: performance.now(), expanded: true };
+              setHeightTransitioning(true);
+              setContentHeight(height);
+              setLazyMounting(false);
+            });
+          });
+        }
         return;
       }
+      setLazyMounting(false);
       const height = contentRef.current?.scrollHeight;
       if (height !== undefined) {
         const origin = transitionStart.current;
@@ -781,6 +821,7 @@ export function SidebarDisclosure({
     }
 
     expandedRef.current = false;
+    setLazyMounting(false);
     if (reducedMotion) {
       setContentHeight(0);
       if (!keepMounted) setMounted(false);
@@ -821,7 +862,7 @@ export function SidebarDisclosure({
 
   useLayoutEffect(() => {
     const content = contentRef.current;
-    if (!content || !expanded || !mounted) return;
+    if (!content || !expanded || !mounted || lazyMounting) return;
     const height = content.scrollHeight;
     if (contentHeight !== height) setContentHeight(height);
     if (typeof ResizeObserver === "undefined") return;
@@ -830,10 +871,11 @@ export function SidebarDisclosure({
     });
     observer.observe(content);
     return () => observer.disconnect();
-  }, [expanded, mounted]);
+  }, [expanded, mounted, lazyMounting]);
 
-  useEffect(() => () => {
+  useLayoutEffect(() => () => {
     if (unmountTimer.current !== null) window.clearTimeout(unmountTimer.current);
+    if (lazyMountFrame.current !== null) window.cancelAnimationFrame(lazyMountFrame.current);
   }, []);
 
   return (
@@ -842,10 +884,16 @@ export function SidebarDisclosure({
       {...(!expanded ? { inert: "" } : {})}
       style={{
         height: expanded ? contentHeight ?? "auto" : keepMounted && !mounted ? "auto" : (contentHeight ?? 0),
-        transitionDuration: `${reducedMotion ? 0 : transitionMs}ms`,
+        transitionDuration: `${reducedMotion || !heightTransitioning ? 0 : transitionMs}ms`,
+      }}
+      onTransitionEnd={(event) => {
+        if (event.target === event.currentTarget && event.propertyName === "height") {
+          setHeightTransitioning(false);
+        }
       }}
       className={cx(
-        "min-h-0 w-full overflow-clip transition-[height] motion-reduce:transition-none",
+        "min-h-0 w-full overflow-clip motion-reduce:transition-none",
+        "transition-[height]",
         "ease-[cubic-bezier(0.22,1,0.36,1)]",
       )}
     >
@@ -1054,7 +1102,7 @@ function PagedThreadList({
   // The full-height collapse rail owns the left 28px. Pagination and engine
   // headers start after it, so their padded edges remain independently clickable.
   const pageButtonClasses =
-    "ml-7 flex w-[calc(100%-1.75rem)] cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
+    "ml-8 flex w-[calc(100%-2rem)] cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
   const renderThread = (thread: AiChatThread, inGroup = false) => (
     <ThreadItem
       key={thread.id ?? thread.label}

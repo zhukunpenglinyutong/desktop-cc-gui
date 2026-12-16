@@ -63,7 +63,7 @@ function WorkspaceSectionSwitcher({
           { id: "archived", label: t("chat.archivedWorkspaces", { count }) },
         ] as const).map((item) => (
           <button key={item.id} type="button" role="tab" id={`sidebar-${item.id}-tab`}
-            {...(item.id === "archived" ? { "data-workspace-drop-target": ARCHIVED_SECTION_ID } : {})}
+            {...{ "data-workspace-drop-target": item.id === "archived" ? ARCHIVED_SECTION_ID : "" }}
             aria-selected={view === item.id} aria-controls={`sidebar-${item.id}-panel`}
             tabIndex={view === item.id ? 0 : -1} onClick={() => onChange(item.id)}
             onKeyDown={(event) => {
@@ -73,7 +73,7 @@ function WorkspaceSectionSwitcher({
               onChange(next);
               document.getElementById(`sidebar-${next}-tab`)?.focus();
             }}
-            className={cx("shrink-0 whitespace-nowrap rounded-md px-1.5 text-caption-1-medium outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring", view === item.id ? "bg-background-secondary-hover text-text-primary shadow-xs" : "text-text-tertiary hover:text-text-secondary")}
+            className={cx("shrink-0 whitespace-nowrap rounded-md px-1.5 text-caption-1-medium outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active", view === item.id ? "bg-background-secondary-hover text-text-primary shadow-xs data-[drop-hover=true]:bg-background-secondary-hover" : "text-text-tertiary hover:text-text-secondary data-[drop-hover=true]:bg-background-secondary-hover")}
           >
             {item.id === "archived" ? t("chat.archivedWorkspaces", { count }) : item.label}
           </button>

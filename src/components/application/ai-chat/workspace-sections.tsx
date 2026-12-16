@@ -302,14 +302,23 @@ export function WorkspaceSection({
           {sectionHeader}
         </div>
       ) : (
-        <div className="flex w-full items-center justify-between rounded-2lg border-b border-border-button-default/60 px-2 pb-2">
+        <div
+          {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }}
+          className={cx(dropTargetClasses, "flex-row items-center justify-between border-b border-border-button-default/60 px-2 pb-2")}
+        >
           <span className="text-body-2-medium text-text-secondary">
             {t("chat.workspaces")}
           </span>
           <div className="flex items-center gap-0.5">
             {headerActions}
             {!isWeb && (
-              <button type="button" aria-label={t("chat.addWorkspace")} title={t("chat.addWorkspaceHint")} onClick={onAddWorkspace} className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary">
+              <button
+                type="button"
+                aria-label={t("chat.addWorkspace")}
+                title={t("chat.addWorkspaceHint")}
+                onClick={onAddWorkspace}
+                className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
+              >
                 <FolderPlus className="size-4" aria-hidden />
               </button>
             )}

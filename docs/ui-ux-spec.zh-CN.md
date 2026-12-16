@@ -66,10 +66,11 @@
 
 ### 2.4 展开 / 收起动效
 
-- **把下面内容推开的展开/收起一律做高度过渡，不允许条件渲染直接闪现**（`{open && …}` 少了过渡就是瞬间抽走 / 塞回）。实现统一用 CSS `grid-template-rows: 1fr ⇄ 0fr`，让浏览器插值轨道高度、兄弟行被平滑推开；不用 `max-height` 猜高度，也不用 JS 逐帧量高。现成实现两处，不要另起：侧栏树/列表用 `src/components/application/ai-chat/repo-tree.tsx` 的 `SidebarDisclosure`（`WorktreeGroup` 分组与线程列表共用：`300ms` + `ease-in-out` + `motion-reduce:transition-none`）；消息/面板级折叠用 `src/components/application/collapsible/collapsible.tsx` 的 `Collapsible`（额外 `opacity` + `visibility` 收尾，时长由调用点给）。**展开时不要强制 `visibility: visible`**：让内容继承祖先的 visibility，否则藏在隐藏页签/幕布（`visibility: hidden`）里的折叠内容仍会绘制——编辑器查找的替换行曾因此在切到下一个文件页签后残留。两者都只转箭头方向（`transition-transform duration-150` + 展开时 `rotate-90`）并同步 `aria-expanded`。
-- **收起过程中内容保持挂载，动画结束才卸载**：内容要在关闭动画期间留在 DOM 里（`SIDEBAR_COLLAPSE_MS` = 300ms 后卸载，顺带回收分页等组件内状态，下次展开回到第一页），否则收起读起来是「啪」地消失。**例外：工作区分组**（`workspace-sections.tsx`）用 `SidebarDisclosure` 的 `keepMounted`，收起结束后行仍留在 DOM（`inert` + `aria-hidden`，不可点不可聚焦）——行首头像一旦卸载，重新展开时新的 `<img>` 会先闪回文件夹图标；行内线程列表仍照常收起卸载（分组收起时 `RepoItem` 收到折叠的 `open`，分页状态照常回收）。
+- **把下面内容推开的展开/收起一律做高度过渡，不允许条件渲染直接闪现**（`{open && …}` 少了过渡就是瞬间抽走 / 塞回）。侧栏树/列表用 `src/components/application/ai-chat/repo-tree.tsx` 的 `SidebarDisclosure`：测量内容自然高度并过渡裁切容器的 `height`，按剩余位移与中断进度动态调整时长（160–280ms，默认展开 240ms），反向点击沿当前高度续播；不用 `max-height` 猜高度，也不用逐帧 JS 量高。减弱动态效果时直接到终态。消息/面板级折叠用 `src/components/application/collapsible/collapsible.tsx` 的 `Collapsible`（额外 `opacity` + `visibility` 收尾，时长由调用点给）。**展开时不要强制 `visibility: visible`**：让内容继承祖先的 visibility，否则藏在隐藏页签/幕布里的折叠内容仍会绘制。两者都同步箭头方向与 `aria-expanded`。
+- **收起过程中内容保持挂载，动画结束才卸载**：内容要在关闭动画期间留在 DOM 里，动画结束后卸载以回收分页状态；再次展开从第一页开始。收起区域同步设 `inert` + `aria-hidden`，动画期间不可点、不可聚焦。**例外：工作区分组**（`workspace-sections.tsx`）用 `keepMounted`，行留在 DOM 以保留头像节点身份；线程列表仍照常收起卸载。
 - **不用 `opacity` 淡出列表行**：列表淡出会在下方内容上留一帧合成残影（`repo-tree.tsx` 的注释记录了这次事故）；只裁切高度。收起期间给区域 `aria-hidden="true"` + `inert`，键盘与读屏不进入被裁掉的内容。长消息的「展开全文」（`CollapsibleMessage`，`max-height` + 渐变遮罩）是把气泡裁短而不是推动兄弟行，属于另一类视觉，不在这条规则内。
-- **回归**：`tests/browser/sidebar-collapse.html` 逐帧采样「WORKTREES」分组与 worktree 子行的展开/收起高度——每个方向必须经过 ≥3 个中间帧、收起期间行仍在 DOM（只有首尾两个值＝直接跳变）；`ai-chat-sidebar.test.tsx` 覆盖收起后 300ms 才卸载。
+- **侧栏底部空间与点击区域**：滚动区保留 `pb-12`，让末尾会话与「已归档」标题在 961×430 矮窗口仍可滚入可视区，侧栏固定导航和底栏设置不会盖住行的点击范围。归档展开/收起均需检查末条子会话与归档标题的几何位置，并用 `elementFromPoint` 验证标题文字区域命中对应按钮。
+- **回归**：`tests/browser/sidebar-collapse.html` 自动逐帧断言「WORKTREES」分组收起、重新展开和 worktree 子行展开：每次高度变化至少经过 3 个中间帧，收起过程中内容仍挂载；页面保留手动动效预览。
 
 ## 3. 状态与可用性
 
