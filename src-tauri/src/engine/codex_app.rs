@@ -67,10 +67,9 @@ use super::qoder_session::{
 };
 use super::plan_review::{self, PlanDecision, PlanReview, PlanReviewKind};
 use super::{
-    assistant_message, read_line_capped, spawn_stderr_capture, tool_call_message,
-    tool_call_message_with_id, tool_result_patch, tool_result_patch_with_id, BuiltCommand,
-    ChildEntry, Engine, EngineEvent, LineRead, SendRequest, TurnCore, TurnState, VirtualRunGuard,
-    MAX_LINE_BYTES,
+    assistant_message, read_line_capped, spawn_stderr_capture, tool_call_message_with_id,
+    tool_result_patch_with_id, BuiltCommand, ChildEntry, Engine, EngineEvent, LineRead,
+    SendRequest, TurnCore, TurnState, VirtualRunGuard, MAX_LINE_BYTES,
 };
 
 /// Terminal marker for a kill-interrupted turn. The driver swallows it (the
@@ -84,8 +83,11 @@ const CANCELLED: &str = "codex turn cancelled";
 const THREAD_TIMEOUT: Duration = Duration::from_secs(90);
 /// `thread/resume` only re-attaches an existing thread.
 const RESUME_TIMEOUT: Duration = Duration::from_secs(30);
-/// Grace for the CLI to react to `turn/interrupt` with its own terminal
-/// notification before the process tree is killed anyway.
+/// A compact command starts a turn asynchronously. Give its id a short
+/// window to arrive if Stop races the notification.
+const INTERRUPT_ID_TIMEOUT: Duration = Duration::from_millis(500);
+/// Total Stop budget, including the wait for the id, the interrupt request
+/// and the terminal notification that lets the CLI persist the rollout.
 const INTERRUPT_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const ASYNC_QUESTION_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_ASYNC_QUESTION_RPC_ID: AtomicU64 = AtomicU64::new(1);
@@ -130,6 +132,9 @@ struct TurnView {
     /// Agent thread ids that already have a sub-agent row this turn, so a
     /// later status report patches that row instead of opening another.
     sub_agents: HashSet<String>,
+    /// One Codex fileChange item opens a row per path. Keep only paths,
+    /// in start order, until the item settles (even on an empty failure).
+    file_changes: HashMap<String, Vec<String>>,
     /// Last `thread/tokenUsage/updated` payload, folded into this turn's Done:
     /// the terminal notification itself carries no usage.
     last_usage: Option<Value>,
@@ -204,47 +209,48 @@ impl AppServer {
         expect: Expect<'_>,
         deadline: impl Into<Option<Instant>>,
         killed: &AtomicBool,
-        interrupt: Option<(&str, &str)>,
+        mut interrupt: Option<&mut TurnStarted>,
         // `Send` is required: the driver runs inside a spawned task, and a
         // bare trait object would make the whole turn future non-Send.
         on_message: &mut (dyn FnMut(&Value) -> Handled + Send),
     ) -> Result<Option<Value>, String> {
+        let mut stop_started = None;
         let mut interrupted = false;
-        let mut deadline: Option<Instant> = deadline.into();
+        let deadline: Option<Instant> = deadline.into();
         loop {
+            let mut wait_until = deadline;
             if killed.load(Ordering::SeqCst) {
-                match interrupt {
-                    // Ask the CLI to stop the turn itself: its `interrupted`
-                    // completion is what lets it persist the rollout before the
-                    // tree dies, so it gets a bounded window to do that instead
-                    // of a pipe yanked out from under it. This must carry an id
-                    // — measured against this CLI, a bare notification is
-                    // ignored and the turn runs on to completion — and its own
-                    // reply is dropped by the pump, which is waiting on the
-                    // completion, not on the acknowledgement.
-                    Some((thread_id, turn_id)) if !interrupted => {
-                        interrupted = true;
-                        let settle_by = Instant::now() + INTERRUPT_SETTLE_TIMEOUT;
-                        deadline = Some(deadline.map_or(settle_by, |until| until.min(settle_by)));
-                        self.request(
-                            "turn/interrupt",
-                            json!({ "threadId": thread_id, "turnId": turn_id }),
-                        )
-                        .await?;
-                    }
-                    // Already asked: read on until the window closes.
-                    Some(_) => {}
-                    // Nothing to interrupt, so there is no turn left to settle.
-                    // The answer command still needs the registry entry, so
-                    // this returns rather than tearing the child down here.
-                    None => return Err(CANCELLED.to_string()),
+                // Ordinary handshakes have no turn to settle. Once compact
+                // has been sent, its notification can race both Stop and ack.
+                let Some(target) = interrupt.as_deref() else {
+                    return Err(CANCELLED.to_string());
+                };
+                let since = *stop_started.get_or_insert_with(Instant::now);
+                let budget = if target.turn_id.is_some() {
+                    INTERRUPT_SETTLE_TIMEOUT
+                } else {
+                    INTERRUPT_ID_TIMEOUT
+                };
+                let until = deadline.map_or(since + budget, |d| d.min(since + budget));
+                wait_until = Some(until);
+                // Codex ignores bare interrupt notifications. Send exactly
+                // one RPC, then read through its reply to the terminal event.
+                if let Some((thread_id, turn_id)) = target.interrupt_target().filter(|_| !interrupted) {
+                    interrupted = true;
+                    let request = self.request(
+                        "turn/interrupt",
+                        json!({ "threadId": thread_id, "turnId": turn_id }),
+                    );
+                    tokio::time::timeout_at(until, request)
+                        .await
+                        .map_err(|_| CANCELLED.to_string())??;
                 }
             }
             // Poll in short slices instead of blocking on the socket, so a kill
             // is honored within KILL_POLL rather than at the next line.
-            let remaining = deadline.map(|until| until.saturating_duration_since(Instant::now()));
+            let remaining = wait_until.map(|until| until.saturating_duration_since(Instant::now()));
             if remaining == Some(Duration::ZERO) {
-                return Err(if interrupted {
+                return Err(if stop_started.is_some() {
                     CANCELLED.to_string()
                 } else {
                     format!("{label} timed out")
@@ -288,7 +294,10 @@ impl AppServer {
                 // 回复；答题命令等待的 turn/steer 确认由这个循环读取 stdout。
                 let expected = matches!(expect, Expect::Reply(key)
                     if jsonrpc_id_key(id.unwrap_or(&Value::Null)).as_deref() == Some(key));
-                if !expected {
+                // A compact turn can start before its empty acknowledgement.
+                // Stay in this pump once Stop has begun. Returning on an ack
+                // would restart the time budget or send a second interrupt.
+                if !expected || stop_started.is_some() {
                     let _ = on_message(&value);
                     continue;
                 }
@@ -305,6 +314,11 @@ impl AppServer {
                     ));
                 }
                 return Ok(Some(value.get("result").cloned().unwrap_or(Value::Null)));
+            }
+            if id.is_none() && value["method"] == "turn/started" {
+                if let Some(target) = interrupt.as_deref_mut() {
+                    target.observe_start(&value["params"]);
+                }
             }
             match on_message(&value) {
                 Handled::Ended => return Ok(None),
@@ -569,6 +583,8 @@ fn handle_item(
         return;
     };
     let item_id = item.get("id").and_then(Value::as_str);
+    // 非命令类完成态工具结果统一过一遍失败标记（见 [`settled_item_result`]）。
+    let settled = |keys: &[&str]| settled_item_result(item, pick(item, keys));
     match kind {
         "agentMessage" => {
             if !completed {
@@ -692,38 +708,24 @@ fn handle_item(
             let command = item.get("command").and_then(Value::as_str).unwrap_or("");
             let name = row_name(command);
             if completed {
+                let result = settled_command_result(item);
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["aggregatedOutput", "exitCode"]))),
+                    tool_result_patch_with_id(name, Some(&result), item_id),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["command", "cwd"]))),
+                    tool_call_message_with_id(
+                        name,
+                        Some(&pick(item, &["command", "cwd"])),
+                        item_id,
+                    ),
                 );
             }
         }
         "fileChange" => {
-            if completed {
-                // The per-file rows were opened on start; the completion only
-                // carries the item's own status.
-                core.dispatch_event(
-                    state,
-                    tool_result_patch("apply_patch", Some(&pick(item, &["status"]))),
-                );
-            } else if let Some(changes) = item.get("changes").and_then(Value::as_array) {
-                // One row per file: the UI resolves `path` out of the args for
-                // its file chip, and the diff gets an expandable panel.
-                for change in changes {
-                    core.dispatch_event(
-                        state,
-                        tool_call_message(
-                            "apply_patch",
-                            Some(&pick(change, &["path", "kind", "diff"])),
-                        ),
-                    );
-                }
-            }
+            handle_file_change(core, state, view, item, completed);
         }
         "mcpToolCall" => {
             let name = item
@@ -734,12 +736,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["result", "error", "status"]))),
+                    tool_result_patch_with_id(
+                        name,
+                        Some(&settled(&["result", "error", "status"])),
+                        item_id,
+                    ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["server", "tool", "arguments"]))),
+                    tool_call_message_with_id(
+                        name,
+                        Some(&pick(item, &["server", "tool", "arguments"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -752,12 +762,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["success", "contentItems"]))),
+                    tool_result_patch_with_id(
+                        name,
+                        Some(&settled(&["success", "contentItems"])),
+                        item_id,
+                    ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["namespace", "tool", "arguments"]))),
+                    tool_call_message_with_id(
+                        name,
+                        Some(&pick(item, &["namespace", "tool", "arguments"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -765,12 +783,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch("web_search", Some(&pick(item, &["results"]))),
+                    tool_result_patch_with_id(
+                        "web_search",
+                        Some(&pick(item, &["results"])),
+                        item_id,
+                    ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message("web_search", Some(&pick(item, &["query", "action"]))),
+                    tool_call_message_with_id(
+                        "web_search",
+                        Some(&pick(item, &["query", "action"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -778,15 +804,20 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(
+                    tool_result_patch_with_id(
                         "image_generation",
-                        Some(&pick(item, &["status", "savedPath", "failure"])),
+                        Some(&settled(&["status", "savedPath", "failure"])),
+                        item_id,
                     ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message("image_generation", Some(&pick(item, &["revisedPrompt"]))),
+                    tool_call_message_with_id(
+                        "image_generation",
+                        Some(&pick(item, &["revisedPrompt"])),
+                        item_id,
+                    ),
                 );
             }
         }
@@ -1312,9 +1343,85 @@ fn usage_payload(usage: &Value, context_window: Option<&Value>) -> Option<Value>
     Some(Value::Object(out))
 }
 
-/// Tool rows are keyed by name — a result patch updates the newest row with the
-/// same name — so both halves of one execution must derive it identically. The
-/// command string is the only stable handle the protocol gives a command.
+/// An item id identifies a batch, not an individual file. Pair the starts
+/// and receipts by that id plus the original index, never by completion order.
+fn handle_file_change(
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut TurnView,
+    item: &Value,
+    completed: bool,
+) {
+    let Some(id) = item["id"].as_str().filter(|id| !id.trim().is_empty()) else {
+        return;
+    };
+    let row_id = |index: usize| format!("codex:file:{id}:{index}");
+    if completed {
+        let Some(paths) = view.file_changes.remove(id) else {
+            return;
+        };
+        let result = settled_item_result(item, pick(item, &["status"]));
+        // The final list may be reordered or omit a proposed path. Older
+        // status-only receipts apply to all the rows opened by this item.
+        let final_changes = item["changes"].as_array().map(|changes| {
+            changes
+                .iter()
+                .filter_map(|change| Some((change["path"].as_str()?, change)))
+                .collect::<HashMap<_, _>>()
+        });
+        for (index, path) in paths.into_iter().enumerate() {
+            let mut receipt = result.clone();
+            let change = final_changes
+                .as_ref()
+                .and_then(|files| files.get(path.as_str()));
+            if item["status"] == "completed"
+                && receipt["isError"] != true
+                && (final_changes.is_none() || change.is_some())
+            {
+                receipt["details"] = match change {
+                    Some(file) => pick(file, &["path", "diff"]),
+                    None => json!({ "path": path }),
+                };
+            } else {
+                // Don't let a missing path fall back to the proposed edit.
+                receipt["isError"] = json!(true);
+            }
+            core.dispatch_event(
+                state,
+                tool_result_patch_with_id("apply_patch", Some(&receipt), Some(&row_id(index))),
+            );
+        }
+        return;
+    }
+    let Some(changes) = item["changes"].as_array() else {
+        return;
+    };
+    if view.file_changes.contains_key(id) {
+        return;
+    }
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for change in changes {
+        let Some(path) = change["path"].as_str().filter(|p| !p.trim().is_empty()) else {
+            continue;
+        };
+        if !seen.insert(path) {
+            continue;
+        }
+        core.dispatch_event(
+            state,
+            tool_call_message_with_id(
+                "apply_patch",
+                Some(&pick(change, &["path", "kind", "diff"])),
+                Some(&row_id(paths.len())),
+            ),
+        );
+        paths.push(path.to_owned());
+    }
+    view.file_changes.insert(id.to_owned(), paths);
+}
+
+/// Keep the command label bounded. Pairing uses the item's original id.
 fn row_name(command: &str) -> String {
     let name = command.trim();
     if name.is_empty() {
@@ -1333,6 +1440,87 @@ fn pick(value: &Value, keys: &[&str]) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// 按 Codex app-server 协议判断 `error` / `failure` 字段是否真的表示失败：
+/// `null`、`false`、空/空白字符串与空容器都不算失败，避免正常完成态里携带
+/// 占位字段被误标成错误。
+fn is_failure_payload(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        _ => false,
+    }
+}
+
+fn has_signal_value(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Number(num)) => num.as_i64() != Some(0),
+        other => is_failure_payload(other),
+    }
+}
+
+fn mark_result_error(mut result: Value) -> Value {
+    if let Value::Object(fields) = &mut result {
+        fields.insert("isError".to_string(), Value::Bool(true));
+    }
+    result
+}
+
+/// 非命令类完成态 item（`fileChange` / `mcpToolCall` / `dynamicToolCall` /
+/// `imageGeneration`）的工具结果。失败状态（`failed` / `declined`）、
+/// `success: false` 或有效 `error` / `failure` 载荷统一在顶层标 `isError: true`
+/// （覆盖已有的 `false`），正常结果原样透传。
+fn settled_item_result(item: &Value, picked: Value) -> Value {
+    let failed = matches!(
+        item.get("status").and_then(Value::as_str),
+        Some("failed" | "declined")
+    ) || item.get("success").and_then(Value::as_bool) == Some(false)
+        || is_failure_payload(item.get("error"))
+        || is_failure_payload(item.get("failure"));
+    if failed {
+        mark_result_error(picked)
+    } else {
+        picked
+    }
+}
+
+/// `commandExecution` 完成态结果：保留启动失败（无退出码）、大于 1 或负的退出码
+/// （如 `rg` 语法错误退出码 2）、被拒（`declined`）、信号终止与显式错误的
+/// `isError: true`；对 `status: "failed"` 且 `exitCode: 1`（无信号/错误）不抢加
+/// `isError: true`，让前端泳道按命令语义区分单条 `rg` 无匹配与普通命令失败。
+fn settled_command_result(item: &Value) -> Value {
+    let mut picked = pick(item, &["aggregatedOutput", "signal", "exitSignal"]);
+    let status = item.get("status").and_then(Value::as_str);
+    let exit_code = item
+        .get("exitCode")
+        .and_then(Value::as_i64)
+        .or_else(|| item.get("exit_code").and_then(Value::as_i64));
+    if let Some(code) = exit_code {
+        picked["exitCode"] = json!(code);
+    }
+    let signaled = item.get("killed").and_then(Value::as_bool) == Some(true)
+        || has_signal_value(item.get("signal"))
+        || has_signal_value(item.get("exitSignal"))
+        || has_signal_value(item.get("signal_code"));
+    if is_failure_payload(item.get("error")) {
+        picked["error"] = item["error"].clone();
+    }
+    let definite_failure = status == Some("declined")
+        || signaled
+        || picked.get("error").is_some()
+        || matches!(exit_code, Some(code) if code != 0 && code != 1)
+        || (status == Some("failed") && exit_code != Some(1));
+    if definite_failure {
+        if let Some(status) = status {
+            picked["status"] = json!(status);
+        }
+        mark_result_error(picked)
+    } else {
+        picked
+    }
 }
 
 // ==================== plan review (next_turn) ====================
@@ -1770,12 +1958,24 @@ async fn handshake_and_turn(
     pump_turn_to_end(server, core, state, view, &started, killed).await
 }
 
-/// A turn whose `turn/start` the server has acknowledged.
+/// The turn a Stop may interrupt. For compaction only the thread is known
+/// until the server reports its own turn id, before or after the empty ack.
+#[derive(Clone)]
 struct TurnStarted {
     thread_id: String,
-    /// None when the ack carried no id (defensive; interrupt then has no
-    /// handle and a kill falls back to ending the pump).
     turn_id: Option<String>,
+}
+
+impl TurnStarted {
+    fn observe_start(&mut self, params: &Value) {
+        if self.turn_id.is_none() && params["threadId"] == self.thread_id {
+            self.turn_id = non_blank(params.pointer("/turn/id")).map(str::to_owned);
+        }
+    }
+
+    fn interrupt_target(&self) -> Option<(&str, &str)> {
+        Some((&self.thread_id, self.turn_id.as_deref()?))
+    }
 }
 
 /// `clientInfo` is required, but Codex treats `codex-backend` as a
@@ -1983,31 +2183,27 @@ async fn handshake_and_start(
     // a chat message (#1623). The reply is an empty ack (schema:
     // ThreadCompactStartResponse) and the summarization runs as a turn of the
     // CLI's own — items, `thread/tokenUsage/updated` and the terminal
-    // `turn/completed` stream through the usual pump below. No turn id is
-    // known from the ack, so a kill before `turn/started` ends the pump
-    // directly instead of asking `turn/interrupt` first, the same contract as
-    // a kill during the open handshake.
+    // `turn/completed` stream through the usual pump below. Either pump
+    // can learn the turn id from `turn/started`, including during Stop.
     if req.native_compact && req.images.is_empty() {
         let key = server
             .request("thread/compact/start", json!({ "threadId": thread_id }))
             .await?;
+        let mut started = TurnStarted {
+            thread_id,
+            turn_id: None,
+        };
         let acknowledged = server
             .pump(
                 "thread/compact/start",
                 Expect::Reply(&key),
                 ack_timeout.map(|limit| Instant::now() + limit),
                 killed,
-                None,
+                Some(&mut started),
                 &mut |value| route(core, state, view, value),
             )
             .await?;
-        if acknowledged.is_none() {
-            return Ok(None);
-        }
-        return Ok(Some(TurnStarted {
-            thread_id,
-            turn_id: None,
-        }));
+        return Ok(acknowledged.map(|_| started));
     }
     // A decision turn may only start once the reviewed plan is proven live and
     // unchanged: re-fetch the final plan item from the thread and compare id +
@@ -2109,22 +2305,16 @@ async fn pump_turn_to_end(
     started: &TurnStarted,
     killed: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    // The turn id is needed to interrupt a cancelled turn, so it must be known
-    // before the turn pump starts.
+    // A compact turn's id may still be in flight on the notification stream.
     view.turn_id = started.turn_id.clone();
-    let interrupt = started
-        .turn_id
-        .clone()
-        .map(|turn_id| (started.thread_id.clone(), turn_id));
+    let mut interrupt = started.clone();
     server
         .pump(
             "turn",
             Expect::Turn,
             PROMPT_TIMEOUT.map(|limit| Instant::now() + limit),
             killed,
-            interrupt
-                .as_ref()
-                .map(|(thread_id, turn_id)| (thread_id.as_str(), turn_id.as_str())),
+            Some(&mut interrupt),
             &mut |value| route(core, state, view, value),
         )
         .await?;
@@ -3041,6 +3231,27 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         }
     }
 
+    fn compact_request() -> SendRequest {
+        SendRequest {
+            session_id: Some("thread-123".into()),
+            workspace: std::env::temp_dir(),
+            prompt: "/compact".into(),
+            prompt_contributions: Vec::new(),
+            native_compact: true,
+            images: Vec::new(),
+            model: None,
+            effort: None,
+            service_tier: None,
+            permission: Some("auto".into()),
+            additional_dirs: Vec::new(),
+            provider_id: None,
+            computer_use: None,
+            memory_bot: None,
+            allowed_tools: None,
+            no_tools: false,
+        }
+    }
+
     #[tokio::test]
     async fn native_compact_sends_the_thread_command_not_a_chat_message() {
         // #1623: the host's compact entry must reach the app-server as
@@ -3077,24 +3288,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             .expect("protocol test requires the project's Node runtime");
         let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
         let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
-        let req = SendRequest {
-            session_id: Some("thread-123".into()),
-            workspace: std::env::temp_dir(),
-            prompt: "/compact".into(),
-            prompt_contributions: Vec::new(),
-            native_compact: true,
-            images: Vec::new(),
-            model: None,
-            effort: None,
-            service_tier: None,
-            permission: Some("auto".into()),
-            additional_dirs: Vec::new(),
-            provider_id: None,
-            computer_use: None,
-            memory_bot: None,
-            allowed_tools: None,
-            no_tools: false,
-        };
+        let req = compact_request();
         let (core, _registry, _emitter) = test_core();
         let result = handshake_and_start(
             &mut server,
@@ -3117,6 +3311,171 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         // The ack carries no turn id: the CLI's own summarization turn is
         // identified by its `turn/started` frame.
         assert_eq!(started.turn_id, None);
+    }
+
+    #[tokio::test]
+    async fn native_compact_stop_interrupts_its_own_turn_on_either_side_of_the_ack() {
+        // The "late" peer withholds the ack until interrupt. The "early"
+        // peers withhold the turn id until the test has pressed Stop.
+        let peer = r#"
+const assert = require('node:assert/strict');
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const timing = process.argv[1];
+const threadId = 'thread-123';
+const turnId = 'compact-1';
+let ack;
+let interrupted = false;
+const started = (threadId, id) => send({method: 'turn/started', params: {threadId, turn: {id}}});
+require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+  const {id, method, params} = JSON.parse(line);
+  if (method === 'initialize') return send({id, result: {}});
+  if (method === 'thread/resume') return send({id, result: {thread: {id: threadId}}});
+  if (method === 'thread/compact/start') {
+    ack = {id, result: {}};
+    if (timing === 'first' || timing === 'early-after-ack') send(ack);
+    if (timing.startsWith('early')) {
+      return send({method: 'item/started', params: {threadId, item: {type: 'contextCompaction'}}});
+    }
+    started('other', 'foreign');
+    started(threadId, turnId);
+    if (timing === 'second') send(ack);
+    started('other', 'late-foreign');
+    return send({method: 'item/started', params: {threadId, item: {type: 'contextCompaction'}}});
+  }
+  if (method === 'test/release') {
+    started('other', 'foreign');
+    started(threadId, ' ');
+    if (timing === 'early-before-ack') send(ack);
+    return started(threadId, turnId);
+  }
+  assert.equal(method, 'turn/interrupt');
+  assert.deepEqual(params, {threadId, turnId});
+  assert.equal(interrupted, false);
+  interrupted = true;
+  if (timing === 'late') send(ack);
+  send({id, result: {}});
+  send({method: 'item/completed', params: {threadId, item: {type: 'contextCompaction'}}});
+  send({method: 'turn/completed', params: {threadId, turn: {id: turnId, status: 'interrupted'}}});
+}).on('close', () => assert.equal(interrupted, true));
+"#;
+        for timing in [
+            "first",
+            "second",
+            "late",
+            "early-before-ack",
+            "early-after-ack",
+        ] {
+            let mut child = Command::new("node")
+                .args(["-e", peer, timing])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+            let mut server = AppServer::new(Arc::clone(&stdin), child.stdout.take().unwrap());
+            let (core, _registry, emitter) = test_core();
+            let req = compact_request();
+            let killed = Arc::new(AtomicBool::new(false));
+            let mut state = TurnState::new(req.session_id.clone());
+            let mut view = TurnView::default();
+            timeout(Duration::from_secs(5), async {
+                let (result, ()) = tokio::join!(
+                    handshake_and_turn(
+                        &mut server,
+                        &core,
+                        &mut state,
+                        &mut view,
+                        &req,
+                        &killed,
+                        None
+                    ),
+                    async {
+                        while !flushed(&core, &emitter)
+                            .iter()
+                            .any(|(k, _)| k == "compaction")
+                        {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        killed.store(true, Ordering::SeqCst);
+                        if timing.starts_with("early") {
+                            let mut pipe = stdin.lock().await;
+                            let writer = pipe.as_mut().unwrap();
+                            writer
+                                .write_all(b"{\"method\":\"test/release\"}\n")
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+                        }
+                    },
+                );
+                result.expect("Stop should read the interrupted completion");
+                drop(server);
+                drop(stdin);
+                assert!(child.wait().await.unwrap().success(), "{timing}");
+            })
+            .await
+            .expect("compaction must settle");
+            assert!(flushed(&core, &emitter)
+                .iter()
+                .any(|(k, v)| k == "compaction" && v["active"] == false));
+        }
+    }
+
+    // Windows: tokio's child-stdout reads run on blocking threads, freezing the paused clock so the timeout never fires and the test hangs.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn native_compact_stop_without_an_id_is_bounded_and_never_guesses() {
+        let mut child = Command::new("node")
+            .args(["-e", "process.stdin.on('data', () => process.exit(1))"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+        let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+        let mut target = TurnStarted {
+            thread_id: "own".into(),
+            turn_id: None,
+        };
+        let killed = AtomicBool::new(true);
+        for (handle, limit) in [
+            (None, Duration::ZERO),
+            (Some(&mut target), Duration::from_millis(100)),
+        ] {
+            let start = Instant::now();
+            let result = server
+                .pump(
+                    "ack",
+                    Expect::Reply("3"),
+                    start + Duration::from_millis(100),
+                    &killed,
+                    handle,
+                    &mut |_| Handled::Ignore,
+                )
+                .await;
+            assert_eq!(result.unwrap_err(), CANCELLED);
+            assert_eq!(start.elapsed(), limit);
+        }
+        let start = Instant::now();
+        let result = timeout(
+            INTERRUPT_SETTLE_TIMEOUT,
+            server.pump(
+                "turn",
+                Expect::Turn,
+                None,
+                &killed,
+                Some(&mut target),
+                &mut |_| Handled::Ignore,
+            ),
+        )
+        .await
+        .expect("missing turn/started must not hang Stop");
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(start.elapsed(), INTERRUPT_ID_TIMEOUT);
+        drop(server);
+        assert!(child.wait().await.unwrap().success());
     }
 
     #[tokio::test]
@@ -4311,5 +4670,211 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             std::thread::sleep(Duration::from_millis(10));
         }
         std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn file_changes_settle_each_file_once_even_when_batches_overlap() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for (id, status, paths) in [
+            ("a", "inProgress", vec!["a.md", "shared.md"]),
+            ("b", "inProgress", vec!["shared.md", "b.md", "omitted.md"]),
+            ("b", "completed", vec!["b.md", "shared.md"]),
+            ("a", "failed", vec![]),
+            ("a", "failed", vec![]),
+        ] {
+            let changes: Vec<_> = paths
+                .iter()
+                .map(|p| json!({ "path": p, "diff": "+x" }))
+                .collect();
+            handle_item(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({
+                    "type": "fileChange", "id": id, "changes": changes, "status": status,
+                }),
+                status != "inProgress",
+                None,
+            );
+        }
+        let rows = tool_rows(&core, &emitter);
+        assert_eq!(rows.len(), 10);
+        let (starts, receipts) = rows.split_at(5);
+        let calls: HashSet<_> = starts.iter().map(|r| r.0.as_str().unwrap()).collect();
+        assert_eq!(calls.len(), starts.len());
+        for (id, args, _) in starts {
+            let result = &receipts.iter().find(|row| &row.0 == id).unwrap().2;
+            if id == &starts[0].0 || id == &starts[1].0 || args["path"] == "omitted.md" {
+                assert!(result.get("details").is_none());
+                assert_eq!(result["isError"], true);
+            } else {
+                assert_eq!(result["status"], "completed");
+                assert_eq!(result["details"]["path"], args["path"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_commands_keep_distinct_ids_and_exit_codes() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for (id, code) in [("a", None), ("b", None), ("b", Some(1)), ("a", Some(2))] {
+            handle_item(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({
+                    "type": "commandExecution", "command": "rg missing", "id": id,
+                    "status": if code.is_some() { "completed" } else { "inProgress" }, "exitCode": code,
+                }),
+                code.is_some(),
+                None,
+            );
+        }
+        let rows = tool_rows(&core, &emitter);
+        assert_eq!(
+            rows.iter().map(|r| &r.0).collect::<Vec<_>>(),
+            ["a", "b", "b", "a"]
+        );
+        assert!(rows[2].2.get("isError").is_none());
+        assert_eq!(rows[2].2["exitCode"], 1);
+        assert_eq!(rows[3].2["isError"], true);
+    }
+
+    #[test]
+    fn settled_item_result_marks_failed_items() {
+        // fileChange：failed / declined 标失败，completed 保持原样
+        let failed = json!({ "status": "failed" });
+        assert_eq!(
+            settled_item_result(&failed, pick(&failed, &["status"])),
+            json!({ "status": "failed", "isError": true })
+        );
+        let declined = json!({ "status": "declined" });
+        assert_eq!(
+            settled_item_result(&declined, pick(&declined, &["status"])),
+            json!({ "status": "declined", "isError": true })
+        );
+        let ok_patch = json!({ "status": "completed" });
+        assert_eq!(
+            settled_item_result(&ok_patch, pick(&ok_patch, &["status"])),
+            json!({ "status": "completed" })
+        );
+
+        // mcpToolCall：有效 error 对象标失败；error: null / false / "" / {} 不误标
+        let mcp_error = json!({ "status": "failed", "error": { "message": "boom" } });
+        let settled =
+            settled_item_result(&mcp_error, pick(&mcp_error, &["result", "error", "status"]));
+        assert_eq!(settled["isError"], json!(true));
+
+        for benign_error in [
+            json!(null),
+            json!(false),
+            json!(""),
+            json!("   "),
+            json!({}),
+        ] {
+            let item = json!({
+                "status": "completed",
+                "result": { "content": [] },
+                "error": benign_error,
+            });
+            let settled = settled_item_result(&item, pick(&item, &["result", "error", "status"]));
+            assert!(
+                settled.get("isError").is_none(),
+                "benign error must not fail: {settled}"
+            );
+        }
+
+        // dynamicToolCall：success=false 标失败，success=true 不标
+        let denied = json!({ "status": "completed", "success": false, "contentItems": [] });
+        let settled = settled_item_result(&denied, pick(&denied, &["success", "contentItems"]));
+        assert_eq!(settled["isError"], json!(true));
+
+        let ok_dyn = json!({ "status": "completed", "success": true, "contentItems": [] });
+        let settled = settled_item_result(&ok_dyn, pick(&ok_dyn, &["success", "contentItems"]));
+        assert!(settled.get("isError").is_none());
+
+        // imageGeneration：带 failure 载荷标失败
+        let img_fail = json!({
+            "status": "completed",
+            "failure": { "type": "usageLimitExceeded", "limitId": "img" },
+        });
+        let settled = settled_item_result(
+            &img_fail,
+            pick(&img_fail, &["status", "savedPath", "failure"]),
+        );
+        assert_eq!(settled["isError"], json!(true));
+    }
+
+    #[test]
+    fn settled_command_result_preserves_exit_1_for_no_match_and_marks_real_errors() {
+        // 单条 rg 无匹配（status=failed, exitCode=1，无信号/无错误）不抢加 isError，
+        // 让前端泳道按命令语义区分无匹配与普通失败（兼容 #1595）。
+        let rg_no_match = json!({
+            "command": "rg missing src",
+            "status": "failed",
+            "exitCode": 1,
+            "aggregatedOutput": "",
+        });
+        assert_eq!(
+            settled_command_result(&rg_no_match),
+            json!({ "aggregatedOutput": "", "exitCode": 1 })
+        );
+
+        // 退出码 2（rg 语法错误等）属于明确失败
+        let exit_2 = json!({
+            "command": "rg --bad",
+            "status": "failed",
+            "exitCode": 2,
+            "aggregatedOutput": "invalid flag",
+        });
+        assert_eq!(
+            settled_command_result(&exit_2),
+            json!({ "aggregatedOutput": "invalid flag", "exitCode": 2, "status": "failed", "isError": true })
+        );
+
+        // 启动失败（status=failed 但无 exitCode）属于明确失败
+        let launch_fail = json!({
+            "command": "missing-bin",
+            "status": "failed",
+            "exitCode": null,
+            "aggregatedOutput": "",
+        });
+        assert_eq!(
+            settled_command_result(&launch_fail),
+            json!({ "aggregatedOutput": "", "status": "failed", "isError": true })
+        );
+
+        // 信号终止 / declined / 显式非空 error 即使 exitCode=1 也是明确失败
+        for failing in [
+            json!({ "status": "failed", "exitCode": 1, "signal": "SIGKILL" }),
+            json!({ "status": "failed", "exitCode": 1, "exitSignal": "SIGTERM" }),
+            json!({ "status": "failed", "exitCode": 1, "killed": true }),
+            json!({ "status": "failed", "exitCode": 1, "error": "spawn failed" }),
+            json!({ "status": "declined", "exitCode": null }),
+        ] {
+            let settled = settled_command_result(&failing);
+            assert_eq!(
+                settled["isError"],
+                json!(true),
+                "expected error for {failing}"
+            );
+        }
+
+        // 正常完成 + 占位 error: false / "" 不误标
+        for ok in [
+            json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0 }),
+            json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0, "error": false }),
+            json!({ "status": "completed", "aggregatedOutput": "hi", "exitCode": 0, "error": "" }),
+        ] {
+            let settled = settled_command_result(&ok);
+            assert!(
+                settled.get("isError").is_none(),
+                "unexpected error for {ok}"
+            );
+        }
     }
 }
