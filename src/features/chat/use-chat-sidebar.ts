@@ -491,12 +491,12 @@ export function useChatSidebar({
   const handleDropWorkspaceToSection = useCallback(
     (workspaceId: string, targetSectionId: string | null) => {
       if (targetSectionId === ARCHIVED_SECTION_ID) {
-        void setWorkspaceArchived(workspaceId, true);
+        handleSetWorkspaceArchived(workspaceId, true);
       } else {
         void assignWorkspaceGroup(workspaceId, targetSectionId);
       }
     },
-    [setWorkspaceArchived, assignWorkspaceGroup],
+    [handleSetWorkspaceArchived, assignWorkspaceGroup],
   );
 
   // Sidebar blank-area menu「新建分组」: validate like the settings page

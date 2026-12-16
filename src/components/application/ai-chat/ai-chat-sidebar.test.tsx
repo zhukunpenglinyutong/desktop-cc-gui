@@ -6,6 +6,7 @@ import { useChatStore } from "@/features/chat/store";
 import { useWorktreeStore } from "@/features/worktree/store";
 import { AiChatSidebar } from "./ai-chat-sidebar";
 import type { AiChatRepo } from "./ai-chat-sidebar";
+import i18n from "@/lib/i18n";
 
 // jsdom 没有 Tauri 宿主，真实 isWeb 为 true；默认沿用它，单个用例再切到桌面端。
 const platform = vi.hoisted(() => ({ isWeb: true }));
@@ -17,7 +18,10 @@ vi.mock("@/lib/platform", async (importOriginal) => ({
 }));
 
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string, values?: Record<string, unknown>) => {
+    if (key === "chat.archivedWorkspaces") return `${key} ${String(values?.count ?? "{{count}}")}`;
+    return key.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(values?.[name] ?? `{{${name}}}`));
+  } }),
   // The palette's content-hit rows format relative time via the real i18n
   // instance (time.ts), which initializes i18next with this plugin.
   initReactI18next: { type: "3rdParty", init: () => {} },
@@ -74,31 +78,30 @@ it("workspace / archived tabs filter only the middle list and expose count and k
   expect(workspacesTab.getAttribute("role")).toBe("tab");
   expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
   expect(archivedTab.getAttribute("aria-selected")).toBe("false");
-  expect(archivedTab.textContent).toContain("1");
   expect(workspacesTab.getAttribute("aria-controls")).toBe("sidebar-workspaces-panel");
 
-  const archiveCountLabel = archivedTab.querySelector<HTMLElement>("[aria-label='1']");
-  if (!archiveCountLabel) throw new Error("archive count badge missing");
-  expect(archiveCountLabel.textContent).toBe("1");
+  expect(archivedTab.textContent).toBe("chat.archivedWorkspaces 1");
+  expect(archivedTab.querySelector("[aria-label='1']")).toBeNull();
 
-  const scrollPanel = node.querySelector<HTMLElement>('[role="tabpanel"]');
-  if (!scrollPanel) throw new Error("tab panel missing");
-  scrollPanel.scrollTop = 24;
-  await act(async () => scrollPanel.dispatchEvent(new Event("scroll")));
+  const workspacePanel = node.querySelector<HTMLElement>("#sidebar-workspaces-panel");
+  const archivedPanel = node.querySelector<HTMLElement>("#sidebar-archived-panel");
+  if (!workspacePanel || !archivedPanel) throw new Error("tab panels missing");
+  workspacePanel.scrollTop = 24;
+  await act(async () => workspacePanel.dispatchEvent(new Event("scroll")));
 
   await act(async () => archivedTab.click());
   expect(archivedTab.getAttribute("aria-selected")).toBe("true");
-  expect(node.querySelector('[data-workspace-id="workspace-a"]')).toBeNull();
+  expect(workspacePanel.getAttribute("aria-hidden")).toBe("true");
   expect(node.textContent).toContain("old-a");
-  scrollPanel.scrollTop = 12;
-  await act(async () => scrollPanel.dispatchEvent(new Event("scroll")));
-  expect(scrollPanel.scrollTop).toBe(12);
+  archivedPanel.scrollTop = 12;
+  await act(async () => archivedPanel.dispatchEvent(new Event("scroll")));
+  expect(archivedPanel.scrollTop).toBe(12);
 
   await act(async () => workspacesTab.click());
   expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
   expect(node.querySelector('[data-workspace-id="workspace-a"]')).toBeTruthy();
   expect(archivedTab.getAttribute("aria-selected")).toBe("false");
-  expect(scrollPanel.scrollTop).toBe(24);
+  expect(workspacePanel.scrollTop).toBe(24);
   const workspaceArrow = new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true });
   await act(async () => workspacesTab.dispatchEvent(workspaceArrow));
   expect(archivedTab.getAttribute("aria-selected")).toBe("true");
@@ -118,7 +121,15 @@ it("adds bottom scroll safety to the V1 middle scroll container", async () => {
   expect(tabPanel.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
   const archivedTab = node.querySelector<HTMLButtonElement>('#sidebar-archived-tab');
   if (!archivedTab) throw new Error("archive tab missing");
-  expect(archivedTab.textContent).toContain("1");
+  expect(archivedTab.textContent).toBe("chat.archivedWorkspaces 1");
+});
+
+it("real Chinese and English archive translations include the count once", async () => {
+  await i18n.changeLanguage("zh");
+  expect(i18n.t("chat.archivedWorkspaces", { count: 2 })).toBe("已归档 (2)");
+  await i18n.changeLanguage("en");
+  expect(i18n.t("chat.archivedWorkspaces", { count: 2 })).toBe("Archived (2)");
+  await i18n.changeLanguage("zh");
 });
 
 it("flat workspace lists remain an ungrouped workspace drop target", async () => {

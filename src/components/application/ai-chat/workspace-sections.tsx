@@ -133,29 +133,17 @@ function ArchivedRepoRow({
   );
 }
 
-/** 已归档 section at the bottom of the workspace tree: collapsible like a
- *  group header (same persisted collapse set), rows are plain grayed labels. */
+/** Archived tab contents are a plain list; the tab itself names the section. */
 export function ArchivedSection({
   repos,
-  collapsed,
-  onToggle,
   onRepoContextMenu,
 }: {
   repos: AiChatRepo[];
-  collapsed: boolean;
-  onToggle: () => void;
   onRepoContextMenu?: (event: ReactMouseEvent<HTMLElement>, workspaceId: string) => void;
 }) {
-  const { t } = useTranslation();
   return (
     <div {...{ [WORKSPACE_DROP_TARGET_ATTR]: ARCHIVED_SECTION_ID }} className={dropTargetClasses}>
-      <GroupHeaderRow
-        name={t("chat.archivedWorkspaces", { count: repos.length })}
-        collapsed={collapsed}
-        onToggle={onToggle}
-      />
-      <SidebarDisclosure expanded={!collapsed} keepMounted>
-        <div className="ml-[11px] flex w-full flex-col gap-1 border-l border-border-button-default pl-2">
+        <div className="flex w-full flex-col gap-1">
           {repos.map((repo) => (
             <ArchivedRepoRow
               key={repo.id ?? repo.label}
@@ -168,7 +156,6 @@ export function ArchivedSection({
             />
           ))}
         </div>
-      </SidebarDisclosure>
     </div>
   );
 }
@@ -313,17 +300,6 @@ export function WorkspaceSection({
       {sectionHeader ? (
         <div className="flex w-full items-center justify-between rounded-2lg border-b border-border-button-default/60 px-2 pb-2">
           {sectionHeader}
-          {!isWeb && (
-            <button
-              type="button"
-              aria-label={t("chat.addWorkspace")}
-              title={t("chat.addWorkspaceHint")}
-              onClick={onAddWorkspace}
-              className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
-            >
-              <FolderPlus className="size-4" aria-hidden />
-            </button>
-          )}
         </div>
       ) : (
         <div className="flex w-full items-center justify-between rounded-2lg border-b border-border-button-default/60 px-2 pb-2">

@@ -2,8 +2,9 @@
 // Exercises the real sidebar drag with synthetic pointer gestures: dropping
 // a workspace row onto another group's container calls
 // onDropWorkspaceToSection (group id / 已归档 sentinel / null = ungrouped),
-// single-member sections stay draggable, empty groups appear mid-drag as
-// targets, and a plain in-section drag still commits a reorder. No app, no
+// single-member sections stay draggable, the visible Archived tab is the
+// archive target, empty groups stay visible, and a plain in-section drag
+// still commits a reorder. No app, no
 // backend, no saved state.
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -114,13 +115,36 @@ function Test() {
           failures.push(`group drop also committed a reorder: ${JSON.stringify(reorders.current)}`);
         }
 
-        // 2. Single-member group g1 → 已归档: archived sentinel, and the
-        //    one-row list still had a working grip. The target shifts when
-        //    the empty group mounts mid-drag — aim after it does.
+        // 2. Single-member group g1 → visible Archived tab.
+        const archiveTab = document.querySelector('[data-workspace-drop-target="__archived__"]');
+        if (!archiveTab || archiveTab.getAttribute("role") !== "tab") failures.push("visible Archived tab is not the drop target");
         await dragRowTo("ws-2", () => sectionCenter("__archived__"));
         if (!drops.current.some((d) => d.id === "ws-2" && d.target === "__archived__")) {
           failures.push(`drop onto 已归档 not reported: ${JSON.stringify(drops.current)}`);
         }
+        if (drops.current.filter((d) => d.id === "ws-2" && d.target === "__archived__").length !== 1) failures.push("archive drop fired more than once");
+
+        const beforeBlank = drops.current.length;
+        await dragRowTo("ws-1", [250, 760]);
+        if (drops.current.length !== beforeBlank) failures.push("blank-area drag changed workspace state");
+        const cancelGrip = document.querySelector('[data-workspace-id="ws-3"]')?.querySelector("button");
+        if (!cancelGrip) throw new Error("cancel grip missing");
+        const cancelPoint = center(cancelGrip);
+        cancelGrip.dispatchEvent(pointer("pointerdown", cancelPoint.x, cancelPoint.y));
+        await sleep(40);
+        window.dispatchEvent(pointer("pointermove", cancelPoint.x, cancelPoint.y + 12));
+        window.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, pointerId: 7, clientX: cancelPoint.x, clientY: cancelPoint.y + 12 }));
+        await sleep(200);
+        if (drops.current.length !== beforeBlank) failures.push("cancelled drag changed workspace state");
+
+        const emptyHost = document.createElement("div");
+        document.body.append(emptyHost);
+        const emptyRoot = createRoot(emptyHost);
+        emptyRoot.render(<AiChatSidebar flat repos={repos} archivedRepos={[]} />);
+        await sleep(100);
+        if (!emptyHost.querySelector('[data-workspace-drop-target="__archived__"]')) failures.push("empty archive tab missing drop target");
+        emptyRoot.unmount();
+        emptyHost.remove();
 
         // 3. Group g2 row → ungrouped container: target null.
         await dragRowTo("ws-3", () => sectionCenter(""));
@@ -130,9 +154,7 @@ function Test() {
 
         // 4. Empty group g3 mounts only mid-drag and accepts a drop: press
         //    ws-4's grip, confirm g3 appears, then drag onto it and release.
-        if (document.querySelector('[data-workspace-drop-target="g3"]')) {
-          failures.push("empty group g3 rendered at rest");
-        }
+        if (!document.querySelector('[data-workspace-drop-target="g3"]')) failures.push("empty group g3 not visible at rest");
         const row4 = document.querySelector('[data-workspace-id="ws-4"]');
         const grip4 = row4?.querySelector("button");
         if (!row4 || !grip4) throw new Error("ws-4 row or grip missing");
@@ -140,7 +162,7 @@ function Test() {
         grip4.dispatchEvent(pointer("pointerdown", from4.x, from4.y));
         await sleep(50);
         window.dispatchEvent(pointer("pointermove", from4.x, from4.y + 8));
-        await sleep(150); // mid-drag: g3 must have mounted
+        await sleep(150);
         const g3 = document.querySelector('[data-workspace-drop-target="g3"]');
         if (!g3) {
           failures.push("empty group g3 did not mount mid-drag");
