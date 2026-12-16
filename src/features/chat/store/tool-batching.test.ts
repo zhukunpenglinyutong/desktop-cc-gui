@@ -357,7 +357,7 @@ describe("ordered tool batches", () => {
         expect(streamingByKey).toEqual({ [OTHER]: true });
         expect(retryingByKey).toEqual({});
         expect(runRouting).toEqual(new Map([["run-second", OTHER]]));
-        expect(deps.drainQueue).toHaveBeenCalledExactlyOnceWith(KEY);
+        expect(deps.drainQueue).toHaveBeenCalledExactlyOnceWith(KEY, "run-first");
       },
     ), { seed: 643, numRuns: 128 });
   });
