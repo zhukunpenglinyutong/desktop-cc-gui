@@ -56,6 +56,7 @@ pub struct ChildEntry {
 /// differ must not be written into it — it falls back to a fresh process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FollowupPrefs {
+    pub additional_dirs: Vec<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission: Option<String>,
@@ -70,6 +71,7 @@ pub(crate) struct FollowupPrefs {
 /// A settled run kept alive for the CLI's self-started follow-up turn.
 #[derive(Debug, Clone)]
 pub(crate) struct AwaitingFollowup {
+    session_id: String,
     pub run_id: String,
     pub prefs: FollowupPrefs,
 }
@@ -80,7 +82,7 @@ pub struct ProcessRegistry(
     Mutex<HashMap<(String, String), oneshot::Sender<Result<Value, String>>>>,
     /// native session id -> settled-but-parked run waiting for a background
     /// task's self-started follow-up turn.
-    Mutex<HashMap<String, AwaitingFollowup>>,
+    Mutex<HashMap<String, Arc<AwaitingFollowup>>>,
     /// Sessions being saved; leases never hold the live-process map across I/O.
     Mutex<HashSet<String>>,
     /// CodeBuddy children between turns, excluded from active-run accounting.
@@ -374,10 +376,11 @@ impl ProcessRegistry {
         if let Ok(mut map) = self.2.lock() {
             map.insert(
                 session_id.to_string(),
-                AwaitingFollowup {
+                Arc::new(AwaitingFollowup {
+                    session_id: session_id.to_string(),
                     run_id: run_id.to_string(),
                     prefs,
-                },
+                }),
             );
         }
     }
@@ -399,16 +402,23 @@ impl ProcessRegistry {
         }
     }
 
-    pub(crate) fn has_idle_followup(&self, session_id: &str) -> bool {
-        self.2.lock().is_ok_and(|map| map.contains_key(session_id))
+    pub(crate) fn awaiting_followup(&self, session_id: &str) -> Option<Arc<AwaitingFollowup>> {
+        self.2.lock().ok()?.get(session_id).cloned()
     }
 
-    /// Take the run idling on `session_id` for a follow-up turn, if any. The
-    /// caller either writes the new prompt into that live process or — when
-    /// its settings no longer match or it is unwritable — kills it and falls
-    /// back to a fresh `--resume` launch, which must not race the idle one.
-    pub(crate) fn take_awaiting_followup(&self, session_id: &str) -> Option<AwaitingFollowup> {
-        self.2.lock().ok().and_then(|mut map| map.remove(session_id))
+    // 同一 run 可反复驻留。准备消息期间若有续答或另一次发送，只能领取原来那次登记。
+    pub(crate) fn take_awaiting_followup(&self, expected: &Arc<AwaitingFollowup>) -> bool {
+        let Ok(mut map) = self.2.lock() else {
+            return false;
+        };
+        if map
+            .get(&expected.session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            map.remove(&expected.session_id);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn close_idle_codebuddy(&self, session_id: &str) {
@@ -796,6 +806,7 @@ mod registry_tests {
     fn awaiting_followup_is_taken_once_per_session_and_cleared_by_run() {
         let registry = ProcessRegistry::default();
         let prefs = || FollowupPrefs {
+            additional_dirs: Vec::new(),
             model: None,
             effort: None,
             permission: None,
@@ -807,15 +818,15 @@ mod registry_tests {
         registry.set_awaiting_followup("s-1", "run-1", prefs());
         registry.set_awaiting_followup("s-2", "run-2", prefs());
 
-        assert_eq!(
-            registry.take_awaiting_followup("s-1").map(|a| a.run_id).as_deref(),
-            Some("run-1")
-        );
-        assert!(registry.take_awaiting_followup("s-1").is_none());
-        assert!(registry.take_awaiting_followup("unknown").is_none());
+        let waiting = registry.awaiting_followup("s-1").unwrap();
+        assert_eq!(waiting.run_id, "run-1");
+        assert!(registry.take_awaiting_followup(&waiting));
+        assert!(!registry.take_awaiting_followup(&waiting));
+        assert!(registry.awaiting_followup("s-1").is_none());
+        assert!(registry.awaiting_followup("unknown").is_none());
 
         registry.clear_awaiting_followup("run-2");
-        assert!(registry.take_awaiting_followup("s-2").is_none());
+        assert!(registry.awaiting_followup("s-2").is_none());
     }
 
     /// rekey must COPY (not move) so both the session-id and run-id keys
@@ -1112,6 +1123,7 @@ mod registry_tests {
         // Parked for a background follow-up: the process lives on, but its
         // turn already sent done — an observer that missed it must recover.
         let prefs = FollowupPrefs {
+            additional_dirs: Vec::new(),
             model: None,
             effort: None,
             permission: None,

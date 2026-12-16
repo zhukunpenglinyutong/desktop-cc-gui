@@ -667,11 +667,19 @@ export function createMessagingActions(
       if (options?.computerUse) {
         void ipc.computerUseSetActive?.(false)?.catch(() => {});
       }
+      const sendError = String(error).includes("CCGUI_FOLLOWUP_CHANGED")
+        ? i18n.t("chat.followupChanged")
+        : String(error);
+      // 失败回执晚于后台续答时，续答仍持有会话，不能清空运行状态或提前排空队列。
+      if (engine === "claude" && [...runRouting.values()].includes(failedKey)) {
+        patchSession(set, failedKey, { error: sendError });
+        return;
+      }
       set((s) => ({
         streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false),
       }));
       patchSession(set, failedKey, {
-        error: String(error),
+        error: sendError,
         streaming: false,
         turnStartedAt: null,
       });

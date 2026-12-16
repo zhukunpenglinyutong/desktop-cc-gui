@@ -608,6 +608,15 @@ fn resolve_launch_options(
     })
 }
 
+// 复用时比较与启动参数相同的目录集合，限制命令行长度。
+fn launch_dirs(dirs: Vec<String>) -> Vec<String> {
+    dirs.into_iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
+        .take(32)
+        .collect()
+}
+
 fn prepare_launch(
     engine: &str,
     workspace_path: &str,
@@ -693,14 +702,7 @@ fn prepare_launch(
             _ => None,
         },
         permission: permission.filter(|p| !p.trim().is_empty()),
-        // Cap defensively: the list lands on a command line, and a
-        // hand-edited db should not produce an argv bomb.
-        additional_dirs: additional_dirs
-            .into_iter()
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
-            .take(32)
-            .collect(),
+        additional_dirs: launch_dirs(additional_dirs),
         provider_id,
         // Only honored by engines that can actually mount the driver.
         computer_use: computer_use.filter(|on| *on && engine_impl.supports_computer_use()),
@@ -1059,17 +1061,19 @@ async fn send_message_inner_with_sink(
     // Chat sends only: plugin and mission turns report on their own event
     // streams, and the idle process reports on the chat one. Computer-use
     // sends must launch fresh — the driver is mounted via launch flags.
-    if engine == "claude"
-        && Arc::ptr_eq(&sink, &state.sink)
-        && computer_use != Some(true)
-        && session_id
-            .as_deref()
-            .is_some_and(|id| state.processes.has_idle_followup(id))
-    {
+    let parked = session_id
+        .as_deref()
+        .filter(|_| {
+            engine == "claude" && Arc::ptr_eq(&sink, &state.sink) && computer_use != Some(true)
+        })
+        .and_then(|id| state.processes.awaiting_followup(id));
+    if let Some(parked) = parked {
+        let db = Arc::clone(&state.db);
         let workspace = PathBuf::from(&workspace_path);
         let images = image_paths.clone().unwrap_or_default();
         let effective = effective_prompt(&prompt, prompt_contributions.clone());
         let mut prefs = registry::FollowupPrefs {
+            additional_dirs: Vec::new(),
             model: model.clone(),
             effort: effort.clone(),
             permission: permission.clone().filter(|s| !s.trim().is_empty()),
@@ -1080,6 +1084,8 @@ async fn send_message_inner_with_sink(
         };
         // 读取配置成功后再领取驻留进程，解析失败时保留后台任务。
         let prefs = tauri::async_runtime::spawn_blocking(move || {
+            crate::config::ensure_engine_enabled("claude")?;
+            prefs.additional_dirs = launch_dirs(db.granted_roots()?);
             let options = resolve_launch_options(
                 "claude",
                 prefs.provider_id.as_deref(),
@@ -1093,7 +1099,7 @@ async fn send_message_inner_with_sink(
         .await
         .map_err(|e| format!("resolve follow-up settings failed: {e}"))??;
         if let Some(live_run) =
-            deliver_to_idle_followup(&state.processes, session_id.as_deref(), &prefs, || {
+            deliver_to_idle_followup(&state.processes, Some(parked), &prefs, || {
                 images::claude_stdin_message(&effective, &images, &workspace)
             })
             .await?
@@ -1281,38 +1287,28 @@ pub async fn close_omp_session(
     Ok(())
 }
 
-/// Write a new prompt into the process that settled its turn but stays alive
-/// for a background task's follow-up turn on `session_id`. Returns that run's
-/// id, or None when no such process exists, its launch settings no longer
-/// match this send (a live process cannot take new launch flags), or it can
-/// no longer take input — a mismatched or unwritable one is killed so the
-/// caller's normal `--resume` launch cannot race it on the same session.
+/// 仅复用准备发送前看到的那次驻留。配置变化或管道关闭时停止旧进程，
+/// 允许调用方重新启动。准备失败或登记已经变化时直接返回错误，避免并发启动。
 async fn deliver_to_idle_followup(
     registry: &Arc<ProcessRegistry>,
-    session_id: Option<&str>,
+    parked: Option<Arc<registry::AwaitingFollowup>>,
     prefs: &registry::FollowupPrefs,
     message: impl FnOnce() -> Result<String, String>,
 ) -> Result<Option<String>, String> {
-    let Some(awaiting) = session_id.and_then(|id| registry.take_awaiting_followup(id)) else {
+    let Some(awaiting) = parked else {
         return Ok(None);
     };
-    let idle_run = awaiting.run_id;
-    let kill_idle = |registry: &Arc<ProcessRegistry>, run: &str| {
-        let registry = Arc::clone(registry);
-        let run = run.to_string();
-        async move {
-            let _ = tauri::async_runtime::spawn_blocking(move || registry.kill(&run)).await;
+    let line = (&awaiting.prefs == prefs).then(message).transpose()?;
+    if !registry.take_awaiting_followup(&awaiting) {
+        return Err("CCGUI_FOLLOWUP_CHANGED".into());
+    }
+    if let Some(line) = line {
+        if registry.write_line(&awaiting.run_id, line).await.is_ok() {
+            return Ok(Some(awaiting.run_id.clone()));
         }
-    };
-    if &awaiting.prefs != prefs {
-        kill_idle(registry, &idle_run).await;
-        return Ok(None);
     }
-    let line = message()?;
-    if registry.write_line(&idle_run, line).await.is_ok() {
-        return Ok(Some(idle_run));
-    }
-    kill_idle(registry, &idle_run).await;
+    let registry = Arc::clone(registry);
+    let _ = tauri::async_runtime::spawn_blocking(move || registry.kill(&awaiting.run_id)).await;
     Ok(None)
 }
 /// Body of [`send_message_inner`] once the run id is reserved: the caller id
@@ -1352,10 +1348,7 @@ async fn send_reserved(
     let (wsl_tp, mut launch, child_search_path) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
-            // Every user-granted directory rides along as a launch argument, so
-            // a grant approved mid-conversation takes effect on the next send
-            // (each send is a fresh process). Tool-less runs have no file tool
-            // to hand them to.
+            // 授权目录通过启动参数传递。无工具轮次不挂载目录。
             let additional_dirs = if no_tools {
                 Vec::new()
             } else {
@@ -1697,6 +1690,7 @@ async fn send_reserved(
             // snapshot the launch settings so a later send can detect drift.
             followup: (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| {
                 registry::FollowupPrefs {
+                    additional_dirs: launch.req.additional_dirs.clone(),
                     model: launch.req.model.clone(),
                     effort: launch.req.effort.clone(),
                     permission: launch.req.permission.clone(),
@@ -3347,6 +3341,7 @@ mod retry_lifecycle_tests {
 
     fn test_followup_prefs() -> registry::FollowupPrefs {
         registry::FollowupPrefs {
+            additional_dirs: Vec::new(),
             model: None,
             effort: None,
             permission: None,
@@ -3382,14 +3377,25 @@ mod retry_lifecycle_tests {
         core.dispatch_event(&mut state, done());
         assert!(!state.saw_done, "the run must stay open for the follow-up turn");
         assert_eq!(
-            registry.take_awaiting_followup("s-1").map(|a| a.run_id).as_deref(),
+            registry
+                .awaiting_followup("s-1")
+                .as_ref()
+                .map(|a| a.run_id.as_str()),
             Some("bg-run")
         );
-        registry.set_awaiting_followup("s-1", "bg-run", test_followup_prefs());
 
-        core.dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 0 });
-        core.dispatch_event(&mut state, EngineEvent::Delta("later".to_string()));
-        assert!(registry.take_awaiting_followup("s-1").is_none(), "resumed run is no longer idle");
+        let parked = registry.awaiting_followup("s-1");
+        let send = deliver_to_idle_followup(&registry, parked, &test_followup_prefs(), || {
+            core.dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 0 });
+            core.dispatch_event(&mut state, EngineEvent::Delta("later".to_string()));
+            Ok("overlapping send".into())
+        })
+        .await;
+        assert_eq!(send.unwrap_err(), "CCGUI_FOLLOWUP_CHANGED");
+        assert!(
+            registry.awaiting_followup("s-1").is_none(),
+            "resumed run is no longer idle"
+        );
 
         core.dispatch_event(&mut state, done());
         assert!(state.saw_done);
@@ -3586,12 +3592,16 @@ mod retry_lifecycle_tests {
             &[
                 json!({"type":"system","subtype":"background_tasks_changed",
                     "tasks":[{"task_id":"bg1","task_type":"local_agent"}]}),
+                claude_text_delta("parent started"),
                 claude_result(),
                 // CLI 2.1.346 sends child tool results as full user messages.
                 json!({"type":"assistant","parent_tool_use_id":"agent1",
                     "message":{"model":"child-model","content":[{"type":"tool_use","id":"read1","name":"Read"}]}}),
                 json!({"type":"user","parent_tool_use_id":"agent1","message":{"content":[
                     {"type":"tool_result","tool_use_id":"read1","content":"child output"}]}}),
+                json!({"type":"stream_event","parent_tool_use_id":"agent1","event":{
+                    "type":"content_block_delta","index":0,
+                    "delta":{"type":"text_delta","text":"child output"}}}),
                 json!({"type":"system","subtype":"task_notification","task_id":"bg1","status":"completed"}),
                 claude_tasks_changed(&[]),
                 followup,
@@ -3600,8 +3610,11 @@ mod retry_lifecycle_tests {
         )
         .await;
         let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["done", "turn_resumed", "delta", "done"]);
-        assert_eq!(events[2]["data"], "parent reply");
+        assert_eq!(kinds, ["delta", "done", "turn_resumed", "delta", "done"]);
+        assert_eq!(events[0]["data"], "parent started");
+        assert_eq!(events[3]["data"], "parent reply");
+        let output = json!(events).to_string();
+        assert!(!output.contains("read1") && !output.contains("child output"));
     }
 
     /// Event order captured from the real CLI (`run_in_background` Bash):
@@ -3800,6 +3813,46 @@ mod retry_lifecycle_tests {
         child
     }
 
+    #[tokio::test]
+    async fn invalid_image_keeps_idle_followup_available_for_retry() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let mut child = idle_followup_child(&registry, "idle-run", "s-1").await;
+        let prefs = test_followup_prefs();
+        let bad =
+            deliver_to_idle_followup(&registry, registry.awaiting_followup("s-1"), &prefs, || {
+                images::claude_stdin_message("bad", &["".into()], std::path::Path::new("."))
+            })
+            .await;
+        assert!(bad.is_err());
+        assert!(registry.is_awaiting_followup("idle-run"));
+        let retry =
+            deliver_to_idle_followup(&registry, registry.awaiting_followup("s-1"), &prefs, || {
+                Ok("retry".into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(retry.as_deref(), Some("idle-run"));
+        let _ = child.kill().await;
+    }
+
+    #[tokio::test]
+    async fn background_resume_during_message_preparation_rejects_stale_send() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let mut child = idle_followup_child(&registry, "idle-run", "s-1").await;
+        let prefs = test_followup_prefs();
+        let result =
+            deliver_to_idle_followup(&registry, registry.awaiting_followup("s-1"), &prefs, || {
+                registry.clear_awaiting_followup("idle-run");
+                // 同一进程在下一轮结束后可以再次驻留，旧发送不能领取新登记。
+                registry.set_awaiting_followup("s-1", "idle-run", prefs.clone());
+                Ok("stale".into())
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(registry.is_awaiting_followup("idle-run"));
+        let _ = child.kill().await;
+    }
+
     /// A send on a session whose process idles for a background follow-up goes
     /// into that live process under its own run id, so the task keeps running.
     #[tokio::test]
@@ -3809,7 +3862,7 @@ mod retry_lifecycle_tests {
         let mut child = idle_followup_child(&registry, "idle-run", "s-1").await;
 
         let delivered =
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), || {
+            deliver_to_idle_followup(&registry, registry.awaiting_followup("s-1"), &test_followup_prefs(), || {
                 Ok("{\"type\":\"user\"}".to_string())
             })
             .await
@@ -3843,7 +3896,7 @@ mod retry_lifecycle_tests {
         let registry = Arc::new(ProcessRegistry::default());
         let make = || Ok("{}".to_string());
         assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), make)
+            deliver_to_idle_followup(&registry, registry.awaiting_followup("s-1"), &test_followup_prefs(), make)
                 .await
                 .unwrap(),
             None
@@ -3864,12 +3917,12 @@ mod retry_lifecycle_tests {
             .await
             .take();
         assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-2"), &test_followup_prefs(), make)
+            deliver_to_idle_followup(&registry, registry.awaiting_followup("s-2"), &test_followup_prefs(), make)
                 .await
                 .unwrap(),
             None
         );
-        assert!(registry.take_awaiting_followup("s-2").is_none());
+        assert!(registry.awaiting_followup("s-2").is_none());
         let _ = child.kill().await;
     }
 
@@ -3885,13 +3938,13 @@ mod retry_lifecycle_tests {
             model: Some("opus".to_string()),
             ..test_followup_prefs()
         };
-        let delivered = deliver_to_idle_followup(&registry, Some("s-3"), &drifted, || {
+        let delivered = deliver_to_idle_followup(&registry, registry.awaiting_followup("s-3"), &drifted, || {
             panic!("the prompt must not be built for a mismatched process")
         })
         .await
         .unwrap();
         assert_eq!(delivered, None);
-        assert!(registry.take_awaiting_followup("s-3").is_none());
+        assert!(registry.awaiting_followup("s-3").is_none());
         // kill() goes through spawn_blocking; the run's killed flag is how a
         // child-less entry records it (the real path start_kills the child).
         let killed = registry.get("idle-run").unwrap().killed;
@@ -3921,7 +3974,7 @@ mod retry_lifecycle_tests {
             },
         )
         .await;
-        let delivered = deliver_to_idle_followup(&registry, Some("s-cu"), &test_followup_prefs(), || {
+        let delivered = deliver_to_idle_followup(&registry, registry.awaiting_followup("s-cu"), &test_followup_prefs(), || {
             panic!("the prompt must not reach the computer-use process")
         })
         .await

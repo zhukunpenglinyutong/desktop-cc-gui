@@ -208,6 +208,7 @@ export const ko: Messages = {
     editSession: "세션 편집",
     refreshSessionRendering: "렌더링 새로고침",
     sessionRefreshing: "세션 렌더링 새로고침 중…",
+    followupChanged: "백그라운드 작업 상태가 변경되어 메시지를 보내지 못했습니다. 현재 답변이 끝나면 다시 시도하세요.",
     sessionEditRunning: "실행 중인 세션을 중지한 뒤 세션 파일을 편집하세요.",
     sessionRefreshRunning: "실행 중인 세션을 중지한 뒤 렌더링을 새로고침하세요.",
     sessionRefreshFailed: "세션 렌더링 새로고침 실패: {{error}}",

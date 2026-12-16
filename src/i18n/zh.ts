@@ -215,6 +215,7 @@ export const zh = {
     editSession: "编辑会话",
     refreshSessionRendering: "刷新渲染",
     sessionRefreshing: "正在刷新会话渲染…",
+    followupChanged: "后台任务状态已变化，消息未发送。请在当前回复结束后重试。",
     sessionEditRunning: "请先停止正在运行的会话，再编辑会话文件。",
     sessionRefreshRunning: "请先停止正在运行的会话，再刷新渲染。",
     sessionRefreshFailed: "刷新会话渲染失败：{{error}}",

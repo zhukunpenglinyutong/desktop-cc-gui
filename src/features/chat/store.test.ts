@@ -762,6 +762,26 @@ describe("compactContext and refreshSessionUsage", () => {
     history.resolve({ messages: [], nextBefore: null, subagentHistory: [] });
   });
 
+  it("keeps a resumed background turn live when an overlapping send fails", async () => {
+    const tab = { engine: "claude", sessionId: "race", workspacePath: WS };
+    const key = "claude/race";
+    const event = { runId: "parked", sessionId: "race", engine: "claude" };
+    useChatStore.setState({
+      active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked"] } },
+    });
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([{ ...event, seq: 2, kind: "turn_resumed", data: null }], engineDeps());
+      throw new Error("CCGUI_FOLLOWUP_CHANGED");
+    });
+    await useChatStore.getState().send("hello", []);
+    expect(useChatStore.getState().bySession[key].streaming).toBe(true);
+    expect(useChatStore.getState().streamingByKey[key]).toBe(true);
+    expect(useChatStore.getState().bySession[key].error).toBeTruthy();
+    handleEngineEvents([{ ...event, seq: 3, kind: "done", data: {} }], engineDeps());
+    expect(useChatStore.getState().bySession[key].streaming).toBe(false);
+  });
+
   it("refreshes again when a send fails before any engine event", async () => {
     const tab = { engine: "codex", sessionId: "failed-send", workspacePath: WS };
     const key = "codex/failed-send";

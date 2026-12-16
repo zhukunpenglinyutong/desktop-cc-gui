@@ -1034,16 +1034,13 @@ const APPROVAL_PLAN_EXIT: &str = r#"echo '{"type":"control_request","request_id"
 const APPROVAL_RECORD_REPLY: &str =
     "read -r reply\nprintf '%s\\n' \"$reply\" > reply.json\nsleep 30\n";
 
-/// Fake `claude` that runs `body` after reading the prompt line.
 #[cfg(unix)]
-async fn start_approval_run(
+fn fake_claude_app(
     tag: &str,
     body: &str,
-    permission: &str,
 ) -> (
     tauri::App<tauri::test::MockRuntime>,
     Arc<Mutex<Vec<Value>>>,
-    String,
     std::path::PathBuf,
 ) {
     use std::os::unix::fs::PermissionsExt;
@@ -1058,6 +1055,22 @@ async fn start_approval_run(
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
     let (app, events) = build_app(&home);
+    (app, events, workspace)
+}
+
+/// Fake `claude` that runs `body` after reading the prompt line.
+#[cfg(unix)]
+async fn start_approval_run(
+    tag: &str,
+    body: &str,
+    permission: &str,
+) -> (
+    tauri::App<tauri::test::MockRuntime>,
+    Arc<Mutex<Vec<Value>>>,
+    String,
+    std::path::PathBuf,
+) {
+    let (app, events, workspace) = fake_claude_app(tag, body);
     let run = engine::send_message(
         app.state(),
         "claude".into(),
@@ -1120,6 +1133,75 @@ fn assert_unshown_deny(reply: &Value) {
             .is_some_and(|m| m.contains("could not be shown to the user")),
         "{response}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_rechecks_engine_and_directory_grants() {
+    use ccgui_next_lib::config::{set_engine_enabled, LOCAL_PROVIDER_ID};
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        "printf '%s\\n' \"$@\" > launch-args\n",
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        "read -r next\n",
+    ]
+    .concat();
+    let (app, events, workspace) = fake_claude_app("parked-grants", &body);
+    let home = workspace.parent().unwrap();
+    assert_eq!(ccgui_next_lib::paths::app_home(), home.join(".ccgui-next"));
+    std::fs::create_dir_all(home.join(".ccgui-next")).unwrap();
+    let state = app.state::<AppState>();
+    let send = |session| {
+        engine::send_message(
+            app.state(),
+            "claude".into(),
+            workspace.to_string_lossy().into(),
+            session,
+            "go".into(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            Some("auto".into()),
+            Some(LOCAL_PROVIDER_ID.into()),
+            None,
+            None,
+            None,
+        )
+    };
+    let mut run = send(None).await.unwrap().run_id;
+    eventually(|| position(&events, "done"))
+        .await
+        .expect("done");
+    set_engine_enabled(app.state(), "claude".into(), false).unwrap();
+    let disabled = send(Some("bg-1".into())).await;
+    set_engine_enabled(app.state(), "claude".into(), true).unwrap();
+    assert!(matches!(disabled, Err(e) if e.contains("disabled")));
+    assert!(state.processes.is_awaiting_followup(&run));
+
+    let extra = home.join("extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    let path = extra.to_str().unwrap();
+    for granted in [true, false] {
+        if granted {
+            state.db.add_granted_root(path).unwrap();
+        } else {
+            state.db.remove_granted_root(path).unwrap();
+        }
+        let next = send(Some("bg-1".into())).await.unwrap().run_id;
+        assert_ne!(next, run);
+        eventually(|| state.processes.is_awaiting_followup(&next).then_some(()))
+            .await
+            .expect("replacement parked");
+        let args = std::fs::read_to_string(workspace.join("launch-args")).unwrap();
+        assert_eq!(args.lines().any(|arg| arg == path), granted);
+        run = next;
+    }
+    let _ = engine::interrupt_run(app.state(), run).await;
 }
 
 #[cfg(unix)]
