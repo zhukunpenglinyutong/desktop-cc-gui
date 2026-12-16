@@ -35,7 +35,6 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
       zh: `✨ 对话与阅读
 - **新增「始终显示回复明细」**（#1622）。在「设置 → 通用」开启后，每条已完成回复下方都会显示时间、耗时、用量和模型。默认仍在悬停时显示。下一轮开始后，之前的回复明细也能继续查看。
 - **Markdown 预览记住每个文件的阅读位置**（#1638）。切回已打开的页签，或进入编辑模式后未改动就返回预览，都可以接着读。手动滚动或查找定位后，图片加载不会再把你拉回旧位置。
-- **外网中转支持 Wrangler 浏览器登录部署**：部署菜单保留一键部署与下载源码，并新增官方授权登录。应用自动准备私有运行时，支持多账户和 workers.dev 子域选择；替换现有 Worker 前要求确认。上传前可取消，上传后由后端完成保存与凭据清理；部署成功但保存或启用失败时仍回填新 URL/KEY 并显示错误。登录凭据不进入前端，也不读取现有 Wrangler 或系统凭据。
 
 🗂️ 上下文压缩与会话历史
 - **本地 Codex 使用原生压缩命令**（#1628）。点击「压缩」或触发自动压缩时，应用直接调用 Codex App Server。停止时会请求中断当前压缩，给 Codex 时间保存记录。重开会话后，已识别的压缩摘要显示为「已压缩上下文」，最后一条真实回复仍保留明细和分支入口。
@@ -53,7 +52,6 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
       en: `✨ Chat and reading
 - **Always show reply details** (#1622). Enable this in Settings → General to keep the time, duration, token usage and model visible under each completed reply. Hover remains the default. Details for earlier replies stay available while the next reply streams.
 - **Markdown previews remember your place in each open file** (#1638). Pick up where you left off when switching tabs or returning from edit mode without making changes. Once you scroll or jump to a search result, loading images won't pull you back to the old position.
-- **Deploy a relay through Wrangler browser login**: The deployment menu keeps one-click deployment and source download, and adds official browser authorization. CC GUI prepares a private runtime, supports account and workers.dev subdomain selection, and requires confirmation before replacing an existing Worker. You can cancel before upload; after upload, the backend completes persistence and credential cleanup. If deployment succeeds but saving or enabling the address fails, the new URL/key are still filled in and the error is shown. Login credentials never enter the frontend, and existing Wrangler or OS credentials are not read.
 
 🗂️ Context compaction and history
 - **Local Codex sessions use native compaction** (#1628). Manual and automatic compaction now go through Codex App Server. Stop requests an interrupt and gives Codex time to save the turn. When you reopen a session, recognized summaries appear as compaction markers. Reply details and the fork action stay with the last actual reply.
@@ -376,6 +374,22 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
 - **Skipping a question no longer raises a bogus permission card**: a skip used to be sent as a denial, so CodeBuddy recorded it in the turn's permission denials, the app showed a "permission required" card plus a system notification, and the model received an error result. It now sends CodeBuddy's native skip and the turn continues. An empty answer counts as a skip; a malformed answer fails before submission and leaves the card retryable; declined or skipped questions are no longer parsed into a grant card.
 - **Long CLI model names are fully readable** (#1482, fixes #1477): the model flyout widens to fit its content up to 480px, opens on whichever side has room with 16px from the viewport edge, and wraps model names and descriptions instead of truncating them, including unbroken long strings. The composer trigger's hover tooltip now carries the full model name, the model ID when it differs and the effort level. The width is locked to what it was before a search, so filtering out long names no longer shifts the flyout or the search field; closing the menu by clicking outside also clears the search; channel names wrap to show the full name and expanding the channel list no longer widens the flyout.
 - **One fork entry per turn**: when tool calls split a reply into several segments, each segment used to show its own fork icon. The entry now appears only on the last segment of the turn, reveals on hover or keyboard focus, keeps copy always visible, and stays in place as a disabled placeholder while streaming.`,
+    },
+  },
+  {
+    version: "1.2.2",
+    date: "2026-11-05",
+    content: {
+      zh: `新功能
+- **中转登录部署**：设置 → 远程访问 → 外网访问的部署按钮改为下拉菜单，依次为「一键部署 / 登录部署 / 下载源码」。保留原 API Token 部署和源码下载，新增官方 Wrangler 浏览器授权；首次自动准备独立的 Node/Wrangler，无需手动安装。单账户自动继续，多账户选择目标，首次使用可设置 workers.dev 子域，已有 Worker 需确认覆盖和更换密钥。部署后自动保存并回填 URL/KEY。
+- **CI 测试隔离**：状态条的 UI/会话恢复测试改用独立 IPC 夹具，避免真实 WebSocket 重连在测试环境销毁后触发异常；生产通信逻辑和现有行为断言保持不变。
+- **临时授权保护**：登录资料使用独占占用标记；正常退出等待本次任务清理，重启只回收已失去占用的新格式目录，不删除其他实例的活跃登录或无法判定归属的旧格式目录。Windows 凭证目录及其子项仅授予当前用户访问。普通文件读取、搜索、复制、剪贴板导出、预览、附件与插件目录资源不能访问中转工具及认证目录，包含便携模式。
+- **授权与失败处理**：一次登录仅供一次部署任务使用，不跨任务或重启复用；不读取用户现有 Wrangler 凭据或系统凭据库，授权 Token 不通过登录接口进入前端。结束后尝试撤销本次授权并清理本地临时文件；本地清理不等于 Cloudflare 已确认撤销，也不退出浏览器中的 Cloudflare 会话。上传前可取消；上传开始后由后端完成保存与清理，离开设置页不丢失新密钥。上传成功但保存或地址启用失败时，仍回填新 URL/KEY 并明确报错，不误报成功。登录部署仅限桌面端。`,
+      en: `Features
+- **Deploy a relay through browser login**: Settings → Remote access → Internet access now offers an ordered dropdown: Deploy / Login & deploy / Download source. Existing API Token deployment and source export remain available. Official Wrangler authorization uses an automatically prepared, private Node/Wrangler runtime. One account proceeds automatically; multiple accounts require a choice, a missing workers.dev subdomain prompts for setup, and replacing an existing Worker requires explicit consent. The relay URL/key are saved and filled in automatically.
+- **CI test isolation**: status-strip UI/session-restoration tests now use isolated IPC fixtures, preventing real WebSocket reconnect callbacks after test-environment teardown. Production transport behavior and existing behavioral assertions are unchanged.
+- **Temporary credential protection**: exclusive leases distinguish active logins from abandoned profiles. Normal exit waits for task cleanup; startup recovers abandoned marked profiles without deleting another instance's active login or guessing ownership of legacy unmarked directories. Windows credential directories inherit current-user-only access. Generic file reads, search, copy, clipboard export, previews, attachments and plugin directory assets cannot access relay tools or credentials, including portable mode.
+- **Authorization and failure handling**: one login serves one deployment task and is never reused across tasks or restarts. Existing Wrangler credentials and the OS credential store are untouched; login IPC never returns OAuth tokens. Completion attempts revocation and removes local credentials; local cleanup does not confirm Cloudflare revocation or log the browser out of Cloudflare. Cancellation is available before upload; once uploading, the backend owns persistence and cleanup even if settings are closed. Post-upload save or activation failures retain the new URL/key and report the error instead of showing success. Login deployment is desktop-only.`,
     },
   },
   {
