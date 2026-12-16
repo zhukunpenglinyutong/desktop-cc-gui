@@ -29,7 +29,6 @@ import {
   EMPTY_SESSION,
   appendToolMessages,
   applyPendingStream,
-  applyStreamParts,
   bufferStreamPart,
   drainPending,
   staleRunKey,
@@ -1446,14 +1445,10 @@ function onError(
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
-    let messages = pending
-      ? applyStreamParts(
-          cur.messages,
-          pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
-          pending.effort ?? stampedEffort(deps, event.engine, key),
-        )
-      : cur.messages;
+    let messages = applyPendingStream(
+      cur, pending, deps.get().models[event.engine] || null,
+      stampedEffort(deps, event.engine, key),
+    );
     messages = settleLiveRowsForRun(messages, event.runId);
     const durationMs = cur.turnStartedAt
       ? Math.max(0, Date.now() - cur.turnStartedAt)
@@ -2122,7 +2117,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     ? mergeUsage(doneUsageSnapshot, settledUsage)
     : turnTotals
     ? mergeUsage(usageSnapshot(turnTotals, cacheReadReported), settledUsage)
-    : doneOccupancy === data.usage
+    : doneOccupancy != null && doneOccupancy === data.usage
         ? settledUsage
     : doneUsageSnapshot
         ? mergeUsage(doneUsageSnapshot, settledUsage)
@@ -2133,14 +2128,10 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
-    let messages = pending
-      ? applyStreamParts(
-          cur.messages,
-          pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
-          pending.effort ?? stampedEffort(deps, event.engine, key),
-        )
-      : cur.messages;
+    let messages = applyPendingStream(
+      cur, pending, deps.get().models[event.engine] || null,
+      stampedEffort(deps, event.engine, key),
+    );
     messages = settleLiveRowsForRun(messages, event.runId);
     const turnStart = cur.turnStartedAt ?? prev.turnStartedAt;
     const durationMs = turnStart ? Math.max(0, Date.now() - turnStart) : null;

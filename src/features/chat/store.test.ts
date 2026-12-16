@@ -114,7 +114,9 @@ function engineDeps(): EngineEventDeps {
 describe("joining a running session during history loading", () => {
   beforeEach(resetStore);
 
-  it.each([false, true])("keeps the new turn's matching prefix after compaction (model update=%s)", async (updateModel) => {
+  it.each([
+    [false, "done"], [true, "done"], [false, "error"], [true, "error"],
+  ] as const)("keeps the new turn's matching prefix after compaction (model update=%s, terminal=%s)", async (updateModel, terminal) => {
     const event = { engine: "claude", sessionId: "review", runId: "r1644" };
     const page = Promise.withResolvers<SessionPage>();
     vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
@@ -134,7 +136,7 @@ describe("joining a running session during history loading", () => {
     if (updateModel) handleEngineEvents([{ ...event, seq: 2, kind: "model", data: "new" }], engineDeps());
     handleEngineEvents([
       { ...event, seq: 3, kind: "delta", data: "，第二问已完成🙂" },
-      { ...event, seq: 4, kind: "done", data: { usage: null } },
+      { ...event, seq: 4, kind: terminal, data: terminal === "done" ? { usage: null } : "request failed" },
     ], engineDeps());
     const rows = useChatStore.getState().bySession["claude/review"].messages;
     expect(rows.map(m => m.text)).toEqual(["第一问", "OK", "上轮已压缩", "OK，第二问已完成🙂"]);

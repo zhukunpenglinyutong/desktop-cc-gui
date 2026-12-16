@@ -346,7 +346,10 @@ function MessageMeta({ message, alwaysVisible = false }: { message: Message; alw
   );
   if (parts.length === 0 && !check && !hasPerformance) return null;
   return (
-    <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+    <span className={cx(
+      "inline-flex min-w-0 flex-wrap items-center gap-1.5",
+      !alwaysVisible && "opacity-0 transition-opacity duration-150 group-hover:opacity-100",
+    )}>
       {hasPerformance && performance.tokensPerSecond !== null && (
         <span className="rounded-md border border-separator-border bg-background-secondary-default px-1.5 py-0.5 text-caption-2-medium tabular-nums text-text-secondary"
           title={t("chat.metaGenerationSpeedTooltip")}>
@@ -365,10 +368,7 @@ function MessageMeta({ message, alwaysVisible = false }: { message: Message; alw
         </span>
       )}
       {(parts.length > 0 || check) && (
-        <span className={cx(
-          "text-caption-1-regular tabular-nums text-text-tertiary",
-          !alwaysVisible && "opacity-0 transition-opacity duration-150 group-hover:opacity-100",
-        )}>
+        <span className="text-caption-1-regular tabular-nums text-text-tertiary">
           {parts.join(" · ")}
           {/* Recorded at settle: the response check outlives the tail indicator. */}
           {check && (

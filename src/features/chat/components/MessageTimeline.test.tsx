@@ -507,7 +507,8 @@ describe("assistant message actions", () => {
 
   it.each([false, true])("keeps observed tool pauses separate from history (history=%s)", async (history) => {
     const key = "codex/observer";
-    const event = { engine: "codex", sessionId: "observer", runId: "remote-turn" };
+    // Terminal tombstones outlive routing cleanup; each case is a distinct run.
+    const event = { engine: "codex", sessionId: "observer", runId: `remote-turn-${history}` };
     const previous = useChatStore.getState();
     const messages = history ? [
       { seq: 1, role: "user", text: "问题", ts: null },
