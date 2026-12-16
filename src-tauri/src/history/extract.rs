@@ -2810,7 +2810,8 @@ mod tests {
                 input.as_bytes(),
                 &extractor_for(engine, ImageMode::Collect),
                 &HashSet::new(),
-            );
+            )
+            .unwrap();
             assert_eq!(parsed.messages.len(), 2, "{engine}");
             assert_eq!(parsed.messages[0].role, "user");
             assert_eq!(parsed.messages[1].role, COMPACT_SUMMARY_ROLE);
