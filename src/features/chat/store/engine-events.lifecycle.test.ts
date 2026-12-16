@@ -440,14 +440,23 @@ describe("binding a run that outran the send result", () => {
     expect(filterInternalFrameDelta("run-early", "")).toBe("");
   });
 
-  it("binds an event that arrives before the send result to the unique pending run", async () => {
-    await pending("placeholder-2");
+  it("keeps a new-session event unbound until its send result identifies the run id", async () => {
+    const settleLaunch = await pending("placeholder-2");
     handleEngineEvents(
-      [{ runId: "run-late", sessionId: null, engine: "claude", seq: 1, kind: "delta", data: "" }],
+      [{ runId: "run-late", sessionId: "phone-session", engine: "claude", seq: 1, kind: "delta", data: "" }],
       fakeDeps(),
     );
 
-    // Bound to the real run id: its frame is now filtered and routed.
+    const frame = '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>';
+    expect(filterInternalFrameDelta("run-late", frame)).toBe(frame);
+    bindRunLifecycle("placeholder-2", "run-late", "desktop-session");
+    settleLaunch();
+    const deps = fakeDeps();
+    routeRun("run-late", "claude/desktop-session");
+    replayBufferedEngineEvents("run-late", deps as never);
+
+    // Once the desktop send result identifies this run, its buffered events
+    // are replayed onto the desktop session lifecycle.
     expect(filterInternalFrameDelta("run-late", '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>')).toBe("");
   });
 
@@ -616,10 +625,13 @@ describe("binding a run that outran the send result", () => {
 
     // Two same-engine sends make the first snapshot ambiguous: it is buffered.
     handleEngineEvents([snapshot(1, "first")], deps as never);
-    // The other send resolves, leaving exactly one owner candidate.
+    // The other send resolves, but that cannot identify this event's owner.
     bindRunLifecycle("placeholder-b", "run-late");
-    // The next snapshot identifies the owner by itself and must not leapfrog
-    // the buffered prefix.
+    // The initiating send result supplies the identity; replay its buffered
+    // prefix before accepting later events for that run.
+    bindRunLifecycle("placeholder-a", "run-y");
+    routeRun("run-y", key);
+    replayBufferedEngineEvents("run-y", deps as never);
     handleEngineEvents([snapshot(2, "second")], deps as never);
     // A terminal event settles the turn and cleans the run's lifecycle; the
     // buffered prefix must already be part of the transcript.
