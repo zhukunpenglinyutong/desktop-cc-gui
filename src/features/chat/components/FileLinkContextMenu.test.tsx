@@ -5,6 +5,12 @@ import { ipc } from "@/lib/ipc";
 import { FileLinkContextMenu, type FileLinkMenuState } from "./FileLinkContextMenu";
 
 const platform = vi.hoisted(() => ({ isWeb: false }));
+// ipc subscribes to settings://changed on import, before the method spies
+// exist. Keep that subscription off jsdom's WebSocket and its retry timer.
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/transport")>(),
+  listen: vi.fn(async () => () => {}),
+}));
 vi.mock("@/lib/platform", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/platform")>(),
   get isWeb() {

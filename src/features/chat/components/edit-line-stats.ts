@@ -1,5 +1,5 @@
 import type { Message } from "@/lib/ipc";
-import { isEditToolLabel } from "./agent-task-steps";
+import { editToolRows } from "./agent-task-steps";
 
 /** Parsed arguments of an edit-class tool call ({ old_string, new_string,
  * file_path }, plus the write/patch variants). */
@@ -270,13 +270,12 @@ const sharedEditLineCache = new WeakMap<Message, EditLineStat | null>();
  * Repeated edits of one path accumulate — the session's total churn, not the
  * last call's.
  */
-export function createEditLineStatsBuilder() {
+export function createEditLineStatsBuilder(workspacePath = "") {
   const cache = sharedEditLineCache;
-  let previous: Message[] = [];
+  let previous: readonly Message[] = [];
   let stats = new Map<string, EditLineStat>();
   return (messages: Message[]): Map<string, EditLineStat> => {
-    const edits = messages.filter(message => message.role === "tool" && message.path &&
-      isEditToolLabel(message.text) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(message.path));
+    const edits = editToolRows(messages, workspacePath);
     if (edits.length === previous.length && edits.every((message, index) => message === previous[index])) return stats;
     const next = new Map<string, EditLineStat>();
     for (const message of edits) {

@@ -1,4 +1,5 @@
 import { AGENT_STATUS_ROLE, type Message, type TodoItem, type TodosPayload } from "@/lib/ipc";
+import { editedFileRows } from "../edit-results";
 
 export type AgentTaskStepState = "active" | "complete";
 
@@ -662,28 +663,20 @@ export function deriveAgentTaskSteps(
   return steps;
 }
 
-/**
- * Unique files touched by edit-class tools across the whole loaded session,
- * in first-edit order — the reference app's contract: the 已编辑 pill is
- * session-scoped (survives turn boundaries and history reopen), not
- * turn-scoped. Paths come from the tool start's path arg, so only edits
- * with a real file target count.
- */
-export function deriveEditedFiles(messages: Message[]): string[] {
-  const seen = new Set<string>();
-  const files: string[] = [];
-  for (let i = 0; i < messages.length; i++) {
-    const message = messages[i];
-    if (message.role !== "tool" || !message.path) continue;
-    if (!isEditToolLabel(message.text)) continue;
-    // Tool rows also record non-file targets (xd:// device endpoints, URLs)
-    // — real file paths never carry a URI scheme.
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(message.path)) continue;
-    if (seen.has(message.path)) continue;
-    seen.add(message.path);
-    files.push(message.path);
+/** Failed edits can only contribute confirmed per-file results. */
+export function editToolRows(messages: Message[], workspacePath: string): readonly Message[] {
+  const rows: Message[] = [];
+  for (const message of messages) {
+    if (message.role === "tool" && isEditToolLabel(message.text)) {
+      for (const row of editedFileRows(message, workspacePath)) rows.push(row);
+    }
   }
-  return files;
+  return rows;
+}
+
+/** Unique files across the loaded session in first-edit order. */
+export function deriveEditedFiles(messages: Message[], workspacePath: string): string[] {
+  return [...new Set(editToolRows(messages, workspacePath).map(row => row.path!))];
 }
 
 /**
