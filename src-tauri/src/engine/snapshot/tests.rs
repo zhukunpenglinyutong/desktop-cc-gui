@@ -313,6 +313,18 @@ fn late_codex_delete_restores_the_exact_original_bytes() {
 
 #[cfg(unix)]
 #[test]
+fn restoring_deleted_file_keeps_captured_special_mode_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = Workspace::new();
+    restore_file(&ws.0, "restored", Some((b"contents".to_vec(), 0o4751)), None)
+        .unwrap();
+    assert_eq!(fs::read(ws.0.join("restored")).unwrap(), b"contents");
+    assert_eq!(fs::metadata(ws.0.join("restored")).unwrap().permissions().mode() & 0o7777, 0o4751);
+}
+
+#[cfg(unix)]
+#[test]
 fn permission_only_changes_conflict_in_preview_and_restore() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -441,35 +453,35 @@ fn ambiguous_codex_turn_still_invalidates_an_earlier_delete_snapshot() {
     assert!(!ws.0.join("list.txt").exists());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
-fn case_variant_later_delete_conflicts_with_earlier_preview_and_restore() {
+fn unicode_case_variant_later_delete_conflicts_with_earlier_preview_and_restore() {
     let ws = Workspace::new();
     let mut first = ws.turn();
     first.engine = "codex".into();
     first.codex_turn_id = Some("delete-first".into());
     let item = json!({"id":"delete-first","status":"completed",
-        "changes":[{"path":"list.txt","kind":{"type":"delete"},"diff":"v1\n"}]});
+        "changes":[{"path":"café.txt","kind":{"type":"delete"},"diff":"v1\n"}]});
     tools::codex_changes(&mut first, &item, true);
     ws.save(&mut first, "first-session", FIRST);
     let approved = preview(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST)).unwrap();
-    assert_eq!(approved.files, ["list.txt"]);
-    fs::write(ws.0.join("list.txt"), "v2\n").unwrap();
+    assert_eq!(approved.files, ["café.txt"]);
+    fs::write(ws.0.join("café.txt"), "v2\n").unwrap();
     let mut second = ws.turn();
     second.engine = "codex".into();
     second.codex_turn_id = Some("delete-second".into());
     let item = json!({"id":"delete-second","status":"completed",
-        "changes":[{"path":"LIST.txt","kind":{"type":"delete"},"diff":"v2\n"}]});
+        "changes":[{"path":"CAFÉ.txt","kind":{"type":"delete"},"diff":"v2\n"}]});
     tools::codex_changes(&mut second, &item, true);
     ws.save(&mut second, "second-session", SECOND);
-    fs::remove_file(ws.0.join("list.txt")).unwrap();
+    fs::remove_file(ws.0.join("café.txt")).unwrap();
     let stale = preview(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST)).unwrap();
     assert!(stale.files.is_empty());
-    assert_eq!(stale.conflicts, ["list.txt"]);
+    assert_eq!(stale.conflicts, ["café.txt"]);
     let report = restore(&first.db, &ws.0, "codex", "first-session", &ws.0, &anchor(FIRST), &approved.files).unwrap();
     assert!(report.reverted.is_empty());
-    assert_eq!(report.conflicts, ["list.txt"]);
-    assert!(!ws.0.join("list.txt").exists());
+    assert_eq!(report.conflicts, ["café.txt"]);
+    assert!(!ws.0.join("café.txt").exists());
 }
 
 #[test]

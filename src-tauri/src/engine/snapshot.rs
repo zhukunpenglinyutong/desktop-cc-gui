@@ -502,7 +502,8 @@ fn stamp_matches(root: &Path, path: &str, expected: Option<&Stamp>) -> bool {
 
 fn same_path(left: &str, right: &str) -> bool {
     left == right
-        || (cfg!(windows) || cfg!(target_os = "macos")) && left.eq_ignore_ascii_case(right)
+        || (cfg!(windows) || cfg!(target_os = "macos"))
+            && left.to_lowercase() == right.to_lowercase()
 }
 
 fn other_writes(root: &Path, path: &str) -> bool {
@@ -710,10 +711,19 @@ fn restore_file(
         }
         let mut file = options.open(&temporary)?;
         file.write_all(&bytes)?;
+        if after.is_some() {
+            // Replacing the inode must carry forward its owner and native ACL.
+            // This helper also avoids chmod after ACL installation on macOS.
+            let source = File::open(&path)?;
+            crate::history::edit::preserve_source_permissions(&source, &file)
+                .map_err(|_| io::Error::other("could not preserve file security metadata"))?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+            if after.is_none() {
+                file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
+            }
         }
         #[cfg(not(unix))]
         {

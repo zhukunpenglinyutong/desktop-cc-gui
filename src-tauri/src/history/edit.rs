@@ -661,7 +661,7 @@ fn secure_private_backup(_staged: &File) -> Result<(), String> {
 
 /// Preserve access-control semantics, not only mode bits (which can be an ACL
 /// mask). Failure aborts before replacing the source instead of broadening access.
-pub(super) fn preserve_source_permissions(source: &File, staged: &File) -> Result<(), String> {
+pub(crate) fn preserve_source_permissions(source: &File, staged: &File) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
