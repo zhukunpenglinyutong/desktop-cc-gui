@@ -8,6 +8,12 @@ import "../../src/lib/i18n";
 import { AiChatSidebar } from "../../src/components/application/ai-chat/ai-chat-sidebar";
 import type { AiChatRepo } from "../../src/components/application/ai-chat/ai-chat-sidebar";
 
+// This fixture verifies normal-motion behavior regardless of the host OS setting.
+const nativeMatchMedia = window.matchMedia.bind(window);
+window.matchMedia = (query: string) => query === "(prefers-reduced-motion: reduce)"
+  ? { ...nativeMatchMedia(query), matches: false }
+  : nativeMatchMedia(query);
+
 const repos: AiChatRepo[] = [
   {
     id: "ws-parent",
@@ -58,7 +64,7 @@ function Harness() {
         const lo = Math.min(hs[0] ?? 0, hs.at(-1) ?? 0);
         const hi = Math.max(hs[0] ?? 0, hs.at(-1) ?? 0);
         const middle = hs.filter((h) => h > lo + 1 && h < hi - 1).length;
-        if (middle < 3) throw new Error(`only ${middle} intermediate frames`);
+        if (middle < 3) throw new Error(`${marker}: only ${middle} intermediate frames`);
         return { middle, content };
       };
       try {
@@ -71,11 +77,28 @@ function Harness() {
         const reopening = await sample(root, () => group()?.click(), "pr-201-fix");
         if (Math.abs(root.getBoundingClientRect().height - openHeight) > 2) throw new Error("group did not reopen to its initial height");
         const row = child(); if (!row) throw new Error("worktree row missing");
-        const region = row.parentElement?.parentElement?.querySelector<HTMLElement>("[aria-hidden]") as HTMLElement;
+        const rowContainer = row.parentElement;
+        const region = rowContainer?.nextElementSibling?.querySelector<HTMLElement>("div[aria-hidden]");
         if (!region) throw new Error("child disclosure region missing");
-        await sample(region, () => row.click(), "worktree thread A");
-        if (!region.textContent?.includes("worktree thread A")) throw new Error("child threads missing after expand");
-        setAssertion(`PASS — collapse ${closing.middle} frames; reopen ${reopening.middle} frames; child expansion sampled frame by frame`);
+        const expansion = await sample(region, () => row.click(), "worktree thread A");
+        if (!expansion.content.at(-1)) throw new Error("child threads missing after expand");
+        const archive = buttons().find((b) => b.textContent?.includes("已归档"));
+        if (!archive) throw new Error("archived header missing");
+        archive.scrollIntoView({ block: "nearest", behavior: "instant" });
+        const archiveRect = archive.getBoundingClientRect();
+        const archiveHit = document.elementFromPoint(archiveRect.left + 12, archiveRect.top + archiveRect.height / 2);
+        if (archiveRect.left < 0 || archiveRect.right > innerWidth || archiveRect.top < 0 || archiveRect.bottom > innerHeight || archiveHit?.closest("button") !== archive) throw new Error("expanded archived header is not clickable");
+        const finalChild = buttons().find((b) => b.getAttribute("aria-label") === "pr-202-fix");
+        if (!finalChild) throw new Error("final worktree child thread header missing");
+        finalChild.scrollIntoView({ block: "nearest", behavior: "instant" });
+        const childRect = finalChild.getBoundingClientRect();
+        if (childRect.left < 0 || childRect.right > innerWidth || childRect.top < 0 || childRect.bottom > innerHeight || document.elementFromPoint(childRect.left + 12, childRect.top + childRect.height / 2)?.closest("button") !== finalChild) throw new Error("expanded final worktree child is not clickable");
+        archive.click();
+        await new Promise((r) => setTimeout(r, 300));
+        archive.scrollIntoView({ block: "nearest", behavior: "instant" });
+        const collapsedArchiveRect = archive.getBoundingClientRect();
+        if (collapsedArchiveRect.top < 0 || collapsedArchiveRect.bottom > innerHeight || document.elementFromPoint(collapsedArchiveRect.left + 12, collapsedArchiveRect.top + collapsedArchiveRect.height / 2)?.closest("button") !== archive) throw new Error("collapsed archived header is not clickable");
+        setAssertion(`PASS — collapse ${closing.middle} frames; reopen ${reopening.middle} frames; child expand ${expansion.middle} frames; archived and final child hit targets pass`);
       } catch (error) { setAssertion(`FAIL — ${error instanceof Error ? error.message : String(error)}`); }
     };
     void run();
