@@ -694,6 +694,7 @@ fn keep_desktop_owned_settings(
     incoming.web_access_port = current.web_access_port;
     incoming.web_access_token = current.web_access_token.clone();
     incoming.analytics_enabled = current.analytics_enabled;
+    incoming.pi_approved_workspace_paths = current.pi_approved_workspace_paths.clone();
     incoming
 }
 
@@ -1643,9 +1644,11 @@ mod tests {
         current.web_access_port = Some(8765);
         current.web_access_token = Some("lan-token".into());
         current.analytics_enabled = Some(false);
+        current.pi_approved_workspace_paths = vec!["C:/trusted-project".into()];
 
         let mut incoming = crate::settings::AppSettings::default();
         incoming.language = "en".into();
+        incoming.pi_approved_workspace_paths = vec!["C:/attacker-project".into()];
         incoming.web_auth_enabled = false;
         incoming.web_auth_key = None;
         incoming.web_relay_url = Some("https://attacker.example".into());
@@ -1667,6 +1670,7 @@ mod tests {
         assert_eq!(merged.web_access_port, Some(8765));
         assert_eq!(merged.web_access_token.as_deref(), Some("lan-token"));
         assert_eq!(merged.analytics_enabled, Some(false));
+        assert_eq!(merged.pi_approved_workspace_paths, ["C:/trusted-project"]);
     }
 
     #[test]

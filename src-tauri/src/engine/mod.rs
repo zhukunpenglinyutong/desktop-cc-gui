@@ -557,6 +557,7 @@ fn ensure_plan_approval(
 /// a prompt and decides for itself what that means.
 fn honors_native_compact(engine: &str) -> bool {
     matches!(engine, "omp" | "codex")
+}
 /// Resolve the per-engine switch from the already-read settings snapshot.
 /// WSL argv is not path-mapped: refuse before build_command can inspect a
 /// remote workspace on the host or attach a host-only extension path.
