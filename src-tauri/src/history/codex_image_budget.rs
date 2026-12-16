@@ -20,6 +20,7 @@
 
 use base64::Engine as _;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
@@ -36,6 +37,14 @@ const STALE_MAX_EDGE: u32 = 896;
 const STALE_JPEG_QUALITY: u8 = 80;
 const STALE_JPEG_TARGET_BYTES: usize = 256 * 1024;
 const SMALL_JPEG_RECOMPRESS_FLOOR: usize = 128 * 1024;
+const ADAPTIVE_JPEG_QUALITY: u8 = 60;
+const ADAPTIVE_JPEG_MAX_BYTES: usize = 96 * 1024;
+const ADAPTIVE_JPEG_MAX_EDGE: u32 = 384;
+const LARGE_LINE_THRESHOLD: usize = 256 * 1024;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const SMALL_STRING_CAP: usize = 256;
+const STRING_PREFIX_CAP: usize = 64;
+const FIRST_LINE_READ_LIMIT: u64 = 256 * 1024;
 const MAX_PENDING_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,7 +144,7 @@ fn try_limit_rollout(
     let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) else {
         return Ok(());
     };
-    let Some(path) = crate::engine::codex_usage::rollout_path(home, session_id) else {
+    let Some(path) = crate::engine::codex_usage::rollout_path_for_rewrite(home, session_id) else {
         return Ok(());
     };
     let before = std::fs::metadata(&path)
@@ -196,6 +205,7 @@ struct RolloutScan {
     snapshot_len: u64,
     writable: bool,
     active_offsets: HashSet<u64>,
+    readonly_images: HashMap<u64, usize>,
     sizes: Vec<usize>,
 }
 
@@ -207,6 +217,639 @@ struct ReplayLine {
     image_sizes: Vec<usize>,
 }
 
+const CONTEXTUAL_PREFIXES: &[&str] = &[
+    "<environment_context>",
+    "<user_instructions>",
+    "<permissions instructions>",
+    "<model_switch>",
+    "<managed_developer_instructions>",
+    "<persistent_mode>",
+    "<apps_instructions>",
+    "<collaboration_mode>",
+    "<multi_agent_role>",
+    "<environments_instructions>",
+    "<git_attribution>",
+    "<plugins_instructions>",
+    "<realtime_conversation>",
+    "<skills_instructions>",
+    "<tools>",
+    "<personality_spec>",
+    "<token_budget>",
+    "<context_window>",
+    "<context_window_guidance>",
+    "<rollout_budget>",
+];
+
+#[derive(Clone, Debug)]
+struct ImageSpan {
+    start: u64,
+    end: u64,
+    chars: usize,
+}
+
+#[derive(Debug, Default)]
+struct StreamedLineInfo {
+    owner: Option<String>,
+    rollback_turns: Option<usize>,
+    user_turn: bool,
+    compaction: bool,
+    images: Vec<ImageSpan>,
+}
+
+enum ClassifiedLine {
+    Small(Vec<u8>),
+    Large { body_len: u64, total_len: u64 },
+}
+
+fn read_line_classified<R: BufRead>(
+    reader: &mut R,
+    remaining: u64,
+) -> std::io::Result<Option<ClassifiedLine>> {
+    let mut small = Vec::new();
+    let mut consumed = 0u64;
+    let mut large = false;
+    while consumed < remaining {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        let available = buf.len().min((remaining - consumed) as usize);
+        let slice = &buf[..available];
+        if let Some(newline) = slice.iter().position(|&byte| byte == b'\n') {
+            let take = newline + 1;
+            if !large {
+                if small.len().saturating_add(take) <= LARGE_LINE_THRESHOLD {
+                    small.extend_from_slice(&slice[..take]);
+                    reader.consume(take);
+                    return Ok(Some(ClassifiedLine::Small(small)));
+                }
+            }
+            let body_len = consumed.saturating_add(newline as u64);
+            reader.consume(take);
+            return Ok(Some(ClassifiedLine::Large {
+                body_len,
+                total_len: consumed.saturating_add(take as u64),
+            }));
+        }
+        let take = slice.len();
+        if !large {
+            if small.len().saturating_add(take) <= LARGE_LINE_THRESHOLD {
+                small.extend_from_slice(slice);
+            } else {
+                large = true;
+                small = Vec::new();
+            }
+        }
+        reader.consume(take);
+        consumed = consumed.saturating_add(take as u64);
+    }
+    if consumed == 0 {
+        return Ok(None);
+    }
+    Ok(Some(if large {
+        ClassifiedLine::Large {
+            body_len: consumed,
+            total_len: consumed,
+        }
+    } else {
+        ClassifiedLine::Small(small)
+    }))
+}
+
+struct ByteCursor<R: Read> {
+    reader: R,
+    buffer: [u8; STREAM_CHUNK_BYTES],
+    start: usize,
+    end: usize,
+    position: u64,
+}
+
+impl<R: Read> ByteCursor<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buffer: [0; STREAM_CHUNK_BYTES],
+            start: 0,
+            end: 0,
+            position: 0,
+        }
+    }
+
+    fn position(&self) -> u64 {
+        self.position
+    }
+
+    fn fill(&mut self) -> Result<bool, String> {
+        if self.start < self.end {
+            return Ok(true);
+        }
+        self.start = 0;
+        self.end = self
+            .reader
+            .read(&mut self.buffer)
+            .map_err(|error| format!("read Codex rollout stream: {error}"))?;
+        Ok(self.end > 0)
+    }
+
+    fn peek(&mut self) -> Result<Option<u8>, String> {
+        Ok(self.fill()?.then(|| self.buffer[self.start]))
+    }
+
+    fn bump(&mut self) -> Result<Option<u8>, String> {
+        if !self.fill()? {
+            return Ok(None);
+        }
+        let byte = self.buffer[self.start];
+        self.start += 1;
+        self.position += 1;
+        Ok(Some(byte))
+    }
+}
+
+struct StreamString {
+    len: usize,
+    prefix: [u8; STRING_PREFIX_CAP],
+    prefix_len: usize,
+    small: Option<Vec<u8>>,
+}
+
+impl StreamString {
+    fn new() -> Self {
+        Self {
+            len: 0,
+            prefix: [0; STRING_PREFIX_CAP],
+            prefix_len: 0,
+            small: Some(Vec::new()),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.len = self.len.saturating_add(bytes.len());
+        let prefix_take = bytes.len().min(STRING_PREFIX_CAP - self.prefix_len);
+        if prefix_take > 0 {
+            self.prefix[self.prefix_len..self.prefix_len + prefix_take]
+                .copy_from_slice(&bytes[..prefix_take]);
+            self.prefix_len += prefix_take;
+        }
+        if let Some(small) = self.small.as_mut() {
+            if small.len().saturating_add(bytes.len()) <= SMALL_STRING_CAP {
+                small.extend_from_slice(bytes);
+            } else {
+                self.small = None;
+            }
+        }
+    }
+}
+
+enum LineToken {
+    ObjectStart,
+    ObjectEnd,
+    ArrayStart,
+    ArrayEnd,
+    Colon,
+    Comma,
+    String {
+        start: u64,
+        end: u64,
+        chars: usize,
+        prefix: [u8; STRING_PREFIX_CAP],
+        prefix_len: usize,
+        small: Option<String>,
+    },
+    Number(Option<u64>),
+    Other,
+}
+
+struct LineLexer<R: Read> {
+    cursor: ByteCursor<R>,
+    base: u64,
+}
+
+impl<R: Read> LineLexer<R> {
+    fn new(reader: R, base: u64) -> Self {
+        Self {
+            cursor: ByteCursor::new(reader),
+            base,
+        }
+    }
+
+    fn read_hex4(&mut self) -> Result<u16, String> {
+        let mut value = 0u16;
+        for _ in 0..4 {
+            let byte = self
+                .cursor
+                .bump()?
+                .ok_or_else(|| "truncated unicode escape".to_string())?;
+            let digit = match byte {
+                b'0'..=b'9' => (byte - b'0') as u16,
+                b'a'..=b'f' => (byte - b'a' + 10) as u16,
+                b'A'..=b'F' => (byte - b'A' + 10) as u16,
+                _ => return Err("invalid unicode escape".to_string()),
+            };
+            value = (value << 4) | digit;
+        }
+        Ok(value)
+    }
+
+    fn next_token(&mut self) -> Result<Option<LineToken>, String> {
+        loop {
+            let Some(byte) = self.cursor.peek()? else {
+                return Ok(None);
+            };
+            if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                self.cursor.bump()?;
+                continue;
+            }
+            break;
+        }
+        let Some(byte) = self.cursor.peek()? else {
+            return Ok(None);
+        };
+        match byte {
+            b'{' => {
+                self.cursor.bump()?;
+                Ok(Some(LineToken::ObjectStart))
+            }
+            b'}' => {
+                self.cursor.bump()?;
+                Ok(Some(LineToken::ObjectEnd))
+            }
+            b'[' => {
+                self.cursor.bump()?;
+                Ok(Some(LineToken::ArrayStart))
+            }
+            b']' => {
+                self.cursor.bump()?;
+                Ok(Some(LineToken::ArrayEnd))
+            }
+            b':' => {
+                self.cursor.bump()?;
+                Ok(Some(LineToken::Colon))
+            }
+            b',' => {
+                self.cursor.bump()?;
+                Ok(Some(LineToken::Comma))
+            }
+            b'"' => self.next_string(),
+            b'-' | b'0'..=b'9' => self.next_number(),
+            b't' | b'f' | b'n' => self.next_literal(),
+            _ => Err(format!("unexpected JSON byte {byte:#x}")),
+        }
+    }
+
+    fn next_string(&mut self) -> Result<Option<LineToken>, String> {
+        let relative_start = self.cursor.position();
+        self.cursor.bump()?;
+        let mut collected = StreamString::new();
+        loop {
+            let Some(byte) = self.cursor.bump()? else {
+                return Err("unterminated JSON string".to_string());
+            };
+            match byte {
+                b'"' => break,
+                b'\\' => {
+                    let escape = self
+                        .cursor
+                        .bump()?
+                        .ok_or_else(|| "truncated JSON escape".to_string())?;
+                    match escape {
+                        b'"' => collected.push(b"\""),
+                        b'\\' => collected.push(b"\\"),
+                        b'/' => collected.push(b"/"),
+                        b'b' => collected.push(&[0x08]),
+                        b'f' => collected.push(&[0x0c]),
+                        b'n' => collected.push(b"\n"),
+                        b'r' => collected.push(b"\r"),
+                        b't' => collected.push(b"\t"),
+                        b'u' => {
+                            let first = self.read_hex4()?;
+                            let scalar = if (0xd800..=0xdbff).contains(&first) {
+                                let slash = self
+                                    .cursor
+                                    .bump()?
+                                    .ok_or_else(|| "truncated surrogate pair".to_string())?;
+                                let kind = self
+                                    .cursor
+                                    .bump()?
+                                    .ok_or_else(|| "truncated surrogate pair".to_string())?;
+                                if slash != b'\\' || kind != b'u' {
+                                    return Err("invalid surrogate pair".to_string());
+                                }
+                                let second = self.read_hex4()?;
+                                if !(0xdc00..=0xdfff).contains(&second) {
+                                    return Err("invalid low surrogate".to_string());
+                                }
+                                0x10000
+                                    + (((first - 0xd800) as u32) << 10)
+                                    + (second - 0xdc00) as u32
+                            } else if (0xdc00..=0xdfff).contains(&first) {
+                                return Err("unexpected low surrogate".to_string());
+                            } else {
+                                first as u32
+                            };
+                            let ch = char::from_u32(scalar)
+                                .ok_or_else(|| "invalid unicode scalar".to_string())?;
+                            let mut encoded = [0u8; 4];
+                            collected.push(ch.encode_utf8(&mut encoded).as_bytes());
+                        }
+                        _ => return Err("invalid JSON escape".to_string()),
+                    }
+                }
+                byte if byte < 0x20 => return Err("control byte in JSON string".to_string()),
+                byte => collected.push(&[byte]),
+            }
+        }
+        let relative_end = self.cursor.position();
+        Ok(Some(LineToken::String {
+            start: self.base.saturating_add(relative_start),
+            end: self.base.saturating_add(relative_end),
+            chars: collected.len,
+            prefix: collected.prefix,
+            prefix_len: collected.prefix_len,
+            small: collected
+                .small
+                .and_then(|bytes| String::from_utf8(bytes).ok()),
+        }))
+    }
+
+    fn next_number(&mut self) -> Result<Option<LineToken>, String> {
+        let mut digits = [0u8; 32];
+        let mut len = 0usize;
+        let mut negative = false;
+        let mut integral = true;
+        while let Some(byte) = self.cursor.peek()? {
+            let part = byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E');
+            if !part {
+                break;
+            }
+            self.cursor.bump()?;
+            if byte == b'-' && len == 0 {
+                negative = true;
+                continue;
+            }
+            if !byte.is_ascii_digit() {
+                integral = false;
+            }
+            if len < digits.len() {
+                digits[len] = byte;
+                len += 1;
+            } else {
+                integral = false;
+            }
+        }
+        let value = (integral && !negative)
+            .then(|| {
+                std::str::from_utf8(&digits[..len])
+                    .ok()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .flatten();
+        Ok(Some(LineToken::Number(value)))
+    }
+
+    fn next_literal(&mut self) -> Result<Option<LineToken>, String> {
+        let byte = self
+            .cursor
+            .bump()?
+            .ok_or_else(|| "truncated JSON literal".to_string())?;
+        let rest: &[u8] = match byte {
+            b't' => b"rue",
+            b'f' => b"alse",
+            b'n' => b"ull",
+            _ => return Err("invalid JSON literal".to_string()),
+        };
+        for expected in rest {
+            if self.cursor.bump()? != Some(*expected) {
+                return Err("invalid JSON literal".to_string());
+            }
+        }
+        Ok(Some(LineToken::Other))
+    }
+}
+
+struct ObjectFrame {
+    is_root: bool,
+    is_payload: bool,
+    is_content_item: bool,
+    type_value: Option<String>,
+    image_url: Option<ImageSpan>,
+    expecting_key: bool,
+    pending_key: Option<String>,
+}
+
+impl ObjectFrame {
+    fn new(is_root: bool, is_payload: bool, is_content_item: bool) -> Self {
+        Self {
+            is_root,
+            is_payload,
+            is_content_item,
+            type_value: None,
+            image_url: None,
+            expecting_key: true,
+            pending_key: None,
+        }
+    }
+}
+
+enum Frame {
+    Object(ObjectFrame),
+    Array { is_payload_content: bool },
+}
+
+#[derive(Default)]
+struct StreamLineParser {
+    frames: Vec<Frame>,
+    root_type: Option<String>,
+    payload_type: Option<String>,
+    payload_role: Option<String>,
+    payload_num_turns: Option<usize>,
+    contextual_content: bool,
+    info: StreamedLineInfo,
+}
+
+impl StreamLineParser {
+    fn fail(message: &str) -> String {
+        message.to_string()
+    }
+
+    fn take_pending_key(&mut self) -> (bool, bool, bool, Option<String>) {
+        match self.frames.last_mut() {
+            Some(Frame::Object(frame)) if !frame.expecting_key => {
+                let key = frame.pending_key.take();
+                frame.expecting_key = true;
+                (frame.is_root, frame.is_payload, frame.is_content_item, key)
+            }
+            _ => (false, false, false, None),
+        }
+    }
+
+    fn feed(&mut self, token: LineToken) -> Result<(), String> {
+        match token {
+            LineToken::ObjectStart => {
+                let mut is_payload = false;
+                if let Some(Frame::Object(parent)) = self.frames.last_mut() {
+                    let key = parent.pending_key.take();
+                    parent.expecting_key = true;
+                    is_payload = parent.is_root && key.as_deref() == Some("payload");
+                }
+                let is_root = self.frames.is_empty();
+                let is_content_item = matches!(
+                    self.frames.last(),
+                    Some(Frame::Array {
+                        is_payload_content: true
+                    })
+                );
+                self.frames.push(Frame::Object(ObjectFrame::new(
+                    is_root,
+                    is_payload,
+                    is_content_item,
+                )));
+            }
+            LineToken::ObjectEnd => {
+                let Some(Frame::Object(frame)) = self.frames.pop() else {
+                    return Err(Self::fail("mismatched JSON object end"));
+                };
+                if frame.type_value.as_deref() == Some("input_image") {
+                    if let Some(span) = frame.image_url {
+                        self.info.images.push(span);
+                    }
+                }
+                if self.frames.is_empty() {
+                    self.finish_root();
+                }
+            }
+            LineToken::ArrayStart => {
+                let mut is_payload_content = false;
+                if let Some(Frame::Object(parent)) = self.frames.last_mut() {
+                    let key = parent.pending_key.take();
+                    parent.expecting_key = true;
+                    is_payload_content = parent.is_payload && key.as_deref() == Some("content");
+                }
+                self.frames.push(Frame::Array { is_payload_content });
+            }
+            LineToken::ArrayEnd => {
+                if !matches!(self.frames.pop(), Some(Frame::Array { .. })) {
+                    return Err(Self::fail("mismatched JSON array end"));
+                }
+            }
+            LineToken::Colon | LineToken::Comma => {}
+            LineToken::String {
+                start,
+                end,
+                chars,
+                prefix,
+                prefix_len,
+                small,
+            } => {
+                let is_key = matches!(
+                    self.frames.last(),
+                    Some(Frame::Object(frame)) if frame.expecting_key
+                );
+                if is_key {
+                    if let Some(Frame::Object(frame)) = self.frames.last_mut() {
+                        frame.pending_key = small;
+                        frame.expecting_key = false;
+                    }
+                    return Ok(());
+                }
+                let (_, is_payload, is_content_item, key) = self.take_pending_key();
+                let key = key.unwrap_or_default();
+                if let Some(Frame::Object(frame)) = self.frames.last_mut() {
+                    if key == "type" {
+                        frame.type_value = small.clone();
+                    }
+                    if key == "image_url" && prefix_len >= 5 && &prefix[..5] == b"data:" {
+                        frame.image_url = Some(ImageSpan { start, end, chars });
+                    }
+                }
+                if key == "type" {
+                    if matches!(self.frames.last(), Some(Frame::Object(frame)) if frame.is_root) {
+                        self.root_type = small.clone();
+                    }
+                    if is_payload {
+                        self.payload_type = small;
+                    }
+                } else if key == "id" && is_payload {
+                    self.info.owner = small;
+                } else if key == "role" && is_payload {
+                    self.payload_role = small;
+                } else if is_content_item && matches!(key.as_str(), "text" | "input_text") {
+                    if prefix_is_contextual(&prefix[..prefix_len]) {
+                        self.contextual_content = true;
+                    }
+                }
+            }
+            LineToken::Number(value) => {
+                let (_, is_payload, _, key) = self.take_pending_key();
+                if is_payload && key.as_deref() == Some("num_turns") {
+                    self.payload_num_turns = value.and_then(|value| usize::try_from(value).ok());
+                }
+            }
+            LineToken::Other => {
+                self.take_pending_key();
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_root(&mut self) {
+        self.info.compaction = self.root_type.as_deref() == Some("compacted")
+            || self.payload_type.as_deref() == Some("compacted");
+        if self.root_type.as_deref() == Some("event_msg")
+            && self.payload_type.as_deref() == Some("thread_rolled_back")
+        {
+            self.info.rollback_turns = self.payload_num_turns;
+        }
+        self.info.user_turn = self.root_type.as_deref() == Some("response_item")
+            && self.payload_type.as_deref() == Some("message")
+            && self.payload_role.as_deref() == Some("user")
+            && !self.contextual_content;
+    }
+
+    fn finish(mut self) -> Result<StreamedLineInfo, String> {
+        if !self.frames.is_empty() {
+            return Err(Self::fail("unbalanced JSON line"));
+        }
+        if self.info.images.is_empty()
+            && self.root_type.is_none()
+            && self.payload_type.is_none()
+            && self.info.owner.is_none()
+        {
+            return Err(Self::fail("empty JSON line"));
+        }
+        if self.root_type.is_some() {
+            self.finish_root();
+        }
+        Ok(self.info)
+    }
+}
+
+fn prefix_is_contextual(prefix: &[u8]) -> bool {
+    let start = prefix
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(prefix.len());
+    let prefix = &prefix[start..];
+    CONTEXTUAL_PREFIXES.iter().any(|candidate| {
+        prefix.len() >= candidate.len()
+            && prefix[..candidate.len()].eq_ignore_ascii_case(candidate.as_bytes())
+    })
+}
+
+fn scan_streamed_line(path: &Path, start: u64, body_len: u64) -> Result<StreamedLineInfo, String> {
+    let mut file = File::open(path)
+        .map_err(|error| format!("open Codex rollout {}: {error}", path.display()))?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|error| format!("seek Codex rollout {}: {error}", path.display()))?;
+    let mut lexer = LineLexer::new(file.take(body_len), start);
+    let mut parser = StreamLineParser::default();
+    while let Some(token) = lexer.next_token()? {
+        parser.feed(token)?;
+    }
+    parser.finish()
+}
+
 #[cfg(test)]
 fn scan_rollout(path: &Path) -> Result<RolloutScan, String> {
     let owner = session_meta_id(path);
@@ -214,12 +857,14 @@ fn scan_rollout(path: &Path) -> Result<RolloutScan, String> {
         path: path.to_path_buf(),
         limit: None,
     }];
-    scan_replay_segments(&segments, owner.as_deref()).map(|mut scans| scans.remove(0))
+    scan_replay_segments(&segments, owner.as_deref(), &HashMap::new())
+        .map(|mut scans| scans.remove(0))
 }
 
 fn scan_replay_segments(
     segments: &[ReplaySegment],
     current_owner: Option<&str>,
+    shared_ends: &HashMap<PathBuf, u64>,
 ) -> Result<Vec<RolloutScan>, String> {
     let mut lines = Vec::new();
     let mut segment_meta = Vec::new();
@@ -237,45 +882,70 @@ fn scan_replay_segments(
         );
         let mut owner = None;
         let mut offset = 0u64;
-        let mut line = Vec::new();
         while offset < len {
-            line.clear();
-            let read = (&mut reader)
-                .take(len - offset)
-                .read_until(b'\n', &mut line)
-                .map_err(|error| {
-                    format!("read Codex rollout {}: {error}", segment.path.display())
-                })?;
-            if read == 0 {
-                break;
-            }
             let line_start = offset;
-            offset = offset.saturating_add(read as u64);
-            let Ok(text) = std::str::from_utf8(&line) else {
-                continue;
+            let Some(classified) =
+                read_line_classified(&mut reader, len - offset).map_err(|error| {
+                    format!("read Codex rollout {}: {error}", segment.path.display())
+                })?
+            else {
+                break;
             };
-            let Ok(mut value) = serde_json::from_str::<Value>(text) else {
-                continue;
-            };
-            if owner.is_none() {
-                owner = line_owner(&value).map(str::to_string);
+            match classified {
+                ClassifiedLine::Small(line) => {
+                    offset = offset.saturating_add(line.len() as u64);
+                    let Ok(text) = std::str::from_utf8(&line) else {
+                        continue;
+                    };
+                    let Ok(mut value) = serde_json::from_str::<Value>(text) else {
+                        continue;
+                    };
+                    if owner.is_none() {
+                        owner = line_owner(&value).map(str::to_string);
+                    }
+                    if line_rollback_turns(&value)
+                        .is_some_and(|turns| apply_turn_rollback(&mut lines, turns))
+                    {
+                        continue;
+                    }
+                    let user_turn = is_user_turn_boundary(&value);
+                    let compaction = is_compaction(&value);
+                    let mut image_sizes = Vec::new();
+                    visit_image_urls(&mut value, &mut |url| image_sizes.push(url.len()));
+                    lines.push(ReplayLine {
+                        segment: index,
+                        offset: line_start,
+                        user_turn,
+                        compaction,
+                        image_sizes,
+                    });
+                }
+                ClassifiedLine::Large {
+                    body_len,
+                    total_len,
+                } => {
+                    offset = offset.saturating_add(total_len);
+                    let Ok(info) = scan_streamed_line(&segment.path, line_start, body_len) else {
+                        continue;
+                    };
+                    if owner.is_none() {
+                        owner = info.owner;
+                    }
+                    if info
+                        .rollback_turns
+                        .is_some_and(|turns| apply_turn_rollback(&mut lines, turns))
+                    {
+                        continue;
+                    }
+                    lines.push(ReplayLine {
+                        segment: index,
+                        offset: line_start,
+                        user_turn: info.user_turn,
+                        compaction: info.compaction,
+                        image_sizes: info.images.iter().map(|span| span.chars).collect(),
+                    });
+                }
             }
-            if line_rollback_turns(&value)
-                .is_some_and(|turns| apply_turn_rollback(&mut lines, turns))
-            {
-                continue;
-            }
-            let user_turn = is_user_turn_boundary(&value);
-            let compaction = is_compaction(&value);
-            let mut image_sizes = Vec::new();
-            visit_image_urls(&mut value, &mut |url| image_sizes.push(url.len()));
-            lines.push(ReplayLine {
-                segment: index,
-                offset: line_start,
-                user_turn,
-                compaction,
-                image_sizes,
-            });
         }
         segment_meta.push((len, owner));
     }
@@ -294,17 +964,109 @@ fn scan_replay_segments(
                 snapshot_len,
                 writable,
                 active_offsets: HashSet::new(),
+                readonly_images: HashMap::new(),
                 sizes: Vec::new(),
             }
         })
         .collect::<Vec<_>>();
     for line in lines.into_iter().skip(active_start) {
         if let Some(scan) = scans.get_mut(line.segment) {
-            scan.active_offsets.insert(line.offset);
+            let shared_end = segments
+                .get(line.segment)
+                .and_then(|segment| shared_ends.get(&segment.path))
+                .copied()
+                .unwrap_or(0);
+            if scan.writable && line.offset >= shared_end {
+                scan.active_offsets.insert(line.offset);
+            } else if scan.writable {
+                scan.readonly_images
+                    .insert(line.offset, line.image_sizes.len());
+            }
             scan.sizes.extend(line.image_sizes);
         }
     }
     Ok(scans)
+}
+
+/// Other sessions can replay a prefix of this rollout through `history_base`
+/// (thread/fork). Bytes before their cutoff are shared with that session even
+/// when only the parent rollout is being shrunk.
+fn shared_history_ends(
+    home: &Path,
+    segments: &[ReplaySegment],
+    current_owner: Option<&str>,
+) -> HashMap<PathBuf, u64> {
+    let mut rollout_ids: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for segment in segments {
+        let Some(owner) = session_meta_id(&segment.path) else {
+            continue;
+        };
+        let Some(rollout_id) =
+            crate::engine::codex_usage::rollout_id_from_path(&segment.path, &owner)
+        else {
+            continue;
+        };
+        rollout_ids
+            .entry(rollout_id)
+            .or_default()
+            .push(segment.path.clone());
+    }
+    let mut ends = HashMap::new();
+    if rollout_ids.is_empty() {
+        return ends;
+    }
+    for root in [home.join("sessions"), home.join("archived_sessions")] {
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if file_type.is_dir() && !file_type.is_symlink() {
+                    stack.push(path);
+                    continue;
+                }
+                if !file_type.is_file()
+                    || path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                {
+                    continue;
+                }
+                let Some(value) = first_line_value(&path) else {
+                    continue;
+                };
+                // This session's own revert chain is not another consumer:
+                // rewriting its replayed prefix is exactly what we intend.
+                if current_owner.is_some() && line_owner(&value) == current_owner {
+                    continue;
+                }
+                let Some(base) = value
+                    .pointer("/payload/history_base/thread_id")
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let Some(end) = value
+                    .pointer("/payload/history_base/end_byte_offset")
+                    .and_then(Value::as_u64)
+                else {
+                    continue;
+                };
+                let Some(paths) = rollout_ids.get(base) else {
+                    continue;
+                };
+                for shared in paths {
+                    ends.entry(shared.clone())
+                        .and_modify(|current: &mut u64| *current = (*current).max(end))
+                        .or_insert(end);
+                }
+            }
+        }
+    }
+    ends
 }
 
 fn apply_turn_rollback(lines: &mut Vec<ReplayLine>, num_turns: usize) -> bool {
@@ -346,12 +1108,19 @@ fn line_owner(value: &Value) -> Option<&str> {
 }
 
 fn session_meta_id(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).ok()?;
-    let value = serde_json::from_slice::<Value>(&line).ok()?;
+    let value = first_line_value(path)?;
     line_owner(&value).map(str::to_string)
+}
+
+fn first_line_value(path: &Path) -> Option<Value> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let mut line = Vec::new();
+    reader
+        .take(FIRST_LINE_READ_LIMIT)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    serde_json::from_slice::<Value>(&line).ok()
 }
 
 fn is_user_turn_boundary(value: &Value) -> bool {
@@ -361,28 +1130,6 @@ fn is_user_turn_boundary(value: &Value) -> bool {
     {
         return false;
     }
-    const CONTEXTUAL_PREFIXES: &[&str] = &[
-        "<environment_context>",
-        "<user_instructions>",
-        "<permissions instructions>",
-        "<model_switch>",
-        "<managed_developer_instructions>",
-        "<persistent_mode>",
-        "<apps_instructions>",
-        "<collaboration_mode>",
-        "<multi_agent_role>",
-        "<environments_instructions>",
-        "<git_attribution>",
-        "<plugins_instructions>",
-        "<realtime_conversation>",
-        "<skills_instructions>",
-        "<tools>",
-        "<personality_spec>",
-        "<token_budget>",
-        "<context_window>",
-        "<context_window_guidance>",
-        "<rollout_budget>",
-    ];
     let content = value
         .pointer("/payload/content")
         .and_then(Value::as_array)
@@ -438,11 +1185,7 @@ fn replay_segments(home: &Path, selected: &Path) -> Vec<ReplaySegment> {
 }
 
 fn history_base(path: &Path) -> Option<(String, u64)> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).ok()?;
-    let value = serde_json::from_slice::<Value>(&line).ok()?;
+    let value = first_line_value(path)?;
     let base = value.pointer("/payload/history_base")?;
     Some((
         base.get("thread_id")?.as_str()?.to_string(),
@@ -451,10 +1194,7 @@ fn history_base(path: &Path) -> Option<(String, u64)> {
 }
 
 fn find_rollout_by_id(home: &Path, rollout_id: &str) -> Option<PathBuf> {
-    let suffixes = [
-        format!("-{rollout_id}.jsonl"),
-        format!("_{rollout_id}.jsonl"),
-    ];
+    let mut found = None;
     for root in [home.join("sessions"), home.join("archived_sessions")] {
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {
@@ -470,16 +1210,27 @@ fn find_rollout_by_id(home: &Path, rollout_id: &str) -> Option<PathBuf> {
                 } else if file_type.is_file() {
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
-                    if name.starts_with("rollout-")
-                        && suffixes.iter().any(|suffix| name.ends_with(suffix))
-                    {
-                        return Some(entry.path());
+                    let Some((file_thread, file_rollout)) =
+                        crate::engine::codex_usage::rollout_ids_from_filename(&name)
+                    else {
+                        continue;
+                    };
+                    if file_rollout != rollout_id {
+                        continue;
                     }
+                    let path = entry.path();
+                    if session_meta_id(&path).as_deref() != Some(file_thread.as_str()) {
+                        continue;
+                    }
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(path);
                 }
             }
         }
     }
-    None
+    found
 }
 
 fn codex_home_for_rollout(path: &Path) -> Option<PathBuf> {
@@ -541,14 +1292,17 @@ fn encode_jpeg(image: &image::DynamicImage, edge: u32, quality: u8) -> Option<Ve
 
 #[cfg(test)]
 fn compress_data_url(raw: &str, budget: ImageBudget) -> Option<String> {
-    compress_data_url_mode(raw, budget, false)
+    compress_data_url_mode(raw, budget, CompressionMode::Normal)
 }
 
-fn compress_data_url_mode(
-    raw: &str,
-    budget: ImageBudget,
-    force_small_jpeg: bool,
-) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompressionMode {
+    Normal,
+    SmallJpeg,
+    Adaptive,
+}
+
+fn compress_data_url_mode(raw: &str, budget: ImageBudget, mode: CompressionMode) -> Option<String> {
     let rest = raw.strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(',')?;
     let mut parts = meta.split(';');
@@ -568,27 +1322,51 @@ fn compress_data_url_mode(
         && image.width() <= budget.max_edge
         && image.height() <= budget.max_edge
         && decoded.len() <= STALE_JPEG_TARGET_BYTES;
-    if already_bounded && !(force_small_jpeg && decoded.len() > SMALL_JPEG_RECOMPRESS_FLOOR) {
-        return None;
-    }
-    let mut best = encode_jpeg(&image, budget.max_edge, budget.quality)?;
-    if best.len() > STALE_JPEG_TARGET_BYTES {
-        for (edge, quality) in [(640, 72), (512, 68)] {
-            if best.len() <= STALE_JPEG_TARGET_BYTES {
-                break;
+    let final_adaptive = mime.eq_ignore_ascii_case("image/jpeg")
+        && image.width() <= budget.max_edge
+        && image.height() <= budget.max_edge
+        && decoded.len() <= ADAPTIVE_JPEG_MAX_BYTES;
+    match mode {
+        CompressionMode::Normal => {
+            if already_bounded {
+                return None;
             }
-            let edge = edge.min(budget.max_edge);
-            let quality = quality.min(budget.quality);
-            if edge == budget.max_edge && quality == budget.quality {
-                continue;
+        }
+        CompressionMode::SmallJpeg => {
+            if already_bounded && decoded.len() <= SMALL_JPEG_RECOMPRESS_FLOOR {
+                return None;
             }
-            if let Some(next) = encode_jpeg(&image, edge, quality) {
-                if next.len() < best.len() {
-                    best = next;
-                }
+        }
+        CompressionMode::Adaptive => {
+            if final_adaptive {
+                return None;
             }
         }
     }
+    let best = match mode {
+        CompressionMode::Adaptive => encode_adaptive_jpeg(&image, budget, decoded.len())?,
+        _ => {
+            let mut best = encode_jpeg(&image, budget.max_edge, budget.quality)?;
+            if best.len() > STALE_JPEG_TARGET_BYTES {
+                for (edge, quality) in [(640, 72), (512, 68)] {
+                    if best.len() <= STALE_JPEG_TARGET_BYTES {
+                        break;
+                    }
+                    let edge = edge.min(budget.max_edge);
+                    let quality = quality.min(budget.quality);
+                    if edge == budget.max_edge && quality == budget.quality {
+                        continue;
+                    }
+                    if let Some(next) = encode_jpeg(&image, edge, quality) {
+                        if next.len() < best.len() {
+                            best = next;
+                        }
+                    }
+                }
+            }
+            best
+        }
+    };
     if best.len() >= decoded.len() {
         return None;
     }
@@ -596,6 +1374,38 @@ fn compress_data_url_mode(
         "data:image/jpeg;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(best)
     ))
+}
+
+fn encode_adaptive_jpeg(
+    image: &image::DynamicImage,
+    budget: ImageBudget,
+    decoded_len: usize,
+) -> Option<Vec<u8>> {
+    let mut smallest: Option<Vec<u8>> = None;
+    for (edge, quality) in [
+        (ADAPTIVE_JPEG_MAX_EDGE, ADAPTIVE_JPEG_QUALITY),
+        (320, 56),
+        (256, 52),
+        (192, 48),
+        (128, 42),
+        (96, 36),
+    ] {
+        let edge = edge.min(budget.max_edge);
+        let quality = quality.min(budget.quality);
+        let Some(encoded) = encode_jpeg(image, edge, quality) else {
+            continue;
+        };
+        if encoded.len() <= ADAPTIVE_JPEG_MAX_BYTES && encoded.len() < decoded_len {
+            return Some(encoded);
+        }
+        if smallest
+            .as_ref()
+            .is_none_or(|current| encoded.len() < current.len())
+        {
+            smallest = Some(encoded);
+        }
+    }
+    smallest
 }
 
 fn split_line_bytes(bytes: &[u8]) -> (&[u8], &[u8]) {
@@ -623,6 +1433,13 @@ struct OriginalBackupWriter {
     source: PathBuf,
     file: Option<File>,
     path: Option<PathBuf>,
+}
+
+#[derive(serde::Serialize)]
+struct OriginalBackupEntry<'a> {
+    source: &'a str,
+    line: u64,
+    url: &'a str,
 }
 
 impl OriginalBackupWriter {
@@ -656,7 +1473,11 @@ impl OriginalBackupWriter {
         let file = self.ensure_file()?;
         serde_json::to_writer(
             &mut *file,
-            &serde_json::json!({ "source": source, "line": line, "url": url }),
+            &OriginalBackupEntry {
+                source: &source,
+                line,
+                url,
+            },
         )
         .map_err(|error| format!("encode image original backup: {error}"))?;
         file.write_all(b"\n")
@@ -746,7 +1567,7 @@ fn rewrite_pass_with_limit(
         compress_before,
         &mut saved_chars,
         target_savings,
-        false,
+        CompressionMode::Normal,
         &scan.active_offsets,
     )
 }
@@ -761,7 +1582,7 @@ fn rewrite_pass_window(
     compress_before: usize,
     saved_chars: &mut usize,
     target_savings: usize,
-    force_small_jpeg: bool,
+    compression_mode: CompressionMode,
     active_offsets: &HashSet<u64>,
 ) -> Result<Option<RewriteOutcome>, String> {
     let file = File::open(path)
@@ -778,96 +1599,127 @@ fn rewrite_pass_window(
     let mut modifications = Vec::new();
     let mut pending_bytes = 0usize;
     let mut writer = OriginalBackupWriter::new(path);
-    let mut line = Vec::new();
 
     while offset < scan.snapshot_len {
-        line.clear();
-        let read = (&mut reader)
-            .take(scan.snapshot_len - offset)
-            .read_until(b'\n', &mut line)
-            .map_err(|error| format!("read Codex rollout {}: {error}", path.display()))?;
-        if read == 0 {
-            break;
-        }
         let line_start = offset;
-        offset = offset.saturating_add(read as u64);
-        line_number += 1;
-        if !active_offsets.contains(&line_start) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&line) else {
-            continue;
+        let Some(classified) = read_line_classified(&mut reader, scan.snapshot_len - offset)
+            .map_err(|error| format!("read Codex rollout {}: {error}", path.display()))?
+        else {
+            break;
         };
-        if !text.contains("data:") {
-            continue;
-        }
-        let Ok(mut value) = serde_json::from_str::<Value>(text) else {
-            // Codex can leave a truncated final line after a hard kill. Keep
-            // it byte-for-byte and shrink the lines that are still readable.
-            continue;
-        };
-        let mut line_saved = 0usize;
-        let mut line_compressed = 0usize;
-        let mut backup_error = None;
-        visit_image_urls(&mut value, &mut |url| {
-            let current = image_index;
-            image_index += 1;
-            if current >= compress_before
-                || saved_chars.saturating_add(line_saved) >= target_savings
-            {
-                return;
+        match classified {
+            ClassifiedLine::Large {
+                body_len,
+                total_len,
+            } => {
+                offset = offset.saturating_add(total_len);
+                line_number += 1;
+                if !active_offsets.contains(&line_start) {
+                    if let Some(count) = scan.readonly_images.get(&line_start) {
+                        image_index = image_index.saturating_add(*count);
+                    }
+                    continue;
+                }
+                compressed += rewrite_large_line(
+                    path,
+                    line_start,
+                    body_len,
+                    total_len,
+                    line_number,
+                    budget,
+                    &mut image_index,
+                    compress_before,
+                    saved_chars,
+                    target_savings,
+                    compression_mode,
+                    &mut writer,
+                )?;
             }
-            let Some(smaller) = compress_data_url_mode(url, budget, force_small_jpeg) else {
-                return;
-            };
-            if let Err(error) = writer.write_one(line_number, url) {
-                backup_error = Some(error);
-                return;
+            ClassifiedLine::Small(line) => {
+                offset = offset.saturating_add(line.len() as u64);
+                line_number += 1;
+                if !active_offsets.contains(&line_start) {
+                    if let Some(count) = scan.readonly_images.get(&line_start) {
+                        image_index = image_index.saturating_add(*count);
+                    }
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&line) else {
+                    continue;
+                };
+                if !text.contains("data:") {
+                    continue;
+                }
+                let Ok(mut value) = serde_json::from_str::<Value>(text) else {
+                    // Codex can leave a truncated final line after a hard kill. Keep
+                    // it byte-for-byte and shrink the lines that are still readable.
+                    continue;
+                };
+                let mut line_saved = 0usize;
+                let mut line_compressed = 0usize;
+                let mut backup_error = None;
+                visit_image_urls(&mut value, &mut |url| {
+                    let current = image_index;
+                    image_index += 1;
+                    if current >= compress_before
+                        || saved_chars.saturating_add(line_saved) >= target_savings
+                    {
+                        return;
+                    }
+                    let Some(smaller) = compress_data_url_mode(url, budget, compression_mode)
+                    else {
+                        return;
+                    };
+                    if let Err(error) = writer.write_one(line_number, url) {
+                        backup_error = Some(error);
+                        return;
+                    }
+                    line_saved = line_saved.saturating_add(url.len().saturating_sub(smaller.len()));
+                    line_compressed += 1;
+                    *url = smaller;
+                });
+                if let Some(error) = backup_error {
+                    return Err(error);
+                }
+                if line_compressed == 0 {
+                    continue;
+                }
+
+                let mut replacement = serde_json::to_vec(&value)
+                    .map_err(|error| format!("serialize Codex rollout line: {error}"))?;
+                drop(value);
+                let (body, newline) = split_line_bytes(&line);
+                // Codex's paginated history indexes the rollout by byte offset. Never
+                // change a line's byte length: pad shorter JSON with spaces before the
+                // newline, and leave a line untouched if its payload grew.
+                if replacement.len() > body.len() {
+                    continue;
+                }
+                replacement.resize(body.len(), b' ');
+                replacement.extend_from_slice(newline);
+                debug_assert_eq!(replacement.len(), line.len());
+
+                pending_bytes = pending_bytes
+                    .saturating_add(line.len())
+                    .saturating_add(replacement.len());
+                *saved_chars = saved_chars.saturating_add(line_saved);
+                modifications.push(LineChange {
+                    offset: line_start,
+                    original: line,
+                    replacement,
+                });
+                pending_compressed += line_compressed;
+                if pending_bytes >= pending_limit.max(1) {
+                    flush_rewrite_batch(
+                        path,
+                        &mut writer,
+                        &mut modifications,
+                        &mut pending_compressed,
+                        &mut compressed,
+                    )?;
+                    pending_bytes = 0;
+                }
             }
-            line_saved = line_saved.saturating_add(url.len().saturating_sub(smaller.len()));
-            line_compressed += 1;
-            *url = smaller;
-        });
-        if let Some(error) = backup_error {
-            return Err(error);
-        }
-        if line_compressed == 0 {
-            continue;
-        }
-
-        let mut replacement = serde_json::to_vec(&value)
-            .map_err(|error| format!("serialize Codex rollout line: {error}"))?;
-        drop(value);
-        let (body, newline) = split_line_bytes(&line);
-        // Codex's paginated history indexes the rollout by byte offset. Never
-        // change a line's byte length: pad shorter JSON with spaces before the
-        // newline, and leave a line untouched if its payload grew.
-        if replacement.len() > body.len() {
-            continue;
-        }
-        replacement.resize(body.len(), b' ');
-        replacement.extend_from_slice(newline);
-        debug_assert_eq!(replacement.len(), line.len());
-
-        pending_bytes = pending_bytes
-            .saturating_add(line.len())
-            .saturating_add(replacement.len());
-        *saved_chars = saved_chars.saturating_add(line_saved);
-        modifications.push(LineChange {
-            offset: line_start,
-            original: std::mem::take(&mut line),
-            replacement,
-        });
-        pending_compressed += line_compressed;
-        if pending_bytes >= pending_limit.max(1) {
-            flush_rewrite_batch(
-                path,
-                &mut writer,
-                &mut modifications,
-                &mut pending_compressed,
-                &mut compressed,
-            )?;
-            pending_bytes = 0;
         }
     }
     flush_rewrite_batch(
@@ -886,6 +1738,153 @@ fn rewrite_pass_window(
         compressed,
         backup_path: writer.path().map(Path::to_path_buf),
     }))
+}
+
+fn hash_file_range(path: &Path, start: u64, len: u64) -> Result<[u8; 32], String> {
+    let mut file = File::open(path)
+        .map_err(|error| format!("open Codex rollout {}: {error}", path.display()))?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|error| format!("seek Codex rollout {}: {error}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; STREAM_CHUNK_BYTES];
+    let mut remaining = len;
+    while remaining > 0 {
+        let take = (remaining as usize).min(buffer.len());
+        file.read_exact(&mut buffer[..take])
+            .map_err(|error| format!("hash Codex rollout {}: {error}", path.display()))?;
+        hasher.update(&buffer[..take]);
+        remaining = remaining.saturating_sub(take as u64);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn read_image_url(file: &mut File, span: &ImageSpan) -> Result<String, String> {
+    let raw_len = span
+        .end
+        .checked_sub(span.start)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or_else(|| "invalid image URL span".to_string())?;
+    if raw_len < 2 {
+        return Err("invalid image URL span".to_string());
+    }
+    if raw_len - 2 == span.chars {
+        let mut bytes = vec![0u8; raw_len - 2];
+        file.seek(SeekFrom::Start(span.start + 1))
+            .map_err(|error| format!("seek image URL: {error}"))?;
+        file.read_exact(&mut bytes)
+            .map_err(|error| format!("read image URL: {error}"))?;
+        return String::from_utf8(bytes).map_err(|_| "image URL is not UTF-8".to_string());
+    }
+    let mut raw = vec![0u8; raw_len];
+    file.seek(SeekFrom::Start(span.start))
+        .map_err(|error| format!("seek image URL: {error}"))?;
+    file.read_exact(&mut raw)
+        .map_err(|error| format!("read image URL: {error}"))?;
+    serde_json::from_slice::<String>(&raw).map_err(|error| format!("decode image URL: {error}"))
+}
+
+fn write_quoted_replacement(file: &mut File, span: &ImageSpan, url: &str) -> Result<(), String> {
+    let span_len = span
+        .end
+        .checked_sub(span.start)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or_else(|| "invalid image URL span".to_string())?;
+    let replacement_len = url.len().saturating_add(2);
+    if replacement_len > span_len {
+        return Err("compressed image URL grew past its source span".to_string());
+    }
+    file.seek(SeekFrom::Start(span.start))
+        .map_err(|error| format!("seek image URL for write: {error}"))?;
+    file.write_all(b"\"")
+        .map_err(|error| format!("quote image URL: {error}"))?;
+    file.write_all(url.as_bytes())
+        .map_err(|error| format!("write image URL: {error}"))?;
+    file.write_all(b"\"")
+        .map_err(|error| format!("quote image URL: {error}"))?;
+    let mut padding = span_len - replacement_len;
+    let spaces = [b' '; 4096];
+    while padding > 0 {
+        let take = padding.min(spaces.len());
+        file.write_all(&spaces[..take])
+            .map_err(|error| format!("pad image URL: {error}"))?;
+        padding -= take;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_large_line(
+    path: &Path,
+    line_start: u64,
+    body_len: u64,
+    total_len: u64,
+    line_number: u64,
+    budget: ImageBudget,
+    image_index: &mut usize,
+    compress_before: usize,
+    saved_chars: &mut usize,
+    target_savings: usize,
+    compression_mode: CompressionMode,
+    writer: &mut OriginalBackupWriter,
+) -> Result<usize, String> {
+    let spans = scan_streamed_line(path, line_start, body_len)?.images;
+    if spans.is_empty() {
+        return Ok(0);
+    }
+    let before_hash = hash_file_range(path, line_start, total_len)?;
+    let mut read_file = File::open(path)
+        .map_err(|error| format!("open Codex rollout {}: {error}", path.display()))?;
+    let mut line_saved = 0usize;
+    let mut selected = Vec::new();
+    for span in &spans {
+        let current = *image_index;
+        *image_index += 1;
+        if current >= compress_before || saved_chars.saturating_add(line_saved) >= target_savings {
+            continue;
+        }
+        let url = read_image_url(&mut read_file, span)?;
+        let Some(smaller) = compress_data_url_mode(&url, budget, compression_mode) else {
+            continue;
+        };
+        if smaller.len() >= url.len() {
+            continue;
+        }
+        writer.write_one(line_number, &url)?;
+        line_saved = line_saved.saturating_add(url.len().saturating_sub(smaller.len()));
+        selected.push(span.clone());
+    }
+    if selected.is_empty() {
+        return Ok(0);
+    }
+    writer.sync()?;
+    if hash_file_range(path, line_start, total_len)? != before_hash {
+        return Err("Codex rollout changed while preparing image rewrite".to_string());
+    }
+
+    let mut write_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("open Codex rollout for in-place rewrite: {error}"))?;
+    let mut compressed = 0usize;
+    let mut actual_saved = 0usize;
+    for span in &selected {
+        let url = read_image_url(&mut read_file, span)?;
+        let Some(smaller) = compress_data_url_mode(&url, budget, compression_mode) else {
+            continue;
+        };
+        if smaller.len() >= url.len() {
+            continue;
+        }
+        write_quoted_replacement(&mut write_file, span, &smaller)?;
+        actual_saved = actual_saved.saturating_add(url.len().saturating_sub(smaller.len()));
+        compressed += 1;
+    }
+    write_file
+        .sync_data()
+        .map_err(|error| format!("flush Codex rollout: {error}"))?;
+    *saved_chars = saved_chars.saturating_add(actual_saved);
+    Ok(compressed)
 }
 
 fn validate_rewrite_target(path: &Path) -> Result<(), String> {
@@ -982,7 +1981,8 @@ fn shrink_rollout(
     }
     let segments = replay_segments(home, selected);
     let current_owner = session_meta_id(selected);
-    let initial = scan_replay_segments(&segments, current_owner.as_deref())?;
+    let shared_ends = shared_history_ends(home, &segments, current_owner.as_deref());
+    let initial = scan_replay_segments(&segments, current_owner.as_deref(), &shared_ends)?;
     for (segment, scan) in segments.iter().zip(&initial) {
         if scan.writable {
             validate_rewrite_target(&segment.path)?;
@@ -996,8 +1996,8 @@ fn shrink_rollout(
 
     let mut compressed = 0usize;
     let mut current = budget;
-    for phase in 0..3 {
-        let scans = scan_replay_segments(&segments, current_owner.as_deref())?;
+    for phase in 0..4 {
+        let scans = scan_replay_segments(&segments, current_owner.as_deref(), &shared_ends)?;
         let total = scans.iter().map(scan_total).sum::<usize>();
         if total <= budget.max_chars {
             break;
@@ -1026,7 +2026,11 @@ fn shrink_rollout(
                     compress_before,
                     &mut saved_chars,
                     target_savings,
-                    phase >= 1,
+                    match phase {
+                        0 => CompressionMode::Normal,
+                        1 | 2 => CompressionMode::SmallJpeg,
+                        _ => CompressionMode::Adaptive,
+                    },
                     &scan.active_offsets,
                 )? {
                     compressed += outcome.compressed;
@@ -1057,13 +2061,21 @@ fn shrink_rollout(
                 quality: budget.quality.min(55),
                 ..budget
             };
+        } else if phase == 2 {
+            current = ImageBudget {
+                retained_count: budget.retained_count.clamp(1, 2),
+                retained_chars: budget.retained_chars,
+                max_edge: budget.max_edge.min(ADAPTIVE_JPEG_MAX_EDGE),
+                quality: budget.quality.min(ADAPTIVE_JPEG_QUALITY),
+                ..budget
+            };
         }
     }
 
     if compressed == 0 {
         return Ok(());
     }
-    let after_chars = scan_replay_segments(&segments, current_owner.as_deref())
+    let after_chars = scan_replay_segments(&segments, current_owner.as_deref(), &shared_ends)
         .map(|scans| scans.iter().map(scan_total).sum::<usize>())
         .unwrap_or(before_chars);
     eprintln!(
@@ -1348,6 +2360,27 @@ mod tests {
                 ^ seed.wrapping_mul(2_246_822_519))
             .wrapping_mul(2_246_822_519);
             Rgb([(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), quality)
+            .encode_image(&image)
+            .unwrap();
+        jpeg
+    }
+
+    fn jpeg_small_noise(seed: u32, width: u32, height: u32, quality: u8) -> Vec<u8> {
+        let image = RgbImage::from_fn(width, height, |x, y| {
+            let n = (x.wrapping_mul(2_654_435_761)
+                ^ y.wrapping_mul(40_503)
+                ^ seed.wrapping_mul(2_246_822_519))
+            .wrapping_mul(2_246_822_519);
+            let scale =
+                |raw: u8| -> u8 { (128 + ((i32::from(raw) - 128) * 60) / 255).clamp(0, 255) as u8 };
+            Rgb([
+                scale((n >> 24) as u8),
+                scale((n >> 16) as u8),
+                scale((n >> 8) as u8),
+            ])
         });
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), quality)
@@ -2209,7 +3242,11 @@ mod tests {
             let home = scratch(tag);
             let day = home.join("sessions/2026/11/24");
             let path = day.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
-            let original = four_images(if tag == "home-a" { 0 } else { 10 });
+            let original = format!(
+                "{}{}",
+                session_meta(thread),
+                four_images(if tag == "home-a" { 0 } else { 10 })
+            );
             std::fs::write(&path, &original).unwrap();
             contents.push(original);
             homes.push(home);
@@ -2269,6 +3306,28 @@ mod tests {
         (child, text)
     }
 
+    fn child_replayed_image_urls(child: &Path) -> Vec<String> {
+        let (base_id, cutoff) = history_base(child).expect("child history_base");
+        let home = codex_home_for_rollout(child).expect("child codex home");
+        let base = find_rollout_by_id(&home, &base_id).expect("history_base rollout");
+        let bytes = std::fs::read(base).unwrap();
+        let prefix = std::str::from_utf8(&bytes[..cutoff as usize]).unwrap();
+        image_urls(prefix)
+    }
+
+    fn url_digests(urls: &[String]) -> Vec<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        urls.iter()
+            .map(|url| {
+                let (_, payload) = url.split_once(',').unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(payload)
+                    .unwrap();
+                Sha256::digest(&bytes).into()
+            })
+            .collect()
+    }
+
     #[test]
     fn fork_parent_is_read_only_without_a_child_summary() {
         let parent_id = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
@@ -2310,6 +3369,63 @@ mod tests {
         assert!(original_backup_files(&parent).is_empty());
         assert_ne!(std::fs::read_to_string(&child).unwrap(), child_before);
         assert!(!original_backup_files(&child).is_empty());
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn parent_trim_preserves_prefix_replayed_by_a_forked_child() {
+        let parent_id = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let child_id = "01a20d5d-1111-7000-8000-000000000011";
+        let home = scratch("parent-shared-prefix");
+        let day = home.join("sessions/2026/11/24");
+        let parent = day.join(format!("rollout-2026-11-24T13-21-15-{parent_id}.jsonl"));
+        let prefix_images = rollout(
+            &(0..2)
+                .map(|seed| noise_png(seed, 640, 480))
+                .collect::<Vec<_>>(),
+        );
+        let parent_head = format!("{}{}", session_meta(parent_id), prefix_images);
+        std::fs::write(&parent, &parent_head).unwrap();
+        let (child, child_before) = fork_child(parent_id, child_id, &parent, parent_head.len(), "");
+        let later = rollout(
+            &(10..32)
+                .map(|seed| noise_png(seed, 640, 480))
+                .collect::<Vec<_>>(),
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&parent)
+            .unwrap()
+            .write_all(later.as_bytes())
+            .unwrap();
+        let parent_before = std::fs::read_to_string(&parent).unwrap();
+        let before_urls = image_urls(&parent_before);
+        assert_eq!(before_urls.len(), 24);
+        let replay_before = child_replayed_image_urls(&child);
+        assert_eq!(replay_before, before_urls[..2]);
+        let replay_hashes = url_digests(&replay_before);
+
+        shrink_file(&parent, ONE_RETAINED).unwrap();
+
+        let parent_after = std::fs::read_to_string(&parent).unwrap();
+        let after_urls = image_urls(&parent_after);
+        assert_eq!(parent_after.len(), parent_before.len());
+        assert_eq!(after_urls.len(), before_urls.len());
+        assert_eq!(
+            &after_urls[..2],
+            &before_urls[..2],
+            "images shared with the forked child were rewritten"
+        );
+        assert!(after_urls[2..23]
+            .iter()
+            .all(|url| url.starts_with("data:image/jpeg;base64,")));
+        assert_eq!(after_urls[23], before_urls[23]);
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), child_before);
+        let replay_after = child_replayed_image_urls(&child);
+        assert_eq!(replay_after, replay_before);
+        assert_eq!(url_digests(&replay_after), replay_hashes);
+        assert!(!original_backup_files(&parent).is_empty());
+        assert!(original_backup_files(&child).is_empty());
         std::fs::remove_dir_all(home).ok();
     }
 
@@ -2361,6 +3477,99 @@ mod tests {
     }
 
     #[test]
+    fn wrong_same_home_pointer_with_unidentified_header_is_left_untouched() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let other = "01a20d5d-9999-7000-8000-000000000099";
+        for (tag, first_line) in [
+            ("blank", "\n".to_string()),
+            ("object", "{}\n".to_string()),
+            (
+                "missing-id",
+                "{\"type\":\"session_meta\",\"payload\":{}}\n".to_string(),
+            ),
+        ] {
+            let home = scratch(&format!("wrong-identity-{tag}"));
+            let day = home.join("sessions/2026/11/24");
+            let path = day.join(format!("rollout-2026-11-24T13-21-15-{thread}.jsonl"));
+            let original = format!("{first_line}{}{}", session_meta(other), four_images(0));
+            std::fs::write(&path, &original).unwrap();
+            select_rollout(&home, thread, &path);
+            let reserved = DEFAULT_BUDGET
+                .max_chars
+                .saturating_sub(ONE_RETAINED.max_chars);
+
+            limit_rollout_blocking(&home, Some(thread), reserved);
+
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "{tag}");
+            assert!(original_backup_files(&path).is_empty(), "{tag}");
+            std::fs::remove_dir_all(home).ok();
+        }
+    }
+
+    #[test]
+    fn copied_home_stale_revert_pointer_does_not_rewrite_the_older_rollout() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let rollout_id = "01a20d5d-9999-7000-8000-000000000001";
+        let home_a = scratch("copied-revert-a");
+        let home_b = scratch("copied-revert-b");
+        let day_a = home_a.join("sessions/2026/11/24");
+        let day_b = home_b.join("sessions/2026/11/24");
+        std::fs::create_dir_all(&day_b).unwrap();
+        let name = format!("rollout-2026-11-24T13-21-15-{thread}.jsonl");
+        let revert_name = format!("rollout-2026-11-24T13-22-00-{thread}_{rollout_id}.jsonl");
+        let ordinary = format!(
+            "{}{}",
+            session_meta(thread),
+            rollout(
+                &(0..24)
+                    .map(|seed| noise_png(seed, 640, 480))
+                    .collect::<Vec<_>>()
+            )
+        );
+        let meta_len = session_meta(thread).len() as u64;
+        let reverted = serde_json::json!({
+            "type": "session_meta",
+            "payload": {
+                "id": thread,
+                "history_base": {
+                    "thread_id": thread,
+                    "end_ordinal_exclusive": 1,
+                    "end_byte_offset": meta_len,
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        let reverted = format!("{reverted}{}", user_turn("continue"));
+        for day in [&day_a, &day_b] {
+            std::fs::write(day.join(&name), &ordinary).unwrap();
+            std::fs::write(day.join(&revert_name), &reverted).unwrap();
+        }
+        let old_revert = day_a.join(&revert_name);
+        let new_ordinary = day_b.join(&name);
+        let new_revert = day_b.join(&revert_name);
+        select_rollout(&home_b, thread, &old_revert);
+        let reserved = DEFAULT_BUDGET
+            .max_chars
+            .saturating_sub(ONE_RETAINED.max_chars);
+
+        limit_rollout_blocking(&home_b, Some(thread), reserved);
+
+        assert_eq!(
+            std::fs::read_to_string(day_a.join(&name)).unwrap(),
+            ordinary
+        );
+        assert_eq!(std::fs::read_to_string(&old_revert).unwrap(), reverted);
+        assert_eq!(std::fs::read_to_string(&new_ordinary).unwrap(), ordinary);
+        assert_eq!(std::fs::read_to_string(&new_revert).unwrap(), reverted);
+        for path in [&old_revert, &new_ordinary, &new_revert] {
+            assert!(original_backup_files(path).is_empty(), "{}", path.display());
+        }
+        std::fs::remove_dir_all(home_a).ok();
+        std::fs::remove_dir_all(home_b).ok();
+    }
+
+    #[test]
     fn attachment_budget_change_bypasses_the_scan_cache() {
         let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
         let home = scratch("cache-attachments");
@@ -2383,6 +3592,116 @@ mod tests {
         limit_rollout_blocking(&home, Some(thread), 10 * 1024 * 1024);
         assert_ne!(std::fs::read_to_string(&path).unwrap(), original);
         std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn adaptive_pass_handles_many_small_jpegs_and_stays_idempotent() {
+        let dir = scratch("jpeg-384");
+        let path = dir.join("sessions/2026/11/24/rollout-2026-11-24T13-21-15-jpeg384.jsonl");
+        let images = (0..150)
+            .map(|seed| jpeg_small_noise(seed, 384, 384, 87))
+            .collect::<Vec<_>>();
+        let min = images.iter().map(Vec::len).min().unwrap();
+        let max = images.iter().map(Vec::len).max().unwrap();
+        let avg = images.iter().map(Vec::len).sum::<usize>() / images.len();
+        eprintln!(
+            "[codex-image-budget-test] 384px JPEG fixture: min {:.1} KiB, max {:.1} KiB, avg {:.1} KiB",
+            min as f64 / 1024.0,
+            max as f64 / 1024.0,
+            avg as f64 / 1024.0,
+        );
+        assert!(
+            images
+                .iter()
+                .all(|image| image.len() <= SMALL_JPEG_RECOMPRESS_FLOOR),
+            "fixture must stay below the ordinary small-JPEG floor"
+        );
+        let original = jpeg_rollout(&images);
+        std::fs::write(&path, &original).unwrap();
+        let original_urls = image_urls(&original);
+        let before = original_urls.iter().map(String::len).sum::<usize>();
+        eprintln!(
+            "[codex-image-budget-test] 384px JPEG payload: {:.2} MiB (avg {:.1} KiB/image)",
+            before as f64 / (1024.0 * 1024.0),
+            before as f64 / original_urls.len() as f64 / 1024.0,
+        );
+        assert!(before > DEFAULT_BUDGET.max_chars);
+
+        shrink_file(&path, DEFAULT_BUDGET).unwrap();
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        let rewritten_urls = image_urls(&rewritten);
+        let after = rewritten_urls.iter().map(String::len).sum::<usize>();
+        eprintln!(
+            "[codex-image-budget-test] 384px JPEG payload after: {:.2} MiB",
+            after as f64 / (1024.0 * 1024.0),
+        );
+        assert!(after <= DEFAULT_BUDGET.max_chars, "{before} -> {after}");
+        assert_eq!(rewritten.len(), original.len());
+        assert_eq!(line_ends(&rewritten), line_ends(&original));
+        assert_eq!(&rewritten_urls[148..], &original_urls[148..]);
+        let changed = rewritten_urls[..148]
+            .iter()
+            .zip(&original_urls[..148])
+            .filter(|(after, before)| after != before)
+            .count();
+        assert!(changed > 0, "small JPEGs were skipped");
+        assert!(
+            changed < 148,
+            "adaptive pass rewrote more than the excess required"
+        );
+        let first = std::fs::read(&path).unwrap();
+        let backups = original_backup_files(&path);
+        shrink_file(&path, DEFAULT_BUDGET).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert_eq!(original_backup_files(&path), backups);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn one_summary_line_with_many_images_is_rewritten_through_the_streaming_path() {
+        let dir = scratch("single-line-streaming");
+        let path = dir.join("sessions/2026/11/24/rollout-2026-11-24T13-21-15-stream.jsonl");
+        let summary = compaction_with_images(
+            &(0..24)
+                .map(|seed| jpeg_photo(seed, 896, 800, 100))
+                .collect::<Vec<_>>(),
+        );
+        assert!(summary.len() > LARGE_LINE_THRESHOLD);
+        std::fs::write(&path, &summary).unwrap();
+        let original_urls = image_urls(&summary);
+        let before_chars = original_urls.iter().map(String::len).sum::<usize>();
+
+        shrink_file(&path, DEFAULT_BUDGET).unwrap();
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        let rewritten_urls = image_urls(&rewritten);
+        let after_chars = rewritten_urls.iter().map(String::len).sum::<usize>();
+        eprintln!(
+            "[codex-image-budget-test] single-line payload: {:.2} MiB -> {:.2} MiB",
+            before_chars as f64 / (1024.0 * 1024.0),
+            after_chars as f64 / (1024.0 * 1024.0),
+        );
+        assert!(after_chars <= DEFAULT_BUDGET.max_chars);
+        assert_ne!(rewritten, summary);
+        assert_eq!(rewritten.len(), summary.len());
+        assert_eq!(line_ends(&rewritten), line_ends(&summary));
+        assert_eq!(&rewritten_urls[22..], &original_urls[22..]);
+        assert!(serde_json::from_str::<Value>(&rewritten).is_ok());
+        let saved = backup_text(&path);
+        let changed = original_urls
+            .iter()
+            .zip(&rewritten_urls)
+            .filter(|(before, after)| before != after)
+            .collect::<Vec<_>>();
+        assert!(!changed.is_empty());
+        for (before, _) in changed {
+            assert!(
+                saved.contains(before.as_str()),
+                "streamed original was not backed up"
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

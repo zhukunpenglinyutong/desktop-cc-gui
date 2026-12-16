@@ -22,6 +22,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+const FIRST_LINE_READ_LIMIT: u64 = 256 * 1024;
+
 /// One run's rollout tail: the byte offset already read plus the newest
 /// context window seen (records do not carry one themselves).
 #[derive(Debug)]
@@ -166,6 +168,149 @@ pub(crate) fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
     None
 }
 
+/// Rollout identity encoded in Codex's filename. The initial rollout reuses
+/// the thread id; reverts and forks append a distinct rollout id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RolloutVersion {
+    Initial,
+    Rollout(String),
+}
+
+fn rollout_file_ids(name: &str) -> Option<(String, String)> {
+    let core = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    if core.len() < 21 || core.as_bytes().get(19) != Some(&b'-') {
+        return None;
+    }
+    let ids = &core[20..];
+    let (thread_id, rollout_id) = ids.split_once('_').unwrap_or((ids, ids));
+    uuid::Uuid::parse_str(thread_id).ok()?;
+    uuid::Uuid::parse_str(rollout_id).ok()?;
+    Some((thread_id.to_string(), rollout_id.to_string()))
+}
+
+pub(crate) fn rollout_ids_from_filename(name: &str) -> Option<(String, String)> {
+    rollout_file_ids(name)
+}
+
+pub(crate) fn rollout_version_from_filename(name: &str, thread_id: &str) -> Option<RolloutVersion> {
+    let (file_thread, rollout_id) = rollout_file_ids(name)?;
+    if file_thread != thread_id {
+        return None;
+    }
+    Some(if rollout_id == thread_id {
+        RolloutVersion::Initial
+    } else {
+        RolloutVersion::Rollout(rollout_id)
+    })
+}
+
+pub(crate) fn rollout_id_from_path(path: &Path, thread_id: &str) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    match rollout_version_from_filename(name, thread_id)? {
+        RolloutVersion::Initial => Some(thread_id.to_string()),
+        RolloutVersion::Rollout(id) => Some(id),
+    }
+}
+
+/// Strict lookup for callers that may rewrite a rollout. Unlike usage tailing,
+/// an ambiguous or stale identity must skip the rewrite instead of guessing.
+pub(crate) fn rollout_path_for_rewrite(home: &Path, thread_id: &str) -> Option<PathBuf> {
+    uuid::Uuid::parse_str(thread_id).ok()?;
+    if let Some(recorded) = state_db_rollout_path_record(home, thread_id) {
+        let version = recorded
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| rollout_version_from_filename(name, thread_id))?;
+        if rollout_belongs_to_home(&recorded, home) {
+            return match std::fs::symlink_metadata(&recorded) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                    rollout_rewrite_owner_matches(&recorded, thread_id).then_some(recorded)
+                }
+                Ok(_) => None,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    find_unique_rewrite_rollout(home, thread_id, Some(&version))
+                }
+                Err(_) => None,
+            };
+        }
+        // A copied home can keep a database pointer into the old absolute
+        // directory. Resolve only the same rollout version inside this home.
+        return find_unique_rewrite_rollout(home, thread_id, Some(&version));
+    }
+    find_unique_rewrite_rollout(home, thread_id, None)
+}
+
+fn find_unique_rewrite_rollout(
+    home: &Path,
+    thread_id: &str,
+    wanted: Option<&RolloutVersion>,
+) -> Option<PathBuf> {
+    let mut found = None;
+    for root in [home.join("sessions"), home.join("archived_sessions")] {
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() && !file_type.is_symlink() {
+                    stack.push(entry.path());
+                    continue;
+                }
+                if !file_type.is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let Some(version) = rollout_version_from_filename(&name, thread_id) else {
+                    continue;
+                };
+                if wanted.is_some_and(|wanted| wanted != &version) {
+                    continue;
+                }
+                if !rollout_rewrite_owner_matches(&path, thread_id) {
+                    continue;
+                }
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(path);
+            }
+        }
+    }
+    found
+}
+
+fn rollout_rewrite_owner_matches(path: &Path, thread_id: &str) -> bool {
+    let Some(line) = first_line(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&line) else {
+        return false;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return false;
+    }
+    value.pointer("/payload/id").and_then(Value::as_str) == Some(thread_id)
+}
+
+fn first_line(path: &Path) -> Option<String> {
+    let Ok(file) = File::open(path) else {
+        return None;
+    };
+    let mut reader = std::io::BufReader::new(file).take(FIRST_LINE_READ_LIMIT);
+    let mut line = String::new();
+    if std::io::BufRead::read_line(&mut reader, &mut line).is_err() {
+        return None;
+    }
+    Some(line)
+}
+
 fn rollout_belongs_to_home(path: &Path, home: &Path) -> bool {
     let Ok(path) = std::fs::canonicalize(path) else {
         return false;
@@ -178,14 +323,9 @@ fn rollout_belongs_to_home(path: &Path, home: &Path) -> bool {
 }
 
 fn rollout_owner_matches(path: &Path, thread_id: &str) -> bool {
-    let Ok(file) = File::open(path) else {
+    let Some(line) = first_line(path) else {
         return false;
     };
-    let mut reader = std::io::BufReader::new(file);
-    let mut line = String::new();
-    if std::io::BufRead::read_line(&mut reader, &mut line).is_err() {
-        return false;
-    }
     if line.trim().is_empty() {
         return true;
     }
@@ -205,8 +345,22 @@ fn rollout_owner_matches(path: &Path, thread_id: &str) -> bool {
 /// after `thread/revert`, which keeps the thread id stable but switches to a
 /// new immutable `..._<rollout_id>.jsonl` file.
 fn state_db_rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
-    let mut databases = std::fs::read_dir(home)
-        .ok()?
+    state_db_rollout_path_records(home, thread_id)
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+fn state_db_rollout_path_record(home: &Path, thread_id: &str) -> Option<PathBuf> {
+    state_db_rollout_path_records(home, thread_id)
+        .into_iter()
+        .next()
+}
+
+fn state_db_rollout_path_records(home: &Path, thread_id: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut databases = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let name = entry.file_name();
@@ -220,6 +374,7 @@ fn state_db_rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
         })
         .collect::<Vec<_>>();
     databases.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    let mut records = Vec::new();
     for (_, path) in databases {
         let Ok(conn) = rusqlite::Connection::open_with_flags(
             &path,
@@ -236,12 +391,10 @@ fn state_db_rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
             .ok();
         if let Some(selected) = selected.filter(|path| !path.trim().is_empty()) {
             let selected = PathBuf::from(selected);
-            if selected.is_file() {
-                return Some(selected);
-            }
+            records.push(selected);
         }
     }
-    None
+    records
 }
 
 #[cfg(test)]
@@ -543,5 +696,98 @@ mod tests {
         }
         assert_eq!(rollout_path(&home, thread), None);
         std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn rewrite_lookup_requires_a_session_meta_identity_on_the_first_line() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let other = "01a20d5d-9999-7000-8000-000000000099";
+        let real = format!(
+            "{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":other}})
+        );
+        for (tag, prefix) in [
+            ("blank", "\n".to_string()),
+            ("object", "{}\n".to_string()),
+            (
+                "missing-id",
+                "{\"type\":\"session_meta\",\"payload\":{}}\n".to_string(),
+            ),
+        ] {
+            let home = scratch(&format!("strict-header-{tag}"));
+            let day = home.join("sessions/2026/01/02");
+            std::fs::create_dir_all(&day).unwrap();
+            let path = day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
+            std::fs::write(&path, format!("{prefix}{real}")).unwrap();
+            {
+                let conn = rusqlite::Connection::open(home.join("state_7.sqlite")).unwrap();
+                conn.execute(
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                    rusqlite::params![thread, path.to_string_lossy()],
+                )
+                .unwrap();
+            }
+
+            assert_eq!(rollout_path(&home, thread), Some(path.clone()));
+            assert_eq!(rollout_path_for_rewrite(&home, thread), None, "{tag}");
+            std::fs::remove_dir_all(home).ok();
+        }
+    }
+
+    #[test]
+    fn rewrite_lookup_keeps_the_revert_version_when_a_home_is_copied() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let rollout_id = "01a20d5d-9999-7000-8000-000000000001";
+        let home_a = scratch("copy-version-a");
+        let home_b = scratch("copy-version-b");
+        let make = |home: &Path| {
+            let day = home.join("sessions/2026/01/02");
+            std::fs::create_dir_all(&day).unwrap();
+            let ordinary = day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
+            let reverted = day.join(format!(
+                "rollout-2026-01-02T03-05-00-{thread}_{rollout_id}.jsonl"
+            ));
+            let meta = format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":thread}})
+            );
+            std::fs::write(&ordinary, &meta).unwrap();
+            std::fs::write(&reverted, &meta).unwrap();
+            (ordinary, reverted)
+        };
+        let (_ordinary_a, reverted_a) = make(&home_a);
+        let (ordinary_b, reverted_b) = make(&home_b);
+        {
+            let conn = rusqlite::Connection::open(home_b.join("state_7.sqlite")).unwrap();
+            conn.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                rusqlite::params![thread, reverted_a.to_string_lossy()],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            rollout_path_for_rewrite(&home_b, thread),
+            Some(reverted_b.clone())
+        );
+        std::fs::remove_file(&reverted_b).unwrap();
+        assert_eq!(
+            rollout_path_for_rewrite(&home_b, thread),
+            None,
+            "a stale revert pointer must not fall back to the pre-revert rollout"
+        );
+        assert!(ordinary_b.exists());
+        std::fs::remove_dir_all(home_a).ok();
+        std::fs::remove_dir_all(home_b).ok();
     }
 }
