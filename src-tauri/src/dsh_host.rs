@@ -553,7 +553,34 @@ pub(crate) async fn host_call_rpc(
             })
         }
     };
-    let (status, envelope) = flattened;
+    decode_rpc_response(method, flattened)
+}
+
+/// DSH 从 0.2.3-alpha.3 起迁移了目录接口。仅未注册的 HTTP 路由可回退，
+/// 已返回 RPC 响应的业务错误、鉴权失败和网络错误均保留原意。
+pub(crate) async fn model_catalog(origin: &str) -> Result<Value, String> {
+    let method = "models/catalog";
+    let (status, envelope) = host_post(origin, method, json!({})).await?;
+    // 旧网关也会通过 RPC 报告未注册的方法。同一错误码还用于权限拒绝，
+    // 因此必须同时确认是当前目录方法未导出。
+    let result = &envelope["result"];
+    let error = &result["error"];
+    let missing_method = matches!(status, 200 | 404)
+        && envelope["type"] == "server-response"
+        && result["ok"] == false
+        && error["code"] == "gateway/invocation-unavailable"
+        && error["message"]
+            == "typert gateway: models/catalog: no active Remote method exports this endpoint";
+    if missing_method || (status == 404 && envelope["type"] != "server-response") {
+        return host_call(origin, "session/modelCatalog", json!({})).await;
+    }
+    decode_rpc_response(method, (status, envelope)).map_err(|error| error.message)
+}
+
+fn decode_rpc_response(
+    method: &str,
+    (status, envelope): (u16, Value),
+) -> Result<Value, HostRpcError> {
     if status == 401 {
         return Err(HostRpcError {
             code: "unauthorized".to_string(),
@@ -566,7 +593,7 @@ pub(crate) async fn host_call_rpc(
     if envelope.get("type").and_then(Value::as_str) != Some("server-response") {
         return Err(HostRpcError {
             code: "bad-envelope".to_string(),
-            message: format!("{method} 响应格式不正确（非 server-response）"),
+            message: format!("{method} 响应格式不正确（HTTP {status}，非 server-response）"),
             details: Value::Null,
         });
     }

@@ -584,11 +584,6 @@ pub async fn list_engine_models(
     .await
 }
 
-/// DSH has no CLI-side catalog: the model list lives on the running host
-/// (`session/modelCatalog` RPC — 0.1.2 removed `llm.models`), grouped by
-/// provider with `default` carrying the host's current model. Never spawns
-/// the host — a down host is an error so the frontend keeps whatever catalog
-/// it already has instead of blanking the picker.
 async fn agy_catalog() -> EngineCatalog {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = super::engine_bin(&settings, "agy");
@@ -607,22 +602,22 @@ async fn qoder_catalog(engine: &'static str) -> Result<EngineCatalog, String> {
     qoder::qoder_catalog(engine, &bin).await
 }
 
+/// 仅查询正在运行的宿主。失败时让前端保留已有目录。
 async fn dsh_catalog() -> Result<EngineCatalog, String> {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let origin = crate::dsh_host::configured_origin(&settings);
-    let catalog =
-        crate::dsh_host::host_call(&origin, "session/modelCatalog", serde_json::json!({}))
-            .await
-            .map_err(|_| {
-                format!("DSH host 未运行（{origin}）。在设置 → DeepSeek Harness 里启动后再试。")
-            })?;
+    dsh_catalog_at(&origin).await
+}
+
+async fn dsh_catalog_at(origin: &str) -> Result<EngineCatalog, String> {
+    let catalog = crate::dsh_host::model_catalog(origin).await?;
     Ok(EngineCatalog::authoritative(flatten_llm_models(
         &catalog,
         catalog.get("default"),
     )))
 }
 
-/// `session/modelCatalog` value `{groups: [{id, name, models: [{id, name,
+/// DSH catalog value `{groups: [{id, name, models: [{id, name,
 /// description, default}]}], default: {provider, model}}` → flat catalog
 /// entries with `provider/model` selector ids. The host's current model
 /// (`default`) or the group-marked default leads.
@@ -990,6 +985,85 @@ pub(super) fn with_default_first(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dsh_catalog_routes_and_default_selection() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use serde_json::{json, Value};
+
+        let missing = "typert gateway: models/catalog: no active Remote method exports this endpoint";
+        for (status, refusal, legacy) in [
+            (200, None, false),
+            (404, None, true),
+            (200, Some(missing), true),
+            (200, Some("only owner Peers answer forwarded Remote events"), false),
+            (404, Some("provider missing"), false),
+            (401, None, false),
+            (403, None, false),
+            (500, None, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+            let handler = move |axum::extract::Path(method): axum::extract::Path<String>,
+                                Json(body): Json<Value>| async move {
+                assert_eq!(body["method"], method);
+                assert_eq!(body["payload"]["args"], json!({}));
+                tx.send(method.clone()).unwrap();
+                if method == "models/catalog" {
+                    let status = StatusCode::from_u16(status).unwrap();
+                    if let Some(message) = refusal {
+                        let error = json!({"code": "gateway/invocation-unavailable", "message": message});
+                        let response = json!({
+                            "type": "server-response", "result": {"ok": false, "error": error}
+                        });
+                        return (status, response.to_string());
+                    }
+                    if status != StatusCode::OK {
+                        return (status, "not found".to_owned());
+                    }
+                }
+                let value = json!({
+                    "default": {"provider": "b", "model": "two"},
+                    "groups": [
+                        {"id": "a", "models": [{"id": "one"}]},
+                        {"id": "b", "models": [{"id": "two"}]}
+                    ]
+                });
+                let response = json!({
+                    "type": "server-response", "result": {"ok": true, "value": value}
+                });
+                (StatusCode::OK, response.to_string())
+            };
+            let app = Router::new().route("/api/{*method}", post(handler));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let result = dsh_catalog_at(&origin).await;
+            let selection = crate::engine::dsh_images::current_selection(&origin, None).await;
+            server.abort();
+            for _ in 0..2 {
+                assert_eq!(calls.try_recv().unwrap(), "models/catalog");
+                if legacy {
+                    assert_eq!(calls.try_recv().unwrap(), "session/modelCatalog");
+                }
+            }
+            assert!(calls.try_recv().is_err());
+            if (status == 200 && refusal.is_none()) || legacy {
+                let catalog = result.unwrap();
+                assert!(catalog.authoritative);
+                let ids: Vec<_> = catalog.models.iter().map(|m| m.id.as_str()).collect();
+                assert_eq!(ids, ["b/two", "a/one"]);
+                assert_eq!(selection, Some(("b".into(), "two".into())));
+            } else {
+                let error = result.err().unwrap();
+                if let Some(message) = refusal {
+                    assert!(error.contains(message));
+                } else {
+                    assert!(error.contains(&status.to_string()));
+                }
+                assert_eq!(selection, None);
+            }
+        }
+    }
 
     /// A grandchild that inherited stdout keeps the pipe open after the CLI
     /// exits: the read must stay inside the probe budget, not hang on EOF.

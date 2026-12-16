@@ -99,7 +99,7 @@ pub(crate) fn build_prompt_content(text: &str, images: &[DshPromptImage]) -> Vec
 
 /// The session's effective route for admission: the picker's `provider/model`
 /// selector when one was dispatched this turn, else the host's current model
-/// (`session/modelCatalog` `default`). `None` means no route is knowable.
+/// (catalog `default`). `None` means no route is knowable.
 pub(crate) async fn current_selection(
     origin: &str,
     requested_model: Option<&str>,
@@ -112,9 +112,7 @@ pub(crate) async fn current_selection(
             return Some((provider.to_string(), model.to_string()));
         }
     }
-    let catalog = crate::dsh_host::host_call(origin, "session/modelCatalog", json!({}))
-        .await
-        .ok()?;
+    let catalog = crate::dsh_host::model_catalog(origin).await.ok()?;
     let default = catalog.get("default")?;
     let provider = default.get("provider")?.as_str()?.trim();
     let model = default.get("model")?.as_str()?.trim();
