@@ -2181,6 +2181,9 @@ const MAX_OPENCODE_PARTS_PER_MESSAGE: usize = 512;
 /// Scan-mode cap on one part file — tool outputs run to MB and the scanner
 /// only keeps title/preview/count.
 const SCAN_OPENCODE_PART_BYTES: u64 = 256 * 1024;
+/// Summary reads allow a larger serialized tool part so its useful metadata
+/// can survive; the potentially huge output is removed before row extraction.
+const SCAN_OPENCODE_PART_READ_BYTES: u64 = 2 * 1024 * 1024;
 
 /// A missing child directory is OpenCode's representation of zero records.
 /// All other I/O, malformed JSON and budget exhaustion are incomplete reads.
@@ -2490,12 +2493,18 @@ fn scan_opencode_summary(
     accepted_internal_frames: &HashSet<String>,
 ) -> Result<ScanSummary, String> {
     let mut acc = ScanAcc::default();
-    for row in opencode_rows(
+    let mut rows = opencode_rows(
         path,
         ImageMode::SkipDataUrls,
-        Some(SCAN_OPENCODE_PART_BYTES),
+        Some(SCAN_OPENCODE_PART_READ_BYTES),
         accepted_internal_frames,
-    )? {
+    )?;
+    for row in &mut rows {
+        if row.role == "tool" && row.result.as_ref().is_some_and(|result| result.to_string().len() > SCAN_OPENCODE_PART_BYTES as usize) {
+            row.result = None;
+        }
+    }
+    for row in rows {
         acc.accept(row);
     }
     Ok(acc.finish())
@@ -4462,10 +4471,7 @@ mod tests {
         assert_eq!(parsed.messages[0].text, "hello opencode");
         assert_eq!(parsed.messages[2].text, "read");
         assert_eq!(parsed.messages[2].path.as_deref(), Some("src/main.rs"));
-        assert_eq!(
-            parsed.messages[2].result,
-            Some(serde_json::json!("file body"))
-        );
+        assert_eq!(parsed.messages[2].result, Some(serde_json::json!("file body")));
         let answer = &parsed.messages[3];
         assert_eq!(answer.text, "done");
         assert_eq!(answer.model.as_deref(), Some("claude-sonnet-4-5"));
@@ -4483,12 +4489,18 @@ mod tests {
     #[test]
     fn opencode_scan_summary_from_storage_tree() {
         let (dir, meta) = opencode_fixture();
+        let tool_part = opencode_storage_root(&meta).unwrap().join("part/msg_2000/prt_02.json");
+        let mut tool: Value = serde_json::from_slice(&std::fs::read(&tool_part).unwrap()).unwrap();
+        tool["state"]["output"] = Value::String("x".repeat(270_000));
+        std::fs::write(&tool_part, tool.to_string()).unwrap();
         let summary = scan_summary_file("opencode", &meta, &HashSet::new()).unwrap();
         assert_eq!(summary.title, "hello opencode");
         assert_eq!(summary.preview, "done");
         assert_eq!(summary.first_ts, Some(1_700_000_000_000));
         assert_eq!(summary.last_ts, Some(1_700_000_001_000));
         assert_eq!(summary.message_count, 4);
+        let full = parse_session_file("opencode", &meta, &HashSet::new()).unwrap();
+        assert_eq!(full.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 270_000);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4638,16 +4650,16 @@ mod tests {
     fn opencode_db_parse_reads_sqlite_rows() {
         let (dir, db) = opencode_db_fixture();
         let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("UPDATE part SET data=?1 WHERE id='prt_03'", [serde_json::json!({"type":"tool","callID":"c1","tool":"read","state":{"status":"completed","input":{"path":"src/main.rs"},"output":"x".repeat(270_000)}}).to_string()]).unwrap();
+        drop(conn);
         let parsed = parse_session_file("opencode", &address, &HashSet::new()).unwrap();
         let roles: Vec<&str> = parsed.messages.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user", "thinking", "tool", "assistant"]);
         assert_eq!(parsed.messages[0].text, "hello opencode");
         assert_eq!(parsed.messages[2].text, "read");
         assert_eq!(parsed.messages[2].path.as_deref(), Some("src/main.rs"));
-        assert_eq!(
-            parsed.messages[2].result,
-            Some(serde_json::json!("file body"))
-        );
+        assert_eq!(parsed.messages[2].result, Some(serde_json::json!("x".repeat(270_000))));
         let answer = &parsed.messages[3];
         assert_eq!(answer.text, "done");
         assert_eq!(answer.model.as_deref(), Some("claude-sonnet-4-5"));
@@ -4665,6 +4677,7 @@ mod tests {
         assert_eq!(summary.first_ts, Some(1_700_000_000_000));
         assert_eq!(summary.last_ts, Some(1_700_000_001_000));
         assert_eq!(summary.message_count, 4);
+        assert_eq!(parsed.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 270_000);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
