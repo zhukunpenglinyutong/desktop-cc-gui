@@ -182,6 +182,13 @@ fn codex_compressed_name(path: &Path) -> bool {
 /// 分支里、登记出一个 0 条消息的分支）。
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
+/// codex rollout 的可用身份（`session_meta.payload.id` + 非空 `cwd`）。分叉前用它
+/// 拒绝没有有效身份的源文件（典型：只剩同名 0 字节明文，评审实测会“成功”登记一个
+/// 0 条消息的分支）。
+pub(crate) fn codex_rollout_identity(path: &Path) -> Option<(String, String)> {
+    discovery::identify_head("codex", path)
+}
+
 /// codex rollout 能不能按**明文**处理：后缀与实际字节必须指向同一件事。
 ///
 /// 分叉是逐字节搬明文前缀的，两边不一致时就无法保证分支里是能解析的转录本——

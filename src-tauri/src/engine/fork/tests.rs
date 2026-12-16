@@ -1963,6 +1963,58 @@ fn forking_a_compressed_codex_rollout_is_refused_before_writing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 评审复现（第 4 轮）：先索引压缩 A，再移走压缩副本、只留下同名 0 字节明文。
+/// 空文件没有有效身份，不能在落盘前被当成可用明文源；否则从末尾分叉会“成功”
+/// 并登记一个 0 条消息的分支。
+#[test]
+fn forking_a_codex_session_whose_only_copy_is_empty_is_refused() {
+    let dir = std::env::temp_dir().join(format!("ccgui-fork-empty-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+    let src_id = "66666666-6666-4666-8666-666666666666";
+    let stem = format!("rollout-2026-12-12T00-00-10-{src_id}");
+    let compressed = dir.join(format!("{stem}.jsonl.zst"));
+    let body = codex_rollout_body(src_id, &dir.to_string_lossy(), "空文件前的提问");
+    std::fs::write(
+        &compressed,
+        zstd::stream::encode_all(body.as_bytes(), 0).unwrap(),
+    )
+    .unwrap();
+    db.0.lock()
+        .execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path,
+                 file_size, file_mtime_ms, title, preview, message_count)
+             VALUES('codex', ?1, ?2, ?3, 0, 0, '空文件前的提问', '', 1)",
+            rusqlite::params![src_id, dir.to_string_lossy(), compressed.to_string_lossy()],
+        )
+        .unwrap();
+
+    // 只留下同名 0 字节明文（压缩副本已移走）。
+    std::fs::remove_file(&compressed).unwrap();
+    let plain = dir.join(format!("{stem}.jsonl"));
+    std::fs::write(&plain, "").unwrap();
+
+    let error = fork_session_blocking(&db, "codex", src_id, None)
+        .expect_err("an empty source with no identity must be refused before writing");
+    assert!(error.contains("身份") || error.contains("无法分叉"), "{error}");
+
+    let rows: i64 = db
+        .0
+        .lock()
+        .query_row("SELECT COUNT(*) FROM sessions WHERE engine='codex'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1, "no branch row may be registered");
+    let files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with("rollout-"))
+        .collect();
+    assert_eq!(files.len(), 1, "no branch file may be written: {files:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Codex rollout 的一行 `session_meta` + 一行 user 提问。
 fn codex_rollout_body(session_id: &str, cwd: &str, text: &str) -> String {
     [

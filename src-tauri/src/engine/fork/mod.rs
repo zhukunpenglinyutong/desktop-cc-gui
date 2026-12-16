@@ -274,8 +274,22 @@ fn fork_source_path(
     // 判据是**实际字节**，不是后缀：评审实测把压缩字节放在 `.jsonl` 名下，归属识别
     // （按魔数）认得出它，这里的后缀检查却当明文，于是逐字节搬前缀、登记出一个 0 条
     // 消息的空分支。两者矛盾时在落盘前明确拒绝。
-    if engine == "codex" && !crate::history::codex_rollout_is_plaintext(&path) {
-        return Err("CCGUI_FORK_COMPRESSED_SOURCE".into());
+    if engine == "codex" {
+        if !crate::history::codex_rollout_is_plaintext(&path) {
+            return Err("CCGUI_FORK_COMPRESSED_SOURCE".into());
+        }
+        // 没有有效身份的源（只剩同名 0 字节明文 / 缺 cwd / 子代理头）不能当成
+        // 可用明文分叉：落在落盘与登记之前拒绝，否则会“成功”生成 0 条消息的分支。
+        match crate::history::codex_rollout_identity(&path) {
+            Some((id, _)) if id == session_id => {}
+            Some(_) => return Err("CCGUI_FORK_COMPRESSED_SOURCE".into()),
+            None => {
+                return Err(format!(
+                    "源会话转录本没有有效身份，无法分叉：{}",
+                    path.display()
+                ))
+            }
+        }
     }
     Ok(path)
 }

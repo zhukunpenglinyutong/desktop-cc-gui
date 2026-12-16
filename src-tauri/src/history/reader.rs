@@ -1042,9 +1042,9 @@ impl std::fmt::Display for SessionPathError {
 /// rollout 名字下还可能是**别的**会话（同名不同 ID 的子代理或迁移残留）。
 ///
 /// 所以读之前按「确实属于这条会话的副本」重新解析：逐个核对文件头的
-/// `session_meta` id，只在匹配的副本里优先明文（`codex_rollout_copies` 的次序）。
-/// 一个都不匹配时明确报错——拿同名的别人的文件顶替，比报错糟得多（评审实测：
-/// 打开 A 读出了 B 的正文）。
+/// `session_meta` id，只在匹配的副本里优先**格式和身份都可用的明文**。一个都
+/// 不匹配时明确报错——拿同名别人的文件顶替，比报错糟得多（评审实测：打开 A 读出
+/// 了 B 的正文）。
 pub(crate) fn resolve_session_path(
     engine: &str,
     session_id: &str,
@@ -1059,6 +1059,11 @@ pub(crate) fn resolve_session_path(
     // （刚建的会话、写坏了尾部的文件）——直接返回它会抢在压缩副本前面把会话变成
     // 空页面。
     let mut empty: Option<PathBuf> = None;
+    // 不可用的同名明文（缺 cwd、压缩字节写在明文名下）不能挡住可用的压缩副本
+    // （评审实测）；它只作为没有其他可用副本时的兑底。
+    let mut usable_plain: Option<PathBuf> = None;
+    let mut owned_packed: Option<PathBuf> = None;
+    let mut owned_any: Option<PathBuf> = None;
     for copy in codex_rollout_copies(path) {
         let metadata = match std::fs::symlink_metadata(&copy) {
             Ok(metadata) => metadata,
@@ -1069,9 +1074,18 @@ pub(crate) fn resolve_session_path(
             }
         };
         match super::discovery::codex_rollout_owner(&copy) {
-            // 明文在前、压缩在后：第一个匹配的就是首选，不用再看后面（也省一次
-            // 有界读——这里是每次翻页都会走的一步）。
-            Ok(Some(owner)) if owner == session_id => return Ok(copy),
+            Ok(Some(owner)) if owner == session_id => {
+                let name = copy.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.ends_with(".jsonl.zst") {
+                    owned_packed.get_or_insert(copy);
+                } else if super::discovery::codex_plaintext_identity(&copy)
+                    .is_some_and(|(id, _)| id == session_id)
+                {
+                    usable_plain.get_or_insert(copy);
+                } else {
+                    owned_any.get_or_insert(copy);
+                }
+            }
             Ok(Some(_)) => foreign = true,
             Ok(None) if metadata.len() == 0 => {
                 empty.get_or_insert(copy);
@@ -1083,6 +1097,15 @@ pub(crate) fn resolve_session_path(
                 unreadable.get_or_insert_with(|| format!("{}: {error}", copy.display()));
             }
         }
+    }
+    if let Some(copy) = usable_plain {
+        return Ok(copy);
+    }
+    if let Some(copy) = owned_packed {
+        return Ok(copy);
+    }
+    if let Some(copy) = owned_any {
+        return Ok(copy);
     }
     if let Some(reason) = unreadable {
         return Err(SessionPathError::Unreadable(reason));
@@ -1140,14 +1163,163 @@ pub(super) fn codex_backup_files(path: &Path) -> Vec<PathBuf> {
 ///
 /// 名字只从 `path` 推导，**不看当下存在与否**：评审实测把 A 的压缩版换回明文后，
 /// 预检时不存在的那一份被漏掉——删除报成功、明文留在盘上，重扫后会话又出现。
-///
-/// 顺序是"先备份、后原件"，原件里再"先压缩、后明文"：备份与压缩副本都是旧快照，
-/// 明文副本才是最新正文。中途失败时丢的只是旧快照（评审实测的反向顺序会让回答
-/// 从 NEW-answer 退回 OLD-answer）。
+/// 实际删除次序由 `codex_delete_rank` 按“哪份是当前可读正文”决定。
 fn codex_delete_targets(path: &Path) -> Vec<PathBuf> {
     let mut targets = codex_backup_files(path);
-    targets.extend(codex_rollout_copies(path).into_iter().rev());
+    targets.extend(codex_rollout_copies(path));
     targets
+}
+
+/// 本应用删除流程留下的“已认领待删除”文件：`.<原名>.deleting-<uuid>`。
+///
+/// 进程在认领（改名）之后、真正删除之前停下时会留下这种隐藏文件；内容仍可解压
+/// 出全文。扫描的残留判断与重试删除都要认得出它，否则行被清掉后重试报成功、
+/// 正文还藏在隐藏文件里（评审实测）。
+pub(super) fn codex_pending_delete_files(path: &Path) -> Vec<PathBuf> {
+    let Some(dir) = path.parent() else {
+        return Vec::new();
+    };
+    let names: Vec<String> = codex_delete_targets(path)
+        .iter()
+        .filter_map(|target| {
+            target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        })
+        .collect();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(original) = super::discovery::pending_delete_original_name(name) else {
+            continue;
+        };
+        if names.iter().any(|target| target == original) {
+            out.push(entry.path());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `.原名.deleting-<uuid>` → 原名（不是本应用留下的形状时返回 None）。
+fn codex_target_original_name(target: &Path) -> Option<String> {
+    let name = target.file_name()?.to_str()?;
+    Some(
+        super::discovery::pending_delete_original_name(name)
+            .unwrap_or(name)
+            .to_string(),
+    )
+}
+
+/// 删除次序（越小越先删）：备份 → 当前不可用的副本 → 压缩原件 → 可用明文。
+///
+/// 最后删的一档是**实际可读正文**：前面任何一步失败时它还没被删（或已被还原），
+/// 会话仍能打开。固定先压缩后明文会在明文删不掉时先丢掉唯一可读的压缩原件
+/// （评审实测）；反过来新明文 + 旧压缩版时明文仍排在最后，不会退回旧回答。
+fn codex_delete_rank(target: &Path, session_id: &str) -> u8 {
+    let Some(original) = codex_target_original_name(target) else {
+        return 1;
+    };
+    if original.ends_with(".ccgui-backup") {
+        return 0;
+    }
+    if original.ends_with(".jsonl.zst") {
+        return 2;
+    }
+    if original.ends_with(".jsonl")
+        && super::discovery::codex_plaintext_identity(target)
+            .is_some_and(|(id, _)| id == session_id)
+    {
+        return 3;
+    }
+    1
+}
+
+/// 预检：核对**全部**副本与备份的归属，按删除次序排好。任何一份无法确认归属
+/// （打不开 / 没有 session_meta / 半行元数据）都在动任何文件之前报错——否则先删
+/// 掉压缩原件，等发现明文归属不明时唯一可读正文已经消失（评审实测）。
+fn codex_owned_targets(path: &Path, session_id: &str) -> Result<Vec<PathBuf>, String> {
+    let mut targets = codex_delete_targets(path);
+    targets.extend(codex_pending_delete_files(path));
+    let mut seen = HashSet::new();
+    let mut owned: Vec<(u8, PathBuf)> = Vec::new();
+    for target in targets {
+        if !seen.insert(target.clone()) {
+            continue;
+        }
+        match copy_ownership(&target, session_id)? {
+            CopyOwnership::Ours => {
+                let rank = codex_delete_rank(&target, session_id);
+                owned.push((rank, target));
+            }
+            CopyOwnership::Absent | CopyOwnership::Other => {}
+        }
+    }
+    owned.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(owned.into_iter().map(|(_, target)| target).collect())
+}
+
+/// 一批已核实归属的文件：先全部改名认领并复核，再按次序删除。
+///
+/// 改名失败（被锁/只读）时把所有已认领的名字回退，一个文件都还没删；不可逆删除
+/// 只发生在全部认领与核验之后。删除中途失败时，把当前与后面尚未删除的全部还原，
+/// 保证实际可读正文（排在最后）不会先消失。
+fn delete_codex_owned_targets(path: &Path, session_id: &str) -> Result<(), String> {
+    let owned = codex_owned_targets(path, session_id)?;
+    if owned.is_empty() {
+        return Ok(());
+    }
+    let mut claimed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(owned.len());
+    for target in owned {
+        match claim_codex_target(&target, session_id) {
+            Ok(temp) => claimed.push((target, temp)),
+            Err(error) => return Err(rollback_codex_claims(&claimed, &error)),
+        }
+    }
+    for index in 0..claimed.len() {
+        let (target, temp) = &claimed[index];
+        #[cfg(test)]
+        let injected = injected_removal_failure(target);
+        #[cfg(not(test))]
+        let injected = false;
+        let result = if injected {
+            Err("删除失败（测试注入）".to_string())
+        } else {
+            match std::fs::remove_file(temp) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        if let Err(detail) = result {
+            let messages: Vec<String> = claimed[index..]
+                .iter()
+                .map(|(rest_target, rest_temp)| {
+                    restore_codex_target(rest_temp, rest_target, &detail)
+                })
+                .collect();
+            return Err(messages.join("；"));
+        }
+    }
+    Ok(())
+}
+
+fn rollback_codex_claims(claimed: &[(PathBuf, PathBuf)], error: &str) -> String {
+    if claimed.is_empty() {
+        return error.to_string();
+    }
+    let mut messages = vec![error.to_string()];
+    for (target, temp) in claimed.iter().rev() {
+        messages.push(restore_codex_target(temp, target, "前一项认领失败，回退"));
+    }
+    messages.join("；")
 }
 
 /// 删掉一个已核实属于这条会话的文件：先改名认领、再核对、最后删。
@@ -1241,29 +1413,56 @@ fn claim_codex_target(target: &Path, session_id: &str) -> Result<PathBuf, String
 /// 放弃认领：把临时名改回原名，并把原因说清楚（还原失败要一并报出来，不能报
 /// "已保留"却把它留在一个谁也不知道的名字下）。
 fn restore_codex_target(claimed: &Path, target: &Path, detail: &str) -> String {
-    match std::fs::rename(claimed, target) {
-        Ok(()) => format!("remove {}: {detail}（已保留原文件）", target.display()),
-        Err(error) => format!(
-            "remove {}: {detail}；还原 {} 失败: {error}",
-            target.display(),
-            claimed.display()
-        ),
+    // `std::fs::rename` 会覆盖目标：认领后空出的原名可能已被另一条会话写入，
+    // 覆盖式还原会把那份刚写好的正文顶掉（评审实测）。`hard_link` 是原子的
+    // “目标已存在就失败”创建，再删掉临时名，完成不覆盖的还原。
+    match std::fs::hard_link(claimed, target) {
+        Ok(()) => match std::fs::remove_file(claimed) {
+            Ok(()) => format!("remove {}: {detail}（已保留原文件）", target.display()),
+            Err(error) => format!(
+                "remove {}: {detail}（原文件已还原；临时名 {} 清理失败: {error}）",
+                target.display(),
+                claimed.display()
+            ),
+        },
+        Err(error) => {
+            let occupied = error.kind() == std::io::ErrorKind::AlreadyExists
+                || std::fs::symlink_metadata(target).is_ok();
+            if occupied {
+                format!(
+                    "remove {}: {detail}；原路径已被另一条会话占用，未覆盖；两份文件都保留：{} 与 {}",
+                    target.display(),
+                    target.display(),
+                    claimed.display()
+                )
+            } else {
+                format!(
+                    "remove {}: {detail}；还原失败: {error}；待处理文件仍在 {}",
+                    target.display(),
+                    claimed.display()
+                )
+            }
+        }
     }
 }
 
 /// Codex：同一条 rollout 的**所有**副本都要删（明文 + 压缩），连同各自的
-/// `.ccgui-backup`。只删登记的那一份时，另一份会在下一次扫描里把会话“复活”，
-/// 而另一种名字的备份还能把旧正文读出来（评审实测）。
+/// `.ccgui-backup` 以及本应用遗留的 `.…deleting-UUID` 待处理文件。只删登记的
+/// 那一份时，另一份会在下一次扫描里把会话“复活”，而另一种名字的备份还能把旧
+/// 正文读出来（评审实测）。
 ///
-/// 归属逐个在**删除前**核对（`session_meta` 的 id）：明确属于别人的保留，无法确认
-/// 的停止并报错。
+/// 归属在**删除前**全部核对（`session_meta` 的 id）：明确属于别人的保留，无法确认
+/// 的停止并报错，且报错发生在动任何文件之前。
 fn delete_codex_session_disk(path: &Path, session_id: &str) -> Result<(), String> {
-    for target in codex_delete_targets(path) {
-        delete_codex_target(&target, session_id)?;
-    }
-    // 名单处理完之后再核一次：处理某个名字时它还没出现、之后才写出来的副本（评审
-    // 特意点到的"预检时不存在的路径"）会在这一轮被抓到；还在就报错，不报成功。
-    for target in codex_delete_targets(path) {
+    delete_codex_owned_targets(path, session_id)?;
+    // 再跑一轮：处理某个名字时它还没出现、之后才写出来的副本（评审特意点到的
+    // "预检时不存在的路径"）会在这一轮被抓到。
+    delete_codex_owned_targets(path, session_id)?;
+    // 名单处理完之后再核一次；还在就报错，不报成功。这里也包含认领后残留的
+    // `.…deleting-UUID` 待处理文件。
+    let mut candidates = codex_delete_targets(path);
+    candidates.extend(codex_pending_delete_files(path));
+    for target in candidates {
         if !matches!(copy_ownership(&target, session_id)?, CopyOwnership::Ours) {
             continue;
         }
@@ -1272,6 +1471,14 @@ fn delete_codex_session_disk(path: &Path, session_id: &str) -> Result<(), String
             return Err(format!(
                 "remove {}: still present after deletion",
                 target.display()
+            ));
+        }
+    }
+    for pending in codex_pending_delete_files(path) {
+        if matches!(copy_ownership(&pending, session_id)?, CopyOwnership::Ours) {
+            return Err(format!(
+                "remove {}: still present after deletion",
+                pending.display()
             ));
         }
     }
@@ -1611,6 +1818,27 @@ pub(super) fn delete_session_blocking(
             delete_codex_session_disk(&path, session_id)?;
         } else {
             delete_session_with_backups(engine, &path)?;
+        }
+    } else if engine == "codex" {
+        // 旧版本重扫可能已经把行清掉，但 `.…deleting-UUID` 仍是本应用已核实过的
+        // 待处理文件：按会话归属找出来清理，不能直接报成功把正文留在隐藏文件里。
+        for base in super::discovery::codex_pending_rollout_paths() {
+            let owned = codex_pending_delete_files(&base)
+                .into_iter()
+                .any(|file| matches!(copy_ownership(&file, session_id), Ok(CopyOwnership::Ours)));
+            if owned {
+                delete_codex_session_disk(&base, session_id)?;
+            }
+        }
+        for base in super::discovery::codex_pending_rollout_paths() {
+            for file in codex_pending_delete_files(&base) {
+                if matches!(copy_ownership(&file, session_id)?, CopyOwnership::Ours) {
+                    return Err(format!(
+                        "remove {}: still present after deletion",
+                        file.display()
+                    ));
+                }
+            }
         }
     }
     // No indexed transcript after the scan is a valid empty/failed session.
@@ -4857,6 +5085,206 @@ mod tests {
         // 重试（注入已用掉）把残留一起清掉。
         delete_session_blocking(&db, "codex", "sid").unwrap();
         assert!(!backup.exists(), "a retry must clean the residual backup");
+    }
+
+    /// 评审复现（第 4 轮 · 方向二）：压缩原件是唯一可读正文，同名明文只写了半行
+    /// `session_meta`（无法确认归属）。删除报错后压缩原件必须还在，否则重扫后再强制
+    /// 打开就只剩那份读不出的明文。
+    #[test]
+    fn a_codex_delete_failure_keeps_the_only_readable_copy_when_plaintext_is_incomplete() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-12T00-01-00-p.jsonl.zst");
+        let plain = dir.join("rollout-2026-12-12T00-01-00-p.jsonl");
+        write_compressed_codex_rollout(&compressed, "sid", "压缩提问", "压缩回答");
+        std::fs::write(
+            &plain,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sid\",\"cwd\":\"/ws\"",
+        )
+        .unwrap();
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+        let error = delete_session_blocking(&db, "codex", "sid").unwrap_err();
+        assert!(error.contains("rollout-2026-12-12T00-01-00-p"), "{error}");
+        assert!(
+            compressed.exists(),
+            "the only readable copy must survive a failed delete"
+        );
+
+        crate::history::scanner::scan_with(&db, || {}).unwrap();
+        let page = load_session_page_blocking(&db, "codex", "sid", None, None, true)
+            .expect("the readable compressed copy must still open after a failed delete");
+        let texts: Vec<&str> = page.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(page.messages.len(), 2, "messages: {texts:?}");
+        assert!(texts.contains(&"压缩回答"), "messages: {texts:?}");
+    }
+
+    /// 评审复现（第 4 轮 · 方向二）：压缩原件是唯一可读正文，同名 0 字节明文删不掉
+    /// （模拟被锁定）。删除必须报错，而压缩原件不能被先删掉；恢复后仍能读出两条消息。
+    #[test]
+    fn a_codex_delete_failure_keeps_the_compressed_copy_when_plaintext_cannot_be_removed() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-12T00-01-01-q.jsonl.zst");
+        let plain = dir.join("rollout-2026-12-12T00-01-01-q.jsonl");
+        write_compressed_codex_rollout(&compressed, "sid", "压缩提问", "压缩回答");
+        std::fs::write(&plain, "").unwrap();
+        fail_next_removal(&plain);
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+        let error = delete_session_blocking(&db, "codex", "sid").unwrap_err();
+        assert!(error.contains("rollout-2026-12-12T00-01-01-q"), "{error}");
+        assert!(
+            compressed.exists(),
+            "the only readable copy must survive a failed delete"
+        );
+        assert!(plain.exists(), "the failed plaintext copy keeps its name");
+
+        crate::history::scanner::scan_with(&db, || {}).unwrap();
+        let page = load_session_page_blocking(&db, "codex", "sid", None, None, true)
+            .expect("the readable compressed copy must still open after a failed delete");
+        let texts: Vec<&str> = page.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(page.messages.len(), 2, "messages: {texts:?}");
+        assert!(texts.contains(&"压缩回答"), "messages: {texts:?}");
+    }
+
+    /// 评审复现（第 4 轮 · 恢复原名）：认领把 A 改成临时名后，空出的原路径被另一条
+    /// 会话 B 写入。恢复 A 不能用覆盖式 rename 把 B 顶掉；两份都要保留，错误里要
+    /// 写明 A 还在哪里。
+    #[test]
+    fn restoring_a_claimed_codex_rollout_never_overwrites_another_session() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-2026-12-12T00-01-02-r.jsonl.zst");
+        write_compressed_codex_rollout(&path, "a", "A 提问", "A-answer");
+        let claimed = claim_codex_target(&path, "a").unwrap();
+        assert!(!path.exists());
+        write_compressed_codex_rollout(&path, "b", "B 提问", "B-answer");
+
+        let message = restore_codex_target(&claimed, &path, "删除失败（测试注入）");
+        assert_eq!(
+            super::super::discovery::codex_rollout_owner(&path)
+                .unwrap()
+                .as_deref(),
+            Some("b"),
+            "B must not be overwritten: {message}"
+        );
+        assert_eq!(
+            super::super::discovery::codex_rollout_owner(&claimed)
+                .unwrap()
+                .as_deref(),
+            Some("a"),
+            "A must stay recoverable: {message}"
+        );
+        let claimed_name = claimed.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            message.contains(&claimed_name),
+            "the error must record the recoverable location: {message}"
+        );
+    }
+
+    /// 评审复现（第 4 轮 · 临时改名后中断）：压缩 A 被认领改名后进程停下，重开库并
+    /// 重扫。数据库行是清理残留的唯一线索，不能清掉；重试删除要认领并带走这个隐藏
+    /// 的待删除文件，不能报成功却还能从隐藏文件解压出全文。
+    #[test]
+    fn scan_keeps_a_codex_row_whose_only_remnant_is_a_pending_delete() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-12T00-01-03-t.jsonl.zst");
+        write_compressed_codex_rollout(&compressed, "sid", "提问", "回答");
+        let db_path = scratch.0.join("app.db");
+        {
+            let db = crate::db::Db::open_at(&db_path).unwrap();
+            register_history_source(&db, "codex", "sid", &compressed);
+        }
+        let pending = claim_codex_target(&compressed, "sid").unwrap();
+        assert!(!compressed.exists() && pending.exists());
+
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        crate::history::scanner::scan_with(&db, || {}).unwrap();
+        let rows: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "the row is the recovery clue for the pending file");
+
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+        assert!(
+            !pending.exists(),
+            "retrying the delete must remove the pending file"
+        );
+        let rows: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    /// 临时改名后的残留删不掉（模拟被锁定）时，重试必须报错并保留数据库行；
+    /// 解锁后重试才报成功，且隐藏文件确实消失。
+    #[test]
+    fn retrying_a_codex_delete_fails_while_a_pending_copy_cannot_be_removed() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = scratch.0.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-12T00-01-04-u.jsonl.zst");
+        write_compressed_codex_rollout(&compressed, "sid", "提问", "回答");
+        let db_path = scratch.0.join("app.db");
+        {
+            let db = crate::db::Db::open_at(&db_path).unwrap();
+            register_history_source(&db, "codex", "sid", &compressed);
+        }
+        let pending = claim_codex_target(&compressed, "sid").unwrap();
+
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        crate::history::scanner::scan_with(&db, || {}).unwrap();
+        fail_next_removal(&pending);
+        let error = delete_session_blocking(&db, "codex", "sid").unwrap_err();
+        assert!(error.contains("rollout-2026-12-12T00-01-04-u"), "{error}");
+        assert!(pending.exists(), "the failed pending copy keeps its name");
+        let rows: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+        assert!(!pending.exists());
+        let rows: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     /// 副本打不开（这里是同名目录占位：既打不开也删不掉）时，归属无法确认。

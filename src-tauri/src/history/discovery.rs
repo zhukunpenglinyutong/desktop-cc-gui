@@ -1712,6 +1712,25 @@ pub(super) fn codex_rollout_owner(path: &Path) -> std::io::Result<Option<String>
     Ok(None)
 }
 
+/// 一个 codex rollout **明文**副本是否格式与身份都可用：字节确实是明文（不是
+/// 压缩字节拷贝到 `.jsonl` 名下），头部 `session_meta` 同时给出会话 id 与非空
+/// `cwd`（`identify_head` 也排除子代理）。只按 id 核对的 `codex_rollout_owner`
+/// 用于归属/删除；判断“这份明文能不能优先”必须用这里。
+pub(super) fn codex_plaintext_identity(path: &Path) -> Option<(String, String)> {
+    if !super::codex_rollout_is_plaintext(path) {
+        return None;
+    }
+    identify_head("codex", path)
+}
+
+/// `.原名.deleting-<uuid>` → 原名（不是本应用删除流程留下的形状时返回 None）。
+pub(super) fn pending_delete_original_name(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix('.')?;
+    let (original, suffix) = rest.rsplit_once(".deleting-")?;
+    uuid::Uuid::parse_str(suffix).ok()?;
+    Some(original)
+}
+
 /// 解出压缩转录本**能解出来的前缀**。
 ///
 /// 帧尾被截断（评审给的复现就是"末尾少 2 字节"）时，`zstd::stream::read::Decoder`
@@ -1723,6 +1742,7 @@ fn zstd_prefix(input: &[u8], max_bytes: usize) -> Vec<u8> {
     let mut decoder = zstd::zstd_safe::DCtx::create();
     let mut src = zstd::zstd_safe::InBuffer::around(input);
     while out.len() < max_bytes {
+        let consumed_before = src.pos;
         let mut chunk = vec![0u8; 64 * 1024];
         let (produced, failed) = {
             let mut dst = zstd::zstd_safe::OutBuffer::around(&mut chunk);
@@ -1732,8 +1752,58 @@ fn zstd_prefix(input: &[u8], max_bytes: usize) -> Vec<u8> {
             }
         };
         out.extend_from_slice(&chunk[..produced]);
-        if failed || produced == 0 {
+        if failed {
             break;
+        }
+        // 空帧/帧边界可能一次解出 0 字节但已经把输入推进到下一帧（评审实测：
+        // 首个空帧后拼正常帧，旧实现在这里直接退出，归属变成“没有 session_meta”）。
+        // 只有输入也没前进才算确实无法继续，避开无进展死循环。
+        if produced == 0 && src.pos == consumed_before {
+            break;
+        }
+    }
+    out
+}
+
+/// 枚举 codex 会话目录里本应用删除流程留下的待处理文件对应的**原 rollout 路径**
+/// （`.rollout-….jsonl[.zst][.ccgui-backup].deleting-<uuid>`）。数据库行已被旧
+/// 版本重扫清掉时，重试删除靠它找回残留；调用方仍按归属核对，不会动别人的文件。
+pub(super) fn codex_pending_rollout_paths() -> Vec<PathBuf> {
+    let mut homes = vec![crate::engine::codex_home()];
+    homes.extend(legacy_provider_homes("codex-provider-homes"));
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for home in homes {
+        for root in [home.join("sessions"), home.join("archived_sessions")] {
+            let mut stack = vec![root];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let Some(original) = pending_delete_original_name(name) else {
+                        continue;
+                    };
+                    let base = original.strip_suffix(".ccgui-backup").unwrap_or(original);
+                    if !base.starts_with("rollout-")
+                        || !(base.ends_with(".jsonl") || base.ends_with(".jsonl.zst"))
+                    {
+                        continue;
+                    }
+                    let original_path = path.with_file_name(base);
+                    if seen.insert(original_path.clone()) {
+                        out.push(original_path);
+                    }
+                }
+            }
         }
     }
     out
@@ -1802,10 +1872,12 @@ fn codex_compressed_shadowed_by_plain(path: &Path) -> bool {
     if !plain.exists() {
         return false;
     }
-    match (codex_rollout_owner(path), codex_rollout_owner(&plain)) {
-        (Ok(Some(packed)), Ok(Some(plaintext))) => packed == plaintext,
-        _ => false,
-    }
+    // 只有**格式和身份都可用的明文**才让压缩副本让位：同 id 缺 cwd、压缩字节
+    // 复制到明文名下、空文件/别人的文件都不是这条会话可用的明文（评审实测）。
+    let Some((plain_id, _)) = codex_plaintext_identity(&plain) else {
+        return false;
+    };
+    matches!(codex_rollout_owner(path), Ok(Some(packed)) if packed == plain_id)
 }
 
 pub(super) fn pi_family_candidates(home_dir_name: &str) -> Vec<PathBuf> {
