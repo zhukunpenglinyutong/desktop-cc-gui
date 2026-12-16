@@ -26,6 +26,7 @@ const sections: AiChatRepoSection[] = [
   { id: "g2", name: "Beta", repos: [repos[2], repos[3]] },
   { id: "g3", name: "Empty", repos: [] },
 ];
+const allGroupedSections = sections.filter((section) => section.id !== null);
 const archivedRepos: AiChatRepo[] = [{ id: "ws-9", label: "old-project", threads: [] }];
 
 type DropCall = { id: string; target: string | null };
@@ -113,6 +114,28 @@ function Test() {
         if (reorders.current.length !== 0) {
           failures.push(`group drop also committed a reorder: ${JSON.stringify(reorders.current)}`);
         }
+
+        const groupedHost = document.createElement("div");
+        groupedHost.style.cssText = "position:fixed;top:0;right:280px;width:260px;height:100vh";
+        document.body.append(groupedHost);
+        const groupedRoot = createRoot(groupedHost);
+        groupedRoot.render(<AiChatSidebar flat repos={repos} sections={allGroupedSections}
+          onDropWorkspaceToSection={(id, target) => drops.current.push({ id, target })} />);
+        await sleep(100);
+        if (!groupedHost.querySelector('[data-workspace-drop-target=""]')) {
+          failures.push("all-grouped state has no ungrouped drop target on 工作区 title");
+        } else {
+          await dragRowTo("ws-2", () => {
+            const target = groupedHost.querySelector('[data-workspace-drop-target=""]')!;
+            const rect = target.getBoundingClientRect();
+            return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+          });
+          if (!drops.current.some((d) => d.id === "ws-2" && d.target === null)) {
+            failures.push(`drop onto empty ungrouped title not reported: ${JSON.stringify(drops.current)}`);
+          }
+        }
+        groupedRoot.unmount();
+        groupedHost.remove();
 
         // 2. Single-member group g1 → 已归档: archived sentinel, and the
         //    one-row list still had a working grip. The target shifts when

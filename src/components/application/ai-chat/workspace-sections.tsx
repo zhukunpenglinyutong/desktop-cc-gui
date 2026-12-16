@@ -332,6 +332,11 @@ export function WorkspaceSection({
           {renderRepoList(repos, null)}
         </div>
       )}
+      {hasGroups && !sections!.some((section) => section.id === null) && (
+        <div {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }} className={dropTargetClasses}>
+          <span className="px-2 text-body-2-medium text-text-secondary">{t("chat.workspaces")}</span>
+        </div>
+      )}
       {hasGroups &&
         sections!.map((section) =>
           section.id === null ? (
