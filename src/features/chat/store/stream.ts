@@ -635,7 +635,8 @@ export function appendToolMessages<T extends BySessionSlice>(
           ...(toolCallId ? { toolCallId } : {}),
           ...(todos ? { todos } : {}),
           ...(args !== undefined ? { args } : {}),
-          ...(result !== undefined ? { result } : {}),
+          ...(result !== undefined ? { result: partialResult && result && typeof result === "object"
+            ? { ...(result as Record<string, unknown>), partialResult: true } : result } : {}),
         };
         writable();
         if (hasPatches) indexMessage(message, messages.length);
@@ -689,7 +690,8 @@ export function appendToolMessages<T extends BySessionSlice>(
         if (toolCallId && message.toolCallId !== toolCallId && result !== undefined &&
             (partialResult || typeof result !== "string" || message.result !== undefined)) continue;
         const patchFields = result !== undefined
-          ? { result, ...(todos ? { todos } : {}) }
+          ? { result: partialResult && result && typeof result === "object"
+              ? { ...(result as Record<string, unknown>), partialResult: true } : result, ...(todos ? { todos } : {}) }
           : {
               path: path ?? message.path,
               ...(todos ? { todos } : {}),

@@ -95,7 +95,7 @@ export function deriveSessionRunGraph(
       };
     });
   }
-  const backgroundTasks = deriveBackgroundTasks(allHistory, streaming);
+  const backgroundTasks = deriveBackgroundTasks(allHistory, streaming, engine);
   const mainSteps = deriveMainFlowSteps(messages, streaming, new Set(backgroundTasks.map((task) => task.seq)));
   const phases = groupMainPhases(mainSteps);
   const persistentTasks = backgroundTasks.filter((task) => task.isPersistent && task.state === "active");

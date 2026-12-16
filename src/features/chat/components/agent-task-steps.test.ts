@@ -1234,6 +1234,40 @@ describe("main-conversation task types", () => {
   });
 });
 
+describe("Codex interrupted command receipts", () => {
+  it("settles partial foreground command output as stopped while retaining output", () => {
+    const rows = [tool(1, "exec_command", { command: "pnpm test" }, {
+      aggregatedOutput: "Tests were running", status: "running", partialResult: true,
+    })];
+    const graph = deriveSessionRunGraph(rows, [], false, "codex");
+    expect(graph.mainSteps[0]).toMatchObject({ state: "stopped", result: "Tests were running", stdout: "Tests were running" });
+    expect(graph.activeCount).toBe(0);
+    const exited = deriveSessionRunGraph([tool(1, "exec_command", { command: "pnpm test" }, {
+      aggregatedOutput: "all passed", exitCode: 0, partialResult: true,
+    })], [], false, "codex");
+    expect(exited.mainSteps[0]).toMatchObject({ state: "complete", result: "all passed" });
+  });
+
+  it("settles a partial persistent command as stopped and preserves Claude resident reports", () => {
+    const rows = [tool(1, "exec_command", { command: "pnpm dev" }, {
+      aggregatedOutput: "ready", status: "running", partialResult: true,
+    })];
+    const codex = deriveSessionRunGraph(rows, [], false, "codex");
+    expect(codex.backgroundTasks[0]).toMatchObject({ state: "stopped", output: "ready", isPersistent: true });
+    expect(codex.persistentTasks).toEqual([]);
+
+    const claudeRows = [
+      { ...tool(1, "Bash", { command: "pnpm dev", run_in_background: true }, {
+        aggregatedOutput: "ready", status: "running", partialResult: true,
+      }), toolCallId: "call-1" },
+      claudeTask(2, { id: "task-1", tool_use_id: "call-1", task_type: "Bash", is_backgrounded: true, status: "running" }),
+    ];
+    const claude = deriveSessionRunGraph(claudeRows, [], false, "claude");
+    expect(claude.backgroundTasks[0].state).toBe("active");
+    expect(claude.persistentTasks).toHaveLength(1);
+  });
+});
+
 it("preserves every operation in six stars and keeps an in-flight group active", () => {
   const stamp = (seq: number, row: Message) => ({ ...row, ts: new Date(seq * 1000).toISOString() });
   const rows = [
