@@ -499,6 +499,16 @@ fn handle_notification(
         // statuses), not the proposed plan body: it must never trigger a
         // review, and it has no timeline row of its own.
         "thread/tokenUsage/updated" => {
+            // App-server can replay a notification from the preceding turn
+            // after this run has already learned its current turn id.
+            if let (Some(current), Some(notified)) = (
+                view.turn_id.as_deref(),
+                params.get("turnId").and_then(Value::as_str),
+            ) {
+                if notified != current {
+                    return Handled::Ignore;
+                }
+            }
             if let Some(usage) = params.get("tokenUsage") {
                 let context_window = usage
                     .get("modelContextWindow")
@@ -3881,14 +3891,20 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         let (core, _registry, emitter) = test_core();
         let mut state = TurnState::new(None);
         let mut view = TurnView::default();
-        for total in [42, 42, 84] {
+        view.turn_id = Some("turn-current".into());
+        for (turn_id, total, output) in [
+            ("turn-current", 42, 12),
+            ("turn-current", 84, 25),
+            ("turn-old", 42, 12),
+        ] {
             route(
                 &core, &mut state, &mut view,
                 &json!({
                     "method": "thread/tokenUsage/updated",
                     "params": {
+                        "turnId": turn_id,
                         "tokenUsage": {
-                            "last": { "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 },
+                            "last": { "inputTokens": 30, "outputTokens": output, "totalTokens": total },
                             "total": { "totalTokens": total }
                         }
                     }
@@ -3897,7 +3913,10 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         }
         let events = flushed(&core, &emitter);
         assert_eq!(events.len(), 2, "{events:?}");
-        assert!(events.iter().all(|(kind, usage)| kind == "usage" && usage["output_tokens"] == 12));
+        assert!(events.iter().all(|(kind, _)| kind == "usage"));
+        assert_eq!(events[0].1["total_tokens"], 42);
+        assert_eq!(events[1].1["total_tokens"], 84);
+        assert_eq!(view.last_usage.as_ref().unwrap()["total_tokens"], 84);
     }
 
     #[tokio::test]
