@@ -35,6 +35,7 @@ describe("Markdown conversation", () => {
     "- ~~~js\n  const x=1;\n  ~~~",
     "- ~~~js\n  > literal\n  ~~~",
     "1. ~~~js\n   const x=1;\n   ~~~",
+    "- item\n  ~~~js\n  const x = 1",
     "> ~~~js\n> const x=1;\n> ~~~",
     "- ~~~js\n  const x=1;",
   ])("parses the following Assistant reply outside a container fence: %s", (snippet) => {
@@ -45,6 +46,7 @@ describe("Markdown conversation", () => {
     // Exercise the CommonMark parser, not a substring check on Markdown.
     expect(html).toContain("<h2>Assistant</h2>");
     expect(html).toContain("<p>Next reply</p>");
+    expect(html).toMatch(/<h2>Assistant<\/h2>\s*<p>Next reply<\/p>/);
     expect(html).toContain('class="language-js"');
     if (snippet.includes("> literal")) expect(html).toContain("&gt; literal");
   });
