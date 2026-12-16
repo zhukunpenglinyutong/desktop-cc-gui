@@ -551,7 +551,7 @@ fn preserve_backup_windows_dacl(source: &File, staged: &File) -> Result<(), Stri
 }
 
 #[cfg(unix)]
-fn secure_private_backup(staged: &File) -> Result<(), String> {
+pub(crate) fn secure_private_file(staged: &File) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let metadata = staged.metadata().map_err(|e| format!("inspect private backup owner: {e}"))?;
@@ -588,6 +588,11 @@ fn secure_private_backup(staged: &File) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn secure_private_backup(staged: &File) -> Result<(), String> {
+    secure_private_file(staged)
+}
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn acl_init(count: libc::c_int) -> *mut libc::c_void;
@@ -619,6 +624,11 @@ fn check_private_macos_acl(staged: &File) -> Result<(), String> {
 
 #[cfg(windows)]
 fn secure_private_backup(staged: &File) -> Result<(), String> {
+    secure_private_file(staged)
+}
+
+#[cfg(windows)]
+pub(crate) fn secure_private_file(staged: &File) -> Result<(), String> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{
@@ -655,13 +665,13 @@ fn secure_private_backup(staged: &File) -> Result<(), String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn secure_private_backup(_staged: &File) -> Result<(), String> {
+pub(crate) fn secure_private_file(_staged: &File) -> Result<(), String> {
     Err("private native backups are unsupported on this platform".into())
 }
 
 /// Preserve access-control semantics, not only mode bits (which can be an ACL
 /// mask). Failure aborts before replacing the source instead of broadening access.
-pub(super) fn preserve_source_permissions(source: &File, staged: &File) -> Result<(), String> {
+pub(crate) fn preserve_source_permissions(source: &File, staged: &File) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
