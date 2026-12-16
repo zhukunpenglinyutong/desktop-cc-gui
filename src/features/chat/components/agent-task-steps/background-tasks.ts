@@ -155,6 +155,7 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
       key: `bg:${message.seq}`,
       taskId: taskId ?? report?.id,
       nativeTaskId: report?.id,
+      nativeTaskRunId: report?.runId,
       toolCallId: message.toolCallId ?? undefined,
       label: label || undefined,
       operation,
@@ -176,7 +177,11 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
   }
 
   for (const task of tasks) {
-    const report = task.nativeTaskId ? reports.byId.get(task.nativeTaskId) : undefined;
+    const candidates = task.nativeTaskId ? reports.byTaskId.get(task.nativeTaskId) : undefined;
+    const report = candidates?.length === 1 && task.nativeTaskRunId === undefined ? candidates[0] : candidates?.find((candidate) =>
+      candidate.runId === task.nativeTaskRunId && task.nativeTaskRunId !== undefined);
+    task.nativeTaskRunAmbiguous = Boolean(task.nativeTaskRunId && !report) ||
+      Boolean((candidates?.length ?? 0) > 1 && !report);
     if (!report) continue;
     // Merge native reports and tool receipts by their transcript positions.
     if (report.index >= (stateAt.get(task) ?? -1)) {

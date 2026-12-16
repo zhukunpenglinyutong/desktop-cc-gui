@@ -1838,20 +1838,22 @@ pub async fn control_claude_task(
     state: tauri::State<'_, crate::AppState>,
     session_id: String,
     task_id: String,
+    task_run_id: Option<String>,
     stop: bool,
 ) -> Result<Value, String> {
-    control_claude_task_in_registry(&state.processes, &session_id, &task_id, stop).await
+    control_claude_task_in_registry(&state.processes, &session_id, &task_id, task_run_id.as_deref(), stop).await
 }
 
 async fn control_claude_task_in_registry(
     registry: &ProcessRegistry,
     session_id: &str,
     task_id: &str,
+    task_run_id: Option<&str>,
     stop: bool,
 ) -> Result<Value, String> {
     let entry = registry
         .get(session_id)
-        .filter(|entry| activity::owns_claude_task(&entry.run_id, task_id))
+        .filter(|entry| activity::owns_claude_task(&entry.run_id, task_id, task_run_id))
         .ok_or("The CLI task has ended")?;
     let id = format!("ccgui-task-{}", uuid::Uuid::new_v4());
     let response = registry.register_pending_rpc_reply(&entry.run_id, &id)?;
@@ -3649,7 +3651,7 @@ mod retry_lifecycle_tests {
         };
         feed(claude_tasks_changed(&["bg1", "bg2"]));
         feed(claude_result());
-        assert!(activity::owns_claude_task(&core.run_id, "bg1"));
+        assert!(activity::owns_claude_task(&core.run_id, "bg1", None));
         let mut reply = registry
             .register_pending_rpc_reply(&core.run_id, "ccgui-task-stop")
             .unwrap();
@@ -3659,8 +3661,8 @@ mod retry_lifecycle_tests {
         feed(serde_json::json!({"type":"system","subtype":"task_notification","task_id":"bg1","status":"stopped"}));
         feed(claude_tasks_changed(&["bg2"]));
         assert!(reply.try_recv().expect("stop request was acknowledged").is_ok());
-        assert!(!activity::owns_claude_task(&core.run_id, "bg1"));
-        assert!(activity::owns_claude_task(&core.run_id, "bg2"));
+        assert!(!activity::owns_claude_task(&core.run_id, "bg1", None));
+        assert!(activity::owns_claude_task(&core.run_id, "bg2", None));
         let idle = registry.take_awaiting_followup("claude-task-session").unwrap();
         assert_eq!(idle.run_id, core.run_id);
 

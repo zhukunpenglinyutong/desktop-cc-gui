@@ -111,7 +111,7 @@ pub struct RunActivity {
     #[serde(skip)]
     pending_tool_permissions: std::collections::HashSet<String>,
     #[serde(skip)]
-    claude_tasks: std::collections::HashSet<String>,
+    claude_tasks: HashMap<String, Option<String>>,
 }
 
 impl RunActivity {
@@ -139,7 +139,7 @@ impl RunActivity {
             now_ms: now,
             touched_ms: now,
             pending_tool_permissions: std::collections::HashSet::new(),
-            claude_tasks: std::collections::HashSet::new(),
+            claude_tasks: HashMap::new(),
         }
     }
 
@@ -221,10 +221,11 @@ impl RunActivity {
                 }
             }
             EngineEvent::ToolOutput { .. } => self.content("tool_output", now),
-            EngineEvent::ClaudeTask { id, status, .. } => {
+            EngineEvent::ClaudeTask { id, status, details } => {
+                let task_run_id = details.get("run_id").and_then(Value::as_str).map(str::to_string);
                 if status == "running" && self.claude_tasks.len() < 256 {
-                    self.claude_tasks.insert(id.clone());
-                } else if status != "running" {
+                    self.claude_tasks.insert(id.clone(), task_run_id);
+                } else if status != "running" && self.claude_tasks.get(id).is_some_and(|active| active == &task_run_id) {
                     self.claude_tasks.remove(id);
                 }
             }
@@ -547,10 +548,10 @@ pub(crate) fn tool_permission_requested(run_id: &str, engine: &str, request_id: 
     });
 }
 
-pub(crate) fn owns_claude_task(run_id: &str, task_id: &str) -> bool {
+pub(crate) fn owns_claude_task(run_id: &str, task_id: &str, task_run_id: Option<&str>) -> bool {
     RUNS.lock().ok().is_some_and(|runs| {
         runs.get(run_id)
-            .is_some_and(|run| run.engine == "claude" && run.claude_tasks.contains(task_id))
+            .is_some_and(|run| run.engine == "claude" && run.claude_tasks.get(task_id).is_some_and(|active| active.as_deref() == task_run_id))
     })
 }
 

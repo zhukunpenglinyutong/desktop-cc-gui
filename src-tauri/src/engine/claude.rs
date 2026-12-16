@@ -3,7 +3,7 @@ use super::{
     tool_call_patch_with_id, BuiltCommand, Engine, EngineEvent, SendRequest,
 };
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 pub struct ClaudeEngine {
@@ -20,7 +20,7 @@ pub struct ClaudeEngine {
     tool_paths: Mutex<HashMap<String, String>>,
     /// Claude tasks currently reported as running by task lifecycle events or
     /// the latest complete background-task roster.
-    running_background_tasks: Mutex<HashSet<String>>,
+    running_background_tasks: Mutex<HashMap<String, Option<String>>>,
     /// Post-compaction remaining context tokens from `compact_boundary` event,
     /// used to report accurate post-compaction usage instead of the turn's billing usage.
     compact_post_tokens: Mutex<Option<i64>>,
@@ -83,7 +83,7 @@ impl ClaudeEngine {
             pending_tool_json: Mutex::new(HashMap::new()),
             tool_names: Mutex::new(HashMap::new()),
             tool_paths: Mutex::new(HashMap::new()),
-            running_background_tasks: Mutex::new(HashSet::new()),
+            running_background_tasks: Mutex::new(HashMap::new()),
             compact_post_tokens: Mutex::new(None),
             stopped_task_result_pending: Mutex::new(false),
         }
@@ -106,7 +106,7 @@ fn push_task_report(value: &Value, status: &str, backgrounded: Option<bool>, out
         return;
     };
     let mut details = serde_json::Map::new();
-    for key in ["description", "summary", "task_type", "last_tool_name", "tool_use_id"] {
+    for key in ["description", "summary", "task_type", "last_tool_name", "tool_use_id", "run_id"] {
         if let Some(text) = value.get(key).and_then(Value::as_str) {
             details.insert(key.into(), Value::String(text.to_string()));
         }
@@ -419,7 +419,7 @@ impl Engine for ClaudeEngine {
                         self.running_background_tasks.lock(),
                     ) {
                         match task_backgrounded(&value) {
-                            Some(true) => { running.insert(task_id.to_string()); }
+                            Some(true) => { running.insert(task_id.to_string(), value.get("run_id").and_then(Value::as_str).map(str::to_string)); }
                             Some(false) => { running.remove(task_id); }
                             None => {}
                         }
@@ -436,26 +436,32 @@ impl Engine for ClaudeEngine {
                         let status = report.get("status").and_then(Value::as_str);
                         let backgrounded = task_backgrounded(&report);
                         if let Ok(mut running) = self.running_background_tasks.lock() {
-                            if backgrounded == Some(false) || status.is_some_and(|s| s != "running") {
+                            let event_run_id = report.get("run_id").and_then(Value::as_str).map(str::to_string);
+                            if backgrounded == Some(false) {
                                 running.remove(task_id);
+                            } else if status.is_some_and(|s| s != "running") {
+                                if running.get(task_id).is_some_and(|active| active == &event_run_id) {
+                                    running.remove(task_id);
+                                }
                             } else if backgrounded == Some(true) {
-                                running.insert(task_id.to_string());
+                                running.insert(task_id.to_string(), event_run_id);
                             }
                         }
                         push_task_report(&report, status.unwrap_or("running"), None, out);
                     }
                 } else if subtype == Some("task_notification") {
                     if let Some(status) = value.get("status").and_then(Value::as_str) {
-                        if status == "stopped" {
-                            if let Ok(mut lock) = self.stopped_task_result_pending.lock() {
-                                *lock = true;
-                            }
-                        }
                         if let (Some(task_id), Ok(mut running)) = (
                             value.get("task_id").and_then(Value::as_str),
                             self.running_background_tasks.lock(),
                         ) {
-                            running.remove(task_id);
+                            let event_run_id = value.get("run_id").and_then(Value::as_str).map(str::to_string);
+                            if running.get(task_id).is_some_and(|active| active == &event_run_id) {
+                                running.remove(task_id);
+                                if status == "stopped" {
+                                    if let Ok(mut lock) = self.stopped_task_result_pending.lock() { *lock = true; }
+                                }
+                            }
                         }
                         push_task_report(&value, status, None, out);
                     }
@@ -464,14 +470,18 @@ impl Engine for ClaudeEngine {
                         out.push(EngineEvent::BackgroundTasks {
                             pending: tasks.len(),
                         });
-                        let current = tasks
-                            .iter()
-                            .filter_map(|task| task.get("task_id").and_then(Value::as_str))
-                            .map(str::to_string)
-                            .collect::<HashSet<_>>();
+                        let current = tasks.iter().filter_map(|task| {
+                            task.get("task_id").and_then(Value::as_str).map(|id| (
+                                id.to_string(), task.get("run_id").and_then(Value::as_str).map(str::to_string),
+                            ))
+                        }).collect::<HashMap<_, _>>();
                         if let Ok(mut running) = self.running_background_tasks.lock() {
-                            for task_id in running.difference(&current) {
-                                push_task_report(&serde_json::json!({ "task_id": task_id }), "stopped", None, out);
+                            for (task_id, active_run_id) in running.iter() {
+                                if !current.get(task_id).is_some_and(|run_id| run_id == active_run_id) {
+                                    let mut report = serde_json::json!({ "task_id": task_id });
+                                    if let Some(run_id) = active_run_id { report["run_id"] = Value::String(run_id.clone()); }
+                                    push_task_report(&report, "stopped", None, out);
+                                }
                             }
                             *running = current;
                         }
@@ -2129,6 +2139,21 @@ mod tests {
         assert!(settled[0].tools.is_empty(), "a failed command is no longer running");
     }
 
+    #[test]
+    fn late_task_terminal_does_not_clear_reused_task_id_run() {
+        let engine = ClaudeEngine::new();
+        let parse = |value: Value| {
+            let mut out = Vec::new();
+            engine.parse_line(&value.to_string(), &mut out);
+            out
+        };
+        parse(serde_json::json!({"type":"system","subtype":"task_started","task_id":"task1","run_id":"runA","is_backgrounded":true}));
+        parse(serde_json::json!({"type":"system","subtype":"task_started","task_id":"task1","run_id":"runB","is_backgrounded":true}));
+        let late = parse(serde_json::json!({"type":"system","subtype":"task_notification","task_id":"task1","run_id":"runA","status":"completed"}));
+        assert!(matches!(late.as_slice(), [EngineEvent::ClaudeTask { status, details, .. }] if status == "completed" && details["run_id"] == "runA"));
+        let absent = parse(serde_json::json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}));
+        assert!(absent.iter().any(|event| matches!(event, EngineEvent::ClaudeTask { id, status, details } if id == "task1" && status == "stopped" && details["run_id"] == "runB")));
+    }
     #[test]
     fn task_updates_and_complete_rosters_settle_background_state() {
         let engine = ClaudeEngine::new();

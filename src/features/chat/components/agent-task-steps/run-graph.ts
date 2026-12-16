@@ -86,6 +86,7 @@ export function deriveSessionRunGraph(
       return {
         ...agent,
         nativeTaskId: report.id,
+        nativeTaskRunId: report.runId,
         model: report.model ?? agent.model,
         state: report.state,
         activity: agent.activity ?? report.activity,

@@ -52,6 +52,18 @@ describe("native Claude task reports", () => {
     expect(deriveSessionRunGraph([rows[0], rows[1], rows[3]], [], false, "claude").backgroundTasks[0].nativeTaskId).toBeUndefined();
   });
 
+  it("isolates reused Claude task IDs by run ID without inheriting tool bindings", () => {
+    const rows = [
+      { ...tool(1, "Bash", { command: "first", run_in_background: true }), toolCallId: "callA" },
+      claudeTask(2, { id: "task1", run_id: "runA", tool_use_id: "callA", status: "running" }),
+      { ...tool(3, "Bash", { command: "second", run_in_background: true }), toolCallId: "callB" },
+      claudeTask(4, { id: "task1", run_id: "runB", status: "running" }),
+      claudeTask(5, { id: "task1", run_id: "runA", status: "failed", summary: "old failure" }),
+    ];
+    const graph = deriveSessionRunGraph(rows, [], false, "claude");
+    expect(graph.backgroundTasks[0]).toMatchObject({ nativeTaskId: "task1", nativeTaskRunId: "runA", state: "failed" });
+    expect(graph.backgroundTasks[1]).toMatchObject({ nativeTaskId: undefined, nativeTaskRunId: undefined, state: "pending" });
+  });
   it("replays serialized Claude history with stable failure and background completion", () => {
     const rows: Message[] = JSON.parse(JSON.stringify([
       { ...tool(1, "Bash", { command: "exit 2" }, { isError: true, aggregatedOutput: "Exit code 2" }), toolCallId: "failed-call" },

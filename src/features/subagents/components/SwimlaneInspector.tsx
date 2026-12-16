@@ -103,7 +103,10 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
   const present = useIsPresent();
   const nativeTaskId = node.lane === "subagent" ? node.agent.nativeTaskId
     : node.lane === "background" ? node.task.nativeTaskId : undefined;
-  const liveTask = present && node.lane === "background" && node.state === "active" ? nativeTaskId : undefined;
+  const nativeTaskRunId = node.lane === "subagent" ? node.agent.nativeTaskRunId
+    : node.lane === "background" ? node.task.nativeTaskRunId : undefined;
+  const nativeTaskRunAmbiguous = node.lane === "background" && node.task.nativeTaskRunAmbiguous;
+  const liveTask = present && node.lane === "background" && node.state === "active" && !nativeTaskRunAmbiguous ? nativeTaskId : undefined;
   useEffect(() => {
     if (!liveTask || target.engine !== "claude" || !target.sessionId) return;
     const session = target.sessionId;
@@ -112,7 +115,9 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async () => {
       try {
-        const response = await ipc.controlClaudeTask(session, liveTask, false);
+        const response = nativeTaskRunId !== undefined
+          ? await ipc.controlClaudeTask(session, liveTask, false, nativeTaskRunId)
+          : await ipc.controlClaudeTask(session, liveTask, false);
         if (cancelled) return;
         if (response?.output !== undefined) setLiveOutput(response.output);
         consecutiveFailures = 0;
@@ -125,7 +130,7 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
     };
     void refresh();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [liveTask, target.engine, target.sessionId]);
+  }, [liveTask, nativeTaskRunId, target.engine, target.sessionId]);
 
   const bodyRef = useCallback((element: HTMLDivElement | null) => {
     if (!element) return;
@@ -231,7 +236,8 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
         {steps && <span className="shrink-0 text-caption-2-regular tabular-nums text-text-tertiary">{steps}</span>}
         {node.lane !== "main" && node.state === "active" && (
           <div className="ml-auto shrink-0">
-            <SwimlaneStopButton stop={stop} nodeKey={node.key} nativeTaskId={nativeTaskId} />
+            <SwimlaneStopButton stop={stop} nodeKey={node.key} nativeTaskId={nativeTaskId} nativeTaskRunId={nativeTaskRunId}
+              nativeTaskRunAmbiguous={nativeTaskRunAmbiguous} />
             {!nativeTaskId && sessionStreaming && <SwimlaneStopButton stop={stop} nodeKey={node.key} wholeSession />}
           </div>
         )}

@@ -219,7 +219,7 @@ pub(crate) struct TurnState {
     /// Background tasks the CLI reported as still running.
     pending_background_tasks: usize,
     /// Native tasks still active in this process, including across parked turns.
-    running_claude_tasks: HashSet<String>,
+    running_claude_tasks: HashMap<String, Option<String>>,
     /// `done` went out while a background task was still running and the CLI
     /// is kept alive: its self-started follow-up turn is still to come.
     awaiting_followup: bool,
@@ -243,7 +243,7 @@ impl TurnState {
             gen_explicit: false,
             gen_ms: 0,
             pending_background_tasks: 0,
-            running_claude_tasks: HashSet::new(),
+            running_claude_tasks: HashMap::new(),
             awaiting_followup: false,
         }
     }
@@ -687,9 +687,10 @@ impl TurnCore {
                 );
             }
             EngineEvent::ClaudeTask { id, status, mut details } => {
+                let task_run_id = details.get("run_id").and_then(Value::as_str).map(str::to_string);
                 if status == "running" {
-                    state.running_claude_tasks.insert(id.clone());
-                } else {
+                    state.running_claude_tasks.insert(id.clone(), task_run_id.clone());
+                } else if state.running_claude_tasks.get(&id).is_some_and(|active| active == &task_run_id) {
                     state.running_claude_tasks.remove(&id);
                 }
                 details.insert("id".into(), Value::String(id));
@@ -1788,11 +1789,13 @@ pub(crate) async fn run_process_reader(
     // The visible turn may have settled while the CLI was still resident.
     // Only confirmed exit ends tasks that never sent a terminal report.
     if status.is_some() {
-        for id in std::mem::take(&mut state.running_claude_tasks) {
+        for (id, task_run_id) in std::mem::take(&mut state.running_claude_tasks) {
+            let mut details = serde_json::Map::new();
+            if let Some(task_run_id) = task_run_id { details.insert("run_id".into(), Value::String(task_run_id)); }
             ctx.dispatch_event(&mut state, EngineEvent::ClaudeTask {
                 id,
                 status: "stopped".into(),
-                details: Default::default(),
+                details,
             });
         }
     }

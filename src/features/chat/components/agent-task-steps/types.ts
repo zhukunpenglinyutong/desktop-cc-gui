@@ -38,6 +38,7 @@ export interface AgentTaskStep {
   /** Message seq of the main-conversation tool call that spawned this step. */
   sourceSeq?: number;
   nativeTaskId?: string;
+  nativeTaskRunId?: string;
   activity?: AgentActivityStep[];
 }
 
@@ -55,6 +56,8 @@ export interface BackgroundTaskItem {
   key: string;
   taskId?: string;
   nativeTaskId?: string;
+  nativeTaskRunId?: string;
+  nativeTaskRunAmbiguous?: boolean;
   toolCallId?: string;
   label?: string;
   operation: CommandTaskLabel;

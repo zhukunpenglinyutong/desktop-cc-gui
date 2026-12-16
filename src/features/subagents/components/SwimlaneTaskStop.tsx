@@ -11,7 +11,7 @@ export function useSwimlaneTaskStop(target: ActiveSession | undefined, allowOpen
   const [state, setState] = useState<StopState>();
   const inFlight = useRef(false);
 
-  const request = useCallback(async (key: string, nativeTaskId?: string, wholeSession = false) => {
+  const request = useCallback(async (key: string, nativeTaskId?: string, nativeTaskRunId?: string, wholeSession = false, nativeTaskRunAmbiguous = false) => {
     if (!target || !scope || inFlight.current) return;
     inFlight.current = true;
     setState({ scope, key, status: "pending" });
@@ -23,8 +23,12 @@ export function useSwimlaneTaskStop(target: ActiveSession | undefined, allowOpen
       if ((chat.active && matchesScope(chat.active)) || (allowOpenTab && chat.openTabs.some(matchesScope))) {
         // A lane stop is scoped to that exact native task. Falling back to a
         // session interrupt can terminate the foreground turn or a sibling.
-        if (nativeTaskId && target.engine === "claude" && target.sessionId) {
-          await ipc.controlClaudeTask(target.sessionId, nativeTaskId, true);
+        if (nativeTaskId && !nativeTaskRunAmbiguous && target.engine === "claude" && target.sessionId) {
+          if (nativeTaskRunId !== undefined) {
+            await ipc.controlClaudeTask(target.sessionId, nativeTaskId, true, nativeTaskRunId);
+          } else {
+            await ipc.controlClaudeTask(target.sessionId, nativeTaskId, true);
+          }
           accepted = true;
         } else if (wholeSession && chat.bySession[scope]?.streaming) {
           accepted = await chat.interrupt(target);
@@ -47,9 +51,11 @@ export function useSwimlaneTaskStop(target: ActiveSession | undefined, allowOpen
 
 export type SwimlaneTaskStop = ReturnType<typeof useSwimlaneTaskStop>;
 
-export function SwimlaneStopButton({ nodeKey, nativeTaskId, stop, wholeSession = false }: {
+export function SwimlaneStopButton({ nodeKey, nativeTaskId, nativeTaskRunId, nativeTaskRunAmbiguous = false, stop, wholeSession = false }: {
   nodeKey: string;
   nativeTaskId?: string;
+  nativeTaskRunId?: string;
+  nativeTaskRunAmbiguous?: boolean;
   stop: SwimlaneTaskStop;
   wholeSession?: boolean;
 }) {
@@ -58,8 +64,8 @@ export function SwimlaneStopButton({ nodeKey, nativeTaskId, stop, wholeSession =
     <button
       type="button"
       title={t(wholeSession ? "subagents.stopScope" : nativeTaskId ? "subagents.stopAction" : "subagents.stopUnavailable")}
-      disabled={(!nativeTaskId && !wholeSession) || stop.pending || (stop.state?.key === nodeKey && stop.state.status === "sent")}
-      onClick={() => void stop.request(nodeKey, nativeTaskId, wholeSession)}
+      disabled={((!nativeTaskId || nativeTaskRunAmbiguous) && !wholeSession) || stop.pending || (stop.state?.key === nodeKey && stop.state.status === "sent")}
+      onClick={() => void stop.request(nodeKey, nativeTaskId, nativeTaskRunId, wholeSession, nativeTaskRunAmbiguous)}
       className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-separator-border bg-background-secondary-default px-2 text-caption-1-medium text-text-secondary outline-none hover:bg-background-tertiary-error hover:text-text-error-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-default disabled:opacity-50"
     >
       <span aria-hidden>■</span>{t(wholeSession ? "subagents.stopSessionAction" : "subagents.stopAction")}
