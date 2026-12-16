@@ -83,7 +83,7 @@ export function createTabActions(
     const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
     const session = get().bySession[key];
     if (get().streamingByKey[key] || session?.loading) return;
-    const selectedBot = getSelectedBot(tab.workspacePath, tab.sessionId);
+    const selectedBot = getSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
     const pinnedBot = selectedBot ? botById(selectedBot.id) : null;
     const memoryBot =
       pinnedBot &&
@@ -357,7 +357,7 @@ export function createTabActions(
       : clearNativeRewindDraft(s, key);
     const closePreview = s.pendingRevert?.engine === engine && s.pendingRevert.sessionId === sessionId;
     set({ openTabs, ...rewind, ...(closePreview ? { pendingRevert: null, revertPreview: null } : {}) });
-    if (sessionId === null && rewind.bySession) clearSelectedBot(workspacePath, null);
+    if (sessionId === null && rewind.bySession) clearSelectedBot(workspacePath, null, engine);
     if (sessionId !== null || !rewind.bySession) rememberClosedTab(key);
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       // activateTab 会为这个被关掉的会话触发一次 sessionEnded。
@@ -500,7 +500,7 @@ export function createTabActions(
         delete drafts[UNBOUND_DRAFT_KEY];
         return { ...clean, openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, drafts, ...attachments };
       });
-      if (restoredDraft) restoreSelectedBot(workspacePath, null, restoredDraft.selectedBot ?? null);
+      if (restoredDraft) restoreSelectedBot(workspacePath, null, restoredDraft.selectedBot ?? null, engine);
       // New-chat entry points (sidebar, ⌘N, workspace plus) skip activateTab,
       // so announce the switch here — otherwise plugins keep the previous
       // session's provider/model (and its sessionId) as the active one.

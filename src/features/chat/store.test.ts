@@ -2708,23 +2708,51 @@ describe("universal edit and revert", () => {
     const draftBot = { id: "draft", name: "Draft", avatar: { type: "emoji" as const, value: "📝" } };
     useChatStore.setState((s) => ({ openTabs: s.openTabs.map((tab) => ({ ...tab, model: "provider/model-from-source" })) }));
     selectSelectedBot(WS, request.sessionId, sourceBot);
-    selectSelectedBot(WS, null, draftBot);
+    selectSelectedBot(WS, null, draftBot, "omp");
     freezeSelectedBotBlock(WS, request.sessionId, "source frozen instructions");
-    freezeSelectedBotBlock(WS, null, "draft frozen instructions");
+    freezeSelectedBotBlock(WS, null, "draft frozen instructions", "omp");
     await useChatStore.getState().requestRevert(request);
     expect(useChatStore.getState().revertPreview).toMatchObject({ context: { kind: "summary" } });
     await useChatStore.getState().confirmPendingRevert();
     expect(useChatStore.getState().bySession[sessionKey("omp", null, WS)].requestedModel).toBe("provider/model-from-source");
-    expect(getSelectedBot(WS, null)?.id).toBe("source");
-    expect(getSelectedBot(WS, null)?.block).toBe("source frozen instructions");
+    expect(getSelectedBot(WS, null, "omp")?.id).toBe("source");
+    expect(getSelectedBot(WS, null, "omp")?.block).toBe("source frozen instructions");
     const key = sessionKey("omp", null, WS);
     expect(useChatStore.getState().parkedPendingChats[key]?.selectedBot?.id).toBe("draft");
     useChatStore.getState().closeTab("omp", null, WS);
     useChatStore.getState().startNewChat(WS, "omp");
-    expect(getSelectedBot(WS, null)?.id).toBe("draft");
-    expect(getSelectedBot(WS, null)?.block).toBe("draft frozen instructions");
-    clearSelectedBot(WS, null);
-    clearSelectedBot(WS, request.sessionId);
+    expect(getSelectedBot(WS, null, "omp")?.id).toBe("draft");
+    expect(getSelectedBot(WS, null, "omp")?.block).toBe("draft frozen instructions");
+    clearSelectedBot(WS, null, "omp");
+    clearSelectedBot(WS, request.sessionId, "omp");
+  });
+
+  it("isolates an OMP summary-edit bot from a Codex draft and migrates it on send", async () => {
+    const request = openSource("omp");
+    const ompBot = { id: "omp-bot", name: "OMP", avatar: { type: "emoji" as const, value: "🧭" } };
+    selectSelectedBot(WS, request.sessionId, ompBot, "omp");
+    freezeSelectedBotBlock(WS, request.sessionId, "OMP PRIVATE ROLE", "omp");
+    await useChatStore.getState().requestRevert(request);
+    await useChatStore.getState().confirmPendingRevert();
+    const ompDraft = sessionKey("omp", null, WS);
+    expect(getSelectedBot(WS, null, "omp")?.block).toBe("OMP PRIVATE ROLE");
+
+    useChatStore.getState().startNewChat(WS, "codex");
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "codex-first", sessionId: "codex-native" });
+    await useChatStore.getState().send("plain codex", []);
+    expect(vi.mocked(ipc.sendMessage).mock.calls.at(-1)?.[0].prompt).toBe("plain codex");
+    expect(getSelectedBot(WS, null, "codex")).toBeNull();
+
+    useChatStore.getState().focusTab("omp", null, WS);
+    expect(getSelectedBot(WS, null, "omp")?.block).toBe("OMP PRIVATE ROLE");
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "omp-first", sessionId: "omp-native" });
+    await useChatStore.getState().send(request.text, []);
+    expect(vi.mocked(ipc.sendMessage).mock.calls.at(-1)?.[0].prompt).toContain("OMP PRIVATE ROLE");
+    expect(getSelectedBot(WS, "omp-native", "omp")?.block).toBe("OMP PRIVATE ROLE");
+    expect(getSelectedBot(WS, null, "omp")).toBeNull();
+    expect(useChatStore.getState().openTabs.some((tab) => tab.engine === "omp" && tab.sessionId === "omp-native")).toBe(true);
+    expect(useChatStore.getState().drafts[ompDraft]).toBeUndefined();
+    clearSelectedBot(WS, "omp-native", "omp");
   });
 
   it.each(["acknowledgement", "early event", "late event"])("isolates a plugin task and its %s from the summary composer", async (adoption) => {
@@ -2734,8 +2762,8 @@ describe("universal edit and revert", () => {
     const key = sessionKey("omp", null, WS);
     const attachments = { images: ["image://edit"], previews: {}, error: null };
     useChatStore.setState({ composerAttachments: { [key]: attachments } });
-    selectSelectedBot(WS, null, { id: "private-bot", name: "Private", avatar: { type: "emoji", value: "🔒" } });
-    freezeSelectedBotBlock(WS, null, "private frozen preset");
+    selectSelectedBot(WS, null, { id: "private-bot", name: "Private", avatar: { type: "emoji", value: "🔒" } }, "omp");
+    freezeSelectedBotBlock(WS, null, "private frozen preset", "omp");
     const before = useChatStore.getState();
     const sessionEvent = (runId: string) => handleEngineEvents([{
       engine: "omp", runId, sessionId: "plugin-native", seq: 1, kind: "session", data: "plugin-native",
@@ -2759,14 +2787,14 @@ describe("universal edit and revert", () => {
     expect(after.composerAttachments[key]).toBe(attachments);
     expect(after.active).toEqual(before.active);
     expect(after.openTabs).toEqual(before.openTabs);
-    expect(getSelectedBot(WS, null)?.block).toBe("private frozen preset");
+    expect(getSelectedBot(WS, null, "omp")?.block).toBe("private frozen preset");
     expect(getSelectedBot(WS, "plugin-native")).toBeNull();
     handleEngineEvents([{ engine: "omp", runId: handle.runId, sessionId: "plugin-native", seq: 2, kind: "done", data: { usage: null } }], engineDeps());
     await useChatStore.getState().send(request.text, attachments.images);
     expect(vi.mocked(ipc.sendMessage).mock.calls.at(-1)?.[0].promptContributions).toEqual([
       expect.objectContaining({ id: REWIND_CONTEXT_ID, content: before.bySession[key].continuation }),
     ]);
-    clearSelectedBot(WS, null);
+    clearSelectedBot(WS, null, "omp");
   });
 
   it.each([false, true])("sends the displayed request model after a summary edit (tab override: %s)", async (override) => {
@@ -2789,12 +2817,12 @@ describe("universal edit and revert", () => {
 
   it("does not inject an ordinary draft's frozen preset when the source has no assistant", async () => {
     const request = openSource("omp");
-    clearSelectedBot(WS, request.sessionId);
-    selectSelectedBot(WS, null, { id: "ordinary", name: "Ordinary", avatar: { type: "emoji", value: "📝" } });
-    freezeSelectedBotBlock(WS, null, "PRIVATE ORDINARY ROLE");
+    clearSelectedBot(WS, request.sessionId, "omp");
+    selectSelectedBot(WS, null, { id: "ordinary", name: "Ordinary", avatar: { type: "emoji", value: "📝" } }, "omp");
+    freezeSelectedBotBlock(WS, null, "PRIVATE ORDINARY ROLE", "omp");
     await useChatStore.getState().requestRevert(request);
     await useChatStore.getState().confirmPendingRevert();
-    expect(getSelectedBot(WS, null)).toBeNull();
+    expect(getSelectedBot(WS, null, "omp")).toBeNull();
     await useChatStore.getState().send("edited prompt", []);
     expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "edited prompt" }));
     const key = sessionKey("omp", null, WS);
@@ -2802,8 +2830,8 @@ describe("universal edit and revert", () => {
     useChatStore.setState((s) => ({ streamingByKey: {}, bySession: { ...s.bySession, [key]: { ...s.bySession[key], streaming: false } } }));
     useChatStore.getState().closeTab("omp", null, WS);
     useChatStore.getState().startNewChat(WS, "omp");
-    expect(getSelectedBot(WS, null)?.block).toBe("PRIVATE ORDINARY ROLE");
-    clearSelectedBot(WS, null);
+    expect(getSelectedBot(WS, null, "omp")?.block).toBe("PRIVATE ORDINARY ROLE");
+    clearSelectedBot(WS, null, "omp");
   });
 
   it("verifies the excluded message identity along with the predecessor during native preview", async () => {
