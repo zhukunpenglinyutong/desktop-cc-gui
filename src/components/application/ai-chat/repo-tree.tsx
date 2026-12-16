@@ -848,7 +848,7 @@ export function SidebarDisclosure({
       {...(!expanded ? { inert: "" } : {})}
       style={{
         height: expanded ? contentHeight ?? "auto" : keepMounted && !mounted ? "auto" : (contentHeight ?? 0),
-        transitionDuration: `${reducedMotion ? 0 : transitionMs}ms`,
+        transitionDuration: `${reducedMotion || !heightTransitioning ? 0 : transitionMs}ms`,
       }}
       onTransitionEnd={(event) => {
         if (event.target === event.currentTarget && event.propertyName === "height") {
@@ -857,7 +857,7 @@ export function SidebarDisclosure({
       }}
       className={cx(
         "min-h-0 w-full overflow-clip motion-reduce:transition-none",
-        heightTransitioning ? "transition-[height]" : "transition-none",
+        "transition-[height]",
         "ease-[cubic-bezier(0.22,1,0.36,1)]",
       )}
     >
