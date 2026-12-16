@@ -2041,7 +2041,8 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   });
   // The run is over: drop its routing entry so the map cannot grow forever.
   runRouting.delete(event.runId);
-  const cancelled = prev.interrupted;
+  const cancelled = prev.interrupted && !rejectedStopRuns.has(event.runId);
+  rejectedStopRuns.delete(event.runId);
   dispatchNormalized(event, { status: cancelled ? "cancelled" : "completed" });
   finishRunLifecycle(event.runId, cancelled ? "cancelled" : "completed", undefined, event.sessionId);
   untrackRun(event.runId);
@@ -2162,6 +2163,7 @@ function recordTerminal(runId: string, kind: "done" | "error") {
 
 // 精确停止等待 IPC 回执时暂存终态，避免终态提前清理共享会话键。
 export const interruptingRunTerminals = new Map<string, ChatEngineEvent[]>();
+export const rejectedStopRuns = new Set<string>();
 
 /** Resolve an event's session key (run routing, then session-id match) and
  * dispatch to the per-kind handler. */
