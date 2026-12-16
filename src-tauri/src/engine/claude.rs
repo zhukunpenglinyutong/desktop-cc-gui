@@ -292,18 +292,34 @@ impl Engine for ClaudeEngine {
     }
 
     fn parse_line(&self, line: &str, out: &mut Vec<EngineEvent>) {
+        self.parse_line_with(line, out, true);
+    }
+}
+
+impl ClaudeEngine {
+    /// Parse one line of the Claude-style stdout protocol (CodeBuddy speaks it
+    /// too). `drop_subagent_lines` opts into the `parent_tool_use_id` filter:
+    /// Claude shares subagent (Task/Agent) lines with the main turn but they
+    /// are not main-turn output — parsing them leaks subagent deltas and tool
+    /// rows into the main timeline and makes a parked background run look like
+    /// its follow-up started (`turn_resumed`) the moment the subagent does
+    /// anything (#1641). CodeBuddy reports *foreground* subagents the same way
+    /// and their writes must stay in the main timeline, so it passes `false`
+    /// (#1647).
+    pub(crate) fn parse_line_with(
+        &self,
+        line: &str,
+        out: &mut Vec<EngineEvent>,
+        drop_subagent_lines: bool,
+    ) {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        // Subagent (Task/Agent) lines share this stdout with the main turn but
-        // carry `parent_tool_use_id`. They are not main-turn output: parsing
-        // them leaks subagent deltas and tool rows into the main timeline, and
-        // makes a parked background run look like its follow-up started
-        // (`turn_resumed`) the moment the subagent does anything (#1641).
-        if value
-            .get("parent_tool_use_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !id.trim().is_empty())
+        if drop_subagent_lines
+            && value
+                .get("parent_tool_use_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
         {
             return;
         }
