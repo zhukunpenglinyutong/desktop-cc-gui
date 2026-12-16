@@ -65,7 +65,8 @@ function resultIndicatesBackgroundRunning(result: unknown): boolean {
  */
 export function deriveBackgroundTasks(messages: Message[], streaming: boolean): BackgroundTaskItem[] {
   const tasks: BackgroundTaskItem[] = [];
-  const byTaskId = new Map<string, BackgroundTaskItem>();
+  const nativeByTaskId = new Map<string, BackgroundTaskItem>();
+  const legacyByTaskId = new Map<string, BackgroundTaskItem>();
   const { turnStart, tools } = runRowsOf(messages);
   const reports = claudeTaskReports(messages);
   const stateAt = new Map<BackgroundTaskItem, number>();
@@ -77,8 +78,8 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
     // TaskStop / kill_shell settles a tracked background task.
     if (head === "taskstop" || head === "task_stop" || head === "kill_shell" || head === "stop_background") {
       const targetId = argText(args.task_id) ?? argText(args.taskId) ?? argText(args.shell_id) ?? argText(args.id);
-      if (targetId && byTaskId.has(targetId) && message.result != null && !resultIndicatesFailure(message.result)) {
-        const target = byTaskId.get(targetId)!;
+      const target = targetId ? nativeByTaskId.get(targetId) ?? legacyByTaskId.get(targetId) : undefined;
+      if (target && message.result != null && !resultIndicatesFailure(message.result)) {
         // TaskStop confirms the stop request, not successful completion of
         // the work. Keep the task out of the success count.
         target.state = "stopped";
@@ -91,8 +92,8 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
     // TaskOutput can update state/output of a tracked background task.
     if (head === "taskoutput" || head === "task_output" || head === "bash_output") {
       const targetId = argText(args.task_id) ?? argText(args.taskId) ?? argText(args.bash_id) ?? argText(args.id);
-      if (targetId && byTaskId.has(targetId)) {
-        const target = byTaskId.get(targetId)!;
+      const target = targetId ? nativeByTaskId.get(targetId) ?? legacyByTaskId.get(targetId) : undefined;
+      if (target) {
         const { output, stderr } = commandOutput(message.result);
         if (output !== undefined) target.output = output;
         if (stderr !== undefined) target.stderr = stderr;
@@ -171,8 +172,8 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean): 
     };
     tasks.push(item);
     stateAt.set(item, i);
-    if (taskId) byTaskId.set(taskId, item);
-    if (report) byTaskId.set(report.id, item);
+    if (report) nativeByTaskId.set(report.id, item);
+    else if (textTaskId) legacyByTaskId.set(textTaskId, item);
   }
 
   for (const task of tasks) {
