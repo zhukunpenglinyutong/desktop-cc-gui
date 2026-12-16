@@ -40,6 +40,9 @@ struct TurnView {
     part_types: HashMap<(String, String), String>,
     /// Usage from the latest finished assistant message (Done snapshot).
     last_usage: Option<Value>,
+    /// Completed assistant messages whose usage snapshot was already emitted.
+    /// OpenCode can replay `message.updated` for the same message.
+    usage_message_ids: std::collections::HashSet<String>,
     /// `"provider/model"` → effective context window, read once per turn from
     /// the server's merged config. opencode's usage payload carries only token
     /// counts, so the window has to be attached from here or the gauge falls
@@ -934,9 +937,12 @@ async fn handle_server_event(
             }
             // Finished assistant messages carry the authoritative token usage.
             if let Some(tokens) = info.get("tokens").filter(|t| !t.is_null()) {
-                let usage = attach_context_window(v2_usage(tokens), &info, &view.context_windows);
-                view.last_usage = Some(usage.clone());
-                core.dispatch_event(state, EngineEvent::Usage(usage));
+                let message_id = info.get("id").and_then(Value::as_str);
+                if message_id.is_none_or(|id| view.usage_message_ids.insert(id.to_string())) {
+                    let usage = attach_context_window(v2_usage(tokens), &info, &view.context_windows);
+                    view.last_usage = Some(usage.clone());
+                    core.dispatch_event(state, EngineEvent::Usage(usage));
+                }
             }
             // A model/API error embedded in the assistant message fails the
             // turn when nothing else recovers it.
@@ -1372,16 +1378,16 @@ mod tests {
         })).unwrap();
         let mut state = TurnState::new(Some("ses_1".into()));
         let mut view = TurnView::default();
-        for tokens in [
+        for (index, tokens) in [
             json!({"input":40,"output":20,"cache":{"read":50,"write":10}}),
             json!({"input":40}),
             json!({"input":40,"output":0,"cache":{"read":0}}),
             json!({"output":20,"cache":{"read":50}}),
-        ] {
+        ].into_iter().enumerate() {
             handle_server_event(
                 &core, &mut state, &mut view,
                 &json!({"type":"message.updated","properties":{"info":{
-                    "id":"msg_1","role":"assistant","tokens":tokens
+                    "id":format!("msg_{index}"),"role":"assistant","tokens":tokens
                 }}}),
                 &server, "", "once",
             ).await;
@@ -1401,6 +1407,33 @@ mod tests {
         assert_eq!(usages[2]["output_tokens"], 0);
         assert!(usages[3].get("input_tokens").is_none());
         assert_eq!(view.last_usage.as_ref(), Some(usages[3]));
+    }
+
+    #[tokio::test]
+    async fn v1_replayed_message_usage_is_deduplicated_by_message_id() {
+        use crate::event_sink::{Emit, EventSink};
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Value>>);
+        impl Emit for Sink {
+            fn emit_json(&self, _: &str, raw: &str) {
+                self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        let core = TurnCore { sink: EventSink::new(sink.clone()), registry: Arc::default(),
+            engine_id: "opencode".into(), run_id: "test".into(), db: None, followup: None };
+        let server = ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v1"})).unwrap();
+        let (mut state, mut view) = (TurnState::new(Some("ses_1".into())), TurnView::default());
+        for (id, input) in [("msg_a", 50), ("msg_a", 50), ("msg_b", 63)] {
+            handle_server_event(&core, &mut state, &mut view, &json!({"type":"message.updated","properties":{"info":{"id":id,"role":"assistant","tokens":{"input":input}}}}), &server, "", "once").await;
+        }
+        core.sink.flush();
+        let events = sink.0.lock().unwrap();
+        let usages = events.iter().filter(|event| event["kind"] == "usage").collect::<Vec<_>>();
+        assert_eq!(usages.len(), 2);
+        assert_eq!(usages[0]["data"]["input_tokens"], 50);
+        assert_eq!(usages[1]["data"]["input_tokens"], 63);
     }
 
     fn asked() -> Value {
