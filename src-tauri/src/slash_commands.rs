@@ -1,7 +1,10 @@
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+
+/// 冷启动兜底：CLI 上报的名单按工作区落盘（见模块文档）。
+pub(crate) mod snapshot;
 
 /// Catalog discovery for the composer's `/` picker (ported from
 /// desktop-cc-gui's claude_commands.rs, extended past the two Claude
@@ -15,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 ///   invoked as `/name` by the CLI;
 /// - cli: names the engine advertises in `system/init` but that have no file
 ///   under these roots (built-in commands, plugin commands/skills, MCP
-///   prompts). They are a workspace-scoped runtime snapshot, not disk data;
+///   prompts). They are a workspace-scoped snapshot of the latest Claude init;
 ///   the picker still sends `/name` to the same CLI.
 ///
 /// Markdown stays on disk; only the metadata the menu renders crosses IPC.
@@ -254,43 +257,6 @@ fn is_listable_cli_name(name: &str) -> bool {
         && !CLI_COMMAND_DENYLIST
             .iter()
             .any(|blocked| name.eq_ignore_ascii_case(blocked))
-}
-
-/// Command names the engine advertised in `system/init`, per workspace.
-/// Last init to arrive wins: every Claude launch for a workspace shares the
-/// user's plugin/config state, and a resumed process re-advertises on start.
-fn advertised() -> &'static parking_lot::Mutex<HashMap<String, Vec<String>>> {
-    static CELL: OnceLock<parking_lot::Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
-    CELL.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
-}
-
-/// Canonical key for the run → workspace string captured at spawn: the
-/// picker later looks the snapshot up with the canonical root that
-/// `files::ensure_allowed` returned, so both sides must normalize alike.
-fn workspace_key(workspace: &str) -> String {
-    crate::files::canonicalize_lenient(Path::new(workspace))
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| workspace.to_string())
-}
-
-/// Record the command names a run's `system/init` advertised. The latest init
-/// wins; a late process overwrites the snapshot instead of rolling it back,
-/// matching what the next launch of the same CLI would show.
-pub(crate) fn record_advertised(run_id: &str, commands: Vec<String>) {
-    let Some(workspace) = crate::mcp::workspace_for_run(run_id) else {
-        return;
-    };
-    advertised()
-        .lock()
-        .insert(workspace_key(&workspace), commands);
-}
-
-fn advertised_for(root: &Path) -> Vec<String> {
-    advertised()
-        .lock()
-        .get(&root.to_string_lossy().into_owned())
-        .cloned()
-        .unwrap_or_default()
 }
 
 /// Final catalog: disk commands and skills first, engine-advertised names
@@ -611,10 +577,9 @@ fn list_slash_commands_blocking(
         .iter()
         .map(|(dir, source)| discover_skills_in(dir, source))
         .collect();
-    // Engine-advertised commands first, then commands, skills after: the
-    // menu groups by kind in catalog order, and per-kind merging keeps a
-    // same-named command and skill from shadowing each other.
-    let advertised = advertised_for(&root);
+    let advertised = snapshot::open(db, path, &root)
+        .map(|catalog| catalog.names())
+        .unwrap_or_default();
     Ok(merge_catalog(command_sources, skill_sources, advertised))
 }
 
@@ -767,16 +732,6 @@ mod tests {
         );
         let names: Vec<&str> = merged.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["loop"]);
-    }
-
-    #[test]
-    fn advertised_snapshot_matches_the_canonical_workspace_root() {
-        let dir = scratch_dir("advertised");
-        let run_id = format!("run-slash-{}", std::process::id());
-        crate::mcp::register_run(&run_id, dir.to_str().unwrap());
-        record_advertised(&run_id, vec!["loop".into()]);
-        let root = crate::files::canonicalize_lenient(&dir).unwrap();
-        assert_eq!(advertised_for(&root), vec!["loop".to_string()]);
     }
 
     #[test]
