@@ -253,7 +253,9 @@ const MAX_FORK_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 ///
 /// 索引路径过期（明文没了、只剩压缩副本）与源本身就是压缩，对用户是同一件事：
 /// 这个会话现在只有压缩版。统一返回 `CCGUI_FORK_COMPRESSED_SOURCE`，前端把它翻成
-/// "压缩会话暂不支持分叉"。两份都不在是另一回事（文件真的没了），单说。
+/// "压缩会话暂不支持分叉"。除此之外的原因都要原样说出来：文件真的没了、文件属于
+/// **别的**会话、归属读不出来，各自报各自的（评审实测：一律翻成“压缩会话”会让
+/// 这几类问题查不出方向）。
 fn fork_source_path(
     engine: &str,
     session_id: &str,
@@ -268,8 +270,14 @@ fn fork_source_path(
         crate::history::reader::SessionPathError::Missing => {
             format!("源会话转录本不存在，无法分叉：{indexed_path}（{error}）")
         }
-        // 归属对不上 / 读不出来：拿不到可信的明文源，与"压缩会话"同样处理。
-        _ => "CCGUI_FORK_COMPRESSED_SOURCE".to_string(),
+        // 归属对不上 / 读不出来：保留真实原因，别把“文件属于别的会话”“权限读不到”
+        // 翻成“压缩会话”（评审实测：那会把排查引到错误的方向）。
+        crate::history::reader::SessionPathError::Foreign => {
+            format!("源会话文件属于其他会话，无法分叉：{indexed_path}")
+        }
+        crate::history::reader::SessionPathError::Unreadable(_) => {
+            format!("无法确认源会话文件的归属，无法分叉：{indexed_path}（{error}）")
+        }
     })?;
     // 判据是**实际字节**，不是后缀：评审实测把压缩字节放在 `.jsonl` 名下，归属识别
     // （按魔数）认得出它，这里的后缀检查却当明文，于是逐字节搬前缀、登记出一个 0 条
@@ -282,7 +290,12 @@ fn fork_source_path(
         // 可用明文分叉：落在落盘与登记之前拒绝，否则会“成功”生成 0 条消息的分支。
         match crate::history::codex_rollout_identity(&path) {
             Some((id, _)) if id == session_id => {}
-            Some(_) => return Err("CCGUI_FORK_COMPRESSED_SOURCE".into()),
+            Some(_) => {
+                return Err(format!(
+                    "源会话文件属于其他会话，无法分叉：{}",
+                    path.display()
+                ))
+            }
             None => {
                 return Err(format!(
                     "源会话转录本没有有效身份，无法分叉：{}",

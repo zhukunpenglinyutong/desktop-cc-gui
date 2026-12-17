@@ -2167,6 +2167,39 @@ fn forking_a_session_whose_index_points_at_a_stale_path_reports_compressed_sourc
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 评审建议（第 6 轮 · 细节）：登记的文件其实是**另一条**会话的明文、或者根本读不出
+/// 归属时，分叉要把真实原因说出来，不能一律翻成“压缩会话暂不支持分叉”——排查时那会
+/// 指向错误的方向。
+#[test]
+fn forking_a_source_file_of_another_session_reports_the_real_reason() {
+    let dir = std::env::temp_dir().join(format!("ccgui-fork-foreign-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let foreign = dir.join("rollout-2026-12-12T00-00-09-foreign.jsonl");
+    std::fs::write(
+        &foreign,
+        codex_rollout_body("someone-else", &dir.to_string_lossy(), "别人的提问"),
+    )
+    .unwrap();
+    let error = fork_source_path("codex", "src-id", foreign.to_str().unwrap()).unwrap_err();
+    assert!(
+        !error.contains("CCGUI_FORK_COMPRESSED_SOURCE"),
+        "the real reason must survive: {error}"
+    );
+    assert!(error.contains("其他会话"), "{error}");
+
+    // 打不开/读不出身份（这里用目录占位）：同样保留真实原因。
+    let unreadable = dir.join("rollout-2026-12-12T00-00-10-unreadable.jsonl");
+    std::fs::create_dir_all(&unreadable).unwrap();
+    let error = fork_source_path("codex", "src-id", unreadable.to_str().unwrap()).unwrap_err();
+    assert!(
+        !error.contains("CCGUI_FORK_COMPRESSED_SOURCE"),
+        "the real reason must survive: {error}"
+    );
+    assert!(error.contains("无法确认"), "{error}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 评审复现（第 5 轮）：已索引的压缩会话原有 2 条消息，移走压缩版，只放回同 id、
 /// 同 cwd 的**完整明文头**。这种明文能确认归属，却一条消息也读不出来；旧实现从末尾
 /// 分叉照旧报成功，登记出一条 `message_count=0` 的分支（评审实测）。登记前要校验

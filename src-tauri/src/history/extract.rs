@@ -183,6 +183,37 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
     }
 }
 
+/// 一段**已经读到**的原始行里有没有可展示的内容：与打开/建索引共用同一份提取器与
+/// 规范化，只是不读文件的其它部分。
+///
+/// 判据必须这样给，不能按原始行类型逐个排除：Codex 的
+/// `{"type":"event_msg","payload":{"type":"task_started"}}` 不是问答，却也不是
+/// `session_meta` / `turn_context`，按类型表排除永远排不完（评审实测：只写了
+/// `session_meta` 加一条任务开始事件的明文被当成“有正文”，盖住压缩副本，打开与
+/// 建索引都变成 0 条）。
+///
+/// 计数口径与 `ScanAcc::accept` 相同（有内容的行，或压缩摘要标记），所以“有可展示
+/// 内容”就是“建索引会得到 > 0 条消息”。
+pub(super) fn lines_have_display_rows(engine: &str, values: &[Value]) -> bool {
+    let extract = extractor_for(engine, ImageMode::SkipDataUrls);
+    let accepted = HashSet::new();
+    fn counts(row: LineRow) -> bool {
+        row.role == COMPACT_SUMMARY_ROLE || row.has_content()
+    }
+    for value in values {
+        for row in extract(value) {
+            if normalize_extracted_row(row, &accepted).is_some_and(counts) {
+                return true;
+            }
+        }
+    }
+    // 提取器把一条还在累积的助手消息留在缓冲里、文件尾才吐出来（`walk_lines` 同样
+    // 补这一下）：不补，只有一条助手消息的文件会被判成“没有正文”。
+    extract(&Value::Null)
+        .into_iter()
+        .any(|row| normalize_extracted_row(row, &accepted).is_some_and(counts))
+}
+
 /// Shared role tag for compaction summaries. The timeline draws it as one grey
 /// line ("Conversation compacted") instead of the user bubble it used to render
 /// as; the frontend mirrors this constant in `internal-rows.ts`, so the two
