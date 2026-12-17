@@ -42,6 +42,7 @@ pub mod proxy;
 pub mod quit_guard;
 pub mod relay;
 pub mod settings;
+pub mod single_instance;
 pub mod scoped_asset;
 pub mod skills_hub;
 pub mod slash_commands;
@@ -128,8 +129,14 @@ pub fn run() {
         settings::apply_codex_home(&settings);
     }
 
+    // 单实例必须注册为第一个插件（官方要求）：插件按注册顺序执行，第二个进程
+    // 要在其它插件的 setup 与建窗之前就被识别并退出，否则它会照常开一个窗口。
+    // 它对本实例的开销只是建一个隐藏的消息窗口与命名互斥量。
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(single_instance::activate_main_window));
+
     plugins::asset_protocol::register(preview_protocol::register(scoped_asset::register(
-        tauri::Builder::default(),
+        builder,
     )))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
