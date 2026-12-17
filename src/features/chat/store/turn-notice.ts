@@ -1,24 +1,9 @@
 import type { Message } from "@/lib/ipc";
 import { findPlanMessage } from "./plan-review";
 import { displayMessageText } from "../codex-memory-citation";
-import { classifyCodexTurn, isTurnBoundary } from "../codex-turn";
+import { classifyCodexTurn } from "../codex-turn";
 
-/**
- * What a settled turn hands to its OS notification (src/lib/notifications.ts).
- * A turn is everything after the last user row: the rows before it belong to
- * earlier turns, whose leftovers must not speak for this one.
- */
-
-/** Index of the current turn's first row (0 when no user row exists). */
-function turnStart(messages: readonly Message[], engine?: string): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (isTurnBoundary(messages[i], engine)) return i + 1;
-  }
-  return 0;
-}
-
-function turnReplyIndex(messages: readonly Message[], engine: string | undefined, keepUsage: boolean): number {
-  const start = turnStart(messages, engine);
+function turnReplyIndex(messages: readonly Message[], start: number, engine: string, keepUsage: boolean): number {
   if (engine === "codex") {
     const visible = classifyCodexTurn(messages, start, messages.length);
     if (visible >= 0 || !keepUsage) return visible;
@@ -31,12 +16,12 @@ function turnReplyIndex(messages: readonly Message[], engine: string | undefined
 }
 
 /** A turn with only a placeholder still owns its accounting record. */
-export function turnStatsIndex(messages: readonly Message[], engine: string): number {
-  return turnReplyIndex(messages, engine, true);
+export function turnStatsIndex(messages: readonly Message[], start: number, engine: string): number {
+  return turnReplyIndex(messages, start, engine, true);
 }
 
-export function turnReplyText(messages: readonly Message[], engine?: string): string {
-  const index = turnReplyIndex(messages, engine, false);
+export function turnReplyText(messages: readonly Message[], start: number, engine: string): string {
+  const index = turnReplyIndex(messages, start, engine, false);
   return index < 0 ? "" : displayMessageText(messages[index], engine);
 }
 
@@ -44,8 +29,7 @@ export function turnReplyText(messages: readonly Message[], engine?: string): st
  *  question, a plan awaiting review, or a grant card nothing came after.
  *  notifyTurnComplete skips its own notice when that card's notice actually
  *  went out. */
-export function turnAwaitsUser(messages: readonly Message[]): boolean {
-  const start = turnStart(messages);
+export function turnAwaitsUser(messages: readonly Message[], start: number): boolean {
   for (let i = start; i < messages.length; i++) {
     const m = messages[i];
     if (m.role === "question" && m.question?.status === "pending") return true;

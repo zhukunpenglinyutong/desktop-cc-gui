@@ -239,6 +239,20 @@ describe("RunStatusStrip", () => {
     expect(deletions?.getAttribute("data-value")).toBe("2");
   });
 
+  it("does not add Git's fallback to a settled diff on an alias of the same file", async () => {
+    seed([{
+      ...msg(1, "tool", "edit", "src/a.ts"),
+      result: { details: { perFileResults: [
+        { path: "src/a.ts" }, { path: "/ws/src/a.ts", diff: "+one" },
+      ] } },
+    }], false);
+    await renderStrip();
+    const edited = pill("已编辑");
+    expect(edited.querySelector("[data-testid='run-status-edit-additions']")?.getAttribute("data-value")).toBe("1");
+    await click(edited);
+    expect(container.querySelectorAll("[data-testid='run-status-files'] li")).toHaveLength(1);
+  });
+
   it("opens panels single-open above the strip and closes on Esc", async () => {
     seed(TURN, true);
     await renderStrip();

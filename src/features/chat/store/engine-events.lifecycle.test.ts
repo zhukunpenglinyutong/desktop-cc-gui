@@ -68,6 +68,8 @@ async function begin(runId: string, nonce = "abc123") {
 beforeEach(() => vi.mocked(ipc.recordAcceptedInternalFrames).mockClear());
 afterEach(() => {
   unregisterRunLifecycle("run-1");
+  runRouting.delete("run-1");
+  untrackRun("run-1");
   while (fixtureDisposers.length) fixtureDisposers.pop()?.();
 });
 

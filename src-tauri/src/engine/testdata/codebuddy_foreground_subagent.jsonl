@@ -1,0 +1,19 @@
+{"type":"system","session_id":"main","subtype":"init"}
+{"type":"stream_event","session_id":"main","parent_tool_use_id":null,"event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_agent","name":"Agent","input":{}}}}
+{"type":"stream_event","session_id":"main","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"subagent_type\": \"general-purpose\", \"description\": \"Mock isolated read\", \"prompt\": \"SUB_MOCK_PROBE\", \"run_in_background\": false}"}}}
+{"type":"stream_event","session_id":"main","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":1}}
+{"type":"assistant","session_id":"main","parent_tool_use_id":null,"message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"toolu_agent","name":"Agent","input":{"subagent_type":"general-purpose","description":"Mock isolated read","prompt":"SUB_MOCK_PROBE","run_in_background":false}}]}}
+{"type":"system","session_id":"child","subtype":"init"}
+{"type":"stream_event","session_id":"main","parent_tool_use_id":"toolu_agent","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_child","name":"Write","input":{}}}}
+{"type":"stream_event","session_id":"main","parent_tool_use_id":"toolu_agent","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\": \"/tmp/ws/child.txt\", \"content\": \"ok\"}"}}}
+{"type":"stream_event","session_id":"main","parent_tool_use_id":"toolu_agent","event":{"type":"content_block_stop","index":1}}
+{"type":"assistant","session_id":"main","parent_tool_use_id":"toolu_agent","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"toolu_child","name":"Write","input":{"file_path":"/tmp/ws/child.txt","content":"ok"}}]}}
+{"type":"user","session_id":"main","parent_tool_use_id":"toolu_agent","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_child","content":[{"type":"text","text":"Successfully created and wrote to new file: /tmp/ws/child.txt"}],"is_error":false}]}}
+{"type":"stream_event","session_id":"main","parent_tool_use_id":"toolu_agent","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"SUB_MOCK_TEXT"}}}
+{"type":"stream_event","session_id":"main","parent_tool_use_id":"toolu_agent","event":{"type":"content_block_stop","index":0}}
+{"type":"assistant","session_id":"main","parent_tool_use_id":"toolu_agent","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"SUB_MOCK_TEXT"}]}}
+{"type":"user","session_id":"main","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_agent","content":[{"type":"text","text":"Agent completed"}],"is_error":false}]}}
+{"type":"stream_event","session_id":"main","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"MAIN_FOLLOWUP"}}}
+{"type":"stream_event","session_id":"main","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}
+{"type":"assistant","session_id":"main","parent_tool_use_id":null,"message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"MAIN_FOLLOWUP"}]}}
+{"type":"result","session_id":"main","subtype":"success","is_error":false,"result":"MAIN_FOLLOWUP"}

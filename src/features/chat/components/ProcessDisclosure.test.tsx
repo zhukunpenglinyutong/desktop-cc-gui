@@ -156,8 +156,9 @@ describe("ProcessDisclosure bounded history", () => {
   it("keeps whole-group search matches while only the selected page has DOM text", async () => {
     const items = tools(120);
     await render(items);
-    expect(findTimelineMatches([{ kind: "process", firstSeq: 1, items }], "中文")).toHaveLength(120);
-    const toolMatches = findTimelineMatches([{ kind: "process", firstSeq: 1, items }], items[0].text);
+    const rows = [{ kind: "process" as const, firstSeq: 1, lastSeq: items.length, items }];
+    expect(findTimelineMatches(rows, "中文")).toHaveLength(120);
+    const toolMatches = findTimelineMatches(rows, items[0].text);
     expect(toolMatches).toHaveLength(1);
     expect(toolMatches[0].rowIndex).toBe(0);
     expect(container.textContent).not.toContain(items[0].text);

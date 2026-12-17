@@ -409,7 +409,7 @@ function processSummaryLabel(
 
 const ProcessMarkdown = lazy(() => import("./Markdown"));
 
-function ProcessTextSection({ text, title, live, itemIndex, workspacePath, citation }: {
+export function ProcessTextSection({ text, title, live, itemIndex, workspacePath, citation }: {
   text: string;
   title?: string;
   live?: boolean;

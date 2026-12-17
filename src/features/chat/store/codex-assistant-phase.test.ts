@@ -211,6 +211,22 @@ it("preserves the citation and exact copy text on a complete assistant message",
 
 const footer = "<oai-mem-citation><citation_entries>MEMORY.md:2-4|note=[来源说明]</citation_entries><rollout_ids></rollout_ids></oai-mem-citation>";
 
+it("keeps streamed metadata and trailing citation usage within an observed turn without a prompt", () => {
+  const previous = { seq: 1, role: "assistant", text: "前一轮", ts: null, usage: { output_tokens: 12 } };
+  const session = setup("codex", { messages: [previous], observedTurn: 7 });
+  session.send([
+    event("observed", "delta", "当前答复", 1, { assistantItemId: "answer" }),
+    event("observed", "assistant_phase", { itemId: "answer", phase: "final_answer" }, 2),
+    event("observed", "assistant_phase", { itemId: "sources", memoryCitation }, 3),
+    event("observed", "done", { usage: { output_tokens: 456 } }, 4),
+  ]);
+  const [earlier, answer, sources] = session.messages();
+  expect(earlier).toEqual(previous);
+  expect(answer).toMatchObject({ text: "当前答复", observedTurn: 7, assistantPhase: "final_answer", usage: { output_tokens: 456 } });
+  expect(sources).toMatchObject({ text: "", observedTurn: 7, memoryCitation });
+  expect(sources.usage).toBeUndefined();
+});
+
 it.each([
   ["delta", footer],
   ["message", { role: "assistant", text: "", memoryCitation: { ...memoryCitation, threadIds: [] } }],

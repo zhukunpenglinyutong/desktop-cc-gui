@@ -1,6 +1,5 @@
 import type { Message } from "@/lib/ipc";
 import { displayMessageText } from "./codex-memory-citation";
-import { isResumeNudgeRow } from "./internal-rows";
 
 const CONTENT_RE = /[\p{L}\p{N}\p{Extended_Pictographic}]/u;
 
@@ -14,10 +13,6 @@ export function isPlaceholderMessage(message: Message, text = message.text): boo
     return !text.trim();
   }
   return !CONTENT_RE.test(text);
-}
-
-export function isTurnBoundary(message: Message, engine?: string): boolean {
-  return message.role === "user" && (engine !== "codex" || !isResumeNudgeRow(message));
 }
 
 /** Return the last visible answer and optionally collect the commentary to fold.
@@ -45,10 +40,21 @@ export function classifyCodexTurn(messages: readonly Message[], start: number, e
 export function codexCommentaryIndices(messages: readonly Message[], streaming: boolean): Set<number> {
   const folded = new Set<number>();
   let start = 0;
-  for (let end = 1; end <= messages.length; end++) {
-    if (end < messages.length && !isTurnBoundary(messages[end], "codex")) continue;
-    if (end < messages.length || !streaming) classifyCodexTurn(messages, start, end, folded);
-    start = end;
+  let previous: Message | undefined;
+  for (let index = 0; index < messages.length; index++) {
+    const row = messages[index];
+    if (row.role === "user") {
+      classifyCodexTurn(messages, start, index, folded);
+      start = index + 1;
+      previous = undefined;
+    } else if (row.role === "assistant" || row.role === "tool" || row.role === "thinking") {
+      if (previous && previous.observedTurn !== row.observedTurn) {
+        classifyCodexTurn(messages, start, index, folded);
+        start = index;
+      }
+      previous = row;
+    }
   }
+  if (!streaming) classifyCodexTurn(messages, start, messages.length, folded);
   return folded;
 }

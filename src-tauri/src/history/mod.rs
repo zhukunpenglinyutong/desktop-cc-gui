@@ -1,4 +1,5 @@
 mod agy;
+pub(crate) mod codex_image_budget;
 mod codex_titles;
 pub(crate) mod claude_sessions;
 pub(crate) mod discovery;
@@ -31,6 +32,9 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub seq: i64,
+    /// Only present on a summary paired with a command in the same native turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_command_seq: Option<i64>,
     pub role: String,
     pub text: String,
     pub ts: Option<String>,
@@ -40,6 +44,9 @@ pub struct Message {
     /// chip in the timeline. None for non-tool rows and path-less tools.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// A client joining mid-call must be able to pair the live receipt with this row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     /// Full tool-call arguments (object / array / string). Rendered in the
     /// expandable tool-call panel. None when the engine only recorded a name.
     #[serde(skip_serializing_if = "Option::is_none")]

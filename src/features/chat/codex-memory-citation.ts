@@ -1,4 +1,5 @@
 import type { CodexMemoryCitation, Message } from "@/lib/ipc";
+import { isCompactSummaryRow } from "./internal-rows";
 
 const OPEN = "<oai-mem-citation>";
 const ENTRY_OPEN = "<citation_entries>";
@@ -134,7 +135,7 @@ function messageProjection(
   streaming: boolean,
 ): MessageProjection {
   const text = message.text;
-  if (engine !== "codex" || (message.role !== "assistant" && message.role !== "context_summary")) return { visible: text };
+  if (engine !== "codex" || (message.role !== "assistant" && message.role !== "context_summary" && !isCompactSummaryRow(message))) return { visible: text };
   const live = streaming && message.live === true;
   const cached = projectionCache.get(message);
   const metadata = message.memoryCitation;

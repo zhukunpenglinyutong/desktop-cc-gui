@@ -40,6 +40,35 @@ fn history(records: &[Value]) -> (Vec<Message>, ScanSummary) {
 }
 
 #[test]
+fn identified_compaction_keeps_citations_and_command_identity_on_one_marker() {
+    let mut command = user("/compact");
+    let original = "进度说明\n\n<oai-mem-citation>\n<citation_entries>\nMEMORY.md:2-4|note=[来源]\n</citation_entries>\n</oai-mem-citation>";
+    let mut summary = answer(original);
+    for row in [&mut command, &mut summary] {
+        row["payload"]["internal_chat_message_metadata_passthrough"] = json!({"turn_id":"task-b"});
+    }
+    let mut record = usage("resp-b", 12);
+    record["payload"]["turn_id"] = json!("task-b");
+    let (messages, sidebar) = history(&[
+        answer("上一轮答复"),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"task-b"}}),
+        command,
+        summary,
+        record,
+        token_count(12),
+        compacted("resp-b", "恢复提示\n进度说明"),
+    ]);
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[2].role, "__compact_summary__");
+    assert_eq!(messages[2].text, original);
+    assert_eq!(messages[2].compact_command_seq, Some(messages[1].seq));
+    assert_eq!(messages[2].assistant_phase, None);
+    assert_eq!(messages[2].usage.as_ref().unwrap()["output_tokens"], 12);
+    assert_eq!(messages[0].usage, None);
+    assert_eq!(sidebar.preview, "上一轮答复");
+}
+
+#[test]
 fn matched_compaction_preserves_the_original_summary_and_its_source() {
     let citation = concat!(
         "<oai-mem-citation>\n<citation_entries>\nMEMORY.md:4-6|note=[earlier result]\n",

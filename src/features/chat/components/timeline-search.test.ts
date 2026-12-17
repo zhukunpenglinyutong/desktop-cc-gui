@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Message } from "@/lib/ipc";
 import { buildRows } from "./timeline-rows";
+import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
 import {
   findTimelineMatches,
   paintSearchHighlights,
@@ -67,6 +68,16 @@ describe("findTimelineMatches", () => {
     expect(findTimelineMatches(rows, "oai-mem-citation")).toEqual([]);
     expect(commentary.text).toContain(citation);
     expect(answer.text).toContain(citation);
+  });
+
+  it("searches the paired Codex summary once without exposing citation metadata", () => {
+    const text = "报表摘要\n\n<oai-mem-citation><citation_entries>MEMORY.md:2-4|note=[来源]</citation_entries></oai-mem-citation>";
+    const rows = buildRows([
+      msg(1, "user", "/compact"),
+      { ...msg(2, COMPACT_SUMMARY_ROLE, text), compactCommandSeq: 1 },
+    ], { engine: "codex" });
+    expect(findTimelineMatches(rows, "报表摘要")).toEqual([{ rowIndex: 0, start: 0, end: 4 }]);
+    expect(findTimelineMatches(rows, "MEMORY.md")).toEqual([]);
   });
 
   it("keeps visible streaming text searchable while buffering a split citation tag", () => {

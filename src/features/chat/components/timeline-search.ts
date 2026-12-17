@@ -5,6 +5,7 @@ import {
   type TextSearchOptions,
 } from "@/lib/dom-text-search";
 import type { TimelineRow } from "./timeline-rows";
+import { displayMessageText } from "../codex-memory-citation";
 
 /**
  * 对话内搜索（⌘F / Ctrl+F）：数据层负责匹配计数与行定位，DOM 层用 CSS
@@ -16,7 +17,7 @@ import type { TimelineRow } from "./timeline-rows";
  *  步骤合成一段，命中后由搜索导航展开该行。 */
 export function rowSearchText(row: TimelineRow): string {
   if (row.kind === "msg") return row.displayText ?? row.message.text;
-  if (row.kind === "curtain") return "";
+  if (row.kind === "curtain") return row.summary ? displayMessageText(row.summary, "codex") : "";
   return row.items.map((item) => item.text).join("\n");
 }
 
