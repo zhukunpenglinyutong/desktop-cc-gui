@@ -7,7 +7,10 @@
 //! and forwards recognition events back to the WebView. Every completed user
 //! transcript is submitted to the main window as an ordinary typed Turn.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -30,9 +33,8 @@ pub const LIVE_CONTROL_ASR_EVENT: &str = "livecontrol://asr-event";
 const QWEN_ASR_REALTIME_MODEL: &str = "qwen3-asr-flash-realtime";
 const MAX_AUDIO_BASE64_BYTES: usize = 256 * 1024;
 
-type AsrSocket = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type AsrSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 enum WsCommand {
     Json(Value),
@@ -42,6 +44,7 @@ enum WsCommand {
 
 struct AsrSession {
     tx: mpsc::UnboundedSender<WsCommand>,
+    intended_close: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Default)]
@@ -64,20 +67,20 @@ pub fn shutdown(state: &LiveControlState) {
     stop_session(state);
 }
 
-fn env_nonempty(name: &str) -> Option<String> {
+pub(crate) fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
 }
 
-fn selected_provider() -> String {
+pub(crate) fn selected_provider() -> String {
     env_nonempty("CCGUI_LIVE_CONTROL_PROVIDER")
         .unwrap_or_else(|| "qwen".to_string())
         .to_ascii_lowercase()
 }
 
-fn qwen_api_key() -> Result<String, String> {
+pub(crate) fn qwen_api_key() -> Result<String, String> {
     env_nonempty("DASHSCOPE_API_KEY")
         .or_else(|| env_nonempty("CCGUI_QWEN_API_KEY"))
         .ok_or_else(|| {
@@ -87,7 +90,7 @@ fn qwen_api_key() -> Result<String, String> {
         })
 }
 
-fn qwen_workspace_id() -> Result<String, String> {
+pub(crate) fn qwen_workspace_id() -> Result<String, String> {
     let workspace = env_nonempty("CCGUI_QWEN_WORKSPACE_ID")
         .or_else(|| env_nonempty("QWEN_WORKSPACE_ID"))
         .ok_or_else(|| {
@@ -154,7 +157,19 @@ fn event_id(prefix: &str) -> String {
     format!("event_{prefix}_{nanos}")
 }
 
-fn session_update_event() -> Value {
+fn session_update_event(continuous: bool) -> Value {
+    let turn_detection = if continuous {
+        json!({
+            "type": "server_vad",
+            "threshold": 0.5,
+            // Realtime chat uses a longer end-of-turn silence so pauses
+            // between clauses do not turn one spoken request into several
+            // independent CC GUI messages.
+            "silence_duration_ms": 700
+        })
+    } else {
+        Value::Null
+    };
     json!({
         "event_id": event_id("session_update"),
         "type": "session.update",
@@ -162,8 +177,10 @@ fn session_update_event() -> Value {
             "modalities": ["text"],
             "input_audio_format": "pcm",
             "sample_rate": 16000,
-            // Manual mode: the host controls exactly when one utterance ends.
-            "turn_detection": null
+            // Manual mode is used by the editable voice-input draft. Continuous
+            // mode is used only by realtime chat as a dedicated microphone
+            // transport into the normal CC GUI Turn stream.
+            "turn_detection": turn_detection
         }
     })
 }
@@ -171,6 +188,7 @@ fn session_update_event() -> Value {
 fn stop_session(state: &LiveControlState) {
     let session = state.session.lock().ok().and_then(|mut slot| slot.take());
     if let Some(session) = session {
+        session.intended_close.store(true, Ordering::SeqCst);
         let _ = session.tx.send(WsCommand::Close);
     }
 }
@@ -225,25 +243,24 @@ async fn run_writer(
 async fn run_reader(
     mut stream: futures_util::stream::SplitStream<AsrSocket>,
     app: tauri::AppHandle,
+    intended_close: Arc<AtomicBool>,
 ) {
     while let Some(message) = stream.next().await {
         match message {
-            Ok(Message::Text(text)) => {
-                match serde_json::from_str::<Value>(&text) {
-                    Ok(value) => {
-                        let _ = app.emit(LIVE_CONTROL_ASR_EVENT, value);
-                    }
-                    Err(error) => {
-                        let _ = app.emit(
-                            LIVE_CONTROL_ASR_EVENT,
-                            json!({
-                                "type": "error",
-                                "error": { "message": format!("decode Qwen ASR event: {error}") }
-                            }),
-                        );
-                    }
+            Ok(Message::Text(text)) => match serde_json::from_str::<Value>(&text) {
+                Ok(value) => {
+                    let _ = app.emit(LIVE_CONTROL_ASR_EVENT, value);
                 }
-            }
+                Err(error) => {
+                    let _ = app.emit(
+                        LIVE_CONTROL_ASR_EVENT,
+                        json!({
+                            "type": "error",
+                            "error": { "message": format!("decode Qwen ASR event: {error}") }
+                        }),
+                    );
+                }
+            },
             Ok(Message::Close(_)) => break,
             Ok(_) => {}
             Err(error) => {
@@ -258,10 +275,12 @@ async fn run_reader(
             }
         }
     }
-    let _ = app.emit(
-        LIVE_CONTROL_ASR_EVENT,
-        json!({ "type": "livecontrol.closed" }),
-    );
+    if !intended_close.load(Ordering::SeqCst) {
+        let _ = app.emit(
+            LIVE_CONTROL_ASR_EVENT,
+            json!({ "type": "livecontrol.closed" }),
+        );
+    }
 }
 
 #[tauri::command]
@@ -272,13 +291,13 @@ pub async fn live_control_prepare(
     prepared_config()
 }
 
-#[tauri::command]
-pub async fn live_control_asr_start(
+async fn start_asr_session(
     app: tauri::AppHandle,
-    state: State<'_, LiveControlState>,
+    state: &LiveControlState,
+    continuous: bool,
 ) -> Result<(), String> {
     prepared_config()?;
-    stop_session(state.inner());
+    stop_session(state);
 
     let workspace = qwen_workspace_id()?;
     let region = env_nonempty("CCGUI_QWEN_REGION").unwrap_or_else(|| "cn-beijing".to_string());
@@ -294,14 +313,12 @@ pub async fn live_control_asr_start(
         HeaderValue::from_str(&format!("Bearer {key}"))
             .map_err(|error| format!("build Qwen ASR authorization header: {error}"))?,
     );
-    request.headers_mut().insert(
-        "OpenAI-Beta",
-        HeaderValue::from_static("realtime=v1"),
-    );
-    request.headers_mut().insert(
-        USER_AGENT,
-        HeaderValue::from_static("ccgui-live-voice/1.0"),
-    );
+    request
+        .headers_mut()
+        .insert("OpenAI-Beta", HeaderValue::from_static("realtime=v1"));
+    request
+        .headers_mut()
+        .insert(USER_AGENT, HeaderValue::from_static("ccgui-live-voice/1.0"));
 
     let (socket, _) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
@@ -313,16 +330,34 @@ pub async fn live_control_asr_start(
 
     let (sink, stream) = socket.split();
     let (tx, rx) = mpsc::unbounded_channel();
+    let intended_close = Arc::new(AtomicBool::new(false));
     tokio::spawn(run_writer(sink, rx));
-    tokio::spawn(run_reader(stream, app));
-    tx.send(WsCommand::Json(session_update_event()))
+    tokio::spawn(run_reader(stream, app, intended_close.clone()));
+    tx.send(WsCommand::Json(session_update_event(continuous)))
         .map_err(|_| "Qwen ASR writer stopped before session initialization".to_string())?;
 
     *state
         .session
         .lock()
-        .map_err(|_| "live-voice state lock poisoned".to_string())? = Some(AsrSession { tx });
+        .map_err(|_| "live-voice state lock poisoned".to_string())? =
+        Some(AsrSession { tx, intended_close });
     Ok(())
+}
+
+#[tauri::command]
+pub async fn live_control_asr_start(
+    app: tauri::AppHandle,
+    state: State<'_, LiveControlState>,
+) -> Result<(), String> {
+    start_asr_session(app, state.inner(), false).await
+}
+
+#[tauri::command]
+pub async fn live_control_asr_start_continuous(
+    app: tauri::AppHandle,
+    state: State<'_, LiveControlState>,
+) -> Result<(), String> {
+    start_asr_session(app, state.inner(), true).await
 }
 
 #[tauri::command]
@@ -385,12 +420,8 @@ mod tests {
 
     #[test]
     fn qwen_asr_endpoint_targets_the_workspace_and_region() {
-        let url = qwen_asr_endpoint(
-            "workspace-123",
-            "ap-southeast-1",
-            QWEN_ASR_REALTIME_MODEL,
-        )
-        .unwrap();
+        let url =
+            qwen_asr_endpoint("workspace-123", "ap-southeast-1", QWEN_ASR_REALTIME_MODEL).unwrap();
         assert_eq!(
             url,
             "wss://workspace-123.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime"
@@ -400,11 +431,23 @@ mod tests {
 
     #[test]
     fn qwen_asr_session_uses_manual_turn_control() {
-        let event = session_update_event();
+        let event = session_update_event(false);
         assert_eq!(event["type"], "session.update");
         assert_eq!(event["session"]["modalities"], json!(["text"]));
         assert_eq!(event["session"]["input_audio_format"], "pcm");
         assert_eq!(event["session"]["sample_rate"], 16000);
         assert!(event["session"]["turn_detection"].is_null());
+    }
+
+    #[test]
+    fn qwen_asr_continuous_session_enables_server_vad() {
+        let event = session_update_event(true);
+        assert_eq!(event["type"], "session.update");
+        assert_eq!(event["session"]["modalities"], json!(["text"]));
+        assert_eq!(event["session"]["turn_detection"]["type"], "server_vad");
+        assert_eq!(
+            event["session"]["turn_detection"]["silence_duration_ms"],
+            700
+        );
     }
 }

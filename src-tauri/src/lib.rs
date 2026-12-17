@@ -22,6 +22,7 @@ pub mod git_ignore;
 pub mod git_worktree;
 pub mod history;
 pub mod live_control;
+pub mod voice_chat;
 pub mod mcp;
 pub mod mcp_server;
 pub mod memory;
@@ -531,10 +532,15 @@ pub fn run() {
             // live voice input
             live_control::live_control_prepare,
             live_control::live_control_asr_start,
+            live_control::live_control_asr_start_continuous,
             live_control::live_control_asr_audio,
             live_control::live_control_asr_finish,
             live_control::live_control_asr_stop,
             live_control::live_control_stop,
+            // full-duplex realtime chat
+            voice_chat::voice_chat_prepare,
+            voice_chat::voice_chat_create_session,
+            voice_chat::voice_chat_stop,
             // MCP inventory (设置 → 能力扩展 → MCP); desktop-only — the
             // web bridge intentionally does not dispatch these.
             mcp::mcp_inventory,

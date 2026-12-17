@@ -2834,4 +2834,21 @@ export const en: Messages = {
       acting: "Submitting to the active session",
     },
   },
+
+  voiceChat: {
+    open: "Realtime chat",
+    stop: "End realtime chat",
+    connecting: "Connecting realtime chat…",
+    listening: "Voice input active",
+    agentWorking: "Working on the current task",
+    narrating: "Narrating",
+    sleeping: "Sleeping — click to resume",
+    hint: "Realtime chat keeps ASR active and uses Omni only to narrate CC GUI output; sleeps after 60 seconds without activity",
+    progressStart: "CC GUI is working on this request.",
+    progressWorking: "Taking the next action.",
+    progressQuestion: "A question needs your confirmation.",
+    progressPermission: "A local action needs your permission.",
+    progressPlan: "A plan is waiting for your approval.",
+    progressFailed: "The task failed. Check the CC GUI session for details.",
+  },
 };

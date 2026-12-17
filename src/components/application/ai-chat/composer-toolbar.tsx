@@ -28,7 +28,7 @@ export function ComposerToolbar({
   cliMenu?: ReactNode;
   /** Slot for the permission-mode picker (PermissionMenu). */
   permissionMenu?: ReactNode;
-  /** Desktop-only entry for live voice input. */
+  /** Desktop-only entry for live voice input and realtime narration. */
   liveControl?: ReactNode;
   /** A turn is in flight: send becomes stop. */
   streaming?: boolean;

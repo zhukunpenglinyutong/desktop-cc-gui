@@ -50,6 +50,7 @@ import {
 import { ipc } from "@/lib/ipc";
 import { isWeb } from "@/lib/platform";
 import { LiveControlLauncher } from "@/features/live-control/LiveControlLauncher";
+import { LiveVoiceChatLauncher } from "@/features/live-control/LiveVoiceChatLauncher";
 import { listenSettingsChanged } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
 import { ASSUMED_CONTEXT_WINDOW } from "@/features/chat/usage";
@@ -352,7 +353,14 @@ export function Composer({
           addMenu={addMenu}
           cliMenu={cliMenu}
           permissionMenu={permissionMenu}
-          liveControl={isWeb ? undefined : <LiveControlLauncher />}
+          liveControl={
+            isWeb ? undefined : (
+              <>
+                <LiveControlLauncher />
+                <LiveVoiceChatLauncher />
+              </>
+            )
+          }
           streaming={streaming}
           disabled={disabled}
           disabledReason={disabledReason}
