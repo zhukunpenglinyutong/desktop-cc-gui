@@ -449,7 +449,11 @@ impl Engine for CodeBuddyEngine {
     }
 
     fn parse_line(&self, line: &str, out: &mut Vec<EngineEvent>) {
-        self.inner.parse_line(line, out);
+        // CodeBuddy reports foreground subagents (`run_in_background: false`)
+        // on this same stdout with a `parent_tool_use_id` too, and their tool
+        // rows, file records and session switches belong in the main timeline:
+        // keep the pre-#1641 parse. Only Claude opts into the filter (#1647).
+        self.inner.parse_line_with(line, out, false);
     }
 }
 

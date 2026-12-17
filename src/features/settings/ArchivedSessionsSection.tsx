@@ -11,6 +11,7 @@ import {
 } from "@/components/application/settings/settings-rows";
 import { ConfirmDialog } from "@/components/dialogs";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
+import { errorText } from "@/lib/errors";
 import { listenSessionsChanged } from "@/lib/events";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { sessionTitle } from "@/lib/session-title";
@@ -40,7 +41,7 @@ export function ArchivedSessionsSection() {
       setSessions(await ipc.listArchivedSessions());
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     } finally {
       setLoading(false);
     }
@@ -93,7 +94,7 @@ export function ArchivedSessionsSection() {
       await action();
       await refresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     } finally {
       setBusyKey(null);
     }
