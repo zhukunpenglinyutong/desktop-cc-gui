@@ -31,9 +31,14 @@ function invokePersisted<T>(
   return result;
 }
 
-function desktopPermission(key: string, command: string, args?: Record<string, unknown>): Promise<boolean> {
+export interface PiTrustTarget {
+  root: string;
+  directoryId: string;
+}
+
+function desktopPermission<T = boolean>(key: string, command: string, args?: Record<string, unknown>): Promise<T> {
   if (isWeb) return Promise.reject(new Error("Execution permissions are desktop-only"));
-  return invokePersisted<boolean>(key, command, args);
+  return invokePersisted<T>(key, command, args);
 }
 
 // ==================== Shared types (mirror Rust serde camelCase) ====================
@@ -1320,6 +1325,15 @@ let settingsPromise: Promise<AppSettings> | null = null;
 void listen("settings://changed", () => {
   settingsPromise = null;
 });
+// Cold-start DSH autostart finishes asynchronously after the window mounts;
+// bridge the backend event onto the DOM event that useEngineModels listens to.
+void listen<boolean>("dsh-host://changed", (event) => {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("ccgui:dsh-host-changed", { detail: Boolean(event.payload) }),
+    );
+  }
+});
 
 function fetchAppSettings(): Promise<AppSettings> {
   return (settingsPromise ??= invoke<AppSettings>("get_app_settings").catch((e) => {
@@ -1579,8 +1593,10 @@ export const ipc = {
   // Local execution permissions are independent of the AppSettings cache.
   getPiWorkspaceTrust: (workspaceId: string, workspacePath: string) =>
     desktopPermission(`pi-trust:${workspaceId}`, "get_pi_workspace_trust", { workspaceId, workspacePath }),
-  setPiWorkspaceTrust: (workspaceId: string, workspacePath: string, trusted: boolean) =>
-    desktopPermission(`pi-trust:${workspaceId}`, "set_pi_workspace_trust", { workspaceId, workspacePath, trusted }),
+  preparePiWorkspaceTrust: (workspaceId: string, workspacePath: string) =>
+    desktopPermission<PiTrustTarget>(`pi-trust:${workspaceId}`, "prepare_pi_workspace_trust", { workspaceId, workspacePath }),
+  setPiWorkspaceTrust: (workspaceId: string, workspacePath: string, trusted: boolean, expected?: PiTrustTarget) =>
+    desktopPermission(`pi-trust:${workspaceId}`, "set_pi_workspace_trust", { workspaceId, workspacePath, trusted, expected }),
   getOmpWorkspaceExtensions: () =>
     desktopPermission("omp-extensions", "get_omp_workspace_extensions"),
   setOmpWorkspaceExtensions: (enabled: boolean) =>

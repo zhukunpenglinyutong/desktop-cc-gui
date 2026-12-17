@@ -553,7 +553,41 @@ pub(crate) async fn host_call_rpc(
             })
         }
     };
-    let (status, envelope) = flattened;
+    decode_rpc_response(method, flattened)
+}
+
+/// DSH 从 0.2.3-alpha.3 起迁移了目录接口。仅在 HTTP 路由缺失或网关明确报告方法未导出时回退。
+pub(crate) async fn model_catalog(origin: &str) -> Result<Value, String> {
+    let method = "models/catalog";
+    let (status, envelope) = host_post(origin, method, json!({})).await?;
+    // 旧网关也会通过 RPC 报告未注册的方法。同一错误码还用于权限拒绝，
+    // 因此必须同时确认是当前目录方法未导出。
+    let result = &envelope["result"];
+    let error = &result["error"];
+    let missing_method = matches!(status, 200 | 404)
+        && envelope["type"] == "server-response"
+        && result["ok"] == false
+        && error["code"] == "gateway/invocation-unavailable"
+        && error["message"].as_str().is_some_and(|message| {
+            let reason = "no active Remote method exports this endpoint";
+            let message = message.trim_end_matches(['.', ' ']);
+            message == reason || message.ends_with(&format!("{method}: {reason}"))
+        });
+    let catalog = if missing_method || (status == 404 && envelope["type"] != "server-response") {
+        host_call(origin, "session/modelCatalog", json!({})).await?
+    } else {
+        decode_rpc_response(method, (status, envelope)).map_err(|error| error.message)?
+    };
+    if !catalog["groups"].is_array() {
+        return Err("DSH 模型目录响应缺少有效的 groups 数组".to_string());
+    }
+    Ok(catalog)
+}
+
+fn decode_rpc_response(
+    method: &str,
+    (status, envelope): (u16, Value),
+) -> Result<Value, HostRpcError> {
     if status == 401 {
         return Err(HostRpcError {
             code: "unauthorized".to_string(),
@@ -566,12 +600,19 @@ pub(crate) async fn host_call_rpc(
     if envelope.get("type").and_then(Value::as_str) != Some("server-response") {
         return Err(HostRpcError {
             code: "bad-envelope".to_string(),
-            message: format!("{method} 响应格式不正确（非 server-response）"),
+            message: format!("{method} 响应格式不正确（HTTP {status}，非 server-response）"),
             details: Value::Null,
         });
     }
     let result = envelope.get("result").cloned().unwrap_or(Value::Null);
     if result.get("ok").and_then(Value::as_bool) == Some(true) {
+        if !(200..300).contains(&status) {
+            return Err(HostRpcError {
+                code: "bad-envelope".into(),
+                message: format!("{method} HTTP {status} 与成功响应不一致"),
+                details: Value::Null,
+            });
+        }
         return Ok(result.get("value").cloned().unwrap_or(Value::Null));
     }
     let error = result.get("error").cloned().unwrap_or(Value::Null);
@@ -1204,6 +1245,8 @@ fn compose_web_url(
     credentials.map(|credentials| format!("{origin}/?token={}", credentials.launch_token))
 }
 
+pub(crate) const HOST_CHANGED_EVENT: &str = "dsh-host://changed";
+
 // ==================== Commands ====================
 
 #[tauri::command]
@@ -1220,6 +1263,7 @@ pub async fn dsh_host_start(
 ) -> Result<DshHostStatus, String> {
     let settings = crate::settings::read_settings().unwrap_or_default();
     ensure_host(&state.dsh_host, &settings).await?;
+    crate::engine::models::invalidate_local_catalog("dsh");
     Ok(status_snapshot(&state.dsh_host, &settings).await)
 }
 
@@ -1230,6 +1274,7 @@ pub async fn dsh_host_stop(state: tauri::State<'_, crate::AppState>) -> Result<O
     // Only our own child is ever stopped. Whatever else answers on the port
     // (a host the user started, another app) is reported, never killed.
     let had_child = state.dsh_host.kill_spawned();
+    crate::engine::models::invalidate_local_catalog("dsh");
     for _ in 0..STOP_SETTLE_ATTEMPTS {
         if matches!(probe_describe(&cfg.origin).await, ProbeOutcome::Down(_)) {
             return Ok(OkResult { ok: true });
@@ -1302,6 +1347,54 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn dsh_catalog_rejects_invalid_responses_and_propagates_legacy_errors() {
+        use axum::{http::StatusCode, routing::post, Router};
+
+        let invalid = r#"{"type":"server-response","result":{"ok":true,"value":null}}"#;
+        let success = r#"{"type":"server-response","result":{"ok":true,"value":{"groups":[]}}}"#;
+        let denied = r#"{"type":"server-response","result":{"ok":false,"error":{"message":"denied"}}}"#;
+        for (legacy, status, body, expected) in [
+            (false, 403, success, "403"),
+            (true, 500, success, "500"),
+            (false, 200, "bad json", "非 server-response"),
+            (false, 200, invalid, "groups"),
+            (true, 200, invalid, "groups"),
+            (true, 200, denied, "denied"),
+            (true, 401, "", "401"),
+            (true, 404, "", "404"),
+            (true, 500, "", "500"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let reply = move || async move { (StatusCode::from_u16(status).unwrap(), body) };
+            let app = if legacy {
+                Router::new().route("/api/session/modelCatalog", post(reply))
+            } else {
+                Router::new().route("/api/models/catalog", post(reply))
+            };
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = model_catalog(&origin).await.unwrap_err();
+            server.abort();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dsh_catalog_does_not_retry_disconnected_host() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            drop(listener.accept().await.unwrap());
+            listener
+        });
+        assert!(model_catalog(&origin).await.is_err());
+        let listener = server.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err());
+    }
 
     #[test]
     fn autostart_needs_the_switch_the_enabled_engine_and_a_binary() {

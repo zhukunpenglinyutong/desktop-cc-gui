@@ -394,11 +394,7 @@ impl OmpDaemonState {
                         .to_string(),
                 );
             }
-            if client.is_session_externally_modified(session_id) {
-                self.kill_idle_daemon_for_external_edit(&client).await?;
-                continue;
-            }
-            client.close_idle_session(session_id).await;
+            self.release_idle_session(&client, session_id).await?;
         }
         Ok(())
     }
@@ -453,18 +449,45 @@ impl OmpDaemonState {
         if session_id.is_empty() {
             return;
         }
-        // An isolated --resume must also invalidate prewarms still preparing
-        // their launch or waiting for a cold daemon to become visible here.
+        self.cancel_prewarms(session_id);
+        for client in self.live_clients() {
+            // Closing a tab is best-effort. Never interrupt a running turn.
+            let _ = self.release_idle_session(&client, session_id).await;
+        }
+    }
+
+    fn cancel_prewarms(&self, session_id: &str) {
         lock_unpoisoned(&self.pending_prewarms).retain(|id| id.as_ref() != session_id);
         lock_unpoisoned(&self.editing_sessions).remove(session_id);
-        for client in self.live_clients() {
-            if client.is_session_externally_modified(session_id) {
-                // Never call `session/close` on an already-modified file.
-                let _ = self.kill_idle_daemon_for_external_edit(&client).await;
-                continue;
-            }
-            client.close_idle_session(session_id).await;
+    }
+
+    async fn release_idle_session(
+        &self, client: &Arc<OmpDaemonClient>, session_id: &str,
+    ) -> Result<(), String> {
+        if client.is_session_externally_modified(session_id) {
+            // Never append session_exit to an externally edited transcript.
+            self.kill_idle_daemon_for_external_edit(client).await
+        } else {
+            client.close_idle_session(session_id).await
         }
+    }
+
+    /// An isolated resume needs exclusive ownership of the transcript. Stop
+    /// can finish in the UI before the daemon has acknowledged cancellation.
+    pub(crate) async fn release_for_send(
+        &self, session_id: &str, killed: &AtomicBool,
+    ) -> Result<(), String> {
+        self.cancel_prewarms(session_id);
+        for client in self.live_clients() {
+            if !client.wait_prompt_settled(session_id, killed).await? || killed.load(Ordering::SeqCst) {
+                return Err("OMP 发送已取消".into());
+            }
+            self.release_idle_session(&client, session_id).await?;
+        }
+        if killed.load(Ordering::SeqCst) {
+            return Err("OMP 发送已取消".into());
+        }
+        Ok(())
     }
 
     /// Release `session_id` BEFORE opening its transcript for editing, and hold
@@ -490,14 +513,10 @@ impl OmpDaemonState {
                         .to_string(),
                 );
             }
-            if client.is_session_externally_modified(session_id) {
-                if let Err(err) = self.kill_idle_daemon_for_external_edit(&client).await {
-                    lock_unpoisoned(&self.editing_sessions).remove(session_id);
-                    return Err(err);
-                }
-                continue;
+            if let Err(err) = self.release_idle_session(&client, session_id).await {
+                lock_unpoisoned(&self.editing_sessions).remove(session_id);
+                return Err(err);
             }
-            client.close_idle_session(session_id).await;
         }
         Ok(())
     }
@@ -1134,13 +1153,11 @@ impl OmpDaemonClient {
                 return Err(EXTERNAL_FILE_MODIFIED_ERR.to_string());
             }
             // Workspace changed while file is intact: safe to close and reload.
-            let _ = self
-                .rpc_call(
-                    "session/close",
-                    json!({ "sessionId": session_id }),
-                    Some(SESSION_CLOSE_TIMEOUT),
-                )
-                .await;
+            self.rpc_call(
+                "session/close",
+                json!({ "sessionId": session_id }),
+                Some(SESSION_CLOSE_TIMEOUT),
+            ).await?;
             lock_unpoisoned(&self.loaded_sessions).remove(session_id);
         }
         let result = match self.resume_rpc(session_id, workspace).await {
@@ -1261,28 +1278,31 @@ impl OmpDaemonClient {
         entry.session_file_stamp = entry.session_file.as_deref().and_then(session_file_stamp);
     }
 
-    async fn close_idle_session(&self, session_id: &str) {
-        if self.has_active_turn(session_id) {
-            return;
-        }
+    async fn close_idle_session(&self, session_id: &str) -> Result<(), String> {
         let lock = self.session_setup_lock(session_id);
         let _guard = lock.lock().await;
         if self.has_active_turn(session_id) {
-            return;
+            return Err("该 OMP 会话的上一轮仍在运行，请稍后再发送".into());
         }
-        let had = lock_unpoisoned(&self.loaded_sessions)
-            .remove(session_id)
-            .is_some();
-        if had && self.is_alive() {
-            let _ = self
-                .rpc_call(
-                    "session/close",
-                    json!({ "sessionId": session_id }),
-                    Some(SESSION_CLOSE_TIMEOUT),
-                )
-                .await;
+        if self.is_session_externally_modified(session_id) {
+            return Err(EXTERNAL_FILE_MODIFIED_ERR.to_string());
         }
-        lock_unpoisoned(&self.setup_locks).remove(session_id);
+        if self.has_loaded_session(session_id) && self.is_alive() {
+            // Retain the handle on failure so a retry still has to release it.
+            self.rpc_call(
+                "session/close",
+                json!({ "sessionId": session_id }),
+                Some(SESSION_CLOSE_TIMEOUT),
+            ).await?;
+        }
+        lock_unpoisoned(&self.loaded_sessions).remove(session_id);
+        let mut locks = lock_unpoisoned(&self.setup_locks);
+        // Keep one shared lock if another setup is already queued. With
+        // no waiters, only the map and this call own a reference.
+        if Arc::strong_count(&lock) == 2 {
+            locks.remove(session_id);
+        }
+        Ok(())
     }
 
     fn shutdown_sync(&self) {
@@ -3138,6 +3158,10 @@ rl.on("line", (line) => {
     fs.appendFileSync(logFile, "permission-reply\n");
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: global.promptId, result: { stopReason: "end_turn" } }) + "\n");
   } else if (msg.method === "session/close") {
+    if (fs.existsSync(logFile + ".busy")) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "busy" } }) + "\n");
+      return;
+    }
     appendExit(msg.params.sessionId);
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\n");
   } else if (msg.id !== undefined) {
@@ -3297,7 +3321,7 @@ rl.on("close", () => {
             _ = &mut delayed => panic!("prewarm bypassed the startup lock"),
             _ = std::future::ready(()) => {}
         }
-        daemon.close_session("a").await;
+        daemon.release_for_send("a", &AtomicBool::new(false)).await.unwrap();
         drop(startup);
         timeout(Duration::from_secs(10), async {
             delayed.await.unwrap();
@@ -3311,7 +3335,14 @@ rl.on("close", () => {
             // again releases that already loaded session before --resume.
             daemon.prewarm(&spec, &workspace, ticket("a")).await.unwrap();
             assert!(client.has_loaded_session("a"));
-            daemon.close_session("a").await;
+            assert!(daemon.release_for_send("a", &AtomicBool::new(true)).await.is_err());
+            assert!(client.has_loaded_session("a"));
+            let busy = root.join("rpc.log.busy");
+            std::fs::write(&busy, []).unwrap();
+            assert!(daemon.release_for_send("a", &AtomicBool::new(false)).await.unwrap_err().contains("busy"));
+            assert!(client.has_loaded_session("a"));
+            std::fs::remove_file(busy).unwrap();
+            daemon.release_for_send("a", &AtomicBool::new(false)).await.unwrap();
             assert!(!client.has_loaded_session("a"));
             assert!(client.has_loaded_session("b"));
         }).await.expect("prewarm handoff timed out");

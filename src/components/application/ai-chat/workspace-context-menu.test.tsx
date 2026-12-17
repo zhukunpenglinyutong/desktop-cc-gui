@@ -98,6 +98,7 @@ describe("workspace menu plugin isolation", () => {
       platform.isWeb = false;
       useChatStore.setState({ workspaces: [workspace, worktree] });
       vi.spyOn(ipc, "getPiWorkspaceTrust").mockResolvedValue(false);
+      vi.spyOn(ipc, "preparePiWorkspaceTrust").mockResolvedValue({ root: "/real", directoryId: "original" });
       vi.spyOn(ipc, "setPiWorkspaceTrust").mockImplementation(async (_id, _path, trusted) => trusted);
     });
 
@@ -107,12 +108,12 @@ describe("workspace menu plugin isolation", () => {
       expect(grant()?.title).toContain("MCP");
       await act(async () => grant()!.click());
       const dialog = document.querySelector('[role="dialog"]');
-      for (const detail of [worktree.path, "--approve", ".pi/mcp.json", ".agents/skills", "trust.json", "false"]) {
+      for (const detail of [worktree.path, "/real", "--approve", ".pi/mcp.json", ".agents/skills", "trust.json", "false"]) {
         expect(dialog?.textContent).toContain(detail);
       }
       expect(ipc.setPiWorkspaceTrust).not.toHaveBeenCalled();
       await confirm();
-      expect(ipc.setPiWorkspaceTrust).toHaveBeenCalledWith(worktree.id, worktree.path, true);
+      expect(ipc.setPiWorkspaceTrust).toHaveBeenCalledWith(worktree.id, worktree.path, true, { root: "/real", directoryId: "original" });
       expect(revoke()).toBeDefined();
       await open();
       expect(grant()).toBeDefined();
@@ -121,6 +122,33 @@ describe("workspace menu plugin isolation", () => {
       await act(async () => revoke()!.click());
       expect(ipc.setPiWorkspaceTrust).toHaveBeenLastCalledWith(worktree.id, worktree.path, false);
       expect(grant()).toBeDefined();
+    });
+
+    it("requires a fresh directory identity after a replacement at the same path", async () => {
+      const pending = Promise.withResolvers<{ root: string; directoryId: string }>();
+      vi.mocked(ipc.preparePiWorkspaceTrust).mockReturnValueOnce(pending.promise);
+      vi.mocked(ipc.setPiWorkspaceTrust).mockRejectedValueOnce("PI_WORKSPACE_CHANGED");
+      await open();
+      await act(async () => grant()!.click());
+      expect(dialogButton("common.confirm").disabled).toBe(true);
+      await act(async () => pending.resolve({ root: workspace.path, directoryId: "before" }));
+      await confirm();
+      expect(document.querySelector('[role="alert"]')?.textContent).toBe(i18n.t("chat.piWorkspaceTrustChanged"));
+      expect(dialogButton("common.confirm").disabled).toBe(true);
+      await act(async () => dialogButton("common.cancel").click());
+      await act(async () => grant()!.click());
+      await confirm();
+      expect(ipc.preparePiWorkspaceTrust).toHaveBeenCalledTimes(2);
+      expect(revoke()).toBeDefined();
+    });
+
+    it("keeps approval disabled when directory identity cannot be read", async () => {
+      vi.mocked(ipc.preparePiWorkspaceTrust).mockRejectedValueOnce(new Error("missing"));
+      await open();
+      await act(async () => grant()!.click());
+      expect(dialogButton("common.confirm").disabled).toBe(true);
+      expect(document.querySelector('[role="alert"]')?.textContent).toBe(i18n.t("chat.piWorkspaceTrustUnknown"));
+      expect(ipc.setPiWorkspaceTrust).not.toHaveBeenCalled();
     });
 
     it("does not write on cancel or after the confirmed path changes", async () => {

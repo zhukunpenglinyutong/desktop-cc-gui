@@ -102,8 +102,9 @@ describe("ordered persistence commands", () => {
 
   it("never sends local execution permissions over the web bridge", async () => {
     platform.isWeb = true;
+    await expect(ipc.preparePiWorkspaceTrust("id", "/ws")).rejects.toThrow();
     await expect(ipc.getPiWorkspaceTrust("id", "/ws")).rejects.toThrow();
-    await expect(ipc.setPiWorkspaceTrust("id", "/ws", true)).rejects.toThrow();
+    await expect(ipc.setPiWorkspaceTrust("id", "/ws", true, { root: "/ws", directoryId: "original" })).rejects.toThrow();
     await expect(ipc.getOmpWorkspaceExtensions()).rejects.toThrow();
     await expect(ipc.setOmpWorkspaceExtensions(false)).rejects.toThrow();
     expect(invoke).not.toHaveBeenCalled();
@@ -111,7 +112,7 @@ describe("ordered persistence commands", () => {
 
   it("waits for a pending permission change before reading a reopened menu or settings page", async () => {
     await expectCommittedInCallOrder([
-      { invoke: () => ipc.setPiWorkspaceTrust("id", "/ws", true), command: "set_pi_workspace_trust" },
+      { invoke: () => ipc.setPiWorkspaceTrust("id", "/ws", true, { root: "/ws", directoryId: "original" }), command: "set_pi_workspace_trust" },
       { invoke: () => ipc.getPiWorkspaceTrust("id", "/ws"), command: "get_pi_workspace_trust" },
     ]);
     invoke.mockReset();

@@ -22,7 +22,7 @@ import { useChatStore } from "@/features/chat/store";
 import { useWorktreeStore } from "@/features/worktree/store";
 import { useWorkspaceExtensionSetting } from "@/features/settings/useWorkspaceExtensionSetting";
 import { isWeb } from "@/lib/platform";
-import { ipc, worktreeMetaOf, type Workspace } from "@/lib/ipc";
+import { ipc, worktreeMetaOf, type PiTrustTarget, type Workspace } from "@/lib/ipc";
 import { copyText } from "@/lib/clipboard";
 import {
   compareByOrder,
@@ -280,8 +280,19 @@ export function WorkspaceContextMenu({
     (path && /^[\\/]{2}(?:\?[\\/]unc[\\/])?wsl(?:\$|\.localhost)(?:[\\/]|$)/i.test(path));
   const id = isWsl ? undefined : piWorkspace?.id;
   const piTarget = useMemo(() => id && path ? { id, path } : null, [id, path]);
-  const [confirmTarget, setConfirmTarget] = useState<typeof piTarget>(null);
-  useEffect(() => setConfirmTarget(null), [id]);
+  const [confirmation, setConfirmation] = useState<{
+    target: NonNullable<typeof piTarget>;
+    snapshot?: PiTrustTarget | null;
+  } | null>(null);
+  useEffect(() => setConfirmation(null), [id]);
+  const prepareConfirmation = () => {
+    if (!piTarget) return;
+    const pending = { target: piTarget };
+    setConfirmation(pending);
+    void ipc.preparePiWorkspaceTrust(piTarget.id, piTarget.path).catch(() => null).then((snapshot) => {
+      setConfirmation((current) => current === pending ? { ...pending, snapshot } : current);
+    });
+  };
   const trust = useWorkspaceExtensionSetting(piTarget);
   const trustError = trust.value === null
     ? t("chat.piWorkspaceTrustUnknown")
@@ -304,7 +315,7 @@ export function WorkspaceContextMenu({
       disabled: !piTarget || trust.value == null || trust.saving,
       onSelect: () => {
         if (trust.value) void trust.save(false);
-        else setConfirmTarget(piTarget);
+        else prepareConfirmation();
       },
       keepOpen: true,
     });
@@ -336,32 +347,36 @@ export function WorkspaceContextMenu({
   if (choosingEngine && workspace) {
     return <WorkspaceEngineDialog workspace={workspace} onClose={onClose} />;
   }
-  if (confirmTarget && confirmTarget.id === piTarget?.id) {
-    const targetIsCurrent = confirmTarget === piTarget;
-    const error = targetIsCurrent ? trustError : t("chat.piWorkspaceTrustChanged");
+  if (confirmation && confirmation.target.id === piTarget?.id) {
+    const { target, snapshot } = confirmation;
+    const changed = target !== piTarget || (snapshot && trust.changedTarget === snapshot);
+    const error = changed ? t("chat.piWorkspaceTrustChanged")
+      : snapshot === null ? t("chat.piWorkspaceTrustUnknown") : trustError;
     const confirm = async () => {
-      if (targetIsCurrent && await trust.save(true)) {
-        setConfirmTarget((current) => current === confirmTarget ? null : current);
+      if (snapshot && !changed && await trust.save(true, snapshot)) {
+        setConfirmation((current) => current === confirmation ? null : current);
       }
     };
     return (
       <ModalShell
         label={t("chat.piWorkspaceTrustConfirmTitle")}
-        onClose={() => { if (!trust.saving) setConfirmTarget(null); }}
+        onClose={() => { if (!trust.saving) setConfirmation(null); }}
       >
         <div className="flex flex-col gap-3 text-body-medium">
           <p className="font-semibold">{t("chat.piWorkspaceTrustConfirmTitle")}</p>
-          <p className="break-all">{confirmTarget.path}</p>
+          <p className="break-all">{target.path}</p>
+          {snapshot === undefined && <p role="status">{t("chat.piWorkspaceTrustLoading")}</p>}
+          {snapshot && snapshot.root !== target.path && <p className="break-all">→ {snapshot.root}</p>}
           <p>{t("chat.piWorkspaceTrustConfirmBody")}</p>
           {error && <p role="alert" className="text-text-error-primary">{error}</p>}
         </div>
         <div className="mt-4 flex justify-end gap-2">
-          <Button variant="secondary" size="small" disabled={trust.saving} onClick={() => setConfirmTarget(null)}>
+          <Button variant="secondary" size="small" disabled={trust.saving} onClick={() => setConfirmation(null)}>
             {t("common.cancel")}
           </Button>
           <Button
             size="small"
-            disabled={trust.saving || !targetIsCurrent || trust.value !== false}
+            disabled={trust.saving || !snapshot || changed || trust.value !== false}
             onClick={() => void confirm()}
           >
             {t("common.confirm")}

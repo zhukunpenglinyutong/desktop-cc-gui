@@ -378,6 +378,29 @@ describe("file tree listings of one directory", () => {
     expect(useFilesStore.getState().refreshing).toBe(false);
   });
 
+  it("can retry immediately without the superseded read clearing the new spinner", async () => {
+    useFilesStore.setState({ children: {} });
+    const finishLoad = deferredListing();
+    mocks.listDir.mockRejectedValueOnce(new Error("refresh denied"));
+    const load = useFilesStore.getState().ensureDir("/repo");
+    await useFilesStore.getState().refreshTree();
+    expect(useFilesStore.getState().dirErrors["/repo"]).toContain("refresh denied");
+    expect(useFilesStore.getState().loadingDirs["/repo"]).toBeUndefined();
+
+    const finishRetry = deferredListing();
+    const retry = useFilesStore.getState().ensureDir("/repo");
+    expect(mocks.listDir).toHaveBeenCalledTimes(3);
+    finishLoad([entry("stale.txt")]);
+    await load;
+    expect(useFilesStore.getState().loadingDirs["/repo"]).toBe(true);
+    expect(useFilesStore.getState().children["/repo"]).toBeUndefined();
+    finishRetry([entry("fresh.txt")]);
+    await retry;
+    expect(useFilesStore.getState().children["/repo"]).toEqual([entry("fresh.txt")]);
+    expect(useFilesStore.getState().dirErrors["/repo"]).toBeUndefined();
+    expect(useFilesStore.getState().loadingDirs["/repo"]).toBeUndefined();
+  });
+
   it("keeps an uncached root retryable when refresh fails before the original load settles", async () => {
     useFilesStore.setState({ children: {} });
     const finishLoad = deferredListing();

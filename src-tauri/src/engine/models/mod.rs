@@ -363,10 +363,18 @@ fn write_cached_local_catalog_with_meta(
     }
 }
 
+// 启停宿主和探测结果发布共用这把锁，网络请求期间不持有。
+static DSH_GENERATION: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
 /// Expire an engine's cached catalog without dropping it as the last good
 /// result (credential edits change which models pi/omp list, but leave the
 /// models-file fingerprint alone).
 pub(crate) fn invalidate_local_catalog(engine: &str) {
+    let mut generation = (engine == "dsh").then(|| DSH_GENERATION.lock().unwrap());
+    if let Some(epoch) = generation.as_mut() {
+        **epoch += 1;
+        FINISHED_LOCAL_PROBES.lock().unwrap().remove(engine);
+    }
     if let Ok(mut guard) = LOCAL_CATALOG_CACHE.lock() {
         if let Some(entry) = guard.get_mut(engine) {
             entry.ttl = std::time::Duration::ZERO;
@@ -459,7 +467,20 @@ where
     let pre_probe_stamp = engine_config_stamp(engine);
     let last_good = read_last_good_local_catalog(engine, cache_key);
     let had_last_good = last_good.is_some();
+    let generation = (engine == "dsh").then(|| *DSH_GENERATION.lock().unwrap());
     let probed = probe(last_good).await;
+    let _publish = if let Some(started) = generation {
+        let current = DSH_GENERATION.lock().unwrap();
+        if *current != started {
+            return Err("DSH 宿主已切换，已忽略旧目录".into());
+        }
+        if !matches!(&probed, Ok(result) if result.ttl.is_some()) {
+            LOCAL_CATALOG_CACHE.lock().unwrap().remove(engine);
+        }
+        Some(current)
+    } else {
+        None
+    };
     record_finished_probe(
         engine,
         cache_key,
@@ -566,7 +587,7 @@ pub async fn list_engine_models(
                     from_probe: probed,
                 }
             }
-            "dsh" => cached((dsh_catalog().await?, true)),
+            "dsh" => dsh_probe(dsh_catalog().await?),
             "agy" => authoritative(agy_catalog().await),
             "opencode" => cached(opencode_catalog().await),
             "qoder" => cached((qoder_catalog("qoder").await?, true)),
@@ -584,11 +605,6 @@ pub async fn list_engine_models(
     .await
 }
 
-/// DSH has no CLI-side catalog: the model list lives on the running host
-/// (`session/modelCatalog` RPC — 0.1.2 removed `llm.models`), grouped by
-/// provider with `default` carrying the host's current model. Never spawns
-/// the host — a down host is an error so the frontend keeps whatever catalog
-/// it already has instead of blanking the picker.
 async fn agy_catalog() -> EngineCatalog {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = super::engine_bin(&settings, "agy");
@@ -607,39 +623,111 @@ async fn qoder_catalog(engine: &'static str) -> Result<EngineCatalog, String> {
     qoder::qoder_catalog(engine, &bin).await
 }
 
+/// 仅查询正在运行的宿主。失败时让前端保留已有目录。
 async fn dsh_catalog() -> Result<EngineCatalog, String> {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let origin = crate::dsh_host::configured_origin(&settings);
-    let catalog =
-        crate::dsh_host::host_call(&origin, "session/modelCatalog", serde_json::json!({}))
-            .await
-            .map_err(|_| {
-                format!("DSH host 未运行（{origin}）。在设置 → DeepSeek Harness 里启动后再试。")
-            })?;
-    Ok(EngineCatalog::authoritative(flatten_llm_models(
-        &catalog,
-        catalog.get("default"),
-    )))
+    dsh_catalog_at(&origin).await
 }
 
-/// `session/modelCatalog` value `{groups: [{id, name, models: [{id, name,
-/// description, default}]}], default: {provider, model}}` → flat catalog
-/// entries with `provider/model` selector ids. The host's current model
-/// (`default`) or the group-marked default leads.
-fn flatten_llm_models(
-    catalog: &serde_json::Value,
-    describe: Option<&serde_json::Value>,
-) -> Vec<EngineModel> {
-    let current = describe.and_then(|value| {
-        let provider = value.get("provider")?.as_str()?.trim();
-        let model = value.get("model")?.as_str()?.trim();
-        if provider.is_empty() || model.is_empty() {
+async fn dsh_catalog_at(origin: &str) -> Result<EngineCatalog, String> {
+    let catalog = crate::dsh_host::model_catalog(origin).await?;
+    Ok(dsh_catalog_result(&catalog))
+}
+
+fn dsh_probe(catalog: EngineCatalog) -> ProbedCatalog {
+    let cacheable = catalog.authoritative && !catalog.models.is_empty();
+    ProbedCatalog {
+        catalog,
+        ttl: cacheable.then_some(LOCAL_CATALOG_TTL),
+        from_probe: cacheable,
+    }
+}
+
+/// 单一分隔符可直接拆分。裸名要求完整目录，多斜杠 ID 只受可能匹配的供应商影响。
+pub(super) async fn dsh_selector(origin: &str, id: &str) -> Result<(String, String), String> {
+    let id = id.trim();
+    if let Some((provider, model)) = id.split_once('/') {
+        let (provider, model) = (provider.trim(), model.trim());
+        if !provider.is_empty() && !model.is_empty() && !model.contains('/') {
+            return Ok((provider.to_owned(), model.to_owned()));
+        }
+    }
+    let raw = crate::dsh_host::model_catalog(origin).await?;
+    resolve_dsh_selector(&raw, id).ok_or_else(|| {
+        "无法唯一确定 DSH 模型，请从完整目录重新选择供应商和模型".to_string()
+    })
+}
+
+fn resolve_dsh_selector(raw: &serde_json::Value, id: &str) -> Option<(String, String)> {
+    let catalog = dsh_catalog_result(raw);
+    if !catalog.authoritative {
+        // 失败的供应商也可能包含斜杠，不能只比较第一段。
+        if !id.contains('/') || !valid_dsh_groups(raw) {
             return None;
         }
-        Some(format!("{provider}/{model}"))
+        for failure in raw["failures"].as_array()? {
+            // 新旧目录的 ModelCatalogFailure 都使用 id，只有选模回执使用 provider。
+            let provider = failure["id"].as_str()?.trim();
+            if provider.is_empty() || id.strip_prefix(provider).is_some_and(|s| s.starts_with('/')) {
+                return None;
+            }
+        }
+    }
+    let mut routes = catalog.models.iter().filter_map(|entry| {
+        let model = entry.id.strip_prefix(&entry.provider)?.strip_prefix('/')?;
+        if entry.id == id || (!id.contains('/') && model == id) {
+            Some((entry.provider.clone(), model.to_owned()))
+        } else {
+            None
+        }
     });
+    let route = routes.next()?;
+    routes.all(|other| other == route).then_some(route)
+}
+
+fn valid_dsh_groups(raw: &serde_json::Value) -> bool {
+    let valid_id = |item: &serde_json::Value| item["id"].as_str().is_some_and(|s| !s.trim().is_empty());
+    raw["groups"].as_array().is_some_and(|groups| groups.iter().all(|group| {
+        valid_id(group) && group["models"].as_array().is_some_and(|models| models.iter().all(valid_id))
+    }))
+}
+
+fn dsh_catalog_result(catalog: &serde_json::Value) -> EngineCatalog {
+    let mut result = EngineCatalog::authoritative(flatten_llm_models(catalog));
+    result.authoritative = valid_dsh_groups(catalog) && match catalog.get("failures") {
+        None => true,
+        Some(failures) => failures.as_array().is_some_and(Vec::is_empty),
+    };
+    result
+}
+
+/// 选择器和图片发送共用宿主默认值，顶层配置优先于分组中的默认标记。
+pub(super) fn dsh_default(catalog: &serde_json::Value) -> Option<(&str, &str)> {
+    fn pair<'a>(
+        provider: &'a serde_json::Value,
+        model: &'a serde_json::Value,
+    ) -> Option<(&'a str, &'a str)> {
+        let provider = provider.as_str()?.trim();
+        let model = model.as_str()?.trim();
+        (!provider.is_empty() && !model.is_empty()).then_some((provider, model))
+    }
+    let default = &catalog["default"];
+    pair(&default["provider"], &default["model"]).or_else(|| {
+        catalog["groups"].as_array()?.iter().find_map(|group| {
+            group["models"].as_array()?.iter().find_map(|model| {
+                if model["default"] == true {
+                    pair(&group["id"], &model["id"])
+                } else {
+                    None
+                }
+            })
+        })
+    })
+}
+
+fn flatten_llm_models(catalog: &serde_json::Value) -> Vec<EngineModel> {
     let mut models = Vec::new();
-    let mut default_id = current;
     for group in catalog
         .get("groups")
         .and_then(serde_json::Value::as_array)
@@ -649,7 +737,7 @@ fn flatten_llm_models(
         let provider = group
             .get("id")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown")
+            .unwrap_or_default()
             .trim();
         for model in group
             .get("models")
@@ -666,11 +754,6 @@ fn flatten_llm_models(
                 continue;
             }
             let id = format!("{provider}/{model_id}");
-            if default_id.is_none()
-                && model.get("default").and_then(serde_json::Value::as_bool) == Some(true)
-            {
-                default_id = Some(id.clone());
-            }
             models.push(EngineModel {
                 id,
                 name: model
@@ -690,11 +773,14 @@ fn flatten_llm_models(
             });
         }
     }
-    // The frontend auto-selects the leading entry when nothing is pinned:
-    // make it the host's current (or the catalog's default) model.
-    if let Some(default_id) = default_id {
-        if let Some(index) = models.iter().position(|model| model.id == default_id) {
-            models.rotate_left(index);
+    if let Some((provider, model)) = dsh_default(catalog) {
+        let id = format!("{provider}/{model}");
+        if let Some(index) = models
+            .iter()
+            .position(|m| m.provider == provider && m.id == id)
+        {
+            let entry = models.remove(index);
+            models.insert(0, entry);
         }
     }
     models
@@ -990,6 +1076,189 @@ pub(super) fn with_default_first(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsh_catalog_never_invents_unlisted_models() {
+        let catalog = serde_json::json!({
+            "default": {"provider": "custom", "model": "v1"},
+            "groups": [{"id": "a", "models": [{"id": "one", "default": true}]}]
+        });
+        assert!(flatten_llm_models(&serde_json::json!({"groups": []})).is_empty());
+        let models = flatten_llm_models(&catalog);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "a/one");
+        let empty = serde_json::json!({"default": catalog["default"], "groups": []});
+        assert!(flatten_llm_models(&empty).is_empty());
+        // 多斜杠撞名时，置顶默认模型必须同时核对 provider。
+        let colliding = serde_json::json!({
+            "default": {"provider": "A/x", "model": "y"},
+            "groups": [
+                {"id": "A", "models": [{"id": "x/y"}]},
+                {"id": "A/x", "models": [{"id": "y"}]}
+            ]
+        });
+        let promoted = flatten_llm_models(&colliding);
+        assert_eq!(promoted.len(), 2);
+        assert_eq!(promoted[0].provider, "A/x");
+        assert_eq!(promoted[0].id, "A/x/y");
+    }
+
+    #[test]
+    fn dsh_selectors_require_a_unique_provider_and_model() {
+        let mut catalog = serde_json::json!({"groups":[
+            {"id":"A","models":[{"id":"x/y"},{"id":"one"}]},
+            {"id":"A/x","models":[{"id":"y"},{"id":"two"},{"id":"one"}]},
+        ]});
+        assert_eq!(dsh_catalog_result(&catalog).models.len(), 5);
+        assert_eq!(resolve_dsh_selector(&catalog, "A/x/y"), None);
+        assert_eq!(resolve_dsh_selector(&catalog, "one"), None);
+        assert_eq!(resolve_dsh_selector(&catalog, "two"), Some(("A/x".into(), "two".into())));
+        catalog["failures"] = serde_json::json!([{"id":"offline","name":"Offline","message":"timeout"}]);
+        assert_eq!(resolve_dsh_selector(&catalog, "A/x/two"), Some(("A/x".into(), "two".into())));
+        assert_eq!(resolve_dsh_selector(&catalog, "two"), None);
+        catalog["failures"] = serde_json::json!([{"id":"A"}]);
+        assert_eq!(resolve_dsh_selector(&catalog, "A/x/two"), None);
+        catalog["failures"] = serde_json::json!([{"message":"unknown provider"}]);
+        assert_eq!(resolve_dsh_selector(&catalog, "A/x/two"), None);
+        let partial = serde_json::json!({
+            "groups":[{"id":"B","models":[{"id":"org/two"}]}],
+            "failures":[{"id":"B/org","name":"Other","message":"timeout"}]
+        });
+        assert_eq!(resolve_dsh_selector(&partial, "B/org/two"), None);
+        for bad in [serde_json::json!({"models":[{"id":"missing-provider"}]}), serde_json::json!({"id":"B"})] {
+            let raw = serde_json::json!({"groups":[{"id":"A","models":[{"id":"one"}]}, bad]});
+            let partial = dsh_catalog_result(&raw);
+            assert_eq!(partial.models.len(), 1);
+            assert!(!partial.authoritative);
+        }
+    }
+
+    #[tokio::test]
+    async fn dsh_cache_discards_stale_empty_and_partial_probes() {
+        use serde_json::json;
+        let engine = "dsh";
+        let key = "test-host";
+        let full = json!({"groups": [{"id":"B","models":[{"id":"two"}]}], "failures":[]});
+        let empty = json!({"groups":[], "default":{"provider":"removed","model":"gone"}});
+        let partial = json!({"groups":[{"id":"A","models":[{"id":"one"}]}],"failures":[{"id":"B"}]});
+        let failed = json!({"groups":[], "failures":[{"id":"B"}]});
+        let probe = |value| async move {
+            Ok(dsh_probe(dsh_catalog_result(&value)))
+        };
+        invalidate_local_catalog(engine);
+        let (late, queued) = tokio::join!(
+            biased;
+            resolve_local_catalog_with(engine, key, false, |_| async {
+                tokio::task::yield_now().await;
+                probe(partial.clone()).await
+            }),
+            async {
+                invalidate_local_catalog(engine);
+                resolve_local_catalog_with(engine, key, false, |_| probe(full.clone())).await
+            }
+        );
+        assert!(late.is_err());
+        assert_eq!(queued.unwrap().models[0].id, "B/two");
+        for value in [empty, partial, failed] {
+            let refreshed = resolve_local_catalog_with(engine, key, true, |_| probe(value.clone())).await.unwrap();
+            assert_eq!(refreshed.authoritative, value.get("failures").is_none());
+            assert_eq!(refreshed.models.len(), value["groups"].as_array().unwrap().len());
+            assert!(read_cached_local_catalog(engine, key).is_none());
+            let restored = resolve_local_catalog_with(engine, key, false, |_| probe(full.clone())).await.unwrap();
+            assert_eq!(restored.models[0].id, "B/two");
+        }
+        // 强制刷新遇网络/RPC 错误时必须清理旧缓存，避免后续非强制调用继续命中过期宿主。
+        let err = resolve_local_catalog_with(engine, key, true, |_| async {
+            Err("host down".into())
+        })
+        .await;
+        assert!(err.is_err());
+        assert!(read_cached_local_catalog(engine, key).is_none());
+        invalidate_local_catalog(engine);
+    }
+
+    #[tokio::test]
+    async fn dsh_catalog_routes_and_default_selection() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use serde_json::{json, Value};
+
+        let missing = "typert gateway: models/catalog: no active Remote method exports this endpoint";
+        for (status, refusal, legacy) in [
+            (200, None, false),
+            (404, None, true),
+            (200, Some(missing), true),
+            (404, Some(missing), true),
+            (404, Some("no active Remote method exports this endpoint."), true),
+            (200, Some("only owner Peers answer forwarded Remote events"), false),
+            (404, Some("provider missing"), false),
+            (401, None, false),
+            (403, None, false),
+            (500, None, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+            let handler = move |axum::extract::Path(method): axum::extract::Path<String>,
+                                Json(body): Json<Value>| async move {
+                assert_eq!(body["method"], method);
+                assert_eq!(body["payload"]["args"], json!({}));
+                tx.send(method.clone()).unwrap();
+                if method == "models/catalog" {
+                    let status = StatusCode::from_u16(status).unwrap();
+                    if let Some(message) = refusal {
+                        let error = json!({"code": "gateway/invocation-unavailable", "message": message});
+                        let response = json!({
+                            "type": "server-response", "result": {"ok": false, "error": error}
+                        });
+                        return (status, response.to_string());
+                    }
+                    if status != StatusCode::OK {
+                        return (status, "not found".to_owned());
+                    }
+                }
+                let provider = if legacy { " " } else { "b" };
+                let value = json!({
+                    "default": {"provider": provider, "model": "two"},
+                    "groups": [
+                        {"id": "a", "models": [{"id": "one"}]},
+                        {"id": "b", "models": [{"id": "two", "default": true}, {"id": "three"}]}
+                    ]
+                });
+                let response = json!({
+                    "type": "server-response", "result": {"ok": true, "value": value}
+                });
+                (StatusCode::OK, response.to_string())
+            };
+            let app = Router::new().route("/api/{*method}", post(handler));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let result = dsh_catalog_at(&origin).await;
+            use crate::engine::dsh_images::current_selection;
+            let selection = current_selection(&origin, Some(&Value::Null)).await;
+            server.abort();
+            for _ in 0..2 {
+                assert_eq!(calls.try_recv().unwrap(), "models/catalog");
+                if legacy {
+                    assert_eq!(calls.try_recv().unwrap(), "session/modelCatalog");
+                }
+            }
+            assert!(calls.try_recv().is_err());
+            if (status == 200 && refusal.is_none()) || legacy {
+                let catalog = result.unwrap();
+                assert!(catalog.authoritative);
+                let ids: Vec<_> = catalog.models.iter().map(|m| m.id.as_str()).collect();
+                assert_eq!(ids, ["b/two", "a/one", "b/three"]);
+                assert_eq!(selection.unwrap(), ("b".into(), "two".into()));
+            } else {
+                let error = result.err().unwrap();
+                if let Some(message) = refusal {
+                    assert!(error.contains(message));
+                } else {
+                    assert!(error.contains(&status.to_string()));
+                }
+                assert_eq!(selection.unwrap_err(), error);
+            }
+        }
+    }
 
     /// A grandchild that inherited stdout keeps the pipe open after the CLI
     /// exits: the read must stay inside the probe budget, not hang on EOF.

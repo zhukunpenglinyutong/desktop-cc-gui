@@ -29,6 +29,7 @@ async function saveChoice(key: string, value: boolean) {
 }
 ipc.getOmpWorkspaceExtensions = async () => sessionStorage.getItem("fixture.omp") === "true";
 ipc.setOmpWorkspaceExtensions = (enabled) => saveChoice("fixture.omp", enabled);
+ipc.preparePiWorkspaceTrust = async (_id, root) => ({ root, directoryId: "test" });
 ipc.getPiWorkspaceTrust = async () => sessionStorage.getItem("fixture.pi") === "true";
 ipc.setPiWorkspaceTrust = (_id, _path, trusted) => saveChoice("fixture.pi", trusted);
 

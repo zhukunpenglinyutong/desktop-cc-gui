@@ -563,14 +563,27 @@ fn workspace_extensions_for_launch(
     }
     match engine {
         "pi" if !wsl => Ok(crate::workspace_extensions::approve_pi_launch(db, req)),
-        "omp" if crate::workspace_extensions::omp_enabled(db)? => {
-            if wsl {
-                return Err("OMP 工作区扩展仅支持本机。请在桌面端关闭 OMP 的工作区扩展后再使用 WSL。".into());
-            }
-            Ok(pi_family::omp_workspace_extension_dir(&req.workspace).is_dir())
-        }
+        "omp" => omp_workspace_extensions_for_launch(db, &req.workspace, wsl),
         _ => Ok(false),
     }
+}
+
+fn omp_workspace_extensions_for_launch(
+    db: &crate::db::Db,
+    workspace: &std::path::Path,
+    wsl: bool,
+) -> Result<bool, String> {
+    let path = workspace.to_str().ok_or("invalid workspace path")?;
+    if !wsl && crate::workspace_extensions::remote_registration(db, path)? {
+        return Err("WSL 工作区连接信息不完整，无法在本机启动 OMP。".into());
+    }
+    if !crate::workspace_extensions::omp_enabled(db)? {
+        return Ok(false);
+    }
+    if wsl || crate::workspace_extensions::wsl_share(path) {
+        return Err("OMP 工作区扩展仅支持本机。请在桌面端关闭 OMP 的工作区扩展后再使用 WSL。".into());
+    }
+    Ok(pi_family::omp_workspace_extension_dir(workspace).is_dir())
 }
 
 /// Engines that run the host's compact entry as a driver-level command instead
@@ -589,8 +602,15 @@ struct Launch {
     built: BuiltCommand,
     engine_impl: Box<dyn Engine>,
 }
+
+enum LaunchPurpose<'a> {
+    Send(&'a crate::db::Db),
+    /// Already checked for a workspace mount before staging any files.
+    OmpPrewarm,
+}
+
 fn prepare_launch(
-    db: &crate::db::Db,
+    purpose: LaunchPurpose<'_>,
     engine: &str,
     workspace_path: &str,
     session_id: Option<String>,
@@ -716,7 +736,15 @@ fn prepare_launch(
         no_tools,
         workspace_extensions: false,
     };
-    req.workspace_extensions = workspace_extensions_for_launch(db, engine, &mut req, wsl)?;
+    match purpose {
+        LaunchPurpose::Send(db) => {
+            req.workspace_extensions = workspace_extensions_for_launch(db, engine, &mut req, wsl)?;
+        }
+        LaunchPurpose::OmpPrewarm if !omp_daemon::should_use_daemon(engine, &req, wsl) => {
+            return Err("ineligible OMP prewarm".into());
+        }
+        LaunchPurpose::OmpPrewarm => {}
+    }
     let bin = engine_bin(&settings, engine);
     // Host-transport engines spawn through their driver instead: codex/grok
     // hand back the real app-server / ACP command the driver spawns verbatim
@@ -1093,7 +1121,12 @@ async fn send_message_inner_with_sink(
     {
         return Err("invalid run id".into());
     }
-    let (killed, reader_abort) = reserve_chat_run(&state, session_id.as_deref(), &run_id)?;
+    let session_id = if engine == "omp" {
+        session_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    } else {
+        session_id
+    };
+    let (killed, reader_abort) = reserve_chat_run(&state, &engine, session_id.as_deref(), &run_id)?;
     let reserved = run_id.clone();
     let result = send_reserved(
         state,
@@ -1128,6 +1161,7 @@ async fn send_message_inner_with_sink(
 /// still settles the turn; every error path drops the reservation.
 fn reserve_chat_run(
     state: &crate::AppState,
+    engine: &str,
     session_id: Option<&str>,
     run_id: &str,
 ) -> Result<
@@ -1141,6 +1175,11 @@ fn reserve_chat_run(
     let reader_abort = Arc::new(std::sync::OnceLock::new());
     let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
     state.processes.ensure_session_not_editing(session_id)?;
+    // The session alias spans launch, shared ACP and isolated processes.
+    // Do not let another send acquire the transcript during a handoff.
+    if engine == "omp" && session_id.is_some_and(|sid| map.contains_key(sid)) {
+        return Err("该 OMP 会话正在运行或启动，请等待上一轮结束后重试".into());
+    }
     if map.contains_key(run_id) {
         return Err("run id already active".into());
     }
@@ -1186,65 +1225,58 @@ pub async fn prewarm_omp_session(
     {
         return Ok(());
     }
+    // Register before checking the reservation. A concurrent isolated send
+    // either sees and invalidates this ticket, or already owns the session.
     let ticket = state.omp_daemon.prewarm_ticket(session_id.as_deref());
-    let db = Arc::clone(&state.db);
-    let ws = workspace_path.clone();
-    let session_for_launch = session_id.clone();
-    let model_for_launch = model.clone();
-    let effort_for_launch = effort.clone();
-    let permission_for_launch = permission.clone();
-    let provider_for_launch = provider_id.clone();
-    let (wsl_tp, mut launch, child_search_path) =
-        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
-            let wsl_tp = wsl_transport::transport_for_workspace(&db, &ws);
-            if wsl_tp.is_some() {
-                return Ok((wsl_tp, None, None));
-            }
-            let launch = prepare_launch(
-                &db,
-                "omp",
-                &ws,
-                session_for_launch,
-                String::new(),
-                Vec::new(),
-                None,
-                None,
-                model_for_launch,
-                effort_for_launch,
-                permission_for_launch,
-                Vec::new(),
-                provider_for_launch,
-                None,
-                None,
-                None,
-                false,
-                false,
-            )?;
-            let child_search_path = resolve::cli_search_path();
-            Ok((None, Some(launch), Some(child_search_path)))
-        })
-        .await
-        .map_err(|e| format!("prepare omp prewarm failed: {e}"))??;
-    if wsl_tp.is_some() {
+    if session_id.as_deref().is_some_and(|sid| state.processes.get(sid.trim()).is_some()) {
         return Ok(());
     }
-    let Some(mut launch) = launch.take() else {
+    let db = Arc::clone(&state.db);
+    let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        // Decide once, before command construction can touch .omp/mcp.json.
+        // A later settings change applies to the next real send.
+        if wsl_transport::transport_for_workspace(&db, &workspace_path).is_some()
+            || omp_workspace_extensions_for_launch(&db, std::path::Path::new(&workspace_path), false)?
+        {
+            return Ok(None);
+        }
+        let launch = prepare_launch(
+            LaunchPurpose::OmpPrewarm,
+            "omp",
+            &workspace_path,
+            session_id,
+            String::new(),
+            Vec::new(),
+            None,
+            None,
+            model,
+            effort,
+            permission,
+            Vec::new(),
+            provider_id,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )?;
+        Ok(Some((launch, resolve::cli_search_path())))
+    })
+    .await
+    .map_err(|e| format!("prepare omp prewarm failed: {e}"))??;
+    let Some((mut launch, child_search_path)) = prepared else {
         return Ok(());
     };
-    let use_daemon = omp_daemon::should_use_daemon("omp", &launch.req, false);
     if let Some(restore) = &launch.built.mcp_restore {
         restore.restore();
     }
     cleanup_staged_files(&launch.built.cleanup_files);
-    if !use_daemon {
-        return Ok(());
-    }
     pi_family_env::apply(&mut launch.built.command, "omp").await;
     let spec = omp_daemon::OmpDaemonSpec::from_launch(
         launch.bin,
         &launch.req,
         &launch.built.command,
-        child_search_path,
+        Some(child_search_path),
     )?;
     state
         .omp_daemon
@@ -1331,7 +1363,7 @@ async fn send_reserved(
     let db = Arc::clone(&state.db);
     let engine_for_launch = engine.clone();
     let workspace_for_launch = workspace_path.clone();
-    let (wsl_tp, mut launch, child_search_path) =
+    let (wsl_tp, mut launch, child_search_path, slash_catalog) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
             // Every user-granted directory rides along as a launch argument, so
@@ -1344,7 +1376,7 @@ async fn send_reserved(
                 db.granted_roots().unwrap_or_default()
             };
             let launch = prepare_launch(
-                &db,
+                LaunchPurpose::Send(&db),
                 &engine_for_launch,
                 &workspace_for_launch,
                 session_id,
@@ -1363,7 +1395,16 @@ async fn send_reserved(
                 no_tools,
                 wsl_tp.is_some(),
             )?;
-            Ok((wsl_tp, launch, resolve::cli_search_path()))
+            // Capture the local registration before spawn. A late init must
+            // never attach to a replacement workspace at the same path.
+            let slash_catalog = if engine_for_launch == "claude" && wsl_tp.is_none() {
+                crate::files::canonicalize_lenient(&launch.req.workspace)
+                    .ok()
+                    .and_then(|root| crate::slash_commands::snapshot::open(&db, &workspace_for_launch, &root))
+            } else {
+                None
+            };
+            Ok((wsl_tp, launch, resolve::cli_search_path(), slash_catalog))
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
@@ -1403,7 +1444,13 @@ async fn send_reserved(
     // daemon's session lock file or cached state.
     if engine == "omp" {
         if let Some(sid) = launch.req.session_id.as_deref() {
-            state.omp_daemon.close_session(sid).await;
+            if let Err(error) = state.omp_daemon.release_for_send(sid, &killed).await {
+                cleanup_staged_files(&launch.built.cleanup_files);
+                if let Some(restore) = &launch.built.mcp_restore {
+                    restore.restore();
+                }
+                return Err(error);
+            }
         }
     }
     // pi/omp: the injected extension observes the provider response's own
@@ -1711,6 +1758,7 @@ async fn send_reserved(
         ctx,
         signature.map(|signature| (signature, workspace_path)),
         stderr_reset,
+        slash_catalog,
         #[cfg(windows)]
         agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
     ));
@@ -2499,6 +2547,85 @@ mod prompt_contribution_tests {
 mod launch_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn pi_link_and_real_path_sessions_survive_index_and_resume() {
+        let home = ScratchHome::new();
+        crate::paths::ensure_dirs().unwrap();
+        let db = crate::db::Db::open_at(&home.dir.join("app.db")).unwrap();
+        let real = home.dir.canonicalize().unwrap().join("real");
+        let alias = home.dir.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        assert!(crate::plugins::test_support::create_dir_link(&alias, &real));
+        let sessions = home.dir.join(".pi/agent/sessions/test");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        for (name, ws) in [("link", &alias), ("real", &real)] {
+            let path = ws.to_str().unwrap();
+            db.0.lock()
+                .execute(
+                    "INSERT INTO workspaces(id,path,name) VALUES(?1,?2,?1)",
+                    [name, path],
+                )
+                .unwrap();
+            crate::workspace_extensions::save_pi(&db, name, path, true).unwrap();
+            let launch = |id| {
+                prepare_launch(
+                    LaunchPurpose::Send(&db),
+                    "pi",
+                    path,
+                    id,
+                    String::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                )
+                .unwrap()
+            };
+            let first = launch(None);
+            assert!(first.req.workspace_extensions);
+            let header = serde_json::json!({
+                "type": "session", "version": 3, "id": name,
+                "timestamp": "2026-12-10T00:00:00.000Z", "cwd": first.req.workspace,
+            });
+            let user = serde_json::json!({
+                "type":"message", "id":"01",
+                "message":{"role":"user","content":[{"type":"text","text":"smoke"}]},
+            });
+            let transcript = sessions.join(format!("2026-12-10_{name}.jsonl"));
+            std::fs::write(&transcript, format!("{header}\n{user}\n")).unwrap();
+            crate::history::scanner::scan_with(&db, || {}).unwrap();
+            let indexed: String = db.read().query_row(
+                "SELECT workspace_path FROM sessions WHERE engine='pi' AND session_id=?1",
+                [name], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(indexed, path);
+            let next = launch(Some(name.to_string()));
+            assert!(next.req.workspace_extensions);
+            assert_eq!(next.req.workspace, real);
+            assert_eq!(next.req.session_id.as_deref(), transcript.canonicalize().unwrap().to_str());
+            if name == "real" {
+                // An exact real-path registration takes precedence for new
+                // transcripts. The authorized alias can still resume this one.
+                let mut via_link = first.req;
+                via_link.workspace = alias.clone();
+                via_link.session_id = Some(name.to_owned());
+                assert!(crate::workspace_extensions::approve_pi_launch(&db, &mut via_link));
+                assert_eq!(via_link.session_id, next.req.session_id);
+            }
+        }
+    }
+
     pub(super) struct ScratchHome {
         dir: PathBuf,
         previous_home: Option<std::ffi::OsString>,
@@ -2560,7 +2687,7 @@ mod launch_tests {
 
         let db = crate::db::Db::open_at(&home.dir.join("app.db")).unwrap();
         let launch = prepare_launch(
-            &db,
+            LaunchPurpose::Send(&db),
             "codebuddy",
             home.dir.join("workspace").to_str().unwrap(),
             None,
@@ -2725,6 +2852,27 @@ mod permission_tests {
         assert_eq!(enabled("omp", true, false, false), Ok(false));
         assert_eq!(enabled("omp", false, false, false), Ok(false));
         assert_eq!(enabled("pi", false, false, false), Ok(true));
+    }
+
+    #[test]
+    fn workspace_extensions_reject_partial_wsl_registrations_before_local_mount() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        let workspace = scratch.path("project");
+        let path = workspace.to_str().unwrap();
+        std::fs::create_dir_all(pi_family::omp_workspace_extension_dir(&workspace)).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO workspaces(id, path, name, meta) VALUES ('w', ?1, 'remote', ?2)",
+            [path, r#"{"wsl":{"distro":"Ubuntu"}}"#],
+        ).unwrap();
+        assert!(wsl_transport::transport_for_workspace(&db, path).is_none());
+        let mut request = req(None);
+        request.workspace = workspace;
+        for enabled in [true, false] {
+            crate::workspace_extensions::save_omp(&db, enabled).unwrap();
+            let err = workspace_extensions_for_launch(&db, "omp", &mut request, false).unwrap_err();
+            assert!(err.contains("WSL"));
+        }
     }
 
     #[test]

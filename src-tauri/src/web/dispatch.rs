@@ -667,6 +667,7 @@ fn desktop_only_refusal(cmd: &str) -> Option<String> {
             | "relay_deploy_pack"
             | "relay_deploy"
             | "web_device_approve"
+            | "prepare_pi_workspace_trust"
             | "get_pi_workspace_trust"
             | "set_pi_workspace_trust"
             | "get_omp_workspace_extensions"
@@ -1626,6 +1627,7 @@ mod tests {
             "relay_deploy_pack",
             "relay_deploy",
             "web_device_approve",
+            "prepare_pi_workspace_trust",
             "get_pi_workspace_trust",
             "set_pi_workspace_trust",
             "get_omp_workspace_extensions",
