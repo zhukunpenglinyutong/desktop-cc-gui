@@ -1649,7 +1649,10 @@ pub(super) fn codex_candidates() -> Vec<PathBuf> {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.is_dir() {
-                        stack.push(path);
+                        // A fork's private history prefix is not a standalone thread.
+                        if entry.file_name() != crate::engine::codex_usage::REPLAY_DIR {
+                            stack.push(path);
+                        }
                     } else if path
                         .file_name()
                         .and_then(|n| n.to_str())

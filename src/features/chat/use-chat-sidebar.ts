@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -17,7 +17,7 @@ import { sessionTitle } from "@/lib/session-title";
 import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups } from "./store";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { exportSessionMarkdown } from "./export-session-markdown";
-import { dismissCenterSurfaces } from "./center-surfaces";
+import { captureCenterSelection, dismissCenterSurfaces } from "./center-surfaces";
 import { focusComposerWhenVisible } from "./focus-composer";
 import { sessionFromThreadId } from "./split/store";
 import { relativeTime } from "./time";
@@ -290,8 +290,13 @@ export function useChatSidebar({
     }
   }, [t, addWorkspaces]);
 
+  // A later selection or refresh supersedes a pending sidebar jump. The
+  // requested history can still refresh in the background.
+  const navigation = useRef(0);
+  useEffect(() => () => { navigation.current++; }, []);
   const handleThreadSelect = useCallback(
     (id: string) => {
+      navigation.current++;
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces();
@@ -345,15 +350,20 @@ export function useChatSidebar({
         } else if (action === "exportMarkdown") {
           void exportSessionMarkdown(session);
         } else if (action === "refresh") {
-          const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
-          const state = useChatStore.getState();
-          if (state.streamingByKey[key] || state.bySession[key]?.streaming) {
-            useChatStore.setState({ actionError: t("chat.sessionRefreshRunning") });
-            return;
-          }
-          dismissCenterSurfaces();
-          void reloadSession(session);
-          void selectSession(session.engine, session.sessionId, session.workspacePath);
+          // reloadSession refuses a session the host still runs, and settles
+          // one whose run is already gone before it re-reads the history.
+          // Leave the current view (and B's unread marker) alone until the
+          // refresh is accepted: a refused or failed check must not switch.
+          const request = ++navigation.current;
+          const selected = useChatStore.getState().active;
+          const sameSurface = captureCenterSelection();
+          void reloadSession(session, {
+            onAccepted: () => {
+              if (request !== navigation.current || useChatStore.getState().active !== selected || !sameSurface()) return;
+              dismissCenterSurfaces();
+              void selectSession(session.engine, session.sessionId, session.workspacePath);
+            },
+          });
         } else if (action === "archive") {
           void archiveSession(session);
         } else if (action === "delete") {
@@ -494,12 +504,12 @@ export function useChatSidebar({
   const handleDropWorkspaceToSection = useCallback(
     (workspaceId: string, targetSectionId: string | null) => {
       if (targetSectionId === ARCHIVED_SECTION_ID) {
-        void setWorkspaceArchived(workspaceId, true);
+        handleSetWorkspaceArchived(workspaceId, true);
       } else {
         void assignWorkspaceGroup(workspaceId, targetSectionId);
       }
     },
-    [setWorkspaceArchived, assignWorkspaceGroup],
+    [handleSetWorkspaceArchived, assignWorkspaceGroup],
   );
 
   // Sidebar blank-area menu「新建分组」: validate like the settings page

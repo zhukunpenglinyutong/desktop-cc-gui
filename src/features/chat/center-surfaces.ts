@@ -26,3 +26,19 @@ export function dismissCenterSurfaces(): void {
   useMissionStore.getState().deactivate();
   useReleaseNotesTabStore.getState().deactivate();
 }
+
+/** A delayed sidebar action may only dismiss the surface the user was on
+ * when they requested it. Changes within that surface need not cancel it. */
+export function captureCenterSelection(): () => boolean {
+  const read = () => [
+    useGitStore.getState().diffView,
+    useFilesStore.getState().activeFilePath,
+    useBrowserStore.getState().activeId,
+    usePluginTabsStore.getState().activeId,
+    usePluginHubStore.getState().active,
+    useMissionStore.getState().active,
+    useReleaseNotesTabStore.getState().active,
+  ];
+  const before = read();
+  return () => read().every((value, index) => value === before[index]);
+}
