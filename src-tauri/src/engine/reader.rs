@@ -378,6 +378,7 @@ impl TurnState {
 pub(crate) struct SessionOrigin {
     pub(crate) workspace_path: String,
     pub(crate) remote: bool,
+    pub(crate) accept_preindex: bool,
 }
 
 pub(crate) struct TurnCore {
@@ -434,7 +435,7 @@ impl TurnCore {
         }
         state.native_session_id = Some(id.to_string());
         if let (Some(db), Some(origin)) = (&self.db, &self.session_origin) {
-            if !origin.remote {
+            if !origin.remote && origin.accept_preindex {
                 if let Err(error) =
                     db.record_session_announcement(&self.engine_id, id, &origin.workspace_path)
                 {
@@ -2027,6 +2028,7 @@ mod staging_tests {
                 engine_id: engine.into(),
                 run_id: uuid::Uuid::new_v4().to_string(),
                 db: None,
+                session_origin: None,
                 followup: None,
             };
             let mut state = TurnState::new(None);
@@ -2070,7 +2072,11 @@ mod staging_tests {
             engine_id: "agy".into(),
             run_id: "agy-launch-workspace".into(),
             db: Some(Arc::clone(&db)),
-            session_origin: None,
+            session_origin: Some(SessionOrigin {
+                workspace_path: project.into(),
+                remote: false,
+                accept_preindex: false,
+            }),
             followup: None,
         };
         // A resumed tab may have inherited the wrong workspace from an old index.
@@ -2088,15 +2094,33 @@ mod staging_tests {
         assert!(resumed.saw_error);
         assert_eq!(resumed.native_session_id.as_deref(), Some("old"));
         core.dispatch_event(&mut resumed, EngineEvent::SessionId("late".into()));
-        let count: i64 = db
-            .read()
-            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 0, "resuming must not establish a creation workspace");
+        for table in ["session_workspaces", "session_announcements"] {
+            let count: i64 = db
+                .read()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                count, 0,
+                "resuming must not establish a creation workspace or pending rename"
+            );
+        }
+        let created_core = TurnCore {
+            sink: event_sink::EventSink::new(Arc::new(Noop)),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "agy".into(),
+            run_id: "agy-new-workspace".into(),
+            db: Some(Arc::clone(&db)),
+            session_origin: Some(SessionOrigin {
+                workspace_path: project.into(),
+                remote: false,
+                accept_preindex: true,
+            }),
+            followup: None,
+        };
         let mut created = TurnState::new(None);
         created.new_agy_workspace = Some(project.into());
-        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
-        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        created_core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        created_core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
         let owner: String = db
             .read()
             .query_row(
@@ -2114,6 +2138,7 @@ mod staging_tests {
             .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+        drop(created_core);
         drop(core);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
@@ -2351,6 +2376,12 @@ mod terminal_event_tests {
         ));
         std::fs::create_dir_all(&home).unwrap();
         let db = Arc::new(crate::db::Db::open_at(&home.join("app.db")).unwrap());
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('local', '/local/ws', 'ws')",
+                [],
+            )
+            .unwrap();
         let collector = Arc::new(Collector::default());
         let core = TurnCore {
             sink: event_sink::EventSink::new(collector.clone()),
@@ -2361,6 +2392,7 @@ mod terminal_event_tests {
             session_origin: Some(SessionOrigin {
                 workspace_path: "/local/ws".into(),
                 remote: false,
+                accept_preindex: true,
             }),
             followup: None,
         };
@@ -2389,6 +2421,7 @@ mod terminal_event_tests {
             session_origin: Some(SessionOrigin {
                 workspace_path: "//wsl.localhost/Ubuntu/home/u/ws".into(),
                 remote: true,
+                accept_preindex: true,
             }),
             followup: None,
         };

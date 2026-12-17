@@ -599,27 +599,51 @@ impl Db {
         session_id: &str,
         workspace_path: &str,
     ) -> Result<(), String> {
-        self.0
-            .lock()
-            .execute(
-                "INSERT OR IGNORE INTO session_announcements(engine, session_id, workspace_path)
-                 SELECT ?1, ?2, ?3
-                 WHERE NOT EXISTS (
-                     SELECT 1 FROM sessions
-                     WHERE engine=?1 AND session_id=?2 AND workspace_path=?3
-                 )",
-                rusqlite::params![engine, session_id, workspace_path],
+        let mut conn = self.0.lock();
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        // A durable binding survives removal of the temporary pending marker,
+        // so later scans keep the launch workspace in parent/child workspace
+        // layouts. The FK + existence check reject a launch that returns after
+        // its workspace was explicitly removed.
+        tx.execute(
+            "INSERT OR IGNORE INTO session_workspaces(engine, session_id, workspace_path)
+             SELECT ?1, ?2, w.path
+             FROM workspaces w
+             WHERE w.path=?3",
+            rusqlite::params![engine, session_id, workspace_path],
+        )
+        .map_err(|error| error.to_string())?;
+        let Some(owner) = tx
+            .query_row(
+                "SELECT workspace_path FROM session_workspaces
+                 WHERE engine=?1 AND session_id=?2",
+                rusqlite::params![engine, session_id],
+                |row| row.get::<_, String>(0),
             )
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .optional()
+            .map_err(|error| error.to_string())?
+        else {
+            return tx.commit().map_err(|error| error.to_string());
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO session_announcements(engine, session_id, workspace_path)
+             SELECT ?1, ?2, ?3
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM sessions
+                 WHERE engine=?1 AND session_id=?2 AND workspace_path=?3
+             )",
+            rusqlite::params![engine, session_id, owner],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
-    pub fn session_announcement_workspaces(
+    pub fn session_confirmed_workspaces(
         &self,
     ) -> Result<HashMap<(String, String), String>, String> {
         let conn = self.read();
         let mut stmt = conn
-            .prepare("SELECT engine, session_id, workspace_path FROM session_announcements")
+            .prepare("SELECT engine, session_id, workspace_path FROM session_workspaces")
             .map_err(|error| error.to_string())?;
         let rows = stmt
             .query_map([], |row| {
@@ -1269,6 +1293,13 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         conn.execute(&format!("DELETE FROM {table} WHERE workspace_path=''"), [])?;
     }
+    conn.execute(
+        "INSERT OR IGNORE INTO session_workspaces(engine, session_id, workspace_path)
+         SELECT a.engine, a.session_id, a.workspace_path
+         FROM session_announcements a
+         JOIN workspaces w ON w.path=a.workspace_path",
+        [],
+    )?;
     // NB: no `cache_version` meta row — it was written but never read; cache
     // freshness is carried by the scanner's stat signature (see CACHE_VERSION).
     retire_usage_ledger(conn)?;

@@ -1682,7 +1682,19 @@ export function createSessionActions(
       }
       set({ actionError: null });
       const key = sessionKey(engine, sessionId, workspacePath);
-      cancelRefreshCheck(key);
+      // bySession/drafts/plans are keyed by engine+id, so a same-id local and
+      // remote session share one slot. If a peer identity survived the delete,
+      // remove only the target row and leave state the peer may be using.
+      const sameIdPeer = get().sessions.some(
+        (session) =>
+          session.engine === engine &&
+          session.sessionId === sessionId &&
+          !(
+            session.workspacePath === workspacePath &&
+            Boolean(session.remote) === remote
+          ),
+      );
+      if (!sameIdPeer) cancelRefreshCheck(key);
       const tab = get().openTabs.find(
         (tab) =>
           tab.engine === engine &&
@@ -1690,8 +1702,22 @@ export function createSessionActions(
           tab.workspacePath === workspacePath,
       );
       // The session is gone: its remembered contributions go with it.
-      clearScopedContributions(set, engine, sessionId, workspacePath);
+      // Shared by-id state cannot be attributed to the deleted source when a
+      // same-id peer still exists, so keep it for the surviving session.
+      if (!sameIdPeer) {
+        clearScopedContributions(set, engine, sessionId, workspacePath);
+      }
       set((s) => {
+        const sessions = s.sessions.filter(
+          (session) =>
+            !(
+              session.engine === engine &&
+              session.sessionId === sessionId &&
+              session.workspacePath === workspacePath &&
+              Boolean(session.remote) === remote
+            ),
+        );
+        if (sameIdPeer) return { sessions };
         // Permanent delete: the cached session state is dead weight.
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
@@ -1705,14 +1731,7 @@ export function createSessionActions(
         delete streamingByKey[key];
         delete retryingByKey[key];
         return {
-          sessions: s.sessions.filter(
-            (session) =>
-              sessionKey(
-                session.engine,
-                session.sessionId,
-                session.workspacePath,
-              ) !== key,
-          ),
+          sessions,
           bySession,
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, [key]),
           drafts,
@@ -1723,19 +1742,21 @@ export function createSessionActions(
         };
       });
       // The closed-tab reopen cache must not keep the dead key either.
-      forgetClosedTab(key);
-      if (tab) {
-        // removeTab activates the neighboring tab when the deleted one was active.
-        removeTab(engine, sessionId, tab.workspacePath);
-      } else {
-        set((s) => ({
-          active:
-            s.active?.sessionId === sessionId &&
-            s.active.engine === engine &&
-            s.active.workspacePath === workspacePath
-              ? null
-              : s.active,
-        }));
+      if (!sameIdPeer) forgetClosedTab(key);
+      if (!sameIdPeer) {
+        if (tab) {
+          // removeTab activates the neighboring tab when the deleted one was active.
+          removeTab(engine, sessionId, tab.workspacePath);
+        } else {
+          set((s) => ({
+            active:
+              s.active?.sessionId === sessionId &&
+              s.active.engine === engine &&
+              s.active.workspacePath === workspacePath
+                ? null
+                : s.active,
+          }));
+        }
       }
     },
 

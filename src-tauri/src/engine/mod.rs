@@ -1730,6 +1730,7 @@ async fn send_reserved(
             session_origin: Some(reader::SessionOrigin {
                 workspace_path: launch.req.workspace.to_string_lossy().into_owned(),
                 remote: wsl_tp.is_some(),
+                accept_preindex: launch.req.session_id.is_none(),
             }),
             // Only chat claude runs park for a background follow-up turn;
             // snapshot the launch settings so a later send can detect drift.
@@ -1864,6 +1865,7 @@ async fn send_host_stream(
         session_origin: Some(reader::SessionOrigin {
             workspace_path: launch.req.workspace.to_string_lossy().into_owned(),
             remote: false,
+            accept_preindex: launch.req.session_id.is_none(),
         }),
         // Host-stream engines never emit BackgroundTasks; no follow-up parking.
         followup: None,

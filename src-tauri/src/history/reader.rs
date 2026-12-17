@@ -2214,6 +2214,12 @@ mod tests {
         let home = scratch_dir("rename");
         {
             let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+            db.0.lock()
+                .execute(
+                    "INSERT INTO workspaces(id, path, name) VALUES('rename-ws', '/ws', 'ws')",
+                    [],
+                )
+                .unwrap();
             assert_eq!(
                 rename_session_in(&db, "qoder", "missing", "无效名称", Some("/ws")),
                 Err("CCGUI_SESSION_NOT_FOUND".to_string())
@@ -2288,11 +2294,13 @@ mod tests {
         }
 
         let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        db.record_session_announcement("codex", "late-after-remove", &workspace_path)
+            .unwrap();
         assert_eq!(
             rename_session_in(
                 &db,
                 "codex",
-                "pending",
+                "late-after-remove",
                 "迟到名称",
                 Some(&workspace_path)
             ),
@@ -2318,6 +2326,12 @@ mod tests {
     fn deleting_a_pending_session_rejects_late_rename_without_residue() {
         let home = scratch_dir("rename-deleted");
         let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('delete-ws', '/ws', 'ws')",
+                [],
+            )
+            .unwrap();
         db.record_session_announcement("qoder", "late", "/ws")
             .unwrap();
         rename_session_in(&db, "qoder", "late", "删除前名称", Some("/ws")).unwrap();

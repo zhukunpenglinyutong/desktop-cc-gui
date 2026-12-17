@@ -592,6 +592,12 @@ fn fork_numbers_do_not_count_grandchildren_as_siblings() {
 #[test]
 fn pending_custom_titles_participate_in_fork_numbering() {
     let (dir, db) = naming_db("ccgui-fork-pending-title");
+    db.0.lock()
+        .execute(
+            "INSERT INTO workspaces(id, path, name) VALUES('ws', '/ws', 'ws')",
+            [],
+        )
+        .unwrap();
     db.record_session_announcement("codex", "pending", "/ws")
         .unwrap();
     db.0.lock()

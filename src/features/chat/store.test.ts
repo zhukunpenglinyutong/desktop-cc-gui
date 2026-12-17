@@ -1007,6 +1007,70 @@ describe("compactContext and refreshSessionUsage", () => {
     );
   });
 
+  it("keeps a same-id local session, cache and draft while an earlier remote delete finishes", async () => {
+    const remote: SessionMeta = {
+      engine: "codex",
+      sessionId: "shared-id",
+      workspacePath: WS,
+      filePath: "",
+      fileSize: 0,
+      fileMtimeMs: 0,
+      title: "远程原名",
+      preview: "",
+      createdAt: null,
+      updatedAt: 1,
+      messageCount: 0,
+      pinned: false,
+      customTitle: null,
+      remote: true,
+      remotePath: "/home/u/.codex/shared-id.jsonl",
+    };
+    const local: SessionMeta = {
+      ...remote,
+      filePath: "/local/shared-id.jsonl",
+      title: "本地原名",
+      remote: false,
+      remotePath: undefined,
+    };
+    const response = Promise.withResolvers<void>();
+    vi.mocked(ipc.deleteRemoteSession).mockReturnValueOnce(response.promise);
+    useChatStore.setState({ sessions: [remote] });
+
+    const deleting = useChatStore.getState().deleteSession("codex", "shared-id", {
+      workspacePath: WS,
+      remote: true,
+    });
+    await vi.waitFor(() =>
+      expect(ipc.deleteRemoteSession).toHaveBeenCalledTimes(1),
+    );
+
+    const key = sessionKey("codex", "shared-id", WS);
+    const tab = { engine: "codex", sessionId: "shared-id", workspacePath: WS };
+    const cached = {
+      ...EMPTY_SESSION,
+      messages: [{ seq: 1, role: "user", text: "本地消息", ts: null }],
+    };
+    useChatStore.setState({
+      sessions: [local],
+      active: tab,
+      openTabs: [tab],
+      bySession: { [key]: cached },
+      drafts: { [key]: "本地草稿" },
+      streamingByKey: { [key]: true },
+    });
+
+    response.resolve();
+    await deleting;
+
+    expect(ipc.deleteSession).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessions).toEqual([local]);
+    expect(useChatStore.getState().active).toBe(tab);
+    expect(useChatStore.getState().openTabs).toEqual([tab]);
+    expect(useChatStore.getState().bySession[key]).toBe(cached);
+    expect(useChatStore.getState().drafts[key]).toBe("本地草稿");
+    expect(useChatStore.getState().streamingByKey[key]).toBe(true);
+  });
+
   it("preserves the active Claude session when native deletion or rename is refused", async () => {
     const meta: SessionMeta = {
       engine: "claude", sessionId: "busy-native", workspacePath: WS,

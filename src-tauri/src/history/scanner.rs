@@ -89,7 +89,7 @@ pub(super) fn scan_with_guard(
 
 /// Enumerate every candidate session file (filename/index engines use no content).
 fn gather_candidates(workspaces: &[String], db: &crate::db::Db) -> Result<Vec<Candidate>, String> {
-    let announced = db.session_announcement_workspaces()?;
+    let confirmed = db.session_confirmed_workspaces()?;
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     // CodeBuddy project dirs are CLI-private, so attribution needs each
@@ -103,7 +103,7 @@ fn gather_candidates(workspaces: &[String], db: &crate::db::Db) -> Result<Vec<Ca
         files.sort_unstable_by(|a, b| a.session_id.cmp(&b.session_id));
         for file in files {
             if seen_paths.insert(file.file_path.clone()) {
-                let known_workspace = announced
+                let known_workspace = confirmed
                     .get(&(file.engine.to_string(), file.session_id.clone()))
                     .cloned()
                     .unwrap_or(file.workspace_path);
@@ -141,7 +141,7 @@ fn gather_candidates(workspaces: &[String], db: &crate::db::Db) -> Result<Vec<Ca
             .chain(discover_codebuddy_in(&codebuddy, &workspace))
         {
             if seen_paths.insert(file.file_path.clone()) {
-                let known_workspace = announced
+                let known_workspace = confirmed
                     .get(&(file.engine.to_string(), file.session_id.clone()))
                     .cloned()
                     .unwrap_or(file.workspace_path);
@@ -814,7 +814,11 @@ fn prune_missing_file_sessions(
             rusqlite::params![engine, id, workspace_path],
         )
         .map_err(|e| e.to_string())?;
-        for table in ["session_custom_titles", "session_announcements"] {
+        for table in [
+            "session_custom_titles",
+            "session_announcements",
+            "session_workspaces",
+        ] {
             tx.execute(
                 &format!(
                     "DELETE FROM {table}
@@ -2631,6 +2635,221 @@ pub(super) mod tests {
             assert_eq!(title_workspace, child_text, "{case}");
             assert_eq!(listed_title, "计划 (fork #1)", "{case}");
             assert_eq!(pending, 0, "{case}");
+            drop(conn);
+
+            // The temporary announcement is gone after the first scan. A
+            // transcript update and second scan must still use the durable
+            // launch workspace, regardless of lookup order.
+            std::fs::write(
+                part_dir.join("part-1.json"),
+                serde_json::json!({
+                    "id": "part-1",
+                    "sessionID": session_id.clone(),
+                    "messageID": "msg-1",
+                    "type": "text",
+                    "text": "第二次扫描仍归子工作区"
+                })
+                .to_string(),
+            )
+            .map_err(|e| e.to_string())?;
+            scan_with(&db, || {})?;
+            let second_workspace: String = db
+                .0
+                .lock()
+                .query_row(
+                    "SELECT workspace_path FROM sessions
+                      WHERE engine='opencode' AND session_id=?1",
+                    [&session_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            assert_eq!(second_workspace, child_text, "second scan {case}");
+            let second_title: Option<String> = db
+                .0
+                .lock()
+                .query_row(
+                    "SELECT t.title
+                     FROM sessions s
+                     JOIN session_custom_titles t
+                       ON t.engine=s.engine AND t.session_id=s.session_id
+                      AND t.workspace_path=s.workspace_path
+                     WHERE s.engine='opencode' AND s.session_id=?1",
+                    [&session_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            assert_eq!(
+                second_title.as_deref(),
+                Some("计划 (fork #1)"),
+                "second scan {case}"
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn scan_keeps_confirmed_child_workspace_for_opencode_sqlite_rescans(
+    ) -> Result<(), String> {
+        let root = scratch_dir(&format!("confirmed-sqlite-{}", uuid::Uuid::new_v4()));
+        let _guard = HomeGuard::set(&root);
+        let parent = root.join("project");
+        let child = parent.join("sub");
+        std::fs::create_dir_all(&child).map_err(|e| e.to_string())?;
+        let parent_text = parent.to_string_lossy().to_string();
+        let child_text = child.to_string_lossy().to_string();
+
+        for (case, parent_first) in [("db-parent-first", true), ("db-child-first", false)] {
+            let opencode_home = root.join(case);
+            std::fs::create_dir_all(&opencode_home).map_err(|e| e.to_string())?;
+            let session_id = format!("ses-{case}");
+            let opencode_db = opencode_home.join("opencode.db");
+            {
+                let conn = rusqlite::Connection::open(&opencode_db).map_err(|e| e.to_string())?;
+                conn.execute_batch(
+                    "CREATE TABLE session(
+                        id TEXT PRIMARY KEY, directory TEXT NOT NULL, title TEXT,
+                        time_archived INTEGER, time_updated INTEGER NOT NULL
+                     );
+                     CREATE TABLE message(
+                        id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                        time_created INTEGER NOT NULL, data TEXT NOT NULL
+                     );
+                     CREATE TABLE part(
+                        id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
+                        time_created INTEGER NOT NULL, data TEXT NOT NULL
+                     );",
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "INSERT INTO session(id, directory, title, time_archived, time_updated)
+                     VALUES(?1, ?2, 'SQLite 会话', NULL, 2)",
+                    rusqlite::params![session_id, child_text],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "INSERT INTO message(id, session_id, time_created, data)
+                     VALUES('msg-1', ?1, 1, ?2)",
+                    rusqlite::params![
+                        session_id,
+                        serde_json::json!({
+                            "role": "user", "time": { "created": 1 }
+                        })
+                        .to_string()
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "INSERT INTO part(id, message_id, time_created, data)
+                     VALUES('part-1', 'msg-1', 1, ?1)",
+                    [serde_json::json!({
+                        "type": "text", "text": "SQLite 第一次扫描"
+                    })
+                    .to_string()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            std::env::set_var("OPENCODE_HOME", &opencode_home);
+
+            let db_path = root.join(format!("{case}.db"));
+            {
+                let db = crate::db::Db::open_at(&db_path).map_err(|e| e.to_string())?;
+                {
+                    let conn = db.0.lock();
+                    for (order, path, sort) in if parent_first {
+                        [
+                            ("parent", &parent_text, 0_i64),
+                            ("child", &child_text, 1_i64),
+                        ]
+                    } else {
+                        [
+                            ("child", &child_text, 0_i64),
+                            ("parent", &parent_text, 1_i64),
+                        ]
+                    } {
+                        conn.execute(
+                            "INSERT INTO workspaces(id, path, name, sort_order)
+                             VALUES(?1, ?2, ?3, ?4)",
+                            rusqlite::params![
+                                format!("{case}-{order}"),
+                                path,
+                                order,
+                                sort
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    conn.execute(
+                        "INSERT INTO session_custom_titles(engine, session_id, workspace_path, title)
+                         VALUES('opencode', ?1, ?2, '计划 (fork #1)')",
+                        rusqlite::params![session_id, child_text],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                db.record_session_announcement("opencode", &session_id, &child_text)
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let db = crate::db::Db::open_at(&db_path).map_err(|e| e.to_string())?;
+            scan_with(&db, || {})?;
+            let first_workspace: String = db
+                .0
+                .lock()
+                .query_row(
+                    "SELECT workspace_path FROM sessions
+                      WHERE engine='opencode' AND session_id=?1",
+                    [&session_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            assert_eq!(first_workspace, child_text, "{case}");
+            let pending: i64 = db
+                .0
+                .lock()
+                .query_row(
+                    "SELECT COUNT(*) FROM session_announcements",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            assert_eq!(pending, 0, "{case}");
+
+            let native = rusqlite::Connection::open(&opencode_db).map_err(|e| e.to_string())?;
+            native
+                .execute(
+                    "UPDATE part SET data=?1 WHERE id='part-1'",
+                    [serde_json::json!({
+                        "type": "text", "text": "SQLite 第二次扫描"
+                    })
+                    .to_string()],
+                )
+                .map_err(|e| e.to_string())?;
+            drop(native);
+            scan_with(&db, || {})?;
+
+            let conn = db.0.lock();
+            let second_workspace: String = conn
+                .query_row(
+                    "SELECT workspace_path FROM sessions
+                      WHERE engine='opencode' AND session_id=?1",
+                    [&session_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            let listed_title: String = conn
+                .query_row(
+                    "SELECT COALESCE(t.title, s.custom_title)
+                     FROM sessions s
+                     LEFT JOIN session_custom_titles t
+                       ON t.engine=s.engine AND t.session_id=s.session_id
+                      AND t.workspace_path=s.workspace_path
+                     WHERE s.engine='opencode' AND s.session_id=?1",
+                    [&session_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            assert_eq!(second_workspace, child_text, "second scan {case}");
+            assert_eq!(listed_title, "计划 (fork #1)", "second scan {case}");
         }
         std::fs::remove_dir_all(&root).ok();
         Ok(())
