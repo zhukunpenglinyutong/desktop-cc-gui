@@ -550,31 +550,27 @@ fn ensure_plan_approval(
     }
     Ok(())
 }
-/// Resolve the per-engine switch from the already-read settings snapshot.
-/// WSL argv is not path-mapped: refuse before build_command can inspect a
-/// remote workspace on the host or attach a host-only extension path.
+/// Resolve once for both command construction and daemon selection. Never
+/// inspect a WSL path on the host or attach a host directory to remote argv.
 fn workspace_extensions_for_launch(
+    db: &crate::db::Db,
     engine: &str,
-    settings: &crate::settings::AppSettings,
-    workspace: &Path,
-    restricted_tools: bool,
-    no_tools: bool,
+    req: &mut SendRequest,
     wsl: bool,
 ) -> Result<bool, String> {
-    let enabled = !restricted_tools && !no_tools && match engine {
-        // Exact stored path only: aliases or symlink targets must not inherit
-        // another workspace's approval, and a missing workspace fails closed.
-        "pi" => workspace.is_absolute() && settings
-            .pi_approved_workspace_paths
-            .iter()
-            .any(|approved| std::ffi::OsStr::new(approved) == workspace.as_os_str()),
-        "omp" => settings.omp_workspace_extensions,
-        _ => false,
-    };
-    if enabled && wsl {
-        return Err(format!("引擎 {engine} 的工作区 .pi 扩展开关当前只支持本机，不支持远程工作区(WSL)：请关闭工作区 .pi 扩展开关后重试"));
+    if req.allowed_tools.is_some() || req.no_tools {
+        return Ok(false);
     }
-    Ok(enabled)
+    match engine {
+        "pi" if !wsl => Ok(crate::workspace_extensions::approve_pi_launch(db, req)),
+        "omp" if crate::workspace_extensions::omp_enabled(db)? => {
+            if wsl {
+                return Err("OMP 工作区扩展仅支持本机。请在桌面端关闭 OMP 的工作区扩展后再使用 WSL。".into());
+            }
+            Ok(pi_family::omp_workspace_extension_dir(&req.workspace).is_dir())
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Engines that run the host's compact entry as a driver-level command instead
@@ -594,6 +590,7 @@ struct Launch {
     engine_impl: Box<dyn Engine>,
 }
 fn prepare_launch(
+    db: &crate::db::Db,
     engine: &str,
     workspace_path: &str,
     session_id: Option<String>,
@@ -676,15 +673,7 @@ fn prepare_launch(
         .filter(|e| !e.trim().is_empty())
         .or_else(|| settings.default_efforts.get(engine).cloned())
         .filter(|e| !e.trim().is_empty());
-    let workspace_extensions = workspace_extensions_for_launch(
-        engine,
-        &settings,
-        Path::new(&workspace_path),
-        allowed_tools.is_some(),
-        no_tools,
-        wsl,
-    )?;
-    let req = SendRequest {
+    let mut req = SendRequest {
         session_id: session_id.filter(|s| !s.trim().is_empty()),
         workspace: PathBuf::from(workspace_path),
         prompt: effective_prompt(&prompt, prompt_contributions),
@@ -725,8 +714,9 @@ fn prepare_launch(
             .filter(|_| engine_impl.supports_memory()),
         allowed_tools,
         no_tools,
-        workspace_extensions,
+        workspace_extensions: false,
     };
+    req.workspace_extensions = workspace_extensions_for_launch(db, engine, &mut req, wsl)?;
     let bin = engine_bin(&settings, engine);
     // Host-transport engines spawn through their driver instead: codex/grok
     // hand back the real app-server / ACP command the driver spawns verbatim
@@ -1196,6 +1186,7 @@ pub async fn prewarm_omp_session(
     {
         return Ok(());
     }
+    let ticket = state.omp_daemon.prewarm_ticket(session_id.as_deref());
     let db = Arc::clone(&state.db);
     let ws = workspace_path.clone();
     let session_for_launch = session_id.clone();
@@ -1210,6 +1201,7 @@ pub async fn prewarm_omp_session(
                 return Ok((wsl_tp, None, None));
             }
             let launch = prepare_launch(
+                &db,
                 "omp",
                 &ws,
                 session_for_launch,
@@ -1256,7 +1248,7 @@ pub async fn prewarm_omp_session(
     )?;
     state
         .omp_daemon
-        .prewarm(&spec, &launch.req.workspace, launch.req.session_id.as_deref())
+        .prewarm(&spec, &launch.req.workspace, ticket)
         .await
 }
 
@@ -1352,6 +1344,7 @@ async fn send_reserved(
                 db.granted_roots().unwrap_or_default()
             };
             let launch = prepare_launch(
+                &db,
                 &engine_for_launch,
                 &workspace_for_launch,
                 session_id,
@@ -1405,9 +1398,8 @@ async fn send_reserved(
         )
         .await;
     }
-    // Non-daemon OMP send (plan / computer-use / memory-bot / tool-constrained
-    // / WSL): close any idle handle the resident ACP daemon holds on this
-    // session so `--resume` on the isolated process never collides with the
+    // Non-daemon OMP send (including workspace extensions): close any idle
+    // handle in the resident daemon so `--resume` never collides with the
     // daemon's session lock file or cached state.
     if engine == "omp" {
         if let Some(sid) = launch.req.session_id.as_deref() {
@@ -2504,10 +2496,10 @@ mod prompt_contribution_tests {
 }
 
 #[cfg(test)]
-mod codebuddy_launch_tests {
+mod launch_tests {
     use super::*;
 
-    struct ScratchHome {
+    pub(super) struct ScratchHome {
         dir: PathBuf,
         previous_home: Option<std::ffi::OsString>,
         previous_profile: Option<std::ffi::OsString>,
@@ -2515,10 +2507,10 @@ mod codebuddy_launch_tests {
     }
 
     impl ScratchHome {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let lock = crate::paths::HOME_ENV_LOCK.lock();
             let dir = std::env::temp_dir().join(format!(
-                "ccgui-codebuddy-launch-test-{}",
+                "ccgui-launch-test-{}",
                 uuid::Uuid::new_v4()
             ));
             std::fs::create_dir_all(&dir).unwrap();
@@ -2566,7 +2558,9 @@ mod codebuddy_launch_tests {
         )
         .unwrap();
 
+        let db = crate::db::Db::open_at(&home.dir.join("app.db")).unwrap();
         let launch = prepare_launch(
+            &db,
             "codebuddy",
             home.dir.join("workspace").to_str().unwrap(),
             None,
@@ -2690,64 +2684,98 @@ mod permission_tests {
     }
 
     #[test]
-    fn pi_approve_requires_exact_workspace_authorization() {
-        let workspace = std::env::temp_dir().join("ccgui-pi-approve-approved");
-        let mut settings: crate::settings::AppSettings = serde_json::from_str(
-            r#"{"piWorkspaceExtensions": true}"#,
-        ).unwrap();
-        let mut request = req(None);
-        request.workspace = workspace.clone();
-        request.workspace_extensions = workspace_extensions_for_launch(
-            "pi", &settings, &workspace, false, false, false,
-        ).unwrap();
-        assert!(!argv(&pi_family::pi(), &request).contains(&"--approve".to_string()));
-
-        settings.pi_approved_workspace_paths.push(workspace.to_string_lossy().into_owned());
-        request.workspace_extensions = workspace_extensions_for_launch(
-            "pi", &settings, &workspace, false, false, false,
-        ).unwrap();
-        assert!(argv(&pi_family::pi(), &request).contains(&"--approve".to_string()));
-
-        let other = std::env::temp_dir().join("ccgui-pi-approve-other");
-        assert_eq!(workspace_extensions_for_launch("pi", &settings, &other, false, false, false), Ok(false));
-        settings.pi_approved_workspace_paths.push(String::new());
-        assert_eq!(workspace_extensions_for_launch("pi", &settings, Path::new(""), false, false, false), Ok(false));
-        settings.pi_approved_workspace_paths.push("relative/project".into());
-        assert_eq!(workspace_extensions_for_launch("pi", &settings, Path::new("relative/project"), false, false, false), Ok(false));
+    fn workspace_extensions_require_local_unrestricted_launch_and_a_real_mount() {
+        use crate::workspace_extensions::{save_omp, save_pi};
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        let workspace = scratch.path("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let path = workspace.to_str().unwrap();
+        db.0.lock().execute("INSERT INTO workspaces(id, path, name) VALUES ('w', ?1, 'local')", [path]).unwrap();
+        let enabled = |engine: &str, remote, limited, no_tools| {
+            let mut request = req(None);
+            request.workspace = workspace.clone();
+            if limited {
+                request.allowed_tools = Some(vec!["read".into()]);
+            }
+            request.no_tools = no_tools;
+            workspace_extensions_for_launch(&db, engine, &mut request, remote)
+        };
+        assert_eq!(enabled("pi", false, false, false), Ok(false));
+        save_pi(&db, "w", path, true).unwrap();
+        save_omp(&db, true).unwrap();
+        let dir = pi_family::omp_workspace_extension_dir(&workspace);
+        assert_eq!(enabled("omp", false, false, false), Ok(false));
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+        assert_eq!(enabled("omp", false, false, false), Ok(false));
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        for engine in ["pi", "omp", "codex"] {
+            assert_eq!(enabled(engine, false, false, false), Ok(engine != "codex"));
+            for remote in [true, false] {
+                for (limited, no_tools) in [(true, false), (false, true), (true, true)] {
+                    assert_eq!(enabled(engine, remote, limited, no_tools), Ok(false));
+                }
+            }
+        }
+        assert_eq!(enabled("pi", true, false, false), Ok(false));
+        assert!(enabled("omp", true, false, false).unwrap_err().contains("WSL"));
+        save_omp(&db, false).unwrap();
+        assert_eq!(enabled("omp", true, false, false), Ok(false));
+        assert_eq!(enabled("omp", false, false, false), Ok(false));
+        assert_eq!(enabled("pi", false, false, false), Ok(true));
     }
 
     #[test]
-    fn workspace_extensions_launch_settings_are_local_and_unrestricted_only() {
-        let mut settings = crate::settings::AppSettings::default();
-        let approved = std::env::temp_dir().join("ccgui-pi-approve-approved");
-        let other = std::env::temp_dir().join("ccgui-pi-approve-other");
-        settings.pi_approved_workspace_paths.push(approved.to_string_lossy().into_owned());
-        for omp in [false, true] {
-            settings.omp_workspace_extensions = omp;
-            for (engine, enabled) in [("pi", true), ("omp", omp), ("codex", false)] {
-                assert_eq!(
-                    workspace_extensions_for_launch(engine, &settings, &approved, false, false, false),
-                    Ok(enabled)
-                );
-                if engine == "pi" {
-                    assert_eq!(workspace_extensions_for_launch(engine, &settings, &other, false, false, false), Ok(false));
-                    assert_eq!(workspace_extensions_for_launch(engine, &settings, Path::new(""), false, false, false), Ok(false));
-                }
-                let remote = workspace_extensions_for_launch(engine, &settings, &approved, false, false, true);
-                if enabled {
-                    assert!(remote.unwrap_err().contains("WSL"));
-                } else {
-                    assert_eq!(remote, Ok(false));
-                }
-                for wsl in [false, true] {
-                    for (limited, no_tools) in [(true, false), (false, true), (true, true)] {
-                        assert_eq!(
-                            workspace_extensions_for_launch(engine, &settings, &approved, limited, no_tools, wsl),
-                            Ok(false)
-                        );
-                    }
-                }
-            }
+    fn workspace_extensions_pin_the_verified_pi_transcript_and_recheck_its_cwd() {
+        let _home = super::launch_tests::ScratchHome::new();
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        let workspace = scratch.path("A");
+        let other = scratch.path("B");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let path = workspace.to_str().unwrap();
+        let file = scratch.path("session.jsonl");
+        let filename = file.to_str().unwrap();
+        db.0.lock().execute("INSERT INTO workspaces(id, path, name) VALUES ('a', ?1, 'A')", [path]).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
+             VALUES ('pi', 'sid', ?1, ?2, 0, 0)", [path, filename],
+        ).unwrap();
+        crate::workspace_extensions::save_pi(&db, "a", path, true).unwrap();
+        let launch = |session: Option<&str>| {
+            let mut request = req(None);
+            request.workspace = workspace.clone();
+            request.session_id = session.map(str::to_owned);
+            request.workspace_extensions = workspace_extensions_for_launch(&db, "pi", &mut request, false).unwrap();
+            argv(&pi_family::pi(), &request)
+        };
+        let approved = |session: Option<&str>| launch(session).iter().any(|arg| arg == "--approve");
+        let header = |id: &str, cwd: &Path| {
+            let line = serde_json::json!({"type":"session", "id":id, "cwd":cwd});
+            std::fs::write(&file, format!("{line}\n")).unwrap();
+        };
+        assert!(approved(None));
+        assert!(!approved(Some("sid")));
+        assert!(!approved(Some("unknown")));
+        header("sid", &workspace);
+        db.0.lock().execute("UPDATE sessions SET workspace_path='unrelated'", []).unwrap();
+        assert!(!approved(Some("sid")));
+        assert!(!approved(Some(filename)));
+        db.0.lock().execute("UPDATE sessions SET workspace_path=?1", [path]).unwrap();
+        for selector in ["sid", filename] {
+            header("sid", &workspace);
+            let args = launch(Some(selector));
+            assert!(args.iter().any(|arg| arg == "--approve"));
+            assert!(args.windows(2).any(|pair| pair[0] == "--session" && pair[1] == filename));
+            header("sid", &other);
+            assert!(!approved(Some(selector)));
+            header("other-id", &workspace);
+            assert!(!approved(Some(selector)));
+            std::fs::write(&file, "{}\n").unwrap();
+            assert!(!approved(Some(selector)));
         }
     }
 

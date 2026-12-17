@@ -2,11 +2,20 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type * as Platform from "@/lib/platform";
+
+const platform = vi.hoisted(() => ({ isWeb: false }));
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof Platform>()),
+  get isWeb() { return platform.isWeb; },
+}));
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     // The bin-path / custom-models rows read AppSettings on mount.
     getAppSettings: vi.fn(async () => ({ customModels: {} })),
     updateAppSettings: vi.fn(async () => {}),
+    getOmpWorkspaceExtensions: vi.fn(),
+    setOmpWorkspaceExtensions: vi.fn(),
   },
 }));
 // The auth section owns its own ipc state; CliConfigBody only places it.
@@ -16,7 +25,7 @@ vi.mock("./PiFamilyAuthSection", () => ({
 
 import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 import i18n from "@/lib/i18n";
-import { ipc, type AppSettings } from "@/lib/ipc";
+import { ipc } from "@/lib/ipc";
 import { CliEngineSettingsCard } from "./CliEngineSettingsCard";
 import { CliConfigBody } from "./CliConfigBody";
 import type { CliConfigState } from "./useCliConfig";
@@ -188,12 +197,14 @@ describe("CliEngineSettingsCard official edit entry", () => {
 describe("workspace extension switches", () => {
   let container: HTMLDivElement;
   let root: Root;
-  let saved: AppSettings;
+  const read = vi.mocked(ipc.getOmpWorkspaceExtensions);
+  const write = vi.mocked(ipc.setOmpWorkspaceExtensions);
 
   beforeEach(() => {
-    saved = { customModels: {}, theme: "dark" } as AppSettings;
-    vi.mocked(ipc.getAppSettings).mockReset().mockImplementation(async () => ({ ...saved }));
-    vi.mocked(ipc.updateAppSettings).mockReset().mockImplementation(async (settings) => { saved = settings; });
+    platform.isWeb = false;
+    read.mockReset().mockResolvedValue(false);
+    write.mockReset().mockImplementation(async (enabled) => enabled);
+    vi.mocked(ipc.updateAppSettings).mockClear();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -212,63 +223,97 @@ describe("workspace extension switches", () => {
     return container.querySelector<HTMLInputElement>('[data-setting-anchor="cliWorkspaceExtensions"] input[role="switch"]')!;
   }
 
-  it("persists the OMP extension switch independently and restores it on remount", async () => {
+  it("persists OMP separately from app settings and reads it on remount", async () => {
     await render({ engine: "omp" });
     expect(toggle().checked).toBe(false);
-    saved = { ...saved, theme: "light" };
     await act(async () => toggle().click());
+    expect(write).toHaveBeenCalledWith(true);
     expect(toggle().checked).toBe(true);
-    expect(saved).toMatchObject({ ompWorkspaceExtensions: true, theme: "light" });
-    await act(async () => root.render(null));
+    await render({ engine: "pi" });
+    read.mockResolvedValueOnce(true);
     await render({ engine: "omp" });
     expect(toggle().checked).toBe(true);
     await act(async () => toggle().click());
-    expect(saved).toMatchObject({ ompWorkspaceExtensions: false, theme: "light" });
+    expect(write).toHaveBeenLastCalledWith(false);
     expect(toggle().checked).toBe(false);
+    expect(ipc.updateAppSettings).not.toHaveBeenCalled();
   });
 
-  it("disables pending saves and restores the saved state after an error", async () => {
-    const { promise, reject: rejectSave } = Promise.withResolvers<void>();
-    vi.mocked(ipc.updateAppSettings).mockReturnValueOnce(promise);
+  it("disables pending saves and allows retry after a rejected write", async () => {
+    const pending = Promise.withResolvers<boolean>();
+    write.mockReturnValueOnce(pending.promise);
     await render({ engine: "omp" });
     await act(async () => toggle().click());
     expect(toggle().disabled).toBe(true);
     expect(toggle().checked).toBe(false);
-    await act(async () => rejectSave(new Error("Settings are read-only")));
+    await act(async () => pending.reject(new Error("read-only")));
     expect(toggle().disabled).toBe(false);
     expect(toggle().checked).toBe(false);
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Settings are read-only");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(i18n.t("settings.cliWorkspaceExtensionsSaveFailed"));
     await act(async () => toggle().click());
     expect(toggle().checked).toBe(true);
-    expect(saved.ompWorkspaceExtensions).toBe(true);
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it("cannot toggle before settings have loaded", async () => {
-    const { promise, resolve: finishLoad } = Promise.withResolvers<AppSettings>();
-    vi.mocked(ipc.getAppSettings).mockReturnValue(promise);
+  it("shows the committed state after losing the write reply", async () => {
+    await render({ engine: "omp" });
+    write.mockRejectedValueOnce(new Error("no reply"));
+    read.mockResolvedValueOnce(true);
+    await act(async () => toggle().click());
+    expect(toggle().checked).toBe(true);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it.each([true, false])("shows the committed value %s when a change was declined", async (committed) => {
+    read.mockResolvedValue(committed);
+    await render({ engine: "omp" });
+    write.mockResolvedValueOnce(committed);
+    await act(async () => toggle().click());
+    expect(write).toHaveBeenCalledWith(!committed);
+    expect(toggle().checked).toBe(committed);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(i18n.t("settings.cliWorkspaceExtensionsSaveFailed"));
+  });
+
+  it("does not change a newly mounted switch when a previous load finishes", async () => {
+    const pending = Promise.withResolvers<boolean>();
+    read.mockReturnValueOnce(pending.promise);
     await render({ engine: "omp" });
     expect(toggle().disabled).toBe(true);
     await act(async () => toggle().click());
-    expect(ipc.updateAppSettings).not.toHaveBeenCalled();
-    await act(async () => finishLoad({ ...saved, ompWorkspaceExtensions: true }));
+    expect(write).not.toHaveBeenCalled();
+    await render({ engine: "pi" });
+    await render({ engine: "omp" });
+    await act(async () => pending.resolve(true));
     expect(toggle().disabled).toBe(false);
-    expect(toggle().checked).toBe(true);
+    expect(toggle().checked).toBe(false);
   });
 
-  it("reports an initial settings read error instead of silently offering an unchecked switch", async () => {
-    vi.mocked(ipc.getAppSettings).mockRejectedValue(new Error("Settings unavailable"));
-    await render({ engine: "omp" });
+  it.each(["initial", "readback"])("shows an unknown state on %s read failure", async (phase) => {
+    if (phase === "readback") {
+      await render({ engine: "omp" });
+      write.mockRejectedValueOnce(new Error("no reply"));
+    }
+    read.mockRejectedValueOnce(new Error("unavailable"));
+    if (phase === "readback") await act(async () => toggle().click());
+    else await render({ engine: "omp" });
     expect(toggle().disabled).toBe(true);
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Settings unavailable");
-    expect(ipc.updateAppSettings).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(i18n.t("settings.cliWorkspaceExtensionsUnknown"));
+    await act(async () => toggle().click());
+    expect(write).toHaveBeenCalledTimes(phase === "readback" ? 1 : 0);
   });
 
   it.each([{ enabled: false }, { busy: true }])("blocks keyboard or pointer changes when the CLI is unavailable: %j", async (over) => {
     await render({ engine: "omp", ...over });
     expect(toggle().disabled).toBe(true);
     await act(async () => toggle().click());
-    expect(ipc.updateAppSettings).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("omits the OMP permission on Web without reading it", async () => {
+    platform.isWeb = true;
+    await render({ engine: "omp" });
+    expect(toggle()).toBeNull();
+    expect(read).not.toHaveBeenCalled();
   });
 
   it("does not offer the workspace-scoped Pi trust action as a global switch", async () => {

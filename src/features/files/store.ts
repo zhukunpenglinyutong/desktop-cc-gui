@@ -521,9 +521,16 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
               delete dirErrors[dir];
               return { children: { ...state.children, [dir]: entries }, dirErrors };
             });
-          } catch {
+          } catch (error) {
             if (generation !== treeGeneration) return;
-            if (s.children[dir]) levels[dir] = s.children[dir];
+            const cached = get().children[dir];
+            if (cached) {
+              levels[dir] = cached;
+            } else {
+              // Refresh superseded the first load, so only this request can
+              // leave an error for the row's retry action.
+              set((state) => ({ dirErrors: { ...state.dirErrors, [dir]: errorText(error) } }));
+            }
           }
         }),
       );

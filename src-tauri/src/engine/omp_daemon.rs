@@ -103,8 +103,9 @@ type FileStamp = [u8; 32];
 type SessionFileStamp = (u64, Option<SystemTime>);
 
 /// Eligibility gate: normal local OMP sends run on the shared ACP daemon.
-/// Plan approval (`omp_acp`), WSL, computer-use, memory-bot, and tool-constrained
-/// runs keep their isolated single-run transports.
+/// `--extension` is a process flag. A workspace mount must run the prepared
+/// rpc-ui command in its own process, even if ACP already prewarmed the session.
+/// Plan approval keeps its isolated ACP transport.
 ///
 /// Note: on-demand MCP (`mcp_launch_modes`) is handled directly inside the ACP
 /// daemon by wrapping stdio `mcpServers` with `--mcp-lazy --`, so it does NOT
@@ -112,6 +113,7 @@ type SessionFileStamp = (u64, Option<SystemTime>);
 pub(crate) fn should_use_daemon(engine: &str, req: &SendRequest, wsl: bool) -> bool {
     engine == "omp"
         && !wsl
+        && !req.workspace_extensions
         && !super::pi_family::acp_plan_requested(req)
         && req.computer_use != Some(true)
         && req.memory_bot.is_none()
@@ -278,7 +280,27 @@ pub struct OmpDaemonState {
     /// them so the daemon never re-caches the pre-edit tree underneath the
     /// editor. Cleared on save, explicit close, or the next real user send.
     editing_sessions: Mutex<HashSet<String>>,
+    /// One entry per pending resume, including time spent preparing the launch.
+    pending_prewarms: Mutex<Vec<Arc<str>>>,
 }
+
+pub(crate) struct PrewarmTicket<'a> {
+    pending: &'a Mutex<Vec<Arc<str>>>,
+    session: Arc<str>,
+}
+
+impl PrewarmTicket<'_> {
+    fn cancelled(&self) -> bool {
+        !lock_unpoisoned(self.pending).iter().any(|id| Arc::ptr_eq(id, &self.session))
+    }
+}
+
+impl Drop for PrewarmTicket<'_> {
+    fn drop(&mut self) {
+        lock_unpoisoned(self.pending).retain(|id| !Arc::ptr_eq(id, &self.session));
+    }
+}
+
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -431,6 +453,9 @@ impl OmpDaemonState {
         if session_id.is_empty() {
             return;
         }
+        // An isolated --resume must also invalidate prewarms still preparing
+        // their launch or waiting for a cold daemon to become visible here.
+        lock_unpoisoned(&self.pending_prewarms).retain(|id| id.as_ref() != session_id);
         lock_unpoisoned(&self.editing_sessions).remove(session_id);
         for client in self.live_clients() {
             if client.is_session_externally_modified(session_id) {
@@ -577,6 +602,13 @@ impl OmpDaemonState {
         }
     }
 
+    pub(crate) fn prewarm_ticket(&self, session_id: Option<&str>) -> Option<PrewarmTicket<'_>> {
+        let session = Arc::<str>::from(session_id.map(str::trim).filter(|s| !s.is_empty())?);
+        let pending = &self.pending_prewarms;
+        lock_unpoisoned(pending).push(Arc::clone(&session));
+        Some(PrewarmTicket { pending, session })
+    }
+
     /// Background prewarm: ensures the daemon is running and, when an existing
     /// `session_id` is supplied, pre-loads it via `session/resume` so the next
     /// user send starts immediately. Model and effort are left to that send:
@@ -586,8 +618,11 @@ impl OmpDaemonState {
         &self,
         spec: &OmpDaemonSpec,
         workspace: &Path,
-        session_id: Option<&str>,
+        ticket: Option<PrewarmTicket<'_>>,
     ) -> Result<(), String> {
+        if ticket.as_ref().is_some_and(PrewarmTicket::cancelled) {
+            return Ok(());
+        }
         // A background prewarm must never rotate a daemon that is running a
         // turn (another tab's permission/channel can differ from the busy
         // one): the user's live turn and its parked questions would move to
@@ -596,10 +631,11 @@ impl OmpDaemonState {
             return Ok(());
         }
         let client = self.ensure_daemon(spec).await?;
-        let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(ticket) = ticket else {
             return Ok(());
         };
-        if self.is_editing(sid) {
+        let sid = ticket.session.as_ref();
+        if ticket.cancelled() || self.is_editing(sid) {
             return Ok(());
         }
         // Never race a session that already has an active turn running.
@@ -609,6 +645,13 @@ impl OmpDaemonState {
         if self.release_session_elsewhere(sid, &client).await.is_err() {
             return Ok(());
         }
+        // Pair with close_idle_session: either close invalidated our ticket
+        // first, or it will wait for this resume and release the loaded handle.
+        let lock = client.session_setup_lock(sid);
+        let _guard = lock.lock().await;
+        if ticket.cancelled() || client.has_active_turn(sid) || self.is_editing(sid) {
+            return Ok(());
+        }
         // If the file changed externally while cached, skip silently here; the
         // real send will recycle the idle daemon safely without `session/close`.
         if client.is_session_externally_modified(sid) {
@@ -616,7 +659,7 @@ impl OmpDaemonState {
         }
         // A session whose recorded model was deleted simply stays unloaded
         // until a real send (no fallback model, so no transcript append).
-        client.ensure_session_resumed(sid, workspace, None).await?;
+        client.resume_locked(sid, workspace, None).await?;
         Ok(())
     }
 }
@@ -1061,7 +1104,15 @@ impl OmpDaemonClient {
     ) -> Result<LoadedSessionMeta, String> {
         let lock = self.session_setup_lock(session_id);
         let _guard = lock.lock().await;
+        self.resume_locked(session_id, workspace, fallback_model).await
+    }
 
+    async fn resume_locked(
+        &self,
+        session_id: &str,
+        workspace: &Path,
+        fallback_model: Option<&str>,
+    ) -> Result<LoadedSessionMeta, String> {
         let cached = lock_unpoisoned(&self.loaded_sessions).get(session_id).cloned();
         if let Some(meta) = cached {
             let same_workspace = meta.workspace == workspace;
@@ -3225,6 +3276,51 @@ rl.on("close", () => {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
+    async fn workspace_extensions_isolated_resume_cancels_only_its_old_prewarm() {
+        let root = std::env::temp_dir().join(format!("ccgui-omp-mount-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let _env = AgentEnvGuard::set(&root.join("agent"));
+        let file = root.join("session.jsonl");
+        std::fs::write(&file, initial_transcript("a")).unwrap();
+        let spec = fixture_spec(write_fake_acp_bin(&root), &file, &root.join("rpc.log"));
+        let daemon = OmpDaemonState::default();
+        let ticket = |sid| daemon.prewarm_ticket(Some(sid));
+        let sibling = ticket("b");
+        let pending = ticket("a");
+        // Hold startup so the isolated send can close A before a daemon exists.
+        let startup = daemon.ensure.lock().await;
+        let delayed = daemon.prewarm(&spec, &workspace, ticket("a"));
+        tokio::pin!(delayed);
+        tokio::select! {
+            biased;
+            _ = &mut delayed => panic!("prewarm bypassed the startup lock"),
+            _ = std::future::ready(()) => {}
+        }
+        daemon.close_session("a").await;
+        drop(startup);
+        timeout(Duration::from_secs(10), async {
+            delayed.await.unwrap();
+            daemon.prewarm(&spec, &workspace, sibling).await.unwrap();
+            daemon.prewarm(&spec, &workspace, pending).await.unwrap();
+            let client = daemon.live_clients().pop().unwrap();
+            assert!(!client.has_loaded_session("a"));
+            assert!(client.has_loaded_session("b"));
+
+            // Turning the mount off permits a fresh prewarm. Turning it on
+            // again releases that already loaded session before --resume.
+            daemon.prewarm(&spec, &workspace, ticket("a")).await.unwrap();
+            assert!(client.has_loaded_session("a"));
+            daemon.close_session("a").await;
+            assert!(!client.has_loaded_session("a"));
+            assert!(client.has_loaded_session("b"));
+        }).await.expect("prewarm handoff timed out");
+        daemon.kill_spawned();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn editing_loaded_session_releases_before_read_and_never_orphans_leaf() {
         let root = std::env::temp_dir().join(format!("ccgui-omp-edit-{}", uuid::Uuid::new_v4()));
         let agent = root.join("agent");
@@ -3244,7 +3340,7 @@ rl.on("close", () => {
         let daemon = OmpDaemonState::default();
 
         // 1. Prewarm loads the session into the daemon (in-memory leaf = e3).
-        daemon.prewarm(&spec, &workspace, Some(sid)).await.unwrap();
+        daemon.prewarm(&spec, &workspace, daemon.prewarm_ticket(Some(sid))).await.unwrap();
         assert!(daemon.live_clients().iter().any(|c| c.has_loaded_session(sid)));
 
         // 2. Opening the editor releases the session BEFORE reading:
@@ -3253,7 +3349,7 @@ rl.on("close", () => {
         assert!(!daemon.live_clients().iter().any(|c| c.has_loaded_session(sid)));
 
         // 3. Background prewarm while the editor is open must not reload it.
-        daemon.prewarm(&spec, &workspace, Some(sid)).await.unwrap();
+        daemon.prewarm(&spec, &workspace, daemon.prewarm_ticket(Some(sid))).await.unwrap();
         assert!(!daemon.live_clients().iter().any(|c| c.has_loaded_session(sid)));
 
         // 4. User trims the tail (drops e2, e3, and the session_exit record)
@@ -3269,7 +3365,7 @@ rl.on("close", () => {
 
         // 5. Next resume reloads from disk (leaf = e1), and a subsequent close
         //    chains onto e1 — zero orphan parentIds anywhere in the file.
-        daemon.prewarm(&spec, &workspace, Some(sid)).await.unwrap();
+        daemon.prewarm(&spec, &workspace, daemon.prewarm_ticket(Some(sid))).await.unwrap();
         daemon.close_session(sid).await;
         assert!(
             orphan_parent_ids(&session_file).is_empty(),
@@ -3311,7 +3407,7 @@ rl.on("close", () => {
         let daemon = OmpDaemonState::default();
 
         // Daemon caches session with in-memory leaf = e3.
-        daemon.prewarm(&spec, &workspace, Some(sid)).await.unwrap();
+        daemon.prewarm(&spec, &workspace, daemon.prewarm_ticket(Some(sid))).await.unwrap();
         assert!(daemon.live_clients().iter().any(|c| c.has_loaded_session(sid)));
 
         // External editor/CLI trims the tail (e2, e3 removed) behind the daemon's back.
@@ -3366,7 +3462,7 @@ rl.on("close", () => {
         let bin = write_fake_acp_bin(&root);
         let spec = fixture_spec(bin, &session_file, &log_file);
         let daemon = OmpDaemonState::default();
-        daemon.prewarm(&spec, &workspace, Some(sid)).await.unwrap();
+        daemon.prewarm(&spec, &workspace, daemon.prewarm_ticket(Some(sid))).await.unwrap();
         let client = daemon.live_clients().pop().unwrap();
 
         // The turn was stopped and OMP has answered the cancel.
@@ -3507,7 +3603,7 @@ rl.on("close", () => {
         let bin = write_fake_acp_bin(&root);
         let spec = fixture_spec(bin, &session_file, &log_file);
         let daemon = Arc::new(OmpDaemonState::default());
-        daemon.prewarm(&spec, &workspace, Some(sid)).await.unwrap();
+        daemon.prewarm(&spec, &workspace, daemon.prewarm_ticket(Some(sid))).await.unwrap();
         let client = daemon.live_clients().pop().unwrap();
 
         // Another session is still ending a Stop, so the daemon can't be

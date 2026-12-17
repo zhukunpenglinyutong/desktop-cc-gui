@@ -3,6 +3,22 @@
 <head><meta charset="utf-8"><title>工作区扩展开关回归</title></head>
 <body style="margin:0">
 <div id="fixture"></div>
+<script>
+// Select the desktop transport before the real card imports platform.ts.
+if (!new URLSearchParams(location.search).has("web")) {
+  window.__TAURI_INTERNALS__ = {
+    transformCallback() { return 1; },
+    unregisterCallback() {},
+    convertFileSrc: (path) => path,
+    metadata: { currentWebview: { label: "main" }, currentWindow: { label: "main" } },
+    async invoke(command) {
+      if (command === "plugin:event|listen") return 1;
+      if (command === "plugin:event|unlisten") return;
+      throw new Error(`Unexpected native IPC in workspace fixture: ${command}`);
+    },
+  };
+}
+</script>
 <script type="module" src="/tests/browser/cli-workspace-extensions.tsx"></script>
 </body>
 </html>

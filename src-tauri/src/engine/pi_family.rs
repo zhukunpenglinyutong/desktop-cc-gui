@@ -400,6 +400,10 @@ pub fn omp() -> PiFamilyEngine {
     }
 }
 
+pub(crate) fn omp_workspace_extension_dir(workspace: &std::path::Path) -> std::path::PathBuf {
+    workspace.join(".pi").join("extensions")
+}
+
 /// Apply the opt-in once for both RPC and ACP launches. Tool constraints
 /// always win; turning the switch off leaves native discovery/trust alone.
 fn apply_workspace_extensions(engine: &str, req: &SendRequest, cmd: &mut tokio::process::Command) {
@@ -409,10 +413,9 @@ fn apply_workspace_extensions(engine: &str, req: &SendRequest, cmd: &mut tokio::
     if engine == "pi" {
         cmd.arg("--approve");
     } else if engine == "omp" {
-        let dir = req.workspace.join(".pi").join("extensions");
-        if dir.is_dir() {
-            cmd.arg("--extension").arg(dir);
-        }
+        // prepare_launch already checked the directory. A second stat could
+        // disagree with the choice between this command and the shared daemon.
+        cmd.arg("--extension").arg(omp_workspace_extension_dir(&req.workspace));
     }
 }
 
@@ -1527,47 +1530,122 @@ mod tests {
     }
 
     #[test]
-    fn workspace_extensions_omp_rpc_and_acp_mount_only_existing_directory() {
+    fn workspace_extensions_omp_route_and_command_follow_each_launch() {
+        use crate::engine::omp_daemon::should_use_daemon;
+
         let home = ScratchHome::new();
-        let workspace = home.dir.join("中文 workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let extension_dir = workspace.join(".pi").join("extensions");
-        // Missing .pi, a file named extensions, then a real extension directory.
-        for kind in ["missing", "file", "directory"] {
-            if kind == "file" {
-                std::fs::create_dir_all(extension_dir.parent().unwrap()).unwrap();
-                std::fs::write(&extension_dir, "not a directory").unwrap();
-            } else if kind == "directory" {
-                std::fs::remove_file(&extension_dir).unwrap();
-                std::fs::create_dir_all(&extension_dir).unwrap();
-            }
-            for permission in [None, Some("plan")] {
-                for enabled in [false, true] {
-                    let mut req = plan_req(permission);
-                    req.workspace = workspace.clone();
-                    req.workspace_extensions = enabled;
-                    let built = omp().build_command(&req, "fake-omp").unwrap();
-                    let args = argv_of(&built);
-                    let mounts: Vec<_> = built.command.as_std().get_args().collect::<Vec<_>>()
-                        .windows(2)
-                        .filter(|pair| pair[0] == "--extension")
-                        .map(|pair| pair[1].to_os_string())
-                        .collect();
-                    let mounted = enabled && kind == "directory";
-                    assert_eq!(mounts.iter().filter(|path| path.as_os_str() == extension_dir.as_os_str()).count(), usize::from(mounted));
-                    let rpc = permission.is_none();
-                    assert_eq!(mounts.len(), usize::from(rpc) + usize::from(mounted));
-                    assert_eq!(mounts.iter().any(|path| std::path::Path::new(path).ends_with("ccgui-ask-bridge.ts")), rpc);
-                    assert!(args.windows(2).any(|pair| pair == ["--mode", if rpc { "rpc-ui" } else { "acp" }]));
-                    assert_eq!(built.keep_stdin_open, rpc);
-                    assert_eq!(built.stdin_payload.is_some(), rpc);
-                    for forbidden in ["--approve", "--no-approve", "--auto-approve", "--plan-yolo", "--plan-yolo-into", "--no-extensions"] {
-                        assert!(!args.iter().any(|arg| arg == forbidden), "{args:?}");
-                    }
+        let a = home.dir.join("中文 workspace A");
+        let b = home.dir.join("workspace B");
+        for workspace in [&a, &b] {
+            std::fs::create_dir_all(workspace.join(".pi").join("extensions")).unwrap();
+        }
+        // The launch gate snapshots existence and authorization before building
+        // the command. An ordinary send must run that very command when mounted.
+        for permission in [None, Some("auto"), Some("bypass"), Some("plan")] {
+            let plan = permission == Some("plan");
+            for (workspace, mounted, session) in [
+                (&a, false, None),
+                (&a, true, None),
+                (&b, true, None),
+                (&a, true, Some("session-a")),
+                (&a, false, Some("session-a")),
+            ] {
+                let mut req = plan_req(permission);
+                req.workspace = workspace.clone();
+                req.workspace_extensions = mounted;
+                req.session_id = session.map(str::to_string);
+                assert_eq!(should_use_daemon("omp", &req, false), !plan && !mounted);
+                let built = omp().build_command(&req, "fake-omp");
+                if plan && session.is_some() {
+                    assert!(built.is_err());
+                    continue;
                 }
+                let built = built.unwrap();
+                let args = argv_of(&built);
+                let mounts: Vec<_> = args.windows(2)
+                    .filter(|pair| pair[0] == "--extension")
+                    .map(|pair| std::path::Path::new(&pair[1]))
+                    .collect();
+                assert_eq!(mounts.len(), usize::from(!plan) + usize::from(mounted));
+                assert_eq!(mounts.iter().any(|p| p.ends_with("ccgui-ask-bridge.ts")), !plan);
+                let dir = workspace.join(".pi").join("extensions");
+                assert_eq!(mounts.contains(&dir.as_path()), mounted);
+                assert!(args.windows(2).any(|p| p == ["--mode", if plan { "acp" } else { "rpc-ui" }]));
+                assert_eq!(args.windows(2).find(|p| p[0] == "--resume").map(|p| p[1].as_str()), session);
+                assert_eq!(args.iter().any(|arg| arg == "--auto-approve"), permission == Some("bypass"));
+                assert_eq!(built.keep_stdin_open, !plan);
+                assert_eq!(built.stdin_payload.is_some(), !plan);
+                for forbidden in ["--approve", "--no-approve", "--plan-yolo", "--plan-yolo-into", "--no-extensions"] {
+                    assert!(!args.iter().any(|arg| arg == forbidden), "{args:?}");
+                }
+                assert!(!workspace.join(".omp").exists(), "native .omp discovery is untouched");
             }
         }
-        assert!(!workspace.join(".omp").exists(), "native .omp discovery is untouched");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local OMP executable (CCGUI_SMOKE_OMP_BIN or omp on PATH)"]
+    #[allow(clippy::await_holding_lock)]
+    async fn workspace_extensions_native_omp_runs_only_its_own_marker() {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+
+        let home = ScratchHome::new();
+        assert!(crate::paths::app_home().starts_with(&home.dir));
+        let bin = std::env::var("CCGUI_SMOKE_OMP_BIN").unwrap_or_else(|_| "omp".into());
+        let marker = home.dir.join("loaded.txt");
+        let agent = home.dir.join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        for (name, permission) in [("A", "auto"), ("B", "bypass")] {
+            let mut req = plan_req(Some(permission));
+            req.workspace = home.dir.join(format!("workspace {name}"));
+            let dir = req.workspace.join(".pi").join("extensions");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("marker.ts"),
+                format!(
+                    r#"import {{ appendFileSync }} from "node:fs";
+export default function () {{ appendFileSync(process.env.CCGUI_MARKER, "{name}"); }}"#
+                ),
+            ).unwrap();
+            req.workspace_extensions = true;
+            assert!(!crate::engine::omp_daemon::should_use_daemon("omp", &req, false));
+            let mut cmd = omp().build_command(&req, &bin).unwrap().command;
+            cmd.env_clear()
+                .env("HOME", &home.dir)
+                .env("USERPROFILE", &home.dir)
+                .env("APPDATA", &home.dir)
+                .env("LOCALAPPDATA", &home.dir)
+                .env("TEMP", &home.dir)
+                .env("TMP", &home.dir)
+                .env("TMPDIR", &home.dir)
+                .env("PI_CODING_AGENT_DIR", &agent)
+                .env("OMP_CODING_AGENT_DIR", &agent)
+                .env("PI_OFFLINE", "1")
+                .env("OMP_OFFLINE", "1")
+                .env("CCGUI_MARKER", &marker)
+                .current_dir(&req.workspace)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            for key in ["PATH", "SystemRoot", "PATHEXT"] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            #[cfg(windows)]
+            crate::engine::hide_console(&mut cmd);
+            // Only query local state. Never send the queued prompt to a model.
+            let mut child = cmd.spawn().unwrap();
+            let output = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                child.stdin.take().unwrap().write_all(b"{\"type\":\"get_state\"}\n").await.unwrap();
+                child.wait_with_output().await.unwrap()
+            }).await.expect("OMP rpc-ui did not exit on EOF");
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), name);
+            std::fs::remove_file(&marker).unwrap();
+        }
     }
 
     #[test]

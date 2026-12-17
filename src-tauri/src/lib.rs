@@ -52,6 +52,7 @@ pub mod usage_limits;
 pub mod usage_stats;
 pub mod web;
 pub mod window_state;
+mod workspace_extensions;
 
 use std::sync::Arc;
 use tauri::Emitter;
@@ -430,6 +431,10 @@ pub fn run() {
             settings::get_app_settings,
             settings::update_app_settings,
             settings::set_workspace_default_engine,
+            workspace_extensions::get_pi_workspace_trust,
+            workspace_extensions::set_pi_workspace_trust,
+            workspace_extensions::get_omp_workspace_extensions,
+            workspace_extensions::set_omp_workspace_extensions,
             settings::set_window_theme,
             // uploaded font files (设置 → 外观 字体行)
             fonts::read_font_file,

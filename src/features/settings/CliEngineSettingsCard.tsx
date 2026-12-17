@@ -30,11 +30,12 @@ import { SettingsCard, useSettingsAnchorFlash } from "@/components/application/s
 import { ModalShell } from "@/components/dialogs";
 import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 import { ipc, type AppSettings } from "@/lib/ipc";
-import { pickDirectory, pickFile } from "@/lib/platform";
+import { isWeb, pickDirectory, pickFile } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { Badge, ChannelAvatar, ROW } from "./CliChannelRow";
 import { notifyCliConfigChanged, PSEUDO_LOCAL, type EngineId } from "./providers";
 import type { CliConfigState } from "./useCliConfig";
+import { useWorkspaceExtensionSetting } from "./useWorkspaceExtensionSetting";
 
 /** AppSettings bin-override field per engine (dsh's picker stays in
  *  DshConnectionCard, next to the host settings it interacts with). */
@@ -565,28 +566,15 @@ function CustomModelsDialog({
     </ModalShell>
   );
 }
-// ── 工作区 .pi 扩展（pi / omp）────────────────────────────────────────────────
 
-const WORKSPACE_EXT_FIELDS = {
-  omp: "ompWorkspaceExtensions",
-} as const;
-type WorkspaceExtEngine = keyof typeof WORKSPACE_EXT_FIELDS;
+// ── OMP 工作区 .pi 扩展 ─────────────────────────────────────────────────────
 
-function WorkspaceExtensionsRow({ engine, disabled }: { engine: WorkspaceExtEngine; disabled: boolean }) {
+function OmpWorkspaceExtensionsRow({ disabled }: { disabled: boolean }) {
   const { t } = useTranslation();
-  const { settings, loadError, save } = useEngineAppSettings();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const field = WORKSPACE_EXT_FIELDS[engine];
-  const checked = Boolean(settings?.[field]);
-
-  const toggle = async (next: boolean) => {
-    setBusy(true);
-    setError("");
-    const err = await save({ [field]: next });
-    setBusy(false);
-    if (err) setError(err);
-  };
+  const { value, saving, failed, save } = useWorkspaceExtensionSetting("omp");
+  const error = value === null
+    ? t("settings.cliWorkspaceExtensionsUnknown")
+    : failed ? t("settings.cliWorkspaceExtensionsSaveFailed") : null;
 
   return (
     <RowShell
@@ -594,27 +582,24 @@ function WorkspaceExtensionsRow({ engine, disabled }: { engine: WorkspaceExtEngi
       title={
         <>
           <span className="truncate">{t("settings.cliWorkspaceExtensions")}</span>
-          <InfoTip label={t(`settings.cliWorkspaceExtensionsTip.${engine}`)} />
+          <InfoTip label={t("settings.cliWorkspaceExtensionsTip.omp")} />
         </>
       }
-      desc={t(`settings.cliWorkspaceExtensionsDesc.${engine}`)}
+      desc={t("settings.cliWorkspaceExtensionsDesc.omp")}
     >
       <div className="flex shrink-0 items-center gap-2">
-        {(error || loadError) && (
-          <span
-            role="alert"
-            className="max-w-48 truncate text-caption-1-regular text-text-error-primary"
-            title={error || loadError}
-          >
-            {t("common.error")}: {error || loadError}
+        {value === undefined && <span className="text-caption-1-regular">{t("common.loading")}</span>}
+        {error && (
+          <span role="alert" className="max-w-48 text-caption-1-regular text-text-error-primary">
+            {error}
           </span>
         )}
         <Switch
           size="sm"
           aria-label={t("settings.cliWorkspaceExtensions")}
-          isSelected={checked}
-          isDisabled={disabled || busy || settings === null}
-          onChange={(next) => void toggle(next)}
+          isSelected={value === true}
+          isDisabled={disabled || saving || value == null}
+          onChange={(next) => void save(next)}
         />
       </div>
     </RowShell>
@@ -639,8 +624,8 @@ export function CliEngineSettingsCard({
       {engine !== "dsh" && engine !== "codex" && <BinPathRow engine={engine as BinEngine} />}
       {engine === "codex" && <CodexHomeRow />}
       <CustomModelsRow engine={engine} />
-      {engine === "omp" && (
-        <WorkspaceExtensionsRow key={engine} engine={engine} disabled={!cli.enabled || cli.busy} />
+      {engine === "omp" && !isWeb && (
+        <OmpWorkspaceExtensionsRow disabled={!cli.enabled || cli.busy} />
       )}
     </SettingsCard>
   );

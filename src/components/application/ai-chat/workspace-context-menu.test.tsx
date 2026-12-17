@@ -4,8 +4,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { workspaceMenuRegistry, type Disposer } from "@ccgui/plugin-sdk";
 import i18n from "@/lib/i18n";
 import { useChatStore } from "@/features/chat/store";
-import { ipc, type AppSettings } from "@/lib/ipc";
+import { ipc } from "@/lib/ipc";
+import type * as Platform from "@/lib/platform";
 import { WorkspaceContextMenu } from "./workspace-context-menu";
+
+const platform = vi.hoisted(() => ({ isWeb: true }));
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof Platform>()),
+  get isWeb() { return platform.isWeb; },
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -33,6 +40,7 @@ describe("workspace menu plugin isolation", () => {
     container.remove();
     for (const dispose of disposers) dispose();
     vi.restoreAllMocks();
+    platform.isWeb = true;
   });
 
   function menuItems(): HTMLButtonElement[] {
@@ -73,60 +81,145 @@ describe("workspace menu plugin isolation", () => {
     vi.unstubAllGlobals();
   });
 
-  it("authorizes Pi project trust only for the workspace whose menu action was selected", async () => {
-    const workspace = { id: menu.workspaceId, path: "/trusted/workspace", name: "workspace", lastOpenedAt: null, sortOrder: 0, groupId: null };
-    const otherWorkspace = { id: "other-workspace", path: "/other/workspace", name: "other", lastOpenedAt: null, sortOrder: 1, groupId: null };
-    useChatStore.setState({ workspaces: [workspace, otherWorkspace] });
-    let saved = { theme: "dark", piApprovedWorkspacePaths: [] as string[], customModels: {} } as AppSettings;
-    vi.spyOn(ipc, "getAppSettings").mockImplementation(async () => ({ ...saved }));
-    vi.spyOn(ipc, "updateAppSettings").mockImplementation(async (settings) => { saved = settings; });
-
-    await act(async () => {
-      root.render(<WorkspaceContextMenu menu={menu} onClose={() => {}} />);
-      await Promise.resolve();
+  describe("Pi workspace trust", () => {
+    const workspace = { id: menu.workspaceId, path: "/ws", name: "ws", lastOpenedAt: null, sortOrder: 0, groupId: null };
+    const worktree = { ...workspace, id: "child", path: "/tree", parentId: workspace.id, kind: "worktree" as const };
+    const item = (key: string) => menuItems().find((button) => button.textContent === i18n.t(key));
+    const grant = () => item("chat.piWorkspaceTrustEnable");
+    const revoke = () => item("chat.piWorkspaceTrustRevoke");
+    const dialogButton = (key: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+      .find((button) => button.textContent === i18n.t(key))!;
+    const confirm = () => act(async () => dialogButton("common.confirm").click());
+    const open = (workspaceId = workspace.id) => act(async () => {
+      root.render(<WorkspaceContextMenu menu={{ ...menu, workspaceId }} onClose={() => {}} />);
     });
-    const enable = () => menuItems().find((button) => button.textContent === i18n.t("chat.piWorkspaceTrustEnable"));
-    expect(enable()).toBeDefined();
-    expect(enable()?.title).toContain("MCP");
-    expect(enable()?.title).toContain(".agents/skills");
 
-    await act(async () => enable()!.click());
-    const dialog = document.querySelector('[role="dialog"]');
-    expect(dialog?.textContent).toContain("--approve");
-    expect(dialog?.textContent).toContain(".pi/mcp.json");
-    expect(dialog?.textContent).toContain(".agents/skills");
-    expect(dialog?.textContent).toContain("trust.json");
-    expect(saved.piApprovedWorkspacePaths).toEqual([]);
-    const confirm = [...dialog!.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === i18n.t("common.confirm"));
-    await act(async () => confirm!.click());
-    expect(saved.piApprovedWorkspacePaths).toEqual([workspace.path]);
-    expect(menuItems().some((button) => button.textContent === i18n.t("chat.piWorkspaceTrustRevoke"))).toBe(true);
-    const revoke = menuItems().find((button) => button.textContent === i18n.t("chat.piWorkspaceTrustRevoke"));
-    await act(async () => revoke!.click());
-    expect(saved.piApprovedWorkspacePaths).toEqual([]);
+    beforeEach(() => {
+      platform.isWeb = false;
+      useChatStore.setState({ workspaces: [workspace, worktree] });
+      vi.spyOn(ipc, "getPiWorkspaceTrust").mockResolvedValue(false);
+      vi.spyOn(ipc, "setPiWorkspaceTrust").mockImplementation(async (_id, _path, trusted) => trusted);
+    });
 
-    await act(async () => root.render(<WorkspaceContextMenu menu={{ ...menu, workspaceId: otherWorkspace.id }} onClose={() => {}} />));
-    expect(enable()).toBeDefined();
-    expect(saved.piApprovedWorkspacePaths).toEqual([]);
-  });
+    it("confirms the exact worktree and revokes it independently of its parent", async () => {
+      await open(worktree.id);
+      expect(ipc.getPiWorkspaceTrust).toHaveBeenCalledWith(worktree.id, worktree.path);
+      expect(grant()?.title).toContain("MCP");
+      await act(async () => grant()!.click());
+      const dialog = document.querySelector('[role="dialog"]');
+      for (const detail of [worktree.path, "--approve", ".pi/mcp.json", ".agents/skills", "trust.json", "false"]) {
+        expect(dialog?.textContent).toContain(detail);
+      }
+      expect(ipc.setPiWorkspaceTrust).not.toHaveBeenCalled();
+      await confirm();
+      expect(ipc.setPiWorkspaceTrust).toHaveBeenCalledWith(worktree.id, worktree.path, true);
+      expect(revoke()).toBeDefined();
+      await open();
+      expect(grant()).toBeDefined();
+      vi.mocked(ipc.getPiWorkspaceTrust).mockResolvedValueOnce(true);
+      await open(worktree.id);
+      await act(async () => revoke()!.click());
+      expect(ipc.setPiWorkspaceTrust).toHaveBeenLastCalledWith(worktree.id, worktree.path, false);
+      expect(grant()).toBeDefined();
+    });
 
-  it("keeps declined trust and failed saves unauthorized", async () => {
-    const workspace = { id: menu.workspaceId, path: "/untrusted/workspace", name: "untrusted", lastOpenedAt: null, sortOrder: 0, groupId: null };
-    useChatStore.setState({ workspaces: [workspace] });
-    const saved = { theme: "dark", piApprovedWorkspacePaths: [] as string[], customModels: {} } as AppSettings;
-    vi.spyOn(ipc, "getAppSettings").mockResolvedValue(saved);
-    const save = vi.spyOn(ipc, "updateAppSettings").mockRejectedValue(new Error("read-only settings"));
-    await act(async () => root.render(<WorkspaceContextMenu menu={menu} onClose={() => {}} />));
+    it("does not write on cancel or after the confirmed path changes", async () => {
+      await open();
+      await act(async () => grant()!.click());
+      await act(async () => dialogButton("common.cancel").click());
+      await act(async () => grant()!.click());
+      await act(async () => useChatStore.setState({ workspaces: [{ ...workspace, path: "/renamed" }] }));
+      expect(dialogButton("common.confirm").disabled).toBe(true);
+      expect(document.querySelector('[role="alert"]')?.textContent).toBe(i18n.t("chat.piWorkspaceTrustChanged"));
+      expect(ipc.setPiWorkspaceTrust).not.toHaveBeenCalled();
+    });
 
-    await act(async () => menuItems().find((button) => button.textContent === i18n.t("chat.piWorkspaceTrustEnable"))!.click());
-    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((button) => button.textContent === i18n.t("common.cancel"))!.click());
-    expect(save).not.toHaveBeenCalled();
-    expect(menuItems().some((button) => button.textContent === i18n.t("chat.piWorkspaceTrustEnable"))).toBe(true);
+    it.each(["rejected", "declined"])("keeps the confirmation open for a %s grant", async (result) => {
+      if (result === "rejected") vi.mocked(ipc.setPiWorkspaceTrust).mockRejectedValueOnce(new Error("read-only"));
+      else vi.mocked(ipc.setPiWorkspaceTrust).mockResolvedValueOnce(false);
+      await open();
+      await act(async () => grant()!.click());
+      await confirm();
+      expect(document.querySelector('[role="alert"]')?.textContent).toBe(i18n.t("chat.piWorkspaceTrustSaveFailed"));
+      expect(dialogButton("common.confirm").disabled).toBe(false);
+      await confirm();
+      expect(revoke()).toBeDefined();
+    });
 
-    await act(async () => menuItems().find((button) => button.textContent === i18n.t("chat.piWorkspaceTrustEnable"))!.click());
-    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((button) => button.textContent === i18n.t("common.confirm"))!.click());
-    expect(document.querySelector('[role="alert"]')?.textContent).toBe(i18n.t("chat.piWorkspaceTrustSaveFailed"));
-    expect(saved.piApprovedWorkspacePaths).toEqual([]);
+    it("shows the committed state if the grant or revoke reply is lost", async () => {
+      vi.mocked(ipc.setPiWorkspaceTrust).mockRejectedValue(new Error("reply lost"));
+      await open();
+      await act(async () => grant()!.click());
+      vi.mocked(ipc.getPiWorkspaceTrust).mockResolvedValueOnce(true);
+      await confirm();
+      expect(revoke()).toBeDefined();
+      await act(async () => revoke()!.click());
+      expect(grant()).toBeDefined();
+    });
+
+    it("shows a failed revocation when the backend still reports trust", async () => {
+      vi.mocked(ipc.getPiWorkspaceTrust).mockResolvedValue(true);
+      vi.mocked(ipc.setPiWorkspaceTrust).mockRejectedValueOnce(new Error("read-only"));
+      await open();
+      await act(async () => revoke()!.click());
+      expect(menuItems().some((button) => button.textContent?.includes(i18n.t("chat.piWorkspaceTrustSaveFailed")))).toBe(true);
+      expect(grant()).toBeUndefined();
+    });
+
+    it("blocks further changes if both the write and readback fail", async () => {
+      await open();
+      await act(async () => grant()!.click());
+      vi.mocked(ipc.setPiWorkspaceTrust).mockRejectedValueOnce(new Error("reply lost"));
+      vi.mocked(ipc.getPiWorkspaceTrust).mockRejectedValueOnce(new Error("unavailable"));
+      await confirm();
+      expect(document.querySelector('[role="alert"]')?.textContent).toBe(i18n.t("chat.piWorkspaceTrustUnknown"));
+      expect(dialogButton("common.confirm").disabled).toBe(true);
+    });
+
+    it("offers neither action after a failed initial read", async () => {
+      vi.mocked(ipc.getPiWorkspaceTrust).mockRejectedValueOnce(new Error("unavailable"));
+      await open();
+      expect(item("chat.piWorkspaceTrustUnknown")?.disabled).toBe(true);
+      expect(grant()).toBeUndefined();
+      expect(revoke()).toBeUndefined();
+    });
+
+    it("ignores late reads and writes from a previously selected workspace", async () => {
+      const read = Promise.withResolvers<boolean>();
+      vi.mocked(ipc.getPiWorkspaceTrust).mockReturnValueOnce(read.promise);
+      await open();
+      expect(item("chat.piWorkspaceTrustLoading")?.disabled).toBe(true);
+      await open(worktree.id);
+      await act(async () => read.resolve(true));
+      expect(grant()).toBeDefined();
+      const write = Promise.withResolvers<boolean>();
+      vi.mocked(ipc.setPiWorkspaceTrust).mockReturnValueOnce(write.promise);
+      await act(async () => grant()!.click());
+      await confirm();
+      expect(dialogButton("common.confirm").disabled).toBe(true);
+      await open();
+      expect(grant()).toBeDefined();
+      await act(async () => write.resolve(true));
+      expect(grant()).toBeDefined();
+    });
+
+    it.each([{ meta: { wsl: { distro: "Ubuntu" } } }, { path: "//wsl$/Ubuntu/ws" }, { path: "\\\\wsl.localhost\\Ubuntu\\ws" }])(
+      "explains why WSL trust is unavailable for %j", async (remote) => {
+        useChatStore.setState({ workspaces: [{ ...workspace, ...remote }] });
+        await open();
+        expect(item("chat.piWorkspaceTrustWsl")?.disabled).toBe(true);
+        expect(ipc.getPiWorkspaceTrust).not.toHaveBeenCalled();
+      },
+    );
+
+    it("hides both actions on Web without reading permissions", async () => {
+      platform.isWeb = true;
+      await open();
+      expect(grant()).toBeUndefined();
+      expect(revoke()).toBeUndefined();
+      expect(ipc.getPiWorkspaceTrust).not.toHaveBeenCalled();
+      expect(item("chat.workspaceDefaultEngine")).toBeDefined();
+    });
   });
 
   it("opens the default engine picker for the right-clicked workspace", () => {
@@ -139,9 +232,8 @@ describe("workspace menu plugin isolation", () => {
     const item = menuItems().find((button) => button.textContent === i18n.t("chat.workspaceDefaultEngine"));
     expect(item).toBeDefined();
     expect(menuItems()[0]?.textContent).toBe(i18n.t("files.copyPath"));
-    expect(menuItems()[1]?.textContent).toBe(i18n.t("chat.piWorkspaceTrustEnable"));
-    expect(menuItems()[2]).toBe(item);
-    expect(menuItems()[3]?.textContent).toBe(i18n.t("chat.archiveWorkspace"));
+    expect(menuItems()[1]).toBe(item);
+    expect(menuItems()[2]?.textContent).toBe(i18n.t("chat.archiveWorkspace"));
     act(() => item!.click());
     expect(document.querySelector('[role="dialog"] button[aria-haspopup="listbox"]')?.textContent).toContain(i18n.t("settings.engines.codex"));
   });
