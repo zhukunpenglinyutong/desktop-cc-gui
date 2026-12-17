@@ -33,14 +33,14 @@ export function FileTree() {
         event.preventDefault();
       }}
     >
-      <div ref={parentRef} className="min-h-0 flex-1 overflow-auto py-1">
-        <FileTreeBody
-          virtualizer={virtualizer}
-          visible={visible}
-          onContextMenu={ops.openContextMenu}
-        />
+      <FileTreeBody
+        virtualizer={virtualizer}
+        visible={visible}
+        parentRef={parentRef}
+        onContextMenu={ops.openContextMenu}
+      >
         <FileTreeOverlays ops={ops} />
-      </div>
+      </FileTreeBody>
     </div>
   );
 }

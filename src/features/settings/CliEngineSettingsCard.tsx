@@ -30,11 +30,12 @@ import { SettingsCard, useSettingsAnchorFlash } from "@/components/application/s
 import { ModalShell } from "@/components/dialogs";
 import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 import { ipc, type AppSettings } from "@/lib/ipc";
-import { pickDirectory, pickFile } from "@/lib/platform";
+import { isWeb, pickDirectory, pickFile } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { Badge, ChannelAvatar, ROW } from "./CliChannelRow";
 import { notifyCliConfigChanged, PSEUDO_LOCAL, type EngineId } from "./providers";
 import type { CliConfigState } from "./useCliConfig";
+import { useWorkspaceExtensionSetting } from "./useWorkspaceExtensionSetting";
 
 /** AppSettings bin-override field per engine (dsh's picker stays in
  *  DshConnectionCard, next to the host settings it interacts with). */
@@ -56,8 +57,9 @@ type BinEngine = keyof typeof BIN_FIELDS;
 
 function useEngineAppSettings() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [loadError, setLoadError] = useState("");
   useEffect(() => {
-    void ipc.getAppSettings().then(setSettings).catch(() => {});
+    void ipc.getAppSettings().then(setSettings).catch((e) => setLoadError(String(e)));
   }, []);
   /** Patch onto a fresh read; returns the error message or null. */
   const save = useCallback(async (patch: Partial<AppSettings>): Promise<string | null> => {
@@ -66,12 +68,13 @@ function useEngineAppSettings() {
       const next = { ...latest, ...patch };
       await ipc.updateAppSettings(next);
       setSettings(next);
+      setLoadError("");
       return null;
     } catch (e) {
       return String(e);
     }
   }, []);
-  return { settings, save };
+  return { settings, loadError, save };
 }
 
 function RowShell({
@@ -564,6 +567,45 @@ function CustomModelsDialog({
   );
 }
 
+// ── OMP 工作区 .pi 扩展 ─────────────────────────────────────────────────────
+
+function OmpWorkspaceExtensionsRow({ disabled }: { disabled: boolean }) {
+  const { t } = useTranslation();
+  const { value, saving, failed, save } = useWorkspaceExtensionSetting("omp");
+  const error = value === null
+    ? t("settings.cliWorkspaceExtensionsUnknown")
+    : failed ? t("settings.cliWorkspaceExtensionsSaveFailed") : null;
+
+  return (
+    <RowShell
+      anchor="cliWorkspaceExtensions"
+      title={
+        <>
+          <span className="truncate">{t("settings.cliWorkspaceExtensions")}</span>
+          <InfoTip label={t("settings.cliWorkspaceExtensionsTip.omp")} />
+        </>
+      }
+      desc={t("settings.cliWorkspaceExtensionsDesc.omp")}
+    >
+      <div className="flex shrink-0 items-center gap-2">
+        {value === undefined && <span className="text-caption-1-regular">{t("common.loading")}</span>}
+        {error && (
+          <span role="alert" className="max-w-48 text-caption-1-regular text-text-error-primary">
+            {error}
+          </span>
+        )}
+        <Switch
+          size="sm"
+          aria-label={t("settings.cliWorkspaceExtensions")}
+          isSelected={value === true}
+          isDisabled={disabled || saving || value == null}
+          onChange={(next) => void save(next)}
+        />
+      </div>
+    </RowShell>
+  );
+}
+
 // ── Card ────────────────────────────────────────────────────────────────────
 
 export function CliEngineSettingsCard({
@@ -582,6 +624,9 @@ export function CliEngineSettingsCard({
       {engine !== "dsh" && engine !== "codex" && <BinPathRow engine={engine as BinEngine} />}
       {engine === "codex" && <CodexHomeRow />}
       <CustomModelsRow engine={engine} />
+      {engine === "omp" && !isWeb && (
+        <OmpWorkspaceExtensionsRow disabled={!cli.enabled || cli.busy} />
+      )}
     </SettingsCard>
   );
 }

@@ -148,6 +148,7 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         };
         let outcome = connected_turn(
             &core,
