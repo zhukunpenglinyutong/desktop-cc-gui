@@ -17,6 +17,7 @@ pub(super) async fn codebuddy_catalog(bin: &str) -> EngineCatalog {
         models: fallback_catalog(default_model.as_deref()),
         authoritative: false,
         remote: false,
+        sources: Default::default(),
     }
 }
 

@@ -566,6 +566,8 @@ export interface SessionDeps {
   turnSettled: (key: string) => void;
 }
 
+let sessionRefreshSeq = 0;
+
 export function createSessionActions(
   deps: SessionDeps,
 ): Pick<
@@ -1048,12 +1050,23 @@ export function createSessionActions(
     },
 
     refreshSessions: async () => {
+      const refreshSeq = ++sessionRefreshSeq;
+      const selectionBefore = new Map(
+        Object.entries(get().bySession).map(([key, state]) => [
+          key,
+          {
+            activeModel: state.activeModel,
+            requestedModel: state.requestedModel,
+            activeProvider: state.activeProvider,
+          },
+        ]),
+      );
       const [sessions, external, archivedSessions] = await Promise.all([
         ipc.listSessions().catch(() => null),
         listExternalSessionMetas(),
         ipc.listArchivedSessions().catch(() => null),
       ]);
-      if (!sessions || !archivedSessions) return;
+      if (!sessions || !archivedSessions || refreshSeq !== sessionRefreshSeq) return;
       const archivedSessionKeys = archivedKeyMap(archivedSessions);
       const merged = withoutArchived(
         mergeExternalSessions(sessions, external, get().workspaces.map((w) => w.path)),
@@ -1093,21 +1106,44 @@ export function createSessionActions(
           const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
           const current = bySession[key];
           if (!current) continue;
+          const before = selectionBefore.get(key);
+          const locallyChanged = Boolean(
+            before &&
+              (current.activeModel !== before.activeModel ||
+                current.requestedModel !== before.requestedModel ||
+                current.activeProvider !== before.activeProvider),
+          );
+          let activeModel = current.activeModel;
+          let requestedModel = current.requestedModel;
+          let activeProvider = current.activeProvider;
+          if (!locallyChanged) {
+            // A saved selection is a model+channel pair. Apply both from the
+            // same metadata row so a stale or cross-client refresh can never
+            // pair B's channel with the previous model (or official's model
+            // with a relay endpoint).
+            const hasProvider = meta.provider !== undefined && meta.provider !== null;
+            const hasModel = meta.model !== undefined && meta.model !== null;
+            if (hasProvider || hasModel) {
+              const metaModel = meta.model ?? null;
+              if (!(current.streaming && current.activeModel)) {
+                activeModel = metaModel;
+              }
+              if (!(current.streaming && current.requestedModel)) {
+                requestedModel = metaModel;
+              }
+              if (hasProvider) activeProvider = meta.provider;
+            }
+          }
           bySession[key] = {
             ...current,
             // Saved selectors drive the next send, not the model already running.
-            activeModel: current.streaming && current.activeModel
-              ? current.activeModel
-              : meta.model ?? current.activeModel,
+            activeModel,
             // The launch record follows the saved selector too, but keeps
             // what the running turn sent: the engine's reported name must
             // never become the next request (#1554).
-            requestedModel:
-              current.streaming && current.requestedModel
-                ? current.requestedModel
-                : meta.model ?? current.requestedModel,
+            requestedModel,
             activeEffort: meta.effort ?? current.activeEffort,
-            activeProvider: meta.provider ?? current.activeProvider,
+            activeProvider,
           };
         }
         const survivingTabs = s.openTabs.filter(

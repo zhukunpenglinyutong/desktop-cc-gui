@@ -45,7 +45,13 @@ export function selectCurrentSession(
   const session = s.bySession[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)];
   return {
     engine: tab.engine,
-    model: resolveLaunchModel(tab, session, s.models[tab.engine]) || null,
+    model:
+      resolveLaunchModel(
+        tab,
+        session,
+        s.models[tab.engine],
+        s.providers[tab.engine],
+      ) || null,
     provider: resolveSessionProvider(tab, session, s.providers[tab.engine]) ?? null,
   };
 }

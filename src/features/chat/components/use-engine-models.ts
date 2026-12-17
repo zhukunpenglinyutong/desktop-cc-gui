@@ -4,7 +4,9 @@ import type { ModelOption } from "@/components/application/ai-chat/cli-menu";
 import type { ChannelOption } from "@/components/application/ai-chat/engine-model-panel";
 import { ipc, type CliConfig, type EngineCatalog, type EngineInfo } from "@/lib/ipc";
 import {
+  canonicalProviderId,
   CLI_CONFIG_CHANGED_EVENT,
+  disambiguateChannelNames,
   isPseudoProvider,
   providerEntries,
   providerFamilyModels,
@@ -56,15 +58,107 @@ function configuredModel(
   return raw ? providerModel(engineId as EngineId, raw).trim() : "";
 }
 
+/** Codex channel rows keep their stable channel id and full model slug on
+ *  either side of this separator (a control char model names cannot hold). */
+export const CHANNEL_MODEL_SEPARATOR = "\u001f";
+
+const modelSlug = (id: string): string => {
+  const at = id.indexOf(CHANNEL_MODEL_SEPARATOR);
+  return at >= 0 ? id.slice(at + 1) : id;
+};
+
 /** Catalog ids can be `provider/model` composites (DSH's session/modelCatalog
  *  flattens to them) while the channel's configured model is stored bare —
  *  the same model then listed twice: once raw, once catalogued. Resolve a
  *  bare id to its unique composite catalog entry so the two collapse into
- *  one row. */
-function resolveCompositeId(id: string, catalogIds: string[]): string {
-  if (!id || id.includes("/")) return id;
-  const matches = catalogIds.filter((cid) => cid.endsWith(`/${id}`));
-  return matches.length === 1 ? matches[0] : id;
+ *  one row. Codex channel rows additionally use their `sources` mapping so a
+ *  channel-configured bare slug lands in that channel's row, and a selection
+ *  saved as `<channel>/<slug>` keeps pointing at the same channel. */
+function resolveCompositeId(
+  id: string,
+  catalog: EngineCatalog["models"],
+  sources: Record<string, string> = {},
+): string {
+  if (!id) return id;
+  if (catalog.some((model) => model.id === id)) return id;
+  if (id.includes("/")) {
+    const slash = id.indexOf("/");
+    const channel = id.slice(0, slash);
+    const slug = id.slice(slash + 1);
+    const legacy = catalog.find(
+      (model) => sources[model.id] === channel && modelSlug(model.id) === slug,
+    );
+    if (legacy) return legacy.id;
+  }
+  const channelMatches = catalog.filter(
+    (model) => sources[model.id] !== undefined && modelSlug(model.id) === id,
+  );
+  if (channelMatches.length === 1) return channelMatches[0].id;
+  // DSH/other engines flatten to `provider/model` without a sources map.
+  const matches = catalog.filter((model) => model.id.endsWith(`/${id}`));
+  return matches.length === 1 ? matches[0].id : id;
+}
+
+/** The channel a catalogue row belongs to. Relay rows carry an explicit
+ *  source; native Codex rows are the official configuration. Unknown ids
+ *  (custom models) have no owner and may run on whichever channel is active. */
+function channelOfModel(
+  id: string,
+  catalog: EngineCatalog["models"],
+  sources: Record<string, string>,
+): string | undefined {
+  if (sources[id]) return sources[id];
+  const entry = catalog.find((model) => model.id === id);
+  return entry?.provider === "codex" ? PSEUDO_LOCAL : undefined;
+}
+
+/** A channel's configured model as a picker id. Unlike a saved selection this
+ *  is a raw model name, so a slash in it must not be read as an old
+ *  `<channel>/<slug>` pick (a relay called `openai` may legitimately serve
+ *  `openai/gpt-5`). */
+function resolveConfiguredId(
+  engineId: string,
+  cliConfig: CliConfig | null,
+  channel: string,
+  catalog: EngineCatalog["models"],
+  sources: Record<string, string>,
+): string {
+  const raw = configuredModel(engineId, cliConfig, channel).trim();
+  if (!raw) return "";
+  if (engineId === "codex") {
+    const effectiveChannel = (
+      channel ||
+      cliConfig?.[engineId as EngineId]?.current ||
+      ""
+    ).trim();
+    if (effectiveChannel && !isPseudoProvider(effectiveChannel)) {
+      // Prefer the configured channel's own row even when the CLI's official
+      // catalog has a model with the same bare name.
+      const owned = catalog.find(
+        (model) =>
+          channelOfModel(model.id, catalog, sources) === effectiveChannel &&
+          modelSlug(model.id) === raw,
+      );
+      if (owned) return owned.id;
+    }
+    if (catalog.some((model) => model.id === raw)) return raw;
+    return raw;
+  }
+  if (catalog.some((model) => model.id === raw)) return raw;
+  return resolveCompositeId(raw, catalog, sources);
+}
+
+/** Live channel names keyed by stable id. Duplicate names get a short id
+ *  suffix so two same-named channels stay distinguishable in the menu. */
+function channelLabelMap(
+  engineId: string,
+  cliConfig: CliConfig | null,
+): Map<string, string> {
+  const entries = providerEntries(
+    engineId as EngineId,
+    cliConfig?.[engineId as EngineId],
+  );
+  return disambiguateChannelNames(entries);
 }
 
 export function useEngineModels(
@@ -100,31 +194,56 @@ export function useEngineModels(
   // Engine-level custom models (设置 → CLI → 自定义模型): user-added ids
   // merged into the picker next to the CLI's catalog.
   const [customModels, setCustomModels] = useState<Record<string, string[]>>({});
+  // A slash-containing saved pick may either be an old `<channel>/<slug>`
+  // value or a hand-entered custom model with the same spelling. Pin only
+  // after the custom list is known, or the migration would rewrite the
+  // custom name to a channel row before we can tell them apart.
+  const [customModelsLoaded, setCustomModelsLoaded] = useState(false);
+  // Only trust the provider config after a successful, non-stale read:
+  // otherwise a delayed response from before a channel switch could validate
+  // the newly picked model against the old default channel.
+  const [cliConfigReady, setCliConfigReady] = useState(false);
+  const [catalogRefreshing, setCatalogRefreshing] = useState(false);
   // Engines whose catalog probe is still in flight: the picker shows whatever
   // it already knows (usually just the configured model) until it lands, so
   // the panel needs to say "still loading" instead of looking truncated.
   const [pendingByWs, setPendingByWs] = useState<Record<string, Record<string, true>>>({});
   // Probes already dispatched, keyed by workspace — see the probe effect.
   const probedByWs = useRef<Record<string, Set<string>>>({});
+  const cliConfigSeq = useRef(0);
+  const catalogRefreshSeq = useRef(0);
 
-  // Provider configs feed the model picker's per-engine model lists.
-  useEffect(() => {
-    ipc.getCliConfig().then(setCliConfig).catch(() => {});
-  }, []);
-  // The settings CLI page mutates provider config and custom models outside
-  // this tree; refetch so the picker tracks both immediately.
-  useEffect(() => {
-    const reload = () => {
-      ipc.getCliConfig().then(setCliConfig).catch(() => {});
+  // Provider configs + custom models feed the model picker's per-engine lists
+  // and the default-model validation. Keep both "loaded" flags false until the
+  // matching request succeeds; a failed/late read must not migrate a typed
+  // `openai/gpt-5` or validate a new selection against an old channel.
+  const reloadConfig = useCallback(async () => {
+    const seq = ++cliConfigSeq.current;
+    setCliConfigReady(false);
+    setCustomModelsLoaded(false);
+    const [config, settings] = await Promise.all([
+      ipc
+        .getCliConfig()
+        .then((value) => ({ value }))
+        .catch(() => null),
       ipc
         .getAppSettings()
-        .then((s) => setCustomModels(s.customModels ?? {}))
-        .catch(() => {});
-    };
-    reload();
-    window.addEventListener(CLI_CONFIG_CHANGED_EVENT, reload);
-    return () => window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, reload);
+        .then((value) => ({ value }))
+        .catch(() => null),
+    ]);
+    if (seq !== cliConfigSeq.current) return;
+    if (config) {
+      setCliConfig(config.value);
+      setCliConfigReady(true);
+    }
+    if (settings) {
+      setCustomModels(settings.value.customModels ?? {});
+      setCustomModelsLoaded(true);
+    }
   }, []);
+  useEffect(() => {
+    void reloadConfig();
+  }, [reloadConfig]);
   // Catalog for the active workspace. Until the workspace's context is known
   // the shared local catalog proves nothing about it (it may be a remote one),
   // so the picker starts empty there and fills as the workspace's probes land.
@@ -228,17 +347,47 @@ export function useEngineModels(
     const result: Record<string, ModelOption[]> = {};
     for (const engine of engines) {
       const catalog = catalogs[engine.id]?.models ?? [];
-      const catalogIds = catalog.map((m) => m.id);
-      const configured = resolveCompositeId(
-        configuredModel(engine.id, cliConfig, providers[engine.id]),
-        catalogIds,
+      const sources = catalogs[engine.id]?.sources ?? {};
+      const providerSection = cliConfig?.[engine.id as EngineId];
+      const sessionProvider = providers[engine.id]
+        ? canonicalProviderId(providerSection, providers[engine.id])
+        : "";
+      const sessionChannel =
+        engine.id === "codex" && sessionProvider
+          ? isPseudoProvider(sessionProvider)
+            ? PSEUDO_LOCAL
+            : sessionProvider
+          : undefined;
+      const configured = resolveConfiguredId(
+        engine.id,
+        cliConfig,
+        sessionChannel ?? "",
+        catalog,
+        sources,
       );
       const families = providerFamilyModels(
         engine.id,
         channelRaw(engine.id, cliConfig, providers[engine.id]),
       );
       const providerModels = configured ? [configured] : [];
-      const current = resolveCompositeId(models[engine.id]?.trim() ?? "", catalogIds);
+      const rawCurrent = models[engine.id]?.trim() ?? "";
+      const current = !rawCurrent
+        ? ""
+        : !cliConfigReady ||
+            !customModelsLoaded ||
+            (customModels[engine.id] ?? []).includes(rawCurrent)
+          ? rawCurrent
+          : resolveCompositeId(rawCurrent, catalog, sources);
+      const channelFor = (id: string): string | undefined => {
+        const owned = channelOfModel(id, catalog, sources);
+        if (owned) return owned;
+        if (engine.id !== "codex") return undefined;
+        // Native CLI rows stay with the official configuration even while a
+        // relay channel is current; configured/custom rows follow the
+        // session channel they would actually run on.
+        return sessionChannel;
+      };
+      const channelLabels = channelLabelMap(engine.id, cliConfig);
       // Remote workspace (WSL distro): local channel/custom models cannot
       // run there — the distro CLI's own list is the entire menu.
       if (catalogs[engine.id]?.remote) {
@@ -270,9 +419,14 @@ export function useEngineModels(
         // has to name it; without this the list kept showing the official
         // mapping after a channel switch.
         const mapped = families[m];
+        const channel = channelFor(m);
+        const relayLabel =
+          channel && channel !== PSEUDO_LOCAL
+            ? channelLabels.get(channel) ?? entry?.provider ?? channel
+            : undefined;
         return {
           id: m,
-          label: mapped ?? (entry?.name || m),
+          label: mapped ?? (entry?.name?.trim() || modelSlug(m)),
           description: mapped
             ? // The CLI menu's own row shape ("Custom Opus model"): family is
               // the alias id, capitalized the way the CLI displays it.
@@ -280,14 +434,29 @@ export function useEngineModels(
                 family: m.charAt(0).toUpperCase() + m.slice(1),
               })
             : entry?.description ?? undefined,
-          // Channel/override ids keep the "provider/model" shape, so the
-          // prefix stands in when the catalog doesn't name the provider.
-          provider: entry?.provider ?? (m.includes("/") ? m.slice(0, m.indexOf("/")) : undefined),
+          // Channel rows title their section with the live channel name;
+          // other engines keep the catalog/prefix fallback.
+          provider:
+            relayLabel ??
+            entry?.provider ??
+            (m.includes("/") ? m.slice(0, m.indexOf("/")) : undefined),
+          channel,
         };
       });
     }
     return result;
-  }, [engines, cliConfig, catalogs, wsKey, models, customModels, providers, t]);
+  }, [
+    engines,
+    cliConfig,
+    catalogs,
+    wsKey,
+    models,
+    customModels,
+    cliConfigReady,
+    customModelsLoaded,
+    providers,
+    t,
+  ]);
   // Selectable ids WITHOUT the current-override append: what the channel,
   // the backend catalog, and the custom model list can actually serve.
   const knownIdsByEngine = useMemo(() => {
@@ -295,8 +464,16 @@ export function useEngineModels(
     for (const engine of engines) {
       // Pin/invalidation follows the engine default, not the session channel —
       // opening a session on another channel must not rewrite defaultModels.
-      const configured = configuredModel(engine.id, cliConfig);
-      const ids = new Set((catalogs[engine.id]?.models ?? []).map((m) => m.id));
+      const catalog = catalogs[engine.id]?.models ?? [];
+      const sources = catalogs[engine.id]?.sources ?? {};
+      const configured = resolveConfiguredId(
+        engine.id,
+        cliConfig,
+        "",
+        catalog,
+        sources,
+      );
+      const ids = new Set(catalog.map((m) => m.id));
       // Remote workspace: only the distro CLI's list is selectable — no
       // local channel/custom ids. Custom ids stay selectable past the
       // authoritative-catalog reset on local workspaces only.
@@ -320,8 +497,13 @@ export function useEngineModels(
       const customs = providerEntries(
         engine.id as EngineId,
         cliConfig?.[engine.id as EngineId],
-      ).map((entry) => ({ id: entry.id, label: entry.name }));
-      result[engine.id] = customs.length > 0 ? [official, ...customs] : [];
+      );
+      const labels = disambiguateChannelNames(customs);
+      const entries = customs.map((entry) => ({
+        id: entry.id,
+        label: labels.get(entry.id) ?? entry.name,
+      }));
+      result[engine.id] = entries.length > 0 ? [official, ...entries] : [];
     }
     return result;
   }, [engines, cliConfig, t]);
@@ -333,6 +515,7 @@ export function useEngineModels(
   useEffect(() => {
     const updates: Record<string, string> = {};
     for (const engine of engines) {
+      if (catalogRefreshing) continue;
       // Remote catalogs (WSL 发行版) are display-only: `models` is a single
       // global record, so a pin from a distro catalog would (a) put a
       // distro-only id into every local tab's picker and (b) on returning
@@ -340,27 +523,111 @@ export function useEngineModels(
       // and persist that id over the user's saved default. 远端 catalog
       // 永不触发 pin;用户在远端的模型选择走引擎端 resume,不落地。
       if (catalogs[engine.id]?.remote === true) continue;
-      const stored = models[engine.id]?.trim();
-      const fallback =
-        configuredModel(engine.id, cliConfig) ||
-        catalogs[engine.id]?.models[0]?.id ||
-        customModels[engine.id]?.[0];
-      if (!fallback) continue;
-      if (!stored) {
-        updates[engine.id] = fallback;
+      // Without the config snapshot the default channel is unknown; treating
+      // "unknown" as 官方配置 here would clear a perfectly valid relay pick
+      // before getCliConfig resolves. Wait for the next effect run.
+      if (
+        engine.id === "codex" &&
+        (!cliConfig ||
+          !cliConfigReady ||
+          !customModelsLoaded ||
+          !catalogs[engine.id])
+      ) {
         continue;
       }
+      const stored = models[engine.id]?.trim();
       const catalog = catalogs[engine.id];
+      const catalogModels = catalog?.models ?? [];
+      const sources = catalog?.sources ?? {};
+      const sectionCurrent = cliConfig?.[engine.id as EngineId]?.current?.trim() ?? "";
+      const canonicalCurrent = canonicalProviderId(
+        cliConfig?.[engine.id as EngineId],
+        sectionCurrent,
+      );
+      const defaultChannel =
+        canonicalCurrent && !isPseudoProvider(canonicalCurrent)
+          ? canonicalCurrent
+          : PSEUDO_LOCAL;
+      // The pin follows the engine's default channel. A config edit that
+      // switches channels must not leave the previous channel's model saved:
+      // the next new-chat send would pair A's model with B's endpoint.
+      const fallback =
+        engine.id === "codex"
+          ? resolveConfiguredId(
+              engine.id,
+              cliConfig,
+              defaultChannel,
+              catalogModels,
+              sources,
+            ) ||
+            catalogModels.find(
+              (model) =>
+                channelOfModel(model.id, catalogModels, sources) === defaultChannel,
+            )?.id ||
+            ""
+          : resolveCompositeId(
+              configuredModel(engine.id, cliConfig) ||
+                catalogModels[0]?.id ||
+                customModels[engine.id]?.[0] ||
+                "",
+              catalogModels,
+              sources,
+            );
+      if (!stored) {
+        if (fallback) updates[engine.id] = fallback;
+        continue;
+      }
+      const isCustom = (customModels[engine.id] ?? []).includes(stored);
+      const resolvedStored =
+        engine.id === "codex" && !isCustom
+          ? resolveCompositeId(stored, catalogModels, sources)
+          : stored;
+      const owner =
+        engine.id === "codex" && !isCustom
+          ? channelOfModel(resolvedStored, catalogModels, sources) ??
+            (resolvedStored.includes(CHANNEL_MODEL_SEPARATOR)
+              ? resolvedStored.slice(
+                  0,
+                  resolvedStored.indexOf(CHANNEL_MODEL_SEPARATOR),
+                )
+              : PSEUDO_LOCAL)
+          : undefined;
+      if (owner && owner !== defaultChannel) {
+        // The saved pick belongs to a channel that is no longer the default.
+        // Replace it with one the default actually serves. If the official
+        // catalogue is unavailable and nothing native is known, clear it so
+        // the CLI keeps deciding the model itself.
+        if (fallback !== stored) updates[engine.id] = fallback;
+        continue;
+      }
+      if (resolvedStored !== stored) {
+        // Migrate a saved first-iteration `<channel>/<slug>` pick to the
+        // explicit channel-scoped id instead of resetting it.
+        updates[engine.id] = resolvedStored;
+        continue;
+      }
       if (
         catalog?.authoritative &&
-        catalog.models.length > 0 &&
+        catalogModels.length > 0 &&
         !knownIdsByEngine[engine.id]?.has(stored)
       ) {
-        updates[engine.id] = fallback;
+        if (fallback !== stored) updates[engine.id] = fallback;
       }
     }
     if (Object.keys(updates).length > 0) void pinModels(updates);
-  }, [engines, models, cliConfig, catalogs, wsKey, customModels, knownIdsByEngine, pinModels]);
+  }, [
+    engines,
+    models,
+    cliConfig,
+    catalogs,
+    wsKey,
+    customModels,
+    customModelsLoaded,
+    cliConfigReady,
+    catalogRefreshing,
+    knownIdsByEngine,
+    pinModels,
+  ]);
 
   // Manual refresh from the flyout: re-read provider configs and re-probe the
   // catalogs. The probe effect skips engines already probed, so settings edits
@@ -368,8 +635,7 @@ export function useEngineModels(
   // context plus every remote context already cached: all local workspaces
   // share one catalog, so refreshing any of them covers the rest, while each
   // remote (distro) workspace keeps its own and would otherwise stay stale.
-  const refresh = useCallback(async () => {
-    await ipc.getCliConfig().then(setCliConfig).catch(() => {});
+  const refreshCatalogs = useCallback(async () => {
     // Local context first — probed with the active workspace when that one is
     // local, so the spinner lands in the bucket the picker reads — then every
     // cached remote context, each of which owns its own catalog.
@@ -400,6 +666,33 @@ export function useEngineModels(
     }
     await Promise.all(probes);
   }, [engines, wsKey, context, applyCatalog, markPending, contextByWs]);
+
+  const refresh = useCallback(async () => {
+    const seq = ++catalogRefreshSeq.current;
+    setCatalogRefreshing(true);
+    try {
+      await reloadConfig();
+      await refreshCatalogs();
+    } finally {
+      if (seq === catalogRefreshSeq.current) setCatalogRefreshing(false);
+    }
+  }, [reloadConfig, refreshCatalogs]);
+
+  // Settings edits mutate provider config and custom models outside this
+  // tree. Re-read both and force fresh catalogs while pinning waits, so an
+  // old config/catalog pair cannot overwrite the just-saved selection.
+  useEffect(() => {
+    const onChanged = () => {
+      const seq = ++catalogRefreshSeq.current;
+      setCatalogRefreshing(true);
+      void reloadConfig();
+      void refreshCatalogs().finally(() => {
+        if (seq === catalogRefreshSeq.current) setCatalogRefreshing(false);
+      });
+    };
+    window.addEventListener(CLI_CONFIG_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, onChanged);
+  }, [reloadConfig, refreshCatalogs]);
 
   return {
     catalogs,

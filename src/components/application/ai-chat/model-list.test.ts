@@ -11,7 +11,8 @@ const model = (
   id: string,
   label: string,
   provider?: string,
-): ModelOption => ({ id, label, provider });
+  channel?: string,
+): ModelOption => ({ id, label, provider, channel });
 
 /** Two relays serving the same model id: the report was that these read as
  *  identical rows once the list was filtered (no section headers, no source). */
@@ -38,7 +39,33 @@ describe("groupModelsByProvider", () => {
 
   it("treats a provider-less catalog as keyless too", () => {
     const groups = groupModelsByProvider([model("gpt-5", "gpt-5")]);
-    expect(groups).toEqual([{ key: "", rows: [model("gpt-5", "gpt-5")] }]);
+    expect(groups).toEqual([
+      { key: "", title: "", rows: [model("gpt-5", "gpt-5")] },
+    ]);
+  });
+
+  it("groups by stable channel id, keeping same-named channels apart", () => {
+    const rows = [
+      model("official\u001fcommon", "common", "Same", "official"),
+      model("chan-a\u001fcommon", "common", "Same", "chan-a"),
+      model("chan-b\u001fcommon", "common", "Same", "chan-b"),
+    ];
+    const groups = groupModelsByProvider(rows);
+    expect(groups.map((g) => g.key)).toEqual(["official", "chan-a", "chan-b"]);
+    // The live channel label is the section title; keys stay stable.
+    expect(groups.map((g) => g.title)).toEqual(["Same", "Same", "Same"]);
+  });
+
+  it("keeps the official and relay rows of the same model in separate groups", () => {
+    const groups = groupModelsByProvider([
+      model("common", "common", "codex", "__local_settings_json__"),
+      model("chan-a\u001fcommon", "common", "Relay", "chan-a"),
+    ]);
+    expect(groups.map((g) => g.key)).toEqual([
+      "__local_settings_json__",
+      "chan-a",
+    ]);
+    expect(groups.flatMap((g) => g.rows)).toHaveLength(2);
   });
 });
 

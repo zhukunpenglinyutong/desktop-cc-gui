@@ -4,6 +4,39 @@ use super::{
 };
 use serde_json::Value;
 
+const MAX_MODEL_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Resolve a `model_catalog_json` path the same way for channel listing and
+/// launch preparation: expand a leading `~`, then anchor ordinary relative
+/// paths at the Codex home.
+pub(super) fn resolve_codex_catalog_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    let expanded = crate::open_app::expand_user_path(raw)
+        .map_err(|_| "Invalid Codex model catalog path".to_string())?;
+    Ok(if expanded.is_absolute() {
+        expanded
+    } else {
+        super::codex_home().join(expanded)
+    })
+}
+
+/// Read a user-supplied catalog only when it is a bounded regular file.
+pub(super) fn read_codex_catalog_text(path: &std::path::Path) -> Result<String, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| "Cannot read the Codex channel model catalog".to_string())?;
+    if !metadata.is_file() {
+        return Err("Codex model catalog must be a regular file".to_string());
+    }
+    if metadata.len() > MAX_MODEL_CATALOG_BYTES {
+        return Err("Codex model catalog is too large".to_string());
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|_| "Cannot read the Codex channel model catalog".to_string())?;
+    if bytes.len() as u64 > MAX_MODEL_CATALOG_BYTES {
+        return Err("Codex model catalog is too large".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "Codex model catalog is not UTF-8".to_string())
+}
+
 /// Codex child transport: `codex exec --json` (verified against codex CLI
 /// live). A local workspace sends through the app-server instead — only that
 /// protocol carries the model's question tool (`item/tool/requestUserInput`);
@@ -251,6 +284,341 @@ pub(super) fn apply_channel(
         }
     }
     Ok(())
+}
+
+/// Third-party OpenAI-compatible relays may not implement Codex's V2
+/// collaboration transport. When collaboration is already allowed, keep V1
+/// subagents for the whole child process: disable V2 and point the process at
+/// a staged catalog whose per-model `multi_agent_version` is V1. Model-level
+/// markers outrank the feature flag, so without the catalog rewrite Codex's
+/// built-in `gpt-6-astra`-style rows still select V2.
+///
+/// This never turns collaboration on: an explicit `multi_agent = false` (in
+/// the native config or `codex_read_only::stage`'s process overrides) wins and
+/// the compatibility layer leaves the command untouched.
+///
+/// The user's catalog is only read. The rewritten copy lives under the app's
+/// staging directory and is removed with `BuiltCommand::cleanup_files`.
+pub(super) fn apply_custom_provider_collaboration_compat(
+    built: &mut BuiltCommand,
+    provider: &Value,
+    env: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    let bin = built
+        .command
+        .as_std()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    apply_custom_provider_collaboration_compat_with_bin(built, provider, env, &bin)
+}
+
+/// Production entry point: `bin` is the launchable CLI before Windows `.cmd`
+/// wrapper expansion, so the built-in-catalog probe can find `codex` itself.
+pub(super) fn apply_custom_provider_collaboration_compat_with_bin(
+    built: &mut BuiltCommand,
+    provider: &Value,
+    env: &std::collections::HashMap<String, String>,
+    bin: &str,
+) -> Result<(), String> {
+    let text = provider
+        .pointer("/settingsConfig/config")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    // Do not put parser diagnostics here: they can contain credentials from TOML.
+    let config: toml::Table =
+        toml::from_str(text).map_err(|_| "Invalid Codex channel config.toml".to_string())?;
+    let effective = effective_channel_config(&config, &built.command);
+    if official_openai_provider(&effective, env) {
+        return Ok(());
+    }
+    let native_config = native_codex_config();
+    let native_catalog = native_config.as_ref().and_then(catalog_source);
+    apply_collaboration_compat_in(
+        built,
+        &config,
+        native_config.as_ref(),
+        None,
+        native_catalog,
+        bin,
+        &crate::paths::app_home().join("codex-collaboration-staging"),
+    )
+}
+
+/// Testable core. `default_catalog` is the built-in `debug models` payload;
+/// production fills it lazily, while tests supply a fixture and never spawn.
+fn apply_collaboration_compat_in(
+    built: &mut BuiltCommand,
+    config: &toml::Table,
+    native_config: Option<&toml::Table>,
+    default_catalog: Option<&str>,
+    native_catalog: Option<std::path::PathBuf>,
+    bin: &str,
+    staging_root: &std::path::Path,
+) -> Result<(), String> {
+    if !collaboration_allowed(&built.command, native_config) {
+        // Respect the user's switch and the isolated read-only planning
+        // profile. With agents disabled there is no collaboration protocol
+        // to choose, so no catalog rewrite is needed either.
+        return Ok(());
+    }
+    built
+        .command
+        .arg("-c")
+        .arg("features.multi_agent_v2=false");
+
+    let source = catalog_source(config).or(native_catalog);
+    let catalog = if let Some(text) = source.and_then(|path| read_codex_catalog_text(&path).ok()) {
+        text
+    } else if let Some(catalog) = default_catalog {
+        catalog.to_string()
+    } else {
+        match default_codex_catalog(bin) {
+            Some(catalog) => catalog,
+            None => {
+                // Older CLIs have no V2 model markers, so the feature flags
+                // above still provide the best available compatibility.
+                return Ok(());
+            }
+        }
+    };
+
+    let catalog = catalog_to_v1(&catalog)?;
+    let staged = stage_catalog(staging_root, &catalog)?;
+    built.command.arg("-c").arg(format!(
+        "model_catalog_json={}",
+        toml_string(&staged.to_string_lossy())
+    ));
+    built.cleanup_files.push(staged);
+    Ok(())
+}
+
+fn collaboration_allowed(
+    command: &tokio::process::Command,
+    native_config: Option<&toml::Table>,
+) -> bool {
+    // Preserve the exact existing precedence: command-line overrides are
+    // applied after the native config, and the last override wins.
+    let mut value = native_config.and_then(feature_multi_agent);
+    let args: Vec<_> = command
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy())
+        .collect();
+    for pair in args.windows(2) {
+        if pair[0] != "-c" {
+            continue;
+        }
+        if let Ok(override_config) = toml::from_str::<toml::Table>(&pair[1]) {
+            if let Some(enabled) = feature_multi_agent(&override_config) {
+                value = Some(enabled);
+            }
+        }
+    }
+    value.unwrap_or(true)
+}
+
+fn feature_multi_agent(config: &toml::Table) -> Option<bool> {
+    config
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .and_then(|features| features.get("multi_agent"))
+        .and_then(toml::Value::as_bool)
+        .or_else(|| {
+            config
+                .get("multi_agent")
+                .and_then(toml::Value::as_bool)
+        })
+}
+
+fn native_codex_config() -> Option<toml::Table> {
+    let text = std::fs::read_to_string(super::codex_home().join("config.toml")).ok()?;
+    toml::from_str::<toml::Table>(&text).ok()
+}
+
+fn merge_toml_overrides(base: &mut toml::Table, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(overlay)) => {
+                merge_toml_overrides(base, overlay);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+fn effective_channel_config(
+    config: &toml::Table,
+    command: &tokio::process::Command,
+) -> toml::Table {
+    let mut effective = config.clone();
+    let args: Vec<_> = command
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy())
+        .collect();
+    for pair in args.windows(2) {
+        if pair[0] != "-c" {
+            continue;
+        }
+        if let Ok(overlay) = toml::from_str::<toml::Table>(&pair[1]) {
+            merge_toml_overrides(&mut effective, overlay);
+        }
+    }
+    effective
+}
+
+fn official_openai_provider(
+    config: &toml::Table,
+    env: &std::collections::HashMap<String, String>,
+) -> bool {
+    match selected_base_url(config, env).as_deref().and_then(url_host) {
+        Some(host) => {
+            host.eq_ignore_ascii_case("api.openai.com")
+                || host.eq_ignore_ascii_case("chatgpt.com")
+        }
+        // No explicit base URL means Codex uses OpenAI's official endpoint
+        // (including an API-key-only channel that apply_channel points at
+        // https://api.openai.com/v1). It is not a third-party relay.
+        None => true,
+    }
+}
+
+fn selected_base_url(
+    config: &toml::Table,
+    env: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let providers = config.get("model_providers").and_then(toml::Value::as_table);
+    let selected = config
+        .get("model_provider")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let from_provider = |id: &str| {
+        providers?
+            .get(id)?
+            .get("base_url")?
+            .as_str()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(url) = selected.and_then(from_provider) {
+        return Some(url);
+    }
+    if let Some(url) = env
+        .get("OPENAI_BASE_URL")
+        .map(|url| url.trim())
+        .filter(|url| !url.is_empty())
+    {
+        return Some(url.to_string());
+    }
+    // A single custom provider table with no explicit model_provider is still
+    // unambiguous; Codex resolves it the same way when it is the only entry.
+    if selected.is_none() {
+        if let Some((_, provider)) = providers.filter(|table| table.len() == 1)?.iter().next() {
+            return provider
+                .get("base_url")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_string);
+        }
+    }
+    None
+}
+
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split('/').next()?.rsplit('@').next()?;
+    let host = authority.split(':').next()?.trim();
+    (!host.is_empty()).then_some(host)
+}
+
+fn catalog_source(config: &toml::Table) -> Option<std::path::PathBuf> {
+    let raw = config
+        .get("model_catalog_json")?
+        .as_str()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    resolve_codex_catalog_path(raw).ok()
+}
+
+fn catalog_to_v1(text: &str) -> Result<String, String> {
+    let mut catalog: Value = serde_json::from_str(text)
+        .map_err(|_| "Invalid Codex model catalog JSON".to_string())?;
+    let models = catalog
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "Codex model catalog has no models array".to_string())?;
+    for model in models {
+        if let Some(model) = model.as_object_mut() {
+            model.insert("multi_agent_version".into(), Value::String("v1".into()));
+        }
+    }
+    serde_json::to_string(&catalog)
+        .map_err(|_| "Cannot serialize the Codex V1 model catalog".to_string())
+}
+
+fn stage_catalog(root: &std::path::Path, catalog: &str) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(root)
+        .map_err(|_| "Cannot create Codex collaboration staging root".to_string())?;
+    let path = root.join(format!("catalog-v1-{}.json", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&path, catalog)
+        .map_err(|_| "Cannot stage the Codex V1 model catalog".to_string())?;
+    Ok(path)
+}
+
+fn default_codex_catalog(bin: &str) -> Option<String> {
+    use std::sync::{LazyLock, Mutex};
+    static CACHE: LazyLock<Mutex<std::collections::HashMap<String, String>>> =
+        LazyLock::new(Default::default);
+    let native = super::codex_home().join("config.toml");
+    let stamp = std::fs::metadata(&native)
+        .ok()
+        .and_then(|meta| {
+            Some(format!(
+                "{}:{}",
+                meta.len(),
+                meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()
+            ))
+        })
+        .unwrap_or_default();
+    let key = format!("{bin}\0{}\0{stamp}", super::codex_home().display());
+    if let Ok(cache) = CACHE.lock() {
+        if let Some(catalog) = cache.get(&key) {
+            return Some(catalog.clone());
+        }
+    }
+    let bin = bin.to_string();
+    // Reuse the catalog probe's shared budget: child exit and stdout/stderr
+    // EOF must finish inside one deadline, and timeout tears down the whole
+    // process tree instead of waiting for a grandchild to close the pipe.
+    let catalog = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        runtime
+            .block_on(super::models::run_probe_with_budget(
+                &bin,
+                &["debug", "models"],
+                "debug models",
+                std::time::Duration::from_secs(8),
+            ))
+            .ok()
+    })
+    .join()
+    .ok()??;
+    serde_json::from_str::<Value>(&catalog).ok()?;
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.insert(key, catalog.clone());
+    }
+    Some(catalog)
 }
 
 impl Engine for CodexEngine {
@@ -665,7 +1033,7 @@ fn exec_help_supported(help: &str, resuming: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Engine, EngineEvent};
+    use crate::engine::{cleanup_staged_files, Engine, EngineEvent};
 
     fn argv(req: &SendRequest) -> Vec<String> {
         CodexEngine
@@ -716,10 +1084,26 @@ mod tests {
         let mut result = toml::Table::new();
         for pair in args.windows(2) {
             if pair[0] == "-c" {
-                result.extend(toml::from_str::<toml::Table>(&pair[1]).unwrap());
+                merge_overrides(
+                    &mut result,
+                    toml::from_str::<toml::Table>(&pair[1]).unwrap(),
+                );
             }
         }
         result
+    }
+
+    fn merge_overrides(target: &mut toml::Table, source: toml::Table) {
+        for (key, value) in source {
+            match (target.get_mut(&key), value) {
+                (Some(toml::Value::Table(existing)), toml::Value::Table(incoming)) => {
+                    merge_overrides(existing, incoming);
+                }
+                (_, value) => {
+                    target.insert(key, value);
+                }
+            }
+        }
     }
 
     #[test]
@@ -838,6 +1222,301 @@ mod tests {
         // turn \t into a tab and \U into an escape.
         assert_eq!(toml_string(r"C:\tmp\x"), r#""C:\\tmp\\x""#);
         assert_eq!(toml_string("a\"b"), r#""a\"b""#);
+    }
+
+    fn collaboration_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "ccgui-codex-collab-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn v2_catalog() -> &'static str {
+        r#"{"models":[{"slug":"gpt-6-astra","multi_agent_version":"v2"},{"slug":"relay-model"}]}"#
+    }
+
+    fn relay_config(catalog: Option<&std::path::Path>) -> toml::Table {
+        let catalog = catalog
+            .map(|path| {
+                format!(
+                    "model_catalog_json = {}\n",
+                    toml_string(&path.to_string_lossy())
+                )
+            })
+            .unwrap_or_default();
+        toml::from_str(&format!(
+            "model_provider = \"relay\"\n{catalog}[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n"
+        ))
+        .unwrap()
+    }
+
+    fn catalog_versions(path: &std::path::Path) -> Vec<String> {
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        value["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["multi_agent_version"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn explicit_catalog_is_copied_as_v1_and_cleaned_without_touching_the_source() {
+        let root = collaboration_root("explicit");
+        let source = root.join("catalog.json");
+        std::fs::write(&source, v2_catalog()).unwrap();
+        let staging = root.join("staging");
+        let config = relay_config(Some(&source));
+        let mut built = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
+
+        apply_collaboration_compat_in(
+            &mut built,
+            &config,
+            None,
+            None,
+            None,
+            "fake-bin",
+            &staging,
+        )
+        .unwrap();
+
+        let config = overrides(&built.command);
+        assert!(config["features"].get("multi_agent").is_none());
+        assert_eq!(
+            config["features"]["multi_agent_v2"].as_bool(),
+            Some(false)
+        );
+        let staged = std::path::PathBuf::from(
+            config["model_catalog_json"].as_str().unwrap(),
+        );
+        assert_ne!(staged, source);
+        assert_eq!(catalog_versions(&staged), ["v1", "v1"]);
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), v2_catalog());
+        assert_eq!(built.cleanup_files, vec![staged.clone()]);
+
+        cleanup_staged_files(&built.cleanup_files);
+        assert!(!staged.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn builtin_catalog_is_rewritten_when_the_channel_has_no_catalog_file() {
+        let root = collaboration_root("builtin");
+        let staging = root.join("staging");
+        let config = relay_config(None);
+        let mut built = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
+
+        apply_collaboration_compat_in(
+            &mut built,
+            &config,
+            None,
+            Some(v2_catalog()),
+            None,
+            "fake-bin",
+            &staging,
+        )
+        .unwrap();
+
+        let config = overrides(&built.command);
+        assert!(config["features"].get("multi_agent").is_none());
+        assert_eq!(
+            config["features"]["multi_agent_v2"].as_bool(),
+            Some(false)
+        );
+        let staged = std::path::PathBuf::from(
+            config["model_catalog_json"].as_str().unwrap(),
+        );
+        assert!(staged.starts_with(&staging));
+        assert_eq!(catalog_versions(&staged), ["v1", "v1"]);
+        cleanup_staged_files(&built.cleanup_files);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_channel_catalog_falls_back_to_the_builtin_catalog() {
+        let root = collaboration_root("missing-catalog");
+        let missing = root.join("gone.json");
+        let staging = root.join("staging");
+        let config = relay_config(Some(&missing));
+        let mut built = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
+
+        apply_collaboration_compat_in(
+            &mut built,
+            &config,
+            None,
+            Some(v2_catalog()),
+            None,
+            "fake-bin",
+            &staging,
+        )
+        .unwrap();
+
+        let config = overrides(&built.command);
+        let staged = std::path::PathBuf::from(
+            config["model_catalog_json"].as_str().unwrap(),
+        );
+        assert_eq!(catalog_versions(&staged), ["v1", "v1"]);
+        cleanup_staged_files(&built.cleanup_files);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn official_openai_url_skips_compat_but_a_relay_named_openai_does_not() {
+        let official: toml::Table = toml::from_str(
+            "model_provider = \"openai\"\n[model_providers.openai]\nbase_url = \"https://api.openai.com/v1\"\n",
+        )
+        .unwrap();
+        let relay: toml::Table = toml::from_str(
+            "model_provider = \"openai\"\n[model_providers.openai]\nbase_url = \"https://relay.example/v1\"\n",
+        )
+        .unwrap();
+        let env = Default::default();
+        assert!(official_openai_provider(&official, &env));
+        assert!(!official_openai_provider(&relay, &env));
+        let key_only: toml::Table = toml::Table::new();
+        let key_env = std::collections::HashMap::from([(
+            "OPENAI_API_KEY".to_string(),
+            "sk-test".to_string(),
+        )]);
+        assert!(official_openai_provider(&key_only, &key_env));
+
+        let key_provider = serde_json::json!({"settingsConfig":{"config":""}});
+        let mut built = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
+        apply_custom_provider_collaboration_compat(&mut built, &key_provider, &key_env)
+            .unwrap();
+        let config = overrides(&built.command);
+        assert!(config["features"].get("multi_agent_v2").is_none());
+        assert!(built.cleanup_files.is_empty());
+
+        let provider = serde_json::json!({"settingsConfig":{"config":
+            "model_provider = \"openai\"\n[model_providers.openai]\nbase_url = \"https://api.openai.com/v1\"\n"
+        }});
+        let mut built = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
+        apply_custom_provider_collaboration_compat(&mut built, &provider, &env).unwrap();
+        let config = overrides(&built.command);
+        assert!(config["features"].get("multi_agent").is_none());
+        assert!(config["features"].get("multi_agent_v2").is_none());
+        assert!(built.cleanup_files.is_empty());
+    }
+
+    #[test]
+    fn key_only_channel_with_an_unused_relay_table_resolves_to_openai() {
+        let provider = serde_json::json!({"settingsConfig": {"config":
+            "model = \"tiny\"\n[model_providers.unused]\nbase_url = \"https://unused.example/v1\"\n"
+        }});
+        let env = std::collections::HashMap::from([(
+            "OPENAI_API_KEY".to_string(),
+            "sk-test".to_string(),
+        )]);
+        let req = base_req();
+        let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
+        apply_channel(&mut built.command, &provider, &env, &req).unwrap();
+        apply_custom_provider_collaboration_compat(&mut built, &provider, &env).unwrap();
+
+        let config = overrides(&built.command);
+        assert_eq!(config["model_provider"].as_str(), Some("ccgui"));
+        assert_eq!(
+            config["model_providers"]["ccgui"]["base_url"].as_str(),
+            Some("https://api.openai.com/v1")
+        );
+        assert!(config["features"].get("multi_agent_v2").is_none());
+        assert!(built.cleanup_files.is_empty());
+    }
+
+    #[test]
+    fn catalog_paths_expand_home_and_require_bounded_regular_files() {
+        let home = crate::engine::codex_home();
+        assert_eq!(
+            resolve_codex_catalog_path("catalogs/models.json").unwrap(),
+            home.join("catalogs").join("models.json")
+        );
+        assert_eq!(
+            resolve_codex_catalog_path("~/catalogs/models.json").unwrap(),
+            crate::open_app::expand_user_path("~/catalogs/models.json").unwrap()
+        );
+
+        let root = collaboration_root("catalog-file");
+        let directory = root.join("not-a-file");
+        std::fs::create_dir_all(&directory).unwrap();
+        assert!(read_codex_catalog_text(&directory)
+            .unwrap_err()
+            .contains("regular file"));
+        let huge = root.join("huge.json");
+        std::fs::write(&huge, vec![b' '; (MAX_MODEL_CATALOG_BYTES + 1) as usize]).unwrap();
+        assert!(read_codex_catalog_text(&huge).unwrap_err().contains("too large"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_only_compat_keeps_multi_agent_disabled() {
+        let root = collaboration_root("read-only");
+        let source = root.join("catalog.json");
+        std::fs::write(&source, v2_catalog()).unwrap();
+        let staging = root.join("staging");
+        let config = relay_config(Some(&source));
+        let mut built = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
+        built
+            .command
+            .args([
+                "-c",
+                "features.multi_agent=false",
+                "-c",
+                "features.multi_agent_v2=false",
+            ]);
+        let before = built.command.as_std().get_args().count();
+
+        apply_collaboration_compat_in(
+            &mut built,
+            &config,
+            None,
+            None,
+            None,
+            "fake-bin",
+            &staging,
+        )
+        .unwrap();
+
+        let config = overrides(&built.command);
+        assert_eq!(config["features"]["multi_agent"].as_bool(), Some(false));
+        assert_eq!(
+            config["features"]["multi_agent_v2"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(built.command.as_std().get_args().count(), before);
+        assert!(built.cleanup_files.is_empty());
+        cleanup_staged_files(&built.cleanup_files);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_multi_agent_false_is_not_overridden_and_skips_the_catalog() {
+        let root = collaboration_root("disabled");
+        let source = root.join("catalog.json");
+        std::fs::write(&source, v2_catalog()).unwrap();
+        let staging = root.join("staging");
+        let config = relay_config(Some(&source));
+        let native: toml::Table =
+            toml::from_str("[features]\nmulti_agent = false\n").unwrap();
+        let mut built = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
+        let before = built.command.as_std().get_args().count();
+
+        apply_collaboration_compat_in(
+            &mut built,
+            &config,
+            Some(&native),
+            None,
+            None,
+            "fake-bin",
+            &staging,
+        )
+        .unwrap();
+
+        assert_eq!(built.command.as_std().get_args().count(), before);
+        assert!(built.cleanup_files.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

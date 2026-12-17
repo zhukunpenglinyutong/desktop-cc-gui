@@ -214,6 +214,27 @@ pub(crate) fn resolve_provider(
     engine: &str,
     provider_id: Option<&str>,
 ) -> Result<Option<Value>, String> {
+    Ok(resolve_provider_selection(engine, provider_id)?.config)
+}
+
+/// A channel resolved once for a launch: the canonical stored key (after the
+/// plugin short/full-id match) and its config snapshot. Both come from one
+/// read so the endpoint and the ownership check can never see two different
+/// default channels when the setting changes mid-launch.
+pub(crate) struct ProviderSelection {
+    /// Canonical provider key; `None` means the engine's official config.
+    pub id: Option<String>,
+    pub config: Option<Value>,
+    /// The selection resolves to the engine's stored default channel (or the
+    /// caller omitted a provider). Only then may the engine-level default
+    /// model be backfilled without crossing channels.
+    pub uses_default_channel: bool,
+}
+
+pub(crate) fn resolve_provider_selection(
+    engine: &str,
+    provider_id: Option<&str>,
+) -> Result<ProviderSelection, String> {
     let config = read_config()?;
     let section = config
         .section(engine)
@@ -225,11 +246,32 @@ pub(crate) fn resolve_provider(
         return Err(format!("engine {engine} is disabled"));
     }
     if is_official_provider(id) {
-        return Ok(None);
+        let current_is_official = section
+            .current
+            .as_deref()
+            .map(is_official_provider)
+            .unwrap_or(true);
+        return Ok(ProviderSelection {
+            id: None,
+            config: None,
+            uses_default_channel: explicit.is_none() || current_is_official,
+        });
     }
 
-    if let Some((_matched_key, provider)) = find_provider(section, id)? {
-        return Ok(Some(provider.clone()));
+    if let Some((matched_key, provider)) = find_provider(section, id)? {
+        let current_key = section
+            .current
+            .as_deref()
+            .filter(|current| !is_official_provider(current))
+            .and_then(|current| find_provider(section, current).ok().flatten())
+            .map(|(key, _)| key.to_string());
+        let uses_default_channel =
+            explicit.is_none() || current_key.as_deref() == Some(matched_key);
+        return Ok(ProviderSelection {
+            id: Some(matched_key.to_string()),
+            config: Some(provider.clone()),
+            uses_default_channel,
+        });
     }
 
     if explicit.is_some() {
@@ -245,7 +287,11 @@ pub(crate) fn resolve_provider(
     eprintln!(
         "[config] current provider {id} not found for {engine}, falling back to official config"
     );
-    Ok(None)
+    Ok(ProviderSelection {
+        id: None,
+        config: None,
+        uses_default_channel: true,
+    })
 }
 
 // ==================== Commands ====================

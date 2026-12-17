@@ -1023,12 +1023,16 @@ function onSession(
 
   const sentModel =
     pendingSessionModels.get(fromKey) ?? pendingSessionModels.get(key);
+  const sentProvider =
+    pendingSessionProviders.get(fromKey) ?? pendingSessionProviders.get(key);
   if (sentModel) {
     pendingSessionModels.delete(fromKey);
     pendingSessionModels.delete(key);
-    void ipc
-      .rememberSessionModel?.(event.engine, nativeId, sentModel)
-      ?.catch(() => {});
+    if (!sentProvider || typeof ipc.rememberSessionSelection !== "function") {
+      void ipc
+        .rememberSessionModel?.(event.engine, nativeId, sentModel)
+        ?.catch(() => {});
+    }
   }
   const sentEffort =
     pendingSessionEfforts.get(fromKey) ?? pendingSessionEfforts.get(key);
@@ -1039,14 +1043,23 @@ function onSession(
       .rememberSessionEffort?.(event.engine, nativeId, sentEffort)
       ?.catch(() => {});
   }
-  const sentProvider =
-    pendingSessionProviders.get(fromKey) ?? pendingSessionProviders.get(key);
   if (sentProvider) {
     pendingSessionProviders.delete(fromKey);
     pendingSessionProviders.delete(key);
-    void ipc
-      .rememberSessionProvider?.(event.engine, nativeId, sentProvider)
-      ?.catch(() => {});
+    if (sentModel && typeof ipc.rememberSessionSelection === "function") {
+      void ipc
+        .rememberSessionSelection(
+          event.engine,
+          nativeId,
+          sentModel,
+          sentProvider,
+        )
+        .catch(() => {});
+    } else {
+      void ipc
+        .rememberSessionProvider?.(event.engine, nativeId, sentProvider)
+        ?.catch(() => {});
+    }
   }
 
   void reapOrphanedRuns(deps.set, routeRun(event.runId, newKey));

@@ -1,4 +1,5 @@
 import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
+import { PSEUDO_LOCAL } from "@/features/settings/providers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type PlanReview, type SessionPage, type ForkPlan, type SessionMeta } from "@/lib/ipc";
 import i18n from "@/lib/i18n";
@@ -30,6 +31,7 @@ vi.mock("@/lib/ipc", () => ({
     resolveEnabledBuiltInAgent: vi.fn(),
     closeIdleCodeBuddy: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
+    rememberSessionSelection: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
@@ -285,6 +287,33 @@ describe("per-session composer selection", () => {
     await useChatStore.getState().send("hi", []);
     expect(vi.mocked(ipc.sendMessage)).toHaveBeenCalledWith(
       expect.objectContaining({ model: "kimi-k3", effort: null }),
+    );
+  });
+
+  it("send keeps a pending tab's explicit official source over the relay default", async () => {
+    const tab = {
+      engine: "codex",
+      sessionId: null,
+      workspacePath: WS,
+      model: "gpt-5",
+      provider: PSEUDO_LOCAL,
+    };
+    useChatStore.setState({
+      activeEngine: "codex",
+      active: tab,
+      openTabs: [tab],
+      models: { codex: "chan-b\u001fflash" },
+      providers: { codex: "chan-b" },
+    });
+
+    await useChatStore.getState().send("hi", []);
+
+    expect(vi.mocked(ipc.sendMessage)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        engine: "codex",
+        model: "gpt-5",
+        providerId: PSEUDO_LOCAL,
+      }),
     );
   });
 
@@ -3223,5 +3252,110 @@ describe("selectSession tab-switch stability", () => {
     await useChatStore.getState().selectSession("codex", "s-b", "/ws");
     expect(useChatStore.getState().openTabs).toBe(openTabsBefore);
     expect(useChatStore.getState().active).toBe(tabB);
+  });
+});
+
+describe("refreshSessions selection safety", () => {
+  beforeEach(() => {
+    resetStore();
+    vi.mocked(ipc.listSessions).mockReset();
+    vi.mocked(ipc.listSessions).mockResolvedValue([]);
+  });
+
+  const meta = (
+    model: string | null,
+    provider: string | null,
+  ): SessionMeta => ({
+    engine: "codex",
+    sessionId: "stale-selection",
+    workspacePath: WS,
+    filePath: "",
+    fileSize: 0,
+    fileMtimeMs: 0,
+    title: "stale",
+    preview: "",
+    createdAt: 1,
+    updatedAt: 2,
+    messageCount: 1,
+    pinned: false,
+    customTitle: null,
+    model,
+    provider,
+  });
+
+  it("a late session-list refresh cannot overwrite a newer local selection", async () => {
+    const key = sessionKey("codex", "stale-selection", WS);
+    const tab = { engine: "codex", sessionId: "stale-selection", workspacePath: WS };
+    const oldMeta = meta("chan-b\u001fbeta", "chan-b");
+    useChatStore.setState({
+      workspaces: [{ path: WS, name: "ws" } as never],
+      engines: [{ id: "codex", enabled: true, available: true } as never],
+      sessions: [oldMeta],
+      openTabs: [tab],
+      active: tab,
+      activeEngine: "codex",
+      bySession: {
+        [key]: {
+          ...EMPTY_SESSION,
+          activeModel: "chan-b\u001fbeta",
+          requestedModel: "chan-b\u001fbeta",
+          activeProvider: "chan-b",
+          messages: [],
+        },
+      },
+      models: { codex: "chan-b\u001fbeta" },
+      providers: { codex: "chan-b" },
+    });
+    const delayed = Promise.withResolvers<SessionMeta[]>();
+    vi.mocked(ipc.listSessions).mockReturnValueOnce(delayed.promise);
+
+    const refreshing = useChatStore.getState().refreshSessions();
+    await useChatStore.getState().setModelChannel("codex", "gpt-5", PSEUDO_LOCAL);
+    delayed.resolve([oldMeta]);
+    await refreshing;
+
+    const state = useChatStore.getState();
+    expect(state.bySession[key]).toMatchObject({
+      activeProvider: PSEUDO_LOCAL,
+      requestedModel: "gpt-5",
+    });
+    expect(state.openTabs.find((row) => row.sessionId === "stale-selection")).toMatchObject({
+      model: "gpt-5",
+    });
+  });
+
+  it("applies a cross-client model and channel as one pair", async () => {
+    const key = sessionKey("codex", "stale-selection", WS);
+    const tab = { engine: "codex", sessionId: "stale-selection", workspacePath: WS };
+    useChatStore.setState({
+      workspaces: [{ path: WS, name: "ws" } as never],
+      engines: [{ id: "codex", enabled: true, available: true } as never],
+      sessions: [meta("gpt-5", PSEUDO_LOCAL)],
+      openTabs: [tab],
+      active: tab,
+      activeEngine: "codex",
+      bySession: {
+        [key]: {
+          ...EMPTY_SESSION,
+          activeModel: "gpt-5",
+          requestedModel: "gpt-5",
+          activeProvider: PSEUDO_LOCAL,
+          messages: [],
+        },
+      },
+      models: { codex: "gpt-5" },
+      providers: { codex: PSEUDO_LOCAL },
+    });
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([
+      meta("chan-b\u001fbeta", "chan-b"),
+    ]);
+
+    await useChatStore.getState().refreshSessions();
+
+    expect(useChatStore.getState().bySession[key]).toMatchObject({
+      activeModel: "chan-b\u001fbeta",
+      requestedModel: "chan-b\u001fbeta",
+      activeProvider: "chan-b",
+    });
   });
 });

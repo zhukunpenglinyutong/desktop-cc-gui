@@ -65,6 +65,9 @@ export interface ModelOption {
    *  when the catalog entry is missing. Two or more distinct providers turn
    *  the flyout list into labeled sections. */
   provider?: string;
+  /** Stable channel id this row belongs to (Codex relay groups). Grouping
+   *  and selection use this instead of the mutable display name. */
+  channel?: string;
 }
 
 /** Hover-intent delay before a row hover opens its model flyout. */
@@ -448,7 +451,11 @@ export function CliMenu({
   modelsByEngine: Record<string, ModelOption[]>;
   /** Selected model id per engine. */
   models: Record<string, string>;
-  onModelChange: (engine: string, id: string) => void;
+  onModelChange: (
+    engine: string,
+    id: string,
+    channel?: string,
+  ) => void | Promise<unknown>;
   /** Per-engine reasoning effort, rendered under each flyout's model list. */
   efforts: Record<string, EffortLevel>;
   onEffortChange: (engine: string, level: EffortLevel) => void;
@@ -551,17 +558,53 @@ export function CliMenu({
   // Keep the menu open after a model pick so Fast / effort can be adjusted in
   // the same panel (Codex desktop behavior). A model on another installed
   // engine still switches the active CLI; the flyout stays on that engine.
-  const pickModel = (engine: string, id: string) => {
-    onModelChange(engine, id);
+  const commitModel = (engine: string, id: string, channel?: string) => {
+    // The row carries its channel explicitly; update model and channel in one
+    // store action so a slow channel save can never pair B's model with A's
+    // endpoint. Official Codex rows carry the official pseudo channel.
+    const result = onModelChange(engine, id, channel);
     const target = options.find((o) => o.id === engine);
-    if (engine !== value && target && !target.disabled) onChange(engine);
+    if (engine !== value && target && !target.disabled) {
+      if (result && typeof (result as Promise<unknown>).then === "function") {
+        // The store action itself may retarget a pending tab; only fall back
+        // to the plain engine switch once that save actually succeeded.
+        void Promise.resolve(result).then((outcome) => {
+          if (outcome !== false) onChange(engine);
+        });
+      } else {
+        onChange(engine);
+      }
+    }
+  };
+
+  const pickModel = (engine: string, id: string) => {
+    const picked = modelsByEngine[engine]?.find((option) => option.id === id);
+    commitModel(engine, id, picked?.channel);
     if (!isMobile) setOpenEngine(engine);
   };
 
   const pickChannel = (engine: string, id: string) => {
-    onChannelChange?.(engine, id);
+    let pending: void | Promise<unknown>;
+    if (engine === "codex") {
+      // Switching the channel must also move the model: a channel-scoped
+      // picker id from the previous channel would otherwise be sent to the
+      // new endpoint.
+      const first = modelsByEngine[engine]?.find((option) => option.channel === id);
+      pending = onModelChange(engine, first?.id ?? "", id);
+    } else {
+      onChannelChange?.(engine, id);
+      pending = undefined;
+    }
     const target = options.find((o) => o.id === engine);
-    if (engine !== value && target && !target.disabled) onChange(engine);
+    if (engine !== value && target && !target.disabled) {
+      if (pending && typeof (pending as Promise<unknown>).then === "function") {
+        void Promise.resolve(pending).then((outcome) => {
+          if (outcome !== false) onChange(engine);
+        });
+      } else {
+        onChange(engine);
+      }
+    }
     if (!isMobile) setOpenEngine(engine);
   };
 

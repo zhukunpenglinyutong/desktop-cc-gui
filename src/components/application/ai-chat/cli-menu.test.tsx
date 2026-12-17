@@ -15,7 +15,10 @@ const OPTIONS = [
 
 const MODELS = {
   claude: [{ id: "default", label: "Default" }],
-  codex: [{ id: "gpt-6-astra", label: "gpt-6-astra" }],
+  codex: [
+    { id: "gpt-6-astra", label: "gpt-6-astra", channel: "__local_settings_json__" },
+    { id: "c2\u001fdeepseek-flash", label: "deepseek-flash", channel: "c2" },
+  ],
   omp: [{ id: "openai/gpt-5", label: "gpt-5" }],
 };
 
@@ -29,6 +32,10 @@ const CHANNELS = {
 function Harness({ initialEngine = "claude" }: { initialEngine?: string }) {
   const [engine, setEngine] = useState(initialEngine);
   const [selectedChannels, setSelectedChannels] = useState({ codex: "c1" });
+  const pickModel = (_engine: string, _id: string, channel?: string) => {
+    if (!channel) return;
+    setSelectedChannels((channels) => ({ ...channels, codex: channel }));
+  };
   return (
     <CliMenu
       options={OPTIONS}
@@ -36,7 +43,7 @@ function Harness({ initialEngine = "claude" }: { initialEngine?: string }) {
       onChange={setEngine}
       modelsByEngine={MODELS}
       models={{}}
-      onModelChange={() => {}}
+      onModelChange={pickModel}
       efforts={{}}
       onEffortChange={() => {}}
       channelsByEngine={CHANNELS}
@@ -254,5 +261,20 @@ describe("CliMenu flyout switching", () => {
 
     await click(engineRow("Claude")!);
     expect(flyoutTitle()).toBe("Claude Code 引擎");
+  });
+
+  it("选择其他渠道的 Codex 模型会同时切换渠道", async () => {
+    render("codex");
+    await openMenu();
+    await click(engineRow("Codex")!);
+    const modelRow = [...document.querySelectorAll<HTMLButtonElement>(
+      '[data-engine-flyout] [role="radio"]',
+    )].find((button) => button.textContent?.includes("deepseek-flash"))!;
+    await click(modelRow);
+
+    const trigger = document.querySelector<HTMLButtonElement>(
+      "[data-engine-flyout] button[aria-expanded]",
+    )!;
+    expect(trigger.textContent).toContain("codex-two");
   });
 });

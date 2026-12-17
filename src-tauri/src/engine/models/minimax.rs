@@ -17,6 +17,7 @@ pub(super) async fn minimax_catalog(bin: &str) -> EngineCatalog {
                 models: models.clone(),
                 authoritative: true,
                 remote: false,
+                sources: Default::default(),
             };
         }
     }
@@ -39,6 +40,7 @@ pub(super) async fn minimax_catalog(bin: &str) -> EngineCatalog {
                 models,
                 authoritative: true,
                 remote: false,
+                sources: Default::default(),
             };
         }
     }
@@ -46,6 +48,7 @@ pub(super) async fn minimax_catalog(bin: &str) -> EngineCatalog {
         models: fallback_catalog(),
         authoritative: false,
         remote: false,
+        sources: Default::default(),
     }
 }
 
