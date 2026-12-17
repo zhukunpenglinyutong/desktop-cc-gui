@@ -110,7 +110,7 @@
 - **引擎不支持电脑操控时必须明说**：`engineSupportsComputerUse` 读引擎能力位（`EngineInfo.supportsComputerUse`），为假时发送前拒绝并在会话错误条给出原因，不静默降级成普通对话；设置页按引擎列出支持情况（判定用精确文案，不能按“支持”子串误判“不支持”）。
 - **权限行读真实系统状态**：`computer_use_permission_status` 决定已授权/未授权，`osPermissionsRequired` 为假（Windows/Linux）时显示“无需额外授权”而非未授权行，不追一条系统从不要的授权；macOS 的授权入口是「打开系统设置」按钮深链到对应面板（`computer_use_open_permission_settings`），页面不提供拖拽 App 图标的引导，也不暗示点一下就能自动授予。
 - **虚拟光标由 App 强制显示，不是设置项**：运行期间 `cu_overlay.rs` 跟随每个动作目标显示指针，模型侧没有可关闭它的工具；提示词只能说明它存在（独立驱动程序 `ccgui-computer-use` 中 mcp.rs 的 MCP `instructions`），不能决定其可见性。
-- **急停只在电脑操控回合期间武装**：`computerUseSetActive` 在发送时武装、回合终止（`engine-events.ts` 的 `done`/`error`）时解除，全局 Esc 不超出它的运行期。
+- **急停只在电脑操控回合期间武装**：发送时启用全局 Esc。按下后按运行编号停止本窗口发起、仍在运行的电脑操控回合，切换页签或刷新其他会话不改变停止对象。普通回合结束不解除快捷键。最后一个电脑操控回合完成、失败、停止或经宿主确认已结束时，释放 Esc。
 - **排队行可上下调序**：排队卡片每行在发送 / 移除之外给「上移 / 下移」箭头（`message-queue.tsx` 的 `onMove` → store 的 `moveQueued(id, "up" | "down")`），仅在队列多于一行时渲染；首尾行各有一个方向禁用（`disabled:cursor-default` + 降透明，不隐藏，控件不换位）。箭头按用户看到的列表方向移动——卡片是「最新在上、队首在下」，所以上移 = 更晚发送、下移 = 更早发送（`moveQueued` 里 `up` 即数组后移一位；越界与未知 id 为 no-op），行首编号随重排实时重算。回归：`message-queue.test.tsx`、`queue-drain.test.ts`。
 - **编辑结果和改动统计**：同名工具并发时按调用编号配对，带编号的结果找不到原调用时不得覆盖其他行。明确失败的编辑保留调用参数与错误结果，不把请求里的差异当作生效预览，也不计入「已编辑」及增删行数。一次调用部分成功时，变更通知和统计只采用引擎确认写入的文件，各自使用自己的差异。早期历史没有结果标记时沿用原有路径统计。跨端中途加入时，历史页和实时结果无论谁先到，都沿用引擎的调用编号。重开 Pi / OMP 会话时保留失败标记和错误详情。
 - **同一文件的展示和计数**。状态栏、行数统计与插件通知按会话工作区识别相对路径和绝对路径。一次调用里同一文件只算一次，优先使用该文件的差异，其次使用修改前后的内容。分次编辑在同一文件下累加行数，工作区外的同名文件按完整路径区分。
@@ -447,7 +447,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 | MCP 服务「重新生成」访问凭证 | `src/features/settings/McpServerSection.tsx` | **不加反馈**（先确认） | 轮换不是刷新；旧凭证立刻失效，所以先 `ConfirmDialog`（danger），新凭证的末 4 位随即换上 |
 | Git 任务管理「刷新」 | `ccgui-plugin/git-tasks/main.js` | `useRunningFeedback` 等价实现（0.6s 转圈 → 900ms 对号，失败复位） | 独立 ESM 插件（`exec:gh` / `exec:git`），不导入宿主 hook；重读当前预设下的议题 / PR 与预设计数。缺省不接入新的宿主依赖 |
 | Git 任务管理「重新读取工作区与仓库」 | 同上 | **不加反馈** | 弹层内的菜单项，点击即关闭入口（同「重新加载」成功后按钮消失一类）；加载态由选择器自身的分组转圈与计数表达。重读 `ctx.workspaces.list` + git remote 解析 + `gh repo list` |
-| 会话右键「刷新渲染」 | `src/components/application/ai-chat/thread-context-menu.tsx`、`src/features/chat/use-chat-sidebar.ts`、`src/features/chat/components/MessageTimeline.tsx` | 菜单点击即关闭；幕布中显示刷新图标（`animate-refresh-spin`）与加载文案 | 成功以目标幕布更新表达，不为消失的菜单项硬留对号；失败 `actionError` 横幅，旧内容不丢。首次页强制绕过原生解析缓存，其余页沿用同次缓存；不重载整个应用。内置编辑器保存成功后，对聊天中已载入的该会话自动走同一路径（不切页签） |
+| 会话右键「刷新渲染」 | `src/components/application/ai-chat/thread-context-menu.tsx`、`src/features/chat/use-chat-sidebar.ts`、`src/features/chat/components/TabStripContextMenu.tsx`（会话页签右键）、`src/features/chat/components/MessageTimeline.tsx` | 菜单点击即关闭；幕布中显示刷新图标（`animate-refresh-spin`）与加载文案 | 成功以目标幕布更新表达，不为消失的菜单项硬留对号；失败 `actionError` 横幅，旧内容不丢。首次页强制绕过原生解析缓存，其余页沿用同次缓存；不重载整个应用。内置编辑器保存成功后，对聊天中已载入的该会话自动走同一路径（不切页签）。发送尚未确认时保留现有内容。只要有关联的运行编号，即使运行标记已消失，也先向宿主确认（`live_runs`）。仍在运行则提示先停止，确认失败则提示原因。确认期间发生发送、恢复、出字或结束就放弃旧答复。停止、删除、归档会静默取消查询。手动刷新和自动清理都只撤下已确认结束的回合所属的提问与工具授权卡。缓存淘汰后仍可接收明确的续答通知。加载旧页时刷新会重读包含该页的窗口，迟到的旧页不再写入。侧栏仅在接受刷新且用户未切到其他页面时才切换并清除未读标记。页签入口只对已列入会话列表的原生会话显示，不切换当前页 |
 | 接力引擎列表 | `ccgui-plugin/ccgui-plugin-plan-execute-relay/main.js` | 异步动作期间禁用，失败行内告警 | 独立 ESM 插件的文本动作；不导入宿主私有反馈 hook。刷新仅重读可用引擎、渠道名和模型，不触发模型请求 |
 | 用量与限额「刷新」（状态栏面板 / 概览 / 限额页） | `ccgui-plugin-usage-limits/src/ui/feedback.tsx`（`RefreshButton`，用于 `status/Popover.tsx`、`page/UsagePage.tsx`） | `useRunningFeedback` 等价实现（0.6s 转圈 → 900ms 对号，失败复位） | 独立插件，不导入宿主 hook。概览刷新走 `ctx.usage.refresh()`（增量）；面板与限额页同时刷新限额，任一启用平台失败（离线 / 限流 / 403）不出对号。面板打开时数据超过 60 秒自动按同一反馈刷新 |
 | 用量与限额「重新扫描全部」 | `ccgui-plugin-usage-limits/src/ui/Rescan.tsx` | 进度语言（`Loader2` + 百分比，`ctx.usage.onScanProgress`） | 不是刷新：从头重读磁盘上全部日志，已被 CLI 清理的旧日志对应的用量保留，所以不走破坏性确认；宿主 60 秒冷却，冷却中的报错以 `role="alert"` 行内显示 |
@@ -468,6 +468,8 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 
 | 版本 | 时间 | 内容 |
 |---|---|---|
+| v1.60 | 2026-12-17 | 刷新渲染保护停止与重发、后台续答、分页及后续导航。全局 Esc 跟随电脑操控回合（#1390）。§3、§7 同步 |
+| v1.59 | 2026-12-15 | 「刷新渲染」新增会话页签右键入口；会话仍显示运行中时先向宿主确认，回合已不在运行就收尾后重读；确认期间的发送、回合活动与删除会作废确认，侧栏入口在刷新被接受后才切换会话（#1390）。§7 同步 |
 | v1.58 | 2026-12-15 | §3.1 区分压缩请求、进行中和已完成，补充同轮配对与用量归属。 |
 | v1.57 | 2026-12-15 | §5、§7 补充 Git 差异预览在分组变动、空结果和读取失败时的反馈与重试行为。 |
 | v1.56 | 2026-12-15 | §3 补充跨端历史回填、压缩标记、编辑统计和 Windows Antigravity 授权变更时的会话归属。 |
