@@ -200,11 +200,7 @@ pub(crate) struct TurnState {
     attempt_error: Option<String>,
     permission_deadlines: HashMap<String, tokio::time::Instant>,
     resolved_denials: HashSet<String>,
-    // NOTE: TurnState lives for the whole process (one run_reader per
-    // spawn), so once saw_error is set every later event in this process
-    // is suppressed. That is correct for the current one-process-per-turn
-    // engines (omp --print, codex exec); a future multi-turn-per-process
-    // engine must reset this per turn instead.
+    // 主动发送切换运行编号时重建 TurnState，不能沿用上轮的输出和终态。
     saw_any_output: bool,
     pending_terminal: Option<(String, Value)>,
     exit_confirmed: bool,
@@ -221,6 +217,8 @@ pub(crate) struct TurnState {
     /// `done` went out while a background task was still running and the CLI
     /// is kept alive: its self-started follow-up turn is still to come.
     awaiting_followup: bool,
+    pub(super) followup_rx:
+        Option<tokio::sync::oneshot::Receiver<super::registry::FollowupRequest>>,
 }
 impl TurnState {
     pub(crate) fn new(preassigned: Option<String>) -> Self {
@@ -242,6 +240,7 @@ impl TurnState {
             gen_ms: 0,
             pending_background_tasks: 0,
             awaiting_followup: false,
+            followup_rx: None,
         }
     }
 
@@ -562,6 +561,7 @@ impl TurnCore {
             )
         {
             state.awaiting_followup = false;
+            state.followup_rx = None;
             self.registry.clear_awaiting_followup(&self.run_id);
             state.push(
                 &self.sink,
@@ -683,6 +683,13 @@ impl TurnCore {
             EngineEvent::Error(error) => {
                 state.gen_end();
                 state.saw_error = true;
+                if self.followup.is_some() {
+                    state.followup_rx = None;
+                    self.registry.clear_awaiting_followup(&self.run_id);
+                    if let Some(id) = state.native_session_id.as_deref() {
+                        self.registry.release_claude_session(id, &self.run_id);
+                    }
+                }
                 crate::mcp::mark_run_ended(&self.run_id);
                 state.push(
                     &self.sink,
@@ -1099,6 +1106,10 @@ impl TurnCore {
             }
             EngineEvent::BackgroundTasks { pending } => {
                 state.pending_background_tasks = pending;
+                if pending == 0 && state.awaiting_followup {
+                    state.followup_rx = None;
+                    self.registry.clear_awaiting_followup(&self.run_id);
+                }
             }
             EngineEvent::Done { session_id, usage } => {
                 let gen_ms = state.take_gen_ms();
@@ -1118,12 +1129,18 @@ impl TurnCore {
                     // still received; `turn_resumed` reopens the run for it.
                     state.awaiting_followup = true;
                     if let Some(id) = state.native_session_id.as_deref() {
-                        self.registry
-                            .set_awaiting_followup(id, &self.run_id, prefs);
+                        state.followup_rx =
+                            Some(self.registry.set_awaiting_followup(id, &self.run_id, prefs));
                     }
                 } else {
                     state.saw_done = true;
                     state.awaiting_followup = false;
+                    state.followup_rx = None;
+                    if self.followup.is_some() {
+                        if let Some(id) = state.native_session_id.as_deref() {
+                            self.registry.release_claude_session(id, &self.run_id);
+                        }
+                    }
                     self.registry.clear_awaiting_followup(&self.run_id);
                     crate::mcp::mark_run_ended(&self.run_id);
                     // The turn is over: EOF the interactive stdin so the CLI
@@ -1176,6 +1193,9 @@ impl Drop for RunContext {
         // Also runs when the reader is aborted during interrupt or shutdown.
         super::activity::end(&self.core.run_id);
         if self.core.engine_id == "claude" && self.core.sink.is_chat() {
+            self.core
+                .registry
+                .clear_awaiting_followup(&self.core.run_id);
             if let Ok(mut senders) = self.core.registry.5.lock() {
                 senders.remove(&self.core.run_id);
             }
@@ -1401,6 +1421,75 @@ async fn write_codebuddy_prompt(entry: &super::registry::ChildEntry, payload: St
     ))
 }
 
+// 读取器独占轮次切换。先写不含换行的正文，只有新编号接管后才提交 NDJSON 帧。
+// 断管时旧进程不可能收到完整帧；用户停止则绝不重发。
+pub(super) async fn accept_claude_turn(
+    ctx: &mut RunContext,
+    state: &mut TurnState,
+    request: &mut super::registry::FollowupRequest,
+) -> Result<bool, String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let registry = &ctx.core.registry;
+    let session = state
+        .native_session_id
+        .clone()
+        .ok_or("CCGUI_FOLLOWUP_CHANGED")?;
+    let next = registry
+        .get(&request.run_id)
+        .ok_or("CCGUI_FOLLOWUP_CHANGED")?;
+    if ctx.killed.load(SeqCst) {
+        return Err("CCGUI_FOLLOWUP_CHANGED".into());
+    }
+    if next.killed.load(SeqCst) || request.reply.is_closed() {
+        if let Some(prefs) = ctx.core.followup.clone() {
+            state.followup_rx =
+                Some(registry.set_awaiting_followup(&session, &ctx.core.run_id, prefs));
+        }
+        return Err("CCGUI_FOLLOWUP_CHANGED".into());
+    }
+    let stdin = request.stdin.as_mut().and_then(|guard| guard.as_mut());
+    let mut writer = None;
+    if let (Some(stdin), Some(payload)) = (stdin, request.payload.as_ref()) {
+        if matches!(
+            tokio::time::timeout(READER_SETTLE_GRACE, stdin.write_all(payload.as_bytes())).await,
+            Ok(Ok(()))
+        ) {
+            writer = Some(stdin);
+        }
+    }
+    let activated =
+        registry.switch_claude_turn(&session, &ctx.core.run_id, &next.run_id, writer.is_some());
+    let (Ok(entry), Some(writer)) = (&activated, writer) else {
+        let registry = Arc::clone(registry);
+        let run = ctx.core.run_id.clone();
+        tokio::task::spawn_blocking(move || registry.kill(&run))
+            .await
+            .map_err(|e| e.to_string())?;
+        activated?;
+        return Ok(false);
+    };
+    let pending = state.pending_background_tasks;
+    super::activity::end(&ctx.core.run_id);
+    crate::mcp::mark_run_ended(&ctx.core.run_id);
+    ctx.core.run_id = entry.run_id.clone();
+    ctx.killed = Arc::clone(&entry.killed);
+    ctx.preassigned_session_id = Some(session);
+    if let Some(prefs) = &ctx.core.followup {
+        crate::mcp::register_run(&ctx.core.run_id, &prefs.workspace.to_string_lossy());
+    }
+    *state = begin_process_turn(ctx);
+    state.pending_background_tasks = pending;
+    if ctx.killed.load(SeqCst)
+        || !matches!(
+            tokio::time::timeout(READER_SETTLE_GRACE, writer.write_all(b"\n")).await,
+            Ok(Ok(()))
+        )
+    {
+        ctx.dispatch_event(state, EngineEvent::Error("Claude stdin closed".into()));
+    }
+    Ok(true)
+}
+
 fn begin_process_turn(ctx: &RunContext) -> TurnState {
     super::activity::begin(&ctx.core.run_id, &ctx.core.engine_id, ctx.pid);
     let mut state = TurnState::new(ctx.preassigned_session_id.clone());
@@ -1507,7 +1596,28 @@ pub(crate) async fn run_process_reader(
             .min_by_key(|(_, deadline)| **deadline)
             .map(|(id, deadline)| (id.clone(), *deadline));
         let read = tokio::select! {
-            line = read_line_capped(&mut reader, &mut line_buf) => line,
+            // 已经到达的自动续答优先于待投递消息。只在驻留时排序，不影响其他引擎和权限超时。
+            action = async {
+                if let Some(rx) = state.followup_rx.as_mut().filter(|_| !child_exited) {
+                    tokio::select! {
+                        biased;
+                        line = read_line_capped(&mut reader, &mut line_buf) => Ok(line),
+                        request = rx => Err(request),
+                    }
+                } else {
+                    Ok(read_line_capped(&mut reader, &mut line_buf).await)
+                }
+            } => match action {
+                Ok(line) => line,
+                Err(request) => {
+                    state.followup_rx = None;
+                    if let Ok(mut request) = request {
+                        let result = accept_claude_turn(&mut ctx, &mut state, &mut request).await;
+                        let _ = request.reply.send(result);
+                    }
+                    continue;
+                }
+            },
             Some(decision) = async { decisions.as_mut()?.recv().await }, if !child_exited => {
                 let verdict = if decision.allow { Ok(()) } else { Err(ToolDenial::User) };
                 let result = ctx.core.resolve_tool_permission(

@@ -377,6 +377,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interjections_on_one_session_keep_answers_and_stop_ownership_separate() {
+        for (first, second) in [("mcp", "desktop"), ("desktop", "mcp")] {
+            let runs = Runs::new();
+            record(
+                &runs,
+                &[
+                    event(first, "delta", json!("first")),
+                    event(first, "done", json!({})),
+                ],
+            );
+            runs.adopt("mcp");
+            if second == "mcp" {
+                let status = runs
+                    .wait(second, Duration::ZERO, || true, || false)
+                    .await
+                    .unwrap();
+                assert_eq!(status["status"], "running");
+                assert!(status.get("answer").is_none());
+            }
+            assert!(runs.request_stop("desktop").is_err());
+            record(
+                &runs,
+                &[
+                    event(second, "delta", json!("second")),
+                    event(second, "done", json!({})),
+                ],
+            );
+            let result = wait_settled(&runs, "mcp").await;
+            assert_eq!(
+                result["answer"],
+                if first == "mcp" { "first" } else { "second" }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn reports_the_text_after_the_last_tool_call_as_the_answer() {
         let runs = Runs::new();
         runs.adopt("r");

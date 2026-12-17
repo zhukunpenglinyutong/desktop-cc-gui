@@ -174,6 +174,7 @@ export function createMessagingActions(
     options?: SendOptions,
   ) {
     if (!prompt.trim() && images.length === 0) return;
+    const composerText = prompt;
     // A pinned bot's assembled prompt rides along as a tail block the
     // transcript keeps (the bubble strips it back out for display). Slash
     // prompts ("/compact") never get it, and a re-sent committed message
@@ -344,6 +345,7 @@ export function createMessagingActions(
         responseCheck: null,
       },
     );
+    const optimisticRow = get().bySession[key]?.messages.at(-1);
     // A pending switch prepares its handoff in beforeSwitch, which must run
     // before the turn's contributions are collected so the first target turn
     // carries the handoff (and not the second one).
@@ -662,22 +664,42 @@ export function createMessagingActions(
       if (settledRuns.has(requestedRunId)) return;
       const failedKey = runRouting.get(requestedRunId) ?? key;
       runRouting.delete(requestedRunId);
+      const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
+      const sendError = conflict ? i18n.t("chat.followupChanged") : String(error);
+      if (conflict && !pendingSend.cancelled && optimisticRow) {
+        // 旧轮续答可能已经追加在用户行之后，只撤回本次发送，保留期间编辑的新草稿。
+        const state = get();
+        const session = state.bySession[failedKey];
+        if (session?.messages.includes(optimisticRow)) {
+          patchSession(set, failedKey, {
+            messages: session.messages.filter(row => row !== optimisticRow),
+          });
+          const draft = state.drafts[failedKey];
+          state.setDraft(failedKey, [composerText, draft].filter(Boolean).join("\n"));
+          if (images.length) {
+            const current = state.composerAttachments[failedKey];
+            state.setComposerAttachments(failedKey, {
+              images: [...new Set([...images, ...(current?.images ?? [])])],
+              previews: current?.previews ?? {},
+              error: current?.error ?? null,
+            });
+          }
+        }
+      }
+      // 失败回执晚于后台续答时，不能清空运行状态或提前排空队列。
+      const resumed = engine === "claude" && [...runRouting.values()].includes(failedKey);
       untrackRun(requestedRunId);
       dropRunUsage(requestedRunId);
       if (options?.computerUse) {
         void ipc.computerUseSetActive?.(false)?.catch(() => {});
       }
-      const sendError = String(error).includes("CCGUI_FOLLOWUP_CHANGED")
-        ? i18n.t("chat.followupChanged")
-        : String(error);
-      // 失败回执晚于后台续答时，续答仍持有会话，不能清空运行状态或提前排空队列。
-      if (engine === "claude" && [...runRouting.values()].includes(failedKey)) {
+      set((s) => ({
+        streamingByKey: resumed ? s.streamingByKey : setSessionFlag(s.streamingByKey, failedKey, false),
+      }));
+      if (resumed) {
         patchSession(set, failedKey, { error: sendError });
         return;
       }
-      set((s) => ({
-        streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false),
-      }));
       patchSession(set, failedKey, {
         error: sendError,
         streaming: false,
@@ -688,7 +710,7 @@ export function createMessagingActions(
       // coming. Each drain consumes one item, so a run of failures empties
       // the queue instead of looping.
       void get().refreshSessionUsage(failedKey);
-      if (!get().bySession[failedKey]?.interrupted) drainQueue(failedKey);
+      if (!conflict && !get().bySession[failedKey]?.interrupted) drainQueue(failedKey);
     } finally {
       if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
     }

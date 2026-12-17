@@ -56,6 +56,8 @@ pub struct ChildEntry {
 /// differ must not be written into it — it falls back to a fresh process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FollowupPrefs {
+    pub workspace: std::path::PathBuf,
+    pub channel_digest: [u8; 32],
     pub additional_dirs: Vec<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -63,17 +65,28 @@ pub(crate) struct FollowupPrefs {
     pub provider_id: Option<String>,
     pub memory_bot: Option<String>,
     pub allowed_tools: Option<Vec<String>>,
-    /// The run mounted the computer-use driver (pre-approved). Only a
-    /// computer-use send may continue it; any other send gets a fresh
-    /// process, so the driver never outlives the send that opted in.
+    /// 电脑操控按次授权，不能跨轮次复用已挂载驱动的进程。
     pub computer_use: bool,
 }
+impl FollowupPrefs {
+    pub(crate) fn can_reuse(&self, next: &Self) -> bool {
+        !self.computer_use && self == next
+    }
+}
+
 /// A settled run kept alive for the CLI's self-started follow-up turn.
-#[derive(Debug, Clone)]
 pub(crate) struct AwaitingFollowup {
+    pub sender: Mutex<Option<oneshot::Sender<FollowupRequest>>>,
     session_id: String,
     pub run_id: String,
     pub prefs: FollowupPrefs,
+}
+
+pub(crate) struct FollowupRequest {
+    pub run_id: String,
+    pub payload: Option<String>,
+    pub stdin: Option<tokio::sync::OwnedMutexGuard<Option<tokio::process::ChildStdin>>>,
+    pub reply: oneshot::Sender<Result<bool, String>>,
 }
 
 #[derive(Default)]
@@ -372,17 +385,20 @@ impl ProcessRegistry {
         session_id: &str,
         run_id: &str,
         prefs: FollowupPrefs,
-    ) {
+    ) -> oneshot::Receiver<FollowupRequest> {
+        let (sender, receiver) = oneshot::channel();
         if let Ok(mut map) = self.2.lock() {
             map.insert(
                 session_id.to_string(),
                 Arc::new(AwaitingFollowup {
+                    sender: Mutex::new(Some(sender)),
                     session_id: session_id.to_string(),
                     run_id: run_id.to_string(),
                     prefs,
                 }),
             );
         }
+        receiver
     }
 
     /// Whether `run_id` settled its turn but stays for a background task's
@@ -419,6 +435,47 @@ impl ProcessRegistry {
             return true;
         }
         false
+    }
+
+    // 由读取器串行切换轮次。只有进程和管道属于旧轮，新轮使用自己的取消标志和回调。
+    pub(crate) fn switch_claude_turn(
+        &self,
+        session: &str,
+        old: &str,
+        new: &str,
+        reuse: bool,
+    ) -> Result<ChildEntry, String> {
+        let mut map = self.0.lock().map_err(|e| e.to_string())?;
+        let previous = map.get(old).ok_or("CCGUI_FOLLOWUP_CHANGED")?.clone();
+        let mut next = map.get(new).ok_or("CCGUI_FOLLOWUP_CHANGED")?.clone();
+        if previous.killed.load(std::sync::atomic::Ordering::SeqCst)
+            || next.killed.load(std::sync::atomic::Ordering::SeqCst)
+            || map.get(session).is_none_or(|e| e.run_id != old)
+        {
+            return Err("CCGUI_FOLLOWUP_CHANGED".into());
+        }
+        if reuse {
+            next.child = previous.child;
+            next.pid = previous.pid;
+            next.stdin = previous.stdin;
+            next.reader_abort = previous.reader_abort;
+            map.retain(|_, entry| entry.run_id != old);
+            map.insert(new.to_string(), next.clone());
+            let mut senders = self.5.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sender) = senders.remove(old) {
+                senders.insert(new.to_string(), sender);
+            }
+        }
+        map.insert(session.to_string(), next.clone());
+        Ok(next)
+    }
+
+    pub(crate) fn release_claude_session(&self, session: &str, run: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            if session != run && map.get(session).is_some_and(|e| e.run_id == run) {
+                map.remove(session);
+            }
+        }
     }
 
     pub(crate) fn close_idle_codebuddy(&self, session_id: &str) {
@@ -806,6 +863,8 @@ mod registry_tests {
     fn awaiting_followup_is_taken_once_per_session_and_cleared_by_run() {
         let registry = ProcessRegistry::default();
         let prefs = || FollowupPrefs {
+            workspace: Default::default(),
+            channel_digest: [0; 32],
             additional_dirs: Vec::new(),
             model: None,
             effort: None,
@@ -1123,6 +1182,8 @@ mod registry_tests {
         // Parked for a background follow-up: the process lives on, but its
         // turn already sent done — an observer that missed it must recover.
         let prefs = FollowupPrefs {
+            workspace: Default::default(),
+            channel_digest: [0; 32],
             additional_dirs: Vec::new(),
             model: None,
             effort: None,

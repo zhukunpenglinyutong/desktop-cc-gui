@@ -762,7 +762,7 @@ describe("compactContext and refreshSessionUsage", () => {
     history.resolve({ messages: [], nextBefore: null, subagentHistory: [] });
   });
 
-  it("keeps a resumed background turn live when an overlapping send fails", async () => {
+  it.each([true, false])("restores an unsent prompt without draining the queue (resume first: %s)", async (resumeFirst) => {
     const tab = { engine: "claude", sessionId: "race", workspacePath: WS };
     const key = "claude/race";
     const event = { runId: "parked", sessionId: "race", engine: "claude" };
@@ -770,16 +770,58 @@ describe("compactContext and refreshSessionUsage", () => {
       active: tab, openTabs: [tab],
       bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked"] } },
     });
+    const drainQueue = vi.fn();
+    const deps = { ...engineDeps(), drainQueue };
+    const resume = () => handleEngineEvents([{ ...event, seq: 2, kind: "turn_resumed", data: null }], deps);
     vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
-      handleEngineEvents([{ ...event, seq: 2, kind: "turn_resumed", data: null }], engineDeps());
+      useChatStore.getState().setDraft(key, "new draft");
+      useChatStore.getState().setComposerAttachments(key, { images: ["new.png"], previews: {}, error: null });
+      useChatStore.getState().queueMessage("queued", [], undefined, tab);
+      if (resumeFirst) resume();
       throw new Error("CCGUI_FOLLOWUP_CHANGED");
     });
-    await useChatStore.getState().send("hello", []);
+    await useChatStore.getState().send("hello", ["old.png"]);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().bySession[key].queue).toHaveLength(1);
+    expect(drainQueue).not.toHaveBeenCalled();
+    if (!resumeFirst) resume();
     expect(useChatStore.getState().bySession[key].streaming).toBe(true);
     expect(useChatStore.getState().streamingByKey[key]).toBe(true);
     expect(useChatStore.getState().bySession[key].error).toBeTruthy();
-    handleEngineEvents([{ ...event, seq: 3, kind: "done", data: {} }], engineDeps());
-    expect(useChatStore.getState().bySession[key].streaming).toBe(false);
+    handleEngineEvents([
+      { ...event, seq: 3, kind: "delta", data: "background" },
+      { ...event, seq: 4, kind: "done", data: {} },
+    ], deps);
+    const state = useChatStore.getState();
+    expect(state.bySession[key].messages.some(m => m.text === "hello")).toBe(false);
+    expect(state.drafts[key]).toBe("hello\nnew draft");
+    expect(state.composerAttachments[key].images).toEqual(["old.png", "new.png"]);
+    expect(state.bySession[key].streaming).toBe(false);
+    expect(drainQueue).toHaveBeenCalledExactlyOnceWith(key);
+  });
+
+  it("finishes a Claude insertion before its late IPC acknowledgement exactly once", async () => {
+    const tab = { engine: "claude", sessionId: "early", workspacePath: WS };
+    const key = "claude/early";
+    useChatStore.setState({ active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["old"] } } });
+    const finished: string[] = [];
+    const dispose = registerTurnHooks("test.claude-early", {
+      afterTurn: e => { finished.push(e.turnId); },
+    });
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+        const done = { engine: "claude", runId: runId!, sessionId: "early", kind: "done" as const, data: {}, seq: 1 };
+        handleEngineEvents([{ ...done, runId: "old" }, done, done], engineDeps());
+        return { runId: runId!, sessionId: "early" };
+      });
+      await useChatStore.getState().send("hello", []);
+      await vi.waitFor(() => expect(finished).toEqual([vi.mocked(ipc.sendMessage).mock.calls[0][0].runId]));
+      expect(useChatStore.getState().bySession[key].streaming).toBe(false);
+      expect(useChatStore.getState().bySession[key].error).toBeFalsy();
+    } finally {
+      dispose();
+    }
   });
 
   it("refreshes again when a send fails before any engine event", async () => {

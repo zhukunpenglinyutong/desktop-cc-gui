@@ -239,8 +239,12 @@ export function bindRunLifecycle(
  * pre-registered for the same engine (and, when both sides know a native
  * session, the same session); ambiguous or absent candidates stay unbound and
  * are rekeyed by the store when the send resolves. */
-function bindUnboundRun(event: ChatEngineEvent): boolean {
+function bindUnboundRun(event: ChatEngineEvent, deps: EngineEventDeps): boolean {
   if (runLifecycles.has(event.runId) || knownRunIds.has(event.runId)) return false;
+  if (!pendingRuns.size) return false;
+  if (event.sessionId && deps.get().bySession[
+    sessionKey(event.engine, event.sessionId, "")
+  ]?.settledRunIds?.includes(event.runId)) return false;
   let match: string | undefined;
   for (const [placeholder, lifecycle] of pendingRuns) {
     if (lifecycle.engine !== event.engine) continue;
@@ -2228,7 +2232,7 @@ export function handleEngineEvents(
     // A fast engine's events can land before the send returns its run id:
     // adopt the pre-registered lifecycle (and route the run) so no session,
     // runtime, or afterTurn event is dropped.
-    if (!settled && !isCardSettlement && bindUnboundRun(event)) {
+    if (!settled && !isCardSettlement && bindUnboundRun(event, deps)) {
       const lifecycle = runLifecycles.get(event.runId);
       if (lifecycle) {
         void reapOrphanedRuns(
