@@ -1731,6 +1731,9 @@ struct SpawnedCodex {
     child: Child,
     server: AppServer,
     stderr_buf: Arc<Mutex<String>>,
+    /// Startup-only files (read-only home, staged protocol catalog) must stay
+    /// alive until the app-server process has exited and been reaped.
+    _staging_guard: Option<codex_read_only::StagedHomeGuard>,
     /// Kill-on-close job guard (Windows): drops after teardown, sweeping any
     /// grandchild the CLI orphaned before `taskkill /T` could see a tree.
     #[cfg(windows)]
@@ -1770,6 +1773,7 @@ fn spawn_app_server(command: &mut Command, workspace: &Path) -> Result<SpawnedCo
         child,
         server: AppServer::new(Arc::new(TokioMutex::new(Some(stdin))), stdout),
         stderr_buf: spawn_stderr_capture(stderr),
+        _staging_guard: None,
         #[cfg(windows)]
         _tree_guard: tree_guard,
     })
@@ -2559,6 +2563,22 @@ fn plan_decision_host_command(
     provider: Option<&serde_json::Value>,
     channel_env: &HashMap<String, String>,
 ) -> Result<BuiltCommand, String> {
+    plan_decision_host_command_with_home(
+        req,
+        bin,
+        provider,
+        channel_env,
+        &super::codex_home(),
+    )
+}
+
+fn plan_decision_host_command_with_home(
+    req: &SendRequest,
+    bin: &str,
+    provider: Option<&serde_json::Value>,
+    channel_env: &HashMap<String, String>,
+    native_home: &Path,
+) -> Result<BuiltCommand, String> {
     let mut built = super::codex::CodexEngine.host_command(req, bin)?;
     built.command.current_dir(&req.workspace);
     for (key, value) in channel_env {
@@ -2566,12 +2586,13 @@ fn plan_decision_host_command(
     }
     if let Some(provider) = provider {
         super::codex::apply_channel(&mut built.command, provider, channel_env, req)?;
-        super::codex::apply_custom_provider_collaboration_compat(
+        super::codex::apply_custom_provider_collaboration_compat_with_home(
             &mut built,
             bin,
             provider,
             channel_env,
             req,
+            native_home,
         )?;
     }
     Ok(built)
@@ -2587,7 +2608,7 @@ async fn start_decision_turn(
     view: &mut TurnView,
     req: &SendRequest,
     built: BuiltCommand,
-    _staging_guard: codex_read_only::StagedHomeGuard,
+    staging_guard: codex_read_only::StagedHomeGuard,
     killed: &Arc<AtomicBool>,
     virtual_pid: u32,
     check: &DecisionCheck,
@@ -2605,6 +2626,7 @@ async fn start_decision_turn(
             return Err(error);
         }
     };
+    spawned._staging_guard = Some(staging_guard);
     view.exit_unconfirmed = true;
     core.registry
         .set_stdin(&core.run_id, Arc::clone(&spawned.server.stdin));
@@ -4624,6 +4646,98 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             super::super::cleanup_staged_files(&built.cleanup_files);
         }
         std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn plan_decisions_respect_explicitly_disabled_multi_agent() {
+        let fixture = std::env::temp_dir().join(format!(
+            "ccgui-codex-plan-disabled-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&fixture).unwrap();
+        std::fs::write(
+            fixture.join("config.toml"),
+            "[features]\nmulti_agent = false\nmulti_agent_v2 = false\n",
+        )
+        .unwrap();
+        let provider = json!({"settingsConfig": {"config":
+            "model_provider = \"relay\"\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n"
+        }});
+        let review = next_turn_review();
+
+        for (decision, feedback) in [
+            (PlanDecision::Approve, None),
+            (PlanDecision::RequestChanges, Some("收紧范围")),
+        ] {
+            let spec = decision_spec(&review, decision, feedback).unwrap();
+            let req = SendRequest {
+                session_id: Some(review.session_id.clone()),
+                workspace: PathBuf::from(&review.workspace_path),
+                prompt: spec.prompt,
+                prompt_contributions: Vec::new(),
+                native_compact: false,
+                images: Vec::new(),
+                model: None,
+                effort: None,
+                service_tier: None,
+                permission: Some(spec.permission),
+                additional_dirs: Vec::new(),
+                provider_id: Some("custom".into()),
+                computer_use: None,
+                memory_bot: None,
+                allowed_tools: None,
+                no_tools: false,
+            };
+            let built = plan_decision_host_command_with_home(
+                &req,
+                "fake-bin",
+                Some(&provider),
+                &HashMap::new(),
+                &fixture,
+            )
+            .unwrap();
+
+            let config = command_overrides(&built.command);
+            assert!(config
+                .get("features")
+                .and_then(toml::Value::as_table)
+                .and_then(|features| features.get("multi_agent"))
+                .is_none());
+            assert!(config
+                .get("features")
+                .and_then(toml::Value::as_table)
+                .and_then(|features| features.get("multi_agent_v2"))
+                .is_none());
+            assert!(config.get("model_catalog_json").is_none());
+            assert!(built.cleanup_files.is_empty());
+        }
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawned_codex_holds_staging_guard_until_it_is_dropped() {
+        let fixture =
+            std::env::temp_dir().join(format!("ccgui-codex-staging-{}", uuid::Uuid::new_v4()));
+        let staged = fixture.join("staged");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("models.json"), "{}").unwrap();
+        #[cfg(windows)]
+        let mut command = Command::new("cmd");
+        #[cfg(windows)]
+        command.args(["/C", "pause"]);
+        #[cfg(unix)]
+        let mut command = Command::new("sleep");
+        #[cfg(unix)]
+        command.arg("10");
+
+        let mut spawned = spawn_app_server(&mut command, &fixture).unwrap();
+        spawned._staging_guard = Some(codex_read_only::StagedHomeGuard(vec![staged.clone()]));
+        assert!(staged.exists());
+
+        drop(spawned);
+
+        assert!(!staged.exists(), "staged catalog outlived the app-server");
+        std::fs::remove_dir_all(fixture).ok();
     }
 
     #[test]
