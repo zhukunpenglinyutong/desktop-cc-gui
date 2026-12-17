@@ -1662,7 +1662,7 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     None
 }
 
-/// 一份 rollout 的文件头结论：属于哪条会话，以及文件头之外还有没有正文。
+/// 一份 rollout 的文件头结论：属于哪条会话，以及文件头里有没有可展示的正文。
 pub(super) struct CodexRolloutHead {
     pub owner: Option<String>,
     pub has_body: bool,
@@ -1674,10 +1674,11 @@ pub(super) struct CodexRolloutHead {
 /// 消息也读不出来（评审实测）。把它当成这条会话的当前正文，打开会变成 0 条、建索引
 /// 0 条；删除时它还会排在真有正文的副本之后，把那份正文一起带走。
 ///
-/// “有正文”的判定刻意只看文件头（与 `codex_rollout_owner` 共用同一份读取预算）：
-/// `session_meta` 之后出现任何不是 `session_meta` / `turn_context` 的行就算有。
-/// ponytail: 文件头之后只有 token_count 这类事件行时仍算“有”，那点误差比每次打开
-/// 都把整份 rollout 读一遍便宜；真要精确到消息级就改调 `scan_summary_file`。
+/// “有正文”走**正式消息解析**（`lines_have_display_rows`：打开/建索引同一份提取器与
+/// 规范化），不按原始行类型逐个排除——评审实测只写了 `session_meta` 加一条
+/// `event_msg/task_started` 的明文被类型表当成了正文。读取预算与 `codex_rollout_owner`
+/// 相同，仍只看文件头：Codex 的问答就在 `session_meta` 之后，不为此把整份 rollout 读
+/// 一遍。
 pub(super) fn codex_rollout_head(path: &Path) -> std::io::Result<CodexRolloutHead> {
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
     /// 文件头最多读这么多压缩字节；解出来另有上限（见 `zstd_prefix`）。
@@ -1698,9 +1699,8 @@ pub(super) fn codex_rollout_head(path: &Path) -> std::io::Result<CodexRolloutHea
     } else {
         input
     };
+    let mut values = Vec::new();
     let mut owner = None;
-    let mut after_meta = false;
-    let mut has_body = false;
     for (index, line) in head.split(|&byte| byte == b'\n').enumerate() {
         let Ok(text) = std::str::from_utf8(line) else {
             continue;
@@ -1708,8 +1708,7 @@ pub(super) fn codex_rollout_head(path: &Path) -> std::io::Result<CodexRolloutHea
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
             continue;
         };
-        let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if kind == "session_meta" {
+        if value.get("type").and_then(|v| v.as_str()) == Some("session_meta") {
             // 身份只看 payload.id：`source.subagent` 是侧栏过滤，与归属无关。
             if owner.is_none() && index < OWNER_HEAD_LINES {
                 owner = value
@@ -1720,18 +1719,14 @@ pub(super) fn codex_rollout_head(path: &Path) -> std::io::Result<CodexRolloutHea
                     .filter(|id| !id.is_empty())
                     .map(str::to_string);
             }
-            after_meta = true;
-            continue;
         }
-        if after_meta && kind != "turn_context" {
-            has_body = true;
-            break;
-        }
+        values.push(value);
     }
+    let has_body = super::extract::lines_have_display_rows("codex", &values);
     Ok(CodexRolloutHead { owner, has_body })
 }
 
-/// 一份 rollout 有没有可读正文（只看文件头，判据见 `CodexRolloutHead`）。
+/// 一份 rollout 里有没有可展示的正文（只看文件头，判据见 `CodexRolloutHead`）。
 ///
 /// 读不出来一律算没有：调用方此时要么已经核对过归属（读得出），要么本来就在挑
 /// “哪份副本能展示”。
@@ -1818,6 +1813,21 @@ fn zstd_prefix(input: &[u8], max_bytes: usize) -> Vec<u8> {
     out
 }
 
+/// 所有 rollout 目录里的文件（**一次**枚举）。
+///
+/// 删除流程靠它把“列目录失败”提前到动任何文件之前，并且只枚举一遍：评审实测的旧
+/// 顺序是“先删登记位置、再全局找待删文件”，无关的归档子目录不可列出时报错时原件
+/// 已经消失。枚举错误必须上报（`walk_codex_rollout_files` 只把 NotFound 当不存在）。
+pub(super) fn codex_rollout_files() -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    walk_codex_rollout_files(&mut |path| {
+        out.push(path.to_path_buf());
+        Ok(())
+    })?;
+    out.sort();
+    Ok(out)
+}
+
 /// 枚举 codex 会话目录里本应用删除流程留下的待处理文件对应的**原 rollout 路径**
 /// （`.rollout-….jsonl[.zst][.ccgui-backup].deleting-<uuid>`）。数据库行已被旧
 /// 版本重扫清掉时，重试删除靠它找回残留；调用方仍按归属核对，不会动别人的文件。
@@ -1847,56 +1857,6 @@ pub(super) fn codex_pending_rollout_paths() -> Result<Vec<PathBuf>, String> {
         let original_path = path.with_file_name(base);
         if seen.insert(original_path.clone()) {
             out.push(original_path);
-        }
-        Ok(())
-    })?;
-    out.sort();
-    Ok(out)
-}
-
-/// 登记路径下的副本全都不在了时，按**文件名**在其它 rollout 目录里找回这条会话。
-///
-/// Codex 会在 `sessions` 与 `archived_sessions` 之间移动文件（评审实测：扫描后把 A
-/// 移走、不重扫就删除，删除报成功，下一次扫描 A 又出现）。名字只是候选：找到的每
-/// 一份都再核一次 `session_meta` 的 id，别人的文件不碰。
-pub(super) fn codex_relocated_rollout_paths(
-    path: &Path,
-    session_id: &str,
-) -> Result<Vec<PathBuf>, String> {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return Ok(Vec::new());
-    };
-    // 按 stem 匹配两种名字：移动的同时也可能换了存储格式（压缩 ↔ 明文）。
-    let Some(stem) = name
-        .strip_suffix(".jsonl.zst")
-        .or_else(|| name.strip_suffix(".jsonl"))
-    else {
-        return Ok(Vec::new());
-    };
-    let names = [format!("{stem}.jsonl"), format!("{stem}.jsonl.zst")];
-    let dir = path.parent();
-    let mut out = Vec::new();
-    walk_codex_rollout_files(&mut |candidate| {
-        let Some(candidate_name) = candidate.file_name().and_then(|n| n.to_str()) else {
-            return Ok(());
-        };
-        if !names.iter().any(|name| name == candidate_name) {
-            return Ok(());
-        }
-        if candidate.parent() == dir {
-            return Ok(());
-        }
-        match codex_rollout_owner(candidate) {
-            Ok(Some(owner)) if owner == session_id => out.push(candidate.to_path_buf()),
-            Ok(_) => {}
-            // 同名但读不出归属：既不能当成这条会话去删，也不能当成“没有这份文件”，
-            // 否则会一边报删除成功、一边把可读正文留在盘上。
-            Err(error) => {
-                return Err(format!(
-                    "无法确认 {} 的会话归属：{error}",
-                    candidate.display()
-                ))
-            }
         }
         Ok(())
     })?;

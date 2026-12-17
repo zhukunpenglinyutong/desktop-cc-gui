@@ -4664,6 +4664,30 @@ mod tests {
         std::fs::write(path, format!("{}\n", lines.join("\n"))).unwrap();
     }
 
+    /// 扫描只收录**登记过**的工作区里的文件；这些用例的 rollout 头写的是 `/ws`。
+    fn register_ws(db: &crate::db::Db) {
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id,path,name) VALUES('w','/ws','ws')",
+                [],
+            )
+            .unwrap();
+    }
+
+    /// 明文副本只写了一行完整 `session_meta` 加一条任务开始事件，没有任何问答。
+    fn write_codex_rollout_with_a_status_event(path: &Path, session_id: &str) {
+        let lines = [
+            serde_json::json!({"type":"session_meta","payload":{"id":session_id,"cwd":"/ws"}})
+                .to_string(),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}})
+                .to_string(),
+        ];
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, format!("{}\n", lines.join("\n"))).unwrap();
+    }
+
     fn write_compressed_codex_rollout(path: &Path, session_id: &str, first: &str, reply: &str) {
         let plain = path.with_file_name(format!(
             "{}.plain.tmp",
@@ -4769,6 +4793,288 @@ mod tests {
 
 
 
+
+    /// 评审复现（第 6 轮 · 问题 1）：同主名的压缩 A 与明文 B 是**两条**会话
+    /// （`session_meta.payload.id` 不同，文件名里的 UUID 对应 B）。删除 A 不能连带
+    /// 删掉 B 的图像原始字节附属文件 `.ccgui-originals-*`——它们没有 `session_meta`，
+    /// 归属只能跟着**名字上挂的那个 rollout** 走。
+    #[test]
+    fn deleting_a_codex_session_keeps_another_sessions_image_originals() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = scratch.0.join(".codex/sessions/2026/12/13");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "rollout-2026-12-13T00-07-00-c";
+        let compressed = dir.join(format!("{stem}.jsonl.zst"));
+        let plain = dir.join(format!("{stem}.jsonl"));
+        write_compressed_codex_rollout(&compressed, "sid", "A 提问", "A 回答");
+        write_codex_rollout(&plain, "other", "B 提问", "B 回答");
+        let own_sidecar = dir.join(format!("{stem}.jsonl.zst.ccgui-originals-own"));
+        let foreign_sidecar = dir.join(format!("{stem}.jsonl.ccgui-originals-other"));
+        std::fs::write(&own_sidecar, b"\x89PNG A original").unwrap();
+        std::fs::write(&foreign_sidecar, b"\x89PNG B original").unwrap();
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+
+        assert!(!compressed.exists(), "A's rollout must go");
+        assert!(
+            !own_sidecar.exists(),
+            "A's own image originals must still go with A"
+        );
+        assert!(plain.exists(), "B's rollout must be kept");
+        assert!(
+            foreign_sidecar.exists(),
+            "B's image originals must be kept: they hang on B's filename"
+        );
+        assert_eq!(codex_row_count(&db, "sid"), 0);
+    }
+
+    /// 评审复现（第 6 轮 · 问题 2）：明文只写了一行完整 `session_meta` 加一条任务
+    /// 开始事件（`event_msg/task_started`），没有任何问答。把这种原始行当正文会让它
+    /// 盖住压缩正文：打开 0 条、重扫后仍 0 条。判据必须走正式消息解析。
+    #[test]
+    fn opening_a_codex_session_ignores_a_plaintext_that_has_no_messages() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = scratch.0.join(".codex/sessions/2026/12/13");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-13T00-08-00-s.jsonl.zst");
+        let plain = dir.join("rollout-2026-12-13T00-08-00-s.jsonl");
+        write_compressed_codex_rollout(&compressed, "sid", "压缩里的提问", "压缩里的回答");
+        write_codex_rollout_with_a_status_event(&plain, "sid");
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+        let page = load_session_page_blocking(&db, "codex", "sid", None, None, false).unwrap();
+        assert_eq!(
+            page.messages.len(),
+            2,
+            "messages: {:?}",
+            page.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>()
+        );
+
+        register_ws(&db);
+        crate::history::scanner::scan_with(&db, || {}).unwrap();
+        let count: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT message_count FROM sessions WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2, "the scan must index the copy that has messages");
+        let page = load_session_page_blocking(&db, "codex", "sid", None, None, false).unwrap();
+        assert_eq!(page.messages.len(), 2);
+    }
+
+    /// 评审复现（第 6 轮 · 问题 2 的后半）：让移除**没有消息的明文**失败时，唯一
+    /// 可读的压缩正文必须还在；重试才把两份都清掉。
+    #[test]
+    fn a_failed_codex_delete_keeps_the_body_when_the_plaintext_has_only_a_status_event() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = scratch.0.join(".codex/sessions/2026/12/13");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-13T00-08-01-t.jsonl.zst");
+        let plain = dir.join("rollout-2026-12-13T00-08-01-t.jsonl");
+        write_compressed_codex_rollout(&compressed, "sid", "压缩提问", "压缩回答");
+        write_codex_rollout_with_a_status_event(&plain, "sid");
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+        fail_next_removal(&plain);
+        let error = delete_session_blocking(&db, "codex", "sid").unwrap_err();
+        assert!(error.contains("rollout-2026-12-13T00-08-01-t"), "{error}");
+        assert!(
+            compressed.exists(),
+            "the only readable body must survive a failed delete"
+        );
+        assert!(plain.exists());
+        assert_eq!(codex_row_count(&db, "sid"), 1);
+
+        register_ws(&db);
+        crate::history::scanner::scan_with(&db, || {}).unwrap();
+        let page = load_session_page_blocking(&db, "codex", "sid", None, None, false).unwrap();
+        assert_eq!(page.messages.len(), 2);
+
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+        assert!(!plain.exists() && !compressed.exists());
+        assert_eq!(codex_row_count(&db, "sid"), 0);
+    }
+
+    /// 评审复现（第 6 轮 · 问题 3）：归档目录下另有一个**无关**子目录不可列出时，
+    /// 删除要先报错，不能已经删掉原件。所有目录枚举、归属核对与可回退的改名都必须
+    /// 排在不可逆删除之前。
+    #[test]
+    fn a_listing_error_in_an_archive_subdir_is_reported_before_removing_anything() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let archived = scratch.0.join(".codex/archived_sessions/2026/12/13");
+        std::fs::create_dir_all(&archived).unwrap();
+        let compressed = archived.join("rollout-2026-12-13T00-09-00-l.jsonl.zst");
+        write_compressed_codex_rollout(&compressed, "sid", "提问", "回答");
+        // 与这条会话无关的空子目录：只要列不出来，就说明“查不清还有没有残留”。
+        let unrelated = scratch.0.join(".codex/archived_sessions/locked");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        super::super::discovery::fail_read_dir(&unrelated);
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+        let error = delete_session_blocking(&db, "codex", "sid").unwrap_err();
+        assert!(error.contains("locked"), "{error}");
+        assert!(
+            compressed.exists(),
+            "the only copy must survive a listing error"
+        );
+        assert_eq!(codex_row_count(&db, "sid"), 1);
+
+        super::super::discovery::resume_read_dir(&unrelated);
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+        assert!(!compressed.exists());
+        assert_eq!(codex_row_count(&db, "sid"), 0);
+    }
+
+    /// 同上，用真实目录权限（评审在 macOS 上用的 `0311`）。root 环境列得出来就跳过。
+    #[cfg(unix)]
+    #[test]
+    fn a_real_unlistable_archive_subdir_is_reported_before_removing_anything() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let archived = scratch.0.join(".codex/archived_sessions/2026/12/13");
+        std::fs::create_dir_all(&archived).unwrap();
+        let compressed = archived.join("rollout-2026-12-13T00-09-01-m.jsonl.zst");
+        write_compressed_codex_rollout(&compressed, "sid", "提问", "回答");
+        let unrelated = scratch.0.join(".codex/archived_sessions/locked");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o311)).unwrap();
+        if std::fs::read_dir(&unrelated).is_ok() {
+            // root 无视目录权限：这条用例在这里没有意义。
+            std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+        let error = delete_session_blocking(&db, "codex", "sid").unwrap_err();
+        assert!(error.contains("locked"), "{error}");
+        assert!(
+            compressed.exists(),
+            "the only copy must survive a listing error"
+        );
+
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o755)).unwrap();
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+        assert!(!compressed.exists());
+    }
+
+    /// 评审复现（第 6 轮 · 问题 4 第一行）：把压缩 A 移到 `archived_sessions`，原目录
+    /// 换成同主名但**不同 id** 的明文 B，不重扫就删除。只看“登记位置还有没有文件”
+    /// 会把 B 当成 A 还在，于是漏掉真正移动到归档目录的那一份。
+    #[test]
+    fn deleting_a_codex_session_finds_it_after_a_move_when_the_old_path_is_occupied() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let sessions = scratch.0.join(".codex/sessions/2026/12/13");
+        let archived = scratch.0.join(".codex/archived_sessions/2026/12/13");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        let name = "rollout-2026-12-13T00-10-00-r.jsonl.zst";
+        let old = sessions.join(name);
+        write_compressed_codex_rollout(&old, "sid", "A 提问", "A 回答");
+        let moved = archived.join(name);
+        std::fs::rename(&old, &moved).unwrap();
+        let foreign = sessions.join("rollout-2026-12-13T00-10-00-r.jsonl");
+        write_codex_rollout(&foreign, "other", "B 提问", "B 回答");
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        // 索引还指着移动前的路径，且没有重扫。
+        register_history_source(&db, "codex", "sid", &old);
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+
+        assert!(!moved.exists(), "the copy moved to archived_sessions must go");
+        assert!(foreign.exists(), "another session's copy must be kept");
+        assert_eq!(codex_row_count(&db, "sid"), 0);
+    }
+
+    /// 评审复现（第 6 轮 · 问题 4 第二行）：明文时代的编辑备份留在旧目录，原件
+    /// 改成压缩版并移到归档目录、重扫后索引指向归档位置。删除后旧目录的
+    /// `.ccgui-backup` 仍能读出修改前的回答——名单必须覆盖活动与归档两个目录。
+    #[test]
+    fn deleting_a_codex_session_removes_a_backup_left_in_the_old_directory() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let sessions = scratch.0.join(".codex/sessions/2026/12/13");
+        let archived = scratch.0.join(".codex/archived_sessions/2026/12/13");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        let stem = "rollout-2026-12-13T00-11-00-b";
+        let plain = sessions.join(format!("{stem}.jsonl"));
+        write_codex_rollout(&plain, "sid", "修改前的提问", "修改前的回答");
+        let backup = sessions.join(format!("{stem}.jsonl.ccgui-backup"));
+        std::fs::copy(&plain, &backup).unwrap();
+        // 修改后的原件换成压缩版并移到归档目录。
+        write_compressed_codex_rollout(
+            &archived.join(format!("{stem}.jsonl.zst")),
+            "sid",
+            "修改后的提问",
+            "修改后的回答",
+        );
+        std::fs::remove_file(&plain).unwrap();
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_ws(&db);
+        crate::history::scanner::scan_with(&db, || {}).unwrap();
+        let indexed: String = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT file_path FROM sessions WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(indexed.contains("archived_sessions"), "{indexed}");
+
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+        assert!(!archived.join(format!("{stem}.jsonl.zst")).exists());
+        assert!(
+            !backup.exists(),
+            "the backup left in the old directory must be cleaned up too"
+        );
+        assert_eq!(codex_row_count(&db, "sid"), 0);
+    }
+
+    /// 评审复现（第 6 轮 · 问题 4 第三行）：图像原始字节附属文件被认领改名后中断，
+    /// 待删的隐藏文件不在“常规备份列表”里（原名已经不在了），重试删除必须认回去。
+    #[test]
+    fn retrying_a_codex_delete_removes_a_claimed_image_sidecar() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = scratch.0.join(".codex/sessions/2026/12/13");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = dir.join("rollout-2026-12-13T00-12-00-i.jsonl.zst");
+        write_compressed_codex_rollout(&compressed, "sid", "提问", "回答");
+        let sidecar = dir.join("rollout-2026-12-13T00-12-00-i.jsonl.zst.ccgui-originals-abc");
+        std::fs::write(&sidecar, b"\x89PNG original").unwrap();
+        let pending = claim_codex_target(&sidecar, "sid", &[]).unwrap();
+        assert!(!sidecar.exists() && pending.exists());
+
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&db, "codex", "sid", &compressed);
+        delete_session_blocking(&db, "codex", "sid").unwrap();
+
+        assert!(!compressed.exists());
+        assert!(
+            !pending.exists(),
+            "the claimed image sidecar must not survive the delete"
+        );
+        assert_eq!(codex_row_count(&db, "sid"), 0);
+    }
 
     /// 打开 A 不能读到同名的 B：压缩 A 先入库，随后同目录出现同名不同 ID 的明文
     /// B（扫描只会收 B）。解析路径必须先核对**请求的会话 id**，再在匹配的副本里
