@@ -3,8 +3,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { sessionMenuRegistry, workspaceMenuRegistry } from "@ccgui/plugin-sdk";
 import { useChatStore } from "@/features/chat/store";
+import { useWorktreeStore } from "@/features/worktree/store";
 import { AiChatSidebar } from "./ai-chat-sidebar";
 import type { AiChatRepo } from "./ai-chat-sidebar";
+import i18n from "@/lib/i18n";
 
 // jsdom 没有 Tauri 宿主，真实 isWeb 为 true；默认沿用它，单个用例再切到桌面端。
 const platform = vi.hoisted(() => ({ isWeb: true }));
@@ -16,7 +18,10 @@ vi.mock("@/lib/platform", async (importOriginal) => ({
 }));
 
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string, values?: Record<string, unknown>) => {
+    if (key === "chat.archivedWorkspaces") return `${key} ${String(values?.count ?? "{{count}}")}`;
+    return key.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(values?.[name] ?? `{{${name}}}`));
+  } }),
   // The palette's content-hit rows format relative time via the real i18n
   // instance (time.ts), which initializes i18next with this plugin.
   initReactI18next: { type: "3rdParty", init: () => {} },
@@ -34,6 +39,7 @@ let root: Root;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   useChatStore.setState({ workspaces: [] });
+  useWorktreeStore.setState({ collapsedGroups: {} });
   localStorage.clear();
   node = document.createElement("div");
   document.body.append(node);
@@ -58,6 +64,86 @@ async function render(repos: AiChatRepo[]) {
     root.render(<AiChatSidebar repos={repos} />);
   });
 }
+
+it("workspace / archived tabs filter only the middle list and expose count and keyboard selection", async () => {
+  const workspaces = [repo("workspace-a", true), repo("workspace-b")];
+  const archived = [{ id: "old-a", label: "old-a", threads: [] }];
+  await act(async () => {
+    root.render(<AiChatSidebar repos={workspaces} archivedRepos={archived} />);
+  });
+
+  const workspacesTab = node.querySelector<HTMLButtonElement>('#sidebar-workspaces-tab');
+  const archivedTab = node.querySelector<HTMLButtonElement>('#sidebar-archived-tab');
+  if (!workspacesTab || !archivedTab) throw new Error("workspace/archive tabs not rendered");
+  expect(workspacesTab.getAttribute("role")).toBe("tab");
+  expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
+  expect(archivedTab.getAttribute("aria-selected")).toBe("false");
+  expect(workspacesTab.getAttribute("aria-controls")).toBe("sidebar-workspaces-panel");
+
+  expect(archivedTab.textContent).toBe("chat.archivedWorkspaces 1");
+  expect(archivedTab.querySelector("[aria-label='1']")).toBeNull();
+
+  const workspacePanel = node.querySelector<HTMLElement>("#sidebar-workspaces-panel");
+  const archivedPanel = node.querySelector<HTMLElement>("#sidebar-archived-panel");
+  if (!workspacePanel || !archivedPanel) throw new Error("tab panels missing");
+  workspacePanel.scrollTop = 24;
+  await act(async () => workspacePanel.dispatchEvent(new Event("scroll")));
+
+  await act(async () => archivedTab.click());
+  expect(archivedTab.getAttribute("aria-selected")).toBe("true");
+  expect(workspacePanel.getAttribute("aria-hidden")).toBe("true");
+  expect(node.textContent).toContain("old-a");
+  archivedPanel.scrollTop = 12;
+  await act(async () => archivedPanel.dispatchEvent(new Event("scroll")));
+  expect(archivedPanel.scrollTop).toBe(12);
+
+  await act(async () => workspacesTab.click());
+  expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
+  expect(node.querySelector('[data-workspace-id="workspace-a"]')).toBeTruthy();
+  expect(archivedTab.getAttribute("aria-selected")).toBe("false");
+  expect(workspacePanel.scrollTop).toBe(24);
+  const workspaceArrow = new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true });
+  await act(async () => workspacesTab.dispatchEvent(workspaceArrow));
+  expect(archivedTab.getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(archivedTab);
+  const archiveArrow = new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true });
+  await act(async () => archivedTab.dispatchEvent(archiveArrow));
+  expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(workspacesTab);
+});
+it("adds bottom scroll safety to the V1 middle scroll container", async () => {
+  await act(async () => {
+    root.render(<AiChatSidebar repos={[{ id: "parent", label: "parent", defaultOpen: true, threads: [], worktrees: [{ id: "parent::final", label: "final-worktree", defaultOpen: true, threads: [{ id: "final-thread", label: "final child thread", time: "" }], worktree: { branch: "pr-1865-fix" } }] }]} archivedRepos={[{ id: "archived", label: "archived", threads: [] }]} />);
+  });
+  const tabPanel = node.querySelector<HTMLElement>('[role="tabpanel"]');
+  if (!tabPanel) throw new Error("sidebar tabpanel scroll container missing");
+  expect(tabPanel.className).toContain("pb-12");
+  expect(tabPanel.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+  const archivedTab = node.querySelector<HTMLButtonElement>('#sidebar-archived-tab');
+  if (!archivedTab) throw new Error("archive tab missing");
+  expect(archivedTab.textContent).toBe("chat.archivedWorkspaces 1");
+});
+
+it("real Chinese and English archive translations include the count once", async () => {
+  await i18n.changeLanguage("zh");
+  expect(i18n.t("chat.archivedWorkspaces", { count: 2 })).toBe("已归档 (2)");
+  await i18n.changeLanguage("en");
+  expect(i18n.t("chat.archivedWorkspaces", { count: 2 })).toBe("Archived (2)");
+  await i18n.changeLanguage("zh");
+});
+
+it("flat workspace lists remain an ungrouped workspace drop target", async () => {
+  await render([repo("flat-a"), repo("flat-b")]);
+  expect(node.querySelector('[data-workspace-drop-target=""]')).toBeTruthy();
+});
+
+it("the visible workspace header accepts ungrouping when every workspace is grouped", async () => {
+  const grouped = repo("grouped");
+  await act(async () => root.render(<AiChatSidebar repos={[grouped]} sections={[{ id: "g", name: "Group", repos: [grouped] }]} />));
+  const header = node.querySelector<HTMLButtonElement>('#sidebar-workspaces-tab');
+  expect(header?.getAttribute("data-workspace-drop-target")).toBe("");
+  expect(node.querySelectorAll('[data-workspace-drop-target=""]')).toHaveLength(1);
+});
 
 it("remembers which workspaces the user expanded", async () => {
   // The bug: expansion lived in component state, so every restart reopened
@@ -177,12 +263,12 @@ it("收起会话列表时裁切高度而不做透明度淡出", async () => {
   await act(async () => rowFor("a").click());
 
   const panel = [...node.querySelectorAll<HTMLElement>("[aria-hidden]")].find((el) =>
-    (el.getAttribute("class") ?? "").includes("grid-rows-"),
+    (el.getAttribute("class") ?? "").includes("transition-[height]"),
   );
   if (!panel) throw new Error("no collapse panel");
-  expect(panel.className).toContain("grid-rows-[0fr]");
+  expect(panel.className).toContain("transition-[height]");
   expect(panel.className).not.toMatch(/opacity-0/);
-  expect(panel.querySelector(".min-h-0.overflow-clip")).toBeTruthy();
+  expect(panel.querySelector(".min-h-0.min-w-0")).toBeTruthy();
   // Still in the DOM so the height can clip shut; the next workspace must
   // not see a faded copy of these rows.
   expect(namedThreadCount()).toBe(3);
@@ -621,7 +707,7 @@ it("collapsed workspace groups keep their rows mounted for instant re-expand", a
   // Rows stay mounted under a clipped + inert region: remounting them would
   // recreate the row avatar <img> and flash the folder fallback on re-expand.
   const region = [...node.querySelectorAll<HTMLElement>("[aria-hidden='true']")].find(
-    (el) => (el.getAttribute("class") ?? "").includes("grid-rows-[0fr]"),
+    (el) => (el.getAttribute("class") ?? "").includes("transition-[height]"),
   );
   if (!region) throw new Error("no collapsed group region");
   expect(region.hasAttribute("inert")).toBe(true);
@@ -815,26 +901,66 @@ it("WORKTREES 分组折叠走高度动画：内容随收起动画卸载后才离
   });
 
   const region = worktreeDisclosure();
-  expect(region.className).toContain("grid-rows-[1fr]");
+  expect(region.className).toContain("transition-[height]");
 
   vi.useFakeTimers();
   try {
-    await act(async () => rowFor("worktree.groupLabel").click());
+    const row = () => rowFor("worktree.groupLabel");
+    const disclosure = region;
+    const realRect = disclosure.getBoundingClientRect.bind(disclosure);
+    let rectHeight = 120;
+    vi.spyOn(disclosure, "getBoundingClientRect").mockImplementation(() => {
+      const rect = realRect();
+      return { ...rect, height: rectHeight, top: 0, bottom: rectHeight } as DOMRect;
+    });
+    const regionHeight = () => disclosure.getBoundingClientRect().height;
+    const pendingBeforeClose = vi.getTimerCount();
+    await act(async () => row().click());
 
     // Collapsed now, but the rows stay mounted so the height can clip shut.
-    expect(region.className).toContain("grid-rows-[0fr]");
-    expect(region.className).toContain("transition-[grid-template-rows]");
+    expect(region.className).toContain("transition-[height]");
     expect(region.getAttribute("aria-hidden")).toBe("true");
     expect(region.hasAttribute("inert")).toBe(true);
     expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+    await act(async () => {
+      vi.advanceTimersByTime(80);
+    });
+    rectHeight = 70; // halfway down the real transition before reversing.
+    const midCollapseHeight = regionHeight();
+    expect(midCollapseHeight).toBe(70);
+    expect(vi.getTimerCount()).toBeGreaterThan(pendingBeforeClose);
 
+    await act(async () => row().click());
+    expect(region.getAttribute("aria-hidden")).toBe("false");
+    expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+    const reversalDuration = Number.parseFloat(region.style.transitionDuration);
+    expect(reversalDuration).toBeGreaterThan(0);
+    expect(reversalDuration).toBeLessThan(280);
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    const nextHeight = regionHeight();
+    expect(nextHeight).toBeGreaterThanOrEqual(midCollapseHeight);
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    rectHeight = 120;
+    expect(regionHeight()).toBeGreaterThanOrEqual(nextHeight);
+    expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+    await act(async () => {
+      vi.advanceTimersByTime(400);
+    });
+    expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
+
+    // Reverse a second close all the way to 0, then verify delayed unmount occurs.
+    await act(async () => row().click());
     await act(async () => {
       vi.advanceTimersByTime(350);
     });
     expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeNull();
 
     await act(async () => rowFor("worktree.groupLabel").click());
-    expect(region.className).toContain("grid-rows-[1fr]");
+    expect(region.className).toContain("transition-[height]");
     expect(region.getAttribute("aria-hidden")).toBe("false");
     expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
   } finally {
@@ -842,6 +968,53 @@ it("WORKTREES 分组折叠走高度动画：内容随收起动画卸载后才离
   }
 });
 
+it("WORKTREES 分组折叠立即尊重 reduced motion", async () => {
+  const media = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    matches: query === "(prefers-reduced-motion: reduce)",
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  }));
+  try {
+    await act(async () => {
+      root.render(
+        <AiChatSidebar
+          repos={[{
+            id: "a",
+            label: "a",
+            defaultOpen: true,
+            threads: [],
+            worktrees: [{
+              id: "a::pr-1865",
+              label: "pr-1865-fix",
+              threads: [{ id: "t-1", label: "线程一", time: "1m" }],
+              worktree: { branch: "pr-1865-fix", prNumber: 1865 },
+            }],
+          }]}
+        />,
+      );
+    });
+    vi.useFakeTimers();
+    const groupRow = rowFor("worktree.groupLabel");
+    const region = worktreeDisclosure();
+    try {
+      await act(async () => groupRow.click());
+      expect(region.style.height).toBe("0px");
+      vi.advanceTimersByTime(1000);
+      expect(region.querySelector('button[aria-label="pr-1865-fix"]')).toBeNull();
+      await act(async () => groupRow.click());
+      expect(region.style.transitionDuration).toBe("0ms");
+    } finally {
+      vi.useRealTimers();
+    }
+  } finally {
+    media.mockRestore();
+  }
+});
 it("收起的 worktree 子行聚合显示运行中状态点，展开后让位给各线程行", async () => {
   // 子行折叠时看不到线程行自己的呼吸点，不知道里面有没有会话在跑——
   // 聚合点把这层信息提到子行上；展开后各线程行已有自己的点，聚合点退出。
@@ -949,7 +1122,7 @@ it("工作区头行透传名下所有会话的运行状态（worktree 子级也�
 
 /** The innermost disclosure region holding the worktree child rows. */
 function worktreeDisclosure(): HTMLElement {
-  const regions = [...node.querySelectorAll<HTMLElement>('div[class*="grid-rows-"]')]
+  const regions = [...node.querySelectorAll<HTMLElement>('div[class*="transition-[height]"]')]
     .filter((el) => el.textContent?.includes("pr-1865-fix"));
   const region = regions[regions.length - 1];
   if (!region) throw new Error("no worktree group disclosure");

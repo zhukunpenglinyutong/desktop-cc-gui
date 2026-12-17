@@ -9,6 +9,7 @@ import {
   patchPlanReview,
   updatePendingPlanReviews,
 } from "./plan-review";
+import { computerUseRuns, ownsComputerUse, setComputerUseShortcut, releaseComputerUseIfIdle } from "./computer-use";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { pendingWorkspaceOfKey, dedupeTabs, persistTabs, sessionKey } from "./persistence";
@@ -30,7 +31,11 @@ import {
   appendToolMessages,
   applyPendingStream,
   bufferStreamPart,
+  cancelPendingQuestions,
   drainPending,
+  stoppingRuns,
+  hasUnackedSend,
+  noteSessionActivity,
   staleRunKey,
   migratePendingStream,
   moveSessionFlag,
@@ -1236,7 +1241,9 @@ export async function reapOrphanedRuns(
       continue;
     }
     const key = staleRunKey(runId);
-    if (key !== undefined) orphaned.push([runId, key]);
+    if (key !== undefined && !stoppingRuns.has(runId) && !interruptingRunTerminals.has(runId) && !hasUnackedSend(key)) {
+      orphaned.push([runId, key]);
+    }
   }
   settleOrphanedRuns(set, orphaned);
 }
@@ -1249,48 +1256,55 @@ export function settleOrphanedRuns(
   orphaned: Array<[string, string]>,
 ) {
   if (orphaned.length === 0) return;
-  for (const [runId] of orphaned) {
+  const byKey = new Map<string, string[]>();
+  for (const [runId, key] of orphaned) {
     runRouting.delete(runId);
     untrackRun(runId);
-    recordTerminal(runId, "error");
+    recordTerminal(runId, "error", true);
+    if (askLoops.get(key)?.runId === runId) askLoops.delete(key);
+    const ids = byKey.get(key);
+    if (ids) ids.push(runId);
+    else byKey.set(key, [runId]);
   }
-  // A replacement run may already own this session's buffer when liveRuns
-  // answers. Retire the orphan without stopping or draining its replacement.
+  // Drain a session only once, and never consume a replacement's buffer.
   const runningKeys = new Set(runRouting.values());
   for (const [runId, key] of orphaned) {
     dropRunUsage(runId);
-    // An orphaned run is exactly the case where done/error never arrive
-    // (engine hung or died), so settle its plugin lifecycle here: flush any
-    // buffered partial frame back to visible text like onError does, and
-    // deliver the terminal afterTurn — otherwise the lifecycle and capture
-    // buffer leak and a plugin that saw onTurnStarted waits forever.
     const buffered = flushInternalFrameDelta(runId);
     if (buffered && !runningKeys.has(key)) bufferStreamPart(key, "delta", buffered, null);
     finishRunLifecycle(runId, "failed");
   }
+  let releaseComputerUse = false;
   set((s) => {
     let streamingByKey = s.streamingByKey;
     let retryingByKey = s.retryingByKey;
     let bySession = s.bySession;
-    for (const [runId, key] of orphaned) {
-      if (runningKeys.has(key)) continue;
-      retryingKeys.delete(key);
-      const pending = drainPending(key);
-      streamingByKey = setSessionFlag(streamingByKey, key, false);
-      retryingByKey = setSessionFlag(retryingByKey, key, false);
+    for (const [key, ids] of byKey) {
       const cur = bySession[key];
-      if (cur?.streaming || cur?.retry) {
-        if (bySession === s.bySession) bySession = { ...s.bySession };
-        bySession[key] = {
-          ...cur,
-          messages: settleLiveRows(applyPendingStream(cur, pending, cur.activeModel, cur.activeEffort)),
-          settledRunIds: rememberSettledRun(cur, runId),
-          streaming: false, turnStartedAt: null, turnUsage: null, retry: null, compaction: null,
-        };
+      const idle = !runningKeys.has(key) && !hasUnackedSend(key);
+      if (idle) {
+        retryingKeys.delete(key);
+        streamingByKey = setSessionFlag(streamingByKey, key, false);
+        retryingByKey = setSessionFlag(retryingByKey, key, false);
       }
+      const pending = idle ? drainPending(key) : null;
+      if (!cur) continue;
+      const messages = idle
+        ? settleLiveRows(applyPendingStream(cur, pending, cur.activeModel, cur.activeEffort))
+        : cur.messages;
+      if (bySession === s.bySession) bySession = { ...s.bySession };
+      bySession[key] = {
+        ...cur,
+        messages: cancelPendingQuestions(messages, ids),
+        settledRunIds: rememberSettledRun(cur, ...ids),
+        ...(idle && { streaming: false, turnStartedAt: null, turnUsage: null, retry: null, compaction: null }),
+      };
+      if (ids.some(id => ownsComputerUse(cur, id))) releaseComputerUse = true;
     }
+    if (releaseComputerUse && computerUseRuns(s).length) releaseComputerUse = false;
     return { bySession, streamingByKey, retryingByKey };
   });
+  if (releaseComputerUse) setComputerUseShortcut(false);
 }
 
 function onUsage(
@@ -2088,6 +2102,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
     Object.keys(state.bySession).find((candidate) =>
       state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     ) ?? evictedKey;
+  if (key) noteSessionActivity(key);
   if (!key || state.archivedSessionKeys?.[key]) return;
   settledRuns.delete(event.runId);
   deps.set((s) => {
@@ -2152,8 +2167,8 @@ function adoptObservedRun(
 export { settledRuns };
 const MAX_SETTLED_RUNS = 256;
 
-function recordTerminal(runId: string, kind: "done" | "error") {
-  settledRuns.set(runId, { kind });
+function recordTerminal(runId: string, kind: "done" | "error", recovered = false) {
+  settledRuns.set(runId, { kind, ...(recovered && { recovered }) });
   if (settledRuns.size > MAX_SETTLED_RUNS) {
     settledRuns.delete(settledRuns.keys().next().value!);
   }
@@ -2188,6 +2203,18 @@ export function handleEngineEvents(
     )) {
       flushTools();
     }
+    // Plans outlive their run's terminal event: expire_parked_plans settles
+    // parked approvals after done/error at teardown (either order for a
+    // kill), so plan events must reach the switch even then.
+    const isPlanEvent =
+      event.kind === "plan_draft" ||
+      event.kind === "plan_review" ||
+      event.kind === "plan_review_settled";
+    const isCardSettlement =
+      event.kind === "question_settled" || event.kind === "plan_review_settled";
+    // User Stop has already settled the visible turn. In particular, its
+    // late done/error must not finish or drain a newer send on this key.
+    if (stoppingRuns.has(event.runId) && !isPlanEvent && !isCardSettlement) continue;
     const stopping = interruptingRunTerminals.get(event.runId);
     if (stopping && (event.kind === "done" || event.kind === "error")) {
       stopping.push(event);
@@ -2199,15 +2226,6 @@ export function handleEngineEvents(
     }
     const terminal = settledRuns.get(event.runId);
     const settled = terminal?.kind;
-    // Plans outlive their run's terminal event: expire_parked_plans settles
-    // parked approvals after done/error at teardown (either order for a
-    // kill), so plan events must reach the switch even then.
-    const isPlanEvent =
-      event.kind === "plan_draft" ||
-      event.kind === "plan_review" ||
-      event.kind === "plan_review_settled";
-    const isCardSettlement =
-      event.kind === "question_settled" || event.kind === "plan_review_settled";
     // EOF stderr/failure can follow Done, and the turn's final usage report
     // can trail either terminal event. Keep those, but never adopt the run
     // again or drain its queue a second time.
@@ -2263,13 +2281,14 @@ export function handleEngineEvents(
       }
       continue;
     }
+    // An open refresh check for this session must not trust its answer now.
+    noteSessionActivity(key);
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
     if (!settled && (event.kind === "done" || event.kind === "error")) {
       recordTerminal(event.runId, event.kind);
-      // Every turn funnels through here: drop the computer-use global
-      // Esc-to-stop so a system-wide hotkey never outlives its run. Arming
-      // is per computer-use send (messaging.ts); the call is idempotent.
-      void ipc.computerUseSetActive?.(false)?.catch(() => {});
+      if (runRouting.has(event.runId) && ownsComputerUse(state.bySession[key], event.runId)) {
+        releaseComputerUseIfIdle(state, event.runId);
+      }
     }
     if (!isPlanEvent && !isCardSettlement &&
       (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {

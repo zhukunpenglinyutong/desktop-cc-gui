@@ -66,10 +66,11 @@
 
 ### 2.4 展开 / 收起动效
 
-- **把下面内容推开的展开/收起一律做高度过渡，不允许条件渲染直接闪现**（`{open && …}` 少了过渡就是瞬间抽走 / 塞回）。实现统一用 CSS `grid-template-rows: 1fr ⇄ 0fr`，让浏览器插值轨道高度、兄弟行被平滑推开；不用 `max-height` 猜高度，也不用 JS 逐帧量高。现成实现两处，不要另起：侧栏树/列表用 `src/components/application/ai-chat/repo-tree.tsx` 的 `SidebarDisclosure`（`WorktreeGroup` 分组与线程列表共用：`300ms` + `ease-in-out` + `motion-reduce:transition-none`）；消息/面板级折叠用 `src/components/application/collapsible/collapsible.tsx` 的 `Collapsible`（额外 `opacity` + `visibility` 收尾，时长由调用点给）。**展开时不要强制 `visibility: visible`**：让内容继承祖先的 visibility，否则藏在隐藏页签/幕布（`visibility: hidden`）里的折叠内容仍会绘制——编辑器查找的替换行曾因此在切到下一个文件页签后残留。两者都只转箭头方向（`transition-transform duration-150` + 展开时 `rotate-90`）并同步 `aria-expanded`。
-- **收起过程中内容保持挂载，动画结束才卸载**：内容要在关闭动画期间留在 DOM 里（`SIDEBAR_COLLAPSE_MS` = 300ms 后卸载，顺带回收分页等组件内状态，下次展开回到第一页），否则收起读起来是「啪」地消失。**例外：工作区分组**（`workspace-sections.tsx`）用 `SidebarDisclosure` 的 `keepMounted`，收起结束后行仍留在 DOM（`inert` + `aria-hidden`，不可点不可聚焦）——行首头像一旦卸载，重新展开时新的 `<img>` 会先闪回文件夹图标；行内线程列表仍照常收起卸载（分组收起时 `RepoItem` 收到折叠的 `open`，分页状态照常回收）。
+- **把下面内容推开的展开/收起一律做高度过渡，不允许条件渲染直接闪现**（`{open && …}` 少了过渡就是瞬间抽走 / 塞回）。侧栏树/列表用 `src/components/application/ai-chat/repo-tree.tsx` 的 `SidebarDisclosure`：测量内容自然高度并过渡裁切容器的 `height`，按剩余位移与中断进度动态调整时长（默认展开 240ms、收起 160ms，反向切换 160–280ms），反向点击沿当前高度续播。完全展开时恢复 `height: auto`，普通列表和分组列表分页后立即适应新内容。回归测试在新行出现时直接验证按钮命中，不额外等待固定时长。减弱动态效果时直接到终态。消息/面板级折叠用 `src/components/application/collapsible/collapsible.tsx` 的 `Collapsible`（额外 `opacity` + `visibility` 收尾，时长由调用点给）。**展开时不要强制 `visibility: visible`**：让内容继承祖先的 visibility，否则藏在隐藏页签/幕布里的折叠内容仍会绘制。两者都同步箭头方向与 `aria-expanded`。
+- **收起过程中内容保持挂载，动画结束才卸载**：内容要在关闭动画期间留在 DOM 里，动画结束后卸载以回收分页状态；再次展开从第一页开始。收起区域同步设 `inert` + `aria-hidden`，动画期间不可点、不可聚焦。**例外：工作区分组**（`workspace-sections.tsx`）用 `keepMounted`，行留在 DOM 以保留头像节点身份；线程列表仍照常收起卸载。
 - **不用 `opacity` 淡出列表行**：列表淡出会在下方内容上留一帧合成残影（`repo-tree.tsx` 的注释记录了这次事故）；只裁切高度。收起期间给区域 `aria-hidden="true"` + `inert`，键盘与读屏不进入被裁掉的内容。长消息的「展开全文」（`CollapsibleMessage`，`max-height` + 渐变遮罩）是把气泡裁短而不是推动兄弟行，属于另一类视觉，不在这条规则内。
-- **回归**：`tests/browser/sidebar-collapse.html` 逐帧采样「WORKTREES」分组与 worktree 子行的展开/收起高度——每个方向必须经过 ≥3 个中间帧、收起期间行仍在 DOM（只有首尾两个值＝直接跳变）；`ai-chat-sidebar.test.tsx` 覆盖收起后 300ms 才卸载。
+- **侧栏底部空间与点击区域**：滚动区保留 `pb-12`，让末尾会话在 961×430 矮窗口仍可滚入可视区。用 `elementFromPoint` 检查切换前后末条子会话和「已归档」页签均可点击，固定导航和底栏设置不能遮挡点击区域。
+- **回归**：`tests/browser/sidebar-collapse.html` 自动逐帧断言「WORKTREES」分组收起、重新展开和 worktree 子行展开：每次高度变化至少经过 3 个中间帧，收起过程中内容仍挂载；页面保留手动动效预览。
 
 ## 3. 状态与可用性
 
@@ -80,6 +81,12 @@
 - **会话标题** 侧栏、搜索、页签、分屏、进行中监控、通知和归档优先显示自定义标题，再用会话标题。已收录的会话没有有效标题时显示「未命名会话」，不截取 ID 代替标题。回归见 `use-chat-sidebar.test.tsx`、`session-search-palette.test.tsx` 和 `history::scanner`。
 
 - **侧栏长标题** 工作区名称和会话标题超出可用宽度时单行省略。展开工作区分组、引擎分组或 worktree 时，长标题不得撑宽整组。悬停工作区行时，右侧「新建会话」和「移除工作区」按钮在侧栏最窄宽度（200px）下也应完整可见、可点击。回归见 `tests/browser/sidebar-loaded-sessions.html`。
+
+- **工作区 / 已归档页签**：侧栏中部用两个页签切换工作区列表与已归档列表；已归档页签直接显示本地化计数（中文「已归档 (n)」、英文「Archived (n)」），计数只渲染一次。桌面端在「工作区」页显示一个「添加工作区」按钮。空间不足时操作按钮整体换行。200px 侧栏下，中英韩页签、筛选和添加按钮必须互不遮挡，文字和数量可见。切到「已归档」时隐藏操作按钮并保持标题区高度，避免滚动位置变化。
+
+- **工作区拖放与归档** 拖到「已归档」页签时高亮，松手只触发归档。拖到「工作区」页签可移出分组。只有在原分区内排序才提交预览顺序，释放到空白区或取消手势时恢复原顺序，不移动、不归档。拖拽和右键归档共用确认框。确认「一并归档」后，父工作区和全部 worktree 子项去重后一次保存，保留原有归档项。取消不写入，写入失败时保留原列表并提示错误。
+
+- **页签分页与滚动保留**：工作区和已归档页签各自保留列表分页与 `scrollTop`。点击「加载更多」后切到另一个页签再切回，已加载条目和原滚动位置必须恢复；列表在 DOM 中保活以避免重新分页。工作区分组（含新建的空分组）创建后立即可见。回归见 `tests/browser/workspace-drag.html`、`tests/browser/workspace-tab-roundtrip.html`、`tests/browser/sidebar-narrow-english.html`。
 
 - **侧栏已加载会话就地收束**：工作区 / worktree 的会话列表点击「加载更多」后，左侧树线外侧显示向上收束按钮；按钮占据列表最左侧独立的 28px 栏，覆盖当前列表高度；分页按钮和引擎分组标题从栏右侧开始，二者的左侧内边距与分组箭头均不能被收束栏遮挡。折叠区域使用不建立滚动容器的裁切，让箭头从栏顶部开始并随侧栏内容滚动吸附在可视顶部。点击只把该列表分页恢复到初始页，不折叠工作区、不切换当前对话、不影响其他工作区；随后仍可正常「加载更多」。按引擎分组时同样恢复各引擎的初始条数，保留引擎分组的展开状态。底部「收起」保留；两处收起都会将焦点移至本列表「加载更多」，并将恢复后的短列表滚入可视区。会话的 hover / 选中底色与点击命中区保持一致，仅铺在会话按钮上；左侧收束按钮与会话按钮的点击区域分离，整行仍保留右键菜单与组内悬停操作。按钮沿用语义配色与 `lucide` 向上箭头，提供中英韩提示与键盘焦点环；初始页不显示。
 
@@ -113,7 +120,7 @@
 - **引擎不支持电脑操控时必须明说**：`engineSupportsComputerUse` 读引擎能力位（`EngineInfo.supportsComputerUse`），为假时发送前拒绝并在会话错误条给出原因，不静默降级成普通对话；设置页按引擎列出支持情况（判定用精确文案，不能按“支持”子串误判“不支持”）。
 - **权限行读真实系统状态**：`computer_use_permission_status` 决定已授权/未授权，`osPermissionsRequired` 为假（Windows/Linux）时显示“无需额外授权”而非未授权行，不追一条系统从不要的授权；macOS 的授权入口是「打开系统设置」按钮深链到对应面板（`computer_use_open_permission_settings`），页面不提供拖拽 App 图标的引导，也不暗示点一下就能自动授予。
 - **虚拟光标由 App 强制显示，不是设置项**：运行期间 `cu_overlay.rs` 跟随每个动作目标显示指针，模型侧没有可关闭它的工具；提示词只能说明它存在（独立驱动程序 `ccgui-computer-use` 中 mcp.rs 的 MCP `instructions`），不能决定其可见性。
-- **急停只在电脑操控回合期间武装**：`computerUseSetActive` 在发送时武装、回合终止（`engine-events.ts` 的 `done`/`error`）时解除，全局 Esc 不超出它的运行期。
+- **急停只在电脑操控回合期间武装**：发送时启用全局 Esc。按下后按运行编号停止本窗口发起、仍在运行的电脑操控回合，切换页签或刷新其他会话不改变停止对象。普通回合结束不解除快捷键。最后一个电脑操控回合完成、失败、停止或经宿主确认已结束时，释放 Esc。
 - **排队行可上下调序**：排队卡片每行在发送 / 移除之外给「上移 / 下移」箭头（`message-queue.tsx` 的 `onMove` → store 的 `moveQueued(id, "up" | "down")`），仅在队列多于一行时渲染；首尾行各有一个方向禁用（`disabled:cursor-default` + 降透明，不隐藏，控件不换位）。箭头按用户看到的列表方向移动——卡片是「最新在上、队首在下」，所以上移 = 更晚发送、下移 = 更早发送（`moveQueued` 里 `up` 即数组后移一位；越界与未知 id 为 no-op），行首编号随重排实时重算。回归：`message-queue.test.tsx`、`queue-drain.test.ts`。
 - **编辑结果和改动统计**：同名工具并发时按调用编号配对，带编号的结果找不到原调用时不得覆盖其他行。明确失败的编辑保留调用参数与错误结果，不把请求里的差异当作生效预览，也不计入「已编辑」及增删行数。一次调用部分成功时，变更通知和统计只采用引擎确认写入的文件，各自使用自己的差异。早期历史没有结果标记时沿用原有路径统计。跨端中途加入时，历史页和实时结果无论谁先到，都沿用引擎的调用编号。重开 Pi / OMP 会话时保留失败标记和错误详情。
 - **同一文件的展示和计数**。状态栏、行数统计与插件通知按会话工作区识别相对路径和绝对路径。一次调用里同一文件只算一次，优先使用该文件的差异，其次使用修改前后的内容。分次编辑在同一文件下累加行数，工作区外的同名文件按完整路径区分。
@@ -452,7 +459,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 | MCP 服务「重新生成」访问凭证 | `src/features/settings/McpServerSection.tsx` | **不加反馈**（先确认） | 轮换不是刷新；旧凭证立刻失效，所以先 `ConfirmDialog`（danger），新凭证的末 4 位随即换上 |
 | Git 任务管理「刷新」 | `ccgui-plugin/git-tasks/main.js` | `useRunningFeedback` 等价实现（0.6s 转圈 → 900ms 对号，失败复位） | 独立 ESM 插件（`exec:gh` / `exec:git`），不导入宿主 hook；重读当前预设下的议题 / PR 与预设计数。缺省不接入新的宿主依赖 |
 | Git 任务管理「重新读取工作区与仓库」 | 同上 | **不加反馈** | 弹层内的菜单项，点击即关闭入口（同「重新加载」成功后按钮消失一类）；加载态由选择器自身的分组转圈与计数表达。重读 `ctx.workspaces.list` + git remote 解析 + `gh repo list` |
-| 会话右键「刷新渲染」 | `src/components/application/ai-chat/thread-context-menu.tsx`、`src/features/chat/use-chat-sidebar.ts`、`src/features/chat/components/MessageTimeline.tsx` | 菜单点击即关闭；幕布中显示刷新图标（`animate-refresh-spin`）与加载文案 | 成功以目标幕布更新表达，不为消失的菜单项硬留对号；失败 `actionError` 横幅，旧内容不丢。首次页强制绕过原生解析缓存，其余页沿用同次缓存；不重载整个应用。内置编辑器保存成功后，对聊天中已载入的该会话自动走同一路径（不切页签） |
+| 会话右键「刷新渲染」 | `src/components/application/ai-chat/thread-context-menu.tsx`、`src/features/chat/use-chat-sidebar.ts`、`src/features/chat/components/TabStripContextMenu.tsx`（会话页签右键）、`src/features/chat/components/MessageTimeline.tsx` | 菜单点击即关闭；幕布中显示刷新图标（`animate-refresh-spin`）与加载文案 | 成功以目标幕布更新表达，不为消失的菜单项硬留对号；失败 `actionError` 横幅，旧内容不丢。首次页强制绕过原生解析缓存，其余页沿用同次缓存；不重载整个应用。内置编辑器保存成功后，对聊天中已载入的该会话自动走同一路径（不切页签）。发送尚未确认时保留现有内容。只要有关联的运行编号，即使运行标记已消失，也先向宿主确认（`live_runs`）。仍在运行则提示先停止，确认失败则提示原因。确认期间发生发送、恢复、出字或结束就放弃旧答复。停止、删除、归档会静默取消查询。手动刷新和自动清理都只撤下已确认结束的回合所属的提问与工具授权卡。缓存淘汰后仍可接收明确的续答通知。加载旧页时刷新会重读包含该页的窗口，迟到的旧页不再写入。侧栏仅在接受刷新且用户未切到其他页面时才切换并清除未读标记。页签入口只对已列入会话列表的原生会话显示，不切换当前页 |
 | 接力引擎列表 | `ccgui-plugin/ccgui-plugin-plan-execute-relay/main.js` | 异步动作期间禁用，失败行内告警 | 独立 ESM 插件的文本动作；不导入宿主私有反馈 hook。刷新仅重读可用引擎、渠道名和模型，不触发模型请求 |
 | 用量与限额「刷新」（状态栏面板 / 概览 / 限额页） | `ccgui-plugin-usage-limits/src/ui/feedback.tsx`（`RefreshButton`，用于 `status/Popover.tsx`、`page/UsagePage.tsx`） | `useRunningFeedback` 等价实现（0.6s 转圈 → 900ms 对号，失败复位） | 独立插件，不导入宿主 hook。概览刷新走 `ctx.usage.refresh()`（增量）；面板与限额页同时刷新限额，任一启用平台失败（离线 / 限流 / 403）不出对号。面板打开时数据超过 60 秒自动按同一反馈刷新 |
 | 用量与限额「重新扫描全部」 | `ccgui-plugin-usage-limits/src/ui/Rescan.tsx` | 进度语言（`Loader2` + 百分比，`ctx.usage.onScanProgress`） | 不是刷新：从头重读磁盘上全部日志，已被 CLI 清理的旧日志对应的用量保留，所以不走破坏性确认；宿主 60 秒冷却，冷却中的报错以 `role="alert"` 行内显示 |
@@ -473,7 +480,8 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 
 | 版本 | 时间 | 内容 |
 |---|---|---|
-| v1.59 | 2026-12-17 | §3、§4 明确 Pi 工作区授权和会话恢复、OMP 工作区扩展与独立进程、Web 限制和文件树固定根行的操作。 |
+| v1.60 | 2026-12-17 | 刷新渲染保护停止与重发、后台续答、分页及后续导航。全局 Esc 跟随电脑操控回合（#1390）。§3、§7 同步 |
+| v1.59 | 2026-12-15 | 「刷新渲染」新增会话页签右键入口；会话仍显示运行中时先向宿主确认，回合已不在运行就收尾后重读；确认期间的发送、回合活动与删除会作废确认，侧栏入口在刷新被接受后才切换会话（#1390）。§7 同步 |
 | v1.58 | 2026-12-15 | §3.1 区分压缩请求、进行中和已完成，补充同轮配对与用量归属。 |
 | v1.57 | 2026-12-15 | §5、§7 补充 Git 差异预览在分组变动、空结果和读取失败时的反馈与重试行为。 |
 | v1.56 | 2026-12-15 | §3 补充跨端历史回填、压缩标记、编辑统计和 Windows Antigravity 授权变更时的会话归属。 |
