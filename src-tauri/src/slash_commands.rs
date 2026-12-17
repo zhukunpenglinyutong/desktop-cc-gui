@@ -1,10 +1,10 @@
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// 冷启动兜底：CLI 上报的名单按工作区落盘（见模块文档）。
-mod snapshot;
+pub(crate) mod snapshot;
 
 /// Catalog discovery for the composer's `/` picker (ported from
 /// desktop-cc-gui's claude_commands.rs, extended past the two Claude
@@ -18,7 +18,7 @@ mod snapshot;
 ///   invoked as `/name` by the CLI;
 /// - cli: names the engine advertises in `system/init` but that have no file
 ///   under these roots (built-in commands, plugin commands/skills, MCP
-///   prompts). They are a workspace-scoped runtime snapshot, not disk data;
+///   prompts). They are a workspace-scoped snapshot of the latest Claude init;
 ///   the picker still sends `/name` to the same CLI.
 ///
 /// Markdown stays on disk; only the metadata the menu renders crosses IPC.
@@ -257,70 +257,6 @@ fn is_listable_cli_name(name: &str) -> bool {
         && !CLI_COMMAND_DENYLIST
             .iter()
             .any(|blocked| name.eq_ignore_ascii_case(blocked))
-}
-
-/// Command names the engine advertised in `system/init`, per workspace.
-/// Last init to arrive wins: every Claude launch for a workspace shares the
-/// user's plugin/config state, and a resumed process re-advertises on start.
-/// Empty on a fresh app run until this workspace's first init; the persisted
-/// snapshot (`snapshot`) restores the previous run's names in the meantime.
-fn advertised() -> &'static parking_lot::Mutex<HashMap<String, Vec<String>>> {
-    static CELL: OnceLock<parking_lot::Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
-    CELL.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
-}
-
-/// Canonical key for the run → workspace string captured at spawn: the
-/// picker later looks the snapshot up with the canonical root that
-/// `files::ensure_allowed` returned, so both sides must normalize alike.
-fn workspace_key(workspace: &str) -> String {
-    crate::files::canonicalize_lenient(Path::new(workspace))
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| workspace.to_string())
-}
-
-/// Record the command names a run's `system/init` advertised. The latest init
-/// wins; a late process overwrites the snapshot instead of rolling it back,
-/// matching what the next launch of the same CLI would show.
-pub(crate) fn record_advertised(run_id: &str, commands: Vec<String>) {
-    record_advertised_with_dir(run_id, commands, &snapshot::dir());
-}
-
-/// 记录本次 init 的名单并落盘。写盘只在名单有变化（或本进程首次记录）时
-/// 发生，失败也不影响本次会话——名单仍在内存里可用。
-fn record_advertised_with_dir(run_id: &str, commands: Vec<String>, dir: &Path) {
-    let Some(workspace) = crate::mcp::workspace_for_run(run_id) else {
-        return;
-    };
-    let key = workspace_key(&workspace);
-    let mut guard = advertised().lock();
-    let known = guard.get(&key).is_some();
-    let changed = guard.get(&key) != Some(&commands);
-    guard.insert(key.clone(), commands.clone());
-    drop(guard);
-    if changed || !known {
-        snapshot::store(dir, &key, &commands);
-    }
-}
-
-fn advertised_for(root: &Path) -> Vec<String> {
-    advertised_for_with_dir(root, &snapshot::dir())
-}
-
-/// 本进程的 init 名单优先；没有就从磁盘恢复上一次进程留下的名单（应用重启
-/// 后、该工作区还没跑过会话时 `/` 面板才不会空）。恢复的名单可能比当前 CLI
-/// 略旧，下一次 init 即覆盖。
-fn advertised_for_with_dir(root: &Path, dir: &Path) -> Vec<String> {
-    let key = root.to_string_lossy().into_owned();
-    if let Some(names) = advertised().lock().get(&key) {
-        return names.clone();
-    }
-    let restored = snapshot::load(dir, &key);
-    if restored.is_empty() {
-        return Vec::new();
-    }
-    // 恢复值进内存缓存：同一进程内不必每次重新读盘，init 到达时照常覆盖。
-    advertised().lock().insert(key, restored.clone());
-    restored
 }
 
 /// Final catalog: disk commands and skills first, engine-advertised names
@@ -641,10 +577,9 @@ fn list_slash_commands_blocking(
         .iter()
         .map(|(dir, source)| discover_skills_in(dir, source))
         .collect();
-    // Engine-advertised commands first, then commands, skills after: the
-    // menu groups by kind in catalog order, and per-kind merging keeps a
-    // same-named command and skill from shadowing each other.
-    let advertised = advertised_for(&root);
+    let advertised = snapshot::open(db, path, &root)
+        .map(|catalog| catalog.names())
+        .unwrap_or_default();
     Ok(merge_catalog(command_sources, skill_sources, advertised))
 }
 
@@ -797,145 +732,6 @@ mod tests {
         );
         let names: Vec<&str> = merged.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["loop"]);
-    }
-
-    #[test]
-    fn advertised_snapshot_matches_the_canonical_workspace_root() {
-        let dir = scratch_dir("advertised");
-        let snap = scratch_dir("advertised-snap");
-        let run_id = format!("run-slash-{}", std::process::id());
-        crate::mcp::register_run(&run_id, dir.to_str().unwrap());
-        record_advertised_with_dir(&run_id, vec!["loop".into()], &snap);
-        let root = crate::files::canonicalize_lenient(&dir).unwrap();
-        assert_eq!(
-            advertised_for_with_dir(&root, &snap),
-            vec!["loop".to_string()]
-        );
-    }
-
-    // ---- `/` 面板的冷启动快照（#1568 残留缺口）----
-
-    fn snapshot_ws(name: &str) -> (PathBuf, PathBuf, String) {
-        let snap = scratch_dir(&format!("snap-{name}"));
-        let ws = scratch_dir(&format!("snap-ws-{name}"));
-        let root = crate::files::canonicalize_lenient(&ws).unwrap();
-        let key = root.to_string_lossy().into_owned();
-        (snap, root, key)
-    }
-
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|name| name.to_string()).collect()
-    }
-
-    fn kinds(entries: &[SlashCommandEntry]) -> Vec<(&str, SlashEntryKind)> {
-        entries
-            .iter()
-            .map(|entry| (entry.name.as_str(), entry.kind))
-            .collect()
-    }
-
-    #[test]
-    fn restores_persisted_names_on_cold_start() {
-        let (snap, root, key) = snapshot_ws("restore");
-        let persisted = names(&["loop", "compact", "mempalace:search"]);
-        assert!(snapshot::store(&snap, &key, &persisted));
-
-        // 进程内没有 init 名单（应用刚启动 / 该工作区还没跑过会话）。
-        let restored = advertised_for_with_dir(&root, &snap);
-        assert_eq!(restored, persisted);
-
-        let merged = merge_catalog(Vec::new(), Vec::new(), restored);
-        assert_eq!(
-            kinds(&merged),
-            vec![
-                ("compact", SlashEntryKind::Cli),
-                ("loop", SlashEntryKind::Cli),
-                ("mempalace:search", SlashEntryKind::Cli),
-            ]
-        );
-    }
-
-    #[test]
-    fn damaged_snapshot_files_degrade_to_no_restore() {
-        let (snap, root, key) = snapshot_ws("damaged");
-        let path = snapshot::snapshot_path(&snap, &key);
-        assert!(fs::create_dir_all(&snap).is_ok());
-
-        let write = |value: serde_json::Value| {
-            fs::write(&path, value.to_string()).unwrap();
-        };
-        // 损坏（非 JSON）
-        fs::write(&path, "{not json").unwrap();
-        assert!(advertised_for_with_dir(&root, &snap).is_empty());
-        // 空文件
-        fs::write(&path, "").unwrap();
-        assert!(advertised_for_with_dir(&root, &snap).is_empty());
-        // 结构版本不符
-        write(serde_json::json!({"version": 99, "workspace": key, "commands": ["loop"]}));
-        assert!(advertised_for_with_dir(&root, &snap).is_empty());
-        // 工作区不符（哈希撞车 / 工作区改名）
-        write(serde_json::json!({"version": 1, "workspace": "other", "commands": ["loop"]}));
-        assert!(advertised_for_with_dir(&root, &snap).is_empty());
-        // 目录不存在
-        assert!(advertised_for_with_dir(&root, &snap.join("missing")).is_empty());
-    }
-
-    #[test]
-    fn unchanged_snapshot_is_not_rewritten() {
-        let (snap, _, key) = snapshot_ws("idempotent");
-        let first = names(&["loop"]);
-        assert!(snapshot::store(&snap, &key, &first));
-        let path = snapshot::snapshot_path(&snap, &key);
-        let written = fs::read_to_string(&path).unwrap();
-        assert!(
-            !snapshot::store(&snap, &key, &first),
-            "名单没变化就不该重写"
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), written);
-        assert!(snapshot::store(&snap, &key, &names(&["compact", "loop"])));
-        assert_eq!(snapshot::load(&snap, &key), names(&["compact", "loop"]));
-    }
-
-    #[test]
-    fn disk_entries_win_over_restored_names_and_dedupe() {
-        let (snap, root, key) = snapshot_ws("conflict");
-        assert!(snapshot::store(
-            &snap,
-            &key,
-            &names(&["loop", "LOOP", "bad name", "  ", "mempalace:search"])
-        ));
-        let restored = advertised_for_with_dir(&root, &snap);
-        let merged = merge_catalog(
-            vec![vec![mk_entry("loop", SlashEntryKind::Command)]],
-            Vec::new(),
-            restored,
-        );
-        // 磁盘用户命令胜出并保留自己的走源信息；大小写重复、带空格与空白
-        // 条目都不再产生第二行。
-        assert_eq!(
-            kinds(&merged),
-            vec![
-                ("loop", SlashEntryKind::Command),
-                ("mempalace:search", SlashEntryKind::Cli),
-            ]
-        );
-        assert_eq!(merged[0].source, "workspace");
-    }
-
-    #[test]
-    fn session_init_persists_names_per_workspace() {
-        let (snap, root, key) = snapshot_ws("persist");
-        let run_id = format!("run-slash-snap-{}", std::process::id());
-        crate::mcp::register_run(&run_id, root.to_str().unwrap());
-        record_advertised_with_dir(
-            &run_id,
-            names(&["loop", "superpowers:brainstorming"]),
-            &snap,
-        );
-        assert_eq!(
-            snapshot::load(&snap, &key),
-            names(&["loop", "superpowers:brainstorming"])
-        );
     }
 
     #[test]

@@ -1300,7 +1300,7 @@ async fn send_reserved(
     let db = Arc::clone(&state.db);
     let engine_for_launch = engine.clone();
     let workspace_for_launch = workspace_path.clone();
-    let (wsl_tp, mut launch, child_search_path) =
+    let (wsl_tp, mut launch, child_search_path, slash_catalog) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
             // Every user-granted directory rides along as a launch argument, so
@@ -1331,7 +1331,16 @@ async fn send_reserved(
                 no_tools,
                 wsl_tp.is_some(),
             )?;
-            Ok((wsl_tp, launch, resolve::cli_search_path()))
+            // Capture the local registration before spawn. A late init must
+            // never attach to a replacement workspace at the same path.
+            let slash_catalog = if engine_for_launch == "claude" && wsl_tp.is_none() {
+                crate::files::canonicalize_lenient(&launch.req.workspace)
+                    .ok()
+                    .and_then(|root| crate::slash_commands::snapshot::open(&db, &workspace_for_launch, &root))
+            } else {
+                None
+            };
+            Ok((wsl_tp, launch, resolve::cli_search_path(), slash_catalog))
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
@@ -1680,6 +1689,7 @@ async fn send_reserved(
         ctx,
         signature.map(|signature| (signature, workspace_path)),
         stderr_reset,
+        slash_catalog,
         #[cfg(windows)]
         agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
     ));

@@ -347,21 +347,19 @@ impl ClaudeEngine {
                     // under `commands/` or `skills/`, so the `/` picker would
                     // never discover them on its own. Capture the advertised
                     // names here and let the catalog merge them.
-                    let commands = value
-                        .get("slash_commands")
-                        .and_then(Value::as_array)
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::trim)
-                                .filter(|name| !name.is_empty())
-                                .map(str::to_string)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    if !commands.is_empty() {
-                        out.push(EngineEvent::SlashCommands(commands));
+                    if let Some(items) = value.get("slash_commands").and_then(Value::as_array) {
+                        let commands: Vec<_> = items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        // [] explicitly disables commands. Missing or malformed
+                        // data is not an authoritative update to the catalog.
+                        if items.is_empty() || !commands.is_empty() {
+                            out.push(EngineEvent::SlashCommands(commands));
+                        }
                     }
                     // `system/init` is the only place the CLI reports which MCP
                     // servers it actually loaded. Capture it as an engine event
@@ -1180,6 +1178,29 @@ mod tests {
         assert!(!out
             .iter()
             .any(|event| matches!(event, EngineEvent::SlashCommands(_))));
+    }
+
+    #[test]
+    fn slash_commands_distinguish_disabled_from_malformed_reports() {
+        for (payload, disabled) in [
+            (serde_json::json!([]), true),
+            (serde_json::json!(null), false),
+            (serde_json::json!("invalid"), false),
+            (serde_json::json!([7, "  "]), false),
+        ] {
+            let mut events = Vec::new();
+            ClaudeEngine::new().parse_line(
+                &serde_json::json!({
+                    "type": "system", "subtype": "init", "slash_commands": payload
+                }).to_string(),
+                &mut events,
+            );
+            let report = events.iter().find_map(|event| match event {
+                EngineEvent::SlashCommands(names) => Some(names.as_slice()),
+                _ => None,
+            });
+            assert_eq!(report, disabled.then_some(&[][..]), "{payload}");
+        }
     }
 
     #[test]

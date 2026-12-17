@@ -1,87 +1,264 @@
-//! 冷启动用的 `/` 补全名单快照。
-//!
-//! Claude CLI 在 `system/init` 里上报 `slash_commands`（内置命令、已启用插件
-//! 的命令/技能、MCP prompts）。这份名单原本只活在引擎进程里：应用重启后、
-//! 或该工作区还没跑过会话时，`/` 面板读到的是空表——用户行首敲 `/lo` 看不到
-//! `/loop`（issue #1568 的复现步骤）。这里把最后一次上报按工作区落盘，只作
-//! 冷启动兜底；下一次会话 init 一到就覆盖它（`slash_commands::merge_catalog`
-//! 的磁盘优先与去重规则不变）。
-//!
-//! 读取路径一律静默降级：文件缺失、损坏、版本不符、工作区不符都当"没有"，
-//! 绝不影响磁盘命令与技能这两类来源。写盘失败同理——内存名单照常可用。
+//! Claude 的 `/` 名单只用于冷启动。按工作区注册 ID 定位文件，另校验目录身份，
+//! 不信任没有区分引擎和目录的 v1 快照。文件里不保存工作区明文路径。
+//! 只有启动准备和菜单查询的 blocking 线程解析路径。stdout 只发布内存值。
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
-/// 文件结构版本：读取时版本不符当"没有"，不做兼容猜测；以后迁移只需抬版本
-/// 并在 `read` 里加分支。
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
+const MAX_BYTES: u64 = 1024 * 1024;
+const MAX_NAMES: usize = 8192;
 
 #[derive(Deserialize, Serialize)]
 struct SnapshotFile {
     version: u32,
-    /// 工作区根（规范化后的绝对路径）。文件名是它的哈希，读回时必须与当前
-    /// 根一致才采信，避免撞车或工作区改名后串到别的会话名单。
     workspace: String,
     commands: Vec<String>,
 }
 
-/// 快照目录：应用 home 下（`~/.ccgui-next/slash-commands/`），不走授权流程。
-pub(super) fn dir() -> PathBuf {
-    crate::paths::app_home().join("slash-commands")
+// 与应用数据库同目录，自动跟随便携数据目录，隔离不同的应用 home。
+fn snapshot_path(conn: &rusqlite::Connection, id: &str) -> Option<PathBuf> {
+    let home = Path::new(conn.path()?).parent()?;
+    Some(
+        home.join("slash-commands")
+            .join(format!("{:x}.json", Sha256::digest(id.as_bytes()))),
+    )
 }
 
-/// 一个工作区一个文件：sha256(规范化工作区路径) 的十六进制。路径本身不进
-/// 文件名（Windows 不允许反斜杠、长路径也难用作文件名）。
-pub(super) fn snapshot_path(dir: &Path, workspace: &str) -> PathBuf {
-    let digest = Sha256::digest(workspace.as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    dir.join(format!("{hex}.json"))
-}
-
-fn read(dir: &Path, workspace: &str) -> Option<SnapshotFile> {
-    let raw = std::fs::read_to_string(snapshot_path(dir, workspace)).ok()?;
-    if raw.trim().is_empty() {
+// 同一路径被另一个项目替换时，旧工作区的 ID 可能还在数据库里。
+// Unix 用设备号和 inode，Windows 用目录创建时间。目录内容变化不会改变这些值。
+fn directory_hash(root: &Path) -> Option<Sha256> {
+    let meta = root.metadata().ok()?;
+    if !meta.is_dir() {
         return None;
     }
-    let file: SnapshotFile = serde_json::from_str(&raw).ok()?;
-    if file.version != SNAPSHOT_VERSION || file.workspace != workspace {
-        return None;
-    }
-    Some(file)
-}
-
-/// 恢复的名单；任何异常一律返回空表（调用方按"没有历史名单"处理）。
-pub(super) fn load(dir: &Path, workspace: &str) -> Vec<String> {
-    read(dir, workspace)
-        .map(|file| file.commands)
-        .unwrap_or_default()
-}
-
-/// 名单有变化才落盘；返回是否真的写了。空名单不落盘（旧文件保留），
-/// 因为 init 报空只是"这次没上报"，不该抹掉上次可用的名单。
-pub(super) fn store(dir: &Path, workspace: &str, commands: &[String]) -> bool {
-    if commands.is_empty() {
-        return false;
-    }
-    if read(dir, workspace)
-        .map(|file| file.commands == commands)
-        .unwrap_or(false)
+    let mut hash = Sha256::new();
+    hash.update(root.as_os_str().as_encoded_bytes());
+    #[cfg(unix)]
     {
-        return false;
+        use std::os::unix::fs::MetadataExt;
+        hash.update(meta.dev().to_le_bytes());
+        hash.update(meta.ino().to_le_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        hash.update(meta.creation_time().to_le_bytes());
+    }
+    Some(hash)
+}
+
+fn read(path: &Path, workspace: &str) -> Option<Vec<String>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    let file: SnapshotFile = serde_json::from_slice(&raw).ok()?;
+    (file.version == SNAPSHOT_VERSION
+        && file.workspace == workspace
+        && file.commands.len() <= MAX_NAMES)
+        .then_some(file.commands)
+}
+
+/// Ok(false) 是已经一致，Err 才需要下次重试。明确的空数组也必须覆盖旧名单。
+fn store(path: &Path, workspace: &str, commands: &[String]) -> Result<bool, String> {
+    if read(path, workspace).as_deref() == Some(commands) {
+        return Ok(false);
     }
     let file = SnapshotFile {
         version: SNAPSHOT_VERSION,
         workspace: workspace.to_string(),
         commands: commands.to_vec(),
     };
-    let Ok(content) = serde_json::to_string(&file) else {
-        return false;
-    };
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
+    let content = serde_json::to_string(&file).map_err(|e| e.to_string())?;
+    if content.len() as u64 > MAX_BYTES {
+        return Err("snapshot too large".into());
     }
-    // 写临时文件再 rename：半文件不会被下次读取当成名单。
-    crate::settings::atomic_replace(&snapshot_path(dir, workspace), &content).is_ok()
+    fs::create_dir_all(path.parent().ok_or("missing snapshot directory")?)
+        .map_err(|e| e.to_string())?;
+    crate::settings::atomic_replace(path, &content)?;
+    Ok(true)
 }
+
+#[derive(Default)]
+struct State {
+    // None = 还没有读到名单，Some([]) = CLI 明确禁用。
+    names: Option<Arc<Vec<String>>>,
+    saved: bool,
+    writing: bool,
+    retired: bool,
+}
+
+pub(crate) struct Catalog {
+    path: PathBuf,
+    identity: String,
+    state: Mutex<State>,
+    // 同一注册 ID 的写、删除和退出 flush 串行。永不在 state 锁内等文件 I/O。
+    io: Arc<Mutex<()>>,
+}
+
+static CATALOGS: LazyLock<Mutex<HashMap<PathBuf, Arc<Catalog>>>> = LazyLock::new(Default::default);
+
+/// 启动时捕获句柄。工作区被移除或替换后，旧进程的迟到事件不能重新注册它。
+pub(crate) fn open(db: &crate::db::Db, path: &str, root: &Path) -> Option<Arc<Catalog>> {
+    let mut hash = directory_hash(root)?;
+    // 在释放读连接前登记句柄。删除提交后也通过同一连接定位文件，
+    // 因此已读到旧注册记录的查询不会在 forget 之后重新登记。
+    let conn = db.read();
+    let (id, meta): (String, Option<String>) = conn
+        .query_row(
+            "SELECT id, meta FROM workspaces WHERE path IN (?1, ?2) ORDER BY path = ?1 DESC LIMIT 1",
+            rusqlite::params![path, root.to_str()?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()?;
+    if crate::db::remote_workspace_meta(meta.as_deref()) {
+        return None;
+    }
+    let file = snapshot_path(&conn, &id)?;
+    hash.update(id.as_bytes());
+    let identity = format!("{:x}", hash.finalize());
+    let mut catalogs = CATALOGS.lock();
+    let io = if let Some(previous) = catalogs.get(&file) {
+        if previous.identity == identity {
+            return Some(Arc::clone(previous));
+        }
+        previous.state.lock().retired = true;
+        Arc::clone(&previous.io)
+    } else {
+        Arc::default()
+    };
+    let catalog = Arc::new(Catalog {
+        path: file.clone(),
+        identity,
+        state: Mutex::default(),
+        io,
+    });
+    catalogs.insert(file, Arc::clone(&catalog));
+    Some(catalog)
+}
+
+impl Catalog {
+    pub(crate) fn names(&self) -> Vec<String> {
+        let state = self.state.lock();
+        if state.retired {
+            return Vec::new();
+        }
+        if let Some(names) = state.names.clone() {
+            drop(state);
+            return names.as_ref().clone();
+        }
+        drop(state);
+        let restored = read(&self.path, &self.identity);
+        self.finish_restore(restored)
+    }
+
+    fn finish_restore(&self, restored: Option<Vec<String>>) -> Vec<String> {
+        let mut state = self.state.lock();
+        if state.retired {
+            return Vec::new();
+        }
+        // 即使读盘失败也要再查一次，读盘期间到达的 init 优先。
+        if state.names.is_none() {
+            state.names = restored.map(Arc::new);
+            state.saved = state.names.is_some();
+        }
+        state.names.as_deref().cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn record(self: &Arc<Self>, commands: Vec<String>) {
+        if commands.len() > MAX_NAMES
+            || commands.iter().map(String::len).sum::<usize>() > MAX_BYTES as usize
+        {
+            return;
+        }
+        let mut state = self.state.lock();
+        if state.retired || (state.saved && state.names.as_deref() == Some(&commands)) {
+            return;
+        }
+        state.names = Some(Arc::new(commands));
+        state.saved = false;
+        if !state.writing {
+            state.writing = true;
+            let catalog = Arc::clone(self);
+            tauri::async_runtime::spawn_blocking(move || catalog.persist());
+        }
+    }
+
+    pub(crate) fn persist(&self) {
+        let _io = self.io.lock();
+        loop {
+            let names = {
+                let state = self.state.lock();
+                if state.retired || !state.writing {
+                    return;
+                }
+                Arc::clone(state.names.as_ref().expect("pending write has names"))
+            };
+            let result = store(&self.path, &self.identity, &names);
+            if result.is_err() {
+                eprintln!("[slash] snapshot write failed, will retry on next init");
+            }
+            let mut state = self.state.lock();
+            // 写入期间收到新 init，只继续写最新值，旧写入不能标记新值已保存。
+            if state
+                .names
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &names))
+            {
+                state.saved = result.is_ok();
+                state.writing = false;
+                return;
+            }
+        }
+    }
+}
+
+pub(crate) fn forget(db: &crate::db::Db, id: &str) {
+    let Some(path) = snapshot_path(&db.read(), id) else {
+        return;
+    };
+    let catalog = CATALOGS.lock().remove(&path);
+    if let Some(catalog) = &catalog {
+        catalog.state.lock().retired = true;
+    }
+    let _io = catalog.as_ref().map(|catalog| catalog.io.lock());
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("[slash] failed to remove snapshot: {:?}", error.kind());
+        }
+    }
+}
+
+pub(crate) fn flush() {
+    let catalogs: Vec<_> = CATALOGS.lock().values().cloned().collect();
+    for catalog in catalogs {
+        catalog.persist();
+    }
+}
+
+#[cfg(test)]
+mod tests;

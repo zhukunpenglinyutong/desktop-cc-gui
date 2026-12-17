@@ -718,6 +718,7 @@ pub fn run() {
                 // Destroyed（见 quit_guard.rs），只走到这里：兜底落盘最后一次窗口
                 // 变化。其余平台窗口关闭时已 flush，这里重复写同一份快照，无害。
                 window_state::flush();
+                slash_commands::snapshot::flush();
                 if let Some(metrics) = app.try_state::<metrics::MetricsState>() {
                     metrics.stop();
                 }

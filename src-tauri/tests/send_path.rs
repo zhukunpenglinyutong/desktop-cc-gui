@@ -24,7 +24,7 @@ fn temp_home(tag: &str) -> std::path::PathBuf {
 fn write_fake_claude(dir: &std::path::Path) {
     let script = r#"#!/bin/sh
 read -r line
-echo '{"type":"system","subtype":"init","session_id":"fake-session-123"}'
+echo '{"type":"system","subtype":"init","session_id":"fake-session-123","slash_commands":["test-plugin:loop"]}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"from fake"}}}'
 echo '{"type":"result","subtype":"success","session_id":"fake-session-123","usage":{"input_tokens":10,"output_tokens":5}}'
@@ -104,6 +104,12 @@ async fn send_message_streams_events_end_to_end() {
     let (app, events) = build_app(&home);
     let state = app.state::<AppState>();
 
+    app.manage(Arc::clone(&state.db));
+    state.db.0.lock().execute(
+        "INSERT INTO workspaces(id,path,name) VALUES('send-test',?1,'test')",
+        [workspace.to_str().unwrap()],
+    ).unwrap();
+
     let result = engine::send_message(
         state,
         "claude".to_string(),
@@ -143,6 +149,17 @@ async fn send_message_streams_events_end_to_end() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+
+    let commands = ccgui_next_lib::slash_commands::list_slash_commands(
+        app.state::<Arc<Db>>(),
+        workspace.to_string_lossy().into_owned(),
+    )
+    .await
+    .unwrap();
+    assert!(commands.iter().any(|entry| {
+        entry.kind == ccgui_next_lib::slash_commands::SlashEntryKind::Cli
+            && entry.name == "test-plugin:loop"
+    }));
 
     let collected = events.lock().unwrap();
     let kinds: Vec<&str> = collected
