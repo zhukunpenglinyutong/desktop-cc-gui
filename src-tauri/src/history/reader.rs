@@ -1298,7 +1298,10 @@ fn codex_sidecar_ownership(
     session_id: &str,
     files: &[PathBuf],
 ) -> CopyOwnership {
-    let target_name = target.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let target_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
     if let Some(owner) = codex_sidecar_recorded_owner(target_name) {
         return if owner == session_id {
             CopyOwnership::Ours

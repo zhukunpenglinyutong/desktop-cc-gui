@@ -1740,7 +1740,9 @@ fn rollout_peek(path: &Path, budget: u64) -> std::io::Result<RolloutPeek> {
     use std::io::Read as _;
 
     let mut raw = Vec::new();
-    std::fs::File::open(path)?.take(budget).read_to_end(&mut raw)?;
+    std::fs::File::open(path)?
+        .take(budget)
+        .read_to_end(&mut raw)?;
     let read_to_eof = (raw.len() as u64) < budget;
     // 按魔数而不是扩展名判断是否压缩：备份文件（`<name>.ccgui-backup`）装的是
     // 明文，名字却以 `.zst.ccgui-backup` 结尾，按后缀猜会把明文当压缩读。
@@ -1785,10 +1787,7 @@ fn rollout_peek(path: &Path, budget: u64) -> std::io::Result<RolloutPeek> {
             }
             // “能不能当明文用”与 `identify_head` 同一套判据：要 id + 非空 cwd，
             // 且不是子代理转录本。
-            if plaintext
-                && identity.is_none()
-                && !identity_rejected
-                && index < ROLLOUT_OWNER_LINES
+            if plaintext && identity.is_none() && !identity_rejected && index < ROLLOUT_OWNER_LINES
             {
                 let payload = value.get("payload");
                 let id = payload
