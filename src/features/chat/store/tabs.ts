@@ -243,7 +243,9 @@ export function createTabActions(
         const current = bySession[cached];
         for (const id of current.settledRunIds ?? []) {
           const terminal = settledRuns.get(id);
-          if (terminal?.kind === "done") terminal.evictedKey = cached;
+          // A missed done can leave a parked Claude process waiting for
+          // follow-up. Keep its identity without retaining the transcript.
+          if (terminal?.kind === "done" || terminal?.recovered) terminal.evictedKey = cached;
         }
         const cards = current.messages.filter((m) =>
           m.question?.status === "pending" || (m.grant?.status === "pending" && m.path),

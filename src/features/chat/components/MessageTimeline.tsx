@@ -67,6 +67,7 @@ function forkAnchorFor(
 
 const TimelineRowView = memo(function TimelineRowView({
   row,
+  activeCompactCommand,
   workspacePath,
   turnLive,
   turnStartSeq,
@@ -82,6 +83,7 @@ const TimelineRowView = memo(function TimelineRowView({
   forkPending,
 }: {
   row: TimelineRow;
+  activeCompactCommand: boolean;
   workspacePath: string;
   /** True while the current turn is still streaming; suppresses the footer. */
   turnLive: boolean;
@@ -125,10 +127,9 @@ const TimelineRowView = memo(function TimelineRowView({
       </PluginBoundary>
     );
   }
-  // The compaction command renders in place, not as a bubble: one grey line
-  // that stays after the compaction ends. A reloaded transcript's compaction
-  // summary takes the same line in past tense.
-  if (row.kind === "curtain") return <CompactionCurtain done={row.done} />;
+  if (row.kind === "curtain") {
+    return <CompactionCurtain state={row.done ? "done" : activeCompactCommand ? "active" : "requested"} />;
+  }
   // Every process run — thinking, tools, or both — folds into the same
   // collapsed summary line ("思考 N 次 工具调用 M 次 >"); expanding shows
   // the per-step details.
@@ -177,14 +178,15 @@ const TimelineRowView = memo(function TimelineRowView({
  *  right-aligned line where the /compact bubble used to be. It belongs to the
  *  row, so it survives the compaction ending; the engine's own mid-turn
  *  compaction has no row and mounts this component as the tail instead.
- *  `done` is the past-tense variant: a compaction that already finished, read
- *  back from the transcript's summary row. */
-export function CompactionCurtain({ done }: { done?: boolean } = {}) {
+ *  An old command alone proves only that compaction was requested. */
+export function CompactionCurtain({ state = "active" }: { state?: "active" | "done" | "requested" } = {}) {
   const { t } = useTranslation();
+  const label = state === "done" ? t("chat.compactedContext")
+    : state === "requested" ? t("chat.compactionRequested") : t("chat.compactingContext");
   return (
     <div className="flex justify-end py-2 pr-1" data-testid="compaction-curtain">
       <span className="text-caption-1-medium text-text-tertiary">
-        {`< ${t(done ? "chat.compactedContext" : "chat.compactingContext")} >`}
+        {`< ${label} >`}
       </span>
     </div>
   );
@@ -892,10 +894,13 @@ export const MessageTimeline = memo(function MessageTimeline({
   const turnLive = streaming;
   // A second client can see a run's output before its prompt. Recompute from
   // the current layout because a late first page can renumber the live rows.
-  const turnStartSeq = useMemo(
-    () => streaming ? items[turnStartIndex(items, session.observedTurn)]?.seq ?? null : null,
+  const turnStart = useMemo(
+    () => streaming ? turnStartIndex(items, session.observedTurn) : null,
     [items, streaming, session.observedTurn],
   );
+  const turnStartSeq = turnStart == null ? null : items[turnStart]?.seq ?? null;
+  const compactCommandSeq = session.compaction?.automatic === false && turnStart != null
+    ? items[turnStart - 1]?.seq : undefined;
   // The tail item is the turn-status indicator (or the grey compaction line).
   // A compaction keeps it mounted even between sends, so the line does not
   // blink out in the gap between the compact turn and the resume turn.
@@ -1110,6 +1115,7 @@ export const MessageTimeline = memo(function MessageTimeline({
           >
             {virtualizer.getVirtualItems().map((item) => {
               const isTail = item.index >= rows.length;
+              const row = currentRows[item.index];
               return (
                 <div
                   key={item.key}
@@ -1167,7 +1173,8 @@ export const MessageTimeline = memo(function MessageTimeline({
                     )
                   ) : (
                     <TimelineRowView
-                      row={currentRows[item.index]}
+                      row={row}
+                      activeCompactCommand={row.kind === "curtain" && row.seq === compactCommandSeq}
                       workspacePath={workspacePath}
                       turnLive={turnLive}
                       turnStartSeq={turnStartSeq}

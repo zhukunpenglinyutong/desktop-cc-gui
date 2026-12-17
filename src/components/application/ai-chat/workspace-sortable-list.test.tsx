@@ -146,14 +146,17 @@ it("连续两次拖动时，上一次松开的延后检查不得取消新手势"
 });
 
 
-it.each(["移动到其他分组", "取消跨组移动", "在原分组内排序"])("既有工作区链路：%s", (scenario) => {
+it.each(["移动到其他分组", "取消跨组移动", "在原分组内排序", "移到工作区标题", "空白处松开"])("既有工作区链路：%s", (scenario) => {
   const commit = vi.fn();
   const move = vi.fn();
   const target = document.createElement("div");
-  target.setAttribute("data-workspace-drop-target", scenario === "在原分组内排序" ? "source" : "target");
+  target.setAttribute("data-workspace-drop-target", scenario === "在原分组内排序" ? "source" : scenario === "移到工作区标题" ? "" : "target");
+  const label = document.createElement("span");
+  label.textContent = "工作区";
+  target.append(label);
   document.body.append(target);
   const original = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
-  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => target });
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => label });
   try {
     act(() => root.render(
       <WorkspaceSortableList items={[{ id: "a" }, { id: "b" }]} sectionId="source" onReorder={commit} onDropToSection={move}
@@ -168,18 +171,21 @@ it.each(["移动到其他分组", "取消跨组移动", "在原分组内排序"]
     act(() => motion.reorder!(["b", "a"]));
     act(() => window.dispatchEvent(event("pointermove")));
     if (scenario !== "在原分组内排序") expect(target.getAttribute("data-drop-hover")).toBe("true");
+    // 上一次移动仍命中其他分组，释放位置必须独立判断。
+    if (scenario === "空白处松开") target.removeAttribute("data-workspace-drop-target");
     act(() => {
       window.dispatchEvent(event(scenario === "取消跨组移动" ? "pointercancel" : "pointerup"));
       motion.ends.get("a")!();
       vi.advanceTimersByTime(150);
     });
     expect(target.hasAttribute("data-drop-hover")).toBe(false);
-    if (scenario === "移动到其他分组") {
-      expect(move).toHaveBeenCalledExactlyOnceWith("a", "target");
+    if (scenario === "移动到其他分组" || scenario === "移到工作区标题") {
+      expect(move).toHaveBeenCalledExactlyOnceWith("a", scenario === "移到工作区标题" ? null : "target");
       expect(commit).not.toHaveBeenCalled();
-    } else if (scenario === "取消跨组移动") {
+    } else if (scenario === "取消跨组移动" || scenario === "空白处松开") {
       expect(move).not.toHaveBeenCalled();
       expect(commit).not.toHaveBeenCalled();
+      expect([...container.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["a", "b"]);
     } else {
       expect(move).not.toHaveBeenCalled();
       expect(commit).toHaveBeenCalledExactlyOnceWith(["b", "a"]);

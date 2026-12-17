@@ -179,7 +179,7 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const { t } = useTranslation();
   return (
-    <ModalShell onClose={onCancel} label={label}>
+<ModalShell onClose={onCancel} label={label}>
       <p className="text-body-medium text-text-primary">{message}</p>
       {children}
       <div className="mt-4 flex justify-end gap-2">

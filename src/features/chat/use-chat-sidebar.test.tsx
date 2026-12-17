@@ -13,11 +13,17 @@ import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { useChatStore } from "./store";
 import { UNBOUND_DRAFT_KEY } from "./store/persistence";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./store/stream";
 import { sessionFileLocation, useChatSidebar } from "./use-chat-sidebar";
 // 命名空间导入：vi.mocked 必须走属性访问，命名导入会抛错。
 import * as platform from "@/lib/platform";
 
+// Importing IPC registers settings://changed. Keep this jsdom suite off
+// the real web bridge and its reconnect timer.
+vi.mock("@/lib/transport", async original => ({
+  ...(await original<typeof import("@/lib/transport")>()),
+  listen: vi.fn(async () => () => {}),
+}));
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(async () => true) }));
 
 vi.mock("@/lib/ipc", async (importOriginal) => ({
@@ -30,8 +36,10 @@ vi.mock("@/lib/ipc", async (importOriginal) => ({
     listWorkspaces: vi.fn(async () => []),
     setWorkspacePinned: vi.fn(async () => {}),
     revealInFileManager: vi.fn(async () => {}),
-
-  
+    liveRuns: vi.fn(async () => []),
+    // Selecting a session after an accepted refresh reads its history.
+    listPlanReviews: vi.fn(async () => []),
+    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
   },
 }));
 vi.mock("@/lib/events", () => ({
@@ -791,5 +799,109 @@ describe("useChatSidebar memo stability on tab switches", () => {
       await act(async () => r.unmount());
       host.remove();
     }
+  });
+});
+
+describe("sidebar refresh keeps the current view until the refresh is accepted", () => {
+  const A: SessionMeta = { ...SESSION, sessionId: "s-a", title: "A" };
+  const B: SessionMeta = { ...SESSION, sessionId: "s-b", title: "B" };
+  const tabA = { engine: "codex", sessionId: "s-a", workspacePath: "/ws/a" };
+  const original = useChatStore.getState().reloadSession;
+  let handle: ReturnType<typeof useChatSidebar>;
+
+  function RefreshHarness() {
+    handle = useChatSidebar({
+      sessionById: new Map([A, B].map((session) => [`${session.engine}/${session.sessionId}`, session])),
+      threadStreaming: [],
+      threadRetrying: [],
+      collapseSidebarOnMobile: () => {},
+      composerInputRef: { current: null },
+      setDialog: () => {},
+    });
+    return null;
+  }
+
+  beforeEach(async () => {
+    useChatStore.setState({
+      activeEngine: "codex",
+      workspaces: [WS],
+      sessions: [A, B],
+      openTabs: [tabA],
+      active: tabA,
+      unseen: { "codex/s-b": true },
+      actionError: null,
+    });
+    useBrowserStore.setState({
+      tabs: [{ id: "b1", url: "https://example.com", title: "example" }],
+      activeId: "b1",
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root.render(<RefreshHarness />));
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    useChatStore.setState({ reloadSession: original });
+    useBrowserStore.setState({ tabs: [], activeId: null });
+  });
+
+  it("stays on A, keeps B unread and keeps the open surface when the refresh is refused", async () => {
+    const reloadSession = vi.fn(async () => {
+      useChatStore.setState({ actionError: i18n.t("chat.sessionRefreshRunning") });
+    });
+    await act(async () => useChatStore.setState({ reloadSession }));
+    await act(async () => handle.handleThreadAction("codex/s-b", "refresh"));
+
+    expect(reloadSession).toHaveBeenCalledWith(B, expect.objectContaining({ onAccepted: expect.any(Function) }));
+    const state = useChatStore.getState();
+    expect(state.active).toEqual(tabA);
+    expect(state.unseen["codex/s-b"]).toBe(true);
+    expect(useBrowserStore.getState().activeId).toBe("b1");
+  });
+
+  it.each(["chat", "browser"])("keeps the newer %s selection while the host checks B", async mode => {
+    const check = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(check.promise);
+    const key = "codex/s-b";
+    routeRun("checking", key);
+    try {
+      await act(async () => useChatStore.setState({
+        bySession: { [key]: { ...EMPTY_SESSION, streaming: true } },
+        streamingByKey: { [key]: true },
+      }));
+      await act(async () => handle.handleThreadAction(key, "refresh"));
+      await act(async () => {
+        if (mode === "chat") await useChatStore.getState().selectSession("codex", "s-c", WS.path);
+        else useBrowserStore.setState({ activeId: "b2" });
+      });
+      await act(async () => check.resolve([]));
+      const state = useChatStore.getState();
+      expect(state.active?.sessionId).toBe(mode === "chat" ? "s-c" : "s-a");
+      expect(useBrowserStore.getState().activeId).toBe(mode === "chat" ? "b1" : "b2");
+      expect(state.unseen[key]).toBe(true);
+      expect(state.bySession[key].streaming).toBe(false);
+    } finally {
+      check.resolve([]);
+      runRouting.delete("checking");
+      untrackRun("checking");
+    }
+  });
+
+  it("selects B and leaves the other surface once the refresh is accepted", async () => {
+    await act(async () => useChatStore.setState({
+      reloadSession: vi.fn(async (_session: SessionMeta, options?: { onAccepted?: () => void }) => {
+        options?.onAccepted?.();
+      }),
+    }));
+
+    await act(async () => handle.handleThreadAction("codex/s-b", "refresh"));
+
+    const state = useChatStore.getState();
+    expect(state.active).toMatchObject({ engine: "codex", sessionId: "s-b" });
+    expect(state.unseen["codex/s-b"]).toBeFalsy();
+    expect(useBrowserStore.getState().activeId).toBeNull();
   });
 });

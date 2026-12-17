@@ -19,8 +19,12 @@
 
 use serde_json::Value;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+const FIRST_LINE_READ_LIMIT: u64 = 256 * 1024;
+/// Private replay versions are addressable by history_base, never by thread.
+pub(crate) const REPLAY_DIR: &str = ".ccgui-replay";
 
 /// One run's rollout tail: the byte offset already read plus the newest
 /// context window seen (records do not carry one themselves).
@@ -130,8 +134,17 @@ impl UsageTail {
 /// Rollout file of `thread_id` under a codex home: `sessions/**` first, then
 /// the archived tree (`codex exec resume` keeps the original file where it
 /// was written, whatever day that was).
-fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
-    let suffix = format!("{thread_id}.jsonl");
+pub(crate) fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
+    // Codex thread ids are UUIDs. Requiring the complete id, including the
+    // separator before it, prevents a truncated id from matching another
+    // rollout whose filename merely ends with the same characters.
+    uuid::Uuid::parse_str(thread_id).ok()?;
+    if let Some(path) = state_db_rollout_path(home, thread_id) {
+        if rollout_belongs_to_home(&path, home) && rollout_owner_matches(&path, thread_id) {
+            return Some(path);
+        }
+    }
+    let suffix = format!("-{thread_id}.jsonl");
     for root in [home.join("sessions"), home.join("archived_sessions")] {
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {
@@ -141,13 +154,17 @@ fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    stack.push(path);
+                    if entry.file_name() != REPLAY_DIR {
+                        stack.push(path);
+                    }
                 } else if path
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&suffix))
                 {
-                    return Some(path);
+                    if rollout_owner_matches(&path, thread_id) {
+                        return Some(path);
+                    }
                 }
             }
         }
@@ -155,10 +172,326 @@ fn rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
     None
 }
 
+/// Rollout identity encoded in Codex's filename. The initial rollout reuses
+/// the thread id; reverts and forks append a distinct rollout id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RolloutVersion {
+    Initial,
+    Rollout(String),
+}
+
+fn rollout_file_ids(name: &str) -> Option<(String, String)> {
+    let core = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    if core.len() < 21 || core.as_bytes().get(19) != Some(&b'-') {
+        return None;
+    }
+    let ids = &core[20..];
+    let (thread_id, rollout_id) = ids.split_once('_').unwrap_or((ids, ids));
+    uuid::Uuid::parse_str(thread_id).ok()?;
+    uuid::Uuid::parse_str(rollout_id).ok()?;
+    Some((thread_id.to_string(), rollout_id.to_string()))
+}
+
+pub(crate) fn rollout_version_from_filename(name: &str, thread_id: &str) -> Option<RolloutVersion> {
+    let (file_thread, rollout_id) = rollout_file_ids(name)?;
+    if file_thread != thread_id {
+        return None;
+    }
+    Some(if rollout_id == thread_id {
+        RolloutVersion::Initial
+    } else {
+        RolloutVersion::Rollout(rollout_id)
+    })
+}
+
+pub(crate) fn rollout_id_from_path(path: &Path, thread_id: &str) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    match rollout_version_from_filename(name, thread_id)? {
+        RolloutVersion::Initial => Some(thread_id.to_string()),
+        RolloutVersion::Rollout(id) => Some(id),
+    }
+}
+
+/// Strict lookup for callers that may rewrite a rollout. Unlike usage tailing,
+/// an ambiguous or stale identity must skip the rewrite instead of guessing.
+pub(crate) fn rollout_path_for_rewrite(home: &Path, thread_id: &str) -> Option<PathBuf> {
+    uuid::Uuid::parse_str(thread_id).ok()?;
+    if let Some(recorded) = rewrite_record(home, thread_id).ok()? {
+        let version = recorded
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| rollout_version_from_filename(name, thread_id))?;
+        if recorded
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|dir| dir == REPLAY_DIR)
+        {
+            return None;
+        }
+        if rollout_belongs_to_home(&recorded, home) {
+            return match std::fs::symlink_metadata(&recorded) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                    rollout_rewrite_owner_matches(&recorded, thread_id).then_some(recorded)
+                }
+                Ok(_) => None,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    find_unique_rewrite_rollout(home, thread_id, Some(&version))
+                }
+                Err(_) => None,
+            };
+        }
+        // A copied home can keep a database pointer into the old absolute
+        // directory. Resolve only the same rollout version inside this home.
+        return find_unique_rewrite_rollout(home, thread_id, Some(&version));
+    }
+    find_unique_rewrite_rollout(home, thread_id, None)
+}
+
+fn find_unique_rewrite_rollout(
+    home: &Path,
+    thread_id: &str,
+    wanted: Option<&RolloutVersion>,
+) -> Option<PathBuf> {
+    let mut found = None;
+    visit_rollouts(home, false, |path, thread, version| {
+        if thread != thread_id {
+            return Ok(());
+        }
+        let version = if thread == version {
+            RolloutVersion::Initial
+        } else {
+            RolloutVersion::Rollout(version)
+        };
+        if wanted.is_some_and(|wanted| wanted != &version) {
+            return Ok(());
+        }
+        if found.is_some() || !rollout_rewrite_owner_matches(&path, thread_id) {
+            return Err("unverified or ambiguous Codex rollout".into());
+        }
+        found = Some(path);
+        Ok(())
+    })
+    .ok()?;
+    found
+}
+
+/// All lookups used for writes must agree about the files in scope. A
+/// partial directory listing cannot prove uniqueness or absence of readers.
+pub(crate) fn visit_rollouts(
+    home: &Path,
+    include_prefixes: bool,
+    mut visit: impl FnMut(PathBuf, String, String) -> Result<(), String>,
+) -> Result<(), String> {
+    for root in [home.join("sessions"), home.join("archived_sessions")] {
+        match root.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(m) if m.is_dir() => {}
+            _ => return Err("unverified Codex history directory".into()),
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).map_err(|e| format!("list Codex history: {e}"))? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let kind = entry.file_type().map_err(|e| e.to_string())?;
+                if kind.is_symlink() {
+                    return Err("symlink in Codex history".into());
+                }
+                if kind.is_dir() {
+                    if include_prefixes || entry.file_name() != REPLAY_DIR {
+                        stack.push(entry.path());
+                    }
+                } else if let Some((thread, version)) =
+                    rollout_file_ids(&entry.file_name().to_string_lossy())
+                {
+                    if !kind.is_file() {
+                        return Err("unverified Codex history path".into());
+                    }
+                    visit(entry.path(), thread, version)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct HistoryBase {
+    pub thread_id: String,
+    pub end_byte_offset: u64,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct RolloutHeader {
+    pub id: String,
+    pub history_base: Option<HistoryBase>,
+}
+
+/// Parse exactly the first record. For long instructions, skip unknown fields
+/// with serde's streaming deserializer rather than truncating the header or
+/// allocating the entire line. A blank first line must never select line two.
+pub(crate) fn rollout_header(path: &Path) -> Option<RolloutHeader> {
+    #[derive(serde::Deserialize)]
+    struct Record {
+        r#type: String,
+        payload: RolloutHeader,
+    }
+    let mut reader = BufReader::new(File::open(path).ok()?);
+    let mut line = Vec::new();
+    let n = (&mut reader)
+        .take(FIRST_LINE_READ_LIMIT)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    let record: Record = if n as u64 == FIRST_LINE_READ_LIMIT && !line.ends_with(b"\n") {
+        let length = n + reader.skip_until(b'\n').ok()?;
+        reader.rewind().ok()?;
+        serde_json::from_reader(reader.take(length as u64)).ok()?
+    } else {
+        serde_json::from_slice(&line).ok()?
+    };
+    (record.r#type == "session_meta").then_some(record.payload)
+}
+
+fn rollout_rewrite_owner_matches(path: &Path, thread_id: &str) -> bool {
+    rollout_header(path).is_some_and(|header| header.id == thread_id)
+}
+
+fn first_line(path: &Path) -> Option<String> {
+    let Ok(file) = File::open(path) else {
+        return None;
+    };
+    let mut reader = std::io::BufReader::new(file).take(FIRST_LINE_READ_LIMIT);
+    let mut line = String::new();
+    if std::io::BufRead::read_line(&mut reader, &mut line).is_err() {
+        return None;
+    }
+    Some(line)
+}
+
+fn rollout_belongs_to_home(path: &Path, home: &Path) -> bool {
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    ["sessions", "archived_sessions"].iter().any(|tree| {
+        std::fs::canonicalize(home.join(tree))
+            .map(|root| path.starts_with(root))
+            .unwrap_or(false)
+    })
+}
+
+fn rollout_owner_matches(path: &Path, thread_id: &str) -> bool {
+    let Some(line) = first_line(path) else {
+        return false;
+    };
+    if line.trim().is_empty() {
+        return true;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&line) else {
+        return false;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return true;
+    }
+    match value.pointer("/payload/id").and_then(Value::as_str) {
+        Some(owner) => owner == thread_id,
+        None => true,
+    }
+}
+
+/// Codex's state DB stores the selected rollout path. This is authoritative
+/// after `thread/revert`, which keeps the thread id stable but switches to a
+/// new immutable `..._<rollout_id>.jsonl` file.
+fn state_db_rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
+    state_db_rollout_path_records(home, thread_id)
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+fn state_databases(home: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+    let mut databases = Vec::new();
+    for entry in std::fs::read_dir(home)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(version) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("state_"))
+            .and_then(|s| s.strip_suffix(".sqlite"))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            databases.push((version, entry.path()));
+        }
+    }
+    databases.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    Ok(databases)
+}
+
+/// For writes only the newest database is authoritative. Absence permits
+/// unique filename lookup; busy, unreadable and incompatible do not.
+fn rewrite_record(home: &Path, thread_id: &str) -> Result<Option<PathBuf>, ()> {
+    use rusqlite::OptionalExtension;
+    let dbs = state_databases(home).map_err(|_| ())?;
+    let Some((version, path)) = dbs.first() else {
+        return Ok(None);
+    };
+    if dbs.get(1).is_some_and(|(other, _)| other == version)
+        || !path.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        return Err(());
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| ())?;
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .map_err(|_| ())?;
+    let selected: Option<String> = conn
+        .query_row(
+            "SELECT rollout_path FROM threads WHERE id=?1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| ())?;
+    match selected {
+        Some(path) if path.trim().is_empty() => Err(()),
+        Some(path) => Ok(Some(PathBuf::from(path))),
+        None => Ok(None),
+    }
+}
+
+fn state_db_rollout_path_records(home: &Path, thread_id: &str) -> Vec<PathBuf> {
+    let databases = state_databases(home).unwrap_or_default();
+    let mut records = Vec::new();
+    for (_, path) in databases {
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            continue;
+        };
+        let selected: Option<String> = conn
+            .query_row(
+                "SELECT rollout_path FROM threads WHERE id=?1 LIMIT 1",
+                rusqlite::params![thread_id],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(selected) = selected.filter(|path| !path.trim().is_empty()) {
+            let selected = PathBuf::from(selected);
+            records.push(selected);
+        }
+    }
+    records
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    const T1: &str = "00000000-0000-0000-0000-000000000001";
+    const T2: &str = "00000000-0000-0000-0000-000000000002";
+    const T3: &str = "00000000-0000-0000-0000-000000000003";
+    const T4: &str = "00000000-0000-0000-0000-000000000004";
+    const T_MILLION: &str = "00000000-0000-0000-0000-000000100000";
 
     fn scratch(tag: &str) -> PathBuf {
         let dir =
@@ -174,7 +507,7 @@ mod tests {
                 "timestamp": "2026-09-11T01:00:00Z",
                 "type": "token_usage_record",
                 "payload": {
-                    "thread_id": "t-1",
+                    "thread_id": T1,
                     "usage": {
                         "input_tokens": input,
                         "cached_input_tokens": 400,
@@ -229,7 +562,7 @@ mod tests {
     #[test]
     fn each_response_record_is_reported_once() {
         let dir = scratch("records");
-        let (mut tail, path) = tail_over(&dir, "t-1");
+        let (mut tail, path) = tail_over(&dir, T1);
         assert!(tail.poll().is_empty(), "nothing yet");
 
         append(&path, &record_line(1000, 40, 1040));
@@ -253,7 +586,7 @@ mod tests {
         let dir = scratch("resume");
         let day = dir.join("sessions").join("2026").join("09").join("11");
         std::fs::create_dir_all(&day).unwrap();
-        let path = day.join("rollout-2026-09-11T01-00-00-t-4.jsonl");
+        let path = day.join(format!("rollout-2026-09-11T01-00-00-{T4}.jsonl"));
         std::fs::write(
             &path,
             format!(
@@ -264,7 +597,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut tail = UsageTail::open_in(&dir, "t-4").expect("tail opens");
+        let mut tail = UsageTail::open_in(&dir, T4).expect("tail opens");
         assert!(
             tail.poll().is_empty(),
             "earlier turns are not this run's usage"
@@ -280,7 +613,7 @@ mod tests {
     #[test]
     fn repeated_token_counts_do_not_become_reports() {
         let dir = scratch("counts");
-        let (mut tail, path) = tail_over(&dir, "t-2");
+        let (mut tail, path) = tail_over(&dir, T2);
         append(&path, &token_count_line(500, 10, 510, 258_400));
         append(&path, &token_count_line(500, 10, 510, 258_400));
         assert!(
@@ -294,7 +627,7 @@ mod tests {
     #[test]
     fn a_record_carries_the_window_and_a_half_written_line_waits() {
         let dir = scratch("window");
-        let (mut tail, path) = tail_over(&dir, "t-3");
+        let (mut tail, path) = tail_over(&dir, T3);
         append(&path, &token_count_line(1, 1, 2, 258_400));
         let line = record_line(700, 30, 730);
         append(&path, &line[..line.len() - 6]);
@@ -311,7 +644,7 @@ mod tests {
     #[test]
     fn following_token_count_attaches_one_million_window_without_double_billing() {
         let dir = scratch("million");
-        let (mut tail, path) = tail_over(&dir, "t-million");
+        let (mut tail, path) = tail_over(&dir, T_MILLION);
         append(&path, &record_line(89_000, 1_000, 90_000));
         append(&path, &token_count_line(89_000, 1_000, 90_000, 1_000_000));
         let reports = tail.poll();
@@ -326,11 +659,220 @@ mod tests {
         let dir = scratch("lookup");
         let day = dir.join("sessions").join("2026").join("01").join("02");
         std::fs::create_dir_all(&day).unwrap();
-        let wanted = day.join("rollout-2026-01-02T03-04-05-thread-abc.jsonl");
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let wanted = day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
         std::fs::write(&wanted, "").unwrap();
         std::fs::write(day.join("rollout-2026-01-02T03-04-05-other.jsonl"), "").unwrap();
-        assert_eq!(rollout_path(&dir, "thread-abc"), Some(wanted));
+        assert_eq!(rollout_path(&dir, thread), Some(wanted));
+        assert_eq!(rollout_path(&dir, &thread[..8]), None);
         assert_eq!(rollout_path(&dir, "missing"), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reverted_thread_uses_the_state_db_selected_rollout() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let mut homes = Vec::new();
+        let mut selected = Vec::new();
+        for tag in ["home-a", "home-b"] {
+            let home = scratch(tag);
+            let day = home.join("sessions/2026/01/02");
+            std::fs::create_dir_all(&day).unwrap();
+            std::fs::write(
+                day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl")),
+                "{}\n",
+            )
+            .unwrap();
+            let reverted = day.join(format!(
+                "rollout-2026-01-02T03-05-00-{thread}_01a20d5d-9999-7000-8000-000000000001.jsonl"
+            ));
+            std::fs::write(&reverted, "{}\n").unwrap();
+            {
+                let conn = rusqlite::Connection::open(home.join("state_7.sqlite")).unwrap();
+                conn.execute(
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                    rusqlite::params![thread, reverted.to_string_lossy()],
+                )
+                .unwrap();
+            }
+            selected.push(reverted);
+            homes.push(home);
+        }
+        for (home, expected) in homes.iter().zip(&selected) {
+            assert_eq!(rollout_path(home, thread).as_ref(), Some(expected));
+        }
+        for home in homes {
+            std::fs::remove_dir_all(home).ok();
+        }
+    }
+
+    #[test]
+    fn stale_cross_home_state_pointer_does_not_escape_the_selected_home() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let home_a = scratch("stale-a");
+        let home_b = scratch("stale-b");
+        let make = |home: &Path| {
+            let day = home.join("sessions/2026/01/02");
+            std::fs::create_dir_all(&day).unwrap();
+            let path = day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
+            std::fs::write(
+                &path,
+                format!(
+                    "{}\n",
+                    serde_json::json!({"type":"session_meta","payload":{"id":thread}})
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let path_a = make(&home_a);
+        let path_b = make(&home_b);
+        {
+            let conn = rusqlite::Connection::open(home_b.join("state_7.sqlite")).unwrap();
+            conn.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                rusqlite::params![thread, path_a.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        assert_eq!(rollout_path(&home_b, thread), Some(path_b));
+        std::fs::remove_dir_all(home_a).ok();
+        std::fs::remove_dir_all(home_b).ok();
+    }
+
+    #[test]
+    fn state_pointer_with_a_mismatched_file_header_is_rejected() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let other = "01a20d5d-9999-7000-8000-000000000099";
+        let home = scratch("wrong-header");
+        let day = home.join("sessions/2026/01/02");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":other}})
+            ),
+        )
+        .unwrap();
+        {
+            let conn = rusqlite::Connection::open(home.join("state_7.sqlite")).unwrap();
+            conn.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                rusqlite::params![thread, path.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        assert_eq!(rollout_path(&home, thread), None);
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn rewrite_lookup_requires_a_session_meta_identity_on_the_first_line() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let other = "01a20d5d-9999-7000-8000-000000000099";
+        let real = format!(
+            "{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":other}})
+        );
+        for (tag, prefix) in [
+            ("blank", "\n".to_string()),
+            ("object", "{}\n".to_string()),
+            (
+                "missing-id",
+                "{\"type\":\"session_meta\",\"payload\":{}}\n".to_string(),
+            ),
+        ] {
+            let home = scratch(&format!("strict-header-{tag}"));
+            let day = home.join("sessions/2026/01/02");
+            std::fs::create_dir_all(&day).unwrap();
+            let path = day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
+            std::fs::write(&path, format!("{prefix}{real}")).unwrap();
+            {
+                let conn = rusqlite::Connection::open(home.join("state_7.sqlite")).unwrap();
+                conn.execute(
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                    rusqlite::params![thread, path.to_string_lossy()],
+                )
+                .unwrap();
+            }
+
+            assert_eq!(rollout_path(&home, thread), Some(path.clone()));
+            assert_eq!(rollout_path_for_rewrite(&home, thread), None, "{tag}");
+            std::fs::remove_dir_all(home).ok();
+        }
+    }
+
+    #[test]
+    fn rewrite_lookup_keeps_the_revert_version_when_a_home_is_copied() {
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let rollout_id = "01a20d5d-9999-7000-8000-000000000001";
+        let home_a = scratch("copy-version-a");
+        let home_b = scratch("copy-version-b");
+        let make = |home: &Path| {
+            let day = home.join("sessions/2026/01/02");
+            std::fs::create_dir_all(&day).unwrap();
+            let ordinary = day.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
+            let reverted = day.join(format!(
+                "rollout-2026-01-02T03-05-00-{thread}_{rollout_id}.jsonl"
+            ));
+            let meta = format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":thread}})
+            );
+            std::fs::write(&ordinary, &meta).unwrap();
+            std::fs::write(&reverted, &meta).unwrap();
+            (ordinary, reverted)
+        };
+        let (_ordinary_a, reverted_a) = make(&home_a);
+        let (ordinary_b, reverted_b) = make(&home_b);
+        {
+            let conn = rusqlite::Connection::open(home_b.join("state_7.sqlite")).unwrap();
+            conn.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                rusqlite::params![thread, reverted_a.to_string_lossy()],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            rollout_path_for_rewrite(&home_b, thread),
+            Some(reverted_b.clone())
+        );
+        std::fs::remove_file(&reverted_b).unwrap();
+        assert_eq!(
+            rollout_path_for_rewrite(&home_b, thread),
+            None,
+            "a stale revert pointer must not fall back to the pre-revert rollout"
+        );
+        assert!(ordinary_b.exists());
+        std::fs::remove_dir_all(home_a).ok();
+        std::fs::remove_dir_all(home_b).ok();
     }
 }
