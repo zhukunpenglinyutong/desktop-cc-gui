@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc, type EngineInfo } from "@/lib/ipc";
+import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
+import { ipc, type EngineInfo, type SessionMeta } from "@/lib/ipc";
 
 /**
  * 电脑操控 (computer use) send path: the `/ccgui-cua <task>` flag has to
@@ -18,6 +19,8 @@ vi.mock("@/lib/ipc", () => ({
   ipc: {
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
     interruptSession: vi.fn(async () => true),
+    liveRuns: vi.fn(async () => []),
+    listPlanReviews: vi.fn(async () => []),
     computerUseSetActive: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
@@ -26,6 +29,8 @@ vi.mock("@/lib/ipc", () => ({
     getAppSettings: vi.fn(async () => ({})),
     updateAppSettings: vi.fn(async () => {}),
     rescanSessions: vi.fn(async () => {}),
+    grantScope: vi.fn(async () => "/data"),
+    grantRoot: vi.fn(async () => {}),
     refreshSessionUsage: vi.fn(async () => null),
   },
 }));
@@ -37,6 +42,7 @@ vi.mock("@/lib/events", () => ({
 
 const WS = "/tmp/ws";
 const { useChatStore } = await import("./store");
+const { runRouting, settledRuns, untrackRun } = await import("./store/stream");
 const { sessionKey } = await import("./store/persistence");
 const { engineSupportsComputerUse } = await import("./computer-use");
 
@@ -67,6 +73,10 @@ describe("engineSupportsComputerUse", () => {
 
 describe("computer-use sends", () => {
   beforeEach(() => {
+    vi.mocked(ipc.interruptSession).mockClear();
+    for (const id of runRouting.keys()) untrackRun(id);
+    runRouting.clear();
+    settledRuns.clear();
     vi.mocked(ipc.sendMessage).mockClear();
     vi.mocked(ipc.computerUseSetActive).mockClear();
     useChatStore.setState({
@@ -103,6 +113,33 @@ describe("computer-use sends", () => {
     expect(vi.mocked(ipc.computerUseSetActive)).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])("resends using only the last message's computer-use choice (remote: %s)", async remote => {
+    const { handleEngineEvents } = await import("./store/engine-events");
+    const session = { engine: "claude", sessionId: `grant-${remote}`, workspacePath: WS };
+    const key = sessionKey(session.engine, session.sessionId, WS);
+    useChatStore.setState({ engines: [engine("claude", true)], active: session, openTabs: [session], activeEngine: "claude" });
+    const deps = { get: useChatStore.getState, set: useChatStore.setState, drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn() };
+    const runId = `local-${remote}`;
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: session.sessionId });
+    await useChatStore.getState().send("Desktop", [], { computerUse: true });
+    handleEngineEvents([{ ...session, runId, kind: "done", seq: 1, data: { usage: null } }], deps);
+    if (remote) {
+      const request = { ...session, runId: "phone-grant", remoteRequestId: "phone-grant" };
+      handleEngineEvents([
+        { ...request, kind: "session", seq: 1, data: session.sessionId, remotePrompt: { text: "Phone", ts: Date.now() } },
+        { ...request, kind: "permission_denied", seq: 2, data: { tool: "Read", path: "/data/file" } },
+        { ...request, kind: "done", seq: 3, data: { usage: null } },
+      ], deps);
+      const grant = useChatStore.getState().bySession[key].messages.find(row => row.grant)!;
+      await useChatStore.getState().respondToGrant(key, grant.seq, true);
+      expect(ipc.grantRoot).toHaveBeenCalled();
+    }
+    await useChatStore.getState().resendLastUser(key);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: remote ? "Phone" : "Desktop", computerUse: !remote }));
+  });
+
   it("refuses an engine that cannot mount the driver", async () => {
     useChatStore.setState({ engines: [engine("codex", false)] });
     await useChatStore
@@ -132,6 +169,66 @@ describe("computer-use sends", () => {
         expect.objectContaining({ prompt: "打开计算器", computerUse: true }),
       ),
     );
+  });
+
+  it("retries a targeted emergency stop if the host has not registered the run yet", async () => {
+    const launch = Promise.withResolvers<Awaited<ReturnType<typeof ipc.sendMessage>>>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
+    vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false);
+    const sending = useChatStore.getState().send("test", [], { computerUse: true });
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+    const [provisionalId] = runRouting.keys();
+    try {
+      await useChatStore.getState().interrupt(null, provisionalId);
+    } finally {
+      launch.resolve({ runId: "native-id", sessionId: null });
+      await sending;
+    }
+    expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([[provisionalId], ["native-id"]]);
+    expect(useChatStore.getState().bySession[KEY].streaming).toBe(false);
+    expect(runRouting.size).toBe(0);
+    expect(vi.mocked(ipc.computerUseSetActive).mock.calls).toEqual([[true], [false]]);
+  });
+
+  it("Stop owns cancellation when the host check finishes before the interrupt", async () => {
+    const { handleEngineEvents } = await import("./store/engine-events");
+    const target: SessionMeta = {
+      engine: "omp", sessionId: "s-1", workspacePath: WS, filePath: "/tmp/s-1.jsonl",
+      title: "A", preview: "", fileSize: 1, fileMtimeMs: 1, messageCount: 1,
+      createdAt: 1, updatedAt: 1, pinned: false, customTitle: null,
+    };
+    const live = Promise.withResolvers<string[]>();
+    const stop = Promise.withResolvers<boolean>();
+    const finished: string[] = [];
+    const dispose = registerTurnHooks("test.stop-refresh", {
+      afterTurn: turn => { finished.push(turn.status); },
+    });
+    try {
+      await useChatStore.getState().send("test", [], { computerUse: true });
+      vi.mocked(ipc.liveRuns).mockReturnValueOnce(live.promise);
+      vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
+      vi.mocked(ipc.loadSessionPage).mockClear();
+      const onAccepted = vi.fn();
+      const reload = useChatStore.getState().reloadSession(target, { onAccepted });
+      const interrupt = useChatStore.getState().interrupt();
+      live.resolve([]);
+      await reload;
+      expect(onAccepted).not.toHaveBeenCalled();
+      expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+      stop.resolve(true);
+      await interrupt;
+      handleEngineEvents([{ runId: "run-1", sessionId: "s-1", engine: "omp", seq: 2, kind: "done", data: {} }], {
+        set: useChatStore.setState, get: useChatStore.getState, drainQueue: vi.fn(),
+        markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn(),
+      });
+      await Promise.resolve();
+      expect(finished).toEqual(["cancelled"]);
+      expect(vi.mocked(ipc.computerUseSetActive).mock.calls).toEqual([[true], [false]]);
+    } finally {
+      live.resolve([]);
+      stop.resolve(true);
+      dispose();
+    }
   });
 
   it("disarms Esc-to-stop when the turn settles", async () => {

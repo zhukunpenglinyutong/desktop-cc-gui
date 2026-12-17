@@ -70,6 +70,20 @@ pub struct WorkspaceMetadata {
 /// connection made every `list_sessions`/`search` wait for a full FTS rebuild.
 pub struct Db(pub Mutex<Connection>, Mutex<Connection>);
 
+/// True when a workspace row's opaque meta says the tree lives on another host.
+///
+/// Today the only such marker is `wsl` (written by `plugin_add_workspace` for
+/// distro paths that do not exist here). Local worktrees carry
+/// `{ worktree: … }` and stay authoritative.
+pub(crate) fn remote_workspace_meta(meta: Option<&str>) -> bool {
+    meta.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .is_some_and(|value| {
+            value
+                .as_object()
+                .is_some_and(|object| object.contains_key("wsl"))
+        })
+}
+
 impl Db {
     /// Reader for hot query paths. Never use it for INSERT/UPDATE/DELETE:
     /// the connection runs with `query_only`, which rejects writes.
@@ -156,6 +170,35 @@ impl Db {
         Ok(out)
     }
 
+    /// Workspace roots that live on *this* machine: [`workspace_paths`] minus the
+    /// rows registered from another host. A plugin registers a remote tree with
+    /// `meta = { wsl: { hostId, distro } }` precisely because the path exists
+    /// only there; the same spelling here names a different directory, so a
+    /// remote record must never widen a local read scope.
+    pub fn local_workspace_paths(&self) -> Result<Vec<String>, String> {
+        let conn = self.read();
+        let mut stmt = conn
+            .prepare("SELECT path, meta FROM workspaces")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            match row {
+                Ok((path, meta)) => {
+                    if !remote_workspace_meta(meta.as_deref()) {
+                        out.push(path);
+                    }
+                }
+                Err(e) => eprintln!("[db] skipping undecodable workspace row: {e}"),
+            }
+        }
+        Ok(out)
+    }
+
     /// Return the persistent registration identity for an exact workspace path.
     pub fn workspace_metadata(&self, path: &str) -> Result<Option<WorkspaceMetadata>, String> {
         let conn = self.read();
@@ -223,10 +266,57 @@ impl Db {
 
     pub fn remove_granted_root(&self, path: &str) -> Result<(), String> {
         let conn = self.0.lock();
-        conn.execute("DELETE FROM granted_roots WHERE path=?1", [path])
+        // Keep a concurrent scan from seeing the grant disappear before the
+        // corresponding revocation time is visible on the WAL reader.
+        #[cfg(any(windows, test))]
+        let conn = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let _removed = conn
+            .execute("DELETE FROM granted_roots WHERE path=?1", [path])
             .map_err(|e| e.to_string())?;
+        // An old AGY summary can name an extra directory that is itself a
+        // registered project. Do not promote it to the owner on revocation.
+        // Only a timestamp on an existing workspace survives, never a grant.
+        #[cfg(any(windows, test))]
+        if _removed > 0 {
+            if let Err(error) = remember_agy_revocation(&conn, path) {
+                // A history hint must never prevent revoking file access.
+                eprintln!("[agy] failed to record workspace grant revocation: {error}");
+            }
+        }
+        #[cfg(any(windows, test))]
+        conn.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    /// The native id can arrive before the first history scan. Only a real
+    /// creation can establish this binding, never a resume or inferred owner.
+    #[cfg(any(windows, test))]
+    pub(crate) fn remember_agy_workspace(
+        &self,
+        session_id: &str,
+        workspace_path: &str,
+    ) -> rusqlite::Result<()> {
+        let conn = self.0.lock();
+        // Keep the registered spelling for the foreign key. If two distinct
+        // registrations fold to one key, accept only an exact match.
+        let matches = matching_agy_workspaces(&conn, workspace_path)?;
+        let registered = match matches.as_slice() {
+            [only] => only,
+            many => {
+                let Some(exact) = many.iter().find(|path| *path == workspace_path) else {
+                    return Ok(());
+                };
+                exact
+            }
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO session_workspaces(engine, session_id, workspace_path)
+             SELECT 'agy', ?1, ?2 WHERE trim(?1)<>''",
+            [session_id, registered],
+        )?;
+        Ok(())
+    }
+
     /// Per-plugin KV value (plugins::plugin_storage_get). Stored as JSON text;
     /// a corrupt row surfaces as an error instead of a silent `None` so the
     /// plugin host notices instead of losing state quietly.
@@ -470,7 +560,10 @@ impl Db {
         frame_hash: &str,
         workspace_path: &str,
     ) -> Result<bool, String> {
-        let conn = self.0.lock();
+        // Search uses a separate WAL reader. It must see the new identity
+        // and the invalidated index stamp in the same snapshot.
+        let mut writer = self.0.lock();
+        let conn = writer.transaction().map_err(|error| error.to_string())?;
         let changed = conn
             .execute(
                 "INSERT OR IGNORE INTO accepted_internal_frames(engine, session_id, frame_hash, workspace_path)
@@ -483,7 +576,7 @@ impl Db {
         }
         // The FTS stamp only tracks file stat + INDEX_VERSION, so a frame the
         // engine already wrote (and the indexer may already have ingested)
-        // would stay searchable forever. Drop the stamp under the same lock:
+        // would stay searchable forever. Drop the stamp in this transaction:
         // PENDING_FROM treats a missing row as pending and the next pass
         // re-indexes with this identity hidden. Stale session_messages rows
         // are replaced by that re-index.
@@ -492,6 +585,7 @@ impl Db {
             rusqlite::params![engine, session_id],
         )
         .map_err(|error| error.to_string())?;
+        conn.commit().map_err(|error| error.to_string())?;
         Ok(true)
     }
 
@@ -829,6 +923,35 @@ fn import_legacy_workspaces_from(db: &Db, path: &std::path::Path) -> Result<(), 
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn matching_agy_workspaces(conn: &Connection, path: &str) -> rusqlite::Result<Vec<String>> {
+    use crate::history::discovery::agy_path_key;
+    let key = agy_path_key(path.as_ref());
+    let mut stmt = conn.prepare("SELECT path FROM workspaces")?;
+    let mut rows = stmt.query([])?;
+    let mut matches = Vec::new();
+    while let Some(row) = rows.next()? {
+        match row.get::<_, String>(0) {
+            Ok(path) if agy_path_key(path.as_ref()) == key => matches.push(path),
+            Ok(_) => {}
+            Err(e) => eprintln!("[agy] skipping undecodable registered workspace: {e}"),
+        }
+    }
+    Ok(matches)
+}
+
+#[cfg(any(windows, test))]
+fn remember_agy_revocation(conn: &Connection, path: &str) -> rusqlite::Result<()> {
+    for registered in matching_agy_workspaces(conn, path)? {
+        conn.execute(
+            "UPDATE workspaces SET agy_revoked_at=CAST(unixepoch('subsec') * 1000 AS INTEGER)
+             WHERE path=?1",
+            [registered],
+        )?;
+    }
+    Ok(())
+}
+
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
@@ -876,6 +999,12 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS granted_roots(
             path TEXT PRIMARY KEY,
             granted_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS session_workspaces(
+            engine TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            workspace_path TEXT NOT NULL REFERENCES workspaces(path) ON DELETE CASCADE,
+            PRIMARY KEY(engine, session_id)
         );
         CREATE TABLE IF NOT EXISTS web_devices(
             id TEXT PRIMARY KEY,
@@ -1063,6 +1192,14 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         .any(|name| name == "sort_order");
     if !has_sort_order {
         conn.execute("ALTER TABLE workspaces ADD COLUMN sort_order INTEGER", [])?;
+    }
+    #[cfg(any(windows, test))]
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name='agy_revoked_at')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute("ALTER TABLE workspaces ADD COLUMN agy_revoked_at INTEGER", [])?;
     }
     let has_pinned = conn
         .prepare("PRAGMA table_info(workspaces)")?
@@ -1732,6 +1869,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 1);
+        // A write failure between registration and invalidation must not
+        // leave a new identity paired with a stale "current" stamp.
+        db.0.lock().execute_batch(
+            "CREATE TEMP TRIGGER block_invalidation BEFORE DELETE ON fts_state
+             BEGIN SELECT RAISE(ABORT, 'simulated stamp failure'); END;",
+        ).unwrap();
+        let next = "b".repeat(64);
+        assert!(db.record_accepted_internal_frame_hash("claude", "s1", &next, "C:/repo").is_err());
+        assert!(!db.accepted_internal_frames("claude", "s1").unwrap().0.contains(&next));
+        db.0.lock().execute_batch("DROP TRIGGER block_invalidation;").unwrap();
+        assert!(db.record_accepted_internal_frame_hash("claude", "s1", &next, "C:/repo").unwrap());
     }
 
     #[test]

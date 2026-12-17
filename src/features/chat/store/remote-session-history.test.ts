@@ -482,3 +482,165 @@ it.each([["delta", "assistant"], ["thinking", "thinking"]] as const)(
     ]);
   },
 );
+
+it("moves only the active remote exchange when the engine changes its session ID", () => {
+  const original = thread("old-thread");
+  const updated = thread("confirmed-thread");
+  installOpen(original);
+  setState({ bySession: { [key(original)]: { ...EMPTY_SESSION, messages: olderRows() } } });
+  const start = remoteTurn(original, "reassigned");
+  const next = remoteTurn(updated, "reassigned");
+  apply(start(1, "launch", {}, latest), start(2, "delta", "First "), next(3, "session", updated.sessionId));
+  expect(shown(original)).toEqual(oldText);
+  expect(getState().bySession[key(original)].streaming).toBe(false);
+  expect(getState().streamingByKey[key(original)]).toBeUndefined();
+  expect(getState().streamingByKey[key(updated)]).toBe(true);
+  expect(runRouting.get("reassigned")).toBe(key(updated));
+  apply(next(4, "delta", "answer"), next(5, "done", done));
+  expect(shown(updated)).toEqual([["user", latest.text], ["assistant", "First answer"]]);
+  expect(getState().bySession[key(updated)].streaming).toBe(false);
+  expect(runRouting.has("reassigned")).toBe(false);
+});
+
+it("keeps the newest four unopened sessions after their remote turns settle", async () => {
+  const threads = Array.from({ length: 6 }, (_, index) => thread(`background-${index}`));
+  for (const conversation of threads) {
+    const event = remoteTurn(conversation, conversation.sessionId);
+    apply(event(1, "session", conversation.sessionId, latest), event(2, "delta", "Answer"), event(3, "done", done));
+  }
+  await Promise.resolve();
+  expect(threads.filter(item => getState().bySession[key(item)])).toEqual(threads.slice(-4));
+});
+
+it("releases an oversized unopened remote exchange after completion", async () => {
+  const conversation = thread("oversized-background");
+  const event = remoteTurn(conversation, conversation.sessionId);
+  apply(event(1, "launch", {}, latest), event(2, "message", { role: "tool", text: "Read", result: "x".repeat(8_000_001) }));
+  await Promise.resolve();
+  expect(getState().bySession[key(conversation)]?.streaming).toBe(true);
+  apply(event(3, "done", done));
+  await Promise.resolve();
+  expect(Boolean(getState().bySession[key(conversation)])).toBe(false);
+});
+
+it("uses host timestamps for a whole reply delivered in a single batch", () => {
+  const conversation = thread("elapsed-batch");
+  const event = remoteTurn(conversation, conversation.sessionId);
+  vi.setSystemTime(hostTime + 300_000);
+  apply(event(1, "launch", {}, latest), event(2, "delta", "Answer"),
+    { ...event(3, "done", done), ts: hostTime + 2000, remoteTurnStartedAt: hostTime });
+  expect(messages(conversation).at(-1)?.durationMs).toBe(2000);
+});
+
+it.each([-300_000, 300_000])("measures observed duration on one clock at offset %i", offset => {
+  const conversation = thread(`elapsed-${offset}`);
+  const event = remoteTurn(conversation, conversation.sessionId);
+  vi.setSystemTime(hostTime + offset);
+  apply(event(1, "launch", {}, latest), event(2, "delta", "Answer"));
+  vi.advanceTimersByTime(2000);
+  apply(event(3, "done", done));
+  expect(messages(conversation).at(-1)?.durationMs).toBe(2000);
+});
+
+it("ignores completion from the previous request on a resumed Claude process", () => {
+  const conversation = { ...thread("claude-continued"), engine: "claude" };
+  const first = remoteTurn(conversation, "reused-claude", "old-request");
+  const second = remoteTurn(conversation, "reused-claude", "next-request");
+  const completion = first(3, "done", done);
+  apply(first(1, "session", conversation.sessionId, latest), first(2, "delta", "First"), completion,
+    second(4, "turn_resumed", null, { text: "Continue", ts: hostTime + 1000 }),
+    completion, first(5, "done", done), { ...completion, remoteRequestId: undefined });
+  expect(getState().bySession[key(conversation)].streaming).toBe(true);
+  apply(second(6, "delta", "Second"), second(7, "done", done));
+  expect(shown(conversation)).toEqual([["user", latest.text], ["assistant", "First"], ["user", "Continue"], ["assistant", "Second"]]);
+  expect(getState().bySession[key(conversation)].streaming).toBe(false);
+});
+
+it("matches a local reply to the history returned before the first output event", async () => {
+  const conversation = thread("desktop-history-first");
+  const { opening, page } = startLoading(conversation);
+  await getState().send(latest.text, []);
+  const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+  const event = remoteTurn(conversation, runId);
+  apply(event(1, "launch", {}, latest));
+  page.resolve(historyPage([nativeRow(1, "user", latest.text, hostTime + 25), nativeRow(2, "assistant", "Answer", hostTime + 500)]));
+  await opening;
+  apply({ ...event(2, "delta", "Answer"), remoteRequestId: undefined }, { ...event(3, "done", done), remoteRequestId: undefined });
+  expect(shown(conversation)).toEqual([["user", latest.text], ["assistant", "Answer"]]);
+});
+
+it("keeps identical prompts from distinct requests when native timestamps are numeric millisecond strings", async () => {
+  const conversation = thread("numeric-milliseconds");
+  const { opening, page } = startLoading(conversation);
+  const first = remoteTurn(conversation, "numeric-first");
+  const second = remoteTurn(conversation, "numeric-second");
+  apply(first(1, "session", conversation.sessionId, latest), first(2, "delta", "First answer"), first(3, "done", done));
+  const repeated = second(1, "session", conversation.sessionId, { text: latest.text, ts: hostTime + 5_000 });
+  apply(repeated, repeated, second(2, "delta", "Second answer"), second(3, "done", done));
+  page.resolve(historyPage([
+    { seq: 1, role: "user", text: latest.text, ts: String(hostTime + 25) },
+    { seq: 2, role: "assistant", text: "First answer", ts: String(hostTime + 500) },
+  ]));
+  await opening;
+  expect(shown(conversation)).toEqual([
+    ["user", latest.text], ["assistant", "First answer"], ["user", latest.text], ["assistant", "Second answer"],
+  ]);
+});
+
+it("shows the latest 100 messages of 51 live turns and restores all 102 in order when loading earlier history", async () => {
+  const conversation = thread("paged-live-turns");
+  const { opening, page } = startLoading(conversation);
+  const rows: Message[] = [];
+  const expected: string[][] = [];
+  for (let turn = 1; turn <= 51; turn++) {
+    const time = hostTime + turn * 1_000;
+    const text = `Question ${turn}`;
+    const answer = `Answer ${turn}`;
+    const event = remoteTurn(conversation, `paged-run-${turn}`);
+    apply(event(1, "session", conversation.sessionId, { text, ts: time }), event(2, "delta", answer), event(3, "done", done));
+    rows.push(nativeRow(turn * 2 - 1, "user", text, time + 25), nativeRow(turn * 2, "assistant", answer, time + 500));
+    expected.push(["user", text], ["assistant", answer]);
+  }
+  page.resolve({ ...historyPage(rows.slice(2)), nextBefore: 3 });
+  await opening;
+  expect(shown(conversation)).toEqual(expected.slice(2));
+  vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(historyPage(rows.slice(0, 2)));
+  await getState().loadEarlier(key(conversation));
+  expect(ipc.loadSessionPage).toHaveBeenLastCalledWith(conversation.engine, conversation.sessionId, 100, 3);
+  expect(shown(conversation)).toEqual(expected);
+  expect(getState().bySession[key(conversation)].nextBefore).toBeNull();
+});
+
+it.each(["live", "history"] as const)(
+  "keeps a live-only tool between the prompt and reply without duplicates when %s arrives first",
+  async (order) => {
+    const conversation = thread(`missing-tool-${order}`);
+    const { opening, page } = startLoading(conversation);
+    const history = historyPage([
+      nativeRow(1, "user", latest.text, hostTime + 25),
+      nativeRow(2, "assistant", "File checked", hostTime + 500),
+    ]);
+    const event = remoteTurn(conversation, conversation.sessionId);
+    const call = { role: "tool", text: "Read", path: "file.txt", toolCallId: "read-file" };
+    if (order === "history") {
+      page.resolve(history);
+      await opening;
+    }
+    apply(
+      event(1, "session", conversation.sessionId, latest),
+      event(2, "message", call),
+      event(3, "message", { ...call, patch: true, result: "File contents" }),
+      event(4, "delta", "File checked"),
+      event(5, "done", done),
+    );
+    if (order === "live") {
+      page.resolve(history);
+      await opening;
+    }
+    expect(messages(conversation)).toMatchObject([
+      { role: "user", text: latest.text },
+      { ...call, result: "File contents" },
+      { role: "assistant", text: "File checked" },
+    ]);
+  },
+);

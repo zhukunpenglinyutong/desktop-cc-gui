@@ -77,6 +77,7 @@ pub(crate) struct AwaitingFollowup {
 #[derive(Clone)]
 pub(crate) struct RemoteTurnInput {
     request_id: String,
+    started_at: u64,
     workspace_path: String,
     session_id: Option<String>,
     prompt: Option<Value>,
@@ -97,6 +98,7 @@ impl RemoteTurnInput {
             .map_or(0, |duration| duration.as_millis() as u64);
         Self {
             request_id: request_id.to_string(),
+            started_at: ts,
             workspace_path: workspace_path.to_string(),
             session_id: session_id.map(str::to_string),
             prompt: Some(serde_json::json!({ "text": text, "images": images, "ts": ts })),
@@ -171,6 +173,7 @@ impl ProcessRegistry {
         let terminal = matches!(kind, "done" | "error");
         input.ended |= terminal;
         payload["remoteRequestId"] = Value::from(input.request_id.as_str());
+        payload["remoteTurnStartedAt"] = Value::from(input.started_at);
         payload["workspacePath"] = Value::from(input.workspace_path.as_str());
         if payload["sessionId"].is_null() {
             if let Some(session_id) = input.session_id.as_deref() {

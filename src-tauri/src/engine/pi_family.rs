@@ -1090,9 +1090,14 @@ fn parse_pi_family_line_with_sidecar(
             // result，前端才能把失败的编辑与成功区分开（不误报 file-changed）。
             let mut result = value.get("result").cloned();
             if value.get("isError").and_then(Value::as_bool) == Some(true) {
-                if let Some(Value::Object(fields)) = result.as_mut() {
-                    fields.entry("isError").or_insert(Value::Bool(true));
-                }
+                result = Some(match result {
+                    Some(Value::Object(mut fields)) => {
+                        fields.insert("isError".into(), Value::Bool(true));
+                        Value::Object(fields)
+                    }
+                    Some(Value::String(text)) => serde_json::json!({"text":text,"isError":true}),
+                    content => serde_json::json!({"content":content,"isError":true}),
+                });
             }
             out.push(super::tool_result_patch_with_id(
                 name,
@@ -2346,6 +2351,15 @@ mod tests {
             Some(&serde_json::json!({}))
         );
 
+        for raw in [serde_json::json!("failed"), serde_json::json!({"isError":false}), Value::Null] {
+            let result = parse(serde_json::json!({
+                "type":"tool_execution_end", "toolName":"edit", "isError":true, "result":raw
+            })).unwrap();
+            assert_eq!(result["isError"], true);
+            if raw.is_string() {
+                assert_eq!(result["text"], raw);
+            }
+        }
         let succeeded = parse(serde_json::json!({
             "type": "tool_execution_end",
             "toolCallId": "call_ok",

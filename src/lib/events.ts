@@ -9,6 +9,7 @@ export interface EngineEventPayload {
   seq: number;
   workspacePath?: string;
   remoteRequestId?: string;
+  remoteTurnStartedAt?: number;
   remotePrompt?: { text: string; ts: number; images?: string[] | null };
   kind:
     | "delta"
