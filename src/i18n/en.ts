@@ -221,6 +221,8 @@ export const en: Messages = {
     confirmDeleteClaudeSession: "Delete this Claude session? Its native transcript, subagent files, and tool-result directory will be permanently deleted. Stop any external CLI using this session first.",
     renameSessionMissing: "The session has not been indexed or has been removed. The name was not saved. Refresh the session list and try again.",
     renameRemoteUnsupported: "Renaming remote sessions is not supported yet. The name was not saved. Rename it in the remote environment instead.",
+    sessionTargetChanged: "The target session changed, so no action was taken. Close this dialog and select the session again.",
+    remoteSessionPathUnavailable: "The remote session file path is not available yet, so it cannot be deleted. Wait for the remote session to load and try again.",
     copySessionId: "Copy ID",
     copyClaudeResume: "Copy Claude resume command",
     copyClaudeResumeFailed: "Could not copy the Claude resume command",

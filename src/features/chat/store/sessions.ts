@@ -54,6 +54,7 @@ import {
   dispatchSessionRestored,
 } from "@/features/plugins/runtime/hooks";
 import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
+import { deleteRemoteSessionSource } from "../session-delete";
 import {
   mergeExternalSessions,
   preserveUnscannedSessions,
@@ -1642,15 +1643,36 @@ export function createSessionActions(
       else clearScopedContributions(set, engine, sessionId, workspacePath);
     },
 
-    deleteSession: async (engine, sessionId) => {
+    deleteSession: async (engine, sessionId, targetIdentity) => {
       // 远程(插件会话源,如 WSL 发行版内 CLI)会话没有本地 db 行,本地
       // delete_session 只会 "session not found";走远程通道删 remotePath。
       const meta = get().sessions.find(
-        (x) => x.engine === engine && x.sessionId === sessionId,
+        (session) =>
+          session.engine === engine &&
+          session.sessionId === sessionId &&
+          (!targetIdentity ||
+            (session.workspacePath === targetIdentity.workspacePath &&
+              Boolean(session.remote) === Boolean(targetIdentity.remote))),
       );
+      if (targetIdentity && !meta) {
+        set({
+          actionError: errorText("CCGUI_SESSION_TARGET_CHANGED"),
+        });
+        return;
+      }
+      const remote =
+        targetIdentity?.remote === true || meta?.remote === true;
+      const workspacePath =
+        targetIdentity?.workspacePath ?? meta?.workspacePath ?? "";
       try {
-        if (meta?.remote && meta.remotePath) {
-          await ipc.deleteRemoteSession(meta.workspacePath, engine, sessionId, meta.remotePath);
+        if (remote) {
+          await deleteRemoteSessionSource({
+            engine,
+            sessionId,
+            workspacePath,
+            remote: true,
+            remotePath: meta?.remotePath,
+          });
         } else {
           await ipc.deleteSession(engine, sessionId);
         }
@@ -1659,13 +1681,16 @@ export function createSessionActions(
         return;
       }
       set({ actionError: null });
-      const key = sessionKey(engine, sessionId, "");
+      const key = sessionKey(engine, sessionId, workspacePath);
       cancelRefreshCheck(key);
       const tab = get().openTabs.find(
-        (t) => t.engine === engine && t.sessionId === sessionId,
+        (tab) =>
+          tab.engine === engine &&
+          tab.sessionId === sessionId &&
+          tab.workspacePath === workspacePath,
       );
       // The session is gone: its remembered contributions go with it.
-      clearScopedContributions(set, engine, sessionId, "");
+      clearScopedContributions(set, engine, sessionId, workspacePath);
       set((s) => {
         // Permanent delete: the cached session state is dead weight.
         const bySession = { ...s.bySession };
@@ -1681,7 +1706,12 @@ export function createSessionActions(
         delete retryingByKey[key];
         return {
           sessions: s.sessions.filter(
-            (x) => !(x.engine === engine && x.sessionId === sessionId),
+            (session) =>
+              sessionKey(
+                session.engine,
+                session.sessionId,
+                session.workspacePath,
+              ) !== key,
           ),
           bySession,
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, [key]),
@@ -1700,7 +1730,9 @@ export function createSessionActions(
       } else {
         set((s) => ({
           active:
-            s.active?.sessionId === sessionId && s.active.engine === engine
+            s.active?.sessionId === sessionId &&
+            s.active.engine === engine &&
+            s.active.workspacePath === workspacePath
               ? null
               : s.active,
         }));
@@ -1717,14 +1749,22 @@ export function createSessionActions(
       }
     },
 
-    renameSession: async (engine, sessionId, title, workspacePath) => {
+    renameSession: async (engine, sessionId, title, targetIdentity) => {
       try {
         const target = get().sessions.find(
           (session) =>
             session.engine === engine &&
             session.sessionId === sessionId &&
-            (!workspacePath || session.workspacePath === workspacePath),
+            (!targetIdentity ||
+              (session.workspacePath === targetIdentity.workspacePath &&
+                Boolean(session.remote) === Boolean(targetIdentity.remote))),
         );
+        if (targetIdentity && !target) {
+          set({
+            actionError: errorText("CCGUI_SESSION_TARGET_CHANGED"),
+          });
+          return;
+        }
         if (target?.remote) {
           set({
             actionError: errorText(
@@ -1733,15 +1773,24 @@ export function createSessionActions(
           });
           return;
         }
+        const workspacePath =
+          targetIdentity?.workspacePath ?? target?.workspacePath;
         await ipc.renameSession(
           engine,
           sessionId,
           title,
           false,
-          target?.workspacePath,
+          workspacePath,
         );
         set((s) => ({
-          sessions: setSessionCustomTitle(s.sessions, engine, sessionId, title),
+          sessions: setSessionCustomTitle(
+            s.sessions,
+            engine,
+            sessionId,
+            title,
+            workspacePath,
+            false,
+          ),
           actionError: null,
         }));
         await get().refreshSessions();

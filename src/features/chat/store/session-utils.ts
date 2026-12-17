@@ -91,11 +91,18 @@ export function setSessionCustomTitle(
   engine: string,
   sessionId: string,
   title: string,
+  workspacePath?: string,
+  remote?: boolean,
 ): SessionMeta[] {
   const customTitle = title.trim() || null;
   let changed = false;
   const next = sessions.map((session) => {
-    if (session.engine !== engine || session.sessionId !== sessionId) {
+    if (
+      session.engine !== engine ||
+      session.sessionId !== sessionId ||
+      (workspacePath !== undefined && session.workspacePath !== workspacePath) ||
+      (remote !== undefined && Boolean(session.remote) !== remote)
+    ) {
       return session;
     }
     changed = true;

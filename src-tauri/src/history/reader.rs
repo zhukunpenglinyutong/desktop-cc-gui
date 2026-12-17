@@ -1284,6 +1284,8 @@ fn delete_session_with_backups(engine: &str, path: &Path) -> Result<(), String> 
         }
         DeleteOutcome::Refused => Err("CCGUI_SESSION_DELETE_REFUSED".into()),
     }
+}
+
 fn delete_session_records(
     tx: &rusqlite::Transaction<'_>,
     engine: &str,
@@ -2142,6 +2144,13 @@ fn remove_workspace_blocking(db: &crate::db::Db, id: &str) -> Result<(), String>
             rusqlite::params![path],
         )
         .map_err(|e| e.to_string())?;
+        for table in ["session_custom_titles", "session_announcements"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE workspace_path=?1"),
+                rusqlite::params![path],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         // 审批记录不声明 FK(sessions 行可能晚于计划到达),由清理路径级联。
         crate::engine::plan_review::delete_reviews_for_workspace(&tx, &path)?;
     }
@@ -2249,6 +2258,59 @@ mod tests {
             let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
             assert!(list_sessions_from(&db).unwrap()[0].custom_title.is_none());
         }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn removing_a_workspace_revokes_pending_rename_and_fork_title() {
+        let home = scratch_dir("rename-removed-workspace");
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_path = workspace.to_string_lossy().to_string();
+        {
+            let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+            db.0.lock()
+                .execute(
+                    "INSERT INTO workspaces(id, path, name) VALUES('w', ?1, 'ws')",
+                    [&workspace_path],
+                )
+                .unwrap();
+            db.record_session_announcement("codex", "pending", &workspace_path)
+                .unwrap();
+            db.0.lock()
+                .execute(
+                    "INSERT INTO session_custom_titles(engine, session_id, workspace_path, title)
+                     VALUES('codex', 'pending', ?1, '计划 (fork #1)')",
+                    [&workspace_path],
+                )
+                .unwrap();
+            remove_workspace_blocking(&db, "w").unwrap();
+        }
+
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        assert_eq!(
+            rename_session_in(
+                &db,
+                "codex",
+                "pending",
+                "迟到名称",
+                Some(&workspace_path)
+            ),
+            Err("CCGUI_SESSION_NOT_FOUND".to_string())
+        );
+        let conn = db.0.lock();
+        let workspaces: i64 = conn
+            .query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))
+            .unwrap();
+        let announcements: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_announcements", [], |r| r.get(0))
+            .unwrap();
+        let titles: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_custom_titles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((workspaces, announcements, titles), (0, 0, 0));
+        drop(conn);
+        drop(db);
         std::fs::remove_dir_all(&home).unwrap();
     }
 

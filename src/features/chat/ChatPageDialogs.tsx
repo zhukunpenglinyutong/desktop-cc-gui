@@ -67,7 +67,10 @@ export function ChatPageDialogs({
               dialog.session.engine,
               dialog.session.sessionId,
               title,
-              dialog.session.workspacePath,
+              {
+                workspacePath: dialog.session.workspacePath,
+                remote: dialog.session.remote === true,
+              },
             );
           }}
           onCancel={onClose}
@@ -208,7 +211,10 @@ function DeleteSessionConfirm({
     message: t(dialog.session.engine === "claude" && !dialog.session.remote ? "chat.confirmDeleteClaudeSession" : "chat.confirmDeleteSession"),
     onConfirm: () => {
       onClose();
-      void deleteSession(dialog.session.engine, dialog.session.sessionId);
+      void deleteSession(dialog.session.engine, dialog.session.sessionId, {
+        workspacePath: dialog.session.workspacePath,
+        remote: dialog.session.remote === true,
+      });
     },
     onCancel: onClose,
   };

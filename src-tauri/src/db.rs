@@ -614,6 +614,25 @@ impl Db {
             .map_err(|error| error.to_string())
     }
 
+    pub fn session_announcement_workspaces(
+        &self,
+    ) -> Result<HashMap<(String, String), String>, String> {
+        let conn = self.read();
+        let mut stmt = conn
+            .prepare("SELECT engine, session_id, workspace_path FROM session_announcements")
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<HashMap<_, _>, _>>()
+            .map_err(|error| error.to_string())
+    }
+
     pub fn accepted_internal_frames(
         &self,
         engine: &str,

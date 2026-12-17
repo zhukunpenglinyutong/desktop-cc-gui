@@ -81,6 +81,7 @@ function resetStore() {
   vi.mocked(ipc.interruptSession).mockClear();
   vi.mocked(ipc.archiveSession).mockClear();
   vi.mocked(ipc.deleteSession).mockClear();
+  vi.mocked(ipc.deleteRemoteSession).mockClear();
   vi.mocked(ipc.renameSession).mockClear();
   vi.mocked(ipc.listArchivedSessions).mockResolvedValue([]);
   useChatStore.setState({
@@ -967,6 +968,45 @@ describe("compactContext and refreshSessionUsage", () => {
     expect(useChatStore.getState().sessions).toEqual([]);
   });
 
+  it("never falls back to local delete before a remote path is available", async () => {
+    const remote: SessionMeta = {
+      engine: "codex",
+      sessionId: "shared-id",
+      workspacePath: "//wsl.localhost/Ubuntu/ws",
+      filePath: "",
+      fileSize: 0,
+      fileMtimeMs: 0,
+      title: "远程会话",
+      preview: "",
+      createdAt: null,
+      updatedAt: 1,
+      messageCount: 0,
+      pinned: false,
+      customTitle: null,
+      remote: true,
+    };
+    const local: SessionMeta = {
+      ...remote,
+      workspacePath: "/local/ws",
+      filePath: "/local/shared-id.jsonl",
+      title: "本地原件",
+      remote: false,
+    };
+    useChatStore.setState({ sessions: [remote, local] });
+
+    await useChatStore.getState().deleteSession("codex", "shared-id", {
+      workspacePath: remote.workspacePath,
+      remote: true,
+    });
+
+    expect(ipc.deleteSession).not.toHaveBeenCalled();
+    expect(ipc.deleteRemoteSession).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessions).toEqual([remote, local]);
+    expect(useChatStore.getState().actionError).toContain(
+      "尚未取得远程会话文件路径",
+    );
+  });
+
   it("preserves the active Claude session when native deletion or rename is refused", async () => {
     const meta: SessionMeta = {
       engine: "claude", sessionId: "busy-native", workspacePath: WS,
@@ -1017,6 +1057,93 @@ describe("compactContext and refreshSessionUsage", () => {
     expect(ipc.renameSession).not.toHaveBeenCalled();
     expect(useChatStore.getState().sessions[0]).toBe(remote);
     expect(useChatStore.getState().actionError).toContain("不支持重命名远程会话");
+  });
+
+  it("stops a rename when the dialog's original remote identity became local", async () => {
+    const local: SessionMeta = {
+      engine: "codex",
+      sessionId: "shared-id",
+      workspacePath: "/local/ws",
+      filePath: "/local/shared-id.jsonl",
+      fileSize: 1,
+      fileMtimeMs: 1,
+      title: "本地原名",
+      customTitle: null,
+      preview: "",
+      createdAt: 1,
+      updatedAt: 1,
+      messageCount: 1,
+      pinned: false,
+      remote: false,
+    };
+    useChatStore.setState({ sessions: [local] });
+
+    await useChatStore.getState().renameSession("codex", "shared-id", "新名", {
+      workspacePath: "//wsl.localhost/Ubuntu/ws",
+      remote: true,
+    });
+
+    expect(ipc.renameSession).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessions[0]).toBe(local);
+    expect(useChatStore.getState().actionError).toContain("目标会话已变化");
+  });
+
+  it("does not paint a completed local rename onto a swapped same-id remote row", async () => {
+    const local: SessionMeta = {
+      engine: "codex",
+      sessionId: "shared-id",
+      workspacePath: "/local/ws",
+      filePath: "/local/shared-id.jsonl",
+      fileSize: 1,
+      fileMtimeMs: 1,
+      title: "本地原名",
+      customTitle: null,
+      preview: "",
+      createdAt: 1,
+      updatedAt: 1,
+      messageCount: 1,
+      pinned: false,
+      remote: false,
+    };
+    const remote: SessionMeta = {
+      ...local,
+      workspacePath: "//wsl.localhost/Ubuntu/ws",
+      filePath: "",
+      title: "远程原名",
+      remote: true,
+      remotePath: "/home/u/.codex/shared-id.jsonl",
+    };
+    const response = Promise.withResolvers<void>();
+    vi.mocked(ipc.renameSession).mockReturnValueOnce(response.promise);
+    useChatStore.setState({ sessions: [local] });
+
+    const renaming = useChatStore.getState().renameSession(
+      "codex",
+      "shared-id",
+      "本地新名",
+      { workspacePath: local.workspacePath, remote: false },
+    );
+    await vi.waitFor(() => expect(ipc.renameSession).toHaveBeenCalledTimes(1));
+    useChatStore.setState({
+      sessions: [remote],
+      bySession: {
+        [sessionKey(remote.engine, remote.sessionId, remote.workspacePath)]: {
+          ...EMPTY_SESSION,
+        },
+      },
+    });
+    response.resolve();
+    await renaming;
+
+    expect(ipc.renameSession).toHaveBeenCalledWith(
+      "codex",
+      "shared-id",
+      "本地新名",
+      false,
+      local.workspacePath,
+    );
+    expect(useChatStore.getState().sessions[0]).toBe(remote);
+    expect(useChatStore.getState().sessions[0].customTitle).toBeNull();
   });
 
   it("archiveSession hides the row, closes its tab, and remembers the key", async () => {

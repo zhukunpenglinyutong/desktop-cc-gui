@@ -39,6 +39,10 @@ it("localizes a rename that did not update any session", async () => {
   expect(
     errorText("CCGUI_SESSION_REMOTE_RENAME_UNSUPPORTED"),
   ).toContain("不支持重命名远程会话");
+  expect(errorText("CCGUI_SESSION_TARGET_CHANGED")).toContain("目标会话已变化");
+  expect(errorText("CCGUI_REMOTE_SESSION_PATH_UNAVAILABLE")).toContain(
+    "尚未取得远程会话文件路径",
+  );
   await i18n.changeLanguage("en");
   expect(errorText(new Error("CCGUI_SESSION_NOT_FOUND"))).toContain("The name was not saved");
   expect(

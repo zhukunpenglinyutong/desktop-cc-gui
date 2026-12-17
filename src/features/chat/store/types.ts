@@ -316,7 +316,11 @@ export interface ChatStore {
   /** Stop the running turn (default: the active session). */
   interrupt: (target?: ActiveSession | null, runId?: string) => Promise<void>;
   archiveSession: (session: SessionMeta) => Promise<void>;
-  deleteSession: (engine: string, sessionId: string) => Promise<void>;
+  deleteSession: (
+    engine: string,
+    sessionId: string,
+    target?: { workspacePath: string; remote?: boolean },
+  ) => Promise<void>;
   pinSession: (
     engine: string,
     sessionId: string,
@@ -326,7 +330,7 @@ export interface ChatStore {
     engine: string,
     sessionId: string,
     title: string,
-    workspacePath?: string,
+    target?: { workspacePath: string; remote?: boolean },
   ) => Promise<void>;
   /** Send /compact to compress conversation context. `trigger` records who
    *  asked: the composer action/command ("manual") or the per-session

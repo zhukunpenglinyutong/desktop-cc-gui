@@ -16,6 +16,7 @@ import { listenSessionsChanged } from "@/lib/events";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { sessionTitle } from "@/lib/session-title";
 import { useChatStore } from "@/features/chat/store";
+import { deleteRemoteSessionSource } from "@/features/chat/session-delete";
 
 const ALL_WORKSPACES = "*";
 
@@ -105,13 +106,8 @@ export function ArchivedSessionsSection() {
 
   const permanentlyDelete = (session: SessionMeta) =>
     run(session, async () => {
-      if (session.remote && session.remotePath) {
-        await ipc.deleteRemoteSession(
-          session.workspacePath,
-          session.engine,
-          session.sessionId,
-          session.remotePath,
-        );
+      if (session.remote) {
+        await deleteRemoteSessionSource(session);
         // Remote rows have no local sessions-table record, so their archive
         // marker is cleared explicitly after the original remote delete path.
         await ipc.restoreSession(session.engine, session.sessionId);
