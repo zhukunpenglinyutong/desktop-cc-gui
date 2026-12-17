@@ -493,6 +493,7 @@ export const en: Messages = {
     channelFilterPlaceholder: "Filter channels…",
     noMatchingChannels: "No matching channels",
     modelGroupEnterprise: "Enterprise Models",
+    modelRefreshFailed: "DSH model refresh failed",
     customFamilyModel: "Custom {{family}} model",
     effort: "Effort",
     effortLow: "low",

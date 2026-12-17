@@ -298,6 +298,17 @@ async fn turn_inner(
     let settings = crate::settings::read_settings().unwrap_or_default();
     let origin = crate::dsh_host::configured_origin(&settings);
     crate::dsh_host::ensure_host(host, &settings).await?;
+    connected_turn(core, state, view, req, origin, killed).await
+}
+
+async fn connected_turn(
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut TurnView,
+    req: &SendRequest,
+    origin: String,
+    killed: &Arc<AtomicBool>,
+) -> Result<(), String> {
     let cookie = crate::dsh_host::host_cookie(&origin);
 
     // Workspace: registered by path so resumed sessions keep their identity.
@@ -360,43 +371,34 @@ async fn turn_inner(
         ensure_plan_command(&origin, &session_id).await?;
     }
 
-    // Model: the picker's ids are `provider/model` selector ids (models.rs).
-    if let Some(model) = req.model.as_deref().filter(|m| m.contains('/')) {
-        let (provider, model) = model.split_once('/').unwrap_or(("", model));
-        if !provider.is_empty() && !model.is_empty() {
-            let mut select_args = json!({ "request": { "sessionId": session_id, "provider": provider, "model": model } });
-            if let Some(effort) = req
-                .effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-            {
-                select_args["request"]["effort"] = json!(effort);
-                select_args["request"]["reasoningEffort"] = json!(effort);
+    let prompt_images = dsh_images::load_prompt_images(&req.images, &req.workspace)?;
+    let mut selected = None;
+    if let Some(id) = req.model.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        let (provider, model) = super::models::dsh_selector(&origin, id).await?;
+        if killed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut args = json!({ "request": { "sessionId": session_id, "provider": provider, "model": model } });
+        if let Some(effort) = req.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            args["request"]["effort"] = json!(effort);
+            args["request"]["reasoningEffort"] = json!(effort);
+        }
+        match host_call(&origin, "session/selectModel", args).await {
+            Ok(receipt) => {
+                // 旧宿主可能只确认操作成功。文字仍能用请求值核对快照，
+                // 图片要修改供应商设置，必须得到明确的选模回执。
+                selected = Some(if prompt_images.is_empty() && receipt["selected"].is_null() {
+                    (provider, model)
+                } else {
+                    dsh_images::confirmed_route(&receipt["selected"])?
+                });
             }
-            let selected = host_call(&origin, "session/selectModel", select_args).await;
-            if selected.is_err() {
-                core.dispatch_event(
-                    state,
-                    EngineEvent::Warn(format!("模型切换未生效，继续使用会话当前模型：{model}")),
-                );
-            }
+            Err(error) if !prompt_images.is_empty() => return Err(error),
+            Err(error) => return Err(format!("模型切换失败，已停止发送。请确认模型后重新发送：{error}")),
         }
     }
-
-    // Attachments: load through the shared image pipeline, then make sure
-    // the session's route actually admits images — hand-declared llm-pi-ai
-    // routes default to text-only until ccgui writes the modality claim.
-    let prompt_images = dsh_images::load_prompt_images(&req.images, &req.workspace)?;
-    if !prompt_images.is_empty() {
-        let Some((provider, model)) =
-            dsh_images::current_selection(&origin, req.model.as_deref()).await
-        else {
-            return Err(
-                "DSH 需要先选定模型才能发送图片：host 未报告当前 provider/model".to_string(),
-            );
-        };
-        dsh_images::ensure_image_admission(&origin, &provider, &model).await?;
+    if killed.load(Ordering::SeqCst) {
+        return Ok(());
     }
 
     let mut ws = mux_connect(&origin, cookie.as_deref()).await?;
@@ -406,6 +408,25 @@ async fn turn_inner(
     // needs. Waiting for both kills the race where a waterfall frame arrived
     // before the ready frame and the question was skipped as "未就绪".
     let opened = ws_open_and_wait(&mut ws, &session_id).await;
+    if killed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    // 其他客户端可能在选模之后改变同一会话。文字和图片都不能发到已知冲突的路由。
+    if let (Some(route), Some(next)) = (&selected, opened.next_model.as_ref().filter(|v| !v.is_null())) {
+        if &dsh_images::confirmed_route(next)? != route {
+            return Err("会话模型已变化，请重新选择模型后再发送".into());
+        }
+    }
+    if !prompt_images.is_empty() {
+        let (provider, model) = match selected {
+            Some(route) => route,
+            None => dsh_images::current_selection(&origin, opened.next_model.as_ref()).await?,
+        };
+        dsh_images::ensure_image_admission(&origin, &provider, &model, killed).await?;
+        if killed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+    }
     view.events_client_id = opened.events_client_id;
     view.turn_started = !opened.follow_ready;
     if view.events_client_id.is_none() {
@@ -1280,6 +1301,7 @@ async fn ws_send(ws: &mut Ws, payload: Value) -> Result<(), String> {
 /// read off the follow snapshot (plan 权限下区分 /plan noop 与 committed —
 /// 已激活时不会再有 plan/mode 事件可回读）。
 struct StreamsOpened {
+    next_model: Option<Value>,
     events_client_id: Option<String>,
     /// follow 快照里的 plan 投影见 [`plan_engaged`]；快照缺失或投影未注册时
     /// 为 false。
@@ -1325,12 +1347,14 @@ async fn ws_open_and_wait(ws: &mut Ws, session_id: &str) -> StreamsOpened {
     if let Err(error) = opened.await {
         eprintln!("[dsh] mux stream open failed: {error}");
         return StreamsOpened {
+            next_model: None,
             events_client_id: None,
             plan_active: false,
             follow_ready: false,
         };
     }
     let mut follow_ready = false;
+    let mut next_model = None;
     let mut events_client_id: Option<String> = None;
     let mut plan_active = false;
     let started = tokio::time::Instant::now();
@@ -1351,6 +1375,7 @@ async fn ws_open_and_wait(ws: &mut Ws, session_id: &str) -> StreamsOpened {
                             == Some("snapshot") =>
                     {
                         follow_ready = true;
+                        next_model = value.pointer("/value/projections/values/modelSelection/next").cloned();
                         plan_active = plan_engaged(&value);
                     }
                     Some(STREAM_EVENTS)
@@ -1369,6 +1394,7 @@ async fn ws_open_and_wait(ws: &mut Ws, session_id: &str) -> StreamsOpened {
         }
     }
     StreamsOpened {
+        next_model,
         events_client_id,
         plan_active,
         follow_ready,
@@ -1418,6 +1444,9 @@ mod tests {
     use crate::engine::ProcessRegistry;
     use crate::event_sink::{Emit, EventSink};
     use std::sync::Mutex as StdMutex;
+
+    #[path = "image_turn.rs"]
+    mod image_turn;
 
     /// Test emitter collecting flushed event JSON for assertions.
     struct CollectingEmitter(StdMutex<Vec<String>>);
