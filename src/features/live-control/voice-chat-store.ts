@@ -344,10 +344,13 @@ async function submitUserTranscript(
   }
   const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
   if (state.streamingByKey[key] === true) {
-    state.queueMessage(transcript, [], undefined, active);
-  } else {
-    await state.send(transcript, [], undefined, active);
+    // Spoken interjections are barge-ins, not background follow-ups. In
+    // realtime chat a complete new utterance replaces the running Turn
+    // immediately instead of parking every sentence in the queue card.
+    await state.interrupt(active);
   }
+  const latest = useChatStore.getState();
+  await latest.send(transcript, [], undefined, active);
   scheduleIdle();
 }
 

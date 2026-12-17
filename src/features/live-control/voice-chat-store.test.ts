@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => {
     >,
     send: vi.fn(async () => {}),
     queueMessage: vi.fn(),
+    interrupt: vi.fn(async () => {}),
   };
   return {
     key,
@@ -218,7 +219,7 @@ describe("realtime voice chat store", () => {
     expect(mocks.chat.queueMessage).not.toHaveBeenCalled();
   });
 
-  it("uses streamingByKey as the authoritative busy state before queueing", async () => {
+  it("interrupts the running CC GUI turn and sends a spoken interjection immediately", async () => {
     vi.useFakeTimers();
     mocks.chat.bySession = {
       "codex/s-1": {
@@ -228,9 +229,16 @@ describe("realtime voice chat store", () => {
     };
     mocks.chat.streamingByKey = {};
     await useVoiceChatStore.getState().toggle();
+    mocks.chat.streamingByKey = { "codex/s-1": true };
     mocks.inputs[0].callbacks.onTranscript("今天北京天气怎么样");
     await vi.advanceTimersByTimeAsync(800);
+    expect(mocks.chat.interrupt).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "s-1" }),
+    );
     expect(mocks.chat.send).toHaveBeenCalledTimes(1);
+    expect(mocks.chat.interrupt.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.chat.send.mock.invocationCallOrder[0],
+    );
     expect(mocks.chat.queueMessage).not.toHaveBeenCalled();
   });
 
