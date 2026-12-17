@@ -2663,5 +2663,34 @@ export const ko: Messages = {
       toolListTruncated: "도구(전체 {{total}}개 중 {{count}}개 표시): {{tools}}",
       checkedAt: "{{time}}에 확인됨 · {{ms}} ms"
     }
-  }
+  },
+  liveControl: {
+    open: "실시간 음성 입력",
+    spaceHint: "입력란에서는 Ctrl+Shift+Space, 그 밖에서는 Space를 길게 누르세요",
+    startTalking: "말하기 시작",
+    stopTalking: "말하기 중지",
+    noActiveSession: "먼저 CC GUI 메인 창에서 활성 세션을 여세요.",
+    status: {
+      connecting: "마이크와 음성 인식 연결 중…",
+      thinking: "전사 마무리 중",
+      acting: "현재 세션에 제출 중",
+    },
+  },
+
+  voiceChat: {
+    open: "실시간 대화",
+    stop: "실시간 대화 종료",
+    connecting: "실시간 대화 연결 중…",
+    listening: "음성 입력 활성화됨",
+    agentWorking: "현재 작업 처리 중",
+    narrating: "음성 안내 중",
+    sleeping: "절전 상태 — 클릭하여 재개",
+    hint: "실시간 대화는 음성 인식을 계속 사용하고 Omni는 CC GUI 결과만 안내합니다. 60초 동안 활동이 없으면 자동으로 절전합니다",
+    progressStart: "CC GUI가 이 요청을 처리하고 있습니다.",
+    progressWorking: "다음 작업을 실행하고 있습니다.",
+    progressQuestion: "확인이 필요한 질문이 있습니다.",
+    progressPermission: "로컬 작업 권한이 필요합니다.",
+    progressPlan: "승인을 기다리는 계획이 있습니다.",
+    progressFailed: "작업이 실패했습니다. 자세한 내용은 CC GUI 세션을 확인하세요.",
+  },
 };

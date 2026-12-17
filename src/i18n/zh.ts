@@ -2752,6 +2752,36 @@ export const zh = {
     },
   },
 
+  liveControl: {
+    open: "实时语音输入",
+    spaceHint: "输入框内长按 Ctrl+Shift+空格说话；其他区域可直接长按空格",
+    startTalking: "开始说话",
+    stopTalking: "停止说话",
+    noActiveSession: "请先在 CC GUI 主窗口打开一个当前会话。",
+    status: {
+      connecting: "正在连接麦克风与语音识别…",
+      thinking: "正在完成转写",
+      acting: "正在提交到当前会话",
+    },
+  },
+
+  voiceChat: {
+    open: "实时聊天",
+    stop: "结束实时聊天",
+    connecting: "正在连接实时聊天…",
+    listening: "语音输入已开启",
+    agentWorking: "正在处理当前任务",
+    narrating: "正在播报",
+    sleeping: "已休眠，点击继续",
+    hint: "实时聊天会持续使用语音识别，Omni 仅播报 CC GUI 结果；60 秒无活动自动休眠",
+    progressStart: "CC GUI 正在处理这个请求。",
+    progressWorking: "正在执行下一步操作。",
+    progressQuestion: "需要你确认一个问题。",
+    progressPermission: "需要你授权一次本机操作。",
+    progressPlan: "有一个计划等待你确认。",
+    progressFailed: "这次处理失败了，请查看 CC GUI 会话中的错误信息。",
+  },
+
 };
 
 export type Messages = typeof zh;

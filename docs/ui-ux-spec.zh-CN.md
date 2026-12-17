@@ -118,6 +118,8 @@
 - **权限行读真实系统状态**：`computer_use_permission_status` 决定已授权/未授权，`osPermissionsRequired` 为假（Windows/Linux）时显示“无需额外授权”而非未授权行，不追一条系统从不要的授权；macOS 的授权入口是「打开系统设置」按钮深链到对应面板（`computer_use_open_permission_settings`），页面不提供拖拽 App 图标的引导，也不暗示点一下就能自动授予。
 - **虚拟光标由 App 强制显示，不是设置项**：运行期间 `cu_overlay.rs` 跟随每个动作目标显示指针，模型侧没有可关闭它的工具；提示词只能说明它存在（独立驱动程序 `ccgui-computer-use` 中 mcp.rs 的 MCP `instructions`），不能决定其可见性。
 - **急停只在电脑操控回合期间武装**：发送时启用全局 Esc。按下后按运行编号停止本窗口发起、仍在运行的电脑操控回合，切换页签或刷新其他会话不改变停止对象。普通回合结束不解除快捷键。最后一个电脑操控回合完成、失败、停止或经宿主确认已结束时，释放 Esc。
+- **实时语音输入把语音变成当前会话的可编辑草稿**：输入框工具栏的音频波形图标是唯一入口，Web 访问端不渲染；首次点击会申请麦克风、连接专用 `qwen3-asr-flash-realtime` WebSocket 并开始说话，再次点击停止。该协议使用 Manual 模式（`turn_detection: null`），无 VAD、工具和 Omni 自动回复；WebView 只在激活期间发送 16 kHz 单声道 PCM16 分块，停止后由 Rust 依次提交 `input_audio_buffer.commit` 与 `session.finish`。`conversation.item.input_audio_transcription.text` 的 `text + stash` 实时写入当前会话草稿，`conversation.item.input_audio_transcription.completed` 用最终文本替换语音段并聚焦输入框；已有手打草稿保留，不自动发送，用户检查或修改后再按 Enter / 发送。编辑区域内长按 `Ctrl+Shift+空格`、其他区域直接长按空格均为按住说话、松开提交；窗口失焦自动结束录音。实现：`LiveControlLauncher.tsx`、`LiveVoiceRuntime.tsx`、`voice-store.ts`、`realtime-session.ts`、`src-tauri/src/live_control.rs`。
+- **实时聊天把连续语音输入与 Omni 播报拆成两条通道**：电话图标显式开启，Web 访问端不渲染，再次点击结束，不做后台常驻。麦克风只连接 `qwen3-asr-flash-realtime` 连续模式 WebSocket（`server_vad`，停顿 700ms），`speech_started` 用于打断播报；服务端分段再经过 800ms 组合窗口，把同一段表达中的短停顿片段拼成一条消息。连贯发言结束后，如果 CC GUI 空闲就正常 `send`，如果仍在执行就把当前 Turn 立即中断后再发送新 Turn，不把语音插话堆进排队区。`qwen3.8-omni-flash-realtime` WebRTC 只协商 `recvonly` 音频轨，不申请麦克风、不配置输入转录，因此不会抢在 CC GUI 前作答。CC GUI 订阅 Turn 流后只发送明确的 `HOST_NARRATION`（开始、首个工具、待确认项、最终回复）；Omni 默认静音，只在对应的 `response.created` 后解除静音，杂散响应立即取消，并过滤播报回声。60 秒无活动同时关闭 ASR 与 Omni。实现：`LiveVoiceChatLauncher.tsx`、`voice-chat-input.ts`、`voice-chat-session.ts`、`voice-chat-store.ts`、`src-tauri/src/live_control.rs`、`src-tauri/src/voice_chat.rs`。
 - **排队行可上下调序**：排队卡片每行在发送 / 移除之外给「上移 / 下移」箭头（`message-queue.tsx` 的 `onMove` → store 的 `moveQueued(id, "up" | "down")`），仅在队列多于一行时渲染；首尾行各有一个方向禁用（`disabled:cursor-default` + 降透明，不隐藏，控件不换位）。箭头按用户看到的列表方向移动——卡片是「最新在上、队首在下」，所以上移 = 更晚发送、下移 = 更早发送（`moveQueued` 里 `up` 即数组后移一位；越界与未知 id 为 no-op），行首编号随重排实时重算。回归：`message-queue.test.tsx`、`queue-drain.test.ts`。
 - **编辑结果和改动统计**：同名工具并发时按调用编号配对，带编号的结果找不到原调用时不得覆盖其他行。明确失败的编辑保留调用参数与错误结果，不把请求里的差异当作生效预览，也不计入「已编辑」及增删行数。一次调用部分成功时，变更通知和统计只采用引擎确认写入的文件，各自使用自己的差异。早期历史没有结果标记时沿用原有路径统计。跨端中途加入时，历史页和实时结果无论谁先到，都沿用引擎的调用编号。重开 Pi / OMP 会话时保留失败标记和错误详情。
 - **同一文件的展示和计数**。状态栏、行数统计与插件通知按会话工作区识别相对路径和绝对路径。一次调用里同一文件只算一次，优先使用该文件的差异，其次使用修改前后的内容。分次编辑在同一文件下累加行数，工作区外的同名文件按完整路径区分。
@@ -475,6 +477,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 
 | 版本 | 时间 | 内容 |
 |---|---|---|
+| v1.61 | 2026-12-17 | 输入框工具栏新增内联实时语音输入：专用 Qwen3 ASR Manual WebSocket 将流式中间结果写入当前会话草稿，最终识别可编辑且不自动发送；支持按钮与 `Ctrl+Shift+空格` / 空格按住说话。§3 同步 |
 | v1.60 | 2026-12-17 | 刷新渲染保护停止与重发、后台续答、分页及后续导航。全局 Esc 跟随电脑操控回合（#1390）。§3、§7 同步 |
 | v1.59 | 2026-12-15 | 「刷新渲染」新增会话页签右键入口；会话仍显示运行中时先向宿主确认，回合已不在运行就收尾后重读；确认期间的发送、回合活动与删除会作废确认，侧栏入口在刷新被接受后才切换会话（#1390）。§7 同步 |
 | v1.58 | 2026-12-15 | §3.1 区分压缩请求、进行中和已完成，补充同轮配对与用量归属。 |

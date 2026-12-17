@@ -2822,4 +2822,33 @@ export const en: Messages = {
       checkedAt: "Checked at {{time}} · {{ms}} ms",
     },
   },
+  liveControl: {
+    open: "Live voice input",
+    spaceHint: "hold Ctrl+Shift+Space in text fields, or hold Space elsewhere",
+    startTalking: "Start talking",
+    stopTalking: "Stop talking",
+    noActiveSession: "Open an active session in the CC GUI main window first.",
+    status: {
+      connecting: "Connecting microphone and speech recognition…",
+      thinking: "Finishing transcription",
+      acting: "Submitting to the active session",
+    },
+  },
+
+  voiceChat: {
+    open: "Realtime chat",
+    stop: "End realtime chat",
+    connecting: "Connecting realtime chat…",
+    listening: "Voice input active",
+    agentWorking: "Working on the current task",
+    narrating: "Narrating",
+    sleeping: "Sleeping — click to resume",
+    hint: "Realtime chat keeps ASR active and uses Omni only to narrate CC GUI output; sleeps after 60 seconds without activity",
+    progressStart: "CC GUI is working on this request.",
+    progressWorking: "Taking the next action.",
+    progressQuestion: "A question needs your confirmation.",
+    progressPermission: "A local action needs your permission.",
+    progressPlan: "A plan is waiting for your approval.",
+    progressFailed: "The task failed. Check the CC GUI session for details.",
+  },
 };

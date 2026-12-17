@@ -21,6 +21,8 @@ pub mod git;
 pub mod git_ignore;
 pub mod git_worktree;
 pub mod history;
+pub mod live_control;
+pub mod voice_chat;
 pub mod mcp;
 pub mod mcp_server;
 pub mod memory;
@@ -223,6 +225,7 @@ pub fn run() {
             // otherwise every provider mutation panics with "state() called
             // before manage()".
             app.manage(config::ConfigStore::default());
+            app.manage(live_control::LiveControlState::default());
             // 设置 → MCP 服务: managed before the window exists, which reads its
             // status on the settings page; comes back on when left on.
             app.manage(mcp_server::McpServerState::default());
@@ -384,6 +387,9 @@ pub fn run() {
                 if let Some(pet) = window.app_handle().get_webview_window("pet-overlay") {
                     let _ = pet.destroy();
                 }
+                if let Some(live_state) = window.try_state::<live_control::LiveControlState>() {
+                    live_control::shutdown(&live_state);
+                }
                 if let Some(state) = window.try_state::<AppState>() {
                     state.processes.kill_all();
                     state.dsh_host.kill_spawned();
@@ -523,6 +529,18 @@ pub fn run() {
             computer_use::computer_use_permission_status,
             computer_use::computer_use_open_permission_settings,
             computer_use::computer_use_set_active,
+            // live voice input
+            live_control::live_control_prepare,
+            live_control::live_control_asr_start,
+            live_control::live_control_asr_start_continuous,
+            live_control::live_control_asr_audio,
+            live_control::live_control_asr_finish,
+            live_control::live_control_asr_stop,
+            live_control::live_control_stop,
+            // full-duplex realtime chat
+            voice_chat::voice_chat_prepare,
+            voice_chat::voice_chat_create_session,
+            voice_chat::voice_chat_stop,
             // MCP inventory (设置 → 能力扩展 → MCP); desktop-only — the
             // web bridge intentionally does not dispatch these.
             mcp::mcp_inventory,

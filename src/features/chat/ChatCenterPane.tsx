@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, type ReactNode } from "react";
 import { centerTabRegistry, pluginIdFromRegistryKey, useRegistry } from "@ccgui/plugin-sdk";
 import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -11,7 +11,10 @@ import type { EngineInfo, GitStatus, Workspace } from "@/lib/ipc";
 import { cx } from "@/utils/cx";
 import { creatorChatWorkspace, startCreatorChat } from "@/features/plugins/hub/creator-chat";
 import { ReleaseNotesPane } from "@/features/update/ReleaseNotesPane";
-import { focusComposerWhenVisible } from "@/features/chat/focus-composer";
+import {
+  FOCUS_COMPOSER_EVENT,
+  focusComposerWhenVisible,
+} from "@/features/chat/focus-composer";
 import { TimelineVisibleContext } from "./components/timeline-visibility";
 import { SplitLayout } from "./split/SplitLayout";
 import type { ActiveSession } from "./store";
@@ -199,6 +202,11 @@ export function ChatCenterPane({
     // 浏览器忽略，交给等待可见的助手（详见 focus-composer.ts）。
     focusComposerWhenVisible(composerInputRef);
   }, [active, workspaces, composerInputRef]);
+  useEffect(() => {
+    const focus = () => focusComposerWhenVisible(composerInputRef);
+    window.addEventListener(FOCUS_COMPOSER_EVENT, focus);
+    return () => window.removeEventListener(FOCUS_COMPOSER_EVENT, focus);
+  }, [composerInputRef]);
   const surfaces = centerSurfaces({
     activeFilePath,
     activeBrowserId,

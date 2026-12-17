@@ -414,6 +414,24 @@ export interface ComputerUsePermissionStatus {
   osPermissionsRequired: boolean;
 }
 
+export interface LiveControlPrepared {
+  provider: "qwen";
+  model: string;
+  browserConfig: Record<string, unknown> | null;
+}
+
+export interface VoiceChatPrepared {
+  provider: "qwen";
+  model: string;
+  browserConfig: Record<string, unknown>;
+}
+
+export interface VoiceChatSession {
+  answer: string;
+  provider: "qwen";
+  model: string;
+}
+
 /** One entry of an engine's model catalog (`--list-models` probe). */
 export interface EngineModel {
   /** Selector passed to `--model` ("provider/model"). */
@@ -1694,6 +1712,21 @@ export const ipc = {
   /** Arm/disarm the global Esc-to-stop while a computer-use run is active. */
   computerUseSetActive: (active: boolean) =>
     invoke<void>("computer_use_set_active", { active }),
+  // 实时语音输入 (live voice input)
+  liveVoicePrepare: () => invoke<LiveControlPrepared>("live_control_prepare"),
+  liveVoiceAsrStart: () => invoke<void>("live_control_asr_start"),
+  liveVoiceAsrStartContinuous: () =>
+    invoke<void>("live_control_asr_start_continuous"),
+  liveVoiceAsrAudio: (audio: string) =>
+    invoke<void>("live_control_asr_audio", { audio }),
+  liveVoiceAsrFinish: () => invoke<void>("live_control_asr_finish"),
+  liveVoiceAsrStop: () => invoke<void>("live_control_asr_stop"),
+  liveVoiceStop: () => invoke<void>("live_control_stop"),
+  // 实时聊天 (full-duplex Qwen Omni Realtime)
+  voiceChatPrepare: () => invoke<VoiceChatPrepared>("voice_chat_prepare"),
+  voiceChatCreateSession: (offer: string) =>
+    invoke<VoiceChatSession>("voice_chat_create_session", { offer }),
+  voiceChatStop: () => invoke<void>("voice_chat_stop"),
   /** 任务工作台 agent 节点：原生桥（事件走 mission-agent://event）。 */
   missionAgentStart: (args: {
     /** 前端预生成的 runId（mission- 前缀）；先注册监听再 invoke。 */

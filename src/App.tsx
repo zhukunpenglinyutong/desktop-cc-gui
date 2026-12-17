@@ -24,6 +24,7 @@ import { startMcpServerRequests } from "@/features/mcp-server/desktop-requests";
 import { readStoredBool } from "@/lib/storage";
 import { WEB_ACCESS_AUTO_START_KEY } from "@/features/settings/web-access-keys";
 import { NativeTitleTooltip } from "@/components/base/tooltip/native-title-tooltip";
+import { LiveVoiceRuntime } from "@/features/live-control/LiveVoiceRuntime";
 
 // Settings is a rare route; load it on demand so startup ships less JS.
 // Warm the chunk shortly after startup so the first click has no fetch gap.
@@ -114,6 +115,7 @@ function MainApp() {
   return (
     <LazyMotion features={domAnimation}>
       <HashRouter>
+        <LiveVoiceRuntime />
         {/* ChatPage stays mounted on every route; /settings only adds the
             modal overlay on top, so opening/closing settings never rebuilds
             the chat tree. */}
