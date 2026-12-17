@@ -177,8 +177,7 @@ export function ChatPageDialogs({
               })}
               onConfirm={() => {
                 onClose();
-                for (const child of children) void setWorkspaceArchived(child.id, true);
-                void setWorkspaceArchived(parent.id, true);
+                void setWorkspaceArchived([parent.id, ...children.map((child) => child.id)], true);
               }}
               onCancel={onClose}
             />

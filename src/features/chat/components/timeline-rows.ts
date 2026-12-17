@@ -38,7 +38,10 @@ function isPlaceholderMessage(message: Message): boolean {
  * WeakMaps keep no message alive beyond the session state that holds it. */
 type MsgRow = Extract<TimelineRow, { kind: "msg" }>;
 const msgRowCache = new WeakMap<Message, { final?: MsgRow; plain?: MsgRow }>();
-const curtainRowCache = new WeakMap<Message, Extract<TimelineRow, { kind: "curtain" }>>();
+const curtainRowCache = new WeakMap<
+  Message,
+  Partial<Record<"live" | "done", Extract<TimelineRow, { kind: "curtain" }>>>
+>();
 const processItemCache = new WeakMap<Message, ProcessItem>();
 const processRowCache = new WeakMap<
   Message,
@@ -63,11 +66,22 @@ function getCurtainRow(
   message: Message,
   done = false,
 ): Extract<TimelineRow, { kind: "curtain" }> {
-  let row = curtainRowCache.get(message);
-  if (!row) {
-    row = { kind: "curtain", seq: message.seq, ...(done ? { done: true } : {}) };
-    curtainRowCache.set(message, row);
+  let slots = curtainRowCache.get(message);
+  if (!slots) {
+    slots = {};
+    curtainRowCache.set(message, slots);
   }
+  // `done` is part of the identity: the same `/compact` row turns from
+  // in-progress to past tense once its summary arrives.
+  const key = done ? "done" : "live";
+  const cached = slots[key];
+  if (cached) return cached;
+  const row: Extract<TimelineRow, { kind: "curtain" }> = {
+    kind: "curtain",
+    seq: message.seq,
+    ...(done ? { done: true } : {}),
+  };
+  slots[key] = row;
   return row;
 }
 
@@ -103,6 +117,15 @@ function getProcessRow(first: Message, lastSeq: number, items: ProcessItem[]): T
   return row;
 }
 
+/** Rows the timeline swallows inside a run of process rows. */
+function isHiddenRow(message: Message): boolean {
+  return (
+    message.role === AGENT_STATUS_ROLE ||
+    isPlaceholderMessage(message) ||
+    isResumeNudgeRow(message)
+  );
+}
+
 /** Fold runs of consecutive tool / thinking messages into single process
  * rows, preserving order — between two chat bubbles there is at most one
  * collapsed chip, never an alternating stack. Row objects are cached per
@@ -113,14 +136,17 @@ export function buildRows(messages: Message[]): TimelineRow[] {
   let i = 0;
   while (i < messages.length) {
     const message = messages[i];
-    if (message.role === AGENT_STATUS_ROLE || isPlaceholderMessage(message) || isResumeNudgeRow(message)) {
+    if (isHiddenRow(message)) {
       i++;
       continue;
     }
-    // The compaction command keeps its place as a grey line in the transcript.
+    // Even adjacent rows can belong to separate requests. Require the parser's
+    // link and raw adjacency, including prompts hidden by the timeline.
     if (isCompactCommandRow(message)) {
-      rows.push(getCurtainRow(message));
-      i++;
+      const next = messages[i + 1];
+      const merged = next?.compactCommandSeq === message.seq && isCompactSummaryRow(next);
+      rows.push(getCurtainRow(message, merged));
+      i += merged ? 2 : 1;
       continue;
     }
     // A reloaded transcript's compaction summary is the same grey line, in
@@ -139,11 +165,7 @@ export function buildRows(messages: Message[]): TimelineRow[] {
         if (step.role === "tool" || step.role === "thinking") {
           items.push(getProcessItem(step));
           lastSeq = step.seq;
-        } else if (
-          step.role !== AGENT_STATUS_ROLE &&
-          !isPlaceholderMessage(step) &&
-          !isResumeNudgeRow(step)
-        ) {
+        } else if (!isHiddenRow(step)) {
           break;
         }
         i++;

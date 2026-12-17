@@ -18,7 +18,7 @@ pub mod codebuddy;
 mod codex_app;
 mod codex_provider_env;
 mod codex_read_only;
-mod codex_usage;
+pub(crate) mod codex_usage;
 pub mod dsh;
 mod dsh_images;
 mod dsh_session;
@@ -1459,6 +1459,7 @@ async fn send_reserved(
         if engine == "codex" && !codex_read_only::requested(&launch.req) {
             codex_provider_env::apply(&mut launch.built.command).await;
         }
+        limit_codex_rollout_if_needed(&engine, false, &launch.built.command, &launch.req).await;
         return send_host_stream(
             state,
             sink,
@@ -1517,6 +1518,7 @@ async fn send_reserved(
         // "exit code: 1" banner. Fail fast with an actionable message.
         codex::check_exec_support(&launch.bin, launch.req.session_id.is_some()).await?;
         codex_provider_env::apply(&mut command).await;
+        limit_codex_rollout_if_needed(&engine, false, &command, &launch.req).await;
     }
     command
         .stdin(
@@ -1740,6 +1742,48 @@ async fn send_reserved(
         run_id,
         session_id: launch.built.preassigned_session_id,
     })
+}
+
+fn rollout_budget_session<'a>(
+    engine: &str,
+    local: bool,
+    session_id: Option<&'a str>,
+) -> Option<&'a str> {
+    (engine == "codex" && local)
+        .then_some(session_id)
+        .flatten()
+        .filter(|id| !id.trim().is_empty())
+}
+
+async fn limit_codex_rollout_if_needed(
+    engine: &str,
+    wsl: bool,
+    command: &Command,
+    req: &SendRequest,
+) {
+    let Some(session_id) = rollout_budget_session(engine, !wsl, req.session_id.as_deref()) else {
+        return;
+    };
+    let home = codex_home_for_command(command);
+    let reserved = crate::history::codex_image_budget::current_attachment_chars(
+        &req.images,
+        &req.workspace,
+    );
+    crate::history::codex_image_budget::limit_rollout(&home, Some(session_id), reserved).await;
+}
+
+fn codex_home_for_command(command: &Command) -> PathBuf {
+    command
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| {
+            key.to_string_lossy()
+                .eq_ignore_ascii_case("CODEX_HOME")
+                .then(|| value.map(PathBuf::from))
+                .flatten()
+        })
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(codex_home)
 }
 
 /// Virtual run path for engines that drive their own transport
@@ -3405,6 +3449,24 @@ mod retry_lifecycle_tests {
         }
     }
 
+    #[test]
+    fn rollout_budget_targets_only_a_local_codex_session() {
+        let id = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        assert_eq!(rollout_budget_session("codex", true, Some(id)), Some(id));
+        assert_eq!(rollout_budget_session("codex", false, Some(id)), None);
+        assert_eq!(rollout_budget_session("claude", true, Some(id)), None);
+        assert_eq!(rollout_budget_session("codex", true, None), None);
+        assert_eq!(rollout_budget_session("codex", true, Some("  ")), None);
+    }
+
+    #[test]
+    fn rollout_budget_uses_the_launches_codex_home() {
+        let home = PathBuf::from("E:/tmp/channel-codex-home");
+        let mut command = Command::new("codex");
+        command.env("CODEX_HOME", &home);
+        assert_eq!(codex_home_for_command(&command), home);
+    }
+
     /// Done with a background task pending settles the turn but parks the run
     /// as idle-for-follow-up; the follow-up's first content reopens it, and a
     /// done with nothing pending closes it for good.
@@ -3654,6 +3716,158 @@ mod retry_lifecycle_tests {
             "{events:?}"
         );
         assert_eq!(events[3]["data"], "background task finished");
+    }
+
+    /// 后台 subagent 的输出（带 `parent_tool_use_id`）在主轮次 result 之后
+    /// 到达时，不得被当成主轮次 follow-up 补发 `turn_resumed`，也不得把它
+    /// 的工具行混进主时间线；只有真正的主轮次 follow-up 才重新打开 run
+    /// （issue #1641）。
+    #[tokio::test]
+    async fn claude_background_subagent_stream_does_not_resume_main_turn() {
+        let sub = |line: Value| {
+            let mut line = line;
+            line["parent_tool_use_id"] = serde_json::json!("toolu_bg_agent");
+            line
+        };
+        let events = replay_engine_output(
+            "claude",
+            Box::new(claude::ClaudeEngine::new()),
+            &[
+                serde_json::json!({"type":"system","subtype":"init"}),
+                claude_tasks_changed(&["bg-agent"]),
+                claude_text_delta("main started"),
+                claude_result(),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"message_start","message":{"id":"msg_sub"}}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_start","index":0,"content_block":{
+                        "type":"tool_use","id":"toolu_sub_bash","name":"Bash"
+                    }}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_delta","index":0,"delta":{
+                        "type":"input_json_delta",
+                        "partial_json":"{\"command\":\"echo sub\"}"
+                    }}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_stop","index":0}
+                })),
+                sub(serde_json::json!({
+                    "type":"user",
+                    "message":{"role":"user","content":[{
+                        "type":"tool_result","tool_use_id":"toolu_sub_bash","content":"sub output"
+                    }]}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_delta","index":1,"delta":{
+                        "type":"text_delta","text":"subagent working"
+                    }}
+                })),
+                serde_json::json!({
+                    "type":"system","subtype":"task_notification",
+                    "task_id":"bg-agent","status":"completed"
+                }),
+                claude_tasks_changed(&[]),
+                serde_json::json!({"type":"system","subtype":"init"}),
+                claude_text_delta("background agent finished"),
+                claude_result(),
+            ],
+        )
+        .await;
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["delta", "done", "turn_resumed", "delta", "done"],
+            "{events:?}"
+        );
+        let text: String = events
+            .iter()
+            .filter(|event| event["kind"] == "delta")
+            .filter_map(|event| event["data"].as_str())
+            .collect();
+        assert_eq!(text, "main startedbackground agent finished", "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.to_string().contains("toolu_sub_bash")
+                    || event.to_string().contains("subagent working")),
+            "subagent activity leaked into the main timeline: {events:?}"
+        );
+    }
+
+    /// CodeBuddy 2.179.2 的真实样本（脱敏）：前台 `Agent`
+    /// （`run_in_background: false`）在子代理里 `Write` 建 child.txt。CodeBuddy
+    /// 与 Claude 共用同一份解析逻辑，但只有 Claude 过滤 `parent_tool_use_id`；
+    /// 过滤一旦漏到 CodeBuddy，子代理的写文件会连同行记录、`file-changed`
+    /// 通知和会话归属一起消失（#1647）。
+    #[tokio::test]
+    async fn codebuddy_foreground_subagent_write_stays_in_the_main_timeline() {
+        let lines: Vec<Value> = include_str!("testdata/codebuddy_foreground_subagent.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let events = replay_engine_output(
+            "codebuddy",
+            Box::new(codebuddy::CodeBuddyEngine::new()),
+            &lines,
+        )
+        .await;
+
+        // 文件记录：Write 的开始 / 参数更新 / 结果三行都要落在主时间线。
+        let write_rows: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["kind"] == "message" && event["data"]["text"] == "Write")
+            .collect();
+        assert_eq!(write_rows.len(), 3, "Write 开始/参数/结果缺行: {events:?}");
+        // 前端把带 path 的参数行挂到 toolCallId 上，再用同 id 的结果行结算，
+        // 所以这两行各出现一次 = 插件只收到一次 `file-changed`。
+        let pending: Vec<&Value> = write_rows
+            .iter()
+            .copied()
+            .filter(|event| event["data"]["path"] == "/tmp/ws/child.txt")
+            .collect();
+        assert_eq!(pending.len(), 1, "child.txt 只应记录一次: {events:?}");
+        assert_eq!(pending[0]["data"]["toolCallId"], "toolu_child");
+        let settled: Vec<&Value> = write_rows
+            .iter()
+            .copied()
+            .filter(|event| event["data"].get("result").is_some())
+            .collect();
+        assert_eq!(settled.len(), 1, "file-changed 只能触发一次: {events:?}");
+        assert_eq!(settled[0]["data"]["toolCallId"], "toolu_child");
+
+        // 会话归属：子代理 init 把当前会话切到 child，父工具结束（`user`
+        // tool_result）和主回复首个增量都必须已经切回 main。若过滤误用在这里，
+        // main 只在结尾的完整 assistant 快照上才回来，中途一直是 child。
+        fn session_of(event: &Value) -> Option<&str> {
+            event["sessionId"].as_str()
+        }
+        let parent_result = events
+            .iter()
+            .find(|event| event.to_string().contains("Agent completed"))
+            .expect("父工具结束缺失");
+        assert_eq!(session_of(parent_result), Some("main"), "父工具结束归属错误: {events:?}");
+        let followup_delta = events
+            .iter()
+            .find(|event| event["kind"] == "delta" && event["data"] == "MAIN_FOLLOWUP")
+            .expect("主回复首个增量缺失");
+        assert_eq!(session_of(followup_delta), Some("main"), "主回复增量归属错误: {events:?}");
+        let sessions: Vec<&str> = events
+            .iter()
+            .filter(|event| event["kind"] == "session")
+            .filter_map(session_of)
+            .collect();
+        assert_eq!(sessions, ["main", "child", "main"], "{events:?}");
     }
 
     /// Raw stream captured from the real CLI (`run_in_background` Bash,

@@ -102,6 +102,8 @@ export const AGENT_STATUS_ROLE = "__agent_status__";
 
 export interface Message {
   seq: number;
+  /** On a confirmed compaction summary, the command's seq in this transcript. */
+  compactCommandSeq?: number;
   role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
   text: string;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
