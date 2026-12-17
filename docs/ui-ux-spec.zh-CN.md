@@ -66,10 +66,11 @@
 
 ### 2.4 展开 / 收起动效
 
-- **把下面内容推开的展开/收起一律做高度过渡，不允许条件渲染直接闪现**（`{open && …}` 少了过渡就是瞬间抽走 / 塞回）。实现统一用 CSS `grid-template-rows: 1fr ⇄ 0fr`，让浏览器插值轨道高度、兄弟行被平滑推开；不用 `max-height` 猜高度，也不用 JS 逐帧量高。现成实现两处，不要另起：侧栏树/列表用 `src/components/application/ai-chat/repo-tree.tsx` 的 `SidebarDisclosure`（`WorktreeGroup` 分组与线程列表共用：`300ms` + `ease-in-out` + `motion-reduce:transition-none`）；消息/面板级折叠用 `src/components/application/collapsible/collapsible.tsx` 的 `Collapsible`（额外 `opacity` + `visibility` 收尾，时长由调用点给）。**展开时不要强制 `visibility: visible`**：让内容继承祖先的 visibility，否则藏在隐藏页签/幕布（`visibility: hidden`）里的折叠内容仍会绘制——编辑器查找的替换行曾因此在切到下一个文件页签后残留。两者都只转箭头方向（`transition-transform duration-150` + 展开时 `rotate-90`）并同步 `aria-expanded`。
-- **收起过程中内容保持挂载，动画结束才卸载**：内容要在关闭动画期间留在 DOM 里（`SIDEBAR_COLLAPSE_MS` = 300ms 后卸载，顺带回收分页等组件内状态，下次展开回到第一页），否则收起读起来是「啪」地消失。**例外：工作区分组**（`workspace-sections.tsx`）用 `SidebarDisclosure` 的 `keepMounted`，收起结束后行仍留在 DOM（`inert` + `aria-hidden`，不可点不可聚焦）——行首头像一旦卸载，重新展开时新的 `<img>` 会先闪回文件夹图标；行内线程列表仍照常收起卸载（分组收起时 `RepoItem` 收到折叠的 `open`，分页状态照常回收）。
+- **把下面内容推开的展开/收起一律做高度过渡，不允许条件渲染直接闪现**（`{open && …}` 少了过渡就是瞬间抽走 / 塞回）。侧栏树/列表用 `src/components/application/ai-chat/repo-tree.tsx` 的 `SidebarDisclosure`：测量内容自然高度并过渡裁切容器的 `height`，按剩余位移与中断进度动态调整时长（默认展开 240ms、收起 160ms，反向切换 160–280ms），反向点击沿当前高度续播。完全展开时恢复 `height: auto`，普通列表和分组列表分页后立即适应新内容。回归测试在新行出现时直接验证按钮命中，不额外等待固定时长。减弱动态效果时直接到终态。消息/面板级折叠用 `src/components/application/collapsible/collapsible.tsx` 的 `Collapsible`（额外 `opacity` + `visibility` 收尾，时长由调用点给）。**展开时不要强制 `visibility: visible`**：让内容继承祖先的 visibility，否则藏在隐藏页签/幕布里的折叠内容仍会绘制。两者都同步箭头方向与 `aria-expanded`。
+- **收起过程中内容保持挂载，动画结束才卸载**：内容要在关闭动画期间留在 DOM 里，动画结束后卸载以回收分页状态；再次展开从第一页开始。收起区域同步设 `inert` + `aria-hidden`，动画期间不可点、不可聚焦。**例外：工作区分组**（`workspace-sections.tsx`）用 `keepMounted`，行留在 DOM 以保留头像节点身份；线程列表仍照常收起卸载。
 - **不用 `opacity` 淡出列表行**：列表淡出会在下方内容上留一帧合成残影（`repo-tree.tsx` 的注释记录了这次事故）；只裁切高度。收起期间给区域 `aria-hidden="true"` + `inert`，键盘与读屏不进入被裁掉的内容。长消息的「展开全文」（`CollapsibleMessage`，`max-height` + 渐变遮罩）是把气泡裁短而不是推动兄弟行，属于另一类视觉，不在这条规则内。
-- **回归**：`tests/browser/sidebar-collapse.html` 逐帧采样「WORKTREES」分组与 worktree 子行的展开/收起高度——每个方向必须经过 ≥3 个中间帧、收起期间行仍在 DOM（只有首尾两个值＝直接跳变）；`ai-chat-sidebar.test.tsx` 覆盖收起后 300ms 才卸载。
+- **侧栏底部空间与点击区域**：滚动区保留 `pb-12`，让末尾会话在 961×430 矮窗口仍可滚入可视区。用 `elementFromPoint` 检查切换前后末条子会话和「已归档」页签均可点击，固定导航和底栏设置不能遮挡点击区域。
+- **回归**：`tests/browser/sidebar-collapse.html` 自动逐帧断言「WORKTREES」分组收起、重新展开和 worktree 子行展开：每次高度变化至少经过 3 个中间帧，收起过程中内容仍挂载；页面保留手动动效预览。
 
 ## 3. 状态与可用性
 
@@ -77,6 +78,12 @@
 - **会话标题** 侧栏、搜索、页签、分屏、进行中监控、通知和归档优先显示自定义标题，再用会话标题。已收录的会话没有有效标题时显示「未命名会话」，不截取 ID 代替标题。回归见 `use-chat-sidebar.test.tsx`、`session-search-palette.test.tsx` 和 `history::scanner`。
 
 - **侧栏长标题** 工作区名称和会话标题超出可用宽度时单行省略。展开工作区分组、引擎分组或 worktree 时，长标题不得撑宽整组。悬停工作区行时，右侧「新建会话」和「移除工作区」按钮在侧栏最窄宽度（200px）下也应完整可见、可点击。回归见 `tests/browser/sidebar-loaded-sessions.html`。
+
+- **工作区 / 已归档页签**：侧栏中部用两个页签切换工作区列表与已归档列表；已归档页签直接显示本地化计数（中文「已归档 (n)」、英文「Archived (n)」），计数只渲染一次。桌面端在「工作区」页显示一个「添加工作区」按钮。空间不足时操作按钮整体换行。200px 侧栏下，中英韩页签、筛选和添加按钮必须互不遮挡，文字和数量可见。切到「已归档」时隐藏操作按钮并保持标题区高度，避免滚动位置变化。
+
+- **工作区拖放与归档** 拖到「已归档」页签时高亮，松手只触发归档。拖到「工作区」页签可移出分组。只有在原分区内排序才提交预览顺序，释放到空白区或取消手势时恢复原顺序，不移动、不归档。拖拽和右键归档共用确认框。确认「一并归档」后，父工作区和全部 worktree 子项去重后一次保存，保留原有归档项。取消不写入，写入失败时保留原列表并提示错误。
+
+- **页签分页与滚动保留**：工作区和已归档页签各自保留列表分页与 `scrollTop`。点击「加载更多」后切到另一个页签再切回，已加载条目和原滚动位置必须恢复；列表在 DOM 中保活以避免重新分页。工作区分组（含新建的空分组）创建后立即可见。回归见 `tests/browser/workspace-drag.html`、`tests/browser/workspace-tab-roundtrip.html`、`tests/browser/sidebar-narrow-english.html`。
 
 - **侧栏已加载会话就地收束**：工作区 / worktree 的会话列表点击「加载更多」后，左侧树线外侧显示向上收束按钮；按钮占据列表最左侧独立的 28px 栏，覆盖当前列表高度；分页按钮和引擎分组标题从栏右侧开始，二者的左侧内边距与分组箭头均不能被收束栏遮挡。折叠区域使用不建立滚动容器的裁切，让箭头从栏顶部开始并随侧栏内容滚动吸附在可视顶部。点击只把该列表分页恢复到初始页，不折叠工作区、不切换当前对话、不影响其他工作区；随后仍可正常「加载更多」。按引擎分组时同样恢复各引擎的初始条数，保留引擎分组的展开状态。底部「收起」保留；两处收起都会将焦点移至本列表「加载更多」，并将恢复后的短列表滚入可视区。会话的 hover / 选中底色与点击命中区保持一致，仅铺在会话按钮上；左侧收束按钮与会话按钮的点击区域分离，整行仍保留右键菜单与组内悬停操作。按钮沿用语义配色与 `lucide` 向上箭头，提供中英韩提示与键盘焦点环；初始页不显示。
 
