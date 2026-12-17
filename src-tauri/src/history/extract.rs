@@ -194,24 +194,39 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
 ///
 /// 计数口径与 `ScanAcc::accept` 相同（有内容的行，或压缩摘要标记），所以“有可展示
 /// 内容”就是“建索引会得到 > 0 条消息”。
-pub(super) fn lines_have_display_rows(engine: &str, values: &[Value]) -> bool {
-    let extract = extractor_for(engine, ImageMode::SkipDataUrls);
-    let accepted = HashSet::new();
-    fn counts(row: LineRow) -> bool {
-        row.role == COMPACT_SUMMARY_ROLE || row.has_content()
-    }
-    for value in values {
-        for row in extract(value) {
-            if normalize_extracted_row(row, &accepted).is_some_and(counts) {
-                return true;
-            }
+/// 逐行版 [`lines_have_display_rows`]：边读边判，命中即可停下。
+///
+/// 打开/扫描判断的是一份可能几 MB 的 rollout——首条提问带大图时单行就有 4.5MB，
+/// 任何固定文件头预算都可能切在这条消息中间。能增量判断，才不必把整份文件先读进
+/// 内存再回答“有没有正文”。口径完全相同：同一个提取器、同一份规范化。
+pub(super) struct DisplayRowProbe {
+    extract: LineExtractor<'static>,
+    accepted: HashSet<String>,
+}
+
+impl DisplayRowProbe {
+    pub(super) fn new(engine: &str) -> Self {
+        Self {
+            extract: extractor_for(engine, ImageMode::SkipDataUrls),
+            accepted: HashSet::new(),
         }
     }
-    // 提取器把一条还在累积的助手消息留在缓冲里、文件尾才吐出来（`walk_lines` 同样
-    // 补这一下）：不补，只有一条助手消息的文件会被判成“没有正文”。
-    extract(&Value::Null)
-        .into_iter()
-        .any(|row| normalize_extracted_row(row, &accepted).is_some_and(counts))
+
+    /// 喂一行，返回 true 表示已经确定“有可展示内容”。
+    pub(super) fn feed(&mut self, value: &Value) -> bool {
+        fn counts(row: LineRow) -> bool {
+            row.role == COMPACT_SUMMARY_ROLE || row.has_content()
+        }
+        let rows = (self.extract)(value);
+        rows.into_iter()
+            .any(|row| normalize_extracted_row(row, &self.accepted).is_some_and(counts))
+    }
+
+    /// 文件尾：提取器把一条还在累积的助手消息留在缓冲里、最后才吐出来
+    /// （`walk_lines` 同样补这一下）：不补，只有一条助手消息的文件会被判成“没有正文”。
+    pub(super) fn finish(mut self) -> bool {
+        self.feed(&Value::Null)
+    }
 }
 
 /// Shared role tag for compaction summaries. The timeline draws it as one grey

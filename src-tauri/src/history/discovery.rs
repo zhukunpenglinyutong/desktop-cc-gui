@@ -1662,55 +1662,119 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     None
 }
 
-/// 一份 rollout 的文件头结论：属于哪条会话，以及文件头里有没有可展示的正文。
+/// 一份 rollout 的文件头结论：属于哪条会话、能不能当明文用、有没有可展示正文。
 pub(super) struct CodexRolloutHead {
     pub owner: Option<String>,
-    pub has_body: bool,
+    /// 名字与字节都不是压缩：这份副本能按明文读。
+    pub plaintext: bool,
+    /// 明文且头部能给出 `(id, cwd)` 时的身份；子代理为 None。
+    pub identity: Option<(String, String)>,
+    pub body: RolloutBody,
 }
 
-/// 读一份 rollout 的文件头，同时给出“归属”与“有没有正文”。
+/// 一份 rollout 里“有没有可展示正文”的三态结论。
+///
+/// 必须是三态：只写了 `session_meta` 的副本**确实**没有正文，而“文件头预算用完了、
+/// 首条消息还在后面”只是**判不出来**。把后者当成前者，正是评审实测的丢正文路径：
+/// 首条提问带 4.5MB 图片时明文头被 4MiB 预算截断，空压缩副本顶上来，打开 0 条、
+/// 搜索 0 条，删除还先把唯一正文删了。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RolloutBody {
+    /// 已经读到可展示的消息（问答 / 压缩摘要）。
+    Body,
+    /// 读到 EOF 也没有可展示的消息：这份副本确实没有正文。
+    Empty,
+    /// 预算（或读取错误）用完了，仍无法判断。
+    Undecided,
+}
+
+/// 每次探测读多少：常见的 rollout 在第一个 64KiB 里就有 `session_meta` 与首轮问答，
+/// 只有判不出来时才扩大预算（首条提问带大图时单行就有几 MB）。
+const ROLLOUT_SMALL_PEEK: u64 = 64 * 1024;
+/// 文件头最多读这么多；再往后交给 `scan_rollout_body` 流式判断。
+const ROLLOUT_MAX_PEEK: u64 = 4 * 1024 * 1024;
+/// 解压后最多看这么多；到顶仍判不出正文就算“还不知道”。
+const ROLLOUT_MAX_DECODED: usize = 2 * 1024 * 1024;
+/// 深读最多读这么多（解压后）：再长就承认判不出来，不把大文件读穿。
+const ROLLOUT_DEEP_LIMIT: u64 = 256 * 1024 * 1024;
+/// Codex 的 session_meta 是第一行；留 8 行余量给未来的前置元数据。
+const ROLLOUT_OWNER_LINES: usize = 8;
+struct RolloutPeek {
+    plaintext: bool,
+    owner: Option<String>,
+    identity: Option<(String, String)>,
+    body: RolloutBody,
+    /// 已读到的内容里出现过 `session_meta`：没有的话再读多少也读不出归属。
+    meta_seen: bool,
+    /// 已经把文件读到底（明文 EOF / 压缩流完整解完且没被上限截断）。
+    complete: bool,
+}
+
+/// 读一份 rollout 的文件头，同时给出“归属”、“能不能当明文用”与“有没有正文”。
 ///
 /// 两件事必须分开判断：只写了一行完整 `session_meta` 的明文能认出 id / cwd，却一条
 /// 消息也读不出来（评审实测）。把它当成这条会话的当前正文，打开会变成 0 条、建索引
 /// 0 条；删除时它还会排在真有正文的副本之后，把那份正文一起带走。
 ///
-/// “有正文”走**正式消息解析**（`lines_have_display_rows`：打开/建索引同一份提取器与
-/// 规范化），不按原始行类型逐个排除——评审实测只写了 `session_meta` 加一条
-/// `event_msg/task_started` 的明文被类型表当成了正文。读取预算与 `codex_rollout_owner`
-/// 相同，仍只看文件头：Codex 的问答就在 `session_meta` 之后，不为此把整份 rollout 读
-/// 一遍。
+/// “有正文”走**正式消息解析**（`DisplayRowProbe`：打开/建索引同一份提取器与规范化），
+/// 不按原始行类型逐个排除——评审实测只写了 `session_meta` 加一条
+/// `event_msg/task_started` 的明文被类型表当成了正文。
 pub(super) fn codex_rollout_head(path: &Path) -> std::io::Result<CodexRolloutHead> {
+    let mut peek = rollout_peek(path, ROLLOUT_SMALL_PEEK)?;
+    if peek.body == RolloutBody::Undecided && !peek.complete {
+        peek = rollout_peek(path, ROLLOUT_MAX_PEEK)?;
+    }
+    if peek.body == RolloutBody::Undecided {
+        peek.body = scan_rollout_body(path);
+    }
+    Ok(CodexRolloutHead {
+        owner: peek.owner,
+        plaintext: peek.plaintext,
+        identity: peek.identity,
+        body: peek.body,
+    })
+}
+
+fn rollout_peek(path: &Path, budget: u64) -> std::io::Result<RolloutPeek> {
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
-    /// 文件头最多读这么多压缩字节；解出来另有上限（见 `zstd_prefix`）。
-    const MAX_COMPRESSED_HEAD: u64 = 4 * 1024 * 1024;
-    const MAX_HEAD: usize = 2 * 1024 * 1024;
-    /// Codex 的 session_meta 是第一行；留 8 行余量给未来的前置元数据。
-    const OWNER_HEAD_LINES: usize = 8;
     use std::io::Read as _;
 
-    let mut input = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_COMPRESSED_HEAD)
-        .read_to_end(&mut input)?;
+    let mut raw = Vec::new();
+    std::fs::File::open(path)?.take(budget).read_to_end(&mut raw)?;
+    let read_to_eof = (raw.len() as u64) < budget;
     // 按魔数而不是扩展名判断是否压缩：备份文件（`<name>.ccgui-backup`）装的是
     // 明文，名字却以 `.zst.ccgui-backup` 结尾，按后缀猜会把明文当压缩读。
-    let head = if input.starts_with(&ZSTD_MAGIC) {
-        zstd_prefix(&input, MAX_HEAD)
+    let compressed_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".zst"));
+    let compressed = raw.starts_with(&ZSTD_MAGIC);
+    let plaintext = !compressed && !compressed_name;
+    let (head, complete) = if compressed {
+        let prefix = zstd_prefix(&raw, ROLLOUT_MAX_DECODED);
+        (prefix.bytes, prefix.complete)
     } else {
-        input
+        (raw, read_to_eof)
     };
-    let mut values = Vec::new();
+
     let mut owner = None;
-    for (index, line) in head.split(|&byte| byte == b'\n').enumerate() {
-        let Ok(text) = std::str::from_utf8(line) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+    let mut identity = None;
+    let mut identity_rejected = false;
+    let mut probe = super::extract::DisplayRowProbe::new("codex");
+    let mut has_body = false;
+    let mut lines = head.split(|&byte| byte == b'\n').peekable();
+    for index in 0.. {
+        let Some(line) = lines.next() else { break };
+        // 预算切在了一行中间：这一行（首条提问带图时可能几 MB）还没有读完。
+        if lines.peek().is_none() && !complete {
+            break;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
             continue;
         };
         if value.get("type").and_then(|v| v.as_str()) == Some("session_meta") {
             // 身份只看 payload.id：`source.subagent` 是侧栏过滤，与归属无关。
-            if owner.is_none() && index < OWNER_HEAD_LINES {
+            if owner.is_none() && index < ROLLOUT_OWNER_LINES {
                 owner = value
                     .get("payload")
                     .and_then(|payload| payload.get("id"))
@@ -1719,19 +1783,118 @@ pub(super) fn codex_rollout_head(path: &Path) -> std::io::Result<CodexRolloutHea
                     .filter(|id| !id.is_empty())
                     .map(str::to_string);
             }
+            // “能不能当明文用”与 `identify_head` 同一套判据：要 id + 非空 cwd，
+            // 且不是子代理转录本。
+            if plaintext
+                && identity.is_none()
+                && !identity_rejected
+                && index < ROLLOUT_OWNER_LINES
+            {
+                let payload = value.get("payload");
+                let id = payload
+                    .and_then(|payload| payload.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty());
+                let cwd = payload
+                    .and_then(|payload| payload.get("cwd"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|cwd| !cwd.is_empty());
+                let subagent = payload
+                    .and_then(|payload| payload.get("source"))
+                    .is_some_and(is_codex_subagent_source);
+                match (id, cwd) {
+                    _ if subagent => identity_rejected = true,
+                    (Some(id), Some(cwd)) => identity = Some((id.to_string(), cwd.to_string())),
+                    _ => identity_rejected = true,
+                }
+            }
         }
-        values.push(value);
+        if !has_body && probe.feed(&value) {
+            has_body = true;
+        }
+        // 归属与正文都定了就没必要再解析（一份 4MB 的 rollout 可能有几千行状态事件）。
+        let identity_settled = !plaintext
+            || index + 1 >= ROLLOUT_OWNER_LINES
+            || identity.is_some()
+            || identity_rejected;
+        if owner.is_some() && has_body && identity_settled {
+            break;
+        }
     }
-    let has_body = super::extract::lines_have_display_rows("codex", &values);
-    Ok(CodexRolloutHead { owner, has_body })
+    let meta_seen = head
+        .windows(b"\"session_meta\"".len())
+        .any(|window| window == b"\"session_meta\"");
+    let body = if has_body {
+        RolloutBody::Body
+    } else if complete && probe.finish() {
+        RolloutBody::Body
+    } else if complete {
+        RolloutBody::Empty
+    } else {
+        RolloutBody::Undecided
+    };
+    Ok(RolloutPeek {
+        plaintext,
+        owner,
+        identity,
+        body,
+        meta_seen,
+        complete,
+    })
 }
 
-/// 一份 rollout 里有没有可展示的正文（只看文件头，判据见 `CodexRolloutHead`）。
+/// 继续**流式**读到第一条可展示消息或 EOF：文件头预算里的“还不知道”只能这样回答。
 ///
-/// 读不出来一律算没有：调用方此时要么已经核对过归属（读得出），要么本来就在挑
-/// “哪份副本能展示”。
-pub(super) fn codex_rollout_has_body(path: &Path) -> bool {
-    codex_rollout_head(path).is_ok_and(|head| head.has_body)
+/// 只在文件头判不出正文时调用（首条提问带图、单行几 MB）：正常 rollout 的第一个
+/// 64KiB 就有问答，走不到这里。
+fn scan_rollout_body(path: &Path) -> RolloutBody {
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    use std::io::{BufRead, BufReader, Read, Seek as _};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return RolloutBody::Undecided;
+    };
+    let mut magic = [0u8; 4];
+    let compressed = match file.read(&mut magic) {
+        Ok(read) if read == magic.len() => magic == ZSTD_MAGIC,
+        Ok(_) => false,
+        Err(_) => return RolloutBody::Undecided,
+    };
+    if file.rewind().is_err() {
+        return RolloutBody::Undecided;
+    }
+    let reader: Box<dyn Read> = if compressed {
+        match zstd::stream::read::Decoder::new(file) {
+            Ok(decoder) => Box::new(decoder),
+            Err(_) => return RolloutBody::Undecided,
+        }
+    } else {
+        Box::new(file)
+    };
+    let mut probe = super::extract::DisplayRowProbe::new("codex");
+    let mut read_bytes: u64 = 0;
+    for line in BufReader::new(reader).split(b'\n') {
+        let Ok(line) = line else {
+            // 帧尾坏了：读出来的部分已经判过，剩下的没法证明“没有正文”。
+            return RolloutBody::Undecided;
+        };
+        read_bytes += line.len() as u64 + 1;
+        if read_bytes > ROLLOUT_DEEP_LIMIT {
+            return RolloutBody::Undecided;
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) {
+            if probe.feed(&value) {
+                return RolloutBody::Body;
+            }
+        }
+    }
+    if probe.finish() {
+        RolloutBody::Body
+    } else {
+        RolloutBody::Empty
+    }
 }
 
 /// 一个 codex rollout 文件**属于哪条会话**：读文件头的 `session_meta.payload.id`。
@@ -1744,18 +1907,13 @@ pub(super) fn codex_rollout_has_body(path: &Path) -> bool {
 /// 返回值的三种状态都要保留：`Ok(Some(id))`、`Ok(None)`（文件里没有 session_meta）、
 /// `Err`（打不开/读不动）。调用方据此区分"别人的"与"无法确认"。
 pub(super) fn codex_rollout_owner(path: &Path) -> std::io::Result<Option<String>> {
-    Ok(codex_rollout_head(path)?.owner)
-}
-
-/// 一个 codex rollout **明文**副本是否格式与身份都可用：字节确实是明文（不是
-/// 压缩字节拷贝到 `.jsonl` 名下），头部 `session_meta` 同时给出会话 id 与非空
-/// `cwd`（`identify_head` 也排除子代理）。只按 id 核对的 `codex_rollout_owner`
-/// 用于归属/删除；判断“这份明文能不能优先”必须用这里。
-pub(super) fn codex_plaintext_identity(path: &Path) -> Option<(String, String)> {
-    if !super::codex_rollout_is_plaintext(path) {
-        return None;
+    let peek = rollout_peek(path, ROLLOUT_SMALL_PEEK)?;
+    // 第一个 64KiB 里连 `session_meta` 都没有（图像原图备份这类附属文件），再读多少
+    // 也读不出归属：别为一份附属文件把整个文件读一遍。
+    if peek.complete || peek.owner.is_some() || !peek.meta_seen {
+        return Ok(peek.owner);
     }
-    identify_head("codex", path)
+    Ok(rollout_peek(path, ROLLOUT_MAX_PEEK)?.owner)
 }
 
 /// `.原名.deleting-<uuid>` → 原名（不是本应用删除流程留下的形状时返回 None）。
@@ -1779,20 +1937,27 @@ pub(super) fn pending_delete_original_name(name: &str) -> Option<&str> {
     stripped.then_some(current)
 }
 
-/// 解出压缩转录本**能解出来的前缀**。
+/// 解出压缩转录本**能解出来的前缀**，并告诉调用方这是不是完整内容。
 ///
 /// 帧尾被截断（评审给的复现就是"末尾少 2 字节"）时，`zstd::stream::read::Decoder`
 /// 会让整个 `read` 失败、把已经解出来的头部字节一起丢掉；而归属判断只需要文件开头
 /// 的那一行 `session_meta`。所以直接用 zstd-safe 的流式接口：错误发生在帧尾，已产出
 /// 的字节仍然是有效前缀。
-fn zstd_prefix(input: &[u8], max_bytes: usize) -> Vec<u8> {
+struct ZstdPrefix {
+    bytes: Vec<u8>,
+    /// 输入全部吃完、帧完整解完、也没有被 `max_bytes` 截断。
+    complete: bool,
+}
+
+fn zstd_prefix(input: &[u8], max_bytes: usize) -> ZstdPrefix {
     let mut out = Vec::new();
     let mut decoder = zstd::zstd_safe::DCtx::create();
     let mut src = zstd::zstd_safe::InBuffer::around(input);
+    let mut failed = false;
     while out.len() < max_bytes {
         let consumed_before = src.pos;
         let mut chunk = vec![0u8; 64 * 1024];
-        let (produced, failed) = {
+        let (produced, error) = {
             let mut dst = zstd::zstd_safe::OutBuffer::around(&mut chunk);
             match decoder.decompress_stream(&mut dst, &mut src) {
                 Ok(_) => (dst.pos(), false),
@@ -1800,7 +1965,8 @@ fn zstd_prefix(input: &[u8], max_bytes: usize) -> Vec<u8> {
             }
         };
         out.extend_from_slice(&chunk[..produced]);
-        if failed {
+        if error {
+            failed = true;
             break;
         }
         // 空帧/帧边界可能一次解出 0 字节但已经把输入推进到下一帧（评审实测：
@@ -1810,7 +1976,11 @@ fn zstd_prefix(input: &[u8], max_bytes: usize) -> Vec<u8> {
             break;
         }
     }
-    out
+    let complete = !failed && out.len() < max_bytes && src.pos >= input.len();
+    ZstdPrefix {
+        bytes: out,
+        complete,
+    }
 }
 
 /// 所有 rollout 目录里的文件（**一次**枚举）。
@@ -1922,11 +2092,39 @@ pub(super) fn resume_read_dir(dir: &Path) {
 static READ_DIR_FAILURES: parking_lot::Mutex<Option<std::collections::HashSet<PathBuf>>> =
     parking_lot::Mutex::new(None);
 
+/// 目录项是不是链接类（符号链接 / Windows junction / 其它重解析点）。
+///
+/// 扫描与删除都不进链接目录：`path.is_dir()` / `DirEntry::file_type().is_dir()` 会
+/// 跟随链接，把 Codex home 之外的备份目录当成本地目录（评审实测：删一条普通明文，
+/// 外部备份一起消失）。`symlink_metadata` 是 lstat，不跟随；Windows 上 junction 只
+/// 标记为重解析点而不一定是符号链接，所以额外查 `FILE_ATTRIBUTE_REPARSE_POINT`。
+/// 查不清的目录项一律当成链接：进不去的目录宁可漏掉，也不能拿它去删文件。
+fn is_link_like(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// 递归走通所有 rollout 目录，把每个普通文件交给 `visit`。
 ///
 /// 枚举错误必须上报，不能当成“这里没有文件”：临时父目录只留 `0311`（禁止列目录、
 /// 保留按已知路径访问）时 `read_dir` 返回 PermissionDenied，忽略它就会一边报删除
 /// 成功、一边把可读正文留在盘上（评审实测）。只有 NotFound 算“已确认不存在”。
+///
+/// 链接目录（符号链接/junction）不展开：它们指向 Codex home 之外的备份，不是本应用
+/// 要清理的目录。
 fn walk_codex_rollout_files(
     visit: &mut impl FnMut(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -1941,7 +2139,10 @@ fn walk_codex_rollout_files(
             for entry in entries {
                 let entry = entry.map_err(|error| format!("read {}: {error}", dir.display()))?;
                 let path = entry.path();
-                if path.is_dir() {
+                if is_link_like(&path) {
+                    continue;
+                }
+                if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
                     stack.push(path);
                 } else {
                     visit(&path)?;
@@ -1950,6 +2151,45 @@ fn walk_codex_rollout_files(
         }
     }
     Ok(())
+}
+
+/// 删除/改名只能发生在这些目录里面（真实路径）。
+fn codex_rollout_roots_canonical() -> Vec<PathBuf> {
+    codex_rollout_roots()
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect()
+}
+
+/// 这个路径（连同它的祖先）是不是落在 Codex rollout 目录里。
+///
+/// 逐级解析真实路径：登记路径本身可能是链接，也可能挂在链接目录下面（`sessions`
+/// 里指向外部备份目录的一条链接）。任何一级跑到根目录之外就返回 false——外部备份
+/// 一律原样保留（评审实测：删普通明文时，链接目录里的同名副本一起被删了）。
+///
+/// 路径不存在时用最近的已存在祖先判断：名字表里的备份/待删名本来就可能还没落盘。
+/// 根目录自己的链接（用户把 `sessions` 移到别的盘再接回来）仍算命中：两边都解析。
+pub(super) fn codex_path_is_anchored(path: &Path) -> bool {
+    let roots = codex_rollout_roots_canonical();
+    if roots.is_empty() {
+        return false;
+    }
+    let mut probe = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&probe) {
+            let mut resolved = real;
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            return roots.iter().any(|root| resolved.starts_with(root));
+        }
+        let (Some(parent), Some(name)) = (probe.parent(), probe.file_name()) else {
+            return false;
+        };
+        suffix.push(name.to_os_string());
+        probe = parent.to_path_buf();
+    }
 }
 
 pub(super) fn codex_homes() -> Vec<PathBuf> {
@@ -1972,7 +2212,11 @@ pub(super) fn codex_candidates() -> Vec<PathBuf> {
                 };
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.is_dir() {
+                    // 链接目录不展开：它指向的是别处的备份，不是本地会话树。
+                    if is_link_like(&path) {
+                        continue;
+                    }
+                    if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
                         // A fork's private history prefix is not a standalone thread.
                         if entry.file_name() != crate::engine::codex_usage::REPLAY_DIR {
                             stack.push(path);
