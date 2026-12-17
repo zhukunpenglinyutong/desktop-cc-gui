@@ -227,6 +227,8 @@ export function providerEntries(
 }
 
 export const DSH_HOST_CHANGED_EVENT = "ccgui:dsh-host-changed";
+/** 冷启动通知沿用布尔值。设置页首次看到在线时只重查，不代表宿主已更换。 */
+export type DshHostChange = boolean | { origin: string; running: boolean; recheck: boolean };
 
 /**
  * Window event fired after any CLI config mutation so the chat tree

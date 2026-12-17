@@ -14,6 +14,10 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
         ("provider_changed", 0, false),
         ("model_changed", 0, false),
         ("text_refused", 0, false),
+        ("text_agree", 0, true),
+        ("text_provider_changed", 0, false),
+        ("text_model_changed", 0, false),
+        ("text_legacy", 0, true),
         ("slash", 0, true),
         ("collision", 0, false),
         ("refused", 0, false),
@@ -29,12 +33,12 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
         let mux = move |ws: WebSocketUpgrade| async move {
             ws.on_upgrade(move |mut socket| async move {
                 let mut values = json!({});
-                if case != "unknown" {
-                    values["modelSelection"] = json!({"next": if case == "provider_changed" {
+                if !matches!(case, "unknown" | "text_legacy") {
+                    values["modelSelection"] = json!({"next": if matches!(case, "provider_changed" | "text_provider_changed") {
                         json!({"provider":"A","model":"two"})
-                    } else if case == "model_changed" {
+                    } else if matches!(case, "model_changed" | "text_model_changed") {
                         json!({"provider":"B","model":"one"})
-                    } else if matches!(case, "resume" | "agree") {
+                    } else if matches!(case, "resume" | "agree" | "text_agree") {
                         json!({"provider":"B","model":"two"})
                     } else { Value::Null }});
                 }
@@ -64,6 +68,7 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
                 let value = match method {
                     "workspace/create" => json!({"workspace":{"workspaceId":"w"}}),
                     "session/page" => json!({"records":[]}),
+                    "session/selectModel" if case == "text_legacy" => json!({}),
                     "session/selectModel" if case == "slash" => {
                         json!({"selected":{"provider":"B","model":"org/two"}})
                     }
@@ -74,7 +79,7 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
                         if case == "collision" {
                             groups.push(json!({"id":"B/org","models":[{"id":"two"}]}));
                         }
-                        json!({"groups":groups,"failures":[{"provider":"offline"}]})
+                        json!({"groups":groups,"failures":[{"id":"offline","name":"Offline","message":"timeout"}]})
                     }
                     "models/catalog" => {
                         if case == "cancel_catalog" {
@@ -118,13 +123,16 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
             session_id: Some("image-test".into()),
             workspace: std::env::temp_dir(),
             prompt: "看图".into(),
-            images: if matches!(case, "text_refused" | "slash" | "collision") {
+            images: if case.starts_with("text_") || matches!(case, "slash" | "collision") {
                 vec![]
             } else {
                 vec!["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".into()]
             },
             model: match case {
                 "slash" | "collision" => Some("B/org/two".into()),
+                "text_agree" | "text_provider_changed" | "text_model_changed" | "text_legacy" => {
+                    Some("B/two".into())
+                }
                 "receipt" | "refused" | "agree" | "provider_changed" | "model_changed"
                 | "text_refused" => Some(" A / one ".into()),
                 _ => None,
@@ -151,7 +159,7 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
         )
         .await;
         server.abort();
-        if matches!(case, "provider_changed" | "model_changed") {
+        if case.ends_with("_changed") {
             assert!(outcome.as_ref().unwrap_err().contains("重新选择"));
         }
         if case == "text_refused" {
@@ -169,6 +177,8 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
                     selections += 1;
                     let (provider, model) = if case == "slash" {
                         ("B", "org/two")
+                    } else if req.model.as_deref() == Some("B/two") {
+                        ("B", "two")
                     } else {
                         ("A", "one")
                     };

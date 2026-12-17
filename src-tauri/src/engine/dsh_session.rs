@@ -384,10 +384,15 @@ async fn connected_turn(
             args["request"]["reasoningEffort"] = json!(effort);
         }
         match host_call(&origin, "session/selectModel", args).await {
-            Ok(receipt) if !prompt_images.is_empty() => {
-                selected = Some(dsh_images::confirmed_route(&receipt["selected"])?);
+            Ok(receipt) => {
+                // 旧宿主可能只确认操作成功。文字仍能用请求值核对快照，
+                // 图片要修改供应商设置，必须得到明确的选模回执。
+                selected = Some(if prompt_images.is_empty() && receipt["selected"].is_null() {
+                    (provider, model)
+                } else {
+                    dsh_images::confirmed_route(&receipt["selected"])?
+                });
             }
-            Ok(_) => {}
             Err(error) if !prompt_images.is_empty() => return Err(error),
             Err(error) => return Err(format!("模型切换失败，已停止发送。请确认模型后重新发送：{error}")),
         }
@@ -403,19 +408,18 @@ async fn connected_turn(
     // needs. Waiting for both kills the race where a waterfall frame arrived
     // before the ready frame and the question was skipped as "未就绪".
     let opened = ws_open_and_wait(&mut ws, &session_id).await;
-    if !prompt_images.is_empty() {
-        if killed.load(Ordering::SeqCst) {
-            return Ok(());
+    if killed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    // 其他客户端可能在选模之后改变同一会话。文字和图片都不能发到已知冲突的路由。
+    if let (Some(route), Some(next)) = (&selected, opened.next_model.as_ref().filter(|v| !v.is_null())) {
+        if &dsh_images::confirmed_route(next)? != route {
+            return Err("会话模型已变化，请重新选择模型后再发送".into());
         }
+    }
+    if !prompt_images.is_empty() {
         let (provider, model) = match selected {
-            Some(route) => {
-                if let Some(next) = opened.next_model.as_ref().filter(|v| !v.is_null()) {
-                    if dsh_images::confirmed_route(next)? != route {
-                        return Err("会话模型已变化，请重新选择模型后再发送图片".into());
-                    }
-                }
-                route
-            }
+            Some(route) => route,
             None => dsh_images::current_selection(&origin, opened.next_model.as_ref()).await?,
         };
         dsh_images::ensure_image_admission(&origin, &provider, &model, killed).await?;

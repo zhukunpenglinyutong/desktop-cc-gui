@@ -101,7 +101,7 @@ pub(crate) fn build_prompt_content(text: &str, images: &[DshPromptImage]) -> Vec
 pub(super) fn confirmed_route(value: &Value) -> Result<(String, String), String> {
     let field = |key: &str| {
         value[key].as_str().map(str::trim).filter(|s| !s.is_empty())
-            .map(str::to_owned).ok_or_else(|| "DSH 未确认会话模型，已停止发送图片".to_string())
+            .map(str::to_owned).ok_or_else(|| "DSH 未确认会话模型，已停止发送".to_string())
     };
     Ok((field("provider")?, field("model")?))
 }

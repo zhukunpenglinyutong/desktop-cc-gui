@@ -667,7 +667,8 @@ fn resolve_dsh_selector(raw: &serde_json::Value, id: &str) -> Option<(String, St
             return None;
         }
         for failure in raw["failures"].as_array()? {
-            let provider = failure["provider"].as_str()?.trim();
+            // 新旧目录的 ModelCatalogFailure 都使用 id，只有选模回执使用 provider。
+            let provider = failure["id"].as_str()?.trim();
             if provider.is_empty() || id.strip_prefix(provider).is_some_and(|s| s.starts_with('/')) {
                 return None;
             }
@@ -1112,10 +1113,18 @@ mod tests {
         assert_eq!(resolve_dsh_selector(&catalog, "A/x/y"), None);
         assert_eq!(resolve_dsh_selector(&catalog, "one"), None);
         assert_eq!(resolve_dsh_selector(&catalog, "two"), Some(("A/x".into(), "two".into())));
-        catalog["failures"] = serde_json::json!([{"provider":"A/x/two"}]);
+        catalog["failures"] = serde_json::json!([{"id":"offline","name":"Offline","message":"timeout"}]);
+        assert_eq!(resolve_dsh_selector(&catalog, "A/x/two"), Some(("A/x".into(), "two".into())));
         assert_eq!(resolve_dsh_selector(&catalog, "two"), None);
-        catalog["failures"] = serde_json::json!([{"provider":"A"}]);
+        catalog["failures"] = serde_json::json!([{"id":"A"}]);
         assert_eq!(resolve_dsh_selector(&catalog, "A/x/two"), None);
+        catalog["failures"] = serde_json::json!([{"message":"unknown provider"}]);
+        assert_eq!(resolve_dsh_selector(&catalog, "A/x/two"), None);
+        let partial = serde_json::json!({
+            "groups":[{"id":"B","models":[{"id":"org/two"}]}],
+            "failures":[{"id":"B/org","name":"Other","message":"timeout"}]
+        });
+        assert_eq!(resolve_dsh_selector(&partial, "B/org/two"), None);
         for bad in [serde_json::json!({"models":[{"id":"missing-provider"}]}), serde_json::json!({"id":"B"})] {
             let raw = serde_json::json!({"groups":[{"id":"A","models":[{"id":"one"}]}, bad]});
             let partial = dsh_catalog_result(&raw);
@@ -1131,8 +1140,8 @@ mod tests {
         let key = "test-host";
         let full = json!({"groups": [{"id":"B","models":[{"id":"two"}]}], "failures":[]});
         let empty = json!({"groups":[], "default":{"provider":"removed","model":"gone"}});
-        let partial = json!({"groups":[{"id":"A","models":[{"id":"one"}]}],"failures":[{"provider":"B"}]});
-        let failed = json!({"groups":[], "failures":[{"provider":"B"}]});
+        let partial = json!({"groups":[{"id":"A","models":[{"id":"one"}]}],"failures":[{"id":"B"}]});
+        let failed = json!({"groups":[], "failures":[{"id":"B"}]});
         let probe = |value| async move {
             Ok(dsh_probe(dsh_catalog_result(&value)))
         };

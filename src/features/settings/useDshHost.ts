@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { ipc, type AppSettings, type DshHostStatus } from "@/lib/ipc";
 import { pickFile } from "@/lib/platform";
-import { DSH_HOST_CHANGED_EVENT } from "./providers";
+import { DSH_HOST_CHANGED_EVENT, type DshHostChange } from "./providers";
 import { useCliUpdateFlow, type CliUpdateFlow } from "./useCliUpdateFlow";
 import { useCliVersionStatus } from "./useCliVersionStatus";
 
@@ -98,7 +98,8 @@ function useDshHostProbe() {
     previous.current = next;
     setStatus(next);
     if (started || (!last && next.running) || (last && (last.running !== next.running || last.origin !== next.origin))) {
-      window.dispatchEvent(new CustomEvent(DSH_HOST_CHANGED_EVENT, { detail: next.running }));
+      const detail = { origin: next.origin, running: next.running, recheck: !last && !started };
+      window.dispatchEvent(new CustomEvent<DshHostChange>(DSH_HOST_CHANGED_EVENT, { detail }));
     }
   }, []);
 
