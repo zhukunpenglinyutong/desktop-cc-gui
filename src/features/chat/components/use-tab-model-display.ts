@@ -35,7 +35,12 @@ export function useTabModelDisplay({
 }) {
   const tabModel = useChatStore((s) =>
     active?.engine === activeEngine
-      ? resolveLaunchModel(active, s.bySession[sessionKey], models[activeEngine])
+      ? resolveLaunchModel(
+          active,
+          s.bySession[sessionKey],
+          models[activeEngine],
+          providers[activeEngine],
+        )
       : undefined,
   );
   // Keep the context gauge's observed window attached to the model that

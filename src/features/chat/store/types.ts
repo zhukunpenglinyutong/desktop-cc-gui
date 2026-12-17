@@ -214,7 +214,7 @@ export interface ChatStore {
     engine: string,
     model: string,
     providerId: string,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /** Pin several engines' models at once (startup defaulting); one settings
    * write instead of one per engine. */
   /** persist=false keeps the update session-scoped (remote-catalog resets

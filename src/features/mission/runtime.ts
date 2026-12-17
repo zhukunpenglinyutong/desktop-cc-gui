@@ -2,8 +2,8 @@ import i18n from "@/lib/i18n";
 import { useChatStore } from "@/features/chat/store";
 import { sessionKey } from "@/features/chat/store/persistence";
 import {
+  resolveLaunchModel,
   resolveSessionEffort,
-  resolveSessionModel,
   resolveSessionProvider,
 } from "@/features/chat/store/stream";
 import { buildPrReviewDemoFlow, PR_REVIEW_FLOW_ID } from "./builtin/pr-review";
@@ -185,10 +185,11 @@ export function resolveMissionExecution(flow?: MissionFlow | null): MissionExecu
         engine: chat.active.engine,
         workspacePath: chat.active.workspacePath,
         model:
-          resolveSessionModel(
+          resolveLaunchModel(
             chat.active,
             session,
             chat.models?.[chat.active.engine],
+            chat.providers?.[chat.active.engine],
           ) ?? null,
         providerId:
           resolveSessionProvider(

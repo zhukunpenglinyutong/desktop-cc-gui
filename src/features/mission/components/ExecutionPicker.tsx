@@ -187,9 +187,15 @@ function executionChipLabel(
 ): string {
   if (!effective) return fallback;
   const model = effective.model
-    ? catalog?.models.find((entry) => entry.id === effective.model)?.name ?? effective.model
+    ? catalog?.models.find((entry) => entry.id === effective.model)?.name?.trim() ||
+      modelDisplayName(effective.model)
     : fallback;
   return `${engineDisplayName(effective.engine)} · ${model}`;
+}
+
+function modelDisplayName(id: string): string {
+  const separator = id.indexOf("\u001f");
+  return separator >= 0 ? id.slice(separator + 1) : id;
 }
 
 /** 运行快照 chip：这次运行固定在哪个引擎/模型上。 */
@@ -203,7 +209,9 @@ function ExecutionSnapshotChip({ execution }: { execution: MissionRunExecution }
       <EngineIcon engine={execution.engine} size={13} />
       <span className="whitespace-nowrap">
         {engineDisplayName(execution.engine)} ·{" "}
-        {execution.model ?? t("mission.executionModelDefaultShort")}
+        {execution.model
+          ? modelDisplayName(execution.model)
+          : t("mission.executionModelDefaultShort")}
       </span>
     </span>
   );
@@ -275,7 +283,7 @@ function ExecutionPopover({
     name?: string | null;
     provider?: string;
   }) => {
-    const name = model.name ?? model.id;
+    const name = model.name?.trim() || modelDisplayName(model.id);
     if (effective?.engine !== "codex") return name;
     const source = catalog?.sources?.[model.id];
     if (source) {
@@ -351,7 +359,10 @@ function ExecutionPopover({
                 });
                 return;
               }
-              onApply({ model });
+              // "引擎默认模型" restores both halves of the default. Keeping
+              // A while the backend fills B's default model would create a
+              // mixed pair that prepare_launch refuses.
+              onApply(model ? { model } : { model: null, providerId: null });
             }}
           >
             <option value="">{t("mission.executionModelDefault")}</option>

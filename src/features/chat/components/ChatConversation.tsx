@@ -300,7 +300,7 @@ function useConversationMenus({
     engine: string,
     model: string,
     providerId: string,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
   setProvider: (engine: string, providerId: string) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
@@ -328,10 +328,9 @@ function useConversationMenus({
   const handleModelChange = useCallback(
     (engine: string, m: string, channel?: string) => {
       if (engine === "codex" && channel !== undefined) {
-        void setModelChannel(engine, m, channel);
-        return;
+        return setModelChannel(engine, m, channel);
       }
-      void setModel(engine, m);
+      return setModel(engine, m);
     },
     [setModel, setModelChannel],
   );

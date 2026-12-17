@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::{run_probe, EngineModel};
+use crate::engine::codex::{read_codex_catalog_text, resolve_codex_catalog_path};
 
 /// Separates the stable channel id from the model slug in a picker id.
 /// Control characters cannot appear in model names, so unlike a `/` prefix
@@ -109,14 +110,39 @@ pub(super) struct ChannelCatalog {
 }
 
 pub(super) fn channel_catalogs() -> ChannelCatalog {
-    let mut result = ChannelCatalog::default();
     let Ok(config) = crate::config::read_config() else {
-        return result;
+        return ChannelCatalog::default();
     };
     let Some(section) = config.section("codex") else {
-        return result;
+        return ChannelCatalog::default();
     };
+    channel_catalogs_from_section(section, None)
+}
+
+/// Launch-time resolution only needs the channel this request will actually
+/// use; never read every relay's catalog file just to prepare one send.
+fn channel_catalogs_for(provider_id: Option<&str>) -> ChannelCatalog {
+    let Some(provider_id) = provider_id else {
+        return ChannelCatalog::default();
+    };
+    let Ok(config) = crate::config::read_config() else {
+        return ChannelCatalog::default();
+    };
+    let Some(section) = config.section("codex") else {
+        return ChannelCatalog::default();
+    };
+    channel_catalogs_from_section(section, Some(provider_id))
+}
+
+fn channel_catalogs_from_section(
+    section: &crate::config::ProviderSection,
+    only_provider: Option<&str>,
+) -> ChannelCatalog {
+    let mut result = ChannelCatalog::default();
     for (provider_id, provider) in &section.providers {
+        if only_provider.is_some_and(|target| target != provider_id) {
+            continue;
+        }
         if provider_id == crate::config::DISABLED_PROVIDER_ID {
             continue;
         }
@@ -153,7 +179,8 @@ pub(super) fn channel_catalogs() -> ChannelCatalog {
             .and_then(toml::Value::as_str)
             .map(str::trim)
             .filter(|path| !path.is_empty())
-            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|path| resolve_codex_catalog_path(path).ok())
+            .and_then(|path| read_codex_catalog_text(&path).ok())
             .and_then(|text| parse_catalog_rows(&text).ok())
             .unwrap_or_default();
         let (models, sources) =
@@ -184,7 +211,7 @@ fn build_channel_models(
             sources.insert(id.clone(), provider_id.to_string());
             EngineModel {
                 id,
-                name: row.name,
+                name: row.name.or_else(|| Some(row.slug.clone())),
                 description: row.description,
                 provider: label.to_string(),
                 context_window: row.context_window,
@@ -274,8 +301,9 @@ pub(crate) fn resolve_launch_model(
     effective_provider: Option<&str>,
     custom_models: &[String],
 ) -> Result<String, String> {
+    let catalog = channel_catalogs_for(effective_provider);
     resolve_launch_model_in(
-        &channel_catalogs(),
+        &catalog,
         model,
         effective_provider,
         custom_models,
@@ -314,6 +342,13 @@ fn resolve_launch_model_in(
                 "model {model} belongs to channel {channel}, but this request would use {used}"
             ));
         }
+    } else if !custom && effective_provider.is_some() {
+        // A bare non-custom id on a relay is either a hand-typed model that
+        // needs an explicit custom-models entry, or an official pick left
+        // over from a stale source. Refuse instead of routing it to the relay.
+        return Err(format!(
+            "model {model} has no channel source for this relay request"
+        ));
     }
     Ok(selection.model)
 }
@@ -406,6 +441,48 @@ mod tests {
     }
 
     #[test]
+    fn channel_rows_without_display_names_fall_back_to_the_full_slug() {
+        let rows =
+            parse_catalog_rows(r#"{"models":[{"slug":"org/model-a","visibility":"list"}]}"#)
+                .unwrap();
+        let (models, _) = build_channel_models("relay", "Relay", rows, None);
+        assert_eq!(models[0].id, channel_model_id("relay", "org/model-a"));
+        assert_eq!(models[0].name.as_deref(), Some("org/model-a"));
+    }
+
+    #[test]
+    fn launch_catalog_reads_only_the_requested_channel() {
+        let mut providers = serde_json::Map::new();
+        providers.insert(
+            "chan-a".into(),
+            serde_json::json!({"name": "A", "model": "flash"}),
+        );
+        providers.insert(
+            "chan-b".into(),
+            serde_json::json!({"name": "B", "model": "beta"}),
+        );
+        let section = crate::config::ProviderSection {
+            providers,
+            current: Some("chan-a".into()),
+            disabled_from: None,
+        };
+
+        let only_a = channel_catalogs_from_section(&section, Some("chan-a"));
+        assert!(only_a
+            .models
+            .iter()
+            .all(|model| model.id.starts_with("chan-a\u{1f}")));
+        assert_eq!(
+            only_a.sources.get("chan-a\u{1f}flash").map(String::as_str),
+            Some("chan-a")
+        );
+        assert!(!only_a.sources.contains_key("chan-b\u{1f}beta"));
+
+        let all = channel_catalogs_from_section(&section, None);
+        assert!(all.sources.contains_key("chan-b\u{1f}beta"));
+    }
+
+    #[test]
     fn channel_ids_keep_slash_models_and_official_rows_intact() {
         let rows = parse_catalog_rows(
             r#"{"models":[{"slug":"gpt-5","display_name":"GPT-5","visibility":"list"}]}"#,
@@ -485,5 +562,33 @@ mod tests {
         );
         assert!(resolve_launch_model_in(&catalog, &picker_id, Some("chan-a"), &[]).is_err());
         assert!(resolve_launch_model_in(&catalog, "gone\u{1f}flash", None, &[]).is_err());
+    }
+
+    #[test]
+    fn bare_model_on_a_relay_is_rejected_unless_registered_custom() {
+        let rows =
+            parse_catalog_rows(r#"{"models":[{"slug":"flash","visibility":"list"}]}"#)
+                .unwrap();
+        let (models, sources) = build_channel_models("chan-a", "A", rows, None);
+        let catalog = ChannelCatalog {
+            models,
+            default: None,
+            sources,
+        };
+        assert!(resolve_launch_model_in(&catalog, "flash", Some("chan-a"), &[]).is_err());
+        assert_eq!(
+            resolve_launch_model_in(
+                &catalog,
+                "flash",
+                Some("chan-a"),
+                &["flash".to_string()]
+            )
+            .unwrap(),
+            "flash"
+        );
+        assert_eq!(
+            resolve_launch_model_in(&catalog, "flash", None, &[]).unwrap(),
+            "flash"
+        );
     }
 }

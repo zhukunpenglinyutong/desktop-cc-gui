@@ -26,6 +26,7 @@ interface MockChatState {
     {
       activeProvider?: string | null;
       activeModel?: string | null;
+      requestedModel?: string | null;
       activeEffort?: string | null;
       messages: Array<{ model?: string | null }>;
     }
@@ -192,6 +193,24 @@ describe("resolveMissionExecution", () => {
     });
   });
 
+  it("follows the requested model instead of the server's renamed served id", () => {
+    chatState.active = {
+      engine: "claude",
+      sessionId: "s1",
+      workspacePath: "/w1",
+    };
+    chatState.bySession = {
+      "claude/s1": {
+        requestedModel: "beta",
+        activeModel: "beta-code",
+        activeProvider: "chan-b",
+        activeEffort: null,
+        messages: [],
+      },
+    };
+    expect(resolveMissionExecution().execution?.model).toBe("beta");
+  });
+
   it("follows a session that switched back to 官方配置 despite a relay default", () => {
     chatState.engines = [CODEX];
     chatState.active = {
@@ -205,6 +224,7 @@ describe("resolveMissionExecution", () => {
       "codex/s1": {
         activeProvider: "__local_settings_json__",
         activeModel: "gpt-5",
+        requestedModel: "gpt-5",
         activeEffort: null,
         messages: [],
       },

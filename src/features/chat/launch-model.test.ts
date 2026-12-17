@@ -169,6 +169,42 @@ describe("launch model comes from the request side, never from what the engine r
     );
   });
 
+  it("does not backfill the default channel's model into another channel", () => {
+    const defaultModel = "chan-b\u001ffast";
+    expect(
+      resolveLaunchModel(
+        {
+          engine: "codex",
+          sessionId: "s1",
+          provider: "__local_settings_json__",
+        },
+        undefined,
+        defaultModel,
+        "chan-b",
+      ),
+    ).toBeUndefined();
+    expect(
+      resolveLaunchModel(
+        { engine: "codex", sessionId: "s1" },
+        { requestedModel: null, activeProvider: "chan-a" },
+        defaultModel,
+        "chan-b",
+      ),
+    ).toBeUndefined();
+    expect(
+      resolveLaunchModel(
+        {
+          engine: "codex",
+          sessionId: "s1",
+          provider: "chan-b",
+        },
+        undefined,
+        defaultModel,
+        "chan-b",
+      ),
+    ).toBe(defaultModel);
+  });
+
   it("continues an imported history-only chat with the picker default", async () => {
     useChatStore.setState({ models: { claude: "sonnet" }, sessions: [meta()] });
     vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({

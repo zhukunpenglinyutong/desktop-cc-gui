@@ -1891,6 +1891,20 @@ export const ipc = {
    *  channel without rewriting the CLI's own config file. */
   rememberSessionProvider: (engine: string, sessionId: string, providerId: string) =>
     invoke<void>("remember_session_provider", { engine, sessionId, providerId }),
+  /** Remember the model and channel together so no reader sees a mixed pair
+   *  from two separate writes. `model: null` clears the session model. */
+  rememberSessionSelection: (
+    engine: string,
+    sessionId: string,
+    model: string | null,
+    providerId: string,
+  ) =>
+    invoke<void>("remember_session_selection", {
+      engine,
+      sessionId,
+      model,
+      providerId,
+    }),
   rescanSessions: () => invoke<void>("rescan_sessions"),
   listWorkspaces: () => invoke<Workspace[]>("list_workspaces"),
   addWorkspace: (path: string, meta?: Record<string, unknown>) =>

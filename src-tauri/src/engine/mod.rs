@@ -630,6 +630,7 @@ fn prepare_launch(
     // env/endpoint and the model-ownership check must describe the same
     // channel even if the default changes while the launch is being built.
     let selection = crate::config::resolve_provider_selection(engine, provider_id.as_deref())?;
+    let uses_default_channel = selection.uses_default_channel;
     let canonical_channel = selection.id;
     let provider = selection.config;
     let channel_env = provider
@@ -640,7 +641,11 @@ fn prepare_launch(
     let settings = crate::settings::read_settings().unwrap_or_default();
     let model = model
         .filter(|m| !m.trim().is_empty())
-        .or_else(|| settings.default_models.get(engine).cloned())
+        .or_else(|| {
+            uses_default_channel
+                .then(|| settings.default_models.get(engine).cloned())
+                .flatten()
+        })
         .filter(|m| !m.trim().is_empty());
     let custom_models = settings
         .custom_models
@@ -1068,11 +1073,13 @@ async fn send_message_inner_with_sink(
         let workspace = PathBuf::from(&workspace_path);
         let images = image_paths.clone().unwrap_or_default();
         let effective = effective_prompt(&prompt, prompt_contributions.clone());
+        let followup_provider_id =
+            canonical_followup_provider_id("claude", provider_id.clone());
         let prefs = registry::FollowupPrefs {
             model: model.clone(),
             effort: effort.clone(),
             permission: permission.clone(),
-            provider_id: provider_id.clone(),
+            provider_id: followup_provider_id,
             memory_bot: memory_bot.clone(),
             allowed_tools: allowed_tools.clone(),
             // Only non-computer-use sends reach this branch.
@@ -1303,6 +1310,21 @@ async fn deliver_to_idle_followup(
     kill_idle(registry, &idle_run).await;
     Ok(None)
 }
+
+/// The live follow-up snapshot stores the canonical channel key emitted by
+/// `prepare_launch`; a later plugin/import send may pass the short id for the
+/// same channel. Normalize before comparing so an alias match does not kill
+/// the background process.
+fn canonical_followup_provider_id(
+    engine: &str,
+    provider_id: Option<String>,
+) -> Option<String> {
+    match crate::config::resolve_provider_selection(engine, provider_id.as_deref()) {
+        Ok(selection) => selection.id.or(provider_id),
+        Err(_) => provider_id,
+    }
+}
+
 /// Body of [`send_message_inner`] once the run id is reserved: the caller id
 /// is used as-is (never regenerated — the frontend pre-routes events by it),
 /// and the placeholder's killed/reader_abort handles carry into the real
@@ -2596,6 +2618,32 @@ mod codebuddy_launch_tests {
     }
 
     #[test]
+    fn followup_provider_id_canonicalizes_imported_short_ids() {
+        let _home = ScratchHome::new();
+        let full = "plugin_model-switcher_custom_101";
+        let mut config = crate::config::CliConfig::default();
+        let section = config.section_mut("claude").unwrap();
+        section
+            .providers
+            .insert(full.into(), serde_json::json!({"baseUrl": "https://a.example"}));
+        crate::paths::ensure_dirs().unwrap();
+        crate::settings::atomic_write(
+            &crate::paths::config_path(),
+            &serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            canonical_followup_provider_id("claude", Some("custom_101".into())),
+            Some(full.to_string())
+        );
+        assert_eq!(
+            canonical_followup_provider_id("claude", Some(full.into())),
+            Some(full.to_string())
+        );
+    }
+
+    #[test]
     fn codex_rejects_a_model_pick_from_another_channel_and_strips_the_owner() {
         let home = ScratchHome::new();
         let catalog = home.dir.join("channel-models.json");
@@ -2725,6 +2773,19 @@ mod codebuddy_launch_tests {
         assert!(!args(&official).contains("a.example"), "{}", args(&official));
         cleanup_staged_files(&official.built.cleanup_files);
 
+        // A bare official model must not silently follow a relay endpoint;
+        // once the user explicitly adds it as a custom model it may use one.
+        let error = match launch("chan-a") {
+            Ok(_) => panic!("a bare official model must not follow a relay"),
+            Err(error) => error,
+        };
+        assert!(error.contains("no channel source"), "{error}");
+
+        let mut settings = crate::settings::AppSettings::default();
+        settings
+            .custom_models
+            .insert("codex".into(), vec!["gpt-5".to_string()]);
+        crate::settings::persist_settings(&mut settings).unwrap();
         let relay = launch("chan-a").unwrap();
         assert!(args(&relay).contains("a.example"), "{}", args(&relay));
         cleanup_staged_files(&relay.built.cleanup_files);

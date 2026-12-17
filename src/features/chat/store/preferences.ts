@@ -56,31 +56,89 @@ export function createPreferenceActions(
   // update neither a newer pick nor a tab the user switched to.
   const selectionQueues = new Map<string, Promise<void>>();
   const selectionOrders = new Map<string, number>();
+  const committedSelections = new Map<
+    string,
+    { model: string; providerId: string }
+  >();
+  const rememberSessionSelection = async (
+    engine: string,
+    sessionId: string,
+    model: string,
+    providerId: string,
+  ) => {
+    if (typeof ipc.rememberSessionSelection === "function") {
+      await ipc.rememberSessionSelection(
+        engine,
+        sessionId,
+        model || null,
+        providerId,
+      );
+      return;
+    }
+    await ipc.rememberSessionProvider(engine, sessionId, providerId);
+    if (model) await ipc.rememberSessionModel(engine, sessionId, model);
+  };
+  const restoreCommitted = (
+    key: string,
+    sessionScoped: boolean,
+    engine: string,
+    sessionId: string | null,
+    workspacePath: string,
+  ) => {
+    const committed = committedSelections.get(key);
+    if (!committed) return;
+    if (sessionScoped && sessionId) {
+      const sessionKeyValue = sessionKey(engine, sessionId, workspacePath);
+      patchSession(set, sessionKeyValue, {
+        activeProvider: committed.providerId,
+        requestedModel: committed.model || null,
+      });
+      patchTab(engine, sessionId, workspacePath, {
+        provider: undefined,
+        model: committed.model || undefined,
+      });
+      return;
+    }
+    const models = { ...get().models };
+    if (committed.model) models[engine] = committed.model;
+    else delete models[engine];
+    set({
+      models,
+      providers: { ...get().providers, [engine]: committed.providerId },
+    });
+  };
   const nextOrder = (key: string): number => {
     const order = (selectionOrders.get(key) ?? 0) + 1;
     selectionOrders.set(key, order);
     return order;
   };
-  const enqueueSelection = (
+  const enqueueSelection = <T,>(
     key: string,
-    task: () => Promise<void>,
-  ): Promise<void> => {
+    task: () => Promise<T>,
+  ): Promise<T> => {
     const previous = selectionQueues.get(key);
     let tail!: Promise<void>;
-    const execute = async () => {
+    const execute = async (): Promise<T> => {
       try {
-        await task();
+        return await task();
       } finally {
         // Delete before the returned promise settles so an awaited save
         // leaves no stale queue entry for the next selection.
-        if (selectionQueues.get(key) === tail) selectionQueues.delete(key);
+        if (selectionQueues.get(key) === tail) {
+          selectionQueues.delete(key);
+          committedSelections.delete(key);
+        }
       }
     };
     // Start the first write immediately (same synchronous entry as the old
     // async action); only a real in-flight save defers the next one.
-    tail = previous ? previous.then(execute, execute) : execute();
+    const result = previous ? previous.then(execute, execute) : execute();
+    tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
     selectionQueues.set(key, tail);
-    return tail;
+    return result;
   };
 
   const applyModelChoice = async (engine: string, model: string) => {
@@ -168,7 +226,21 @@ export function createPreferenceActions(
     },
     setModelChannel: (engine, model, providerId) => {
       const active = get().active;
-      const target = active?.engine === engine ? active : null;
+      // A pending tab switching engines has no backend session yet; bind the
+      // model/channel to the destination tab only after the write succeeds.
+      const switchPending = Boolean(
+        active && active.sessionId === null && active.engine !== engine,
+      );
+      const target =
+        active?.engine === engine
+          ? active
+          : switchPending && active
+            ? {
+                engine,
+                sessionId: null,
+                workspacePath: active.workspacePath,
+              }
+            : null;
       const sessionScoped = Boolean(target?.sessionId);
       const tabKey = target
         ? sessionKey(engine, target.sessionId, target.workspacePath)
@@ -182,56 +254,98 @@ export function createPreferenceActions(
       const queueKey = sessionScoped ? `session:${tabKey}` : `engine:${engine}`;
 
       return enqueueSelection(queueKey, async () => {
-        // Persist the channel first. If it is refused, neither half of the
-        // pick changes, so the UI keeps the previous model/channel pairing
-        // instead of showing B's model against A's endpoint.
+        // Persist both halves atomically. A refused write must never leave
+        // B's model against A's endpoint or vice versa.
         try {
           if (sessionScoped && target?.sessionId) {
-            await ipc.rememberSessionProvider(engine, target.sessionId, providerId);
+            await rememberSessionSelection(
+              engine,
+              target.sessionId,
+              model,
+              providerId,
+            );
           } else {
             await ipc.setCurrentProvider(engine, providerId);
           }
         } catch (error) {
           if (sessionScoped ? isCurrentTab() : isCurrentEngine()) {
+            if (sessionScoped && target?.sessionId && tabKey) {
+              restoreCommitted(
+                queueKey,
+                true,
+                engine,
+                target.sessionId,
+                target.workspacePath,
+              );
+            } else if (!sessionScoped && target) {
+              restoreCommitted(
+                queueKey,
+                false,
+                engine,
+                target.sessionId,
+                target.workspacePath,
+              );
+            }
             set({ actionError: errorText(error) });
           }
-          return;
+          return false;
         }
 
         // Commit both halves without an await in between: a queued send can
         // never observe the new channel next to the old model.
         if (sessionScoped && target?.sessionId) {
-          if (!isCurrentTab()) return;
           const key = sessionKey(engine, target.sessionId, target.workspacePath);
+          committedSelections.set(queueKey, { model, providerId });
+          if (!isCurrentTab()) return false;
           // Land the pick on the session that initiated it, not on whichever
           // tab happens to be active when the write resolves.
           patchSession(set, key, {
             activeProvider: providerId,
-            activeModel: model || null,
+            // activeModel belongs to the turn that is running right now;
+            // requestedModel is what the next send resolves.
+            requestedModel: model || null,
           });
           patchTab(engine, target.sessionId, target.workspacePath, {
             provider: undefined,
             model: model || undefined,
           });
           set({ actionError: null });
-          return;
+          return true;
         }
 
-        const tabCurrent = isCurrentTab();
+        let tabCurrent = isCurrentTab();
         const engineCurrent = isCurrentEngine();
-        if (!tabCurrent && !engineCurrent) return;
+        if (!tabCurrent && !engineCurrent) return false;
 
-        // A pending chat keeps its own source even when another workspace
-        // changed the engine-wide default after this save started. Explicitly
-        // storing 官方配置 here is what stops a later relay switch from
-        // turning this tab's GPT-5 into a request against B's endpoint.
+        if (switchPending && active) {
+          // Retarget the pending tab that initiated this pick in the same
+          // synchronous projection as binding its model/channel. If the user
+          // moved away meanwhile, leave that other tab alone.
+          const current = get().active;
+          const alreadyTarget =
+            current &&
+            current.engine === engine &&
+            current.sessionId === null &&
+            current.workspacePath === active.workspacePath;
+          const stillSource =
+            current &&
+            current.engine === active.engine &&
+            current.sessionId === null &&
+            current.workspacePath === active.workspacePath;
+          if (!alreadyTarget && stillSource) {
+            get().setActiveEngine(engine);
+          } else if (!alreadyTarget) {
+            tabCurrent = false;
+          }
+        }
+
         if (target && tabKey && tabCurrent) {
           patchTab(engine, target.sessionId, target.workspacePath, {
             provider: providerId || undefined,
             model: model || undefined,
           });
         }
-        if (!engineCurrent) return;
+        if (!engineCurrent) return false;
 
         const models = { ...get().models };
         if (model) models[engine] = model;
@@ -240,7 +354,8 @@ export function createPreferenceActions(
           providers: { ...get().providers, [engine]: providerId },
           models,
         });
-        notifyCliConfigChanged();
+
+        let persistError: unknown = null;
         try {
           await persistSettingsStrict((settings) => {
             const defaultModels = { ...settings.defaultModels };
@@ -249,13 +364,16 @@ export function createPreferenceActions(
             return { defaultModels };
           });
         } catch (error) {
-          // The channel write already succeeded and the in-memory pair is
-          // consistent, but the default model did not persist. Surface it
-          // instead of clearing actionError as if both halves were saved.
-          if (isCurrentEngine()) set({ actionError: errorText(error) });
-          return;
+          persistError = error;
         }
+        notifyCliConfigChanged();
+        if (persistError) {
+          if (isCurrentEngine()) set({ actionError: errorText(persistError) });
+          return false;
+        }
+        committedSelections.set(queueKey, { model, providerId });
         if (isCurrentEngine()) set({ actionError: null });
+        return true;
       });
     },
     pinModels: async (updates, persist = true) => {

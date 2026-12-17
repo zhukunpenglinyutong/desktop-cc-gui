@@ -456,6 +456,68 @@ impl Db {
         Ok(())
     }
 
+    /// Persist a session's model and channel as one unit. Readers in this or
+    /// another window must never observe the new channel next to the previous
+    /// model (or a cleared model next to a relay that still expects it).
+    pub fn remember_session_selection(
+        &self,
+        engine: &str,
+        session_id: &str,
+        model: Option<&str>,
+        provider_id: &str,
+        now: i64,
+    ) -> Result<(), String> {
+        let mut conn = self.0.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        // Both halves share one logical clock. If either half already carries a
+        // newer stamp, skip the whole selection so an out-of-order write can
+        // never move only the model or only the channel.
+        let latest: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(updated_at) FROM (
+                     SELECT updated_at FROM session_models
+                      WHERE engine=?1 AND session_id=?2
+                     UNION ALL
+                     SELECT updated_at FROM session_providers
+                      WHERE engine=?1 AND session_id=?2
+                 )",
+                rusqlite::params![engine, session_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if latest.is_some_and(|latest| now < latest) {
+            return Ok(());
+        }
+        match model.map(str::trim).filter(|model| !model.is_empty()) {
+            Some(model) => {
+                tx.execute(
+                    "INSERT INTO session_models(engine, session_id, model, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(engine, session_id) DO UPDATE
+                        SET model=excluded.model, updated_at=excluded.updated_at",
+                    rusqlite::params![engine, session_id, model, now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM session_models WHERE engine=?1 AND session_id=?2",
+                    rusqlite::params![engine, session_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO session_providers(engine, session_id, provider_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(engine, session_id) DO UPDATE
+                SET provider_id=excluded.provider_id, updated_at=excluded.updated_at",
+            rusqlite::params![engine, session_id, provider_id, now],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     /// Approve (or re-approve) a device. Unknown ids are ignored: the row is
     /// created by the device's own request, never by the UI.
     pub fn web_device_approve(&self, id: &str, now: i64) -> Result<bool, String> {
@@ -1453,6 +1515,167 @@ mod tests {
             read().as_deref(),
             Some("__local_settings_json__"),
             "stale stamp is ignored"
+        );
+    }
+
+    #[test]
+    fn session_model_and_provider_are_saved_as_one_transaction() {
+        let scratch = Scratch::new();
+        let path = scratch.path("app.db");
+        let db = Db::open_at(&path).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title)
+                 VALUES('codex', 's1', '/ws', 'f.jsonl', 1, 1, 'first message')",
+                [],
+            )
+            .unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        let read = || -> (Option<String>, Option<String>) {
+            reader
+                .query_row(
+                    "SELECT m.model, p.provider_id FROM sessions s
+                     LEFT JOIN session_models m ON m.engine=s.engine AND m.session_id=s.session_id
+                     LEFT JOIN session_providers p ON p.engine=s.engine AND p.session_id=s.session_id
+                     WHERE s.engine='codex' AND s.session_id='s1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+
+        db.remember_session_selection(
+            "codex",
+            "s1",
+            Some("chan-b\u{1f}beta"),
+            "chan-b",
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            read(),
+            (Some("chan-b\u{1f}beta".into()), Some("chan-b".into()))
+        );
+
+        // Clearing the model while switching to official must remove the old
+        // model row in the same commit as the provider.
+        db.remember_session_selection("codex", "s1", None, "__local_settings_json__", 20)
+            .unwrap();
+        assert_eq!(read(), (None, Some("__local_settings_json__".into())));
+
+        // A failure in the provider half rolls back the model half too.
+        db.0.lock()
+            .execute_batch(
+                "CREATE TRIGGER fail_provider_insert BEFORE INSERT ON session_providers
+                 BEGIN SELECT RAISE(ABORT, 'provider write failed'); END;
+                 CREATE TRIGGER fail_provider_update BEFORE UPDATE ON session_providers
+                 BEGIN SELECT RAISE(ABORT, 'provider write failed'); END;",
+            )
+            .unwrap();
+        let error = db
+            .remember_session_selection(
+                "codex",
+                "s1",
+                Some("chan-c\u{1f}gamma"),
+                "chan-c",
+                30,
+            )
+            .unwrap_err();
+        assert!(error.contains("provider write failed"), "{error}");
+        assert_eq!(read(), (None, Some("__local_settings_json__".into())));
+    }
+
+    #[test]
+    fn stale_session_selection_does_not_half_update_model_or_provider() {
+        let scratch = Scratch::new();
+        let path = scratch.path("app.db");
+        let db = Db::open_at(&path).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title)
+                 VALUES('codex', 's1', '/ws', 'f.jsonl', 1, 1, 'first message')",
+                [],
+            )
+            .unwrap();
+        let read = || -> (Option<String>, Option<String>, Option<i64>, Option<i64>) {
+            db.0.lock()
+                .query_row(
+                    "SELECT m.model, p.provider_id, m.updated_at, p.updated_at
+                     FROM sessions s
+                     LEFT JOIN session_models m ON m.engine=s.engine AND m.session_id=s.session_id
+                     LEFT JOIN session_providers p ON p.engine=s.engine AND p.session_id=s.session_id
+                     WHERE s.engine='codex' AND s.session_id='s1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap()
+        };
+
+        db.remember_session_selection(
+            "codex",
+            "s1",
+            Some("chan-b\u{1f}beta"),
+            "chan-b",
+            30,
+        )
+        .unwrap();
+        // Simulate a partial legacy write: the provider already carries a newer
+        // stamp than the model.
+        db.0.lock()
+            .execute(
+                "UPDATE session_models SET updated_at=10 WHERE engine='codex' AND session_id='s1'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            read(),
+            (
+                Some("chan-b\u{1f}beta".into()),
+                Some("chan-b".into()),
+                Some(10),
+                Some(30)
+            )
+        );
+
+        // A selection stamped between the two rows must not update just the
+        // model while leaving the newer provider in place.
+        db.remember_session_selection(
+            "codex",
+            "s1",
+            Some("chan-c\u{1f}gamma"),
+            "chan-c",
+            20,
+        )
+        .unwrap();
+        assert_eq!(
+            read(),
+            (
+                Some("chan-b\u{1f}beta".into()),
+                Some("chan-b".into()),
+                Some(10),
+                Some(30)
+            )
+        );
+
+        // Same for a clear-model request that arrives out of order.
+        db.remember_session_selection("codex", "s1", None, "__local_settings_json__", 20)
+            .unwrap();
+        assert_eq!(
+            read(),
+            (
+                Some("chan-b\u{1f}beta".into()),
+                Some("chan-b".into()),
+                Some(10),
+                Some(30)
+            )
+        );
+
+        // Once the stamp is at least as new as both halves, both move together.
+        db.remember_session_selection("codex", "s1", None, "__local_settings_json__", 40)
+            .unwrap();
+        assert_eq!(
+            read(),
+            (None, Some("__local_settings_json__".into()), None, Some(40))
         );
     }
 

@@ -285,6 +285,51 @@ describe("ExecutionPicker", () => {
     );
   });
 
+  it("restoring the engine default clears the previous channel too", async () => {
+    const SEP = "\u001f";
+    chatState.engines = [
+      CLAUDE,
+      { ...CLAUDE, id: "codex", supportsToolConstraints: false, supportsImages: false },
+    ];
+    listEngineModels.mockImplementation(async (engine?: string) =>
+      engine === "codex"
+        ? ({
+            models: [
+              { id: "native", name: "Native", provider: "codex" },
+              { id: `chan-b${SEP}flash`, name: null, provider: "B" },
+            ],
+            sources: { [`chan-b${SEP}flash`]: "chan-b" },
+            authoritative: true,
+          } as EngineCatalog)
+        : ({ models: [], authoritative: true } as EngineCatalog),
+    );
+
+    await mount();
+    await clickText("Claude Code");
+    await changeSelect("引擎", "codex");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await changeSelect("模型", `chan-b${SEP}flash`);
+    expect(useMissionStore.getState().flows[0].execution).toMatchObject({
+      model: `chan-b${SEP}flash`,
+      providerId: "chan-b",
+    });
+    const options = Array.from(container.querySelectorAll("option")).map(
+      (option) => option.textContent,
+    );
+    expect(options).toContain("flash · B");
+    expect(options.some((text) => text?.includes(SEP))).toBe(false);
+    expect(container.textContent).not.toContain(SEP);
+
+    await changeSelect("模型", "");
+    expect(useMissionStore.getState().flows[0].execution).toMatchObject({
+      engine: "codex",
+      model: null,
+      providerId: null,
+    });
+  });
+
   it("shows the pinned snapshot as read-only in the run view", async () => {
     await act(async () => {
       root.render(

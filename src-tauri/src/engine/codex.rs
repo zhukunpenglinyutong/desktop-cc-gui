@@ -4,6 +4,39 @@ use super::{
 };
 use serde_json::Value;
 
+const MAX_MODEL_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Resolve a `model_catalog_json` path the same way for channel listing and
+/// launch preparation: expand a leading `~`, then anchor ordinary relative
+/// paths at the Codex home.
+pub(super) fn resolve_codex_catalog_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    let expanded = crate::open_app::expand_user_path(raw)
+        .map_err(|_| "Invalid Codex model catalog path".to_string())?;
+    Ok(if expanded.is_absolute() {
+        expanded
+    } else {
+        super::codex_home().join(expanded)
+    })
+}
+
+/// Read a user-supplied catalog only when it is a bounded regular file.
+pub(super) fn read_codex_catalog_text(path: &std::path::Path) -> Result<String, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| "Cannot read the Codex channel model catalog".to_string())?;
+    if !metadata.is_file() {
+        return Err("Codex model catalog must be a regular file".to_string());
+    }
+    if metadata.len() > MAX_MODEL_CATALOG_BYTES {
+        return Err("Codex model catalog is too large".to_string());
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|_| "Cannot read the Codex channel model catalog".to_string())?;
+    if bytes.len() as u64 > MAX_MODEL_CATALOG_BYTES {
+        return Err("Codex model catalog is too large".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "Codex model catalog is not UTF-8".to_string())
+}
+
 /// Codex child transport: `codex exec --json` (verified against codex CLI
 /// live). A local workspace sends through the app-server instead — only that
 /// protocol carries the model's question tool (`item/tool/requestUserInput`);
@@ -295,7 +328,8 @@ pub(super) fn apply_custom_provider_collaboration_compat_with_bin(
     // Do not put parser diagnostics here: they can contain credentials from TOML.
     let config: toml::Table =
         toml::from_str(text).map_err(|_| "Invalid Codex channel config.toml".to_string())?;
-    if official_openai_provider(&config, env) {
+    let effective = effective_channel_config(&config, &built.command);
+    if official_openai_provider(&effective, env) {
         return Ok(());
     }
     let native_config = native_codex_config();
@@ -334,9 +368,8 @@ fn apply_collaboration_compat_in(
         .arg("features.multi_agent_v2=false");
 
     let source = catalog_source(config).or(native_catalog);
-    let catalog = if let Some(path) = source {
-        std::fs::read_to_string(&path)
-            .map_err(|_| "Cannot read the Codex channel model catalog".to_string())?
+    let catalog = if let Some(text) = source.and_then(|path| read_codex_catalog_text(&path).ok()) {
+        text
     } else if let Some(catalog) = default_catalog {
         catalog.to_string()
     } else {
@@ -401,6 +434,40 @@ fn feature_multi_agent(config: &toml::Table) -> Option<bool> {
 fn native_codex_config() -> Option<toml::Table> {
     let text = std::fs::read_to_string(super::codex_home().join("config.toml")).ok()?;
     toml::from_str::<toml::Table>(&text).ok()
+}
+
+fn merge_toml_overrides(base: &mut toml::Table, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(overlay)) => {
+                merge_toml_overrides(base, overlay);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+fn effective_channel_config(
+    config: &toml::Table,
+    command: &tokio::process::Command,
+) -> toml::Table {
+    let mut effective = config.clone();
+    let args: Vec<_> = command
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy())
+        .collect();
+    for pair in args.windows(2) {
+        if pair[0] != "-c" {
+            continue;
+        }
+        if let Ok(overlay) = toml::from_str::<toml::Table>(&pair[1]) {
+            merge_toml_overrides(&mut effective, overlay);
+        }
+    }
+    effective
 }
 
 fn official_openai_provider(
@@ -478,12 +545,7 @@ fn catalog_source(config: &toml::Table) -> Option<std::path::PathBuf> {
     if raw.is_empty() {
         return None;
     }
-    let path = std::path::PathBuf::from(raw);
-    Some(if path.is_absolute() {
-        path
-    } else {
-        super::codex_home().join(path)
-    })
+    resolve_codex_catalog_path(raw).ok()
 }
 
 fn catalog_to_v1(text: &str) -> Result<String, String> {
@@ -1274,6 +1336,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_channel_catalog_falls_back_to_the_builtin_catalog() {
+        let root = collaboration_root("missing-catalog");
+        let missing = root.join("gone.json");
+        let staging = root.join("staging");
+        let config = relay_config(Some(&missing));
+        let mut built = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
+
+        apply_collaboration_compat_in(
+            &mut built,
+            &config,
+            None,
+            Some(v2_catalog()),
+            None,
+            "fake-bin",
+            &staging,
+        )
+        .unwrap();
+
+        let config = overrides(&built.command);
+        let staged = std::path::PathBuf::from(
+            config["model_catalog_json"].as_str().unwrap(),
+        );
+        assert_eq!(catalog_versions(&staged), ["v1", "v1"]);
+        cleanup_staged_files(&built.cleanup_files);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn official_openai_url_skips_compat_but_a_relay_named_openai_does_not() {
         let official: toml::Table = toml::from_str(
             "model_provider = \"openai\"\n[model_providers.openai]\nbase_url = \"https://api.openai.com/v1\"\n",
@@ -1310,6 +1400,54 @@ mod tests {
         assert!(config["features"].get("multi_agent").is_none());
         assert!(config["features"].get("multi_agent_v2").is_none());
         assert!(built.cleanup_files.is_empty());
+    }
+
+    #[test]
+    fn key_only_channel_with_an_unused_relay_table_resolves_to_openai() {
+        let provider = serde_json::json!({"settingsConfig": {"config":
+            "model = \"tiny\"\n[model_providers.unused]\nbase_url = \"https://unused.example/v1\"\n"
+        }});
+        let env = std::collections::HashMap::from([(
+            "OPENAI_API_KEY".to_string(),
+            "sk-test".to_string(),
+        )]);
+        let req = base_req();
+        let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
+        apply_channel(&mut built.command, &provider, &env, &req).unwrap();
+        apply_custom_provider_collaboration_compat(&mut built, &provider, &env).unwrap();
+
+        let config = overrides(&built.command);
+        assert_eq!(config["model_provider"].as_str(), Some("ccgui"));
+        assert_eq!(
+            config["model_providers"]["ccgui"]["base_url"].as_str(),
+            Some("https://api.openai.com/v1")
+        );
+        assert!(config["features"].get("multi_agent_v2").is_none());
+        assert!(built.cleanup_files.is_empty());
+    }
+
+    #[test]
+    fn catalog_paths_expand_home_and_require_bounded_regular_files() {
+        let home = crate::engine::codex_home();
+        assert_eq!(
+            resolve_codex_catalog_path("catalogs/models.json").unwrap(),
+            home.join("catalogs").join("models.json")
+        );
+        assert_eq!(
+            resolve_codex_catalog_path("~/catalogs/models.json").unwrap(),
+            crate::open_app::expand_user_path("~/catalogs/models.json").unwrap()
+        );
+
+        let root = collaboration_root("catalog-file");
+        let directory = root.join("not-a-file");
+        std::fs::create_dir_all(&directory).unwrap();
+        assert!(read_codex_catalog_text(&directory)
+            .unwrap_err()
+            .contains("regular file"));
+        let huge = root.join("huge.json");
+        std::fs::write(&huge, vec![b' '; (MAX_MODEL_CATALOG_BYTES + 1) as usize]).unwrap();
+        assert!(read_codex_catalog_text(&huge).unwrap_err().contains("too large"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

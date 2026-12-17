@@ -383,6 +383,14 @@ struct RememberProviderArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RememberSelectionArgs {
+    engine: String,
+    session_id: String,
+    model: Option<String>,
+    provider_id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ListDirArgs {
     path: String,
     /// File tree root: opts into per-entry Git ignore flags.
@@ -1127,6 +1135,17 @@ pub(super) async fn dispatch(
                 app.state(),
                 a.engine,
                 a.session_id,
+                a.provider_id,
+            )
+            .await)
+        }
+        "remember_session_selection" => {
+            let a: RememberSelectionArgs = parse_args(&raw)?;
+            ser(crate::history::reader::remember_session_selection(
+                app.state(),
+                a.engine,
+                a.session_id,
+                a.model,
                 a.provider_id,
             )
             .await)

@@ -103,7 +103,9 @@ export function createTabActions(
       .prewarmOmpSession?.({
         workspacePath: tab.workspacePath,
         sessionId: tab.sessionId,
-        model: resolveLaunchModel(tab, session, get().models.omp) ?? null,
+        model:
+          resolveLaunchModel(tab, session, get().models.omp, get().providers.omp) ??
+          null,
         effort: resolveSessionEffort(tab, session, get().efforts.omp) ?? null,
         permission: effectivePermission(get().engines, "omp", get().permission),
         providerId:

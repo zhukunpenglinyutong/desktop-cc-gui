@@ -223,6 +223,39 @@ describe("useEngineModels channel models", () => {
     expect(rows[0]?.label).toBe("DeepSeek-V4-Pro");
     expect(rows[0]?.description).toBe("Stronger agentic coding");
   });
+
+  it("旧式渠道模型优先匹配自有行，缺显示名时回退完整 slug", async () => {
+    const SEP = "\u001f";
+    const config = cliConfigWith(EMPTY_SECTION);
+    config.codex = {
+      current: "chan-a",
+      providers: {
+        "chan-a": { name: "A", model: "flash" },
+      },
+    };
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(config);
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: "flash", name: "Official Flash", provider: "codex" },
+        { id: `chan-a${SEP}flash`, name: "Channel Flash", provider: "A" },
+        { id: `chan-a${SEP}org/model-a`, name: null, provider: "A" },
+      ],
+      sources: {
+        [`chan-a${SEP}flash`]: "chan-a",
+        [`chan-a${SEP}org/model-a`]: "chan-a",
+      },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+
+    await show([engineInfo("codex", true)], undefined, { codex: "chan-a" });
+
+    expect(latest.modelsByEngine.codex?.[0]?.id).toBe(`chan-a${SEP}flash`);
+    const unnamed = latest.modelsByEngine.codex?.find(
+      (row) => row.id === `chan-a${SEP}org/model-a`,
+    );
+    expect(unnamed?.label).toBe("org/model-a");
+    expect(unnamed?.label).not.toContain(SEP);
+  });
 });
 
 describe("useEngineModels pin effect", () => {
@@ -545,6 +578,143 @@ describe("useEngineModels pin effect", () => {
     const pinModels = vi.fn(async () => {});
     await render({ models: { omp: "stale-id" }, pinModels });
     expect(pinModels).toHaveBeenCalledWith({ omp: "m1" });
+  });
+
+  it("自定义模型列表首次失败不迁移手填模型，后续成功也保留原名", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `openai${SEP}gpt-5`, name: "GPT-5", provider: "Relay" },
+      ],
+      sources: { [`openai${SEP}gpt-5`]: "openai" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig("openai", { openai: { name: "Relay", model: "gpt-5" } }),
+    );
+    vi.mocked(ipc.getAppSettings)
+      .mockRejectedValueOnce(new Error("transient read failure"))
+      .mockResolvedValue({
+        customModels: { codex: ["openai/gpt-5"] },
+      } as never);
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({ models: { codex: "openai/gpt-5" }, pinModels: pin });
+    await settle();
+    expect(pin).not.toHaveBeenCalled();
+    expect(
+      latest.modelsByEngine.codex?.some((row) => row.id === "openai/gpt-5"),
+    ).toBe(true);
+
+    await act(async () => {
+      await latest.refresh();
+    });
+    await settle();
+    expect(pin).not.toHaveBeenCalled();
+    expect(
+      latest.modelsByEngine.codex?.some((row) => row.id === "openai/gpt-5"),
+    ).toBe(true);
+  });
+
+  it("较晚返回的旧配置不会按旧默认渠道重写新选择", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `chan-a${SEP}flash-a`, name: "Flash A", provider: "A" },
+        { id: `chan-b${SEP}fast-b`, name: "Fast B", provider: "B" },
+      ],
+      sources: {
+        [`chan-a${SEP}flash-a`]: "chan-a",
+        [`chan-b${SEP}fast-b`]: "chan-b",
+      },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    let resolveOld!: (config: CliConfig) => void;
+    let resolveNew!: (config: CliConfig) => void;
+    vi.mocked(ipc.getCliConfig)
+      .mockImplementationOnce(
+        () =>
+          new Promise<CliConfig>((resolve) => {
+            resolveOld = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<CliConfig>((resolve) => {
+            resolveNew = resolve;
+          }),
+      );
+    vi.mocked(ipc.getAppSettings).mockResolvedValue({ customModels: {} } as never);
+    const pin = vi.fn(async () => {});
+    engines = [engineInfo("codex", true)];
+    await render({ models: { codex: `chan-b${SEP}fast-b` }, pinModels: pin });
+
+    await act(async () => {
+      window.dispatchEvent(new Event(CLI_CONFIG_CHANGED_EVENT));
+      await Promise.resolve();
+      resolveNew(
+        codexConfig("chan-b", {
+          "chan-a": { name: "A", model: "flash-a" },
+          "chan-b": { name: "B", model: "fast-b" },
+        }),
+      );
+      await Promise.resolve();
+    });
+    await settle();
+    expect(pin).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveOld(
+        codexConfig("chan-a", {
+          "chan-a": { name: "A", model: "flash-a" },
+          "chan-b": { name: "B", model: "fast-b" },
+        }),
+      );
+      await Promise.resolve();
+    });
+    await settle();
+    expect(pin).not.toHaveBeenCalled();
+  });
+
+  it("渠道配置变更会强制刷新目录，旧模型不再可选", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `chan-a${SEP}flash`, name: "Flash", provider: "A" },
+      ],
+      sources: { [`chan-a${SEP}flash`]: "chan-a" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig("chan-a", { "chan-a": { name: "A", model: "flash" } }),
+    );
+    vi.mocked(ipc.getAppSettings).mockResolvedValue({ customModels: {} } as never);
+    engines = [engineInfo("codex", true)];
+    await render({ models: {}, pinModels: noopPin });
+    await settle();
+    expect(latest.modelsByEngine.codex?.map((row) => row.id)).toContain(
+      `chan-a${SEP}flash`,
+    );
+
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: `chan-a${SEP}sonic`, name: "Sonic", provider: "A" },
+      ],
+      sources: { [`chan-a${SEP}sonic`]: "chan-a" },
+      authoritative: true,
+    } as unknown as EngineCatalog);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(
+      codexConfig("chan-a", { "chan-a": { name: "A", model: "sonic" } }),
+    );
+    await act(async () => {
+      window.dispatchEvent(new Event(CLI_CONFIG_CHANGED_EVENT));
+      await Promise.resolve();
+    });
+    await settle();
+
+    expect(
+      vi.mocked(ipc.listEngineModels).mock.calls.some((call) => call[2] === true),
+    ).toBe(true);
+    const ids = latest.modelsByEngine.codex?.map((row) => row.id) ?? [];
+    expect(ids).toContain(`chan-a${SEP}sonic`);
+    expect(ids).not.toContain(`chan-a${SEP}flash`);
   });
 });
 

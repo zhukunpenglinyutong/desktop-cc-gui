@@ -6,7 +6,9 @@ import { resolveLaunchModel, resolveSessionProvider } from "./store/stream";
 
 vi.mock("@/lib/ipc", () => ({ ipc: {
   setCurrentProvider: vi.fn(async () => {}),
+  rememberSessionSelection: vi.fn(async () => {}),
   rememberSessionProvider: vi.fn(async () => {}),
+  rememberSessionModel: vi.fn(async () => {}),
   getAppSettings: vi.fn(async () => ({ defaultModels: {} })),
   updateAppSettings: vi.fn(async () => {}),
 } }));
@@ -86,7 +88,7 @@ it("lands a session save on the tab that started it after switching away", async
     actionError: null,
   });
   let resolve!: () => void;
-  vi.mocked(ipc.rememberSessionProvider).mockImplementationOnce(
+  vi.mocked(ipc.rememberSessionSelection).mockImplementationOnce(
     () => new Promise<void>((done) => { resolve = done; }),
   );
   const pending = useChatStore.getState().setModelChannel(
@@ -103,7 +105,7 @@ it("lands a session save on the tab that started it after switching away", async
   expect(state.active?.sessionId).toBe("s2");
   expect(state.bySession["codex/s1"]).toMatchObject({
     activeProvider: "new",
-    activeModel: "new-model",
+    requestedModel: "new-model",
   });
   const savedTab = state.openTabs.find((item) => item.sessionId === "s1");
   expect(savedTab?.model).toBe("new-model");
@@ -115,6 +117,12 @@ it("lands a session save on the tab that started it after switching away", async
   expect(
     useChatStore.getState().bySession["codex/s1"]?.activeProvider,
   ).toBe("new");
+  expect(vi.mocked(ipc.rememberSessionSelection)).toHaveBeenCalledWith(
+    "codex",
+    "s1",
+    "new-model",
+    "new",
+  );
 });
 
 it("surfaces a failed second write when a new-chat default model does not persist", async () => {
@@ -191,7 +199,7 @@ it("ignores a stale save receipt that returns after a newer selection", async ()
 
   const first = Promise.withResolvers<void>();
   const second = Promise.withResolvers<void>();
-  vi.mocked(ipc.rememberSessionProvider)
+  vi.mocked(ipc.rememberSessionSelection)
     .mockImplementationOnce(() => first.promise)
     .mockImplementationOnce(() => second.promise);
 
@@ -210,7 +218,7 @@ it("ignores a stale save receipt that returns after a newer selection", async ()
   // order. The older receipt must not project B into the UI meanwhile.
   first.resolve();
   await vi.waitFor(() =>
-    expect(vi.mocked(ipc.rememberSessionProvider)).toHaveBeenCalledTimes(2),
+    expect(vi.mocked(ipc.rememberSessionSelection)).toHaveBeenCalledTimes(2),
   );
   expect(
     useChatStore.getState().bySession["codex/s1"]?.activeProvider,
@@ -221,7 +229,9 @@ it("ignores a stale save receipt that returns after a newer selection", async ()
   const state = useChatStore.getState();
   expect(state.bySession["codex/s1"]).toMatchObject({
     activeProvider: PSEUDO_LOCAL,
-    activeModel: "gpt-5",
+    requestedModel: "gpt-5",
+    // The running turn's display model stays untouched by a next-turn pick.
+    activeModel: "old-model",
   });
   expect(state.active).toMatchObject({ model: "gpt-5" });
 });
@@ -258,4 +268,102 @@ it("does not write a pending save into the tab the user switched to", async () =
     provider: "chan-b",
     model: "chan-b\u001fflash",
   });
+});
+
+it("keeps the last committed session selection when a later queued write fails", async () => {
+  const session = { engine: "codex", sessionId: "s-fail", workspacePath: "/ws-fail" };
+  useChatStore.setState({
+    active: session,
+    openTabs: [session],
+    bySession: {
+      "codex/s-fail": {
+        activeProvider: "old",
+        activeModel: "old-model",
+        requestedModel: "old-model",
+        messages: [],
+      } as never,
+    },
+    models: { codex: "old-model" },
+    providers: { codex: "old" },
+    actionError: null,
+  });
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  vi.mocked(ipc.rememberSessionSelection)
+    .mockImplementationOnce(() => first.promise)
+    .mockImplementationOnce(() => second.promise);
+
+  const older = useChatStore.getState().setModelChannel(
+    "codex",
+    "chan-b\u001fflash",
+    "chan-b",
+  );
+  const newest = useChatStore.getState().setModelChannel(
+    "codex",
+    "gpt-5",
+    PSEUDO_LOCAL,
+  );
+  first.resolve();
+  await vi.waitFor(() =>
+    expect(vi.mocked(ipc.rememberSessionSelection)).toHaveBeenCalledTimes(2),
+  );
+  second.reject(new Error("disk full"));
+  await Promise.all([older, newest]);
+
+  const state = useChatStore.getState();
+  expect(state.actionError).toBe("disk full");
+  expect(state.bySession["codex/s-fail"]).toMatchObject({
+    activeProvider: "chan-b",
+    requestedModel: "chan-b\u001fflash",
+    activeModel: "old-model",
+  });
+  expect(state.openTabs[0]).toMatchObject({
+    model: "chan-b\u001fflash",
+  });
+});
+
+it("binds a cross-engine pick to the pending tab that initiated it", async () => {
+  const ws1 = { engine: "claude", sessionId: null, workspacePath: "/cross-ws-1" };
+  const ws2 = { engine: "codex", sessionId: null, workspacePath: "/cross-ws-2" };
+  useChatStore.setState({
+    active: ws1,
+    openTabs: [ws1, ws2],
+    models: { codex: "old-model" },
+    providers: { codex: "chan-a" },
+    actionError: null,
+  });
+
+  await useChatStore.getState().setModelChannel("codex", "gpt-5", PSEUDO_LOCAL);
+  let state = useChatStore.getState();
+  expect(state.active).toMatchObject({
+    engine: "codex",
+    workspacePath: "/cross-ws-1",
+    model: "gpt-5",
+    provider: PSEUDO_LOCAL,
+  });
+  expect(state.providers.codex).toBe(PSEUDO_LOCAL);
+
+  useChatStore.setState({ active: ws2 });
+  await useChatStore.getState().setModelChannel(
+    "codex",
+    "chan-b\u001fbeta",
+    "chan-b",
+  );
+  state = useChatStore.getState();
+  const saved1 = state.openTabs.find((tab) => tab.workspacePath === "/cross-ws-1");
+  const saved2 = state.openTabs.find((tab) => tab.workspacePath === "/cross-ws-2");
+  expect(saved1).toMatchObject({
+    engine: "codex",
+    model: "gpt-5",
+    provider: PSEUDO_LOCAL,
+  });
+  expect(saved2).toMatchObject({
+    engine: "codex",
+    model: "chan-b\u001fbeta",
+    provider: "chan-b",
+  });
+  expect(
+    resolveSessionProvider(saved1, undefined, state.providers.codex),
+  ).toBe(PSEUDO_LOCAL);
+  expect(resolveLaunchModel(saved1, undefined, state.models.codex)).toBe("gpt-5");
 });

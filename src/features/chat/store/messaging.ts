@@ -259,22 +259,12 @@ export function createMessagingActions(
     // request side is read here — what the engine reported running is response
     // evidence and must never become the next `--model` (#1554).
     const model =
-      resolveLaunchModel(tab, get().bySession[key], get().models[engine]) ||
-      null;
-    // Remember what this session runs, spelled as the picker spells it: the
-    // engine's own transcript keeps only the bare model name, so this record
-    // is what a restart or another client reads back (see
-    // ipc.rememberSessionModel). A brand-new session has no id yet — its
-    // `session` event carries the model instead.
-    if (model) {
-      if (tab.sessionId) {
-        void ipc
-          .rememberSessionModel(engine, tab.sessionId, model)
-          .catch(() => {});
-      } else {
-        rememberModelForRun(key, model);
-      }
-    }
+      resolveLaunchModel(
+        tab,
+        get().bySession[key],
+        get().models[engine],
+        get().providers[engine],
+      ) || null;
     const effort =
       resolveSessionEffort(tab, get().bySession[key], get().efforts[engine]) ??
       null;
@@ -296,14 +286,30 @@ export function createMessagingActions(
         get().bySession[key],
         get().providers[engine],
       ) ?? null;
-    if (provider) {
-      if (tab.sessionId) {
+    // Remember what this session runs, spelled as the picker spells it: the
+    // engine's own transcript keeps only the bare model name, so this record
+    // is what a restart or another client reads back. Model and channel are
+    // one database selection so another client never sees a mixed pair.
+    if (tab.sessionId) {
+      if (model && provider && typeof ipc.rememberSessionSelection === "function") {
         void ipc
-          .rememberSessionProvider?.(engine, tab.sessionId, provider)
-          ?.catch(() => {});
+          .rememberSessionSelection(engine, tab.sessionId, model, provider)
+          .catch(() => {});
       } else {
-        rememberProviderForRun(key, provider);
+        if (model) {
+          void ipc
+            .rememberSessionModel(engine, tab.sessionId, model)
+            .catch(() => {});
+        }
+        if (provider) {
+          void ipc
+            .rememberSessionProvider?.(engine, tab.sessionId, provider)
+            ?.catch(() => {});
+        }
       }
+    } else {
+      if (model) rememberModelForRun(key, model);
+      if (provider) rememberProviderForRun(key, provider);
     }
     // Optimistic user message.
     const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
@@ -516,19 +522,25 @@ export function createMessagingActions(
           tab.workspacePath,
         );
         adoptNativeContributions(set, engine, tab.workspacePath, result.sessionId);
-        if (model) {
+        if (model && provider && typeof ipc.rememberSessionSelection === "function") {
           void ipc
-            .rememberSessionModel?.(engine, result.sessionId, model)
-            ?.catch(() => {});
+            .rememberSessionSelection(engine, result.sessionId, model, provider)
+            .catch(() => {});
+        } else {
+          if (model) {
+            void ipc
+              .rememberSessionModel?.(engine, result.sessionId, model)
+              ?.catch(() => {});
+          }
+          if (provider) {
+            void ipc
+              .rememberSessionProvider?.(engine, result.sessionId, provider)
+              ?.catch(() => {});
+          }
         }
         if (effort) {
           void ipc
             .rememberSessionEffort?.(engine, result.sessionId, effort)
-            ?.catch(() => {});
-        }
-        if (provider) {
-          void ipc
-            .rememberSessionProvider?.(engine, result.sessionId, provider)
             ?.catch(() => {});
         }
         if (!settled) void reapOrphanedRuns(set, routeRun(result.runId, newKey));

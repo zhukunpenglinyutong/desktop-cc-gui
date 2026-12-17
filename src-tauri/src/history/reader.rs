@@ -325,7 +325,8 @@ pub async fn remember_session_provider(
     if session_id.trim().is_empty() || session_id.len() > 256 {
         return Err("invalid session id".into());
     }
-    if provider_id.len() > 128
+    if provider_id.is_empty()
+        || provider_id.len() > 128
         || !provider_id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
@@ -337,6 +338,63 @@ pub async fn remember_session_provider(
     let sink = Arc::clone(&state.sink);
     tauri::async_runtime::spawn_blocking(move || {
         db.remember_session_provider(&engine, &session_id, &provider_id, now)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    sink.emit_sessions_changed();
+    Ok(())
+}
+
+/// Persist the session's model and channel together. The picker writes this
+/// before projecting the new pair, and other clients only refresh after the
+/// committed rows are visible.
+fn validate_session_model(model: &str) -> Result<(), String> {
+    // Channel-scoped Codex picker ids use U+001F between the channel and the
+    // slug; reject every other control character (newlines, NUL, ...).
+    const CHANNEL_MODEL_SEPARATOR: char = '\u{1f}';
+    if model.len() > 1024
+        || model
+            .chars()
+            .any(|c| c.is_control() && c != CHANNEL_MODEL_SEPARATOR)
+    {
+        return Err("invalid model id".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remember_session_selection(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    model: Option<String>,
+    provider_id: String,
+) -> Result<(), String> {
+    if engine.trim().is_empty() || engine.len() > 64 {
+        return Err("invalid engine".into());
+    }
+    if session_id.trim().is_empty() || session_id.len() > 256 {
+        return Err("invalid session id".into());
+    }
+    if provider_id.is_empty()
+        || provider_id.len() > 128
+        || !provider_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    {
+        return Err("invalid provider id".into());
+    }
+    let model = model
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty());
+    if let Some(model) = model.as_deref() {
+        validate_session_model(model)?;
+    }
+    let now = crate::db::next_write_stamp();
+    let db = Arc::clone(&state.db);
+    let sink = Arc::clone(&state.sink);
+    tauri::async_runtime::spawn_blocking(move || {
+        db.remember_session_selection(&engine, &session_id, model.as_deref(), &provider_id, now)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -2024,6 +2082,15 @@ pub async fn remove_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_model_validation_allows_channel_separator_only() {
+        validate_session_model("chan-b\u{1f}flash").unwrap();
+        validate_session_model("openai/gpt-5").unwrap();
+        assert!(validate_session_model("bad\nmodel").is_err());
+        assert!(validate_session_model("bad\0model").is_err());
+        assert!(validate_session_model(&"x".repeat(1025)).is_err());
+    }
 
     #[test]
     #[cfg(windows)]

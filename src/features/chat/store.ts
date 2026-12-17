@@ -109,7 +109,13 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
       providerId: session.activeProvider ?? s.providers[engine] ?? null,
       // A background review is a send like any other: launch from the request
       // side, never from the name the engine reported running (#1554).
-      model: resolveLaunchModel(tab ?? { engine }, session, s.models[engine]) ?? null,
+      model:
+        resolveLaunchModel(
+          tab ?? { engine },
+          session,
+          s.models[engine],
+          s.providers[engine],
+        ) ?? null,
       everyNTurns: schedule.everyNTurns,
       transcript,
     };

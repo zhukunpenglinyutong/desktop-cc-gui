@@ -163,13 +163,38 @@ export function resolveSessionModel(
  *  Continuing a conversation still keeps that conversation's model — from
  *  the request-side record, which is spelled the way the picker spells it. */
 export function resolveLaunchModel(
-  tab: { engine: string; model?: string } | null | undefined,
-  session: Pick<SessionState, "requestedModel"> | undefined,
+  tab:
+    | {
+        engine: string;
+        model?: string;
+        sessionId?: string | null;
+        provider?: string | null;
+      }
+    | null
+    | undefined,
+  session:
+    | Pick<SessionState, "requestedModel">
+    | { requestedModel?: string | null; activeProvider?: string | null }
+    | undefined,
   engineDefault?: string,
+  engineDefaultProvider?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
   if (tab.model) return tab.model;
   if (session?.requestedModel) return session.requestedModel;
+  if (engineDefaultProvider !== undefined) {
+    // The engine-level default model belongs to the engine's default channel.
+    // When this session explicitly runs another channel with no model, let
+    // that channel/CLI decide instead of backfilling the other channel's model.
+    const provider = resolveSessionProvider(
+      tab,
+      session as Pick<SessionState, "activeProvider"> | undefined,
+      engineDefaultProvider,
+    );
+    if (provider !== undefined && provider !== engineDefaultProvider) {
+      return undefined;
+    }
+  }
   // A historical row and `activeModel` are display-side evidence. They may
   // contain a gateway's renamed served id, and after a restart there is no
   // runtime marker left to distinguish it from a request selector.
