@@ -1593,11 +1593,23 @@ mod tests {
         let home = ScratchHome::new();
         assert!(crate::paths::app_home().starts_with(&home.dir));
         let bin = std::env::var("CCGUI_SMOKE_OMP_BIN").unwrap_or_else(|_| "omp".into());
-        let marker = home.dir.join("loaded.txt");
         let agent = home.dir.join("agent");
         std::fs::create_dir_all(&agent).unwrap();
-        for (name, permission) in [("A", "auto"), ("B", "bypass")] {
+        // Even get_state needs a selected model in a clean OMP installation.
+        // No prompt is sent. The loopback-only provider has no live backend.
+        let models = serde_json::json!({"providers": {"ccgui-probe": {
+            "baseUrl":"http://127.0.0.1:1/v1", "api":"openai-completions", "apiKey":"offline-probe-only",
+            "models":[{"id":"probe", "name":"Probe", "reasoning":false, "input":["text"],
+                "contextWindow":4096, "maxTokens":64,
+                "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}]
+        }}});
+        std::fs::write(agent.join("models.yml"), models.to_string()).unwrap();
+        let db = crate::db::Db::open_at(&home.dir.join("app.db")).unwrap();
+        crate::workspace_extensions::save_omp(&db, true).unwrap();
+        let run = |name: &'static str, permission: &'static str| {
+            let marker = home.dir.join(format!("loaded-{name}.txt"));
             let mut req = plan_req(Some(permission));
+            req.model = Some("ccgui-probe/probe".into());
             req.workspace = home.dir.join(format!("workspace {name}"));
             let dir = req.workspace.join(".pi").join("extensions");
             std::fs::create_dir_all(&dir).unwrap();
@@ -1608,7 +1620,9 @@ mod tests {
 export default function () {{ appendFileSync(process.env.CCGUI_MARKER, "{name}"); }}"#
                 ),
             ).unwrap();
-            req.workspace_extensions = true;
+            req.workspace_extensions = super::super::workspace_extensions_for_launch(
+                &db, "omp", &mut req, false,
+            ).unwrap();
             assert!(!crate::engine::omp_daemon::should_use_daemon("omp", &req, false));
             let mut cmd = omp().build_command(&req, &bin).unwrap().command;
             cmd.env_clear()
@@ -1638,14 +1652,22 @@ export default function () {{ appendFileSync(process.env.CCGUI_MARKER, "{name}")
             crate::engine::hide_console(&mut cmd);
             // Only query local state. Never send the queued prompt to a model.
             let mut child = cmd.spawn().unwrap();
-            let output = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                child.stdin.take().unwrap().write_all(b"{\"type\":\"get_state\"}\n").await.unwrap();
-                child.wait_with_output().await.unwrap()
-            }).await.expect("OMP rpc-ui did not exit on EOF");
-            assert!(output.status.success(), "{output:?}");
-            assert_eq!(std::fs::read_to_string(&marker).unwrap(), name);
-            std::fs::remove_file(&marker).unwrap();
-        }
+            async move {
+                let output = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    child.stdin.take().unwrap().write_all(b"{\"id\":\"probe\",\"type\":\"get_state\"}\n").await.unwrap();
+                    child.wait_with_output().await.unwrap()
+                }).await.expect("OMP rpc-ui did not exit on EOF");
+                assert!(output.status.success(), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                    serde_json::from_str::<Value>(line).is_ok_and(|frame| {
+                        frame["id"] == "probe" && frame["success"] == true
+                            && frame["data"]["sessionId"].is_string()
+                    })
+                }), "no successful get_state response: {output:?}");
+                assert_eq!(std::fs::read_to_string(&marker).unwrap(), name);
+            }
+        };
+        tokio::join!(run("A", "auto"), run("B", "bypass"));
     }
 
     #[test]
