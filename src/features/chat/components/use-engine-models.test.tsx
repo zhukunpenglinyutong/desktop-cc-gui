@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliConfig, EngineCatalog, EngineInfo, ProviderSection } from "@/lib/ipc";
@@ -121,6 +121,25 @@ describe("useEngineModels channel models", () => {
     "qoder-cn": EMPTY_SECTION,
     minimax: EMPTY_SECTION,
     codebuddy: EMPTY_SECTION,
+  });
+
+  it("首次默认值等待渠道配置", async () => {
+    const catalog = {
+      models: [{ id: "A/one", provider: "A" }, { id: "B/two", provider: "B" }],
+      authoritative: true,
+    };
+    engines = [engineInfo("dsh", true)];
+    const config = Promise.withResolvers<CliConfig>();
+    vi.mocked(ipc.getCliConfig).mockReturnValueOnce(config.promise);
+    vi.mocked(ipc.listEngineModels).mockResolvedValue(catalog);
+    const pinModels = vi.fn(noopPin);
+    await render({ models: {}, pinModels });
+    expect(pinModels).not.toHaveBeenCalled();
+    await act(async () => config.resolve({
+      ...cliConfigWith(EMPTY_SECTION),
+      dsh: { current: "ch", providers: { ch: { name: "DSH", model: "two" } } },
+    }));
+    expect(pinModels).toHaveBeenCalledExactlyOnceWith({ dsh: "B/two" });
   });
 
   it("切换渠道后别名行改指该渠道映射的模型", async () => {
@@ -395,6 +414,62 @@ describe("DSH 宿主切换", () => {
     window.dispatchEvent(new CustomEvent("ccgui:dsh-host-changed", { detail: true }));
   });
 
+  it("本地分屏单侧刷新同步，宿主变化只查一次且默认值只修正一次", async () => {
+    engines = [engineInfo("dsh", true)];
+    const list = vi.mocked(ipc.listEngineModels).mockResolvedValue(catalog(["A/old"]));
+    const pin = vi.fn(noopPin);
+    const panes: EngineModelsState[] = [];
+    function Split() {
+      const [models, setModels] = useState({ dsh: "A/old" });
+      const save = async (updates: Record<string, string>) => {
+        await pin();
+        if (pin.mock.calls.length < 8) setModels({ dsh: updates.dsh });
+      };
+      panes[0] = useEngineModels(engines, models, save, {}, "/left");
+      panes[1] = useEngineModels(engines, models, save, {}, "/right");
+      return null;
+    }
+    await act(async () => root.render(<Split />));
+    list.mockResolvedValue(catalog(["B/new"]));
+    await act(async () => panes[1].refresh());
+    expect(panes[0].catalogs.dsh).toBe(panes[1].catalogs.dsh);
+    expect(pin).toHaveBeenCalledTimes(1);
+    list.mockClear();
+    await ready();
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(panes[0].catalogs.dsh.models[0].id).toBe("B/new");
+    expect(pin).toHaveBeenCalledTimes(1);
+  });
+
+  it("刷新发起分屏关闭后，仍向剩余分屏发布目录", async () => {
+    engines = [engineInfo("dsh", true)];
+    const list = vi.mocked(ipc.listEngineModels).mockResolvedValue(catalog(["A/old"]));
+    const left = <Harness models={{}} pinModels={noopPin} workspacePath="/left" />;
+    await act(async () => root.render(<>{left}<Harness models={{}} pinModels={noopPin} workspacePath="/right" /></>));
+    const pending = Promise.withResolvers<EngineCatalog>();
+    list.mockReturnValueOnce(pending.promise);
+    await act(async () => { void latest.refresh(); });
+    await act(async () => root.render(<>{left}</>));
+    await act(async () => pending.resolve(catalog(["B/new"])));
+    expect(latest.catalogs.dsh.models[0].id).toBe("B/new");
+  });
+
+  it("手动刷新失败后首次打开设置发现在线，重新查询目录", async () => {
+    engines = [engineInfo("dsh", true)];
+    const list = vi.mocked(ipc.listEngineModels).mockRejectedValue(new Error("offline"));
+    await render({ models: {}, pinModels: noopPin });
+    await act(async () => { await expect(latest.refresh()).rejects.toThrow("offline"); });
+    list.mockResolvedValue(catalog(["B/two"]));
+    vi.mocked(ipc.dshHostStatus).mockResolvedValue({ running: true } as Awaited<ReturnType<typeof ipc.dshHostStatus>>);
+    function Settings() {
+      useDshHost();
+      return null;
+    }
+    await act(async () => root.render(<><Harness models={{}} pinModels={noopPin} /><Settings /></>));
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(latest.catalogs.dsh.models[0].id).toBe("B/two");
+  });
+
   it("设置页启动、重启、切换宿主各查一次，重复状态不触发，裸名保存为唯一复合 ID", async () => {
     let host!: ReturnType<typeof useDshHost>;
     function Settings() {
@@ -512,6 +587,9 @@ describe("DSH 宿主切换", () => {
     await show([engineInfo("dsh", true, false)]);
     await ready();
     expect(list).toHaveBeenCalledTimes(2);
+    list.mockResolvedValueOnce(catalog(["C/new"]));
+    await show([engineInfo("dsh", true)]);
+    expect(latest.catalogs.dsh.models[0].id).toBe("C/new");
   });
 
   it("refreshStatus 并发时旧请求结束不提前清除 checking", async () => {

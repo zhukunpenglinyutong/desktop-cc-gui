@@ -644,7 +644,7 @@ fn dsh_probe(catalog: EngineCatalog) -> ProbedCatalog {
     }
 }
 
-/// 单一分隔符可直接拆分。裸名和多斜杠 ID 必须能在完整目录中唯一定位。
+/// 单一分隔符可直接拆分。裸名要求完整目录，多斜杠 ID 只受可能匹配的供应商影响。
 pub(super) async fn dsh_selector(origin: &str, id: &str) -> Result<(String, String), String> {
     let id = id.trim();
     if let Some((provider, model)) = id.split_once('/') {
@@ -653,15 +653,25 @@ pub(super) async fn dsh_selector(origin: &str, id: &str) -> Result<(String, Stri
             return Ok((provider.to_owned(), model.to_owned()));
         }
     }
-    let catalog = dsh_catalog_at(origin).await?;
-    resolve_dsh_selector(&catalog, id).ok_or_else(|| {
+    let raw = crate::dsh_host::model_catalog(origin).await?;
+    resolve_dsh_selector(&raw, id).ok_or_else(|| {
         "无法唯一确定 DSH 模型，请从完整目录重新选择供应商和模型".to_string()
     })
 }
 
-fn resolve_dsh_selector(catalog: &EngineCatalog, id: &str) -> Option<(String, String)> {
+fn resolve_dsh_selector(raw: &serde_json::Value, id: &str) -> Option<(String, String)> {
+    let catalog = dsh_catalog_result(raw);
     if !catalog.authoritative {
-        return None;
+        // 失败的供应商也可能包含斜杠，不能只比较第一段。
+        if !id.contains('/') || !valid_dsh_groups(raw) {
+            return None;
+        }
+        for failure in raw["failures"].as_array()? {
+            let provider = failure["provider"].as_str()?.trim();
+            if provider.is_empty() || id.strip_prefix(provider).is_some_and(|s| s.starts_with('/')) {
+                return None;
+            }
+        }
     }
     let mut routes = catalog.models.iter().filter_map(|entry| {
         let model = entry.id.strip_prefix(&entry.provider)?.strip_prefix('/')?;
@@ -675,9 +685,16 @@ fn resolve_dsh_selector(catalog: &EngineCatalog, id: &str) -> Option<(String, St
     routes.all(|other| other == route).then_some(route)
 }
 
+fn valid_dsh_groups(raw: &serde_json::Value) -> bool {
+    let valid_id = |item: &serde_json::Value| item["id"].as_str().is_some_and(|s| !s.trim().is_empty());
+    raw["groups"].as_array().is_some_and(|groups| groups.iter().all(|group| {
+        valid_id(group) && group["models"].as_array().is_some_and(|models| models.iter().all(valid_id))
+    }))
+}
+
 fn dsh_catalog_result(catalog: &serde_json::Value) -> EngineCatalog {
     let mut result = EngineCatalog::authoritative(flatten_llm_models(catalog));
-    result.authoritative = match catalog.get("failures") {
+    result.authoritative = valid_dsh_groups(catalog) && match catalog.get("failures") {
         None => true,
         Some(failures) => failures.as_array().is_some_and(Vec::is_empty),
     };
@@ -1087,17 +1104,24 @@ mod tests {
 
     #[test]
     fn dsh_selectors_require_a_unique_provider_and_model() {
-        let mut catalog = dsh_catalog_result(&serde_json::json!({"groups":[
+        let mut catalog = serde_json::json!({"groups":[
             {"id":"A","models":[{"id":"x/y"},{"id":"one"}]},
             {"id":"A/x","models":[{"id":"y"},{"id":"two"},{"id":"one"}]},
-            {"models":[{"id":"missing-provider"}]}
-        ]}));
-        assert_eq!(catalog.models.len(), 5);
+        ]});
+        assert_eq!(dsh_catalog_result(&catalog).models.len(), 5);
         assert_eq!(resolve_dsh_selector(&catalog, "A/x/y"), None);
         assert_eq!(resolve_dsh_selector(&catalog, "one"), None);
         assert_eq!(resolve_dsh_selector(&catalog, "two"), Some(("A/x".into(), "two".into())));
-        catalog.authoritative = false;
+        catalog["failures"] = serde_json::json!([{"provider":"A/x/two"}]);
         assert_eq!(resolve_dsh_selector(&catalog, "two"), None);
+        catalog["failures"] = serde_json::json!([{"provider":"A"}]);
+        assert_eq!(resolve_dsh_selector(&catalog, "A/x/two"), None);
+        for bad in [serde_json::json!({"models":[{"id":"missing-provider"}]}), serde_json::json!({"id":"B"})] {
+            let raw = serde_json::json!({"groups":[{"id":"A","models":[{"id":"one"}]}, bad]});
+            let partial = dsh_catalog_result(&raw);
+            assert_eq!(partial.models.len(), 1);
+            assert!(!partial.authoritative);
+        }
     }
 
     #[tokio::test]

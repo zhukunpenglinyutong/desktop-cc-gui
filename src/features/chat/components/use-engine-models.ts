@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import type { ModelOption } from "@/components/application/ai-chat/cli-menu";
 import type { ChannelOption } from "@/components/application/ai-chat/engine-model-panel";
@@ -74,6 +74,56 @@ function resolveCompositeId(id: string, catalog: EngineCatalog["models"], engine
   return matches.length === 1 ? matches[0].id : id;
 }
 
+// 分屏各自挂载 hook，但只有一个本地宿主和一份 defaultModels。
+// 未确定的工作区仍须独立探测，确认本地后才共享请求。
+const listeners = new Set<() => void>();
+let localDsh: EngineCatalog | undefined;
+let sequence = 0;
+let published = 0;
+let hostEvent: Event | undefined;
+let lastPin: { stored?: string; next: string } | undefined;
+const requests = new Map<string, { token: number; promise: Promise<EngineCatalog> }>();
+
+function invalidateDsh() {
+  published = ++sequence;
+  requests.clear();
+  localDsh = undefined;
+  lastPin = undefined;
+  listeners.forEach((notify) => notify());
+}
+
+function subscribeDsh(notify: () => void) {
+  listeners.add(notify);
+  return () => {
+    listeners.delete(notify);
+    if (!listeners.size) invalidateDsh();
+  };
+}
+
+function requestDsh(key: string, ws: string, force: boolean) {
+  const id = JSON.stringify([key, force]);
+  const existing = requests.get(id);
+  if (existing) return existing;
+  const token = ++sequence;
+  // 刷新发起方关闭分屏后，仍向其余分屏发布本地结果。
+  const promise = ipc.listEngineModels("dsh", ws || undefined, force)
+    .then((list) => {
+      if (token > published && (!list.remote || !ws)) {
+        published = token;
+        localDsh = list.remote ? { ...list, remote: false } : list;
+        lastPin = undefined;
+        listeners.forEach((notify) => notify());
+      }
+      return list;
+    })
+    .finally(() => {
+      if (requests.get(id)?.token === token) requests.delete(id);
+    });
+  const request = { token, promise };
+  requests.set(id, request);
+  return request;
+}
+
 export function useEngineModels(
   engines: EngineInfo[],
   models: Record<string, string>,
@@ -114,10 +164,6 @@ export function useEngineModels(
   // Probes already dispatched, keyed by workspace — see the probe effect.
   const probedByWs = useRef<Record<string, Set<string>>>({});
 
-  // Provider configs feed the model picker's per-engine model lists.
-  useEffect(() => {
-    ipc.getCliConfig().then(setCliConfig).catch(() => {});
-  }, []);
   // The settings CLI page mutates provider config and custom models outside
   // this tree; refetch so the picker tracks both immediately.
   useEffect(() => {
@@ -136,11 +182,14 @@ export function useEngineModels(
   // the shared local catalog proves nothing about it (it may be a remote one),
   // so the picker starts empty there and fills as the workspace's probes land.
   const context = wsKey === "" ? "local" : contextByWs[wsKey];
+  const sharedDsh = useSyncExternalStore(subscribeDsh, () => localDsh);
+  const local = useMemo(() => sharedDsh ? { ...localCatalogs, dsh: sharedDsh } : localCatalogs,
+    [localCatalogs, sharedDsh]);
   const catalogs =
     context === "remote"
       ? (remoteCatalogsByWs[wsKey] ?? EMPTY_CATALOGS)
       : context === "local"
-        ? localCatalogs
+        ? local
         : EMPTY_CATALOGS;
   const pending = pendingByWs[wsKey] ?? EMPTY_PENDING;
   // File one probe answer. A `remote` flag means the answer came from a distro
@@ -149,9 +198,8 @@ export function useEngineModels(
   // Everything else is local data for the one catalog every local workspace
   // shares, flag cleared (an engine-derived catalog is blank for a remote
   // workspace by contract, so its flag is local information).
-  const lastLocalDshRequest = useRef(0);
   const applyCatalog = useCallback(
-    (engineId: string, ws: string, list: EngineCatalog, request: number) => {
+    (engineId: string, ws: string, list: EngineCatalog) => {
       if (list.remote === true && ws !== "") {
         setContextByWs((prev) => (prev[ws] === "remote" ? prev : { ...prev, [ws]: "remote" }));
         setRemoteCatalogsByWs((prev) => ({
@@ -163,11 +211,7 @@ export function useEngineModels(
       if (ws !== "") {
         setContextByWs((prev) => (prev[ws] === "local" ? prev : { ...prev, [ws]: "local" }));
       }
-      // 响应才确认工作区是否本地。旧响应仍可标记工作区类型，但不能覆盖共享目录。
-      if (engineId === "dsh") {
-        if (request < lastLocalDshRequest.current) return;
-        lastLocalDshRequest.current = request;
-      }
+      if (engineId === "dsh") return;
       setLocalCatalogs((prev) => ({
         ...prev,
         [engineId]: list.remote ? { ...list, remote: false } : list,
@@ -196,34 +240,51 @@ export function useEngineModels(
   // empty and fall back to provider-config models below). The CLI menu's
   // per-engine model flyouts all read from this map.
   const dshRevision = useRef(0);
-  const dshSequence = useRef(0);
   const dshRequests = useRef(new Map<string, number>());
+  useEffect(() => () => {
+    for (const ws of dshRequests.current.keys()) {
+      probedByWs.current[ws]?.delete("dsh:0");
+      probedByWs.current[ws]?.delete("dsh:1");
+    }
+    dshRequests.current.clear();
+  }, []);
   const probeCatalog = useCallback(
-    (engineId: string, ws = wsKey, force = false) => {
-      const token = engineId === "dsh" ? ++dshSequence.current : 0;
+    (engineId: string, ws = wsKey, force = false, manual = false) => {
+      const shared = engineId === "dsh"
+        ? requestDsh(contextByWs[ws] === "local" ? "" : ws, ws, force)
+        : undefined;
+      const token = shared?.token ?? 0;
       if (token) dshRequests.current.set(ws, token);
       const current = () => !token || dshRequests.current.get(ws) === token;
       markPending(ws, engineId, true);
-      return ipc
-        .listEngineModels(engineId, ws || undefined, force)
+      return (shared?.promise ?? ipc.listEngineModels(engineId, ws || undefined, force))
         .then((list) => {
-          if (current()) applyCatalog(engineId, ws, list, token);
+          if (current()) applyCatalog(engineId, ws, list);
         })
-        .catch(() => {})
+        .catch((error) => {
+          if (manual && token && current()) throw error;
+        })
         .finally(() => {
           if (!current()) return;
           if (token) dshRequests.current.delete(ws);
           markPending(ws, engineId, false);
         });
     },
-    [wsKey, applyCatalog, markPending],
+    [wsKey, contextByWs, applyCatalog, markPending],
   );
   useEffect(() => {
     const onHostChange = (event: Event) => {
       dshRevision.current++;
       for (const ws of dshRequests.current.keys()) markPending(ws, "dsh", false);
       dshRequests.current.clear();
-      setLocalCatalogs(({ dsh: _old, ...rest }) => rest);
+      if (hostEvent !== event) {
+        hostEvent = event;
+        invalidateDsh();
+      }
+      for (const keys of Object.values(probedByWs.current)) {
+        keys.delete("dsh:0");
+        keys.delete("dsh:1");
+      }
       const engine = engines.find((item) => item.id === "dsh" && item.enabled);
       if (!engine) return;
       (probedByWs.current[wsKey] ??= new Set()).add(probeKey(engine));
@@ -386,12 +447,18 @@ export function useEngineModels(
       if (engine.id === "dsh") {
         const catalog = catalogs.dsh;
         if (!engine.enabled || !catalog?.authoritative || !catalog.models.length) continue;
+        if (catalog !== localDsh || (!stored && !cliConfig)) continue;
         const pick = stored || configuredModel(engine.id, cliConfig);
         const matches = catalog.models.filter((entry) => matchesDshPick(entry, pick));
         if (matches.length > 1) continue;
         const next = matches[0]?.id ?? catalog.models[0].id;
         if (catalog.models.some((m) => m.id === next && m.provider !== (matches[0] ?? catalog.models[0]).provider)) continue;
-        if (next !== stored) updates.dsh = next;
+        if (next === stored) {
+          lastPin = undefined;
+        } else if (lastPin?.next !== next || lastPin.stored !== stored) {
+          lastPin = { stored, next };
+          updates.dsh = next;
+        }
         continue;
       }
       const fallback =
@@ -440,7 +507,7 @@ export function useEngineModels(
       // from everything the flyout shows.
       for (const engine of engines.filter((e) => e.enabled)) {
         if (engine.id === "dsh" && revision !== dshRevision.current) continue;
-        probes.push(probeCatalog(engine.id, ws, true));
+        probes.push(probeCatalog(engine.id, ws, true, true));
       }
     }
     await Promise.all(probes);

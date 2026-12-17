@@ -97,7 +97,7 @@ function useDshHostProbe() {
     const last = previous.current;
     previous.current = next;
     setStatus(next);
-    if (started || (last && (last.running !== next.running || last.origin !== next.origin))) {
+    if (started || (!last && next.running) || (last && (last.running !== next.running || last.origin !== next.origin))) {
       window.dispatchEvent(new CustomEvent(DSH_HOST_CHANGED_EVENT, { detail: next.running }));
     }
   }, []);

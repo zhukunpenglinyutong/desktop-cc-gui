@@ -389,10 +389,7 @@ async fn connected_turn(
             }
             Ok(_) => {}
             Err(error) if !prompt_images.is_empty() => return Err(error),
-            Err(_) => core.dispatch_event(
-                state,
-                EngineEvent::Warn(format!("模型切换未生效，继续使用会话当前模型：{model}")),
-            ),
+            Err(error) => return Err(format!("模型切换失败，已停止发送。请确认模型后重新发送：{error}")),
         }
     }
     if killed.load(Ordering::SeqCst) {
@@ -411,7 +408,14 @@ async fn connected_turn(
             return Ok(());
         }
         let (provider, model) = match selected {
-            Some(route) => route,
+            Some(route) => {
+                if let Some(next) = opened.next_model.as_ref().filter(|v| !v.is_null()) {
+                    if dsh_images::confirmed_route(next)? != route {
+                        return Err("会话模型已变化，请重新选择模型后再发送图片".into());
+                    }
+                }
+                route
+            }
             None => dsh_images::current_selection(&origin, opened.next_model.as_ref()).await?,
         };
         dsh_images::ensure_image_admission(&origin, &provider, &model, killed).await?;
