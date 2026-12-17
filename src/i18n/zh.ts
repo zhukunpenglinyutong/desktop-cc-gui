@@ -2752,6 +2752,19 @@ export const zh = {
     },
   },
 
+  liveControl: {
+    open: "实时语音输入",
+    spaceHint: "输入框内长按 Ctrl+Shift+空格说话；其他区域可直接长按空格",
+    startTalking: "开始说话",
+    stopTalking: "停止说话",
+    noActiveSession: "请先在 CC GUI 主窗口打开一个当前会话。",
+    status: {
+      connecting: "正在连接麦克风与语音识别…",
+      thinking: "正在完成转写",
+      acting: "正在提交到当前会话",
+    },
+  },
+
 };
 
 export type Messages = typeof zh;

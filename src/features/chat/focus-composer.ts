@@ -1,6 +1,9 @@
 import type { RefObject } from "react";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 
+/** Host-internal request to focus the active composer after an async flow. */
+export const FOCUS_COMPOSER_EVENT = "ccgui:focus-composer";
+
 /** 焦点落在任一输入类控件上（我们自己的 composer 或用户点去的别处）。 */
 function focusIsInField(element: Element | null): boolean {
   if (!(element instanceof HTMLElement)) return false;

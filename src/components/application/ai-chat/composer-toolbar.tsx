@@ -15,6 +15,7 @@ export function ComposerToolbar({
   addMenu,
   cliMenu,
   permissionMenu,
+  liveControl,
   streaming = false,
   disabled = false,
   disabledReason,
@@ -27,6 +28,8 @@ export function ComposerToolbar({
   cliMenu?: ReactNode;
   /** Slot for the permission-mode picker (PermissionMenu). */
   permissionMenu?: ReactNode;
+  /** Desktop-only entry for live voice input. */
+  liveControl?: ReactNode;
   /** A turn is in flight: send becomes stop. */
   streaming?: boolean;
   /** Greys out send. */
@@ -49,6 +52,8 @@ export function ComposerToolbar({
       {cliMenu}
 
       {permissionMenu}
+
+      {liveControl}
 
       <div aria-hidden className="min-w-0 flex-1" />
 

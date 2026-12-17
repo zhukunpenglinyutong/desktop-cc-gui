@@ -52,7 +52,8 @@
       }
     },
     "macOS": {
-      "signingIdentity": "Developer ID Application: kunpeng zhu (RLHBM56QRH)"
+      "signingIdentity": "Developer ID Application: kunpeng zhu (RLHBM56QRH)",
+      "infoPlist": "Info.plist"
     },
     "icon": [
       "icons/32x32.png",

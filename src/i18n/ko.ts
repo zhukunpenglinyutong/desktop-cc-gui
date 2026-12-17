@@ -2663,5 +2663,17 @@ export const ko: Messages = {
       toolListTruncated: "도구(전체 {{total}}개 중 {{count}}개 표시): {{tools}}",
       checkedAt: "{{time}}에 확인됨 · {{ms}} ms"
     }
-  }
+  },
+  liveControl: {
+    open: "실시간 음성 입력",
+    spaceHint: "입력란에서는 Ctrl+Shift+Space, 그 밖에서는 Space를 길게 누르세요",
+    startTalking: "말하기 시작",
+    stopTalking: "말하기 중지",
+    noActiveSession: "먼저 CC GUI 메인 창에서 활성 세션을 여세요.",
+    status: {
+      connecting: "마이크와 음성 인식 연결 중…",
+      thinking: "전사 마무리 중",
+      acting: "현재 세션에 제출 중",
+    },
+  },
 };

@@ -2822,4 +2822,16 @@ export const en: Messages = {
       checkedAt: "Checked at {{time}} · {{ms}} ms",
     },
   },
+  liveControl: {
+    open: "Live voice input",
+    spaceHint: "hold Ctrl+Shift+Space in text fields, or hold Space elsewhere",
+    startTalking: "Start talking",
+    stopTalking: "Stop talking",
+    noActiveSession: "Open an active session in the CC GUI main window first.",
+    status: {
+      connecting: "Connecting microphone and speech recognition…",
+      thinking: "Finishing transcription",
+      acting: "Submitting to the active session",
+    },
+  },
 };
