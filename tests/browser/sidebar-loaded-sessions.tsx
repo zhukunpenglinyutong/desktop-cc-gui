@@ -64,14 +64,12 @@ function Harness() {
         if (hitButton(more, 5) !== more) throw new Error("加载更多左侧命中区被收束栏遮挡");
         (hitButton(more, 5) as HTMLButtonElement).click();
         await waitFor(() => countRows() === loadedCount);
-        await new Promise((resolve) => setTimeout(resolve, 400));
         const loadedMore = findButton("加载更多");
         if (!loadedMore || hitButton(loadedMore, 5) !== loadedMore) {
           throw new Error("加载后的分页按钮左侧被收束栏遮挡");
         }
         (hitButton(loadedMore, 5) as HTMLButtonElement).click();
         await waitFor(() => countRows() === 120);
-        await new Promise((resolve) => setTimeout(resolve, 400));
         const collapse = findButton("收起已加载的会话，恢复初始列表");
         if (!collapse) throw new Error("未显示树线旁的收束按钮");
         const arrow = collapse.querySelector<HTMLElement>("span");
@@ -96,7 +94,6 @@ function Harness() {
         if (hitButton(nextMore, 5) !== nextMore) throw new Error("重新加载入口左侧仍被遮挡");
         (hitButton(nextMore, 5) as HTMLButtonElement).click();
         await waitFor(() => countRows() === loadedCount);
-        await new Promise((resolve) => setTimeout(resolve, 400));
         const fewer = findButton("收起");
         if (!fewer || hitButton(fewer, 5) !== fewer) {
           throw new Error("底部收起按钮左侧被收束栏遮挡");
@@ -107,7 +104,6 @@ function Harness() {
         if (!finalMore) throw new Error("底部收起后未恢复加载更多");
         finalMore.click();
         await waitFor(() => countRows() === loadedCount);
-        await new Promise((resolve) => setTimeout(resolve, 400));
         if (grouped) {
           const engineGroup = [...document.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
             .find((button) => button.textContent?.includes("Codex"));

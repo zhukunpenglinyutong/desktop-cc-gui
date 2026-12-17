@@ -4,21 +4,18 @@ import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
-import FolderPlus from "lucide-react/dist/esm/icons/folder-plus";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
 import {
   WORKSPACE_DROP_TARGET_ATTR,
   WorkspaceSortableList,
 } from "@/components/application/ai-chat/workspace-sortable-list";
-import { ARCHIVED_SECTION_ID } from "@/components/application/ai-chat/use-sidebar-state";
-import { isWeb } from "@/lib/platform";
 import { Input } from "@/components/base/input/input";
 import { RepoItem, SidebarDisclosure } from "@/components/application/ai-chat/repo-tree";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 
 /** Drop-target container chrome: the drag layer marks the hovered section
- *  with data-drop-hover; group/ungrouped/已归档 all share the look. */
+ *  with data-drop-hover; group/ungrouped all share the look. */
 const dropTargetClasses = cx(
   "flex w-full flex-col rounded-2lg transition-colors duration-150",
   "data-[drop-hover=true]:bg-background-secondary-hover data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active",
@@ -142,25 +139,23 @@ export function ArchivedSection({
   onRepoContextMenu?: (event: ReactMouseEvent<HTMLElement>, workspaceId: string) => void;
 }) {
   return (
-    <div {...{ [WORKSPACE_DROP_TARGET_ATTR]: ARCHIVED_SECTION_ID }} className={dropTargetClasses}>
-        <div className="flex w-full flex-col gap-1">
-          {repos.map((repo) => (
-            <ArchivedRepoRow
-              key={repo.id ?? repo.label}
-              repo={repo}
-              onContextMenu={
-                onRepoContextMenu && repo.id
-                  ? (event) => onRepoContextMenu(event, repo.id!)
-                  : undefined
-              }
-            />
-          ))}
-        </div>
+    <div className="flex w-full flex-col gap-1">
+      {repos.map((repo) => (
+        <ArchivedRepoRow
+          key={repo.id ?? repo.label}
+          repo={repo}
+          onContextMenu={
+            onRepoContextMenu && repo.id
+              ? (event) => onRepoContextMenu(event, repo.id!)
+              : undefined
+          }
+        />
+      ))}
     </div>
   );
 }
 
-/** Workspaces section: header with the add button + the sortable repo tree.
+/** Sortable workspace tree under the sidebar tabs.
  *  With workspace groups configured, repos render under collapsible group
  *  headers (工作区二级分类); otherwise the flat list renders unchanged. */
 export function WorkspaceSection({
@@ -173,22 +168,18 @@ export function WorkspaceSection({
   onThreadSelect,
   onThreadAction,
   onThreadContextMenu,
-  onAddWorkspace,
   onRemoveWorkspace,
   onNewSessionInWorkspace,
   onNewWorktree,
   onReorderWorkspaces,
   onToggleGroup,
   onRepoContextMenu,
-  onWorkspaceDragActiveChange,
   onDropWorkspaceToSection,
   creatingGroup = false,
   onCreateGroup,
   onCreateGroupCancel,
   beforeTree,
-  headerActions,
-  sectionHeader,
- }: {
+}: {
   repos: AiChatRepo[];
   /** Grouped repo tree; absent/empty = legacy flat list. */
   sections?: AiChatRepoSection[];
@@ -201,7 +192,6 @@ export function WorkspaceSection({
   onThreadAction?: (id: string, action: ThreadAction) => void;
   /** Right-click on a thread row (thread context menu). */
   onThreadContextMenu?: (event: ReactMouseEvent<HTMLElement>, threadId: string) => void;
-  onAddWorkspace?: () => void;
   onRemoveWorkspace?: (id: string) => void;
   onNewSessionInWorkspace?: (id: string) => void;
   /** WORKTREES group ＋ / context-menu entry: open the create dialog. */
@@ -210,7 +200,6 @@ export function WorkspaceSection({
   onToggleGroup?: (groupId: string) => void;
   /** Right-click on a repo header row (workspace context menu). */
   onRepoContextMenu?: (event: ReactMouseEvent<HTMLElement>, workspaceId: string) => void;
-  onWorkspaceDragActiveChange?: (active: boolean) => void;
   /** Drop of a workspace row onto a section container (group id, the
    *  archived sentinel, or null = ungrouped). */
   onDropWorkspaceToSection?: (workspaceId: string, targetSectionId: string | null) => void;
@@ -222,10 +211,7 @@ export function WorkspaceSection({
   onCreateGroup?: (name: string) => string | null;
   onCreateGroupCancel?: () => void;
   beforeTree?: ReactNode;
-  /** Extra header buttons left of 添加工作区 (the session engine filter). */
-  headerActions?: ReactNode;
-  sectionHeader?: ReactNode;
- }) {
+}) {
   const { t } = useTranslation();
   const hasGroups = Boolean(sections?.some((section) => section.id !== null));
 
@@ -245,7 +231,6 @@ export function WorkspaceSection({
         items={items}
         sectionId={sectionId}
         onDropToSection={onDropWorkspaceToSection}
-        onDragActiveChange={onWorkspaceDragActiveChange}
         onReorder={
           onReorderWorkspaces
             ? (orderedIds) => {
@@ -297,34 +282,6 @@ export function WorkspaceSection({
   return (
     <div className="flex w-full flex-col gap-2.5">
       {beforeTree}
-      {sectionHeader ? (
-        <div className="flex w-full items-center justify-between rounded-2lg border-b border-border-button-default/60 px-2 pb-2">
-          {sectionHeader}
-        </div>
-      ) : (
-        <div
-          {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }}
-          className={cx(dropTargetClasses, "flex-row items-center justify-between border-b border-border-button-default/60 px-2 pb-2")}
-        >
-          <span className="text-body-2-medium text-text-secondary">
-            {t("chat.workspaces")}
-          </span>
-          <div className="flex items-center gap-0.5">
-            {headerActions}
-            {!isWeb && (
-              <button
-                type="button"
-                aria-label={t("chat.addWorkspace")}
-                title={t("chat.addWorkspaceHint")}
-                onClick={onAddWorkspace}
-                className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
-              >
-                <FolderPlus className="size-4" aria-hidden />
-              </button>
-            )}
-          </div>
-        </div>
-      )}
       {!hasGroups && (
         <div {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }} className={dropTargetClasses}>
           {renderRepoList(repos, null)}

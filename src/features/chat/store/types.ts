@@ -230,9 +230,9 @@ export interface ChatStore {
     workspaceId: string,
     alias: string | null,
   ) => Promise<void>;
-  /** Move a workspace into / out of the sidebar's archived section. */
+  /** Save one workspace or a confirmed parent/worktree group in one write. */
   setWorkspaceArchived: (
-    workspaceId: string,
+    workspaceIds: string | readonly string[],
     archived: boolean,
   ) => Promise<void>;
   setSendShortcut: (shortcut: string) => void;

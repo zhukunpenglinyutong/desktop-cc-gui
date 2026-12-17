@@ -742,155 +742,73 @@ export function SidebarDisclosure({
   children: ReactNode;
 }) {
   const [mounted, setMounted] = useState(expanded);
-  const [contentHeight, setContentHeight] = useState<number | null>(expanded ? null : 0);
-  const [transitionMs, setTransitionMs] = useState(240);
-  const [heightTransitioning, setHeightTransitioning] = useState(false);
-  const [lazyMounting, setLazyMounting] = useState(false);
+  const regionRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  const expandedRef = useRef(expanded);
   const previousExpanded = useRef(expanded);
-  const unmountTimer = useRef<number | null>(null);
-  const lazyMountFrame = useRef<number | null>(null);
-  const transitionStart = useRef<{ height: number; at: number; expanded: boolean } | null>(null);
+  const transition = useRef<{ start: number; duration: number } | null>(null);
   const reducedMotion = prefersReducedMotion();
 
   useLayoutEffect(() => {
-    if (lazyMountFrame.current !== null) {
-      window.cancelAnimationFrame(lazyMountFrame.current);
-      lazyMountFrame.current = null;
-    }
-    if (previousExpanded.current !== expanded) {
-      previousExpanded.current = expanded;
-      setHeightTransitioning(!reducedMotion);
-    }
-    if (unmountTimer.current !== null) {
-      window.clearTimeout(unmountTimer.current);
-      unmountTimer.current = null;
-    }
+    const region = regionRef.current!;
+    const changed = previousExpanded.current !== expanded;
+    previousExpanded.current = expanded;
 
-    if (expanded) {
-      expandedRef.current = true;
-      if (!mounted) {
-        setLazyMounting(!reducedMotion);
-        setContentHeight(0);
-        setHeightTransitioning(false);
-        setTransitionMs(240);
-        setMounted(true);
-        if (!reducedMotion) {
-          // One paint at 0px / 0ms establishes the before-change style for
-          // lazy content. Keep the resize observer out until expansion starts.
-          lazyMountFrame.current = window.requestAnimationFrame(() => {
-            lazyMountFrame.current = window.requestAnimationFrame(() => {
-              lazyMountFrame.current = null;
-              if (!expandedRef.current) {
-                setLazyMounting(false);
-                return;
-              }
-              const content = contentRef.current;
-              if (!content) {
-                setLazyMounting(false);
-                return;
-              }
-              const height = content.scrollHeight;
-              transitionStart.current = { height, at: performance.now(), expanded: true };
-              setHeightTransitioning(true);
-              setContentHeight(height);
-              setLazyMounting(false);
-            });
-          });
-        }
-        return;
-      }
-      setLazyMounting(false);
-      const height = contentRef.current?.scrollHeight;
-      if (height !== undefined) {
-        const origin = transitionStart.current;
-        if (origin?.expanded === false) {
-          const element = contentRef.current?.parentElement;
-          const currentHeight = element ? element.getBoundingClientRect().height : origin.height;
-          const remaining = Math.abs(height - currentHeight);
-          const fullHeight = Math.max(height, currentHeight, 1);
-          const elapsed = performance.now() - origin.at;
-          const progress = Math.min(1, Math.max(0, elapsed / transitionMs));
-          setTransitionMs(Math.round(160 + 120 * (remaining / fullHeight) * (1 - progress)));
-        }
-        transitionStart.current = { height, at: performance.now(), expanded: true };
-        setContentHeight(height);
-      }
+    // Fully open lists must resize in the same layout as pagination, including
+    // nested engine groups. Only pin a pixel height while toggling.
+    const settle = () => {
+      transition.current = null;
+      region.style.transitionDuration = "0ms";
+      region.style.height = expanded ? "auto" : "0px";
+    };
+    if (expanded) setMounted(true);
+    if (!changed || reducedMotion) {
+      settle();
+      if (!expanded && !keepMounted) setMounted(false);
       return;
     }
 
-    expandedRef.current = false;
-    setLazyMounting(false);
-    if (reducedMotion) {
-      setContentHeight(0);
-      if (!keepMounted) setMounted(false);
-      return;
-    }
-    if (keepMounted) {
-      setContentHeight(0);
-      return;
-    }
-
-    const element = contentRef.current?.parentElement;
-    const currentHeight = element ? element.getBoundingClientRect().height : contentHeight ?? 0;
-    const targetHeight = contentRef.current?.scrollHeight ?? 0;
-    const elapsed = transitionStart.current
-      ? performance.now() - transitionStart.current.at
+    const from = region.getBoundingClientRect().height;
+    const to = expanded ? contentRef.current!.scrollHeight : 0;
+    const previous = transition.current;
+    const now = performance.now();
+    const remaining = previous
+      ? Math.max(0, 1 - (now - previous.start) / previous.duration)
       : 0;
-    const remaining = Math.abs(targetHeight - currentHeight);
-    const fullHeight = Math.max(targetHeight, currentHeight, 1);
-    const progress = Math.min(1, Math.max(0, elapsed / transitionMs));
-    setTransitionMs(Math.round(160 + 120 * (remaining / fullHeight) * (1 - progress)));
-    transitionStart.current = { height: currentHeight, at: performance.now(), expanded: false };
-    setContentHeight(0);
+    const distance = Math.abs(to - from) / Math.max(from, to, 1);
+    const duration = previous
+      ? Math.round(160 + 120 * distance * remaining)
+      : expanded ? 240 : 160;
+    transition.current = { start: now, duration };
 
-    // Keep rows mounted while their measured height eases to zero; cancel this
-    // timer if the user reverses direction before the close finishes.
-    unmountTimer.current = window.setTimeout(() => {
-      unmountTimer.current = null;
-      if (!expandedRef.current) setMounted(false);
-    }, Math.max(SIDEBAR_COLLAPSE_MS, transitionMs));
+    // Freeze the live height before starting or reversing a CSS transition.
+    // Flushing once also establishes the 0px start for lazily mounted rows.
+    region.style.transitionDuration = "0ms";
+    region.style.height = from + "px";
+    void region.offsetHeight;
+    region.style.transitionDuration = duration + "ms";
+    region.style.height = to + "px";
 
+    const onEnd = (event: TransitionEvent) => {
+      if (event.target === region && event.propertyName === "height") settle();
+    };
+    region.addEventListener("transitionend", onEnd);
+    // A zero-distance or interrupted transition may never emit transitionend.
+    // Retain closing rows for the full reversal window before recycling them.
+    const timer = window.setTimeout(() => {
+      settle();
+      if (!expanded && !keepMounted) setMounted(false);
+    }, SIDEBAR_COLLAPSE_MS);
     return () => {
-      if (unmountTimer.current !== null) {
-        window.clearTimeout(unmountTimer.current);
-        unmountTimer.current = null;
-      }
+      region.removeEventListener("transitionend", onEnd);
+      window.clearTimeout(timer);
     };
   }, [expanded, keepMounted, reducedMotion]);
 
-  useLayoutEffect(() => {
-    const content = contentRef.current;
-    if (!content || !expanded || !mounted || lazyMounting) return;
-    const height = content.scrollHeight;
-    if (contentHeight !== height) setContentHeight(height);
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (expandedRef.current) setContentHeight(content.scrollHeight);
-    });
-    observer.observe(content);
-    return () => observer.disconnect();
-  }, [expanded, mounted, lazyMounting]);
-
-  useLayoutEffect(() => () => {
-    if (unmountTimer.current !== null) window.clearTimeout(unmountTimer.current);
-    if (lazyMountFrame.current !== null) window.cancelAnimationFrame(lazyMountFrame.current);
-  }, []);
-
   return (
     <div
+      ref={regionRef}
       aria-hidden={!expanded}
       {...(!expanded ? { inert: "" } : {})}
-      style={{
-        height: expanded ? contentHeight ?? "auto" : keepMounted && !mounted ? "auto" : (contentHeight ?? 0),
-        transitionDuration: `${reducedMotion || !heightTransitioning ? 0 : transitionMs}ms`,
-      }}
-      onTransitionEnd={(event) => {
-        if (event.target === event.currentTarget && event.propertyName === "height") {
-          setHeightTransitioning(false);
-        }
-      }}
       className={cx(
         "min-h-0 w-full overflow-clip motion-reduce:transition-none",
         "transition-[height]",
@@ -898,7 +816,7 @@ export function SidebarDisclosure({
       )}
     >
       <div ref={contentRef} className="min-h-0 min-w-0">
-        {mounted ? children : null}
+        {expanded || mounted ? children : null}
       </div>
     </div>
   );
