@@ -4762,6 +4762,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         };
         let entry = |run_id: &str, pid: u32| ChildEntry {
             child: None,
