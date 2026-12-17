@@ -65,6 +65,8 @@ export interface SessionState {
   /** Whether the turn currently running was sent with 电脑操控; read by
    *  resendLastUser so a retry repeats the same kind of turn. */
   activeComputerUse?: boolean;
+  /** The local launch that owns Esc. A retry or observer can share its session. */
+  computerUseRunId?: string;
   /** Newest single report: the context meter reads occupancy from it. */
   usage: unknown;
   /** Running total of the reply in flight (sum of its reports), so the tail
@@ -225,10 +227,15 @@ export const runRouting = new Map<string, string>();
 
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
-export const settledRuns = new Map<string, { kind: "done" | "error"; evictedKey?: string }>();
+export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string }>();
 
-export function rememberSettledRun(session: SessionState | undefined, runId: string): string[] {
-  return [...(session?.settledRunIds ?? []).filter((id) => id !== runId), runId].slice(-32);
+export function rememberSettledRun(session: SessionState | undefined, ...runIds: string[]): string[] {
+  const recent = new Set(session?.settledRunIds);
+  for (const id of runIds) {
+    recent.delete(id);
+    recent.add(id);
+  }
+  return [...recent].slice(-32);
 }
 /** runId -> last activity (stamped at routing, refreshed on each routed
  * event). A run that dies without done/error (engine crash, killed process,
@@ -292,15 +299,9 @@ export function routedRunsFor(key: string): string[] {
   return runIds;
 }
 
-/** Drop a run the host just confirmed it no longer runs, without the silent
- * TTL: the user asked to re-read this session now (Refresh rendering).
- * Returns the session key it was routed to. */
-export function dropDeadRun(runId: string): string | undefined {
-  runActivity.delete(runId);
-  const key = runRouting.get(runId);
-  runRouting.delete(runId);
-  return key;
-}
+/** Stop owns settlement until its IPC returns, even when a replacement
+ * already owns the same session. Neither refresh nor the sweep may take it. */
+export const stoppingRuns = new Set<string>();
 
 /** Sends whose ipc.sendMessage has not answered yet. The host does not know
  * their provisional run id, so a liveRuns answer cannot speak for them.
@@ -327,33 +328,31 @@ export function hasUnackedSend(key: string): boolean {
   return false;
 }
 
-/** Open refresh checks, per session key. Any turn activity on the key while
- * the host is asked makes the answer stale. Entries live only while a check
- * waits, so the map stays bounded. */
-const activityWatches = new Map<string, Set<{ dirty: boolean }>>();
+// Only the latest host check for each session can be accepted. Stop,
+// archive and deletion invalidate it even if the session is reused later.
+const refreshChecks = new Map<string, { dirty: boolean }>();
 
-/** Watch a session for turn activity while the host is asked about it. */
-export function watchSessionActivity(key: string): { readonly dirty: boolean; stop: () => void } {
-  const watch = { dirty: false };
-  let watches = activityWatches.get(key);
-  if (!watches) activityWatches.set(key, (watches = new Set()));
-  watches.add(watch);
+export function cancelRefreshCheck(key: string) {
+  refreshChecks.delete(key);
+}
+
+export function beginRefreshCheck(key: string) {
+  const check = { dirty: false };
+  refreshChecks.set(key, check);
+  const current = () => refreshChecks.get(key) === check;
   return {
-    get dirty() {
-      return watch.dirty;
-    },
-    stop: () => {
-      watches.delete(watch);
-      if (watches.size === 0 && activityWatches.get(key) === watches) activityWatches.delete(key);
+    current,
+    get dirty() { return check.dirty; },
+    finish() {
+      if (current()) refreshChecks.delete(key);
     },
   };
 }
 
 /** A send, a routed run or an engine event touched this session. */
 export function noteSessionActivity(key: string) {
-  const watches = activityWatches.get(key);
-  if (!watches) return;
-  for (const watch of watches) watch.dirty = true;
+  const check = refreshChecks.get(key);
+  if (check) check.dirty = true;
 }
 
 /** Mark the pending questions and tool approvals of the given runs (or of

@@ -31,8 +31,10 @@ import {
 import {
   applyHistoryReceipts, applyPendingStream, drainPending, EMPTY_SESSION,
   patchSession, rememberReplyOverlap, sameToolValue,
+  beginRefreshCheck, cancelRefreshCheck, hasUnackedSend, routedRunsFor, runRouting, stoppingRuns,
 } from "./stream";
-import { handleEngineEvents, settleDeadRunsForSession, upsertSessionMetaInto } from "./engine-events";
+import { handleEngineEvents, interruptingRunTerminals, settleOrphanedRuns, upsertSessionMetaInto } from "./engine-events";
+import { computerUseRuns } from "./computer-use";
 import {
   mergePlanReviewHistory,
   planReviewsIn,
@@ -595,10 +597,6 @@ export function createSessionActions(
     turnSettled,
   } = deps;
   let historyReloadId = 0;
-  // Refreshes waiting for the host's liveRuns answer, per session key.
-  // deleteSession drops the entry, so a late answer cannot recreate the
-  // deleted session's state or read its history.
-  const refreshChecks = new Map<string, object>();
 
   const ownsRead = (key: string, id: number) =>
     get().bySession[key]?.historyReadId === id && !get().archivedSessionKeys[key];
@@ -928,7 +926,15 @@ export function createSessionActions(
         // only while a run is active, so this fires exactly when the user
         // needs the escape hatch out of a machine-driving turn.
         subscribeTauriEvent(() =>
-          listenComputerUseEscape(() => void get().interrupt()),
+          listenComputerUseEscape(() => {
+            // Esc stops all local computer-use runs and no unrelated chat.
+            for (const id of computerUseRuns(get())) {
+              if (stoppingRuns.has(id) || interruptingRunTerminals.has(id)) continue;
+              void get().interrupt(null, id).catch((error) => {
+                set({ actionError: errorText(error) });
+              });
+            }
+          }),
         ),
       );
       // Settings' CLI enable switch / channel edits: re-filter history and
@@ -1054,6 +1060,9 @@ export function createSessionActions(
         archivedSessionKeys,
       );
       for (const session of archivedSessions) {
+        const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
+        cancelRefreshCheck(key);
+        if (!get().archivedSessionKeys[key]) forgetClosedTab(key);
         clearScopedContributions(set, session.engine, session.sessionId, session.workspacePath);
         const tab = get().openTabs.find((candidate) =>
           sameTab(candidate, session.engine, session.sessionId, session.workspacePath),
@@ -1353,45 +1362,51 @@ export function createSessionActions(
       const { engine, sessionId, workspacePath } = session;
       const key = sessionKey(engine, sessionId, workspacePath);
       const isRunning = () => Boolean(get().streamingByKey[key] || get().bySession[key]?.streaming);
-      if (isRunning()) {
-        // The session can show as running after its run is gone (a done/error
-        // that never arrived). Ask the host before refusing, so a stuck
-        // window can be re-read without stopping a live run or restarting.
-        const check = {};
-        refreshChecks.set(key, check);
-        const stillWanted = () => refreshChecks.get(key) === check;
-        let idle = false;
-        let abandoned = false;
+      if (get().archivedSessionKeys[key]) return;
+      cancelRefreshCheck(key);
+      // A delayed completion may already have lowered both UI flags. The
+      // pending launch and the routed IDs remain authoritative in that case.
+      const ids = routedRunsFor(key);
+      const blocked = () => hasUnackedSend(key) ||
+        ids.some(id => stoppingRuns.has(id) || interruptingRunTerminals.has(id));
+      const refuse = () => set({ actionError: i18n.t("chat.sessionRefreshRunning") });
+      if (blocked() || (!ids.length && isRunning())) return refuse();
+      if (ids.length) {
+        const check = beginRefreshCheck(key);
+        const wanted = () => check.current() && !get().archivedSessionKeys[key];
         try {
-          idle = await settleDeadRunsForSession(set, key, stillWanted);
+          const live = await ipc.liveRuns(ids);
+          if (!wanted()) return;
+          if (live.length || check.dirty || blocked()) return refuse();
+          // An automatic sweep may already have taken some of the IDs.
+          // Keep settlement and the history snapshot in this same turn:
+          // an extra await here can lose a whole resumed reply.
+          settleOrphanedRuns(set, ids.filter(id => runRouting.get(id) === key).map(id => [id, key]));
+          if (!wanted()) return;
+          if (check.dirty || blocked() || isRunning()) return refuse();
         } catch (error) {
-          if (stillWanted()) {
-            set({ actionError: i18n.t("chat.sessionRefreshCheckFailed", { error: errorText(error) }) });
-          }
+          if (wanted()) set({ actionError: i18n.t("chat.sessionRefreshCheckFailed", { error: errorText(error) }) });
           return;
         } finally {
-          abandoned = !stillWanted();
-          if (!abandoned) refreshChecks.delete(key);
-        }
-        // Deleted, or a newer refresh took over, while the host was asked.
-        if (abandoned) return;
-        if (!idle || isRunning()) {
-          set({ actionError: i18n.t("chat.sessionRefreshRunning") });
-          return;
+          check.finish();
         }
       }
       const existing = get().bySession[key];
-      if (existing?.loading || get().archivedSessionKeys[key]) {
+      if (existing?.historyReloadId != null) {
         options?.onAccepted?.();
         return;
       }
+      // Supersede a first-page or older-page read by taking its ownership.
+      // Include the requested older page in the new window. Its original
+      // response can no longer prepend stale rows after this refresh.
+      const extra = existing?.loading && existing.nextBefore != null ? 100 : 0;
       // A status append replaces `messages`, which would make every `unchanged`
       // check below fail and drop this refresh without any feedback.
       cancelStatusRefresh(key);
       patchSession(set, key, { loading: true, error: null, historyReadId: undefined, historyReloadId: ++historyReloadId });
       set({ actionError: null });
-      options?.onAccepted?.();
       const snapshot = get().bySession[key];
+      options?.onAccepted?.();
       const plansPromise = ipc.listPlanReviews(engine, sessionId).catch(() => null);
       const unchanged = () => {
         const current = get().bySession[key];
@@ -1402,7 +1417,7 @@ export function createSessionActions(
       };
       try {
         // Keep the already-visible history window, including more than one native page.
-        let remaining = Math.max(100, snapshot.messages.length);
+        let remaining = Math.max(100, snapshot.messages.length + extra);
         let before: number | null = null;
         let subagentHistory = snapshot.subagentHistory;
         let latestUsage: unknown = null;
@@ -1439,7 +1454,10 @@ export function createSessionActions(
           return {
             bySession: {
               ...s.bySession,
-              [key]: { ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null, loading: false },
+              [key]: {
+                ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null,
+                loading: false, historyEvicted: false, historyReceipts: undefined,
+              },
             },
             pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(messages), cur.planReviewResume),
           };
@@ -1592,6 +1610,7 @@ export function createSessionActions(
       }
       try {
         await ipc.archiveSession(session);
+        cancelRefreshCheck(key);
       } catch (error) {
         set({ actionError: errorText(error) });
         return;
@@ -1640,7 +1659,7 @@ export function createSessionActions(
       }
       set({ actionError: null });
       const key = sessionKey(engine, sessionId, "");
-      refreshChecks.delete(key);
+      cancelRefreshCheck(key);
       const tab = get().openTabs.find(
         (t) => t.engine === engine && t.sessionId === sessionId,
       );
