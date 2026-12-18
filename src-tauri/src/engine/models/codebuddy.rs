@@ -15,6 +15,7 @@ pub(super) async fn codebuddy_catalog(bin: &str) -> EngineCatalog {
     // Fallback if probe fails (e.g. CLI missing or timeout)
     EngineCatalog {
         models: fallback_catalog(default_model.as_deref()),
+        supported_reasoning_efforts: Default::default(),
         authoritative: false,
         remote: false,
     }

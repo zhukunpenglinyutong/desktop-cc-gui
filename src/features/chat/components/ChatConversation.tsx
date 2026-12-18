@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 import { AddMenu } from "@/components/application/ai-chat/add-menu";
+import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 import { PermissionMenu } from "@/components/application/ai-chat/permission-menu";
 import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
 import {
@@ -20,6 +21,7 @@ import {
   type QueueMoveDirection,
 } from "../store";
 import type { SessionState } from "../store/stream";
+import { tabPermission } from "../store/permissions";
 
 import { MessageTimeline } from "./MessageTimeline";
 import { useTimelineVisible } from "./timeline-visibility";
@@ -320,8 +322,16 @@ function useConversationMenus({
   // that deep-links to the CLI config page.
   const noEnabledEngines = engines.length > 0 && cliOptions.length === 0;
   const handleModelChange = useCallback(
-    (engine: string, m: string) => void setModel(engine, m),
-    [setModel],
+    (engine: string, model: string) => {
+      if (
+        displayEfforts[engine] === "persistent" &&
+        !modelsByEngine[engine]?.some((option) => option.id === model && option.supportsPersistent)
+      ) {
+        void setEffort(engine, "medium");
+      }
+      void setModel(engine, model);
+    },
+    [displayEfforts, modelsByEngine, setEffort, setModel],
   );
   const handleEffortChange = useCallback(
     (engine: string, level: EffortLevel) => void setEffort(engine, level),
@@ -455,9 +465,9 @@ export const ChatConversation = memo(function ChatConversation({
   const draft = useChatStore((s) => s.drafts[key] ?? "");
   const sendShortcut = useChatStore((s) => s.sendShortcut);
   // Engine/effort/model prefs: low-frequency, grouped into one shallow watch.
-  const { activeEngine, efforts, models, providers, ompServiceTier, codexServiceTier } = useChatStore(
+  const { pickedEngine, efforts, models, providers, ompServiceTier, codexServiceTier } = useChatStore(
     useShallow((s) => ({
-      activeEngine: s.activeEngine,
+      pickedEngine: active && s.active !== active ? active.engine : s.activeEngine,
       efforts: s.efforts,
       ompServiceTier: s.ompServiceTier,
       codexServiceTier: s.codexServiceTier,
@@ -467,10 +477,10 @@ export const ChatConversation = memo(function ChatConversation({
   );
   const {
     setActiveEngine,
-    setEffort,
+    setEffort: updateEffort,
     setOmpServiceTier,
     setCodexServiceTier,
-    setModel,
+    setModel: updateModel,
     setProvider,
     pinModels,
     loadEarlier,
@@ -502,11 +512,22 @@ export const ChatConversation = memo(function ChatConversation({
     handleBranchSelect,
     dismissBranchError,
   } = useBranchSwitcher(active);
-  // Permission mode lives in the store (persisted) and flows into every
-  // send; engines that cannot honor the selected mode fall back to their
-  // first supported one, which is what the chip displays.
-  const permission = useChatStore((s) => s.permission);
-  const setPermission = useChatStore((s) => s.setPermission);
+  // A native session keeps its engine. A different picker choice applies to /new.
+  const activeEngine = active?.engine ?? pickedEngine;
+  const permission = useChatStore((s) => tabPermission(activeEngine, active, s.permission));
+  const updatePermission = useChatStore((s) => s.setPermission);
+  const setPermission = useCallback(
+    (mode: ComposerPermission) => updatePermission(mode, active ?? undefined),
+    [active, updatePermission],
+  );
+  const setEffort = useCallback(
+    (engine: string, level: EffortLevel) => updateEffort(engine, level, active ?? undefined),
+    [active, updateEffort],
+  );
+  const setModel = useCallback(
+    (engine: string, model: string) => updateModel(engine, model, active ?? undefined),
+    [active, updateModel],
+  );
 
   // Session-scoped, exactly like the draft below: this component instance
   // outlives tab switches (SplitLayout swaps `active` on the same instance),
@@ -694,8 +715,21 @@ export const ChatConversation = memo(function ChatConversation({
         noEnabledEngines={noEnabledEngines}
         composerInputRef={composerInputRef}
         addMenu={addMenu}
-        cliMenu={<>{cliMenu}<ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
-        permissionMenu={permissionMenu}
+        cliMenu={<>
+          {cliMenu}
+          {pickedEngine !== activeEngine && (
+            <button
+              type="button"
+              className="truncate text-body-2-regular text-text-secondary"
+              onClick={() => setActiveEngine(activeEngine)}
+              title={t("chat.cancelNextEngine")}
+            >
+              /new · {CLI_DISPLAY_NAMES[pickedEngine] ?? pickedEngine}
+            </button>
+          )}
+          <ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} />
+        </>}
+        permissionMenu={!active && activeEngine === "codex" ? null : permissionMenu}
         supportsImages={supportsImages}
         onPasteImages={pasteImages}
         onPastePaths={active ? handleDroppedPaths : undefined}

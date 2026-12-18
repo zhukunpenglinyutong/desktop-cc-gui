@@ -1,14 +1,27 @@
-export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
-
 /** The six effort stops, in slider order (Codex Astra catalog order). */
-export const EFFORT_LEVELS: readonly EffortLevel[] = [
+export const EFFORT_LEVELS = [
   "low",
   "medium",
   "high",
   "xhigh",
   "max",
   "ultra",
-];
+] as const;
+
+export type RegularEffortLevel = (typeof EFFORT_LEVELS)[number];
+export type EffortLevel = RegularEffortLevel | "persistent";
+
+export type PersistentAvailability = "hidden" | "unavailable" | "available";
+
+export function persistentAvailability(
+  engineId: string,
+  modelId: string,
+  supportsPersistent?: boolean,
+): PersistentAvailability {
+  if (engineId !== "codex") return "hidden";
+  if (supportsPersistent) return "available";
+  return modelId === "gpt-6.3-astra" ? "unavailable" : "hidden";
+}
 
 /** i18n label key per effort stop. */
 export const EFFORT_LABEL_KEYS: Record<EffortLevel, string> = {
@@ -18,6 +31,7 @@ export const EFFORT_LABEL_KEYS: Record<EffortLevel, string> = {
   xhigh: "chat.effortXhigh",
   max: "chat.effortMax",
   ultra: "chat.effortUltra",
+  persistent: "chat.effortPersistent",
 };
 
 /** Engines known to support reasoning effort configuration (all supported engines). */

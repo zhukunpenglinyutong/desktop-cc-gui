@@ -195,6 +195,9 @@ const SplitPaneView = memo(function SplitPaneView({
     <div
       data-split-pane={pane.id}
       onPointerDownCapture={handlePointerDownCapture}
+      onFocusCapture={event => {
+        if (!focused && !event.target.closest("[data-pane-action]")) focusPane(pane.id);
+      }}
       style={rectStyle(rect)}
       className={cx(
         "absolute flex min-h-0 min-w-0 flex-col overflow-hidden bg-background-primary-default",

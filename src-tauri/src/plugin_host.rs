@@ -579,6 +579,7 @@ pub async fn plugin_model_catalog(
                 });
                 crate::engine::models::EngineCatalog {
                     models: Vec::new(),
+                    supported_reasoning_efforts: Default::default(),
                     authoritative: false,
                     remote: false,
                 }

@@ -52,8 +52,7 @@ export interface TabHelpers {
   onClosedTabChange: (state: ChatStore, prev: ChatStore) => void;
   /** Activate a tab: existing sessions lazy-load via selectSession, pending chats just set. */
   activateTab: (tab: ActiveSession | null) => void;
-  /** Stamp a per-tab composer override (model/effort) onto the active tab. */
-  stampActiveTab: (patch: Partial<ActiveSession>) => void;
+  stampActiveTab: (patch: Partial<ActiveSession>, target?: ActiveSession) => void;
   /** Remove a tab; when it was active, fall back to its nearest neighbor. */
   removeTab: (
     engine: string,
@@ -147,19 +146,19 @@ export function createTabActions(
     }
   }
 
-  /** Stamp a per-tab composer override (model/effort) onto the active tab, so
-   * the picker follows each session across tab switches. Persists with the
-   * tab list; no-op without an active tab. */
-  function stampActiveTab(patch: Partial<ActiveSession>) {
+  /** Split panes may update a tab without first moving keyboard focus. */
+  function stampActiveTab(patch: Partial<ActiveSession>, target?: ActiveSession) {
     set((s) => {
-      const current = s.active;
+      const current = target ?? s.active;
       if (!current) return {};
-      const active: ActiveSession = { ...current, ...patch };
-      const openTabs = s.openTabs.map((t) =>
-        sameTab(t, current.engine, current.sessionId, current.workspacePath)
-          ? active
-          : t,
-      );
+      const matches = (tab: ActiveSession) =>
+        sameTab(tab, current.engine, current.sessionId, current.workspacePath);
+      const focused = s.active && matches(s.active);
+      const stored = focused ? s.active : s.openTabs.find(matches);
+      if (!stored) return {};
+      const updated = { ...stored, ...patch };
+      const active = focused ? updated : s.active;
+      const openTabs = s.openTabs.map((tab) => matches(tab) ? updated : tab);
       persistTabs(openTabs, active);
       return { openTabs, active };
     });
@@ -256,6 +255,7 @@ export function createTabActions(
             queue: current.queue, interrupted: current.interrupted,
             requestedModel: current.requestedModel, reportedModel: current.reportedModel,
             activeModel: current.activeModel, activeEffort: current.activeEffort,
+            nextEffort: current.nextEffort,
             activeProvider: current.activeProvider,
           };
         } else delete bySession[cached];
@@ -401,14 +401,19 @@ export function createTabActions(
             t.engine === engine &&
             t.workspacePath === workspacePath,
         );
+        const source = s.active;
+        const selection = s.nextChatModel;
+        const selectedModel = pickedForSource && source && selection?.engine === engine &&
+          selection.sourceKey === sessionKey(source.engine, source.sessionId, source.workspacePath)
+          ? selection.model : undefined;
         const tab: ActiveSession = existing ?? {
           engine,
           sessionId: null,
           workspacePath,
+          ...(selectedModel ? { model: selectedModel } : {}),
         };
         const openTabs = existing ? s.openTabs : [...s.openTabs, tab];
         const newKey = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
-        const source = s.active;
         const pendingRuntimeSwitch =
           !usesWorkspaceEngine &&
           source &&
@@ -447,11 +452,11 @@ export function createTabActions(
         // 整个 drafts 对象的订阅者无谓重渲染。
         const unbound = s.drafts[UNBOUND_DRAFT_KEY];
         if (!unbound || s.drafts[newKey] !== undefined) {
-          return { openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, ...attachments };
+          return { openTabs, active: tab, activeEngine: engine, nextChatModel: undefined, unavailableNewChat: null, pendingRuntimeSwitch, ...attachments };
         }
         const drafts = { ...s.drafts, [newKey]: unbound };
         delete drafts[UNBOUND_DRAFT_KEY];
-        return { openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, drafts, ...attachments };
+        return { openTabs, active: tab, activeEngine: engine, nextChatModel: undefined, unavailableNewChat: null, pendingRuntimeSwitch, drafts, ...attachments };
       });
       // New-chat entry points (sidebar, ⌘N, workspace plus) skip activateTab,
       // so announce the switch here — otherwise plugins keep the previous
@@ -519,6 +524,7 @@ export function createTabActions(
       // is exactly what gets announced.
       const before = get();
       const beforeActive = before.active;
+      if (before.nextChatModel && before.nextChatModel.engine !== engine) set({ nextChatModel: undefined });
       const retargets =
         !!beforeActive &&
         beforeActive.sessionId === null &&
@@ -526,6 +532,18 @@ export function createTabActions(
         !before.bySession[
           sessionKey(beforeActive.engine, null, beforeActive.workspacePath)
         ]?.streaming;
+      if (retargets && beforeActive) {
+        const workspace = beforeActive.workspacePath;
+        const source = sessionKey(beforeActive.engine, null, workspace);
+        const target = sessionKey(engine, null, workspace);
+        // Queues belong to the original CLI. Keep occupied drafts separate too.
+        if (before.bySession[source]?.queue.length || before.bySession[target]?.queue.length ||
+            before.bySession[target]?.streaming || before.drafts[target] ||
+            !isEmptyAttachments(before.composerAttachments[target])) {
+          before.startNewChat(workspace, engine);
+          return;
+        }
+      }
       set((s) => {
         const active = s.active;
         // A pending (never-sent) tab has no backend session yet, so it
@@ -555,8 +573,17 @@ export function createTabActions(
         // Carry unsent drafts / session state over to the new key.
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
-        if (bySession[oldKey] && !bySession[newKey])
-          bySession[newKey] = bySession[oldKey];
+        if (bySession[oldKey] && !bySession[newKey]) {
+          const previous = bySession[oldKey];
+          bySession[newKey] = active.engine === "codex" || engine === "codex"
+            ? {
+                ...previous,
+                error: null,
+                activeModel: null, requestedModel: null, reportedModel: null,
+                activeEffort: null, nextEffort: undefined, activeProvider: null,
+              }
+            : previous;
+        }
         delete bySession[oldKey];
         // The text the user is looking at belongs to the tab the picker is
         // retargeting, so it wins over an empty destination draft. A
@@ -592,6 +619,7 @@ export function createTabActions(
             engine,
             model: undefined,
             effort: undefined,
+            permission: undefined,
             provider: undefined,
           };
           openTabs = s.openTabs.map((t) =>

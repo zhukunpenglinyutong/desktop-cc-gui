@@ -996,18 +996,9 @@ export function createSessionActions(
       set({ openTabs: restoredTabs });
       const savedActive = readPersistedActive();
       const persistedActive = savedActive && syncWindowsAgyTab(savedActive, sessions);
-      const activeTab =
-        persistedActive &&
-        restoredTabs.some((t) =>
-          sameTab(
-            t,
-            persistedActive.engine,
-            persistedActive.sessionId,
-            persistedActive.workspacePath,
-          ),
-        )
-          ? persistedActive
-          : (restoredTabs[0] ?? null);
+      const activeTab = (persistedActive && restoredTabs.find((tab) =>
+        sameTab(tab, persistedActive.engine, persistedActive.sessionId, persistedActive.workspacePath),
+      )) ?? restoredTabs[0] ?? null;
       if (syncedTabs.some((tab, index) => tab !== savedTabs[index])) {
         persistTabs(restoredTabs, activeTab);
       }
@@ -1048,6 +1039,7 @@ export function createSessionActions(
     },
 
     refreshSessions: async () => {
+      const startedWith = get().bySession;
       const [sessions, external, archivedSessions] = await Promise.all([
         ipc.listSessions().catch(() => null),
         listExternalSessionMetas(),
@@ -1093,6 +1085,11 @@ export function createSessionActions(
           const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
           const current = bySession[key];
           if (!current) continue;
+          const initial = startedWith[key];
+          const keepEffort = meta.engine === "codex" && (
+            current.streaming || initial?.streaming ||
+            initial?.activeEffort !== current.activeEffort || initial?.nextEffort !== current.nextEffort
+          );
           bySession[key] = {
             ...current,
             // Saved selectors drive the next send, not the model already running.
@@ -1106,7 +1103,8 @@ export function createSessionActions(
               current.streaming && current.requestedModel
                 ? current.requestedModel
                 : meta.model ?? current.requestedModel,
-            activeEffort: meta.effort ?? current.activeEffort,
+            activeEffort: keepEffort ? current.activeEffort : meta.effort ?? current.activeEffort,
+            nextEffort: meta.engine === "codex" && !keepEffort && meta.effort ? undefined : current.nextEffort,
             activeProvider: meta.provider ?? current.activeProvider,
           };
         }

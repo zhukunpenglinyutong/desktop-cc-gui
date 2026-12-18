@@ -9,7 +9,7 @@ import {
 } from "react-aria-components";
 import { AnimatePresence, m } from "motion/react";
 import { FlameOverlay } from "./effort-flame";
-import { EFFORT_LEVELS, type EffortLevel } from "./effort-levels";
+import { EFFORT_LEVELS, type RegularEffortLevel } from "./effort-levels";
 
 /** Fresh random impulse per tick each time the engine ignites: blown left by
  *  the exhaust with random lift, tumble and stagger, like debris. */
@@ -78,13 +78,15 @@ export function EffortTicks({
 export function EffortSlider({
   value,
   onChange,
+  disabled,
 }: {
-  value: EffortLevel;
-  onChange: (level: EffortLevel) => void;
+  value: RegularEffortLevel;
+  onChange: (level: RegularEffortLevel) => void;
+  disabled?: boolean;
 }) {
   const { t } = useTranslation();
   const index = Math.max(0, EFFORT_LEVELS.indexOf(value));
-  const isMax = index === EFFORT_LEVELS.length - 1;
+  const isMax = !disabled && index === EFFORT_LEVELS.length - 1;
   const blast = useBlastImpulses(isMax);
   // Thumb center sits at `fraction` of the 21px-inset rail, so its right
   // edge is at fraction × (track − 21px) + 21px — in calc() so the fill
@@ -94,12 +96,13 @@ export function EffortSlider({
   return (
     <AriaSlider
       aria-label={t("chat.effort")}
+      isDisabled={disabled}
       minValue={0}
       maxValue={EFFORT_LEVELS.length - 1}
       step={1}
       value={index}
       onChange={(v) => onChange(EFFORT_LEVELS[v as number] ?? "medium")}
-      className="w-full"
+      className="w-full data-[disabled]:opacity-40"
     >
       <div className="relative h-[27px] w-full overflow-hidden rounded-lg bg-background-secondary-default">
         {/* Fill up to the thumb's right edge. */}

@@ -440,6 +440,7 @@ export interface EngineModel {
 /** An engine's model catalog plus how much trust the list deserves. */
 export interface EngineCatalog {
   models: EngineModel[];
+  supportedReasoningEfforts?: Record<string, string[]>;
   /**
    * True when `models` is exactly what the CLI's model flag resolves
    * (config/registry/binary-derived): a stored pick outside it cannot

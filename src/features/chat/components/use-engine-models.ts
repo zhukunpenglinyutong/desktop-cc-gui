@@ -365,6 +365,7 @@ export function useEngineModels(
     const result: Record<string, ModelOption[]> = {};
     for (const engine of engines) {
       const catalog = catalogs[engine.id]?.models ?? [];
+      const modelEfforts = catalogs[engine.id]?.supportedReasoningEfforts;
       const configured = resolveCompositeId(
         configuredModel(engine.id, cliConfig, providers[engine.id]),
         catalog,
@@ -386,6 +387,7 @@ export function useEngineModels(
           label: m.name || m.id,
           description: m.description ?? undefined,
           provider: m.provider,
+          supportsPersistent: modelEfforts?.[m.id]?.includes("persistent"),
         }));
         continue;
       }
@@ -422,6 +424,7 @@ export function useEngineModels(
           // Channel/override ids keep the "provider/model" shape, so the
           // prefix stands in when the catalog doesn't name the provider.
           provider: entry?.provider ?? (m.includes("/") ? m.slice(0, m.indexOf("/")) : undefined),
+          supportsPersistent: modelEfforts?.[m]?.includes("persistent"),
         };
       });
     }
