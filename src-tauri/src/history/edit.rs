@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const MAX_SESSION_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_SESSION_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const SESSION_EDIT_CONFLICT: &str = "SESSION_EDIT_CONFLICT";
 
 pub(super) fn document_version(bytes: &[u8]) -> String {
@@ -35,7 +35,7 @@ pub struct SessionFileDocument {
     pub version: String,
 }
 
-fn validate_session_id(session_id: &str) -> Result<(), String> {
+pub(super) fn validate_session_id(session_id: &str) -> Result<(), String> {
     if session_id.is_empty()
         || session_id.trim() != session_id
         || matches!(session_id, "." | "..")
@@ -358,6 +358,19 @@ pub(super) fn atomic_write_existing(path: &Path, bytes: &[u8]) -> Result<(), Str
 
 fn atomic_write_existing_checked(path: &Path, bytes: &[u8], original: &Metadata, original_bytes: Option<&[u8]>) -> Result<(), String> {
     check_document_size(bytes.len() as u64)?;
+    stage_existing(path, original, original_bytes, |staged| {
+        staged.write_all(bytes).map_err(|e| format!("write staged native source: {e}"))
+    })
+}
+
+/// Stream a replacement through the same identity, permission and conflict
+/// checks as editor saves. The caller owns the original backup policy.
+pub(super) fn stage_existing(
+    path: &Path,
+    original: &Metadata,
+    original_bytes: Option<&[u8]>,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
     let current = regular_source(path)?;
     if !same_source(original, &current) {
         return Err(format!("{SESSION_EDIT_CONFLICT}: native source changed while preparing save"));
@@ -380,7 +393,7 @@ fn atomic_write_existing_checked(path: &Path, bytes: &[u8], original: &Metadata,
             options.mode(0o600);
         }
         let mut staged = options.open(&temp).map_err(|e| format!("stage native source: {e}"))?;
-        staged.write_all(bytes).map_err(|e| format!("write staged native source: {e}"))?;
+        write(&mut staged)?;
         preserve_source_permissions(&source, &staged)?;
         staged.sync_all().map_err(|e| format!("flush staged native source: {e}"))?;
         drop(staged);
@@ -430,7 +443,11 @@ pub(super) fn session_backup_files(engine: &str, source: &Path) -> Vec<PathBuf> 
     if engine == "opencode" {
         return opencode::backup_files(source);
     }
-    backup_path(source, BackupName::Beside).into_iter().collect()
+    let mut backups = backup_path(source, BackupName::Beside).into_iter().collect::<Vec<_>>();
+    if engine == "codex" {
+        backups.extend(super::codex_image_budget::original_backup_files(source));
+    }
+    backups
 }
 
 /// Retain one exact previous native version. Never follow an existing backup
@@ -455,6 +472,44 @@ pub(super) fn preserve_backup(source: &Path, bytes: &[u8], naming: BackupName) -
 pub(super) fn preserve_private_backup(source: &Path, bytes: &[u8], naming: BackupName) -> Result<(), String> {
     check_document_size(bytes.len() as u64)?;
     stage_backup(&backup_path(source, naming)?, bytes, secure_private_backup)
+}
+
+/// Create a new private file for callers that stream a backup in batches.
+/// Permissions are restricted while the file is still empty, before any
+/// transcript bytes are written.
+pub(super) fn create_private_backup_file(path: &Path) -> Result<File, String> {
+    let parent = path.parent().ok_or_else(|| "backup source has no parent".to_string())?;
+    for ancestor in parent.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        let metadata = std::fs::symlink_metadata(ancestor).map_err(|e| format!("inspect backup directory: {e}"))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err("backup directory must not be a symlink".into());
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err("native backup must not already exist".into()),
+        Err(error) => return Err(format!("inspect native backup: {error}")),
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x4000_0000 | 0x0002_0000 | 0x0004_0000);
+        options.share_mode(0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|e| format!("stage native backup: {e}"))?;
+    if let Err(error) = secure_private_backup(&file) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
 }
 
 fn stage_backup(backup: &Path, bytes: &[u8], secure: impl FnOnce(&File) -> Result<(), String>) -> Result<(), String> {

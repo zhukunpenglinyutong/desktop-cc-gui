@@ -7,6 +7,7 @@ import ArrowRightToLine from "lucide-react/dist/esm/icons/arrow-right-to-line";
 import Link2 from "lucide-react/dist/esm/icons/link-2";
 import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
+import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import { useTranslation } from "react-i18next";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import { useSplitStore, openSessionBeside } from "../split/store";
@@ -18,6 +19,7 @@ import type { SessionTabItem } from "./SessionTab";
 /**
  * Tab right-click context menu offering:
  * - Batch close actions: Close Others, Close Left, Close Right, Close All
+ * - Session actions (for session tabs): Refresh rendering
  * - Conversation split actions (for session tabs): Split Right, Split Down, Unsplit
  * - File actions (for file tabs): Copy Path, Send Path to Composer, Reveal in Explorer/Finder
  */
@@ -97,6 +99,27 @@ export function TabStripContextMenu({
     });
   }
 
+  // Same action as the sidebar row's "Refresh rendering": re-read only this
+  // session from its native history. A tab that has no native session yet
+  // has nothing on disk to re-read.
+  const sessionEntries: ContextMenuEntry[] = [];
+  const target = targetTab.session;
+  const targetMeta = target?.sessionId
+    ? useChatStore
+        .getState()
+        .sessions.find((meta) => meta.engine === target.engine && meta.sessionId === target.sessionId)
+    : undefined;
+  if (targetMeta) {
+    sessionEntries.push({
+      id: "refresh-rendering",
+      label: t("chat.refreshSessionRendering"),
+      icon: <RefreshCw className="size-4" aria-hidden />,
+      onSelect: () => {
+        void useChatStore.getState().reloadSession(targetMeta);
+      },
+    });
+  }
+
   const splitEntries: ContextMenuEntry[] = [];
   if (isSession && targetTab.session) {
     splitEntries.push(
@@ -157,6 +180,10 @@ export function TabStripContextMenu({
   const entries: (ContextMenuEntry | "separator")[] = [];
   if (closeEntries.length > 0) {
     entries.push(...closeEntries);
+  }
+  if (sessionEntries.length > 0) {
+    if (entries.length > 0) entries.push("separator");
+    entries.push(...sessionEntries);
   }
   if (splitEntries.length > 0) {
     if (entries.length > 0) entries.push("separator");

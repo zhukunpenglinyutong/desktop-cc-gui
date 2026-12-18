@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import type { ModelOption } from "@/components/application/ai-chat/cli-menu";
 import type { ChannelOption } from "@/components/application/ai-chat/engine-model-panel";
 import { ipc, type CliConfig, type EngineCatalog, type EngineInfo } from "@/lib/ipc";
 import {
   CLI_CONFIG_CHANGED_EVENT,
+  DSH_HOST_CHANGED_EVENT,
   isPseudoProvider,
   providerEntries,
   providerFamilyModels,
   providerModel,
   PSEUDO_LOCAL,
+  type DshHostChange,
   type EngineId,
 } from "@/features/settings/providers";
 
@@ -56,15 +58,103 @@ function configuredModel(
   return raw ? providerModel(engineId as EngineId, raw).trim() : "";
 }
 
-/** Catalog ids can be `provider/model` composites (DSH's session/modelCatalog
+/** Catalog ids can be `provider/model` composites (DSH's model catalog
  *  flattens to them) while the channel's configured model is stored bare —
  *  the same model then listed twice: once raw, once catalogued. Resolve a
  *  bare id to its unique composite catalog entry so the two collapse into
  *  one row. */
-function resolveCompositeId(id: string, catalogIds: string[]): string {
+function dshMatches(catalog: EngineCatalog["models"], pick: string, source: "channel" | "saved") {
+  // 菜单保存的是完整选择器。渠道输入可能是 org/two 这样的原始模型名，
+  // 也可能是完整选择器，只有唯一匹配才允许自动选定。
+  const exact = catalog.filter((entry) => entry.id === pick);
+  if (source === "saved" && exact.length) return exact;
+  return [...exact, ...catalog.filter((entry) => entry.id === `${entry.provider}/${pick}`)];
+}
+
+function resolveCompositeId(
+  id: string,
+  catalog: EngineCatalog["models"],
+  engine: string,
+  source: "channel" | "saved",
+): string {
+  if (engine === "dsh" && id) {
+    const matches = dshMatches(catalog, id, source);
+    if (matches.length > 1) return "";
+    return matches[0]?.id ?? id;
+  }
   if (!id || id.includes("/")) return id;
-  const matches = catalogIds.filter((cid) => cid.endsWith(`/${id}`));
-  return matches.length === 1 ? matches[0] : id;
+  const matches = catalog.filter((entry) => entry.id.endsWith(`/${id}`));
+  return matches.length === 1 ? matches[0].id : id;
+}
+
+// 分屏各自挂载 hook，但只有一个本地宿主和一份 defaultModels。
+// 未确定的工作区仍须独立探测，确认本地后才共享请求。
+const listeners = new Set<() => void>();
+type LocalDshResult = { token: number; catalog: EngineCatalog };
+let localDsh: LocalDshResult | undefined;
+let sequence = 0;
+let newestLocal = 0;
+let candidate: LocalDshResult | undefined;
+let hostEvent: Event | undefined;
+let hostOrigin: string | undefined;
+let lastPin: { stored?: string; next: string } | undefined;
+const requests = new Map<string, { token: number; force: boolean; promise: Promise<EngineCatalog> }>();
+
+function invalidateDsh(keepCatalog = false) {
+  newestLocal = ++sequence;
+  candidate = undefined;
+  requests.clear();
+  if (keepCatalog) return;
+  localDsh = undefined;
+  hostOrigin = undefined;
+  lastPin = undefined;
+  listeners.forEach((notify) => notify());
+}
+
+function subscribeDsh(notify: () => void) {
+  listeners.add(notify);
+  return () => {
+    listeners.delete(notify);
+    if (!listeners.size) invalidateDsh();
+  };
+}
+
+function requestDsh(key: string, ws: string, force: boolean, manualConfig?: Promise<void>) {
+  const existing = requests.get(key);
+  if (existing && (existing.force || !force)) return existing;
+  const token = ++sequence;
+  // 已确认本地的刷新从发起时就取代旧请求。未知工作区只取代自己的旧请求，
+  // 它可能来自 WSL，不能因此丢掉其他分屏的本地结果。
+  if (!key) {
+    newestLocal = token;
+    candidate = undefined;
+  }
+  // 刷新发起方关闭分屏后，仍向其余分屏发布本地结果。
+  // 刷新立即取代旧请求，但本次渠道配置读完前不能用新目录修正选择。
+  const promise = Promise.all([ipc.listEngineModels("dsh", ws || undefined, force), manualConfig])
+    .then(([list]) => {
+      if (requests.get(key)?.token === token && token >= newestLocal && (!list.remote || !ws)) {
+        newestLocal = token;
+        candidate = { token, catalog: list.remote ? { ...list, remote: false } : list };
+      }
+      return list;
+    })
+    .finally(() => {
+      if (requests.get(key)?.token !== token) return;
+      requests.delete(key);
+      // 等待较新的工作区确认归属。若它是远程，保留本地结果供其余分屏使用。
+      if (!candidate) return;
+      for (const pending of requests.values()) {
+        if (pending.token > candidate.token) return;
+      }
+      localDsh = candidate;
+      candidate = undefined;
+      lastPin = undefined;
+      listeners.forEach((notify) => notify());
+    });
+  const request = { token, force, promise };
+  requests.set(key, request);
+  return request;
 }
 
 export function useEngineModels(
@@ -107,10 +197,6 @@ export function useEngineModels(
   // Probes already dispatched, keyed by workspace — see the probe effect.
   const probedByWs = useRef<Record<string, Set<string>>>({});
 
-  // Provider configs feed the model picker's per-engine model lists.
-  useEffect(() => {
-    ipc.getCliConfig().then(setCliConfig).catch(() => {});
-  }, []);
   // The settings CLI page mutates provider config and custom models outside
   // this tree; refetch so the picker tracks both immediately.
   useEffect(() => {
@@ -129,11 +215,14 @@ export function useEngineModels(
   // the shared local catalog proves nothing about it (it may be a remote one),
   // so the picker starts empty there and fills as the workspace's probes land.
   const context = wsKey === "" ? "local" : contextByWs[wsKey];
+  const sharedDsh = useSyncExternalStore(subscribeDsh, () => localDsh);
+  const local = useMemo(() => sharedDsh ? { ...localCatalogs, dsh: sharedDsh.catalog } : localCatalogs,
+    [localCatalogs, sharedDsh]);
   const catalogs =
     context === "remote"
       ? (remoteCatalogsByWs[wsKey] ?? EMPTY_CATALOGS)
       : context === "local"
-        ? localCatalogs
+        ? local
         : EMPTY_CATALOGS;
   const pending = pendingByWs[wsKey] ?? EMPTY_PENDING;
   // File one probe answer. A `remote` flag means the answer came from a distro
@@ -155,6 +244,7 @@ export function useEngineModels(
       if (ws !== "") {
         setContextByWs((prev) => (prev[ws] === "local" ? prev : { ...prev, [ws]: "local" }));
       }
+      if (engineId === "dsh") return;
       setLocalCatalogs((prev) => ({
         ...prev,
         [engineId]: list.remote ? { ...list, remote: false } : list,
@@ -182,17 +272,64 @@ export function useEngineModels(
   // Model catalogs for every engine (pi/omp probe their CLI; others return
   // empty and fall back to provider-config models below). The CLI menu's
   // per-engine model flyouts all read from this map.
+  const dshRequests = useRef(new Map<string, number>());
+  useEffect(() => () => {
+    for (const ws of dshRequests.current.keys()) {
+      probedByWs.current[ws]?.delete("dsh:0");
+      probedByWs.current[ws]?.delete("dsh:1");
+    }
+    dshRequests.current.clear();
+  }, []);
   const probeCatalog = useCallback(
-    (engineId: string) => {
-      markPending(wsKey, engineId, true);
-      return ipc
-        .listEngineModels(engineId, workspacePath)
-        .then((list) => applyCatalog(engineId, wsKey, list))
-        .catch(() => {})
-        .finally(() => markPending(wsKey, engineId, false));
+    (engineId: string, ws = wsKey, force = false, manualConfig?: Promise<void>) => {
+      const shared = engineId === "dsh"
+        ? requestDsh(contextByWs[ws] === "local" ? "" : ws, ws, force, manualConfig)
+        : undefined;
+      const token = shared?.token ?? 0;
+      if (token) dshRequests.current.set(ws, token);
+      const current = () => !token || dshRequests.current.get(ws) === token;
+      markPending(ws, engineId, true);
+      return (shared?.promise ?? ipc.listEngineModels(engineId, ws || undefined, force))
+        .then((list) => {
+          if (current()) applyCatalog(engineId, ws, list);
+        })
+        .catch((error) => {
+          if (manualConfig && token && current()) throw error;
+        })
+        .finally(() => {
+          if (!current()) return;
+          if (token) dshRequests.current.delete(ws);
+          markPending(ws, engineId, false);
+        });
     },
-    [wsKey, workspacePath, applyCatalog, markPending],
+    [wsKey, contextByWs, applyCatalog, markPending],
   );
+  useEffect(() => {
+    const onHostChange = (event: Event) => {
+      const { detail } = event as CustomEvent<DshHostChange>;
+      const status = typeof detail === "boolean" ? null : detail;
+      for (const ws of dshRequests.current.keys()) markPending(ws, "dsh", false);
+      dshRequests.current.clear();
+      if (hostEvent !== event) {
+        hostEvent = event;
+        const sameHost = status?.recheck && (!hostOrigin || hostOrigin === status.origin);
+        invalidateDsh(sameHost);
+        hostOrigin = status?.origin;
+      }
+      for (const keys of Object.values(probedByWs.current)) {
+        keys.delete("dsh:0");
+        keys.delete("dsh:1");
+      }
+      const engine = engines.find((item) => item.id === "dsh" && item.enabled);
+      if (!engine) return;
+      (probedByWs.current[wsKey] ??= new Set()).add(probeKey(engine));
+      if (typeof detail === "boolean" ? detail : detail.running) {
+        void probeCatalog("dsh", context === "remote" ? "" : wsKey, true);
+      }
+    };
+    window.addEventListener(DSH_HOST_CHANGED_EVENT, onHostChange);
+    return () => window.removeEventListener(DSH_HOST_CHANGED_EVENT, onHostChange);
+  }, [engines, context, wsKey, probeCatalog, markPending]);
   useEffect(() => {
     // One probe per engine (per workspace, per availability state). A probe
     // that resolves without a catalog — a down DSH host, for instance —
@@ -228,20 +365,22 @@ export function useEngineModels(
     const result: Record<string, ModelOption[]> = {};
     for (const engine of engines) {
       const catalog = catalogs[engine.id]?.models ?? [];
-      const catalogIds = catalog.map((m) => m.id);
       const configured = resolveCompositeId(
         configuredModel(engine.id, cliConfig, providers[engine.id]),
-        catalogIds,
+        catalog,
+        engine.id,
+        "channel",
       );
       const families = providerFamilyModels(
         engine.id,
         channelRaw(engine.id, cliConfig, providers[engine.id]),
       );
       const providerModels = configured ? [configured] : [];
-      const current = resolveCompositeId(models[engine.id]?.trim() ?? "", catalogIds);
+      const current = resolveCompositeId(models[engine.id]?.trim() ?? "", catalog, engine.id, "saved");
       // Remote workspace (WSL distro): local channel/custom models cannot
       // run there — the distro CLI's own list is the entire menu.
-      if (catalogs[engine.id]?.remote) {
+      // DSH 完整目录也只允许选择已列出的项，不把失效的历史选择追加回菜单。
+      if (catalogs[engine.id]?.remote || (engine.id === "dsh" && catalogs.dsh?.authoritative)) {
         result[engine.id] = catalog.map((m) => ({
           id: m.id,
           label: m.name || m.id,
@@ -341,6 +480,25 @@ export function useEngineModels(
       // 永不触发 pin;用户在远端的模型选择走引擎端 resume,不落地。
       if (catalogs[engine.id]?.remote === true) continue;
       const stored = models[engine.id]?.trim();
+      if (engine.id === "dsh") {
+        const catalog = catalogs.dsh;
+        if (!engine.enabled || !catalog?.authoritative || !catalog.models.length) continue;
+        // 保留的上一份清单仅供展示，不能据此改写刷新中的用户选择。
+        if (!localDsh || catalog !== localDsh.catalog || localDsh.token !== newestLocal) continue;
+        if (!stored && !cliConfig) continue;
+        const pick = stored || configuredModel(engine.id, cliConfig);
+        const matches = dshMatches(catalog.models, pick, stored ? "saved" : "channel");
+        if (matches.length > 1) continue;
+        const { id: next, provider } = matches[0] ?? catalog.models[0];
+        if (catalog.models.some((m) => m.id === next && m.provider !== provider)) continue;
+        if (next === stored) {
+          lastPin = undefined;
+        } else if (lastPin?.next !== next || lastPin.stored !== stored) {
+          lastPin = { stored, next };
+          updates.dsh = next;
+        }
+        continue;
+      }
       const fallback =
         configuredModel(engine.id, cliConfig) ||
         catalogs[engine.id]?.models[0]?.id ||
@@ -369,7 +527,8 @@ export function useEngineModels(
   // share one catalog, so refreshing any of them covers the rest, while each
   // remote (distro) workspace keeps its own and would otherwise stay stale.
   const refresh = useCallback(async () => {
-    await ipc.getCliConfig().then(setCliConfig).catch(() => {});
+    // 与目录同时发起，避免等待渠道配置期间旧目录抢先保存默认模型。
+    const config = ipc.getCliConfig().then(setCliConfig).catch(() => {});
     // Local context first — probed with the active workspace when that one is
     // local, so the spinner lands in the bucket the picker reads — then every
     // cached remote context, each of which owns its own catalog.
@@ -377,29 +536,20 @@ export function useEngineModels(
       context === "remote" ? "" : wsKey,
       ...Object.keys(contextByWs).filter((ws) => contextByWs[ws] === "remote"),
     ];
-    // Collect every probe before awaiting: the requests must all be in flight
-    // at once. (An await inside the building loops would serialize them.)
-    const probes: Promise<void>[] = [];
+    // DSH 在发起时就要拦住旧响应；其他引擎维持读完配置再并行探测的顺序。
+    const probes: Promise<void>[] = [config];
     for (const ws of targets) {
       // 停用 engines stay out of the refresh too — same reason as the probe
       // effect: the request spawns the CLI, and disabled engines are hidden
       // from everything the flyout shows.
       for (const engine of engines.filter((e) => e.enabled)) {
-        markPending(ws, engine.id, true);
-        probes.push(
-          ipc
-            .listEngineModels(engine.id, ws || undefined, true)
-            .then((list) => applyCatalog(engine.id, ws, list))
-            .catch(() => {
-              // A failed probe keeps the stale catalog rather than blanking the
-              // flyout.
-            })
-            .finally(() => markPending(ws, engine.id, false)),
-        );
+        probes.push(engine.id === "dsh"
+          ? probeCatalog(engine.id, ws, true, config)
+          : config.then(() => probeCatalog(engine.id, ws, true)));
       }
     }
     await Promise.all(probes);
-  }, [engines, wsKey, context, applyCatalog, markPending, contextByWs]);
+  }, [engines, wsKey, context, probeCatalog, contextByWs]);
 
   return {
     catalogs,

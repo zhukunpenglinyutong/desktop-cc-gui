@@ -178,10 +178,12 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
     }
 }
 
-/// Role tag for Claude Code's compaction summary row. The timeline draws it as
-/// one grey line ("Conversation compacted") instead of the user bubble it used
-/// to render as; the frontend mirrors this constant in `internal-rows.ts`, so
-/// the two strings must stay identical.
+/// Shared role tag for compaction summaries. The timeline draws it as one grey
+/// line ("Conversation compacted") instead of the user bubble it used to render
+/// as; the frontend mirrors this constant in `internal-rows.ts`, so the two
+/// strings must stay identical. Claude Code tags the row in the transcript
+/// itself (`isCompactSummary`); Codex writes the summary as an ordinary
+/// assistant turn and `codex_import::Compaction` folds it onto its `compacted`.
 const COMPACT_SUMMARY_ROLE: &str = "__compact_summary__";
 
 /// True for the compaction summary the CLI writes into the transcript after
@@ -289,6 +291,13 @@ fn walk_lines(
     accepted_internal_frames: &HashSet<String>,
     mut consume: impl FnMut(usize, LineRow),
 ) {
+    let mut emit = |line, value: &Value| {
+        for row in extract(value) {
+            if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
+                consume(line, row);
+            }
+        }
+    };
     for (line, text) in reader.lines().enumerate() {
         let Ok(text) = text else { continue };
         let trimmed = text.trim();
@@ -298,13 +307,12 @@ fn walk_lines(
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        for row in extract(&value) {
-            let Some(row) = normalize_extracted_row(row, accepted_internal_frames) else {
-                continue;
-            };
-            consume(line, row);
-        }
+        emit(line, &value);
     }
+    // A null value cannot be a typed transcript record. At EOF it flushes
+    // the Codex extractor's one pending assistant message, including when
+    // reading a still-open rollout. Fork anchors are never deferred.
+    emit(usize::MAX, &Value::Null);
 }
 
 /// 分叉切点用的**用户消息源行号**，按出现顺序排列；最后一个元素是 `usize::MAX`
@@ -387,15 +395,18 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     let mut messages = Vec::<Message>::new();
     let mut seq = 0i64;
     let mut last_user_ts: Option<i64> = None;
+    let mut usage_target: Option<(usize, usize)> = None; // (request scope, message index)
+    let mut compact_command = None;
     // tool call id -> index in `messages`. Results arrive in completion order,
     // so pairing them back up by the latest row still missing one mislabels
     // parallel calls; the id is what actually names the call.
     let mut call_rows: HashMap<String, usize> = HashMap::new();
     for row in rows {
-        // Usage-only marker (codex token_count or claude compact_boundary): fold
-        // onto the last assistant message instead of creating an empty row.
+        // A request with no output can still report usage. An older turn's
+        // reply must never receive that report, even after filtering a row.
         if row.role == "__usage__" {
-            if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "assistant") {
+            if let Some((_, index)) = usage_target.filter(|(scope, _)| *scope == row.request_scope) {
+                let last = &mut messages[index];
                 let mut new_usage = row.usage;
                 if let (Some(prev), Some(next)) = (last.usage.as_ref(), new_usage.as_mut()) {
                     if let (Some(mcw), Some(obj)) =
@@ -415,7 +426,8 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         // fallback used by Claude transcripts.
         if row.role == "__tool_result__" {
             if let Some(res) = row.result {
-                let index = match row.tool_call_id.as_deref() {
+                let id = crate::engine::tool_call_identity(row.tool_call_id.as_deref());
+                let index = match id.as_deref() {
                     Some(id) => call_rows
                         .get(id)
                         .copied()
@@ -435,8 +447,13 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         }
         // Same predicate as the fork cut's `user_row_lines`: a row dropped here
         // must be dropped there, or "the n-th user message" drifts by a turn.
-        // Hidden agent-status rows are intentionally textless and must survive.
-        if row.role != "__agent_status__" && !row.has_content() {
+        // Hidden rows are intentionally textless and must survive: the
+        // agent-status delivery, and a compaction whose body was empty (the
+        // marker is the information — issues #1618, #1628).
+        if row.role != "__agent_status__"
+            && row.role != COMPACT_SUMMARY_ROLE
+            && !row.has_content()
+        {
             continue;
         }
         let parsed_ts = row.ts.as_deref().and_then(super::parse_ts_ms_str);
@@ -454,13 +471,30 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             None
         });
         seq += 1;
-        let call_id = row.tool_call_id;
+        if matches!(row.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE) {
+            usage_target = Some((row.request_scope, messages.len()));
+        }
+        // Keep both records for forks and pagination. Only the immediately
+        // preceding, identified command can own this marker.
+        let compact_command_seq = compact_command
+            .filter(|(scope, _)| {
+                *scope == row.request_scope && row.confirmed_compact && row.role == COMPACT_SUMMARY_ROLE
+            })
+            .map(|(_, seq)| seq);
+        compact_command = (row.confirmed_compact && row.role == "user")
+            .then_some((row.request_scope, seq));
+        let call_id = crate::engine::tool_call_identity(row.tool_call_id.as_deref());
+        if let Some(id) = &call_id {
+            call_rows.insert(id.clone(), messages.len());
+        }
         messages.push(Message {
             seq,
+            compact_command_seq,
             role: row.role,
             text: row.text,
             ts: row.ts,
             path: row.path,
+            tool_call_id: call_id,
             args: row.args,
             result: row.result,
             todos: row.todos,
@@ -470,9 +504,6 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             duration_ms,
             images: row.images,
         });
-        if let Some(id) = call_id {
-            call_rows.insert(id, messages.len() - 1);
-        }
     }
     ParsedSession { messages }
 }
@@ -493,7 +524,7 @@ impl ScanAcc {
         if row.role == "__usage__" {
             return;
         }
-        if !row.has_content() {
+        if row.role != COMPACT_SUMMARY_ROLE && !row.has_content() {
             return;
         }
         if self.count == 0 {
@@ -748,6 +779,11 @@ fn text_of_parts(parts: &[Value], typed_only: bool, sep: &str) -> String {
 /// One extracted row from a native session line.
 struct LineRow {
     role: String,
+    /// The Codex adapter separates requests before normalization hides boundaries.
+    /// Other formats retain their existing transcript-wide usage association.
+    request_scope: usize,
+    /// The native turn identity agrees with this command or compaction marker.
+    confirmed_compact: bool,
     text: String,
     ts: Option<String>,
     path: Option<String>,
@@ -772,6 +808,8 @@ impl LineRow {
     fn new(role: &str, text: String, ts: Option<String>) -> Self {
         Self {
             role: role.to_string(),
+            request_scope: 0,
+            confirmed_compact: false,
             text,
             ts,
             path: None,
@@ -910,6 +948,12 @@ fn normalize_extracted_row(
     mut row: LineRow,
     accepted_internal_frames: &HashSet<String>,
 ) -> Option<LineRow> {
+    if row.role == COMPACT_SUMMARY_ROLE {
+        // An exact copy of an accepted frame stays hidden even in a hook
+        // summary. An empty marker still records where compaction happened.
+        row.text = strip_recorded_internal_frames(row.text, accepted_internal_frames);
+        return Some(row);
+    }
     if row.role == "assistant" {
         // Nothing recorded, or no marker in the row: the row stands exactly as
         // the engine wrote it. Only a row that lost a hidden frame can end up
@@ -1391,6 +1435,21 @@ fn extract_pi_family_line(engine: &str, value: &Value, images: ImageMode) -> Lin
     {
         return pi_async_result_rows(value);
     }
+    // pi records a compaction as its own entry type (`type:"compaction"` with a
+    // structured `summary`), not as a message, so the message gate below used
+    // to drop it and the transcript lost the point where context was compacted
+    // (issue #1618). Retag it exactly like Claude's reloaded summary (#1603) so
+    // the timeline draws the same grey line; the body rides along unrendered.
+    // A `fromHook` compaction can carry an empty body — the marker still stands,
+    // because the compaction itself happened.
+    if value.get("type").and_then(Value::as_str) == Some("compaction") {
+        let summary = value.get("summary").and_then(Value::as_str).unwrap_or("");
+        return vec![LineRow::new(
+            COMPACT_SUMMARY_ROLE,
+            summary.to_string(),
+            ts_string(value, &["timestamp"]),
+        )];
+    }
     if value.get("type").and_then(Value::as_str) != Some("message") {
         return Vec::new();
     }
@@ -1473,13 +1532,19 @@ fn extract_pi_family_line(engine: &str, value: &Value, images: ImageMode) -> Lin
                 Some(Value::Array(parts)) => text_of_parts(parts, false, "\n"),
                 other => content_text(other),
             };
-            let details = message.get("details").cloned();
-            let result = match details {
-                Some(details) if !details.is_null() => Some(serde_json::json!({
-                    "text": text,
-                    "details": details,
-                })),
-                _ => Some(Value::String(text)),
+            let details = message.get("details").filter(|v| !v.is_null());
+            let failed = message.get("isError").and_then(Value::as_bool) == Some(true);
+            let result = if failed || details.is_some() {
+                let mut result = serde_json::json!({"text": text});
+                if let Some(details) = details {
+                    result["details"] = details.clone();
+                }
+                if failed {
+                    result["isError"] = Value::Bool(true);
+                }
+                Some(result)
+            } else {
+                Some(Value::String(text))
             };
             vec![LineRow {
                 tool_call_id: message
@@ -2455,6 +2520,38 @@ mod tests {
     }
 
     #[test]
+    fn summaries_keep_the_marker_but_not_recorded_frames_or_previous_reply_usage() {
+        let frame = "<CCGUI_INTERNAL_n-1>{\"ok\":true}</CCGUI_INTERNAL_n-1>";
+        let accepted = HashSet::from([internal_frame_hash(frame)]);
+        let summary = |body: &str| {
+            normalize_extracted_row(
+                LineRow::new(COMPACT_SUMMARY_ROLE, body.into(), None),
+                &accepted,
+            )
+            .expect("the marker survives even when the entire body was internal")
+        };
+        let other = frame.replace("n-1", "n-2");
+        assert_eq!(summary(&format!("前{frame}文🙂 {other}")).text, format!("前文🙂 {other}"));
+        assert_eq!(summary(frame).text, "");
+        let mut acc = ScanAcc::default();
+        acc.accept(summary(frame));
+        assert_eq!(acc.finish().message_count, 1);
+
+        let usage = |n| LineRow {
+            usage: Some(serde_json::json!({"total_tokens": n})),
+            ..LineRow::new("__usage__", String::new(), None)
+        };
+        let parsed = fold_rows(vec![
+            LineRow::new("assistant", "真实回复".into(), None),
+            usage(124),
+            summary(frame),
+            usage(12),
+        ]);
+        assert_eq!(parsed.messages[0].usage.as_ref().unwrap()["total_tokens"], 124);
+        assert_eq!(parsed.messages[1].usage.as_ref().unwrap()["total_tokens"], 12);
+    }
+
+    #[test]
     fn normalization_hides_only_recorded_internal_frames_from_assistant_history() {
         let accepted = "<CCGUI_INTERNAL_n-1>{\"ok\":true}</CCGUI_INTERNAL_n-1>";
         let unrecorded = "<CCGUI_INTERNAL_n-2>{\"ok\":true}</CCGUI_INTERNAL_n-2>";
@@ -2543,6 +2640,128 @@ mod tests {
         );
         assert_eq!(rows[3].text, "answer two");
         assert_eq!(rows[3].path, None);
+    }
+
+    /// Issue #1618: pi records a compaction as its own entry type
+    /// (`type:"compaction"` with `summary`), not as a message. The timeline
+    /// draws that point as the same grey curtain Claude's reloaded summary
+    /// gets (#1603), so it must survive as a `__compact_summary__` row.
+    #[test]
+    fn pi_compaction_line_becomes_the_compact_summary_row() {
+        // Shape copied from a real pi compaction (pi 1.8.0, session
+        // 01a262dc-8837-77b0-87d1-a8737ce2d44e).
+        let line = serde_json::json!({
+            "type": "compaction",
+            "id": "c1",
+            "parentId": "a1",
+            "timestamp": "2026-12-11T02:09:31.484Z",
+            "summary": "## Goal\nThe user asked for one character.",
+            "firstKeptEntryId": "c839d9f0",
+            "tokensBefore": 6310,
+            "details": {"readFiles": [], "modifiedFiles": []},
+            "usage": {"input": 536, "output": 459, "totalTokens": 995},
+            "fromHook": false
+        });
+        let rows = extract_pi_family_line("pi", &line, ImageMode::Collect);
+        // Sidebar identity: the row counts, but title and preview keep coming
+        // from user/assistant rows only, so the summary's file paths never leak
+        // into a session title.
+        let mut acc = ScanAcc::default();
+        for row in extract_pi_family_line("pi", &line, ImageMode::Collect) {
+            acc.accept(row);
+        }
+        let scan = acc.finish();
+        assert_eq!(scan.message_count, 1);
+        assert_eq!(scan.title, "");
+        assert_eq!(scan.preview, "");
+        let parsed = fold_rows(rows);
+        assert_eq!(parsed.messages.len(), 1, "the compaction must keep its place");
+        assert_eq!(parsed.messages[0].role, COMPACT_SUMMARY_ROLE);
+        // The body is the CLI's own summary, kept for search but never rendered:
+        // the row shows the grey i18n line instead.
+        assert!(
+            parsed.messages[0].text.contains("## Goal"),
+            "the summary body rides along: {}",
+            parsed.messages[0].text
+        );
+        assert_eq!(
+            parsed.messages[0].ts.as_deref(),
+            Some("2026-12-11T02:09:31.484Z")
+        );
+    }
+
+    #[test]
+    fn adjacent_commands_in_other_transcripts_do_not_imply_a_pair() {
+        for engine in ["claude", "pi", "omp"] {
+            let (user, marker) = if engine == "claude" {
+                (claude_user("/compact", false), claude_compact_summary("摘要"))
+            } else {
+                (
+                    serde_json::json!({"type":"message","message":{"role":"user","content":"/compact"}}),
+                    serde_json::json!({"type":"compaction","summary":"摘要"}),
+                )
+            };
+            let input = format!("{user}\n{marker}");
+            let parsed = collect_session(
+                input.as_bytes(),
+                &extractor_for(engine, ImageMode::Collect),
+                &HashSet::new(),
+            );
+            assert_eq!(parsed.messages.len(), 2, "{engine}");
+            assert_eq!(parsed.messages[0].role, "user");
+            assert_eq!(parsed.messages[1].role, COMPACT_SUMMARY_ROLE);
+            assert_eq!(parsed.messages[1].compact_command_seq, None);
+        }
+    }
+
+    /// A compaction entry with no summary body (`fromHook` compactions can be
+    /// empty) is still a finished compaction: the grey marker must not vanish
+    /// with the text. Both the extractor and `fold_rows` dropped empty rows.
+    #[test]
+    fn pi_empty_summary_compaction_keeps_the_marker() {
+        let line = serde_json::json!({
+            "type": "compaction",
+            "id": "c2",
+            "parentId": "a1",
+            "timestamp": "2026-12-11T02:20:00.000Z",
+            "summary": "",
+            "firstKeptEntryId": "c839d9f0",
+            "tokensBefore": 6310,
+            "fromHook": true
+        });
+        let parsed = fold_rows(extract_pi_family_line("pi", &line, ImageMode::Collect));
+        assert_eq!(parsed.messages.len(), 1, "the marker survives an empty body");
+        assert_eq!(parsed.messages[0].role, COMPACT_SUMMARY_ROLE);
+        assert!(parsed.messages[0].text.is_empty());
+        assert_eq!(
+            parsed.messages[0].ts.as_deref(),
+            Some("2026-12-11T02:20:00.000Z")
+        );
+    }
+
+    /// The same file's ordinary rows keep the roles they had.
+    #[test]
+    fn pi_messages_next_to_a_compaction_keep_their_roles() {
+        let user = serde_json::json!({
+            "type": "message",
+            "timestamp": "2026-12-11T02:09:09.900Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+        });
+        let assistant = serde_json::json!({
+            "type": "message",
+            "timestamp": "2026-12-11T02:09:10.900Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "hello"}]}
+        });
+        let parsed = fold_rows(
+            [user, assistant]
+                .iter()
+                .flat_map(|line| extract_pi_family_line("pi", line, ImageMode::Collect))
+                .collect(),
+        );
+        let roles: Vec<&str> = parsed.messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant"]);
+        let texts: Vec<&str> = parsed.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["hi", "hello"]);
     }
 
     #[test]
@@ -2876,6 +3095,37 @@ mod tests {
         let unrelated = serde_json::json!({"type": "custom_message", "customType": "notice",
             "details": {"jobs": [{"id": "Worker", "status": "completed"}]}});
         assert!(extract_pi_family_line("omp", &unrelated, ImageMode::Collect).is_empty());
+    }
+
+    #[test]
+    fn pi_family_history_serializes_pending_call_identity_and_failed_edit_details() {
+        for engine in ["pi", "omp"] {
+            let call = serde_json::json!({
+                "type":"message", "message":{"role":"assistant","content":[
+                    {"type":"toolCall","id":" call-1 ","name":"edit","arguments":{"path":"a.md"}},
+                    {"type":"toolCall","id":"call-2","name":"edit","arguments":{"path":"b.md"}},
+                    {"type":"toolCall","id":"call-3","name":"edit","arguments":{"path":"c.md"}}
+                ]}
+            });
+            let failure = |id: &str, details: Value| serde_json::json!({
+                "type":"message","message":{"role":"toolResult","toolCallId":id,
+                "content":[{"type":"text","text":"Validation failed"}],"isError":true,"details":details}
+            });
+            let details = serde_json::json!({"diff":"-1 old\n+1 new"});
+            let input = format!("{call}\n{}\n{}", failure("call-2", details.clone()), failure("call-1", Value::Null));
+            let parsed = collect_session(
+                std::io::Cursor::new(input),
+                &extractor_for(engine, ImageMode::Collect),
+                &HashSet::new(),
+            );
+            let rows = serde_json::to_value(&parsed.messages).unwrap();
+            assert_eq!(rows[0]["toolCallId"], "call-1");
+            assert_eq!(rows[0]["result"], serde_json::json!({"text":"Validation failed","isError":true}));
+            assert_eq!(rows[1]["result"]["isError"], true);
+            assert_eq!(rows[1]["result"]["details"], details);
+            assert_eq!(rows[2]["toolCallId"], "call-3");
+            assert!(rows[2].get("result").is_none());
+        }
     }
 
     /// Results pair with their call by id, not by arrival order: parallel tool

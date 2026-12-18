@@ -75,15 +75,6 @@ function normalizeSlashes(path: string): string {
   return path.replace(/\\/g, "/");
 }
 
-/** Strip the workspace prefix; tool-call paths may be absolute while git
- * status paths are workspace-relative. */
-function toWorkspaceRel(path: string, workspacePath: string): string {
-  const norm = normalizeSlashes(path);
-  const ws = normalizeSlashes(workspacePath).replace(/\/+$/, "");
-  if (ws && norm.startsWith(ws + "/")) return norm.slice(ws.length + 1);
-  return norm;
-}
-
 /** Line stats for the session-edited files. The session's own edit payloads
  * are authoritative: git status misses gitignored targets (`.omp/**`),
  * non-repo workspaces and files already committed mid-session, which is why
@@ -96,7 +87,6 @@ function collectFileStats(
   files: string[],
   sessionStats: Map<string, FileStat>,
   status: GitStatus | undefined,
-  workspacePath: string,
 ): { perFile: Map<string, FileStat>; total: FileStat | null } {
   const perFile = new Map<string, FileStat>();
   const byRel = new Map<string, FileStat>();
@@ -113,7 +103,7 @@ function collectFileStats(
   const total: FileStat = { additions: 0, deletions: 0 };
   let matched = false;
   for (const file of files) {
-    const stat = sessionStats.get(file) ?? byRel.get(toWorkspaceRel(file, workspacePath));
+    const stat = sessionStats.get(file) ?? byRel.get(normalizeSlashes(file));
     if (!stat) continue;
     matched = true;
     perFile.set(file, stat);
@@ -827,9 +817,9 @@ export const RunStatusStrip = memo(function RunStatusStrip({
     () => deriveAgentTaskSteps(allHistory, streaming, engine),
     [allHistory, streaming, engine],
   );
-  const files = useMemo(() => deriveEditedFiles(messages), [messages]);
+  const files = useMemo(() => deriveEditedFiles(messages, workspacePath), [messages, workspacePath]);
   const todos = useMemo(() => deriveTodoList(allHistory), [allHistory]);
-  const buildEditLineStats = useMemo(createEditLineStatsBuilder, [sessionKey]);
+  const buildEditLineStats = useMemo(() => createEditLineStatsBuilder(workspacePath), [sessionKey, workspacePath]);
   const sessionStats = useMemo(() => buildEditLineStats(messages), [buildEditLineStats, messages]);
 
   // git line stats are the fallback for files the session recorded without an
@@ -848,8 +838,8 @@ export const RunStatusStrip = memo(function RunStatusStrip({
     void refreshGit(workspacePath, justSettled).catch(() => undefined);
   }, [sessionKey, workspacePath, streaming, files.length, refreshGit]);
   const { perFile, total } = useMemo(
-    () => collectFileStats(files, sessionStats, gitStatus, workspacePath),
-    [files, sessionStats, gitStatus, workspacePath],
+    () => collectFileStats(files, sessionStats, gitStatus),
+    [files, sessionStats, gitStatus],
   );
 
   const [chromeOpen, setChromeOpen] = useState(readChromeOpen);

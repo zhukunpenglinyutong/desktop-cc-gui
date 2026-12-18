@@ -192,7 +192,10 @@ pub(super) fn redact_secrets(text: &str) -> String {
 /// Mutable per-run streaming state shared by the reader loop's dispatch.
 pub(crate) struct TurnState {
     seq: u64,
+    slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
     pub(crate) native_session_id: Option<String>,
+    #[cfg(any(windows, test))]
+    new_agy_workspace: Option<String>,
     pub(crate) saw_done: bool,
     pub(crate) saw_error: bool,
     attempt_error: Option<String>,
@@ -224,7 +227,10 @@ impl TurnState {
     pub(crate) fn new(preassigned: Option<String>) -> Self {
         Self {
             seq: 0,
+            slash_catalog: None,
             native_session_id: preassigned,
+            #[cfg(any(windows, test))]
+            new_agy_workspace: None,
             saw_done: false,
             saw_error: false,
             attempt_error: None,
@@ -389,6 +395,14 @@ impl TurnCore {
         }
         state.native_session_id = Some(id.to_string());
         self.registry.rekey(&self.run_id, id.to_string());
+        #[cfg(any(windows, test))]
+        if !state.saw_error && !state.saw_done {
+            if let (Some(db), Some(workspace)) = (&self.db, state.new_agy_workspace.take()) {
+                if let Err(error) = db.remember_agy_workspace(id, &workspace) {
+                    eprintln!("[agy] failed to remember launch workspace: {error}");
+                }
+            }
+        }
         if announce {
             state.push(
                 self,
@@ -1036,9 +1050,13 @@ impl TurnCore {
                 );
             }
             EngineEvent::SlashCommands(commands) => {
-                // Not a chat event: the `/` picker's catalog merges this
-                // workspace-scoped snapshot on its next fetch.
-                crate::slash_commands::record_advertised(&self.run_id, commands);
+                // CodeBuddy shares the parser, but the picker only exposes
+                // Claude's built-ins and plugins. Never mix the two catalogs.
+                if self.engine_id == "claude" {
+                    if let Some(catalog) = &state.slash_catalog {
+                        catalog.record(commands);
+                    }
+                }
             }
             EngineEvent::BackgroundTasks { pending } => {
                 state.pending_background_tasks = pending;
@@ -1365,7 +1383,16 @@ fn begin_process_turn(ctx: &RunContext) -> TurnState {
 /// registry cleanup, temp-file cleanup, and the terminal done/error event.
 #[cfg(test)]
 pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
-    run_process_reader(stdout, ctx, None, None).await;
+    run_process_reader(
+        stdout,
+        ctx,
+        None,
+        None,
+        None,
+        #[cfg(windows)]
+        None,
+    )
+    .await;
 }
 
 pub(crate) async fn run_process_reader(
@@ -1373,6 +1400,8 @@ pub(crate) async fn run_process_reader(
     mut ctx: RunContext,
     signature: Option<([u8; 32], String)>,
     stderr_reset: Option<StderrReset>,
+    slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
+    #[cfg(windows)] new_agy_workspace: Option<String>,
 ) {
     let (signature, workspace) = signature.unzip();
     // codex reports usage into its own session log instead of the stdout
@@ -1418,6 +1447,11 @@ pub(crate) async fn run_process_reader(
     let mut child_exited = false;
     let mut idle_exit = None;
     let mut state = begin_process_turn(&ctx);
+    state.slash_catalog = slash_catalog;
+    #[cfg(windows)]
+    {
+        state.new_agy_workspace = new_agy_workspace;
+    }
     let mut decisions = if ctx.core.engine_id == "claude" && ctx.core.sink.is_chat() {
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
         if let Ok(mut senders) = ctx.core.registry.5.lock() {
@@ -1871,6 +1905,114 @@ mod staging_tests {
     struct Noop;
     impl event_sink::Emit for Noop {
         fn emit_json(&self, _: &str, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn slash_commands_only_accept_claude_init_and_ignore_late_reports() {
+        let home = std::env::temp_dir().join(format!("slash-run-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        let path = home.to_str().unwrap();
+        db.0.lock()
+            .execute("INSERT INTO workspaces(id,path,name) VALUES('w',?1,'test')", [path])
+            .unwrap();
+        let catalog = crate::slash_commands::snapshot::open(&db, path, &home).unwrap();
+        let init = |engine: &str, names: Value, ended: bool| {
+            let core = TurnCore {
+                sink: event_sink::EventSink::new(Arc::new(Noop)),
+                registry: Arc::new(ProcessRegistry::default()),
+                engine_id: engine.into(),
+                run_id: uuid::Uuid::new_v4().to_string(),
+                db: None,
+                followup: None,
+            };
+            let mut state = TurnState::new(None);
+            state.slash_catalog = Some(Arc::clone(&catalog));
+            state.saw_done = ended;
+            let line = serde_json::json!({
+                "type": "system", "subtype": "init", "slash_commands": names,
+            });
+            let mut events = Vec::new();
+            crate::engine::engine_by_id(engine).unwrap().parse_line(&line.to_string(), &mut events);
+            for event in events {
+                core.dispatch_event(&mut state, event);
+            }
+        };
+        init("claude", serde_json::json!(["loop"]), false);
+        init("codebuddy", serde_json::json!(["approve"]), false);
+        init("claude", serde_json::json!(["late"]), true);
+        assert_eq!(catalog.names(), ["loop"]);
+        init("claude", serde_json::json!([]), false);
+        assert!(catalog.names().is_empty());
+        crate::slash_commands::snapshot::forget(&db, "w");
+        drop(db);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agy_session_id_records_launch_workspace_before_first_scan() {
+        let dir = std::env::temp_dir().join(format!("ccgui-agy-launch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::open_at(&dir.join("app.db")).unwrap());
+        let project = r"D:\Projects\demo";
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id,path,name) VALUES('demo',?1,'demo')",
+                [project],
+            )
+            .unwrap();
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(Arc::new(Noop)),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "agy".into(),
+            run_id: "agy-launch-workspace".into(),
+            db: Some(Arc::clone(&db)),
+            followup: None,
+        };
+        // A resumed tab may have inherited the wrong workspace from an old index.
+        // Even a failed --conversation request can emit the native id.
+        crate::mcp::register_run(&core.run_id, project);
+        let mut resumed = TurnState::new(None);
+        let mut events = Vec::new();
+        crate::engine::agy::AgyEngine.parse_line(
+            r#"{"event":"result","result":{"conversation_id":"old","status":"FAILED"}}"#,
+            &mut events,
+        );
+        for event in events {
+            core.dispatch_event(&mut resumed, event);
+        }
+        assert!(resumed.saw_error);
+        assert_eq!(resumed.native_session_id.as_deref(), Some("old"));
+        core.dispatch_event(&mut resumed, EngineEvent::SessionId("late".into()));
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "resuming must not establish a creation workspace");
+        let mut created = TurnState::new(None);
+        created.new_agy_workspace = Some(project.into());
+        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        let owner: String = db
+            .read()
+            .query_row(
+                "SELECT workspace_path FROM session_workspaces WHERE engine='agy' AND session_id='session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, project);
+        db.0.lock()
+            .execute("DELETE FROM workspaces WHERE id='demo'", [])
+            .unwrap();
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(core);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

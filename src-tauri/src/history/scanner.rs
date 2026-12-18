@@ -28,6 +28,11 @@ pub(super) static SCAN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(()
 /// v14：Codex 导入轮次中的工具和通知不再参与标题、预览和正文搜索。
 pub(super) const TITLE_VERSION: &str = "14";
 
+/// Compaction rows affect the sidebar count, timestamp and last real reply
+/// even when the title and source file have not changed. Migrate only engines
+/// with changed extraction, independently of the older title migrations.
+const COMPACTION_VERSION: &str = "1";
+
 // ==================== Scan ====================
 
 #[derive(Serialize)]
@@ -83,7 +88,7 @@ pub(super) fn scan_with_guard(
 // ---------- phase helpers (each stage is lock-free except where noted) ----------
 
 /// Enumerate every candidate session file (filename/index engines use no content).
-fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
+fn gather_candidates(workspaces: &[String], _db: &crate::db::Db) -> Result<Vec<Candidate>, String> {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     // CodeBuddy project dirs are CLI-private, so attribution needs each
@@ -93,7 +98,7 @@ fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
     #[cfg(windows)]
     {
         let roots: Vec<_> = workspaces.iter().map(PathBuf::from).collect();
-        let mut files = discover_agy(&roots);
+        let mut files = discover_agy(&roots, _db)?;
         files.sort_unstable_by(|a, b| a.session_id.cmp(&b.session_id));
         for file in files {
             if seen_paths.insert(file.file_path.clone()) {
@@ -158,7 +163,7 @@ fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
             }
         }
     }
-    candidates
+    Ok(candidates)
 }
 
 /// Stat every candidate and fold (path, size, mtime) into one signature. The
@@ -211,6 +216,7 @@ fn stat_all(
 struct Tier1 {
     signature: String,
     title_version: Option<String>,
+    refresh_compactions: bool,
     codex_imports: HashSet<String>,
 }
 
@@ -249,16 +255,18 @@ fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option<Tier1>, St
     let row_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
         .unwrap_or(0);
-    let title_version: Option<String> = conn
+    let (title_version, refresh_compactions): (Option<String>, bool) = conn
         .query_row(
-            "SELECT value FROM meta WHERE key='title_version'",
-            [],
-            |r| r.get(0),
+            "SELECT (SELECT value FROM meta WHERE key='title_version'),
+                    NOT EXISTS (SELECT 1 FROM meta WHERE key='compaction_version' AND value=?1)",
+            [COMPACTION_VERSION],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .ok();
+        .map_err(|e| e.to_string())?;
     if previous.as_deref() == Some(signature.as_str())
         && row_count > 0
         && title_version.as_deref() == Some(TITLE_VERSION)
+        && !refresh_compactions
     {
         return Ok(None);
     }
@@ -270,6 +278,7 @@ fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option<Tier1>, St
     Ok(Some(Tier1 {
         signature,
         title_version,
+        refresh_compactions,
         codex_imports,
     }))
 }
@@ -331,7 +340,10 @@ fn prefetch_stat_keys(
                     }
                     (previous, current) => previous != Some(current),
                 };
-                if needs_refresh {
+                let stale_compaction = tier1.refresh_compactions
+                    && (matches!(indexed.engine.as_str(), "pi" | "omp" | "codex")
+                        || (indexed.engine == "claude" && !indexed.accepted_signature.is_empty()));
+                if needs_refresh || stale_compaction {
                     stale.insert(path.clone());
                 }
                 stats.insert(path, indexed);
@@ -368,6 +380,7 @@ fn prepare_candidate(
     stat_keys: &std::collections::HashMap<String, IndexedFile>,
     stale_paths: &HashSet<String>,
     workspaces: &[String],
+    pi_aliases: &std::collections::BTreeMap<String, String>,
     accepted: &crate::db::AcceptedFrameIndex,
 ) -> Result<Option<PreparedUpsert>, String> {
     let (size, mtime_ms) = sig;
@@ -381,6 +394,7 @@ fn prepare_candidate(
             .and_then(|sessions| sessions.get(indexed.session_id.as_str()))
             .map_or("", |set| set.signature.as_str());
         if (indexed.size, indexed.mtime_ms) == sig
+            && !(cand.engine == "pi" && pi_aliases.contains_key(&indexed.workspace_path))
             && indexed.accepted_signature == current
             && cand
                 .known_workspace
@@ -398,6 +412,11 @@ fn prepare_candidate(
         _ => {
             let Some((id, cwd)) = identify_head(cand.engine, &cand.path) else {
                 return Ok(None);
+            };
+            let cwd = if cand.engine == "pi" {
+                pi_aliases.get(&cwd).cloned().unwrap_or(cwd)
+            } else {
+                cwd
             };
             // Attribute only files belonging to a registered workspace.
             if !workspaces
@@ -877,6 +896,14 @@ fn upsert_rows(
             [TITLE_VERSION],
         )
         .map_err(|e| e.to_string())?;
+        if tier1.refresh_compactions {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES('compaction_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [COMPACTION_VERSION],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -890,8 +917,17 @@ fn scan_inner(
     _guard: &parking_lot::MutexGuard<'_, ()>,
 ) -> Result<ScanReport, String> {
     let workspaces = db.workspace_paths()?;
-    let candidates = gather_candidates(&workspaces);
-    let (accepted, accepted_signature) = db.accepted_internal_frame_index()?;
+    let candidates = gather_candidates(&workspaces, db)?;
+    let (accepted, mut accepted_signature) = db.accepted_internal_frame_index()?;
+    let mut pi_aliases = std::collections::BTreeMap::new();
+    if candidates.iter().any(|c| c.engine == "pi") {
+        pi_aliases = crate::workspace_extensions::pi_aliases(db)?;
+        pi_aliases.retain(|root, _| !workspaces.contains(root));
+        if !pi_aliases.is_empty() {
+            // A newly trusted link can make an unchanged transcript visible.
+            accepted_signature.push_str(&serde_json::to_string(&pi_aliases).map_err(|e| e.to_string())?);
+        }
+    }
     let (stats, signature) = stat_all(&workspaces, &candidates, &accepted_signature);
     let Some(tier1) = tier1_gate(db, signature)? else {
         // An unchanged signature only says no candidate moved. A row whose
@@ -942,7 +978,7 @@ fn scan_inner(
             }
             continue;
         };
-        match prepare_candidate(cand, *sig, &stat_keys, &stale_paths, &workspaces, &accepted) {
+        match prepare_candidate(cand, *sig, &stat_keys, &stale_paths, &workspaces, &pi_aliases, &accepted) {
             Ok(Some(row)) => {
                 if let Some(error) = &row.summary.native_title_error {
                     native_titles_complete = false;
@@ -1044,7 +1080,8 @@ pub(super) mod tests {
     /// `DSH_HOME` / `CODEX_HOME` 这类变量时，扫描会落到 scratch 之外的目录，看不到
     /// 测试布置的会话文件，于是同一套测试随环境变红、且只红在设过变量的机器上。
     /// 所以这些变量在 `set` 时一并摘掉、`drop` 时按原样恢复。
-    const ENGINE_HOME_KEYS: [&str; 6] = [
+    const ENGINE_HOME_KEYS: [&str; 7] = [
+        "ANTIGRAVITY_HOME",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "KIMI_HOME",
@@ -1107,6 +1144,99 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_agy_keeps_previous_project_when_latest_conversation_changes() {
+        let home = scratch_dir("agy-cache-advance");
+        let _guard = HomeGuard::set(&home);
+        let agy = crate::engine::agy::agy_home();
+        let cache = agy.join("cache/last_conversations.json");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(agy.join("conversations")).unwrap();
+        let index = rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT);",
+            )
+            .unwrap();
+        let db_path = home.join("app.db");
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        let project = r"D:\Projects\demo";
+        let extra = r"E:\Docs";
+        register_workspace(&db, "project", Path::new(project));
+        register_workspace(&db, "docs", Path::new(extra));
+        let add = |id: &str| {
+            index
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2)",
+                    [
+                        id,
+                        r#"["file:///E:/Docs/manual","file:///D:/Projects/demo"]"#,
+                    ],
+                )
+                .unwrap();
+            let file = agy.join("conversations").join(format!("{id}.db"));
+            rusqlite::Connection::open(file)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);
+                 INSERT INTO steps VALUES (0, 14, X'0A0A120870726F6A65637421');",
+                )
+                .unwrap();
+            std::fs::write(&cache, serde_json::json!({(project):id}).to_string()).unwrap();
+        };
+        let owners = |db: &crate::db::Db| {
+            let conn = db.read();
+            let mut stmt = conn.prepare(
+                "SELECT workspace_path FROM sessions WHERE engine='agy' AND message_count=1 ORDER BY session_id",
+            ).unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        add("a");
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project]);
+        drop(db);
+        add("b");
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+
+        // Reproduce an older install with a real, but incorrect, cached owner.
+        std::fs::write(
+            &cache,
+            serde_json::json!({(extra):"a", (project):"b"}).to_string(),
+        )
+        .unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [extra, project]);
+        std::fs::write(&cache, serde_json::json!({(project):"b"}).to_string()).unwrap();
+        db.add_granted_root(r"E:\Docs\manual").unwrap();
+        db.add_granted_root(r"D:\").unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+        assert_eq!(scan_with(&db, || {}).unwrap().reparsed, 0);
+
+        // The first GUI launch wins over conflicting summaries and later cache entries.
+        db.remember_agy_workspace("a", project).unwrap();
+        db.remember_agy_workspace("a", extra).unwrap();
+        drop(db);
+        std::fs::write(&cache, serde_json::json!({(extra):"a"}).to_string()).unwrap();
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+        super::super::reader::delete_session_blocking(&db, "agy", "a").unwrap();
+        assert_eq!(owners(&db), [project]);
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(index);
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1489,7 +1619,7 @@ pub(super) mod tests {
         std::fs::write(&retry_path, "not a session\n").map_err(|e| e.to_string())?;
         let workspace_paths = vec![workspace.to_string_lossy().to_string()];
         let (_, malformed_signature) =
-            stat_all(&workspace_paths, &gather_candidates(&workspace_paths), "");
+            stat_all(&workspace_paths, &gather_candidates(&workspace_paths, &db)?, "");
         assert_ne!(malformed_signature, original_signature);
 
         let partial = scan_with(&db, || {})?;
@@ -1529,7 +1659,7 @@ pub(super) mod tests {
                 )
                 .map_err(|e| e.to_string())?;
             let (_, repaired_signature) =
-                stat_all(&workspace_paths, &gather_candidates(&workspace_paths), "");
+                stat_all(&workspace_paths, &gather_candidates(&workspace_paths, &db)?, "");
             assert_eq!(version, TITLE_VERSION);
             assert_eq!(signature, repaired_signature);
             assert_eq!(retry_title, "repaired title");
@@ -2416,6 +2546,69 @@ pub(super) mod tests {
             + "\n";
         std::fs::write(&path, text).map_err(|e| e.to_string())?;
         Ok(path)
+    }
+
+    #[test]
+    fn compaction_upgrade_refreshes_sidebar_and_search_only_for_affected_engines() -> Result<(), String> {
+        let home = scratch_dir("compaction-upgrade");
+        let codex = home.join(".codex");
+        let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+        for engine in ["pi", "omp"] {
+            let root = home.join(format!(".{engine}/agent/sessions/ws"));
+            std::fs::create_dir_all(&root).unwrap();
+            let header = serde_json::json!({"type":"session","id":engine,"cwd":workspace});
+            let compact = serde_json::json!({
+                "type":"compaction", "summary":"onlysummary", "timestamp":"2026-12-10T00:00:00Z"
+            });
+            std::fs::write(root.join("old.jsonl"), format!("{header}\n{compact}\n")).unwrap();
+        }
+        let path = write_codex_rollout(&codex, &workspace, "codex")?;
+        let header = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, header + r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"ask"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"real answer"}]}}
+{"type":"event_msg","payload":{"type":"task_started","turn_id":"B"}}
+{"type":"response_item","payload":{"type":"message","id":"msg2","role":"assistant","content":[{"type":"output_text","text":"historysummary"}],"internal_chat_message_metadata_passthrough":{"turn_id":"B"}}}
+{"type":"token_usage_record","payload":{"turn_id":"B","response_id":"r2"}}
+{"type":"compacted","payload":{"message":"preamble\nhistorysummary","replacement_history":[],"compaction_response_id":"r2","latest_token_usage_record":{"turn_id":"B","response_id":"r2"}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"B","item":{"type":"ContextCompaction","id":"c1"}}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"B","last_agent_message":null}}
+"#).unwrap();
+        let dir = home.join(".claude/projects")
+            .join(crate::history::claude_encode_project_path(&workspace.to_string_lossy()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("claude.jsonl"), r#"{"type":"user","message":{"content":"unchanged"}}"#).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 4);
+        assert_eq!(crate::history::search::index_pending(&db)?, 4);
+        // The files and stat signature stay put. Pi/OMP originally had no
+        // visible rows and Codex used the compaction body as a reply.
+        db.0.lock().execute_batch(
+            "DELETE FROM meta WHERE key='compaction_version';
+             UPDATE sessions SET message_count=0, updated_at=0 WHERE engine IN ('pi','omp');
+             DELETE FROM session_messages WHERE engine IN ('pi','omp');
+             UPDATE sessions SET preview='historysummary', custom_title='keep' WHERE engine='codex';
+             UPDATE session_messages SET role='assistant' WHERE engine='codex' AND seq=3;
+             UPDATE fts_state SET version=CASE WHEN engine='codex' THEN '2' ELSE '1' END;"
+        ).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 3);
+        assert_eq!(crate::history::search::index_pending(&db)?, 3);
+        for engine in ["pi", "omp"] {
+            let meta = super::super::reader::session_meta_by_id(&db, engine, engine)?.unwrap();
+            assert_eq!(meta.message_count, 1);
+            assert_eq!(meta.updated_at, super::super::parse_ts_ms_str("2026-12-10T00:00:00Z"));
+        }
+        let meta = super::super::reader::session_meta_by_id(&db, "codex", "codex")?.unwrap();
+        assert_eq!(meta.preview, "real answer");
+        assert_eq!(meta.custom_title.as_deref(), Some("keep"));
+        for (term, n) in [("onlysummary", 2), ("historysummary", 1)] {
+            let page = crate::history::search::search(&db, term, None, None)?;
+            assert_eq!(page.hits.len(), n);
+            assert!(page.hits.iter().all(|hit| hit.role == "__compact_summary__"));
+        }
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        assert_eq!(crate::history::search::index_pending(&db)?, 0);
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+        Ok(())
     }
 
     #[test]

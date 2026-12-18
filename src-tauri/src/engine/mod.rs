@@ -18,7 +18,7 @@ pub mod codebuddy;
 mod codex_app;
 mod codex_provider_env;
 mod codex_read_only;
-mod codex_usage;
+pub(crate) mod codex_usage;
 pub mod dsh;
 mod dsh_images;
 mod dsh_session;
@@ -56,7 +56,7 @@ pub(crate) use resolve::command_for_binary;
 // Event types and tool-call/todo payload helpers (events.rs).
 pub(crate) use events::{
     assistant_message, parse_todo_args, parse_todo_result, parse_tool_args_value, push_session_id, safe_prompt_arg,
-    tool_call_message, tool_call_message_with_id, tool_call_patch_with_id,
+    tool_call_identity, tool_call_message, tool_call_message_with_id, tool_call_patch_with_id,
     tool_path_arg, tool_result_patch, tool_result_patch_with_id, tool_settled,
 };
 pub use events::{EngineEvent, TodoItem, TodosPayload};
@@ -178,6 +178,10 @@ pub struct SendRequest {
     /// MCP、不加载扩展。输入是不可信的第三方文本，必须真正零工具；引擎
     /// 不能兑现（`Engine::supports_no_tools`）时 prepare_launch 直接拒绝。
     pub no_tools: bool,
+    /// Load project-local `.pi` extensions/resources for `pi` (`--approve`) or
+    /// `omp` (`-e <workspace>/.pi/extensions`). Ignored when `no_tools` or
+    /// `allowed_tools` restricts extensions.
+    pub workspace_extensions: bool,
 }
 pub struct BuiltCommand {
     pub command: Command,
@@ -546,6 +550,41 @@ fn ensure_plan_approval(
     }
     Ok(())
 }
+/// Resolve once for both command construction and daemon selection. Never
+/// inspect a WSL path on the host or attach a host directory to remote argv.
+fn workspace_extensions_for_launch(
+    db: &crate::db::Db,
+    engine: &str,
+    req: &mut SendRequest,
+    wsl: bool,
+) -> Result<bool, String> {
+    if req.allowed_tools.is_some() || req.no_tools {
+        return Ok(false);
+    }
+    match engine {
+        "pi" if !wsl => Ok(crate::workspace_extensions::approve_pi_launch(db, req)),
+        "omp" => omp_workspace_extensions_for_launch(db, &req.workspace, wsl),
+        _ => Ok(false),
+    }
+}
+
+fn omp_workspace_extensions_for_launch(
+    db: &crate::db::Db,
+    workspace: &std::path::Path,
+    wsl: bool,
+) -> Result<bool, String> {
+    let path = workspace.to_str().ok_or("invalid workspace path")?;
+    if !wsl && crate::workspace_extensions::remote_registration(db, path)? {
+        return Err("WSL 工作区连接信息不完整，无法在本机启动 OMP。".into());
+    }
+    if !crate::workspace_extensions::omp_enabled(db)? {
+        return Ok(false);
+    }
+    if wsl || crate::workspace_extensions::wsl_share(path) {
+        return Err("OMP 工作区扩展仅支持本机。请在桌面端关闭 OMP 的工作区扩展后再使用 WSL。".into());
+    }
+    Ok(pi_family::omp_workspace_extension_dir(workspace).is_dir())
+}
 
 /// Engines that run the host's compact entry as a driver-level command instead
 /// of a chat message: omp has a native `compact` rpc, and the codex app-server
@@ -563,7 +602,15 @@ struct Launch {
     built: BuiltCommand,
     engine_impl: Box<dyn Engine>,
 }
+
+enum LaunchPurpose<'a> {
+    Send(&'a crate::db::Db),
+    /// Already checked for a workspace mount before staging any files.
+    OmpPrewarm,
+}
+
 fn prepare_launch(
+    purpose: LaunchPurpose<'_>,
     engine: &str,
     workspace_path: &str,
     session_id: Option<String>,
@@ -646,7 +693,7 @@ fn prepare_launch(
         .filter(|e| !e.trim().is_empty())
         .or_else(|| settings.default_efforts.get(engine).cloned())
         .filter(|e| !e.trim().is_empty());
-    let req = SendRequest {
+    let mut req = SendRequest {
         session_id: session_id.filter(|s| !s.trim().is_empty()),
         workspace: PathBuf::from(workspace_path),
         prompt: effective_prompt(&prompt, prompt_contributions),
@@ -687,7 +734,17 @@ fn prepare_launch(
             .filter(|_| engine_impl.supports_memory()),
         allowed_tools,
         no_tools,
+        workspace_extensions: false,
     };
+    match purpose {
+        LaunchPurpose::Send(db) => {
+            req.workspace_extensions = workspace_extensions_for_launch(db, engine, &mut req, wsl)?;
+        }
+        LaunchPurpose::OmpPrewarm if !omp_daemon::should_use_daemon(engine, &req, wsl) => {
+            return Err("ineligible OMP prewarm".into());
+        }
+        LaunchPurpose::OmpPrewarm => {}
+    }
     let bin = engine_bin(&settings, engine);
     // Host-transport engines spawn through their driver instead: codex/grok
     // hand back the real app-server / ACP command the driver spawns verbatim
@@ -1077,6 +1134,11 @@ async fn send_message_inner_with_sink(
     {
         return Err("invalid run id".into());
     }
+    let session_id = if engine == "omp" {
+        session_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    } else {
+        session_id
+    };
     let remote_input = observe_remote_input.then(|| registry::RemoteTurnInput::new(
         &run_id, &workspace_path, session_id.as_deref(), &prompt, image_paths.as_deref(),
     ));
@@ -1115,7 +1177,7 @@ async fn send_message_inner_with_sink(
             });
         }
     }
-    let (killed, reader_abort) = reserve_chat_run(&state, session_id.as_deref(), &run_id)?;
+    let (killed, reader_abort) = reserve_chat_run(&state, &engine, session_id.as_deref(), &run_id)?;
     if let Some(input) = remote_input {
         state.processes.track_remote_turn(&run_id, input);
     }
@@ -1154,6 +1216,7 @@ async fn send_message_inner_with_sink(
 /// still settles the turn; every error path drops the reservation.
 fn reserve_chat_run(
     state: &crate::AppState,
+    engine: &str,
     session_id: Option<&str>,
     run_id: &str,
 ) -> Result<
@@ -1167,6 +1230,11 @@ fn reserve_chat_run(
     let reader_abort = Arc::new(std::sync::OnceLock::new());
     let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
     state.processes.ensure_session_not_editing(session_id)?;
+    // The session alias spans launch, shared ACP and isolated processes.
+    // Do not let another send acquire the transcript during a handoff.
+    if engine == "omp" && session_id.is_some_and(|sid| map.contains_key(sid)) {
+        return Err("该 OMP 会话正在运行或启动，请等待上一轮结束后重试".into());
+    }
     if map.contains_key(run_id) {
         return Err("run id already active".into());
     }
@@ -1212,67 +1280,62 @@ pub async fn prewarm_omp_session(
     {
         return Ok(());
     }
-    let db = Arc::clone(&state.db);
-    let ws = workspace_path.clone();
-    let session_for_launch = session_id.clone();
-    let model_for_launch = model.clone();
-    let effort_for_launch = effort.clone();
-    let permission_for_launch = permission.clone();
-    let provider_for_launch = provider_id.clone();
-    let (wsl_tp, mut launch, child_search_path) =
-        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
-            let wsl_tp = wsl_transport::transport_for_workspace(&db, &ws);
-            if wsl_tp.is_some() {
-                return Ok((wsl_tp, None, None));
-            }
-            let launch = prepare_launch(
-                "omp",
-                &ws,
-                session_for_launch,
-                String::new(),
-                Vec::new(),
-                None,
-                None,
-                model_for_launch,
-                effort_for_launch,
-                permission_for_launch,
-                Vec::new(),
-                provider_for_launch,
-                None,
-                None,
-                None,
-                false,
-                false,
-            )?;
-            let child_search_path = resolve::cli_search_path();
-            Ok((None, Some(launch), Some(child_search_path)))
-        })
-        .await
-        .map_err(|e| format!("prepare omp prewarm failed: {e}"))??;
-    if wsl_tp.is_some() {
+    // Register before checking the reservation. A concurrent isolated send
+    // either sees and invalidates this ticket, or already owns the session.
+    let ticket = state.omp_daemon.prewarm_ticket(session_id.as_deref());
+    if session_id.as_deref().is_some_and(|sid| state.processes.get(sid.trim()).is_some()) {
         return Ok(());
     }
-    let Some(mut launch) = launch.take() else {
+    let db = Arc::clone(&state.db);
+    let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        // Decide once, before command construction can touch .omp/mcp.json.
+        // A later settings change applies to the next real send.
+        if wsl_transport::transport_for_workspace(&db, &workspace_path).is_some()
+            || omp_workspace_extensions_for_launch(&db, std::path::Path::new(&workspace_path), false)?
+        {
+            return Ok(None);
+        }
+        let launch = prepare_launch(
+            LaunchPurpose::OmpPrewarm,
+            "omp",
+            &workspace_path,
+            session_id,
+            String::new(),
+            Vec::new(),
+            None,
+            None,
+            model,
+            effort,
+            permission,
+            Vec::new(),
+            provider_id,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )?;
+        Ok(Some((launch, resolve::cli_search_path())))
+    })
+    .await
+    .map_err(|e| format!("prepare omp prewarm failed: {e}"))??;
+    let Some((mut launch, child_search_path)) = prepared else {
         return Ok(());
     };
-    let use_daemon = omp_daemon::should_use_daemon("omp", &launch.req, false);
     if let Some(restore) = &launch.built.mcp_restore {
         restore.restore();
     }
     cleanup_staged_files(&launch.built.cleanup_files);
-    if !use_daemon {
-        return Ok(());
-    }
     pi_family_env::apply(&mut launch.built.command, "omp").await;
     let spec = omp_daemon::OmpDaemonSpec::from_launch(
         launch.bin,
         &launch.req,
         &launch.built.command,
-        child_search_path,
+        Some(child_search_path),
     )?;
     state
         .omp_daemon
-        .prewarm(&spec, &launch.req.workspace, launch.req.session_id.as_deref())
+        .prewarm(&spec, &launch.req.workspace, ticket)
         .await
 }
 
@@ -1364,7 +1427,7 @@ async fn send_reserved(
     let db = Arc::clone(&state.db);
     let engine_for_launch = engine.clone();
     let workspace_for_launch = workspace_path.clone();
-    let (wsl_tp, mut launch, child_search_path) =
+    let (wsl_tp, mut launch, child_search_path, slash_catalog) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
             // Every user-granted directory rides along as a launch argument, so
@@ -1377,6 +1440,7 @@ async fn send_reserved(
                 db.granted_roots().unwrap_or_default()
             };
             let launch = prepare_launch(
+                LaunchPurpose::Send(&db),
                 &engine_for_launch,
                 &workspace_for_launch,
                 session_id,
@@ -1395,7 +1459,16 @@ async fn send_reserved(
                 no_tools,
                 wsl_tp.is_some(),
             )?;
-            Ok((wsl_tp, launch, resolve::cli_search_path()))
+            // Capture the local registration before spawn. A late init must
+            // never attach to a replacement workspace at the same path.
+            let slash_catalog = if engine_for_launch == "claude" && wsl_tp.is_none() {
+                crate::files::canonicalize_lenient(&launch.req.workspace)
+                    .ok()
+                    .and_then(|root| crate::slash_commands::snapshot::open(&db, &workspace_for_launch, &root))
+            } else {
+                None
+            };
+            Ok((wsl_tp, launch, resolve::cli_search_path(), slash_catalog))
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
@@ -1430,13 +1503,18 @@ async fn send_reserved(
         )
         .await;
     }
-    // Non-daemon OMP send (plan / computer-use / memory-bot / tool-constrained
-    // / WSL): close any idle handle the resident ACP daemon holds on this
-    // session so `--resume` on the isolated process never collides with the
+    // Non-daemon OMP send (including workspace extensions): close any idle
+    // handle in the resident daemon so `--resume` never collides with the
     // daemon's session lock file or cached state.
     if engine == "omp" {
         if let Some(sid) = launch.req.session_id.as_deref() {
-            state.omp_daemon.close_session(sid).await;
+            if let Err(error) = state.omp_daemon.release_for_send(sid, &killed).await {
+                cleanup_staged_files(&launch.built.cleanup_files);
+                if let Some(restore) = &launch.built.mcp_restore {
+                    restore.restore();
+                }
+                return Err(error);
+            }
         }
     }
     // pi/omp: the injected extension observes the provider response's own
@@ -1472,6 +1550,7 @@ async fn send_reserved(
         if engine == "codex" && !codex_read_only::requested(&launch.req) {
             codex_provider_env::apply(&mut launch.built.command).await;
         }
+        limit_codex_rollout_if_needed(&engine, false, &launch.built.command, &launch.req).await;
         return send_host_stream(
             state,
             sink,
@@ -1530,6 +1609,7 @@ async fn send_reserved(
         // "exit code: 1" banner. Fail fast with an actionable message.
         codex::check_exec_support(&launch.bin, launch.req.session_id.is_some()).await?;
         codex_provider_env::apply(&mut command).await;
+        limit_codex_rollout_if_needed(&engine, false, &command, &launch.req).await;
     }
     command
         .stdin(
@@ -1742,6 +1822,9 @@ async fn send_reserved(
         ctx,
         signature.map(|signature| (signature, workspace_path)),
         stderr_reset,
+        slash_catalog,
+        #[cfg(windows)]
+        agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
     ));
     // Registration order is unchanged (entries land before the task can
     // settle); the OnceLock just hands kill()/kill_all() the handle.
@@ -1751,6 +1834,48 @@ async fn send_reserved(
         run_id,
         session_id: launch.built.preassigned_session_id,
     })
+}
+
+fn rollout_budget_session<'a>(
+    engine: &str,
+    local: bool,
+    session_id: Option<&'a str>,
+) -> Option<&'a str> {
+    (engine == "codex" && local)
+        .then_some(session_id)
+        .flatten()
+        .filter(|id| !id.trim().is_empty())
+}
+
+async fn limit_codex_rollout_if_needed(
+    engine: &str,
+    wsl: bool,
+    command: &Command,
+    req: &SendRequest,
+) {
+    let Some(session_id) = rollout_budget_session(engine, !wsl, req.session_id.as_deref()) else {
+        return;
+    };
+    let home = codex_home_for_command(command);
+    let reserved = crate::history::codex_image_budget::current_attachment_chars(
+        &req.images,
+        &req.workspace,
+    );
+    crate::history::codex_image_budget::limit_rollout(&home, Some(session_id), reserved).await;
+}
+
+fn codex_home_for_command(command: &Command) -> PathBuf {
+    command
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| {
+            key.to_string_lossy()
+                .eq_ignore_ascii_case("CODEX_HOME")
+                .then(|| value.map(PathBuf::from))
+                .flatten()
+        })
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(codex_home)
 }
 
 /// Virtual run path for engines that drive their own transport
@@ -2483,10 +2608,89 @@ mod prompt_contribution_tests {
 }
 
 #[cfg(test)]
-mod codebuddy_launch_tests {
+mod launch_tests {
     use super::*;
 
-    struct ScratchHome {
+    #[cfg(unix)]
+    #[test]
+    fn pi_link_and_real_path_sessions_survive_index_and_resume() {
+        let home = ScratchHome::new();
+        crate::paths::ensure_dirs().unwrap();
+        let db = crate::db::Db::open_at(&home.dir.join("app.db")).unwrap();
+        let real = home.dir.canonicalize().unwrap().join("real");
+        let alias = home.dir.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        assert!(crate::plugins::test_support::create_dir_link(&alias, &real));
+        let sessions = home.dir.join(".pi/agent/sessions/test");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        for (name, ws) in [("link", &alias), ("real", &real)] {
+            let path = ws.to_str().unwrap();
+            db.0.lock()
+                .execute(
+                    "INSERT INTO workspaces(id,path,name) VALUES(?1,?2,?1)",
+                    [name, path],
+                )
+                .unwrap();
+            crate::workspace_extensions::save_pi(&db, name, path, true).unwrap();
+            let launch = |id| {
+                prepare_launch(
+                    LaunchPurpose::Send(&db),
+                    "pi",
+                    path,
+                    id,
+                    String::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                )
+                .unwrap()
+            };
+            let first = launch(None);
+            assert!(first.req.workspace_extensions);
+            let header = serde_json::json!({
+                "type": "session", "version": 3, "id": name,
+                "timestamp": "2026-12-10T00:00:00.000Z", "cwd": first.req.workspace,
+            });
+            let user = serde_json::json!({
+                "type":"message", "id":"01",
+                "message":{"role":"user","content":[{"type":"text","text":"smoke"}]},
+            });
+            let transcript = sessions.join(format!("2026-12-10_{name}.jsonl"));
+            std::fs::write(&transcript, format!("{header}\n{user}\n")).unwrap();
+            crate::history::scanner::scan_with(&db, || {}).unwrap();
+            let indexed: String = db.read().query_row(
+                "SELECT workspace_path FROM sessions WHERE engine='pi' AND session_id=?1",
+                [name], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(indexed, path);
+            let next = launch(Some(name.to_string()));
+            assert!(next.req.workspace_extensions);
+            assert_eq!(next.req.workspace, real);
+            assert_eq!(next.req.session_id.as_deref(), transcript.canonicalize().unwrap().to_str());
+            if name == "real" {
+                // An exact real-path registration takes precedence for new
+                // transcripts. The authorized alias can still resume this one.
+                let mut via_link = first.req;
+                via_link.workspace = alias.clone();
+                via_link.session_id = Some(name.to_owned());
+                assert!(crate::workspace_extensions::approve_pi_launch(&db, &mut via_link));
+                assert_eq!(via_link.session_id, next.req.session_id);
+            }
+        }
+    }
+
+    pub(super) struct ScratchHome {
         dir: PathBuf,
         previous_home: Option<std::ffi::OsString>,
         previous_profile: Option<std::ffi::OsString>,
@@ -2494,10 +2698,10 @@ mod codebuddy_launch_tests {
     }
 
     impl ScratchHome {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let lock = crate::paths::HOME_ENV_LOCK.lock();
             let dir = std::env::temp_dir().join(format!(
-                "ccgui-codebuddy-launch-test-{}",
+                "ccgui-launch-test-{}",
                 uuid::Uuid::new_v4()
             ));
             std::fs::create_dir_all(&dir).unwrap();
@@ -2545,7 +2749,9 @@ mod codebuddy_launch_tests {
         )
         .unwrap();
 
+        let db = crate::db::Db::open_at(&home.dir.join("app.db")).unwrap();
         let launch = prepare_launch(
+            LaunchPurpose::Send(&db),
             "codebuddy",
             home.dir.join("workspace").to_str().unwrap(),
             None,
@@ -2664,6 +2870,124 @@ mod permission_tests {
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
+        }
+    }
+
+    #[test]
+    fn workspace_extensions_require_local_unrestricted_launch_and_a_real_mount() {
+        use crate::workspace_extensions::{save_omp, save_pi};
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        let workspace = scratch.path("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let path = workspace.to_str().unwrap();
+        db.0.lock().execute("INSERT INTO workspaces(id, path, name) VALUES ('w', ?1, 'local')", [path]).unwrap();
+        let enabled = |engine: &str, remote, limited, no_tools| {
+            let mut request = req(None);
+            request.workspace = workspace.clone();
+            if limited {
+                request.allowed_tools = Some(vec!["read".into()]);
+            }
+            request.no_tools = no_tools;
+            workspace_extensions_for_launch(&db, engine, &mut request, remote)
+        };
+        assert_eq!(enabled("pi", false, false, false), Ok(false));
+        save_pi(&db, "w", path, true).unwrap();
+        save_omp(&db, true).unwrap();
+        let dir = pi_family::omp_workspace_extension_dir(&workspace);
+        assert_eq!(enabled("omp", false, false, false), Ok(false));
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+        assert_eq!(enabled("omp", false, false, false), Ok(false));
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        for engine in ["pi", "omp", "codex"] {
+            assert_eq!(enabled(engine, false, false, false), Ok(engine != "codex"));
+            for remote in [true, false] {
+                for (limited, no_tools) in [(true, false), (false, true), (true, true)] {
+                    assert_eq!(enabled(engine, remote, limited, no_tools), Ok(false));
+                }
+            }
+        }
+        assert_eq!(enabled("pi", true, false, false), Ok(false));
+        assert!(enabled("omp", true, false, false).unwrap_err().contains("WSL"));
+        save_omp(&db, false).unwrap();
+        assert_eq!(enabled("omp", true, false, false), Ok(false));
+        assert_eq!(enabled("omp", false, false, false), Ok(false));
+        assert_eq!(enabled("pi", false, false, false), Ok(true));
+    }
+
+    #[test]
+    fn workspace_extensions_reject_partial_wsl_registrations_before_local_mount() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        let workspace = scratch.path("project");
+        let path = workspace.to_str().unwrap();
+        std::fs::create_dir_all(pi_family::omp_workspace_extension_dir(&workspace)).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO workspaces(id, path, name, meta) VALUES ('w', ?1, 'remote', ?2)",
+            [path, r#"{"wsl":{"distro":"Ubuntu"}}"#],
+        ).unwrap();
+        assert!(wsl_transport::transport_for_workspace(&db, path).is_none());
+        let mut request = req(None);
+        request.workspace = workspace;
+        for enabled in [true, false] {
+            crate::workspace_extensions::save_omp(&db, enabled).unwrap();
+            let err = workspace_extensions_for_launch(&db, "omp", &mut request, false).unwrap_err();
+            assert!(err.contains("WSL"));
+        }
+    }
+
+    #[test]
+    fn workspace_extensions_pin_the_verified_pi_transcript_and_recheck_its_cwd() {
+        let _home = super::launch_tests::ScratchHome::new();
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        let workspace = scratch.path("A");
+        let other = scratch.path("B");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let path = workspace.to_str().unwrap();
+        let file = scratch.path("session.jsonl");
+        let filename = file.to_str().unwrap();
+        db.0.lock().execute("INSERT INTO workspaces(id, path, name) VALUES ('a', ?1, 'A')", [path]).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
+             VALUES ('pi', 'sid', ?1, ?2, 0, 0)", [path, filename],
+        ).unwrap();
+        crate::workspace_extensions::save_pi(&db, "a", path, true).unwrap();
+        let launch = |session: Option<&str>| {
+            let mut request = req(None);
+            request.workspace = workspace.clone();
+            request.session_id = session.map(str::to_owned);
+            request.workspace_extensions = workspace_extensions_for_launch(&db, "pi", &mut request, false).unwrap();
+            argv(&pi_family::pi(), &request)
+        };
+        let approved = |session: Option<&str>| launch(session).iter().any(|arg| arg == "--approve");
+        let header = |id: &str, cwd: &Path| {
+            let line = serde_json::json!({"type":"session", "id":id, "cwd":cwd});
+            std::fs::write(&file, format!("{line}\n")).unwrap();
+        };
+        assert!(approved(None));
+        assert!(!approved(Some("sid")));
+        assert!(!approved(Some("unknown")));
+        header("sid", &workspace);
+        db.0.lock().execute("UPDATE sessions SET workspace_path='unrelated'", []).unwrap();
+        assert!(!approved(Some("sid")));
+        assert!(!approved(Some(filename)));
+        db.0.lock().execute("UPDATE sessions SET workspace_path=?1", [path]).unwrap();
+        for selector in ["sid", filename] {
+            header("sid", &workspace);
+            let args = launch(Some(selector));
+            assert!(args.iter().any(|arg| arg == "--approve"));
+            assert!(args.windows(2).any(|pair| pair[0] == "--session" && pair[1] == filename));
+            header("sid", &other);
+            assert!(!approved(Some(selector)));
+            header("other-id", &workspace);
+            assert!(!approved(Some(selector)));
+            std::fs::write(&file, "{}\n").unwrap();
+            assert!(!approved(Some(selector)));
         }
     }
 
@@ -2672,6 +2996,7 @@ mod permission_tests {
         for session_id in [None, Some("existing-session".to_string())] {
             let mut request = req(None);
             request.session_id = session_id;
+            request.workspace_extensions = true;
             request.allowed_tools = Some(vec![
                 "read".into(),
                 "grep".into(),
@@ -2684,6 +3009,7 @@ mod permission_tests {
                 .any(|args| args == ["--tools", "read,grep,find,ls"]));
             assert!(args.contains(&"--no-extensions".to_string()));
             assert!(!args.contains(&"--extension".to_string()));
+            assert!(!args.contains(&"--approve".to_string()));
             assert!(!args.contains(&"--auto-approve".to_string()));
         }
     }
@@ -2739,11 +3065,13 @@ mod permission_tests {
     fn pi_no_tools_launch_disables_tools_mcp_and_extensions() {
         let mut request = req(None);
         request.no_tools = true;
+        request.workspace_extensions = true;
         let args = argv(&pi_family::pi(), &request);
         for flag in ["--no-tools", "--no-mcp", "--no-extensions", "--no-session"] {
             assert!(args.contains(&flag.to_string()), "{flag} missing from {args:?}");
         }
         assert!(!args.contains(&"--extension".to_string()));
+        assert!(!args.contains(&"--approve".to_string()));
         assert!(!args.contains(&"--tools".to_string()));
         assert!(!pi_family::loads_served_model_bridge("pi", &request));
     }
@@ -3370,6 +3698,24 @@ mod retry_lifecycle_tests {
         }
     }
 
+    #[test]
+    fn rollout_budget_targets_only_a_local_codex_session() {
+        let id = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        assert_eq!(rollout_budget_session("codex", true, Some(id)), Some(id));
+        assert_eq!(rollout_budget_session("codex", false, Some(id)), None);
+        assert_eq!(rollout_budget_session("claude", true, Some(id)), None);
+        assert_eq!(rollout_budget_session("codex", true, None), None);
+        assert_eq!(rollout_budget_session("codex", true, Some("  ")), None);
+    }
+
+    #[test]
+    fn rollout_budget_uses_the_launches_codex_home() {
+        let home = PathBuf::from("E:/tmp/channel-codex-home");
+        let mut command = Command::new("codex");
+        command.env("CODEX_HOME", &home);
+        assert_eq!(codex_home_for_command(&command), home);
+    }
+
     /// Done with a background task pending settles the turn but parks the run
     /// as idle-for-follow-up; the follow-up's first content reopens it, and a
     /// done with nothing pending closes it for good.
@@ -3619,6 +3965,158 @@ mod retry_lifecycle_tests {
             "{events:?}"
         );
         assert_eq!(events[3]["data"], "background task finished");
+    }
+
+    /// 后台 subagent 的输出（带 `parent_tool_use_id`）在主轮次 result 之后
+    /// 到达时，不得被当成主轮次 follow-up 补发 `turn_resumed`，也不得把它
+    /// 的工具行混进主时间线；只有真正的主轮次 follow-up 才重新打开 run
+    /// （issue #1641）。
+    #[tokio::test]
+    async fn claude_background_subagent_stream_does_not_resume_main_turn() {
+        let sub = |line: Value| {
+            let mut line = line;
+            line["parent_tool_use_id"] = serde_json::json!("toolu_bg_agent");
+            line
+        };
+        let events = replay_engine_output(
+            "claude",
+            Box::new(claude::ClaudeEngine::new()),
+            &[
+                serde_json::json!({"type":"system","subtype":"init"}),
+                claude_tasks_changed(&["bg-agent"]),
+                claude_text_delta("main started"),
+                claude_result(),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"message_start","message":{"id":"msg_sub"}}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_start","index":0,"content_block":{
+                        "type":"tool_use","id":"toolu_sub_bash","name":"Bash"
+                    }}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_delta","index":0,"delta":{
+                        "type":"input_json_delta",
+                        "partial_json":"{\"command\":\"echo sub\"}"
+                    }}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_stop","index":0}
+                })),
+                sub(serde_json::json!({
+                    "type":"user",
+                    "message":{"role":"user","content":[{
+                        "type":"tool_result","tool_use_id":"toolu_sub_bash","content":"sub output"
+                    }]}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_delta","index":1,"delta":{
+                        "type":"text_delta","text":"subagent working"
+                    }}
+                })),
+                serde_json::json!({
+                    "type":"system","subtype":"task_notification",
+                    "task_id":"bg-agent","status":"completed"
+                }),
+                claude_tasks_changed(&[]),
+                serde_json::json!({"type":"system","subtype":"init"}),
+                claude_text_delta("background agent finished"),
+                claude_result(),
+            ],
+        )
+        .await;
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["delta", "done", "turn_resumed", "delta", "done"],
+            "{events:?}"
+        );
+        let text: String = events
+            .iter()
+            .filter(|event| event["kind"] == "delta")
+            .filter_map(|event| event["data"].as_str())
+            .collect();
+        assert_eq!(text, "main startedbackground agent finished", "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.to_string().contains("toolu_sub_bash")
+                    || event.to_string().contains("subagent working")),
+            "subagent activity leaked into the main timeline: {events:?}"
+        );
+    }
+
+    /// CodeBuddy 2.179.2 的真实样本（脱敏）：前台 `Agent`
+    /// （`run_in_background: false`）在子代理里 `Write` 建 child.txt。CodeBuddy
+    /// 与 Claude 共用同一份解析逻辑，但只有 Claude 过滤 `parent_tool_use_id`；
+    /// 过滤一旦漏到 CodeBuddy，子代理的写文件会连同行记录、`file-changed`
+    /// 通知和会话归属一起消失（#1647）。
+    #[tokio::test]
+    async fn codebuddy_foreground_subagent_write_stays_in_the_main_timeline() {
+        let lines: Vec<Value> = include_str!("testdata/codebuddy_foreground_subagent.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let events = replay_engine_output(
+            "codebuddy",
+            Box::new(codebuddy::CodeBuddyEngine::new()),
+            &lines,
+        )
+        .await;
+
+        // 文件记录：Write 的开始 / 参数更新 / 结果三行都要落在主时间线。
+        let write_rows: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["kind"] == "message" && event["data"]["text"] == "Write")
+            .collect();
+        assert_eq!(write_rows.len(), 3, "Write 开始/参数/结果缺行: {events:?}");
+        // 前端把带 path 的参数行挂到 toolCallId 上，再用同 id 的结果行结算，
+        // 所以这两行各出现一次 = 插件只收到一次 `file-changed`。
+        let pending: Vec<&Value> = write_rows
+            .iter()
+            .copied()
+            .filter(|event| event["data"]["path"] == "/tmp/ws/child.txt")
+            .collect();
+        assert_eq!(pending.len(), 1, "child.txt 只应记录一次: {events:?}");
+        assert_eq!(pending[0]["data"]["toolCallId"], "toolu_child");
+        let settled: Vec<&Value> = write_rows
+            .iter()
+            .copied()
+            .filter(|event| event["data"].get("result").is_some())
+            .collect();
+        assert_eq!(settled.len(), 1, "file-changed 只能触发一次: {events:?}");
+        assert_eq!(settled[0]["data"]["toolCallId"], "toolu_child");
+
+        // 会话归属：子代理 init 把当前会话切到 child，父工具结束（`user`
+        // tool_result）和主回复首个增量都必须已经切回 main。若过滤误用在这里，
+        // main 只在结尾的完整 assistant 快照上才回来，中途一直是 child。
+        fn session_of(event: &Value) -> Option<&str> {
+            event["sessionId"].as_str()
+        }
+        let parent_result = events
+            .iter()
+            .find(|event| event.to_string().contains("Agent completed"))
+            .expect("父工具结束缺失");
+        assert_eq!(session_of(parent_result), Some("main"), "父工具结束归属错误: {events:?}");
+        let followup_delta = events
+            .iter()
+            .find(|event| event["kind"] == "delta" && event["data"] == "MAIN_FOLLOWUP")
+            .expect("主回复首个增量缺失");
+        assert_eq!(session_of(followup_delta), Some("main"), "主回复增量归属错误: {events:?}");
+        let sessions: Vec<&str> = events
+            .iter()
+            .filter(|event| event["kind"] == "session")
+            .filter_map(session_of)
+            .collect();
+        assert_eq!(sessions, ["main", "child", "main"], "{events:?}");
     }
 
     /// Raw stream captured from the real CLI (`run_in_background` Bash,

@@ -24,7 +24,7 @@ fn temp_home(tag: &str) -> std::path::PathBuf {
 fn write_fake_claude(dir: &std::path::Path) {
     let script = r#"#!/bin/sh
 read -r line
-echo '{"type":"system","subtype":"init","session_id":"fake-session-123"}'
+echo '{"type":"system","subtype":"init","session_id":"fake-session-123","slash_commands":["test-plugin:loop"]}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"from fake"}}}'
 echo '{"type":"result","subtype":"success","session_id":"fake-session-123","usage":{"input_tokens":10,"output_tokens":5}}'
@@ -104,6 +104,12 @@ async fn send_message_streams_events_end_to_end() {
     let (app, events) = build_app(&home);
     let state = app.state::<AppState>();
 
+    app.manage(Arc::clone(&state.db));
+    state.db.0.lock().execute(
+        "INSERT INTO workspaces(id,path,name) VALUES('send-test',?1,'test')",
+        [workspace.to_str().unwrap()],
+    ).unwrap();
+
     let result = engine::send_message(
         state,
         "claude".to_string(),
@@ -143,6 +149,17 @@ async fn send_message_streams_events_end_to_end() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+
+    let commands = ccgui_next_lib::slash_commands::list_slash_commands(
+        app.state::<Arc<Db>>(),
+        workspace.to_string_lossy().into_owned(),
+    )
+    .await
+    .unwrap();
+    assert!(commands.iter().any(|entry| {
+        entry.kind == ccgui_next_lib::slash_commands::SlashEntryKind::Cli
+            && entry.name == "test-plugin:loop"
+    }));
 
     let collected = events.lock().unwrap();
     let kinds: Vec<&str> = collected
@@ -1325,4 +1342,172 @@ async fn approval_failed_parked_deny_settles_and_ends_the_run() {
     })
     .await
     .expect("failed parked run no longer registered");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn omp_stop_then_mount_waits_for_release() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = temp_home("omp-stop");
+    let ws = home.join("ws");
+    std::fs::create_dir_all(ws.join(".pi/extensions")).unwrap();
+    let script = home.join("omp");
+    let log = home.join("calls");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/calls"
+case "$*" in *rpc-ui*) exit 0;; esac
+while IFS= read -r line; do
+  prefix=${line%%\"params\":*}
+  id=$(printf '%s\n' "$prefix" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  method=$(printf '%s\n' "$prefix" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  printf '%s\n' "$method" >> "$HOME/calls"
+  case "$method" in
+    initialize) result='{"protocolVersion":1}' ;;
+    session/prompt) pending=$id; continue ;;
+    session/cancel)
+      # Confirm only after the test has started the isolated resume.
+      attempts=0
+      while [ ! -f "$HOME/finish" ]; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -le 300 ] || exit 1
+        sleep 0.05
+      done
+      echo cancel-confirmed >> "$HOME/calls"
+      id=$pending
+      result='{"stopReason":"cancelled"}' ;;
+    *) result='{"configOptions":[]}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (app, _events) = build_app(&home);
+    assert!(ccgui_next_lib::paths::app_home().starts_with(&home));
+    std::fs::create_dir_all(home.join(".ccgui-next")).unwrap();
+    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
+    let send = || {
+        engine::send_message(
+            app.state(),
+            "omp".into(),
+            ws.to_string_lossy().into(),
+            Some("omp-handoff".into()),
+            "local test".into(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    let first = send().await.unwrap();
+    eventually(|| {
+        std::fs::read_to_string(&log)
+            .ok()
+            .filter(|s| s.contains("session/prompt"))
+    })
+    .await
+    .unwrap();
+    assert!(engine::interrupt_run(app.state(), first.run_id)
+        .await
+        .unwrap());
+    app.state::<AppState>()
+        .db
+        .0
+        .lock()
+        .execute(
+            "INSERT INTO meta(key,value) VALUES('omp_workspace_extensions','1')",
+            [],
+        )
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+        while !app
+            .state::<AppState>()
+            .processes
+            .0
+            .lock()
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = send();
+    tokio::pin!(second);
+    let waiting = tokio::time::timeout(std::time::Duration::from_millis(250), &mut second).await;
+    std::fs::write(home.join("finish"), []).unwrap();
+    assert!(waiting.is_err(), "isolated resume must wait for cancellation");
+    assert!(send().await.is_err(), "concurrent attempts must not steal a reservation");
+    second.await.unwrap();
+    let trace = eventually(|| std::fs::read_to_string(&log).ok().filter(|s| s.contains("rpc-ui")))
+        .await.expect("isolated OMP session never launched");
+    app.state::<AppState>().omp_daemon.kill_spawned();
+    let _ = std::fs::remove_dir_all(home);
+    let confirmed = trace.find("cancel-confirmed").unwrap();
+    let closed = trace.find("session/close").unwrap();
+    assert!(confirmed < closed && closed < trace.find("rpc-ui").unwrap(), "{trace}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn omp_workspace_extension_prewarm_leaves_mcp_file_untouched() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = temp_home("omp-prewarm");
+    let ws = home.join("ws");
+    let (app, _) = build_app(&home);
+    assert!(ccgui_next_lib::paths::app_home().starts_with(&home));
+    std::fs::create_dir_all(home.join(".ccgui-next")).unwrap();
+    std::fs::create_dir_all(ws.join(".pi/extensions")).unwrap();
+    std::fs::create_dir_all(ws.join(".omp")).unwrap();
+    std::fs::create_dir_all(home.join(".omp/agent")).unwrap();
+    std::fs::write(
+        home.join(".omp/agent/mcp.json"),
+        r#"{"mcpServers":{"fixture":{"command":"test-only-no-launch","args":[]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".ccgui-next/settings.json"),
+        r#"{"mcpLaunchModes":{"omp_user:fixture":"onDemand"}}"#,
+    )
+    .unwrap();
+    app.state::<AppState>()
+        .db
+        .0
+        .lock()
+        .execute(
+            "INSERT INTO meta(key,value) VALUES('omp_workspace_extensions','1')",
+            [],
+        )
+        .unwrap();
+    let file = ws.join(".omp/mcp.json");
+    let original = "{\"mcpServers\":{}}\n";
+    std::fs::write(&file, original).unwrap();
+    engine::prewarm_omp_session(
+        app.state(),
+        ws.to_string_lossy().into(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let final_doc = std::fs::read_to_string(file).unwrap();
+    let _ = std::fs::remove_dir_all(home);
+    assert_eq!(final_doc, original);
 }
