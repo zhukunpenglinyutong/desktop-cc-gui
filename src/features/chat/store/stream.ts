@@ -62,8 +62,7 @@ export interface SessionState {
    *  event opens it, `served` events fill the response side. Null outside a
    *  checked turn (reset on send and by the next launch). */
   responseCheck?: ResponseCheckState | null;
-  /** Whether the turn currently running was sent with 电脑操控; read by
-   *  resendLastUser so a retry repeats the same kind of turn. */
+  /** Whether the current local turn was launched with 电脑操控. */
   activeComputerUse?: boolean;
   /** The local launch that owns Esc. A retry or observer can share its session. */
   computerUseRunId?: string;
@@ -227,7 +226,7 @@ export const runRouting = new Map<string, string>();
 
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
-export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string }>();
+export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
 
 export function rememberSettledRun(session: SessionState | undefined, ...runIds: string[]): string[] {
   const recent = new Set(session?.settledRunIds);

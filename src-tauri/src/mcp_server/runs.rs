@@ -46,6 +46,7 @@ struct Run {
 
 #[derive(Clone)]
 enum Outcome {
+    Parked,
     Done,
     Error(String),
 }
@@ -185,7 +186,7 @@ impl Runs {
         let mut inner = self.inner.lock();
         match inner.runs.get_mut(run_id) {
             Some(run) if run.adopted => {
-                if run.outcome.is_none() {
+                if matches!(run.outcome, None | Some(Outcome::Parked)) {
                     run.stopped = true;
                 }
                 Ok(())
@@ -198,7 +199,9 @@ impl Runs {
     pub(super) fn note_interrupted(&self, key: &str) {
         let mut inner = self.inner.lock();
         for (run_id, run) in inner.runs.iter_mut() {
-            if run.outcome.is_none() && (run_id == key || run.session_id.as_deref() == Some(key)) {
+            if matches!(run.outcome, None | Some(Outcome::Parked))
+                && (run_id == key || run.session_id.as_deref() == Some(key))
+            {
                 run.stopped = true;
             }
         }
@@ -257,7 +260,7 @@ impl Runs {
                 }));
             }
             (Some(_), true) => "stopped",
-            (Some(Outcome::Done), false) => "done",
+            (Some(Outcome::Done | Outcome::Parked), false) => "done",
             (None, _) if gone => "stopped",
             (None, _) => return None,
         };
@@ -322,10 +325,18 @@ fn apply(run: &mut Run, kind: &str, data: Option<&RawValue>) -> bool {
             run.segment.clear();
         }
         "done" if run.outcome.is_none() => {
-            run.outcome = Some(Outcome::Done);
+            run.outcome = Some(
+                if serde_json::from_str::<Value>(data)
+                    .is_ok_and(|data| data["awaitingFollowup"] == true)
+                {
+                    Outcome::Parked
+                } else {
+                    Outcome::Done
+                },
+            );
             return true;
         }
-        "error" if run.outcome.is_none() => {
+        "error" if matches!(run.outcome, None | Some(Outcome::Parked)) => {
             let message = serde_json::from_str::<String>(data).unwrap_or_else(|_| data.to_string());
             run.outcome = Some(Outcome::Error(message));
             return true;
@@ -553,6 +564,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn followup_timeout_supersedes_only_provisional_done() {
+        for (parked, expected) in [(true, "error"), (false, "done")] {
+            let runs = Runs::new();
+            runs.adopt("r");
+            record(
+                &runs,
+                &[
+                    event("r", "done", json!({"awaitingFollowup": parked})),
+                    event("r", "error", json!("CCGUI_FOLLOWUP_TIMEOUT")),
+                ],
+            );
+            let report = runs
+                .wait("r", Duration::from_secs(1), || false, || false)
+                .await
+                .unwrap();
+            assert_eq!(report["status"], expected);
+            if parked {
+                assert_eq!(report["error"], "CCGUI_FOLLOWUP_TIMEOUT");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn returns_running_when_the_wait_times_out() {
         let runs = Runs::new();
         runs.adopt("r");
@@ -617,5 +651,30 @@ mod tests {
         append_capped(&mut text, &"字".repeat(MAX_ANSWER_BYTES));
         assert!(text.len() <= MAX_ANSWER_BYTES);
         assert!(text.ends_with('字'));
+    }
+
+    #[tokio::test]
+    async fn reports_parked_run_stopped_by_mcp_or_ui_as_stopped() {
+        for via_mcp in [true, false] {
+            let runs = Runs::new();
+            runs.adopt("r");
+            record(
+                &runs,
+                &[
+                    event("r", "delta", json!("first")),
+                    event("r", "done", json!({ "awaitingFollowup": true })),
+                ],
+            );
+            if via_mcp {
+                runs.request_stop("r").unwrap();
+            } else {
+                runs.note_interrupted("r");
+            }
+            let report = runs
+                .wait("r", Duration::from_secs(1), || false, || false)
+                .await
+                .unwrap();
+            assert_eq!(report["status"], "stopped");
+        }
     }
 }

@@ -220,6 +220,7 @@ export const en: Messages = {
     editSession: "Edit session",
     refreshSessionRendering: "Refresh rendering",
     sessionRefreshing: "Refreshing conversation rendering…",
+    followupTimeout: "The background task ended, but Claude did not resume in time. You can send another message.",
     followupChanged: "The background task changed before the message was sent. Retry after the current reply finishes.",
     sessionEditRunning: "Stop the running session before editing its file.",
     sessionRefreshRunning: "Stop the running session before refreshing its rendering.",

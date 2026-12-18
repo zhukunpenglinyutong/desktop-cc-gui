@@ -40,6 +40,8 @@ pub(crate) const POST_EXIT_DRAIN: std::time::Duration = std::time::Duration::fro
 /// `BufReader::lines` has no limit, so a runaway engine writing without
 /// newlines would buffer the line whole and OOM the host.
 pub(crate) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+// 任务归零不是续答完成。仅限制等待首个续答事件的时间，不限制后台任务的执行时间。
+const FOLLOWUP_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const TOOL_PERMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// Stdin payload writer: engines consuming stream-json stdin get the payload,
 /// then EOF (drop closes the pipe) — unless `keep_open`, where the handle is
@@ -217,6 +219,7 @@ pub(crate) struct TurnState {
     /// `done` went out while a background task was still running and the CLI
     /// is kept alive: its self-started follow-up turn is still to come.
     awaiting_followup: bool,
+    pub(super) followup_deadline: Option<tokio::time::Instant>,
     pub(super) followup_rx:
         Option<tokio::sync::oneshot::Receiver<super::registry::FollowupRequest>>,
 }
@@ -240,6 +243,7 @@ impl TurnState {
             gen_ms: 0,
             pending_background_tasks: 0,
             awaiting_followup: false,
+            followup_deadline: None,
             followup_rx: None,
         }
     }
@@ -511,6 +515,16 @@ impl TurnCore {
         self.dispatch(state, event, false);
     }
 
+    fn park_input(&self, state: &mut TurnState) {
+        if let (Some(id), Some(prefs)) = (&state.native_session_id, &self.followup) {
+            state.followup_rx = Some(self.registry.set_awaiting_followup(
+                id,
+                &self.run_id,
+                prefs.clone(),
+            ));
+        }
+    }
+
     fn dispatch(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
         // Terminal state is monotonic, even if a CLI or its usage tail emits
         // more data before exiting: no late retry/content/warn event may
@@ -561,8 +575,9 @@ impl TurnCore {
             )
         {
             state.awaiting_followup = false;
+            state.followup_deadline = None;
             state.followup_rx = None;
-            self.registry.clear_awaiting_followup(&self.run_id);
+            self.registry.close_followup_input(&self.run_id);
             state.push(
                 &self.sink,
                 &self.run_id,
@@ -570,6 +585,8 @@ impl TurnCore {
                 "turn_resumed",
                 Value::Null,
             );
+            self.sink.flush();
+            self.registry.clear_awaiting_followup(&self.run_id);
         }
         match event {
             EngineEvent::Delta(text) => {
@@ -683,13 +700,6 @@ impl TurnCore {
             EngineEvent::Error(error) => {
                 state.gen_end();
                 state.saw_error = true;
-                if self.followup.is_some() {
-                    state.followup_rx = None;
-                    self.registry.clear_awaiting_followup(&self.run_id);
-                    if let Some(id) = state.native_session_id.as_deref() {
-                        self.registry.release_claude_session(id, &self.run_id);
-                    }
-                }
                 crate::mcp::mark_run_ended(&self.run_id);
                 state.push(
                     &self.sink,
@@ -698,6 +708,16 @@ impl TurnCore {
                     "error",
                     Value::String(error),
                 );
+                if self.followup.is_some() {
+                    state.followup_rx = None;
+                    if state.awaiting_followup {
+                        self.sink.flush();
+                    }
+                    self.registry.clear_awaiting_followup(&self.run_id);
+                    if let Some(id) = state.native_session_id.as_deref() {
+                        self.registry.release_claude_session(id, &self.run_id);
+                    }
+                }
                 // The turn failed terminally: the frontend settles (send
                 // button back to idle) on this event, so a still-running
                 // CLI process would keep burning tokens invisibly while the
@@ -948,6 +968,7 @@ impl TurnCore {
                 if self.engine_id == "claude"
                     && self.sink.is_chat()
                     && !state.awaiting_followup
+                    && !keep_stdin
                     && tool_name != "ExitPlanMode"
                     && !tool_name.trim().is_empty()
                     && input.is_object()
@@ -991,17 +1012,13 @@ impl TurnCore {
                         }
                     }
                 }
-                let registry = Arc::clone(&self.registry);
-                let run_id = self.run_id.clone();
                 let line = super::claude::tool_permission_response(
                     &request_id,
                     &tool_name,
                     Err(ToolDenial::Unshown),
                 )
                 .to_string();
-                tokio::spawn(async move {
-                    let _ = registry.write_line(&run_id, line).await;
-                });
+                tokio::spawn(self.registry.write_line(&self.run_id, line));
             }
             EngineEvent::ElicitationDecline { request_id } => {
                 // No elicitation form in this client: decline in place so the
@@ -1009,8 +1026,6 @@ impl TurnCore {
                 // parking the turn forever (issue #1432). The reply is an MCP
                 // elicitation result (`action`), not a permission decision
                 // (`behavior`). Best effort, same as the deny above.
-                let registry = Arc::clone(&self.registry);
-                let run_id = self.run_id.clone();
                 let line = serde_json::json!({
                     "type": "control_response",
                     "response": {
@@ -1020,9 +1035,7 @@ impl TurnCore {
                     },
                 })
                 .to_string();
-                tokio::spawn(async move {
-                    let _ = registry.write_line(&run_id, line).await;
-                });
+                tokio::spawn(self.registry.write_line(&self.run_id, line));
             }
             EngineEvent::ControlRequestError {
                 request_id,
@@ -1032,8 +1045,6 @@ impl TurnCore {
                 // CLI is not left parked on a response that never comes (the
                 // official SDK's fallback for unsupported subtypes). Best
                 // effort, same as the deny above.
-                let registry = Arc::clone(&self.registry);
-                let run_id = self.run_id.clone();
                 let line = serde_json::json!({
                     "type": "control_response",
                     "response": {
@@ -1043,9 +1054,7 @@ impl TurnCore {
                     },
                 })
                 .to_string();
-                tokio::spawn(async move {
-                    let _ = registry.write_line(&run_id, line).await;
-                });
+                tokio::spawn(self.registry.write_line(&self.run_id, line));
             }
             EngineEvent::Model(model) => {
                 state.push(
@@ -1108,35 +1117,39 @@ impl TurnCore {
                 state.pending_background_tasks = pending;
                 if pending == 0 && state.awaiting_followup {
                     state.followup_rx = None;
-                    self.registry.clear_awaiting_followup(&self.run_id);
+                    self.registry.close_followup_input(&self.run_id);
+                    state.followup_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + FOLLOWUP_START_TIMEOUT
+                    });
+                } else if pending > 0
+                    && state.followup_deadline.take().is_some()
+                    && state.awaiting_followup
+                    && !keep_stdin
+                {
+                    self.park_input(state);
                 }
             }
             EngineEvent::Done { session_id, usage } => {
+                state.followup_deadline = None;
                 let gen_ms = state.take_gen_ms();
                 if let Some(id) = session_id {
                     self.adopt_session_id(state, &id, false);
                 }
-                let park_prefs = if state.pending_background_tasks > 0 {
-                    self.followup.clone()
-                } else {
-                    None
-                };
-                if let Some(prefs) = park_prefs {
+                if state.pending_background_tasks > 0 && self.followup.is_some() {
                     // A background task is still running: the CLI opens a
                     // follow-up turn by itself when it finishes. Settle the
                     // visible turn now so the UI is usable, but keep stdin and
                     // the reader alive (saw_done stays false) so that turn is
                     // still received; `turn_resumed` reopens the run for it.
                     state.awaiting_followup = true;
-                    if let Some(id) = state.native_session_id.as_deref() {
-                        state.followup_rx =
-                            Some(self.registry.set_awaiting_followup(id, &self.run_id, prefs));
+                    if !keep_stdin {
+                        self.park_input(state);
                     }
                 } else {
                     state.saw_done = true;
                     state.awaiting_followup = false;
                     state.followup_rx = None;
-                    if self.followup.is_some() {
+                    if !keep_stdin && self.followup.is_some() {
                         if let Some(id) = state.native_session_id.as_deref() {
                             self.registry.release_claude_session(id, &self.run_id);
                         }
@@ -1154,7 +1167,11 @@ impl TurnCore {
                     &self.run_id,
                     &self.engine_id,
                     "done",
-                    serde_json::json!({ "usage": usage }),
+                    if state.awaiting_followup {
+                        serde_json::json!({ "usage": usage, "awaitingFollowup":true })
+                    } else {
+                        serde_json::json!({ "usage": usage })
+                    },
                     gen_ms,
                 );
             }
@@ -1421,12 +1438,77 @@ async fn write_codebuddy_prompt(entry: &super::registry::ChildEntry, payload: St
     ))
 }
 
-// 读取器独占轮次切换。先写不含换行的正文，只有新编号接管后才提交 NDJSON 帧。
-// 断管时旧进程不可能收到完整帧；用户停止则绝不重发。
+fn frame_live(ctx: &RunContext, request: &super::registry::FollowupRequest) -> bool {
+    !request.reply.is_closed()
+        && ctx
+            .core
+            .registry
+            .get(&request.run_id)
+            .is_some_and(|next| !next.killed.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+// 开始写之前仍能无损取消并恢复登记。写入半帧后则只能关闭旧进程。
+fn begin_claude_frame(
+    ctx: &RunContext,
+    state: &mut TurnState,
+    request: super::registry::FollowupRequest,
+) -> Option<super::registry::FollowupRequest> {
+    if frame_live(ctx, &request) {
+        return Some(request);
+    }
+    ctx.core.park_input(state);
+    let _ = request.reply.send(Err("CCGUI_FOLLOWUP_CHANGED".into()));
+    None
+}
+
+// 正文不含 NDJSON 换行。并行读取旧轮 stdout，通常在切换编号后才提交换行。
+pub(super) async fn stage_claude_frame(
+    mut request: super::registry::FollowupRequest,
+) -> super::registry::FollowupRequest {
+    if let (Some(mut guard), Some(payload)) = (request.stdin.take(), request.payload.take()) {
+        let ok = if let Some(stdin) = guard.as_mut() {
+            matches!(
+                tokio::time::timeout(READER_SETTLE_GRACE, stdin.write_all(payload.as_bytes()))
+                    .await,
+                Ok(Ok(()))
+            )
+        } else {
+            false
+        };
+        if ok {
+            request.stdin = Some(guard);
+        } else {
+            // 超时或出错时管道可能已残留半帧，必须关闭写端，禁止后续控制回复拼接。
+            *guard = None;
+        }
+    } else {
+        request.stdin = None;
+    }
+    request
+}
+
+async fn finish_frame(request: &mut super::registry::FollowupRequest) -> bool {
+    let Some(mut guard) = request.stdin.take() else {
+        return false;
+    };
+    let Some(writer) = guard.as_mut() else {
+        return false;
+    };
+    let ok = matches!(
+        tokio::time::timeout(READER_SETTLE_GRACE, writer.write_all(b"\n")).await,
+        Ok(Ok(()))
+    );
+    if !ok {
+        *guard = None;
+    }
+    ok
+}
+
 pub(super) async fn accept_claude_turn(
     ctx: &mut RunContext,
     state: &mut TurnState,
     request: &mut super::registry::FollowupRequest,
+    queued: bool,
 ) -> Result<bool, String> {
     use std::sync::atomic::Ordering::SeqCst;
     let registry = &ctx.core.registry;
@@ -1434,32 +1516,19 @@ pub(super) async fn accept_claude_turn(
         .native_session_id
         .clone()
         .ok_or("CCGUI_FOLLOWUP_CHANGED")?;
-    let next = registry
-        .get(&request.run_id)
-        .ok_or("CCGUI_FOLLOWUP_CHANGED")?;
     if ctx.killed.load(SeqCst) {
         return Err("CCGUI_FOLLOWUP_CHANGED".into());
     }
-    if next.killed.load(SeqCst) || request.reply.is_closed() {
-        if let Some(prefs) = ctx.core.followup.clone() {
-            state.followup_rx =
-                Some(registry.set_awaiting_followup(&session, &ctx.core.run_id, prefs));
-        }
+    // 半帧不可撤销，取消后必须关闭管道，不能把半帧留给下一条消息。
+    if request.reply.is_closed() {
+        let registry = Arc::clone(registry);
+        let old = ctx.core.run_id.clone();
+        tokio::task::spawn_blocking(move || registry.kill(&old));
         return Err("CCGUI_FOLLOWUP_CHANGED".into());
     }
-    let stdin = request.stdin.as_mut().and_then(|guard| guard.as_mut());
-    let mut writer = None;
-    if let (Some(stdin), Some(payload)) = (stdin, request.payload.as_ref()) {
-        if matches!(
-            tokio::time::timeout(READER_SETTLE_GRACE, stdin.write_all(payload.as_bytes())).await,
-            Ok(Ok(()))
-        ) {
-            writer = Some(stdin);
-        }
-    }
-    let activated =
-        registry.switch_claude_turn(&session, &ctx.core.run_id, &next.run_id, writer.is_some());
-    let (Ok(entry), Some(writer)) = (&activated, writer) else {
+    let reuse = queued || request.stdin.is_some();
+    let activated = registry.switch_claude_turn(&session, &ctx.core.run_id, &request.run_id, reuse);
+    let (Ok(entry), true) = (&activated, reuse) else {
         let registry = Arc::clone(registry);
         let run = ctx.core.run_id.clone();
         tokio::task::spawn_blocking(move || registry.kill(&run))
@@ -1479,12 +1548,7 @@ pub(super) async fn accept_claude_turn(
     }
     *state = begin_process_turn(ctx);
     state.pending_background_tasks = pending;
-    if ctx.killed.load(SeqCst)
-        || !matches!(
-            tokio::time::timeout(READER_SETTLE_GRACE, writer.write_all(b"\n")).await,
-            Ok(Ok(()))
-        )
-    {
+    if ctx.killed.load(SeqCst) || (!queued && !finish_frame(request).await) {
         ctx.dispatch_event(state, EngineEvent::Error("Claude stdin closed".into()));
     }
     Ok(true)
@@ -1589,7 +1653,47 @@ pub(crate) async fn run_process_reader(
     } else {
         None
     };
+    use super::registry::FollowupRequest;
+    enum Frame {
+        Idle,
+        Writing {
+            write: std::pin::Pin<Box<dyn std::future::Future<Output = FollowupRequest> + Send>>,
+            needs_reply: bool,
+        },
+        Staged {
+            request: FollowupRequest,
+            needs_reply: bool,
+        },
+        // The old turn needs a control response to finish. Only in this case
+        // submit the line before switching routes. Never retry a queued line.
+        Queued(FollowupRequest),
+    }
+    let mut frame = Frame::Idle;
     'read: loop {
+        let handoff = !matches!(frame, Frame::Idle);
+        let can_commit =
+            state.saw_done || (state.awaiting_followup && state.pending_background_tasks > 0);
+        frame = match std::mem::replace(&mut frame, Frame::Idle) {
+            Frame::Staged {
+                mut request,
+                needs_reply: true,
+            } if !can_commit && request.stdin.is_some() => {
+                if !frame_live(&ctx, &request) || !finish_frame(&mut request).await {
+                    ctx.dispatch_event(
+                        &mut state,
+                        EngineEvent::Error("CCGUI_FOLLOWUP_CHANGED".into()),
+                    );
+                    break;
+                }
+                Frame::Queued(request)
+            }
+            other => other,
+        };
+        let queued = matches!(frame, Frame::Queued(_));
+        let frame_ready = queued || matches!(frame, Frame::Staged { .. });
+        let followup_deadline = state.followup_deadline;
+        // read_line_capped 可在半行处让出执行权，此时仍不能把剩余字节归入新轮。
+        let can_switch = can_commit && line_buf.is_empty() && !child_exited;
         let deadline = state
             .permission_deadlines
             .iter()
@@ -1598,26 +1702,71 @@ pub(crate) async fn run_process_reader(
         let read = tokio::select! {
             // 已经到达的自动续答优先于待投递消息。只在驻留时排序，不影响其他引擎和权限超时。
             action = async {
-                if let Some(rx) = state.followup_rx.as_mut().filter(|_| !child_exited) {
+                if queued && can_switch {
+                    None
+                } else if (handoff || state.followup_rx.is_some()) && !child_exited {
                     tokio::select! {
                         biased;
-                        line = read_line_capped(&mut reader, &mut line_buf) => Ok(line),
-                        request = rx => Err(request),
+                        line = read_line_capped(&mut reader, &mut line_buf) => Some(line),
+                        request = async { state.followup_rx.as_mut()?.await.ok() }, if !handoff && can_switch => {
+                            state.followup_rx = None;
+                            if let Some(request) = request {
+                                if let Some(mut request) = begin_claude_frame(&ctx, &mut state, request) {
+                                    if request.stdin.is_some() && request.payload.is_some() {
+                                        frame = Frame::Writing {
+                                            write: Box::pin(stage_claude_frame(request)),
+                                            needs_reply: false,
+                                        };
+                                    } else {
+                                        request.stdin = None;
+                                        request.payload = None;
+                                        frame = Frame::Staged {
+                                            request,
+                                            needs_reply: false,
+                                        };
+                                    }
+                                }
+                            }
+                            None
+                        }
+                        Some((request, needs_reply)) = async {
+                            match &mut frame {
+                                Frame::Writing { write, needs_reply } => Some((write.await, *needs_reply)),
+                                _ => None,
+                            }
+                        } => {
+                            frame = Frame::Staged { request, needs_reply };
+                            None
+                        }
+                        _ = std::future::ready(()), if frame_ready && can_switch => None,
                     }
                 } else {
-                    Ok(read_line_capped(&mut reader, &mut line_buf).await)
+                    Some(read_line_capped(&mut reader, &mut line_buf).await)
                 }
             } => match action {
-                Ok(line) => line,
-                Err(request) => {
-                    state.followup_rx = None;
-                    if let Ok(mut request) = request {
-                        let result = accept_claude_turn(&mut ctx, &mut state, &mut request).await;
-                        let _ = request.reply.send(result);
+                Some(line) => line,
+                None => {
+                    if frame_ready && can_switch && line_buf.is_empty() {
+                        if let Frame::Staged { mut request, .. } | Frame::Queued(mut request) =
+                            std::mem::replace(&mut frame, Frame::Idle)
+                        {
+                            if !reset_process_diagnostics(&ctx, stderr_reset.as_ref()).await && !queued {
+                                request.stdin = None;
+                            }
+                            let result = accept_claude_turn(&mut ctx, &mut state, &mut request, queued).await;
+                            let _ = request.reply.send(result);
+                        }
                     }
                     continue;
                 }
             },
+            Some(()) = async {
+                tokio::time::sleep_until(followup_deadline?).await;
+                Some(())
+            } => {
+                ctx.dispatch_event(&mut state, EngineEvent::Error("CCGUI_FOLLOWUP_TIMEOUT".into()));
+                break;
+            }
             Some(decision) = async { decisions.as_mut()?.recv().await }, if !child_exited => {
                 let verdict = if decision.allow { Ok(()) } else { Err(ToolDenial::User) };
                 let result = ctx.core.resolve_tool_permission(
@@ -1687,7 +1836,20 @@ pub(crate) async fn run_process_reader(
         }
         state.saw_any_output = true;
         super::activity::output(&ctx.core.run_id, &ctx.core.engine_id);
-        if serde_json::from_str::<Value>(trimmed).is_err() {
+        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(deadline) = state.followup_deadline.as_mut() {
+                if value["type"] == "system" && value["subtype"] == "api_retry" {
+                    let delay = std::time::Duration::from_millis(
+                        value["retry_delay_ms"].as_u64().unwrap_or(0),
+                    );
+                    if let Some(next) =
+                        (tokio::time::Instant::now() + FOLLOWUP_START_TIMEOUT).checked_add(delay)
+                    {
+                        *deadline = (*deadline).max(next);
+                    }
+                }
+            }
+        } else {
             // Every engine protocol here is NDJSON: a non-JSON line is
             // off-protocol diagnostics (clap usage errors, shell wrapper
             // complaints, node crashes) that no parse_line would keep.
@@ -1735,6 +1897,22 @@ pub(crate) async fn run_process_reader(
                     }
                 }
             }
+            if handoff
+                && !queued
+                && matches!(
+                    event,
+                    EngineEvent::ControlPermission { .. }
+                        | EngineEvent::ElicitationDecline { .. }
+                        | EngineEvent::ControlRequestError { .. }
+                        | EngineEvent::Question { .. }
+                )
+            {
+                if let Frame::Writing { needs_reply, .. } | Frame::Staged { needs_reply, .. } =
+                    &mut frame
+                {
+                    *needs_reply = true;
+                }
+            }
             let idle = match (&event, signature) {
                 (EngineEvent::Done { session_id, .. }, Some(signature))
                     if !child_exited
@@ -1749,7 +1927,8 @@ pub(crate) async fn run_process_reader(
                 }
                 _ => None,
             };
-            ctx.core.dispatch(&mut state, event, idle.is_some());
+            ctx.core
+                .dispatch(&mut state, event, idle.is_some() || handoff);
             let Some((entry, mut resume, exited)) = idle else {
                 continue;
             };
@@ -1821,6 +2000,8 @@ pub(crate) async fn run_process_reader(
         }
     }
 
+    // EOF、超时和退出均不能把未提交的帧留在 stdin 上，也不能让调用方等到 wait() 之后。
+    drop(frame);
     // Last look at the session log: the final response's record may have
     // landed after the last poll tick.
     if let Some(tail) = usage_tail.as_mut() {
@@ -1862,19 +2043,17 @@ pub(crate) async fn run_process_reader(
     let _ = std::fs::remove_file(crate::engine::pi_family::served_models_path(
         &ctx.core.run_id,
     ));
-    // Pending questions die with the run: settle their cards so the UI never
-    // leaves an answerable question pointing at a dead process.
-    for key in [
-        state.native_session_id.clone(),
-        Some(ctx.core.run_id.clone()),
-    ]
-    .into_iter()
-    .flatten()
+    // rekey 保留运行编号。会话别名可能已指向新进程，绝不能通过它清理审批。
+    if ctx
+        .core
+        .registry
+        .get(&ctx.core.run_id)
+        .is_some_and(|entry| entry.pid == ctx.pid && entry.run_id == ctx.core.run_id)
     {
-        for request_id in ctx.core.registry.take_questions(&key) {
+        for request_id in ctx.core.registry.take_questions(&ctx.core.run_id) {
             ctx.dispatch_event(&mut state, EngineEvent::QuestionSettled { request_id });
         }
-        expire_parked_plans(&ctx.core, &mut state, &key);
+        expire_parked_plans(&ctx.core, &mut state, &ctx.core.run_id);
     }
     // Drain this run's registry entries: under the native session id after
     // rekey, and under the run id when the session id never arrived.
@@ -2817,5 +2996,31 @@ mod plan_dispatch_tests {
                 .contains("could not be persisted"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_claude_frame_closes_stdin_on_write_timeout() {
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take()));
+        let guard = Arc::clone(&stdin).lock_owned().await;
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        let request = super::super::registry::FollowupRequest {
+            run_id: "r-timeout".into(),
+            payload: Some("x".repeat(512 * 1024)),
+            stdin: Some(guard),
+            reply,
+        };
+        let returned = stage_claude_frame(request).await;
+        assert!(returned.stdin.is_none());
+        assert!(
+            stdin.lock().await.is_none(),
+            "timed-out partial frame must close stdin so later control replies cannot splice"
+        );
+        let _ = child.kill().await;
     }
 }

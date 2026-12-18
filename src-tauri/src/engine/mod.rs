@@ -2,6 +2,7 @@ mod activity;
 pub mod agy;
 pub mod claude;
 mod claude_channel;
+mod launch_signature;
 
 /// Claude 渠道下的实际模型名（opus/sonnet/haiku/fable 别名 → 渠道的槽位模型，
 /// `default` → 渠道默认）。后台复盘直接对渠道发 HTTP，需要和 spawn 用同一份
@@ -557,7 +558,7 @@ fn honors_native_compact(engine: &str) -> bool {
 
 /// Resolved launch parameters for one send: request, binary, built command.
 struct Launch {
-    channel_digest: [u8; 32],
+    claude_signature: Option<[u8; 32]>,
     comparison_model: Option<Option<String>>,
     req: SendRequest,
     bin: String,
@@ -764,21 +765,21 @@ fn prepare_launch(
             wsl,
         )
     });
-    // 仅保留渠道快照摘要。环境变量排序后再哈希，避免 HashMap 遍历顺序影响复用。
-    let mut channel = [0; 32];
-    if engine == "claude" {
-        use sha2::{Digest, Sha256};
-        let env: std::collections::BTreeMap<_, _> = channel_env.iter().collect();
-        let mut hash = Sha256::new();
-        let thinking = provider
-            .as_ref()
-            .and_then(|p| p.pointer("/settingsConfig/alwaysThinkingEnabled"));
-        serde_json::to_writer(&mut hash, &(provider.is_some(), thinking, env))
-            .map_err(|e| e.to_string())?;
-        channel = hash.finalize().into();
-    }
+    let claude_signature = if engine == "claude" && req.computer_use != Some(true) {
+        let claude_home = engine_home(Some("CLAUDE_CONFIG_DIR"), ".claude");
+        let claude_user_json = crate::mcp::config::claude_user_config_path();
+        launch_signature::claude_digest(
+            &built.command,
+            &built.cleanup_files,
+            &req.workspace,
+            &claude_home,
+            &claude_user_json,
+        )
+    } else {
+        None
+    };
     Ok(Launch {
-        channel_digest: channel,
+        claude_signature,
         comparison_model,
         req,
         bin,
@@ -1050,10 +1051,11 @@ async fn send_message_inner_with_sink(
         .filter(|_| claude_chat)
         .and_then(|id| state.processes.awaiting_followup(id));
     let (killed, reader_abort) = reserve_chat_run(
-        state,
+        &state.processes,
         session_id.as_deref(),
         &run_id,
         claude_chat && parked.is_none(),
+        parked.as_ref().map(|p| p.run_id.as_str()),
     )?;
     let reserved = run_id.clone();
     let result = send_reserved(
@@ -1089,10 +1091,11 @@ async fn send_message_inner_with_sink(
 /// owns the run's killed/reader_abort handles so Stop landing during launch
 /// still settles the turn; every error path drops the reservation.
 fn reserve_chat_run(
-    state: &crate::AppState,
+    processes: &registry::ProcessRegistry,
     session_id: Option<&str>,
     run_id: &str,
     require_idle: bool,
+    replacing: Option<&str>,
 ) -> Result<
     (
         Arc<std::sync::atomic::AtomicBool>,
@@ -1102,15 +1105,20 @@ fn reserve_chat_run(
 > {
     let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader_abort = Arc::new(std::sync::OnceLock::new());
-    let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
-    state.processes.ensure_session_not_editing(session_id)?;
+    let mut map = processes.0.lock().map_err(|e| e.to_string())?;
+    processes.ensure_session_not_editing(session_id)?;
     if require_idle && session_id.is_some_and(|id| map.contains_key(id)) {
         return Err("CCGUI_FOLLOWUP_CHANGED".into());
     }
     if map.contains_key(run_id) {
         return Err("run id already active".into());
     }
-    if registry::active_run_count(&map) >= MAX_CONCURRENT_RUNS {
+    // The replacement borrows exactly one live slot, including a fallback
+    // launch: switch_claude_turn retires the old process before spawning.
+    let shares_slot = session_id
+        .and_then(|id| map.get(id))
+        .is_some_and(|entry| Some(entry.run_id.as_str()) == replacing && entry.pid != 0);
+    if registry::active_run_count(&map) >= MAX_CONCURRENT_RUNS + usize::from(shares_slot) {
         return Err(format!(
             "too many concurrent runs ({MAX_CONCURRENT_RUNS}); wait for one to finish"
         ));
@@ -1240,14 +1248,8 @@ async fn deliver_to_idle_followup(
         _ => None,
     };
     let (reply, result) = tokio::sync::oneshot::channel();
-    if !registry.take_awaiting_followup(parked) {
-        return Err("CCGUI_FOLLOWUP_CHANGED".into());
-    }
-    let sender = parked
-        .sender
-        .lock()
-        .map_err(|e| e.to_string())?
-        .take()
+    let sender = registry
+        .take_awaiting_followup(parked)
         .ok_or("CCGUI_FOLLOWUP_CHANGED")?;
     sender
         .send(registry::FollowupRequest {
@@ -1333,15 +1335,9 @@ async fn send_reserved(
     let followup =
         (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| registry::FollowupPrefs {
             workspace: launch.req.workspace.clone(),
-            channel_digest: launch.channel_digest,
-            additional_dirs: launch.req.additional_dirs.clone(),
-            model: launch.req.model.clone(),
-            effort: launch.req.effort.clone(),
-            permission: launch.req.permission.clone(),
+            bin: launch.bin.clone(),
+            signature: launch.claude_signature,
             provider_id: launch.req.provider_id.clone(),
-            memory_bot: launch.req.memory_bot.clone(),
-            allowed_tools: launch.req.allowed_tools.clone(),
-            computer_use: launch.req.computer_use == Some(true),
         });
     if let Some(waiting) = parked {
         let compatible = followup
@@ -1656,7 +1652,7 @@ async fn send_reserved(
         );
     }
 
-    let (stderr_buf, stderr_reset) = if signature.is_some() {
+    let (stderr_buf, stderr_reset) = if signature.is_some() || followup.is_some() {
         let (buffer, reset) = reader::spawn_reusable_stderr_capture(stderr);
         (buffer, Some(reset))
     } else {
@@ -3368,15 +3364,9 @@ mod retry_lifecycle_tests {
     fn test_followup_prefs() -> registry::FollowupPrefs {
         registry::FollowupPrefs {
             workspace: Default::default(),
-            channel_digest: [0; 32],
-            additional_dirs: Vec::new(),
-            model: None,
-            effort: None,
-            permission: None,
+            bin: "claude".into(),
+            signature: Some([0; 32]),
             provider_id: None,
-            memory_bot: None,
-            allowed_tools: None,
-            computer_use: false,
         }
     }
 
@@ -3432,7 +3422,14 @@ mod retry_lifecycle_tests {
 
         let parked = registry.awaiting_followup("s-1").unwrap();
         core.dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 0 });
+        assert!(
+            registry.is_awaiting_followup("bg-run"),
+            "MCP still awaits the final answer"
+        );
+        assert!(registry.awaiting_followup("s-1").is_none());
+        assert!(registry.take_awaiting_followup(&parked).is_none());
         core.dispatch_event(&mut state, EngineEvent::Delta("later".to_string()));
+        assert!(state.followup_deadline.is_none());
         let send = deliver_to_idle_followup(&registry, &parked, "new", Some("late".into())).await;
         assert_eq!(send.unwrap_err(), "CCGUI_FOLLOWUP_CHANGED");
         assert!(
@@ -4038,8 +4035,9 @@ mod retry_lifecycle_tests {
         let parked = registry.awaiting_followup("session").unwrap();
         let send = deliver_to_idle_followup(&registry, &parked, "new", payload);
         let accept = async {
-            let mut request = state.followup_rx.take().unwrap().await.unwrap();
-            let result = reader::accept_claude_turn(ctx, state, &mut request).await;
+            let request = state.followup_rx.take().unwrap().await.unwrap();
+            let mut request = reader::stage_claude_frame(request).await;
+            let result = reader::accept_claude_turn(ctx, state, &mut request, false).await;
             request.reply.send(result).unwrap();
         };
         tokio::join!(send, accept).0
@@ -4073,16 +4071,24 @@ mod retry_lifecycle_tests {
     async fn send_with_drifted_settings_kills_the_idle_process_and_falls_back() {
         let (mut ctx, mut state) = parked_claude().await;
         let mut prefs = test_followup_prefs();
-        prefs.model = Some("opus".into());
+        prefs.signature = Some([1; 32]);
         assert!(!ctx.core.followup.as_ref().unwrap().can_reuse(&prefs));
         assert!(!submit_parked(&mut ctx, &mut state, None).await.unwrap());
         assert!(ctx.killed.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
+    fn different_resolved_claude_program_requires_restart() {
+        let original = test_followup_prefs();
+        let mut next = original.clone();
+        next.bin = "/opt/other/claude".into();
+        assert!(!original.can_reuse(&next));
+    }
+
+    #[test]
     fn plain_send_never_reuses_a_parked_computer_use_process() {
         let mut prefs = test_followup_prefs();
-        prefs.computer_use = true;
+        prefs.signature = None;
         assert!(!prefs.can_reuse(&test_followup_prefs()));
         assert!(!prefs.can_reuse(&prefs));
     }

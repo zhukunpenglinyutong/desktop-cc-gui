@@ -15,7 +15,7 @@ import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./store/stream"
 import { selectActiveMonitorStatuses } from "./active-monitor";
 import { listenComputerUseEscape, listenEngineEvents } from "@/lib/events";
 import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./store/engine-events";
-import { registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
+import { registerRuntimeSwitchHooks, registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { startPluginChatRun, interruptPluginChatRun } from "@/features/plugins/runtime/session-run-bridge";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
@@ -2878,6 +2878,29 @@ describe("插件续接原生会话", () => {
     useChatStore.setState({ sessions: [target] });
   });
 
+  it("宿主冲突不污染用户草稿", async () => {
+    useChatStore.getState().setDraft(key, "个人草稿");
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(Error("CCGUI_FOLLOWUP_CHANGED"));
+    await expect(startPluginChatRun("host-conflict", def)).rejects.toThrow("CCGUI_FOLLOWUP_CHANGED");
+    expect(useChatStore.getState().drafts[key]).toBe("个人草稿");
+    expect(useChatStore.getState().bySession[key].messages).toEqual([]);
+  });
+
+  it.each(["done", "error"] as const)("插件在回执前收到 %s 仍只结算一次", async kind => {
+    const seen: string[] = [];
+    const dispose = pluginBus.on("plugin-run://early-host", e => seen.push((e as {kind:string}).kind));
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({runId}) => {
+        handleEngineEvents([{ ...def, runId: runId!, seq: 1, kind, data: kind === "done" ? {} : "early failure" }], engineDeps());
+        return {runId: runId!, sessionId: target.sessionId};
+      });
+      await startPluginChatRun("early-host", def);
+      expect(seen).toEqual(["started", kind]);
+    } finally {
+      dispose();
+    }
+  });
+
   it.each(["插件中心", "插件页签"])("从%s续接时显示聊天并保留历史", async (surface) => {
     if (surface === "插件中心") usePluginHubStore.getState().openHub();
     else usePluginTabsStore.getState().openTab("plugin:board");
@@ -3285,5 +3308,212 @@ describe("selectSession tab-switch stability", () => {
     await useChatStore.getState().selectSession("codex", "s-b", "/ws");
     expect(useChatStore.getState().openTabs).toBe(openTabsBefore);
     expect(useChatStore.getState().active).toBe(tabB);
+  });
+});
+
+describe("Claude parked send ownership", () => {
+  const tab = { engine: "claude", sessionId: "ownership", workspacePath: WS };
+  const key = "claude/ownership";
+  const get = useChatStore.getState;
+  beforeEach(() => {
+    resetStore();
+    useChatStore.setState({ active: tab, openTabs: [tab], composerAttachments: {},
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
+  });
+
+  it.each([true, false])("resends only the original computer-use grant (%s)", async original => {
+    const guard = vi.spyOn(await import("./computer-use"), "computerUseRefusalKey").mockReturnValue(null);
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+        handleEngineEvents([{ ...tab, runId: runId!, kind: "done", seq: 1, data: {} }], engineDeps());
+        return { runId: runId!, sessionId: tab.sessionId };
+      }).mockRejectedValueOnce(Error("CCGUI_FOLLOWUP_CHANGED"));
+      await get().send("original", [], { computerUse: original });
+      await get().send("withdrawn", [], { computerUse: !original });
+      await get().resendLastUser(key);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: "original", computerUse: original }));
+    } finally {
+      guard.mockRestore();
+    }
+  });
+
+  it.each(["CCGUI_FOLLOWUP_CHANGED", "invalid image"])("restores a rejected send after the queue takes over (%s)", async failure => {
+    await get().init();
+    useChatStore.setState({ active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
+    const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    const e = { ...tab, runId: "parked-owner" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      get().setDraft(key, "new");
+      get().queueMessage("queued", [], undefined, tab);
+      emit([{ ...e, seq: 2, kind: "turn_resumed", data: null },
+        { ...e, seq: 3, kind: "delta", data: "background" },
+        { ...e, seq: 4, kind: "done", data: {} }]);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+      throw Error(failure);
+    }).mockImplementationOnce(async ({runId}) => ({runId: runId!, sessionId: tab.sessionId}));
+    await get().send("unsent", ["old.png"]);
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual(["background", "queued"]);
+    expect(get().drafts[key]).toBe("unsent\nnew");
+    expect(get().composerAttachments[key].images).toEqual(["old.png"]);
+    expect(get().bySession[key].streaming).toBe(true);
+  });
+
+  it("replays a legacy backend's early answer after its ACK confirms ownership", async () => {
+    const finished = vi.fn();
+    const dispose = registerTurnHooks("test.legacy-owner", { afterTurn: finished });
+    const e = { ...tab, runId: "legacy-owner" };
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+        handleEngineEvents([
+          ...Array.from({ length: 300 }, (_, seq) => ({ ...e, seq, kind: "delta" as const, data: "字" })),
+          { ...e, seq: 300, kind: "done", data: {} },
+        ], engineDeps());
+        expect(finished).not.toHaveBeenCalled();
+        return { runId: e.runId, sessionId: e.sessionId };
+      });
+      await get().send("local", []);
+      await vi.waitFor(() => expect(finished).toHaveBeenCalledTimes(1));
+      expect(finished.mock.calls[0][0]).toMatchObject({ status: "completed", runId: e.runId });
+      expect(get().bySession[key].messages.map(m => m.text)).toEqual(["local", "字".repeat(300)]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it.each(["beforeSwitch", "beforeTurn"])("withdraws a send replaced during %s without losing its draft", async hook => {
+    await get().init();
+    useChatStore.setState({ active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
+    const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const pause = () => { entered.resolve(); return gate.promise; };
+    if (hook === "beforeSwitch") {
+      useChatStore.setState({ pendingRuntimeSwitch: {
+        sourceEngine: "codex", sourceSessionId: "source", targetEngine: tab.engine,
+        targetSessionId: tab.sessionId, workspacePath: tab.workspacePath,
+      } });
+    }
+    const dispose = hook === "beforeSwitch"
+      ? registerRuntimeSwitchHooks("test.prepare-queue", { beforeSwitch: pause })
+      : registerTurnHooks("test.prepare-queue", { beforeTurn: pause });
+    try {
+      const first = get().send("unsent", ["lost.png"]);
+      await entered.promise;
+      get().queueMessage("queued", [], undefined, tab);
+      const e = { ...tab, runId: "parked-owner" };
+      emit([{ ...e, seq: 2, kind: "turn_resumed", data: null },
+        { ...e, seq: 3, kind: "delta", data: "background" },
+        { ...e, seq: 4, kind: "done", data: {} }]);
+      gate.resolve();
+      await first;
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      expect(get().bySession[key].messages.map(m => m.text)).toEqual(["background", "queued"]);
+      expect(get().drafts[key]).toBe("unsent");
+      expect(get().composerAttachments[key].images).toEqual(["lost.png"]);
+    } finally {
+      gate.resolve();
+      dispose();
+    }
+  });
+
+  it("keeps an automatically resumed run alive after an image error", async () => {
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      const e = { ...tab, runId: "parked-owner" };
+      handleEngineEvents([{ ...e, seq: 2, kind: "turn_resumed", data: null },
+        { ...e, seq: 3, kind: "delta", data: "background" }], engineDeps());
+      throw Error("image not found");
+    });
+    await get().send("rejected", ["missing.png"]);
+    expect(get().bySession[key].streaming).toBe(true);
+    expect(get().streamingByKey[key]).toBe(true);
+    expect(get().drafts[key]).toBe("rejected");
+    handleEngineEvents([{ ...tab, runId: "parked-owner", seq: 3, kind: "done", data: {} }], engineDeps());
+  });
+
+  it("settles an oversized early answer and marks the local history for recovery", async () => {
+    const e = { ...tab, runId: "large-legacy" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([
+        { ...e, seq: 0, kind: "delta", data: "大".repeat(1024 * 1024) },
+        { ...e, seq: 1, kind: "done", data: {} },
+      ], engineDeps());
+      return { runId: e.runId, sessionId: e.sessionId };
+    });
+    await get().send("local", []);
+    expect(get().bySession[key].streaming).toBe(false);
+    expect(get().bySession[key].historyEvicted).toBe(true);
+  });
+
+  it("reloads history after done when oversized early events arrived before ACK", async () => {
+    const e = { ...tab, runId: "large-still-streaming" };
+    const meta = {
+      engine: tab.engine,
+      sessionId: tab.sessionId,
+      workspacePath: "/w",
+      title: "t",
+      updatedAt: new Date().toISOString(),
+      messageCount: 1,
+    };
+    const reloadSession = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ sessions: [meta] as never, reloadSession });
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([
+        { ...e, seq: 0, kind: "delta", data: "大".repeat(1024 * 1024) },
+      ], engineDeps());
+      return { runId: e.runId, sessionId: e.sessionId };
+    });
+    await get().send("local", []);
+    await Promise.resolve();
+    expect(get().bySession[key].streaming).toBe(true);
+    expect(get().bySession[key].historyEvicted).toBe(true);
+    expect(reloadSession).not.toHaveBeenCalled();
+
+    handleEngineEvents([{ ...e, seq: 1, kind: "done", data: {} }], engineDeps());
+    await Promise.resolve();
+    expect(get().bySession[key].streaming).toBe(false);
+    expect(reloadSession).toHaveBeenCalledTimes(1);
+    expect(reloadSession).toHaveBeenCalledWith(meta);
+  });
+
+  it("preserves alternating early thinking and text beyond the old event cap", async () => {
+    const e = { ...tab, runId: "mixed-legacy" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([
+        ...Array.from({ length: 300 }, (_, seq) => ({ ...e, seq,
+          kind: seq % 2 ? "thinking" as const : "delta" as const, data: String(seq) + "|" })),
+        { ...e, seq: 300, kind: "done", data: {} },
+      ], engineDeps());
+      return { runId: e.runId, sessionId: e.sessionId };
+    });
+    await get().send("local", []);
+    const rows = get().bySession[key].messages.slice(1);
+    for (const [offset, role] of ["assistant", "thinking"].entries()) {
+      expect(rows.filter(m => m.role === role).map(m => m.text).join("")).toBe(
+        Array.from({ length: 150 }, (_, i) => (2 * i + offset) + "|").join(""),
+      );
+    }
+    expect(get().bySession[key].streaming).toBe(false);
+  });
+
+  it("does not give a foreign turn the local afterTurn hook", async () => {
+    const finished = vi.fn();
+    const dispose = registerTurnHooks("test.foreign", { afterTurn: finished });
+    const e = { ...tab, runId: "foreign-owner" };
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+        handleEngineEvents([{ ...e, seq: 1, kind: "launch", data: {} },
+          { ...e, seq: 2, kind: "delta", data: "remote" }], engineDeps());
+        throw Error("CCGUI_FOLLOWUP_CHANGED");
+      });
+      await get().send("local", []);
+      handleEngineEvents([{ ...e, seq: 3, kind: "done", data: {} }], engineDeps());
+      await vi.waitFor(() => expect(finished).toHaveBeenCalledTimes(1));
+      expect(finished.mock.calls[0][0].status).toBe("failed");
+      expect(get().bySession[key].messages.map(m => m.text)).toContain("remote");
+    } finally {
+      dispose();
+    }
   });
 });
