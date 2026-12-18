@@ -1273,7 +1273,7 @@ mod registry_tests {
             registry.insert(id.clone(), stub_entry(&id, 0));
         }
         let reserve =
-            |id, old| super::super::reserve_chat_run(&registry, Some("session"), id, false, old);
+            |id, old| super::super::reserve_chat_run(&registry, "claude", Some("session"), id, false, old);
         assert!(reserve("new", None).is_err());
         assert!(reserve("new", Some("other")).is_err());
         assert!(reserve("new", Some("old")).is_ok());

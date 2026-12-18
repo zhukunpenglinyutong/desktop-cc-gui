@@ -2,10 +2,20 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type * as Platform from "@/lib/platform";
+
+const platform = vi.hoisted(() => ({ isWeb: false }));
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof Platform>()),
+  get isWeb() { return platform.isWeb; },
+}));
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     // The bin-path / custom-models rows read AppSettings on mount.
-    getAppSettings: () => Promise.resolve({ customModels: {} }),
+    getAppSettings: vi.fn(async () => ({ customModels: {} })),
+    updateAppSettings: vi.fn(async () => {}),
+    getOmpWorkspaceExtensions: vi.fn(),
+    setOmpWorkspaceExtensions: vi.fn(),
   },
 }));
 // The auth section owns its own ipc state; CliConfigBody only places it.
@@ -15,6 +25,8 @@ vi.mock("./PiFamilyAuthSection", () => ({
 
 import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 import i18n from "@/lib/i18n";
+import { ipc } from "@/lib/ipc";
+import { CliEngineSettingsCard } from "./CliEngineSettingsCard";
 import { CliConfigBody } from "./CliConfigBody";
 import type { CliConfigState } from "./useCliConfig";
 
@@ -179,5 +191,138 @@ describe("CliEngineSettingsCard official edit entry", () => {
     expect(container.textContent).not.toContain(
       i18n.t("settings.cliCustomHome", { name: CLI_DISPLAY_NAMES.codex }),
     );
+  });
+});
+
+describe("workspace extension switches", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const read = vi.mocked(ipc.getOmpWorkspaceExtensions);
+  const write = vi.mocked(ipc.setOmpWorkspaceExtensions);
+
+  beforeEach(() => {
+    platform.isWeb = false;
+    read.mockReset().mockResolvedValue(false);
+    write.mockReset().mockImplementation(async (enabled) => enabled);
+    vi.mocked(ipc.updateAppSettings).mockClear();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  async function render(over: Partial<CliConfigState> = {}) {
+    await act(async () => root.render(<CliEngineSettingsCard cli={makeCli(over)} onEditOfficial={() => {}} />));
+  }
+
+  function toggle() {
+    return container.querySelector<HTMLInputElement>('[data-setting-anchor="cliWorkspaceExtensions"] input[role="switch"]')!;
+  }
+
+  it("persists OMP separately from app settings and reads it on remount", async () => {
+    await render({ engine: "omp" });
+    expect(toggle().checked).toBe(false);
+    await act(async () => toggle().click());
+    expect(write).toHaveBeenCalledWith(true);
+    expect(toggle().checked).toBe(true);
+    await render({ engine: "pi" });
+    read.mockResolvedValueOnce(true);
+    await render({ engine: "omp" });
+    expect(toggle().checked).toBe(true);
+    await act(async () => toggle().click());
+    expect(write).toHaveBeenLastCalledWith(false);
+    expect(toggle().checked).toBe(false);
+    expect(ipc.updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it("disables pending saves and allows retry after a rejected write", async () => {
+    const pending = Promise.withResolvers<boolean>();
+    write.mockReturnValueOnce(pending.promise);
+    await render({ engine: "omp" });
+    await act(async () => toggle().click());
+    expect(toggle().disabled).toBe(true);
+    expect(toggle().checked).toBe(false);
+    await act(async () => pending.reject(new Error("read-only")));
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().checked).toBe(false);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(i18n.t("settings.cliWorkspaceExtensionsSaveFailed"));
+    await act(async () => toggle().click());
+    expect(toggle().checked).toBe(true);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("shows the committed state after losing the write reply", async () => {
+    await render({ engine: "omp" });
+    write.mockRejectedValueOnce(new Error("no reply"));
+    read.mockResolvedValueOnce(true);
+    await act(async () => toggle().click());
+    expect(toggle().checked).toBe(true);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it.each([true, false])("shows the committed value %s when a change was declined", async (committed) => {
+    read.mockResolvedValue(committed);
+    await render({ engine: "omp" });
+    write.mockResolvedValueOnce(committed);
+    await act(async () => toggle().click());
+    expect(write).toHaveBeenCalledWith(!committed);
+    expect(toggle().checked).toBe(committed);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(i18n.t("settings.cliWorkspaceExtensionsSaveFailed"));
+  });
+
+  it("does not change a newly mounted switch when a previous load finishes", async () => {
+    const pending = Promise.withResolvers<boolean>();
+    read.mockReturnValueOnce(pending.promise);
+    await render({ engine: "omp" });
+    expect(toggle().disabled).toBe(true);
+    await act(async () => toggle().click());
+    expect(write).not.toHaveBeenCalled();
+    await render({ engine: "pi" });
+    await render({ engine: "omp" });
+    await act(async () => pending.resolve(true));
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().checked).toBe(false);
+  });
+
+  it.each(["initial", "readback"])("shows an unknown state on %s read failure", async (phase) => {
+    if (phase === "readback") {
+      await render({ engine: "omp" });
+      write.mockRejectedValueOnce(new Error("no reply"));
+    }
+    read.mockRejectedValueOnce(new Error("unavailable"));
+    if (phase === "readback") await act(async () => toggle().click());
+    else await render({ engine: "omp" });
+    expect(toggle().disabled).toBe(true);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(i18n.t("settings.cliWorkspaceExtensionsUnknown"));
+    await act(async () => toggle().click());
+    expect(write).toHaveBeenCalledTimes(phase === "readback" ? 1 : 0);
+  });
+
+  it.each([{ enabled: false }, { busy: true }])("blocks keyboard or pointer changes when the CLI is unavailable: %j", async (over) => {
+    await render({ engine: "omp", ...over });
+    expect(toggle().disabled).toBe(true);
+    await act(async () => toggle().click());
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("omits the OMP permission on Web without reading it", async () => {
+    platform.isWeb = true;
+    await render({ engine: "omp" });
+    expect(toggle()).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("does not offer the workspace-scoped Pi trust action as a global switch", async () => {
+    await render({ engine: "pi" });
+    expect(toggle()).toBeNull();
+  });
+
+  it("does not offer the extension switch for unrelated engines", async () => {
+    await render({ engine: "claude" });
+    expect(toggle()).toBeNull();
   });
 });

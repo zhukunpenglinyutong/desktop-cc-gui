@@ -194,6 +194,7 @@ pub(super) fn redact_secrets(text: &str) -> String {
 /// Mutable per-run streaming state shared by the reader loop's dispatch.
 pub(crate) struct TurnState {
     seq: u64,
+    slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
     pub(crate) native_session_id: Option<String>,
     #[cfg(any(windows, test))]
     new_agy_workspace: Option<String>,
@@ -227,6 +228,7 @@ impl TurnState {
     pub(crate) fn new(preassigned: Option<String>) -> Self {
         Self {
             seq: 0,
+            slash_catalog: None,
             native_session_id: preassigned,
             #[cfg(any(windows, test))]
             new_agy_workspace: None,
@@ -1109,9 +1111,13 @@ impl TurnCore {
                 );
             }
             EngineEvent::SlashCommands(commands) => {
-                // Not a chat event: the `/` picker's catalog merges this
-                // workspace-scoped snapshot on its next fetch.
-                crate::slash_commands::record_advertised(&self.run_id, commands);
+                // CodeBuddy shares the parser, but the picker only exposes
+                // Claude's built-ins and plugins. Never mix the two catalogs.
+                if self.engine_id == "claude" {
+                    if let Some(catalog) = &state.slash_catalog {
+                        catalog.record(commands);
+                    }
+                }
             }
             EngineEvent::BackgroundTasks { pending } => {
                 state.pending_background_tasks = pending;
@@ -1583,6 +1589,7 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
         ctx,
         None,
         None,
+        None,
         #[cfg(windows)]
         None,
     )
@@ -1594,6 +1601,7 @@ pub(crate) async fn run_process_reader(
     mut ctx: RunContext,
     signature: Option<([u8; 32], String)>,
     stderr_reset: Option<StderrReset>,
+    slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
     #[cfg(windows)] new_agy_workspace: Option<String>,
 ) {
     let (signature, workspace) = signature.unzip();
@@ -1640,6 +1648,7 @@ pub(crate) async fn run_process_reader(
     let mut child_exited = false;
     let mut idle_exit = None;
     let mut state = begin_process_turn(&ctx);
+    state.slash_catalog = slash_catalog;
     #[cfg(windows)]
     {
         state.new_agy_workspace = new_agy_workspace;
@@ -2241,6 +2250,48 @@ mod staging_tests {
     struct Noop;
     impl event_sink::Emit for Noop {
         fn emit_json(&self, _: &str, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn slash_commands_only_accept_claude_init_and_ignore_late_reports() {
+        let home = std::env::temp_dir().join(format!("slash-run-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        let path = home.to_str().unwrap();
+        db.0.lock()
+            .execute("INSERT INTO workspaces(id,path,name) VALUES('w',?1,'test')", [path])
+            .unwrap();
+        let catalog = crate::slash_commands::snapshot::open(&db, path, &home).unwrap();
+        let init = |engine: &str, names: Value, ended: bool| {
+            let core = TurnCore {
+                sink: event_sink::EventSink::new(Arc::new(Noop)),
+                registry: Arc::new(ProcessRegistry::default()),
+                engine_id: engine.into(),
+                run_id: uuid::Uuid::new_v4().to_string(),
+                db: None,
+                followup: None,
+            };
+            let mut state = TurnState::new(None);
+            state.slash_catalog = Some(Arc::clone(&catalog));
+            state.saw_done = ended;
+            let line = serde_json::json!({
+                "type": "system", "subtype": "init", "slash_commands": names,
+            });
+            let mut events = Vec::new();
+            crate::engine::engine_by_id(engine).unwrap().parse_line(&line.to_string(), &mut events);
+            for event in events {
+                core.dispatch_event(&mut state, event);
+            }
+        };
+        init("claude", serde_json::json!(["loop"]), false);
+        init("codebuddy", serde_json::json!(["approve"]), false);
+        init("claude", serde_json::json!(["late"]), true);
+        assert_eq!(catalog.names(), ["loop"]);
+        init("claude", serde_json::json!([]), false);
+        assert!(catalog.names().is_empty());
+        crate::slash_commands::snapshot::forget(&db, "w");
+        drop(db);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[tokio::test]
