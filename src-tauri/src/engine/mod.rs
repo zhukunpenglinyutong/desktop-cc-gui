@@ -408,6 +408,7 @@ fn fallback_home() -> PathBuf {
 pub struct SendResult {
     pub run_id: String,
     pub session_id: Option<String>,
+    pub remote: bool,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1109,6 +1110,7 @@ async fn send_message_inner_with_sink(
             return Ok(SendResult {
                 run_id: live_run,
                 session_id,
+                remote: false,
             });
         }
     }
@@ -1609,6 +1611,7 @@ async fn send_reserved(
                         return Ok(SendResult {
                             run_id,
                             session_id: Some(session_id.to_string()),
+                            remote: false,
                         });
                     }
                 }
@@ -1724,6 +1727,11 @@ async fn send_reserved(
             engine_id: engine.clone(),
             run_id: run_id.clone(),
             db: Some(Arc::clone(&state.db)),
+            session_origin: Some(reader::SessionOrigin {
+                workspace_path: launch.req.workspace.to_string_lossy().into_owned(),
+                remote: wsl_tp.is_some(),
+                accept_preindex: launch.req.session_id.is_none(),
+            }),
             // Only chat claude runs park for a background follow-up turn;
             // snapshot the launch settings so a later send can detect drift.
             followup: (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| {
@@ -1769,6 +1777,7 @@ async fn send_reserved(
     Ok(SendResult {
         run_id,
         session_id: launch.built.preassigned_session_id,
+        remote: wsl_tp.is_some(),
     })
 }
 
@@ -1853,6 +1862,11 @@ async fn send_host_stream(
         engine_id: engine.clone(),
         run_id: run_id.clone(),
         db: Some(Arc::clone(&state.db)),
+        session_origin: Some(reader::SessionOrigin {
+            workspace_path: launch.req.workspace.to_string_lossy().into_owned(),
+            remote: false,
+            accept_preindex: launch.req.session_id.is_none(),
+        }),
         // Host-stream engines never emit BackgroundTasks; no follow-up parking.
         followup: None,
     };
@@ -1920,6 +1934,7 @@ async fn send_host_stream(
     Ok(SendResult {
         run_id,
         session_id: resume_session_id,
+        remote: false,
     })
 }
 #[tauri::command]
@@ -3665,6 +3680,7 @@ mod retry_lifecycle_tests {
             engine_id: "claude".to_string(),
             run_id: "bg-run".to_string(),
             db: None,
+            session_origin: None,
             followup: Some(test_followup_prefs()),
         };
         let mut state = TurnState::new(Some("s-1".to_string()));
@@ -3708,6 +3724,7 @@ mod retry_lifecycle_tests {
             engine_id: "omp".to_string(),
             run_id: "settled-run".to_string(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         let mut state = TurnState::new(Some("session".to_string()));
@@ -3771,6 +3788,7 @@ mod retry_lifecycle_tests {
                 engine_id: engine_id.to_string(),
                 run_id: "pipe-retry-run".to_string(),
                 db: None,
+                session_origin: None,
                 // Chat-eligible so claude replays exercise follow-up parking.
                 followup: Some(test_followup_prefs()),
             },
@@ -3823,6 +3841,7 @@ mod retry_lifecycle_tests {
                 engine_id: "codex".to_string(),
                 run_id: "plain-stdout-run".to_string(),
                 db: None,
+                session_origin: None,
                 followup: None,
             },
             engine_impl: Box::new(codex::CodexEngine),
@@ -4489,6 +4508,7 @@ mod retry_lifecycle_tests {
                 engine_id: "omp".to_string(),
                 run_id: "pipe-held-run".to_string(),
                 db: None,
+                session_origin: None,
                 followup: None,
             },
             engine_impl: Box::new(pi_family::omp()),

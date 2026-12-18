@@ -1515,6 +1515,7 @@ mod tests {
             engine_id: "opencode".to_string(),
             run_id: "oc-test-run".to_string(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         // The virtual registry entry the host path creates at send time.
@@ -1792,6 +1793,7 @@ mod tests {
             engine_id: "opencode".into(),
             run_id: "test".into(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         let form = json!({"type":"form.created","data":{"form":{

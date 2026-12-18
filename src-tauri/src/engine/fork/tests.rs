@@ -590,6 +590,42 @@ fn fork_numbers_do_not_count_grandchildren_as_siblings() {
 }
 
 #[test]
+fn pending_custom_titles_participate_in_fork_numbering() {
+    let (dir, db) = naming_db("ccgui-fork-pending-title");
+    db.0.lock()
+        .execute(
+            "INSERT INTO workspaces(id, path, name) VALUES('ws', '/ws', 'ws')",
+            [],
+        )
+        .unwrap();
+    db.record_session_announcement("codex", "pending", "/ws")
+        .unwrap();
+    db.0.lock()
+        .execute(
+            "INSERT INTO session_custom_titles(engine, session_id, workspace_path, title)
+             VALUES('codex', 'pending', '/ws', '计划 (fork #1)')",
+            [],
+        )
+        .unwrap();
+
+    assert_eq!(
+        next_fork_title(&db, "codex", "计划").unwrap(),
+        "计划 (fork #2)",
+        "a saved title that exists only in the pending override table must reserve its number"
+    );
+    db.0.lock()
+        .execute("DELETE FROM session_announcements", [])
+        .unwrap();
+    assert_eq!(
+        next_fork_title(&db, "codex", "计划").unwrap(),
+        "计划 (fork #1)",
+        "without an indexed row or a valid pending announcement, an orphan title reserves no number"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn forking_a_branch_appends_and_keeps_the_lineage() {
     // 命名规则的核心行为：从源会话的**当前名**追加，不剥任何后缀，所以世系在名字
     // 里可见——`A (fork #1) (fork #1)`。剥掉结尾的 `(fork #N)` 会得到

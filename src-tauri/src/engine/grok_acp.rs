@@ -587,6 +587,7 @@ mod tests {
             engine_id: "grok".to_string(),
             run_id: "test-run".to_string(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         (core, registry, emitter)

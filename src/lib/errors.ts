@@ -31,6 +31,15 @@ export function errorText(err: unknown): string {
     if (text === "CCGUI_SESSION_NOT_FOUND") {
       return i18n.t("chat.renameSessionMissing") || text;
     }
+    if (text === "CCGUI_SESSION_REMOTE_RENAME_UNSUPPORTED") {
+      return i18n.t("chat.renameRemoteUnsupported") || text;
+    }
+    if (text === "CCGUI_SESSION_TARGET_CHANGED") {
+      return i18n.t("chat.sessionTargetChanged") || text;
+    }
+    if (text === "CCGUI_REMOTE_SESSION_PATH_UNAVAILABLE") {
+      return i18n.t("chat.remoteSessionPathUnavailable") || text;
+    }
     if (text.startsWith("CCGUI_SESSION_NATIVE_BUSY:")) {
       return i18n.t("chat.nativeSessionBusy") || text;
     }

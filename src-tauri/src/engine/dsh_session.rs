@@ -1466,6 +1466,7 @@ mod tests {
             engine_id: "dsh".to_string(),
             run_id: "test-run".to_string(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         let mut state = TurnState::new(None);
@@ -1762,6 +1763,7 @@ mod tests {
             engine_id: "dsh".to_string(),
             run_id: "test-run".to_string(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         let req = SendRequest {
@@ -1854,6 +1856,7 @@ mod tests {
                     engine_id: "dsh".to_string(),
                     run_id: "test-run".to_string(),
                     db: None,
+                    session_origin: None,
                     followup: None,
                 };
                 let req = SendRequest {
@@ -1952,6 +1955,7 @@ mod tests {
             engine_id: "dsh".to_string(),
             run_id: "test-run".to_string(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         (core, registry, emitter)

@@ -508,6 +508,7 @@ export interface RunActivitySnapshot {
 export interface SendResult {
   runId: string;
   sessionId: string | null;
+  remote?: boolean;
 }
 
 /** 会话分叉：`fork_session` 的返回。命令返回时分叉会话**已经落盘**（前缀转录本
@@ -1880,8 +1881,20 @@ export const ipc = {
     invoke<void>("delete_remote_session", { workspacePath, engine, sessionId, remotePath }),
   pinSession: (engine: string, sessionId: string, pinned: boolean) =>
     invoke<void>("pin_session", { engine, sessionId, pinned }),
-  renameSession: (engine: string, sessionId: string, title: string) =>
-    invoke<void>("rename_session", { engine, sessionId, title }),
+  renameSession: (
+    engine: string,
+    sessionId: string,
+    title: string,
+    remote = false,
+    workspacePath?: string,
+  ) =>
+    invoke<void>("rename_session", {
+      engine,
+      sessionId,
+      title,
+      remote,
+      workspacePath,
+    }),
   /** 会话分叉：**点击即落盘**——后端在这一步就把裁剪后的前缀写成分支转录本并
    *  登记 `sessions` 行，返回的 `ForkPlan` 带着新会话 id（见 `engine/fork/mod.rs` 与
    *  `docs/design/session-fork-conversation.zh-CN.md` §2.3）。

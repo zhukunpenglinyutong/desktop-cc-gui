@@ -36,8 +36,18 @@ it("distinguishes git ownership failures from a missing repository", async () =>
 it("localizes a rename that did not update any session", async () => {
   await i18n.changeLanguage("zh");
   expect(errorText("CCGUI_SESSION_NOT_FOUND")).toContain("未能保存名称");
+  expect(
+    errorText("CCGUI_SESSION_REMOTE_RENAME_UNSUPPORTED"),
+  ).toContain("不支持重命名远程会话");
+  expect(errorText("CCGUI_SESSION_TARGET_CHANGED")).toContain("目标会话已变化");
+  expect(errorText("CCGUI_REMOTE_SESSION_PATH_UNAVAILABLE")).toContain(
+    "尚未取得远程会话文件路径",
+  );
   await i18n.changeLanguage("en");
   expect(errorText(new Error("CCGUI_SESSION_NOT_FOUND"))).toContain("The name was not saved");
+  expect(
+    errorText(new Error("CCGUI_SESSION_REMOTE_RENAME_UNSUPPORTED")),
+  ).toContain("Renaming remote sessions is not supported");
 });
 
 it("explains native session contention and a committed title with a failed index", async () => {

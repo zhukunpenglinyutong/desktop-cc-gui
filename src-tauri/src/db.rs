@@ -589,6 +589,74 @@ impl Db {
         Ok(true)
     }
 
+    /// Record that this backend observed a native session id from the engine
+    /// before the history scanner has indexed its transcript. Rename and
+    /// delete both consume this marker so a confirmed live session can be
+    /// renamed, while an arbitrary id or one already deleted cannot.
+    pub fn record_session_announcement(
+        &self,
+        engine: &str,
+        session_id: &str,
+        workspace_path: &str,
+    ) -> Result<(), String> {
+        let mut conn = self.0.lock();
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        // A durable binding survives removal of the temporary pending marker,
+        // so later scans keep the launch workspace in parent/child workspace
+        // layouts. The FK + existence check reject a launch that returns after
+        // its workspace was explicitly removed.
+        tx.execute(
+            "INSERT OR IGNORE INTO session_workspaces(engine, session_id, workspace_path)
+             SELECT ?1, ?2, w.path
+             FROM workspaces w
+             WHERE w.path=?3",
+            rusqlite::params![engine, session_id, workspace_path],
+        )
+        .map_err(|error| error.to_string())?;
+        let Some(owner) = tx
+            .query_row(
+                "SELECT workspace_path FROM session_workspaces
+                 WHERE engine=?1 AND session_id=?2",
+                rusqlite::params![engine, session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+        else {
+            return tx.commit().map_err(|error| error.to_string());
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO session_announcements(engine, session_id, workspace_path)
+             SELECT ?1, ?2, ?3
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM sessions
+                 WHERE engine=?1 AND session_id=?2 AND workspace_path=?3
+             )",
+            rusqlite::params![engine, session_id, owner],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
+    pub fn session_confirmed_workspaces(
+        &self,
+    ) -> Result<HashMap<(String, String), String>, String> {
+        let conn = self.read();
+        let mut stmt = conn
+            .prepare("SELECT engine, session_id, workspace_path FROM session_workspaces")
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<HashMap<_, _>, _>>()
+            .map_err(|error| error.to_string())
+    }
+
     pub fn accepted_internal_frames(
         &self,
         engine: &str,
@@ -984,6 +1052,25 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY(engine, session_id)
         );
         CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace_path);
+        -- App-owned names for engines whose title is not written back to the
+        -- CLI. A live session is visible before its transcript has been
+        -- indexed, so the override must not require a `sessions` row.
+        CREATE TABLE IF NOT EXISTS session_custom_titles(
+            engine TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            workspace_path TEXT NOT NULL,
+            title TEXT NOT NULL,
+            PRIMARY KEY(engine, session_id)
+        );
+        -- Native ids the backend observed from an engine before the history
+        -- scanner indexed their transcript. App-owned metadata may target
+        -- these ids, but never an arbitrary or deleted one.
+        CREATE TABLE IF NOT EXISTS session_announcements(
+            engine TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            workspace_path TEXT NOT NULL,
+            PRIMARY KEY(engine, session_id)
+        );
         -- App-owned archive markers. CLI transcripts remain untouched; the
         -- independent marker survives scanner upserts and workspace re-adds.
         -- The snapshot also covers plugin-fed remote sessions, which have no
@@ -1175,6 +1262,43 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_pending_memory_scope
             ON pending_memory_writes(target, bot_id);
         ",
+    )?;
+    // Additive migration for review builds that created the two tables
+    // above without their workspace identity. Indexed rows can recover the
+    // workspace; an unattributable pending row is not safe to keep.
+    for table in ["session_custom_titles", "session_announcements"] {
+        let has_workspace = conn
+            .prepare(&format!("PRAGMA table_info({table})"))?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .flatten()
+            .any(|name| name == "workspace_path");
+        if !has_workspace {
+            conn.execute(
+                &format!(
+                    "ALTER TABLE {table} ADD COLUMN workspace_path TEXT NOT NULL DEFAULT ''"
+                ),
+                [],
+            )?;
+        }
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET workspace_path=COALESCE(
+                    (SELECT s.workspace_path FROM sessions s
+                     WHERE s.engine={table}.engine AND s.session_id={table}.session_id
+                       AND s.workspace_path<>''),
+                    ''
+                 ) WHERE workspace_path=''"
+            ),
+            [],
+        )?;
+        conn.execute(&format!("DELETE FROM {table} WHERE workspace_path=''"), [])?;
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO session_workspaces(engine, session_id, workspace_path)
+         SELECT a.engine, a.session_id, a.workspace_path
+         FROM session_announcements a
+         JOIN workspaces w ON w.path=a.workspace_path",
+        [],
     )?;
     // NB: no `cache_version` meta row — it was written but never read; cache
     // freshness is carried by the scanner's stat signature (see CACHE_VERSION).

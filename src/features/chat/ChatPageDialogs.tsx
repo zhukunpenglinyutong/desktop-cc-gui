@@ -63,7 +63,15 @@ export function ChatPageDialogs({
           hint={dialog.session.engine === "claude" && !dialog.session.remote ? t("chat.renameClaudeSessionHint") : undefined}
           onSubmit={(title) => {
             onClose();
-            void renameSession(dialog.session.engine, dialog.session.sessionId, title);
+            void renameSession(
+              dialog.session.engine,
+              dialog.session.sessionId,
+              title,
+              {
+                workspacePath: dialog.session.workspacePath,
+                remote: dialog.session.remote === true,
+              },
+            );
           }}
           onCancel={onClose}
         />
@@ -203,7 +211,10 @@ function DeleteSessionConfirm({
     message: t(dialog.session.engine === "claude" && !dialog.session.remote ? "chat.confirmDeleteClaudeSession" : "chat.confirmDeleteSession"),
     onConfirm: () => {
       onClose();
-      void deleteSession(dialog.session.engine, dialog.session.sessionId);
+      void deleteSession(dialog.session.engine, dialog.session.sessionId, {
+        workspacePath: dialog.session.workspacePath,
+        remote: dialog.session.remote === true,
+      });
     },
     onCancel: onClose,
   };

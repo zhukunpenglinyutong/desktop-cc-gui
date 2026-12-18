@@ -548,6 +548,7 @@ export function optimisticMeta(
   sessionId: string,
   workspacePath: string,
   title: string,
+  remote = false,
 ): SessionMeta {
   const now = Date.now();
   return {
@@ -564,6 +565,7 @@ export function optimisticMeta(
     messageCount: 1,
     pinned: false,
     customTitle: null,
+    remote: remote || undefined,
   };
 }
 
@@ -1200,6 +1202,7 @@ function onSession(
       nativeId,
       workspacePath,
       firstUser ? firstLineTitle(firstUser.text) : "",
+      event.remote === true,
     ),
   );
 }

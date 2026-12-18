@@ -255,7 +255,7 @@ impl TurnState {
         kind: &str,
         data: Value,
     ) {
-        self.push_meta(sink, run_id, engine_id, kind, data, None)
+        self.push_meta(sink, run_id, engine_id, kind, data, None, None)
     }
 
     /// Push a usage/done report carrying the measured generation window.
@@ -268,7 +268,26 @@ impl TurnState {
         data: Value,
         gen_ms: Option<u64>,
     ) {
-        self.push_meta(sink, run_id, engine_id, kind, data, gen_ms)
+        self.push_meta(sink, run_id, engine_id, kind, data, gen_ms, None)
+    }
+
+    fn push_session(
+        &mut self,
+        sink: &Arc<event_sink::EventSink>,
+        run_id: &str,
+        engine_id: &str,
+        id: &str,
+        remote: Option<bool>,
+    ) {
+        self.push_meta(
+            sink,
+            run_id,
+            engine_id,
+            "session",
+            Value::String(id.to_string()),
+            None,
+            remote,
+        )
     }
 
     fn push_meta(
@@ -279,6 +298,7 @@ impl TurnState {
         kind: &str,
         data: Value,
         gen_ms: Option<u64>,
+        remote: Option<bool>,
     ) {
         if !self.exit_confirmed
             && run_id.starts_with("pa-")
@@ -309,6 +329,9 @@ impl TurnState {
             // report the host could not time; consumers fall back to
             // consecutive-report timing in that case.
             payload["genMs"] = Value::from(gen_ms);
+        }
+        if let Some(remote) = remote {
+            payload["remote"] = Value::Bool(remote);
         }
         sink.push(payload);
     }
@@ -351,6 +374,13 @@ impl TurnState {
 /// host-stream runs ([`dsh_session::run_host_turn`]): the fields
 /// `dispatch_event` needs to route engine events to the UI sink and keep the
 /// registry's session aliasing in step.
+#[derive(Clone)]
+pub(crate) struct SessionOrigin {
+    pub(crate) workspace_path: String,
+    pub(crate) remote: bool,
+    pub(crate) accept_preindex: bool,
+}
+
 pub(crate) struct TurnCore {
     pub(crate) sink: Arc<event_sink::EventSink>,
     pub(crate) registry: Arc<ProcessRegistry>,
@@ -359,6 +389,11 @@ pub(crate) struct TurnCore {
     /// 审批事实源:计划事件到达即落盘(engine/plan_review.rs)。驱动内部与
     /// 测试构造点没有 db 句柄时为 None——那些路径不产生计划事件。
     pub(crate) db: Option<Arc<crate::db::Db>>,
+    /// Launch-time source of this run. Only a confirmed local workspace may
+    /// grant a pre-index rename; the same source rides the first session
+    /// event so the optimistic UI row knows it is remote before a plugin
+    /// session source lists the transcript.
+    pub(crate) session_origin: Option<SessionOrigin>,
     /// Launch settings of a chat run eligible for background-follow-up
     /// parking (`Some` only for chat-sink claude runs). `None` — plugin and
     /// mission turns, other engines, tests — keeps the old settle behavior:
@@ -399,6 +434,18 @@ impl TurnCore {
             return;
         }
         state.native_session_id = Some(id.to_string());
+        if let (Some(db), Some(origin)) = (&self.db, &self.session_origin) {
+            if !origin.remote && origin.accept_preindex {
+                if let Err(error) =
+                    db.record_session_announcement(&self.engine_id, id, &origin.workspace_path)
+                {
+                    eprintln!(
+                        "[engine] could not record announced {} session: {error}",
+                        self.engine_id
+                    );
+                }
+            }
+        }
         self.registry.rekey(&self.run_id, id.to_string());
         #[cfg(any(windows, test))]
         if !state.saw_error && !state.saw_done {
@@ -409,12 +456,12 @@ impl TurnCore {
             }
         }
         if announce {
-            state.push(
+            state.push_session(
                 &self.sink,
                 &self.run_id,
                 &self.engine_id,
-                "session",
-                Value::String(id.to_string()),
+                id,
+                self.session_origin.as_ref().map(|origin| origin.remote),
             );
         }
     }
@@ -1927,6 +1974,7 @@ mod staging_tests {
             engine_id: "claude".into(),
             run_id: "test".into(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         let mut state = TurnState::new(None);
@@ -1980,6 +2028,7 @@ mod staging_tests {
                 engine_id: engine.into(),
                 run_id: uuid::Uuid::new_v4().to_string(),
                 db: None,
+                session_origin: None,
                 followup: None,
             };
             let mut state = TurnState::new(None);
@@ -2023,6 +2072,11 @@ mod staging_tests {
             engine_id: "agy".into(),
             run_id: "agy-launch-workspace".into(),
             db: Some(Arc::clone(&db)),
+            session_origin: Some(SessionOrigin {
+                workspace_path: project.into(),
+                remote: false,
+                accept_preindex: false,
+            }),
             followup: None,
         };
         // A resumed tab may have inherited the wrong workspace from an old index.
@@ -2040,15 +2094,33 @@ mod staging_tests {
         assert!(resumed.saw_error);
         assert_eq!(resumed.native_session_id.as_deref(), Some("old"));
         core.dispatch_event(&mut resumed, EngineEvent::SessionId("late".into()));
-        let count: i64 = db
-            .read()
-            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 0, "resuming must not establish a creation workspace");
+        for table in ["session_workspaces", "session_announcements"] {
+            let count: i64 = db
+                .read()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                count, 0,
+                "resuming must not establish a creation workspace or pending rename"
+            );
+        }
+        let created_core = TurnCore {
+            sink: event_sink::EventSink::new(Arc::new(Noop)),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "agy".into(),
+            run_id: "agy-new-workspace".into(),
+            db: Some(Arc::clone(&db)),
+            session_origin: Some(SessionOrigin {
+                workspace_path: project.into(),
+                remote: false,
+                accept_preindex: true,
+            }),
+            followup: None,
+        };
         let mut created = TurnState::new(None);
         created.new_agy_workspace = Some(project.into());
-        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
-        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        created_core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        created_core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
         let owner: String = db
             .read()
             .query_row(
@@ -2066,6 +2138,7 @@ mod staging_tests {
             .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+        drop(created_core);
         drop(core);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
@@ -2093,6 +2166,7 @@ mod staging_tests {
                     engine_id: "grok".into(),
                     run_id: "test".into(),
                     db: None,
+                    session_origin: None,
                     followup: None,
                 },
                 engine_impl: Box::new(grok::GrokEngine),
@@ -2162,6 +2236,7 @@ mod staging_tests {
                 engine_id: "grok".into(),
                 run_id: "run-abort".into(),
                 db: None,
+                session_origin: None,
                 followup: None,
             },
             engine_impl: Box::new(grok::GrokEngine),
@@ -2265,6 +2340,7 @@ mod terminal_event_tests {
             engine_id: "claude".into(),
             run_id: "card-settlement-after-error".into(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         let mut state = TurnState::new(Some("session".into()));
@@ -2293,6 +2369,91 @@ mod terminal_event_tests {
     }
 
     #[tokio::test]
+    async fn adopting_a_native_session_records_only_confirmed_local_ids_for_pre_index_rename() {
+        let home = std::env::temp_dir().join(format!(
+            "ccgui-session-announcement-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let db = Arc::new(crate::db::Db::open_at(&home.join("app.db")).unwrap());
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('local', '/local/ws', 'ws')",
+                [],
+            )
+            .unwrap();
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "opencode".into(),
+            run_id: "run-new-session".into(),
+            db: Some(Arc::clone(&db)),
+            session_origin: Some(SessionOrigin {
+                workspace_path: "/local/ws".into(),
+                remote: false,
+                accept_preindex: true,
+            }),
+            followup: None,
+        };
+        let mut state = TurnState::new(None);
+        core.dispatch_event(&mut state, EngineEvent::SessionId("ses_new".into()));
+
+        let marked_local: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM session_announcements
+                  WHERE engine='opencode' AND session_id='ses_new'
+                    AND workspace_path='/local/ws'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marked_local, 1);
+
+        let remote = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "codex".into(),
+            run_id: "run-remote-session".into(),
+            db: Some(Arc::clone(&db)),
+            session_origin: Some(SessionOrigin {
+                workspace_path: "//wsl.localhost/Ubuntu/home/u/ws".into(),
+                remote: true,
+                accept_preindex: true,
+            }),
+            followup: None,
+        };
+        let mut remote_state = TurnState::new(None);
+        remote.dispatch_event(
+            &mut remote_state,
+            EngineEvent::SessionId("ses_remote".into()),
+        );
+        let marked_remote: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM session_announcements
+                  WHERE engine='codex' AND session_id='ses_remote'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marked_remote, 0);
+        remote.sink.flush();
+        let emitted = collector.0.lock().unwrap();
+        let session_event = emitted
+            .iter()
+            .find(|event| event["data"] == "ses_remote")
+            .expect("remote session event");
+        assert_eq!(session_event["remote"], true);
+        drop(emitted);
+        drop(db);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
     async fn plugin_pi_and_codex_terminals_wait_for_confirmed_exit() {
         for engine in ["pi", "codex"] {
             for fail in [false, true] {
@@ -2306,6 +2467,7 @@ mod terminal_event_tests {
                     engine_id: engine.into(),
                     run_id: "pa-relay-test".into(),
                     db: None,
+                    session_origin: None,
                     followup: None,
                 };
                 let mut state = TurnState::new(None);
@@ -2341,6 +2503,7 @@ mod terminal_event_tests {
             engine_id: "pi".into(),
             run_id: "gen-ms-test".into(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         let mut state = TurnState::new(Some("session".into()));
@@ -2399,6 +2562,7 @@ mod terminal_event_tests {
             engine_id: "claude".into(),
             run_id: "image-payload-test".into(),
             db: None,
+            session_origin: None,
             followup: None,
         };
         let mut state = TurnState::new(None);
@@ -2441,6 +2605,7 @@ mod terminal_event_tests {
                 engine_id: "codex".into(),
                 run_id: "terminal-test".into(),
                 db: None,
+                session_origin: None,
                 followup: None,
             };
             let mut state = TurnState::new(Some("session".into()));
@@ -2539,6 +2704,7 @@ mod terminal_event_tests {
                     engine_id: "pi".into(),
                     run_id: run_id.into(),
                     db: None,
+                    session_origin: None,
                     followup: None,
                 },
                 engine_impl: Box::new(crate::engine::pi_family::pi()),
@@ -2636,6 +2802,7 @@ mod plan_dispatch_tests {
             engine_id: "dsh".into(),
             run_id: "run-plan".into(),
             db: Some(Arc::clone(&db)),
+            session_origin: None,
             followup: None,
         };
         core.registry.insert(
