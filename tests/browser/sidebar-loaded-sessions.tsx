@@ -43,7 +43,7 @@ function Harness() {
       button.scrollIntoView({ block: "center", behavior: "instant" });
       const rect = button.getBoundingClientRect();
       const x = rect.left + xOffset;
-      const y = (Math.max(rect.top, 80) + Math.min(rect.bottom, innerHeight - 80)) / 2;
+      const y = rect.top + rect.height / 2;
       return document.elementFromPoint(x, y)?.closest("button") ?? null;
     };
     const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -73,9 +73,7 @@ function Harness() {
         const collapse = findButton("收起已加载的会话，恢复初始列表");
         if (!collapse) throw new Error("未显示树线旁的收束按钮");
         const arrow = collapse.querySelector<HTMLElement>("span");
-        const scroller = [...document.querySelectorAll<HTMLElement>("*")].find((element) =>
-          getComputedStyle(element).overflowY === "auto" && element.scrollHeight > element.clientHeight,
-        );
+        const scroller = document.querySelector<HTMLElement>("#sidebar-workspaces-panel.overflow-y-auto");
         if (!arrow || !scroller) throw new Error("未找到吸附箭头或侧栏滚动区");
         const scrollStart = scroller.scrollTop;
         scroller.scrollTop = Math.min(scrollStart + 320, scroller.scrollHeight - scroller.clientHeight);
@@ -97,7 +95,9 @@ function Harness() {
         (hitButton(nextMore, 5) as HTMLButtonElement).click();
         await waitFor(() => countRows() === loadedCount);
         const fewer = findButton("收起");
-        if (!fewer || hitButton(fewer, 5) !== fewer) throw new Error("底部收起按钮左侧被收束栏遮挡");
+        if (!fewer || hitButton(fewer, 5) !== fewer) {
+          throw new Error("底部收起按钮左侧被收束栏遮挡");
+        }
         (hitButton(fewer, 5) as HTMLButtonElement).click();
         await waitFor(() => countRows() === initialCount);
         const finalMore = findButton("加载更多");

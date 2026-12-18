@@ -380,6 +380,7 @@ fn prepare_candidate(
     stat_keys: &std::collections::HashMap<String, IndexedFile>,
     stale_paths: &HashSet<String>,
     workspaces: &[String],
+    pi_aliases: &std::collections::BTreeMap<String, String>,
     accepted: &crate::db::AcceptedFrameIndex,
 ) -> Result<Option<PreparedUpsert>, String> {
     let (size, mtime_ms) = sig;
@@ -393,6 +394,7 @@ fn prepare_candidate(
             .and_then(|sessions| sessions.get(indexed.session_id.as_str()))
             .map_or("", |set| set.signature.as_str());
         if (indexed.size, indexed.mtime_ms) == sig
+            && !(cand.engine == "pi" && pi_aliases.contains_key(&indexed.workspace_path))
             && indexed.accepted_signature == current
             && cand
                 .known_workspace
@@ -410,6 +412,11 @@ fn prepare_candidate(
         _ => {
             let Some((id, cwd)) = identify_head(cand.engine, &cand.path) else {
                 return Ok(None);
+            };
+            let cwd = if cand.engine == "pi" {
+                pi_aliases.get(&cwd).cloned().unwrap_or(cwd)
+            } else {
+                cwd
             };
             // Attribute only files belonging to a registered workspace.
             if !workspaces
@@ -911,7 +918,16 @@ fn scan_inner(
 ) -> Result<ScanReport, String> {
     let workspaces = db.workspace_paths()?;
     let candidates = gather_candidates(&workspaces, db)?;
-    let (accepted, accepted_signature) = db.accepted_internal_frame_index()?;
+    let (accepted, mut accepted_signature) = db.accepted_internal_frame_index()?;
+    let mut pi_aliases = std::collections::BTreeMap::new();
+    if candidates.iter().any(|c| c.engine == "pi") {
+        pi_aliases = crate::workspace_extensions::pi_aliases(db)?;
+        pi_aliases.retain(|root, _| !workspaces.contains(root));
+        if !pi_aliases.is_empty() {
+            // A newly trusted link can make an unchanged transcript visible.
+            accepted_signature.push_str(&serde_json::to_string(&pi_aliases).map_err(|e| e.to_string())?);
+        }
+    }
     let (stats, signature) = stat_all(&workspaces, &candidates, &accepted_signature);
     let Some(tier1) = tier1_gate(db, signature)? else {
         // An unchanged signature only says no candidate moved. A row whose
@@ -962,7 +978,7 @@ fn scan_inner(
             }
             continue;
         };
-        match prepare_candidate(cand, *sig, &stat_keys, &stale_paths, &workspaces, &accepted) {
+        match prepare_candidate(cand, *sig, &stat_keys, &stale_paths, &workspaces, &pi_aliases, &accepted) {
             Ok(Some(row)) => {
                 if let Some(error) = &row.summary.native_title_error {
                     native_titles_complete = false;

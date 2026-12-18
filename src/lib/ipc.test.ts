@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /** The transport is the only backend edge this module has. */
-const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+const { invoke, platform } = vi.hoisted(() => ({ invoke: vi.fn(), platform: { isWeb: false } }));
 vi.mock("./transport", () => ({
   invoke: (...args: unknown[]) => invoke(...args),
   listen: vi.fn(async () => () => {}),
-  isWeb: false,
+  get isWeb() { return platform.isWeb; },
   webToken: null,
   serverVersion: async () => null,
 }));
@@ -18,6 +18,7 @@ const settings = (over: Record<string, unknown>) =>
 let ipc: (typeof import("./ipc"))["ipc"];
 beforeEach(async () => {
   invoke.mockReset();
+  platform.isWeb = false;
   vi.resetModules();
   ({ ipc } = await import("./ipc"));
 });
@@ -98,6 +99,28 @@ describe("ordered persistence commands", () => {
       releaseFirst.resolve();
     }
   }
+
+  it("never sends local execution permissions over the web bridge", async () => {
+    platform.isWeb = true;
+    await expect(ipc.preparePiWorkspaceTrust("id", "/ws")).rejects.toThrow();
+    await expect(ipc.getPiWorkspaceTrust("id", "/ws")).rejects.toThrow();
+    await expect(ipc.setPiWorkspaceTrust("id", "/ws", true, { root: "/ws", directoryId: "original" })).rejects.toThrow();
+    await expect(ipc.getOmpWorkspaceExtensions()).rejects.toThrow();
+    await expect(ipc.setOmpWorkspaceExtensions(false)).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("waits for a pending permission change before reading a reopened menu or settings page", async () => {
+    await expectCommittedInCallOrder([
+      { invoke: () => ipc.setPiWorkspaceTrust("id", "/ws", true, { root: "/ws", directoryId: "original" }), command: "set_pi_workspace_trust" },
+      { invoke: () => ipc.getPiWorkspaceTrust("id", "/ws"), command: "get_pi_workspace_trust" },
+    ]);
+    invoke.mockReset();
+    await expectCommittedInCallOrder([
+      { invoke: () => ipc.setOmpWorkspaceExtensions(false), command: "set_omp_workspace_extensions" },
+      { invoke: () => ipc.getOmpWorkspaceExtensions(), command: "get_omp_workspace_extensions" },
+    ]);
+  });
 
   it("keeps same-key plugin writes behind an older in-flight write", async () => {
     await expectCommittedInCallOrder([
