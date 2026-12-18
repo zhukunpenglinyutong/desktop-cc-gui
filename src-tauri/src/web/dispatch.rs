@@ -267,6 +267,8 @@ struct LoadSessionPageArgs {
     limit: Option<usize>,
     before_seq: Option<i64>,
     force_reload: Option<bool>,
+    #[serde(alias = "mobileHistoryRevision")]
+    history_revision: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -284,6 +286,8 @@ struct LoadRemoteSessionPageArgs {
     limit: Option<usize>,
     before_seq: Option<i64>,
     force_reload: Option<bool>,
+    #[serde(alias = "mobileHistoryRevision")]
+    history_revision: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1004,7 +1008,7 @@ pub(super) async fn dispatch(
         }
         "load_session_page" => {
             let a: LoadSessionPageArgs = parse_args(&raw)?;
-            ser(crate::history::reader::load_session_page(
+            let page = crate::history::reader::load_session_page(
                 app.state(),
                 a.engine,
                 a.session_id,
@@ -1012,7 +1016,8 @@ pub(super) async fn dispatch(
                 a.before_seq,
                 a.force_reload,
             )
-            .await)
+            .await?;
+            super::history_revision::response(page, a.before_seq, a.history_revision.as_deref())
         }
         "load_session_image" => {
             let a: LoadSessionImageArgs = parse_args(&raw)?;
@@ -1020,7 +1025,7 @@ pub(super) async fn dispatch(
         }
         "load_remote_session_page" => {
             let a: LoadRemoteSessionPageArgs = parse_args(&raw)?;
-            ser(crate::history::reader::load_remote_session_page(
+            let page = crate::history::reader::load_remote_session_page(
                 app.state(),
                 a.workspace_path,
                 a.engine,
@@ -1030,7 +1035,8 @@ pub(super) async fn dispatch(
                 a.before_seq,
                 a.force_reload,
             )
-            .await)
+            .await?;
+            super::history_revision::response(page, a.before_seq, a.history_revision.as_deref())
         }
         "read_session_file" => {
             let a: SessionFileArgs = parse_args(&raw)?;

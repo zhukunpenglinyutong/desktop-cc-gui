@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::event_sink::Emit;
 
 mod dispatch;
+mod history_revision;
 
 use self::dispatch::dispatch;
 
