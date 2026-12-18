@@ -57,5 +57,8 @@ export async function runLaunchScript(workspacePath: string, script: string): Pr
   // transient when the dock is visible.
   await ipc.terminalOpen({ id, cwd: workspacePath, cols: 120, rows: 30 });
   markTerminalOpened(id);
-  await ipc.terminalWrite(id, `${script}\n`);
+  // xterm sends Enter as CR across desktop PTYs. Normalize saved line endings
+  // so each command is submitted consistently on every supported platform.
+  const terminalInput = script.replace(/\r\n|\r|\n/g, "\r").replace(/\r+$/, "");
+  await ipc.terminalWrite(id, `${terminalInput}\r`);
 }
