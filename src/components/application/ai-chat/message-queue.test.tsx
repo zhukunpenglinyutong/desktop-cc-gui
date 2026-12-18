@@ -38,6 +38,28 @@ function render(props: Partial<Parameters<typeof MessageQueue>[0]> = {}) {
 }
 
 describe("MessageQueue", () => {
+  it("edits full multiline text and keeps Enter available for newlines", async () => {
+    const onEdit = vi.fn();
+    const onFinishEdit = vi.fn();
+    const item = { ...QUEUE[0], text: "第一段\n" + "内容".repeat(90) };
+    await render({ queue: [item], onEdit, onFinishEdit });
+    await act(async () => container.querySelector<HTMLButtonElement>("[aria-label='编辑排队消息']")!.click());
+    expect(onEdit).toHaveBeenCalledWith(item.id, item.text);
+    await render({ queue: [{ ...item, editText: item.text, waitingForEdit: true }], onEdit, onFinishEdit });
+    const editor = container.querySelector("textarea")!;
+    expect(editor.value).toBe(item.text);
+    expect(container.querySelector("[role=status]")).not.toBeNull();
+    const press = (key: string, ctrlKey = false) => editor.dispatchEvent(
+      new KeyboardEvent("keydown", { bubbles: true, key, ctrlKey }),
+    );
+    press("Enter");
+    expect(onFinishEdit).not.toHaveBeenCalled();
+    press("Enter", true);
+    expect(onFinishEdit).toHaveBeenCalledWith(item.id, true);
+    press("Escape");
+    expect(onFinishEdit).toHaveBeenLastCalledWith(item.id, false);
+  });
+
   it("offers send-now per row and reports the row it belongs to", async () => {
     const onSendNow = vi.fn();
     await render({ onSendNow });

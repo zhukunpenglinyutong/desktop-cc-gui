@@ -10,6 +10,9 @@ import type { ResponseCheckState } from "../response-check";
 export interface QueuedMessage {
   id: string;
   text: string;
+  /** Kept on the row so an edit follows the session when its native ID arrives. */
+  editText?: string;
+  waitingForEdit?: boolean;
   images: string[];
   queuedAt: number;
   /** Computer-use send: the flag rides the queue so the drained turn still
