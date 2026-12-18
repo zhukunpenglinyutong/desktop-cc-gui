@@ -1,14 +1,28 @@
 import type { Message } from "@/lib/ipc";
 import { findPlanMessage } from "./plan-review";
+import { displayMessageText } from "../codex-memory-citation";
+import { classifyCodexTurn } from "../codex-turn";
 
-/** The reply text this turn ended on, or "" when it wrote none — a tool-only
- *  turn must not resurface the previous turn's answer. */
-export function turnReplyText(messages: readonly Message[], start: number): string {
+function turnReplyIndex(messages: readonly Message[], start: number, engine: string, keepUsage: boolean): number {
+  if (engine === "codex") {
+    const visible = classifyCodexTurn(messages, start, messages.length);
+    if (visible >= 0 || !keepUsage) return visible;
+  }
   for (let i = messages.length - 1; i >= start; i--) {
     const m = messages[i];
-    if (m.role === "assistant" && m.text.trim()) return m.text;
+    if (m.role === "assistant" && (keepUsage || m.text.trim())) return i;
   }
-  return "";
+  return -1;
+}
+
+/** A turn with only a placeholder still owns its accounting record. */
+export function turnStatsIndex(messages: readonly Message[], start: number, engine: string): number {
+  return turnReplyIndex(messages, start, engine, true);
+}
+
+export function turnReplyText(messages: readonly Message[], start: number, engine: string): string {
+  const index = turnReplyIndex(messages, start, engine, false);
+  return index < 0 ? "" : displayMessageText(messages[index], engine);
 }
 
 /** Whether this turn ended on a card the user still has to act on: a

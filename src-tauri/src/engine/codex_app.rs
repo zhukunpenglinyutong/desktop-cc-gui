@@ -60,6 +60,7 @@ use tokio::sync::Mutex as TokioMutex;
 use tokio::time::{timeout, Instant};
 
 use super::codex_read_only;
+use super::events::CodexAssistantMetadata;
 use super::images;
 use super::qoder_session::{
     encode_ndjson, jsonrpc_id_key, jsonrpc_request, jsonrpc_result_response, teardown, KILL_POLL,
@@ -67,7 +68,7 @@ use super::qoder_session::{
 };
 use super::plan_review::{self, PlanDecision, PlanReview, PlanReviewKind};
 use super::{
-    assistant_message, read_line_capped, spawn_stderr_capture, tool_call_message_with_id,
+    read_line_capped, spawn_stderr_capture, tool_call_message_with_id,
     tool_result_patch_with_id, BuiltCommand, ChildEntry, Engine, EngineEvent, LineRead,
     SendRequest, TurnCore, TurnState, VirtualRunGuard, MAX_LINE_BYTES,
 };
@@ -117,11 +118,10 @@ enum Handled {
 /// Per-run projection state: what streamed, and what to report at settle time.
 #[derive(Default)]
 struct TurnView {
-    /// Item id whose text already streamed as deltas. A completed
-    /// `agentMessage` repeats that text in full, and a `message` row appends as
-    /// a settled snapshot (the UI collapses the live row first), so replaying
-    /// it would print the answer twice. Same for reasoning.
-    streamed_message: Option<String>,
+    /// Completed items repeat streamed text and may add phase or citation metadata.
+    streamed_messages: HashSet<String>,
+    completed_messages: HashMap<String, CodexAssistantMetadata>,
+    message_phases: HashMap<String, String>,
     streamed_reasoning: Option<String>,
     /// Turn id from the `turn/start` reply — the handle `turn/interrupt` needs.
     turn_id: Option<String>,
@@ -447,9 +447,18 @@ fn handle_notification(
                     // skipped by the de-dup below, because a `message` row is a
                     // settled snapshot the UI appends on top of the live one.
                     if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
-                        view.streamed_message = Some(item_id.to_string());
+                        view.streamed_messages.insert(item_id.to_string());
+                        core.dispatch_event(
+                            state,
+                            EngineEvent::CodexDelta {
+                                text: delta.to_string(),
+                                item_id: item_id.to_string(),
+                                phase: view.message_phases.get(item_id).cloned(),
+                            },
+                        );
+                    } else {
+                        core.dispatch_event(state, EngineEvent::Delta(delta.to_string()));
                     }
-                    core.dispatch_event(state, EngineEvent::Delta(delta.to_string()));
                 }
             }
         }
@@ -587,14 +596,40 @@ fn handle_item(
     let settled = |keys: &[&str]| settled_item_result(item, pick(item, keys));
     match kind {
         "agentMessage" => {
+            let mut metadata = CodexAssistantMetadata::from_item(item);
+            if let (Some(id), Some(phase)) = (item_id, metadata.phase.as_ref()) {
+                view.message_phases.insert(id.to_owned(), phase.clone());
+            }
             if !completed {
                 return;
             }
-            if view.streamed_message.as_deref() != item_id {
-                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
-                if !text.trim().is_empty() {
-                    core.dispatch_event(state, assistant_message(text.to_string()));
+            let previous = item_id.and_then(|id| view.completed_messages.get(id));
+            metadata.phase = metadata.phase.or_else(|| {
+                item_id.and_then(|id| view.message_phases.get(id).cloned())
+            });
+            metadata.memory_citation = metadata.memory_citation.or_else(|| {
+                previous.and_then(|previous| previous.memory_citation.clone())
+            });
+            let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+            let streamed = item_id.is_some_and(|id| view.streamed_messages.contains(id));
+            if !streamed && previous.is_none() {
+                if !text.trim().is_empty() || metadata.memory_citation.is_some() {
+                    core.dispatch_event(state, EngineEvent::CodexMessage {
+                        text: text.to_owned(),
+                        item_id: item_id.map(str::to_owned),
+                        metadata: metadata.clone(),
+                    });
                 }
+            } else if let Some(id) = item_id {
+                if previous != Some(&metadata) && metadata != CodexAssistantMetadata::default() {
+                    core.dispatch_event(state, EngineEvent::CodexItemMetadata {
+                        item_id: id.to_owned(),
+                        metadata: metadata.clone(),
+                    });
+                }
+            }
+            if let Some(id) = item_id {
+                view.completed_messages.insert(id.to_owned(), metadata);
             }
             let cards = async_question_cards(item);
             if !cards.is_empty() {
@@ -3663,7 +3698,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         let (core, registry, emitter) = test_core();
         let mut state = TurnState::new(Some("thread_1".to_string()));
         let mut view = TurnView {
-            streamed_message: Some("call_123".to_string()),
+            streamed_messages: HashSet::from(["call_123".to_owned()]),
             turn_id: Some("turn_1".to_string()),
             ..TurnView::default()
         };
@@ -3792,6 +3827,143 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         };
         assert_eq!(frame["id"], json!(4));
         assert_eq!(frame["result"], json!({ "decision": "decline" }));
+    }
+
+    #[tokio::test]
+    async fn codex_message_phase_follows_item_lifecycle() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        let frames = [
+            json!({ "method": "item/started", "params": { "item": { "id": "m1", "type": "agentMessage", "phase": "commentary" } } }),
+            json!({ "method": "item/agentMessage/delta", "params": { "itemId": "m1", "delta": "Checking" } }),
+            json!({ "method": "item/started", "params": { "item": { "id": "m2", "type": "agentMessage" } } }),
+            json!({ "method": "item/agentMessage/delta", "params": { "itemId": "m2", "delta": "Answer" } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m1", "type": "agentMessage", "text": "Checking", "phase": "commentary" } } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m2", "type": "agentMessage", "text": "Answer", "phase": "final_answer" } } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m1", "type": "agentMessage", "text": "Checking", "phase": "commentary" } } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m2", "type": "agentMessage", "text": "Answer", "phase": "final_answer" } } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m3", "type": "agentMessage", "text": "Snapshot", "phase": "final_answer" } } }),
+            json!({ "method": "item/completed", "params": { "item": { "id": "m3", "type": "agentMessage", "text": "Snapshot", "phase": "final_answer" } } }),
+        ];
+        for frame in frames {
+            route(&core, &mut state, &mut view, &frame);
+        }
+        core.sink.flush();
+        let events: Vec<Value> = emitter
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).unwrap())
+            .collect();
+
+        assert_eq!(events.len(), 5, "{events:?}");
+        assert_eq!(events[0]["kind"], "delta");
+        assert_eq!(events[0]["data"], "Checking");
+        assert_eq!(events[0]["assistantItemId"], "m1");
+        assert_eq!(events[0]["assistantPhase"], "commentary");
+        assert_eq!(events[1]["kind"], "delta");
+        assert_eq!(events[1]["data"], "Answer");
+        assert_eq!(events[1]["assistantItemId"], "m2");
+        assert!(events[1].get("assistantPhase").is_none());
+        assert_eq!(events[2]["kind"], "assistant_phase");
+        assert_eq!(
+            events[2]["data"],
+            json!({ "itemId": "m1", "phase": "commentary" })
+        );
+        assert_eq!(events[3]["kind"], "assistant_phase");
+        assert_eq!(
+            events[3]["data"],
+            json!({ "itemId": "m2", "phase": "final_answer" })
+        );
+        assert_eq!(events[4]["kind"], "message");
+        assert_eq!(
+            events[4]["data"],
+            json!({ "role": "assistant", "text": "Snapshot" })
+        );
+        assert_eq!(events[4]["assistantItemId"], "m3");
+        assert_eq!(events[4]["assistantPhase"], "final_answer");
+    }
+
+    #[tokio::test]
+    async fn codex_memory_citations_follow_streamed_and_complete_items() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        let citation = |path: &str| {
+            json!({
+                "entries": [{ "path": path, "lineStart": 2, "lineEnd": 4, "note": "note" }],
+                "threadIds": ["11111111-1111-4111-8111-111111111111"],
+            })
+        };
+        let answer_source = citation("MEMORY.md");
+        let other_source = citation("rollout_summaries/other.md");
+        let completed = |id: &str, text: &str, phase: Option<&str>, source: &Value| {
+            let mut item = json!({
+                "id": id, "type": "agentMessage", "text": text, "memoryCitation": source,
+            });
+            if let Some(phase) = phase {
+                item["phase"] = json!(phase);
+            }
+            json!({ "method": "item/completed", "params": { "item": item } })
+        };
+
+        for (id, text) in [("answer", "Answer"), ("other", "Other")] {
+            let delta = json!({
+                "method": "item/agentMessage/delta", "params": { "itemId": id, "delta": text },
+            });
+            route(&core, &mut state, &mut view, &delta);
+        }
+        let completions = [
+            completed("other", "Other", None, &other_source),
+            completed("answer", "Answer", Some("final_answer"), &answer_source),
+            completed("snapshot", "Snapshot", Some("final_answer"), &answer_source),
+            completed("sources", "", None, &other_source),
+        ];
+        for event in completions.iter().chain(completions.iter()) {
+            route(&core, &mut state, &mut view, event);
+        }
+        core.sink.flush();
+        let events: Vec<Value> = emitter
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|batch| serde_json::from_str::<Vec<Value>>(batch).unwrap())
+            .collect();
+
+        assert_eq!(events.len(), 6, "{events:?}");
+        for (event, (id, text)) in events[..2]
+            .iter()
+            .zip([("answer", "Answer"), ("other", "Other")])
+        {
+            assert_eq!(event["kind"], "delta");
+            assert_eq!(event["assistantItemId"], id);
+            assert_eq!(event["data"], text);
+        }
+        for (event, (id, source)) in events[2..4]
+            .iter()
+            .zip([("other", &other_source), ("answer", &answer_source)])
+        {
+            assert_eq!(event["kind"], "assistant_phase");
+            assert_eq!(event["data"]["itemId"], id);
+            assert_eq!(&event["data"]["memoryCitation"], source);
+        }
+        assert!(events[2]["data"]["phase"].is_null());
+        assert_eq!(events[3]["data"]["phase"], "final_answer");
+        for (event, (id, text, source)) in events[4..].iter().zip([
+            ("snapshot", "Snapshot", &answer_source),
+            ("sources", "", &other_source),
+        ]) {
+            assert_eq!(event["kind"], "message");
+            assert_eq!(event["assistantItemId"], id);
+            assert_eq!(event["data"]["role"], "assistant");
+            assert_eq!(event["data"]["text"], text);
+            assert_eq!(&event["data"]["memoryCitation"], source);
+        }
+        assert_eq!(events[4]["assistantPhase"], "final_answer");
+        assert!(events[5]["assistantPhase"].is_null());
     }
 
     #[tokio::test]

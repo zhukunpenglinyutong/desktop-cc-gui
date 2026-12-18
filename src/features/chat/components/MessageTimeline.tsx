@@ -3,8 +3,6 @@ import { joinPath, useFilesStore } from "@/features/files/store";
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from "react";
 import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
-import Copy from "lucide-react/dist/esm/icons/copy";
-import Check from "lucide-react/dist/esm/icons/check";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import GitFork from "lucide-react/dist/esm/icons/git-fork";
 import type { Message } from "@/lib/ipc";
@@ -17,7 +15,7 @@ import { parseUsage } from "../usage";
 import { formatTokens } from "@/utils/format-tokens";
 import { cx } from "@/utils/cx";
 import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
-import { useCopied } from "@/hooks/use-copied";
+import { ICON_BTN, ICON_BTN_FROZEN, MessageCopyButton } from "./MessageCopyButton";
 import { sha256Hex } from "@/lib/sha256";
 import { useScopedSession } from "../split/session-scope";
 import { sessionKey } from "../store/persistence";
@@ -30,10 +28,12 @@ import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnch
 import { ConversationToc } from "./ConversationToc";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
 import { answeredRunSeqs, createTimelineRowsBuilder, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
+import { displayMessageText, memoryCitationOf, type MemoryCitation } from "../codex-memory-citation";
 import { forkUnavailableReason, type ForkUnavailable } from "../fork";
 import { formatDuration } from "./format-duration";
 import { modelDisplayName } from "@/features/chat/model-display-name";
-import { ProcessDisclosure, type ProcessSearchTarget } from "./ProcessDisclosure";
+import { ProcessDisclosure, ProcessTextSection, type ProcessExpansionChoices, type ProcessSearchTarget } from "./ProcessDisclosure";
+import { MemoryCitationDisclosure } from "./MemoryCitationDisclosure";
 import { ResponseCheckBadge } from "./response-check-badge";
 import { CollapsibleMessage } from "./CollapsibleMessage";
 import { useScrollFollow, useTailPin } from "./use-scroll-follow";
@@ -146,6 +146,7 @@ const TimelineRowView = memo(function TimelineRowView({
   thinkingAutoCollapse,
   alwaysShowReplyDetails,
   seenTools,
+  processChoices,
   searchTarget,
   forkAnchor,
   sessionRemote,
@@ -170,6 +171,7 @@ const TimelineRowView = memo(function TimelineRowView({
   /** True keeps completed replies' metadata visible without hover (设置 → 通用 → 行为). */
   alwaysShowReplyDetails: boolean;
   seenTools: Set<string>;
+  processChoices?: ProcessExpansionChoices;
   searchTarget?: ProcessSearchTarget;
   /** 这一行自己的分叉锚点（`resolveForkAnchors` 预先算好）。**不要**改回传整份
    *  消息列表：它在每次流式 flush 时都是新数组，行级 `memo` 会全部失效。 */
@@ -193,6 +195,9 @@ const TimelineRowView = memo(function TimelineRowView({
     );
   }
   if (row.kind === "curtain") {
+    if (row.summary?.text.trim()) {
+      return <CodexSummaryCurtain message={row.summary} workspacePath={workspacePath} searchKey={searchTarget?.requestKey} />;
+    }
     return <CompactionCurtain state={row.done ? "done" : activeCompactCommand ? "active" : "requested"} />;
   }
   // Every process run — thinking, tools, or both — folds into the same
@@ -206,8 +211,9 @@ const TimelineRowView = memo(function TimelineRowView({
         turnLive={turnLive}
         answered={answered}
         thinkingAutoCollapse={thinkingAutoCollapse}
-        processId={row.firstSeq}
+        processId={row.identitySeq ?? row.firstSeq}
         seenTools={seenTools}
+        choices={processChoices}
         searchTarget={searchTarget}
         workspacePath={workspacePath}
       />
@@ -216,6 +222,9 @@ const TimelineRowView = memo(function TimelineRowView({
   return (
     <MessageRow
       message={row.message}
+      displayText={row.displayText}
+      citation={row.citation}
+      citationStats={row.citationStats}
       workspacePath={workspacePath}
       turnFinal={row.turnFinal}
       turnLive={turnLive}
@@ -249,6 +258,34 @@ export function CompactionCurtain({ state = "active" }: { state?: "active" | "do
         {`< ${label} >`}
       </span>
     </div>
+  );
+}
+
+function CodexSummaryCurtain({ message, workspacePath, searchKey }: {
+  message: Message;
+  workspacePath: string;
+  searchKey?: string;
+}) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(searchKey !== undefined);
+  useEffect(() => {
+    if (searchKey !== undefined) setExpanded(true);
+  }, [searchKey]);
+  return (
+    <>
+      <button type="button" className="block w-full cursor-pointer" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <CompactionCurtain state="done" />
+      </button>
+      {expanded && (
+        <ProcessTextSection
+          title={t("chat.contextSummary")}
+          text={displayMessageText(message, "codex")}
+          citation={memoryCitationOf(message, "codex")}
+          workspacePath={workspacePath}
+          itemIndex={0}
+        />
+      )}
+    </>
   );
 }
 
@@ -305,7 +342,7 @@ function formatUsage(usage: unknown): string | null {
 
 /** Passive per-message facts under a settled reply: time · duration · token usage · model · effort.
  *  Revealed on hover by default, or kept always visible when `alwaysVisible` is on. */
-function MessageMeta({ message, alwaysVisible = false }: { message: Message; alwaysVisible?: boolean }) {
+function MessageMeta({ message, citationStats, alwaysVisible = false }: { message: Message; citationStats?: Message; alwaysVisible?: boolean }) {
   const { t } = useTranslation();
   const effortText = useMemo(() => {
     if (!message.effort) return null;
@@ -315,10 +352,11 @@ function MessageMeta({ message, alwaysVisible = false }: { message: Message; alw
     return t("chat.metaEffort", { effort: effortVal });
   }, [message.effort, t]);
 
+  const durationMs = citationStats?.durationMs ?? message.durationMs;
   const durationFormatted = useMemo(() => {
-    const d = formatDuration(message.durationMs);
+    const d = formatDuration(durationMs);
     return d ? t("chat.metaDuration", { duration: d }) : null;
-  }, [message.durationMs, t]);
+  }, [durationMs, t]);
 
   const modelFormatted = useMemo(() => {
     return message.model
@@ -329,7 +367,7 @@ function MessageMeta({ message, alwaysVisible = false }: { message: Message; alw
   const parts = [
     formatMessageTime(message.ts),
     durationFormatted,
-    formatUsage(message.usage),
+    formatUsage(citationStats?.usage ?? message.usage),
     modelFormatted,
     effortText,
   ].filter((p): p is string => Boolean(p));
@@ -353,56 +391,7 @@ function MessageMeta({ message, alwaysVisible = false }: { message: Message; alw
   );
 }
 
-/** 消息操作按钮的共用外观。复制常驻；分叉只在该轮最后一个分段、悬停或获焦时
- *  显形（design §4.3.1）。元信息默认走 hover，可在设置中切为常驻。`focus-visible` 是可达性要求（ui-ux-spec §3：按钮类
- *  控件的焦点环只走 focus-visible）——分叉靠 hover 显形，`focus-visible` 让它
- *  在键盘 Tab 到时同样可见，不能只有悬停一条路。
- *  `aria-disabled` 的视觉与 `disabled` 同款：解释性禁用走前者（原生 disabled
- *  收不到 hover / focus，挂在它上面的原因读不到）。 */
-const ICON_BTN =
-  "message-action-btn flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors hover:bg-background-tertiary-hover hover:text-foreground-icon-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring focus-visible:outline-none aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:bg-transparent aria-disabled:hover:text-foreground-icon-secondary";
-
-/** 两种禁用分开表达（ui-ux-spec §3「两种禁用分开」）：等待态说"正在做"，
- *  光标是 `wait`；其余（流式期间"还轮不到你"）用 `not-allowed` + 更低的强调。
- *  分两个常量而不是叠加 class，是因为同族的 cursor 工具类会互相覆盖。 */
 const ICON_BTN_BUSY = "disabled:cursor-wait disabled:opacity-70";
-const ICON_BTN_FROZEN =
-  "disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-foreground-icon-secondary";
-
-/** 复制按钮（两侧共用）。
- *
- *  `disabled` 只用于**流式期间**：回复还在增长时点复制只能拿到半句话，而复制成功
- *  会立刻把按钮切成「已复制」——用户以为复制到了完整内容（ui-ux-spec §3「流式期间
- *  保留占位 + 禁用」）。这类原因自明，用原生 `disabled` 即可，不加 tooltip。 */
-function CopyButton({
-  text,
-  className = "",
-  disabled = false,
-}: {
-  text: string;
-  className?: string;
-  disabled?: boolean;
-}) {
-  const { t } = useTranslation();
-  const { copied, copy } = useCopied();
-  return (
-    <button
-      type="button"
-      // ui-ux-spec §4.2：复制没有别的成功信号，可访问名一起改成「已复制」。
-      aria-label={copied ? t("chat.copied") : t("chat.copy")}
-      title={copied ? t("chat.copied") : t("chat.copy")}
-      disabled={disabled}
-      onClick={() => copy(text)}
-      className={`${ICON_BTN} ${ICON_BTN_FROZEN} message-copy-btn ${className}`}
-    >
-      {copied ? (
-        <Check className="size-3.5 text-lime-500" aria-hidden />
-      ) : (
-        <Copy className="size-3.5" aria-hidden />
-      )}
-    </button>
-  );
-}
 
 /** 创建分支按钮（**只出现在助手回复下方**；用户气泡没有入口，见 `UserCopyActions`）。可见性由调用方给（「这条消息能否当分叉锚点」），
  *  不可用时**保留占位**：流式期间禁用而非隐藏，看得见但明确不可用比凭空消失
@@ -477,7 +466,7 @@ function MessageActions({
 }) {
   return (
     <div className="flex items-center gap-0.5">
-      <CopyButton text={text} disabled={live} />
+      <MessageCopyButton text={text} disabled={live} />
       {showFork && (
         <ForkButton
           unavailable={forkUnavailable}
@@ -505,7 +494,7 @@ function UserCopyActions({ text }: { text: string }) {
   if (!text.trim()) return null;
   return (
     <div className="mt-0.5 flex items-center gap-0.5">
-      <CopyButton
+      <MessageCopyButton
         text={text}
         className="opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100"
       />
@@ -605,6 +594,9 @@ function UserMessageRow({ message, workspacePath }: { message: Message; workspac
 
 export const MessageRow = memo(function MessageRow({
   message,
+  displayText,
+  citation,
+  citationStats,
   workspacePath,
   turnFinal,
   forkAnchor,
@@ -615,6 +607,9 @@ export const MessageRow = memo(function MessageRow({
   forkPending = false,
 }: {
   message: Message;
+  displayText?: string;
+  citation?: MemoryCitation;
+  citationStats?: Message;
   workspacePath: string;
   turnFinal: boolean;
   /** 这条消息的分叉锚点（`resolveForkAnchors` 预先算好）。`null` 表示这条消息
@@ -632,9 +627,11 @@ export const MessageRow = memo(function MessageRow({
   /** 这个来源会话有一次分叉在飞（防重入）；同样由时间线取一次。 */
   forkPending?: boolean;
 }) {
+  const scoped = useScopedSession();
+  const visibleText = displayText ?? displayMessageText(message, scoped?.engine, turnLive && message.live === true);
+  const visibleCitation = citation ?? memoryCitationOf(message, scoped?.engine, turnLive && message.live === true);
   // Hooks must run before any early return below, or the hook count changes
   // between a card row and a chat row.
-  const scoped = useScopedSession();
   const forkSession = useChatStore((s) => s.forkSession);
   const requestFork = useCallback(
     (anchorText: string, seqHint: number, tailOccurrence: number) => {
@@ -694,20 +691,24 @@ export const MessageRow = memo(function MessageRow({
   if (message.role === "user") {
     return <UserMessageRow message={message} workspacePath={workspacePath} />;
   }
+  if (message.role === "assistant" && !visibleText.trim() && visibleCitation) {
+    return <MemoryCitationDisclosure citation={visibleCitation} />;
+  }
   return (
     <div className="group flex flex-col text-left">
-      <Markdown text={message.text} workspacePath={workspacePath} streaming={message.live} />
-      {/* 复制常驻、分叉悬停显形，元信息默认悬停（可切常驻）（design §4.3.1）。分叉入口由 `TimelineRowView`
+      <Markdown text={visibleText} workspacePath={workspacePath} streaming={message.live} />
+      {visibleCitation && <MemoryCitationDisclosure citation={visibleCitation} />}
+      {/* 复制常驻、分叉悬停显形（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">
         <MessageActions
-          text={message.text}
+          text={visibleText}
           live={messageLive}
           showFork={showFork}
           forkUnavailable={forkUnavailable}
           onFork={onFork}
         />
-        {turnFinal && !messageLive && <MessageMeta message={message} alwaysVisible={alwaysShowMeta} />}
+        {turnFinal && !messageLive && <MessageMeta message={message} citationStats={citationStats} alwaysVisible={alwaysShowMeta} />}
       </div>
     </div>
   );
@@ -795,6 +796,7 @@ function useTimelineSearch({
   const currentSearchItem = useMemo(() => {
     if (currentSearchRow === null) return undefined;
     const row = rows[currentSearchRow];
+    if (row.kind === "curtain" && row.summary) return 0;
     if (row.kind !== "process") return undefined;
     const match = searchMatches[safeCursor];
     if (!match) return undefined;
@@ -1002,7 +1004,8 @@ export const MessageTimeline = memo(function MessageTimeline({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const buildTimeline = useMemo(createTimelineRowsBuilder, []);
   const { layout, rows: currentRows } = useMemo(
-    () => buildTimeline(session.messages), [buildTimeline, session.messages],
+    () => buildTimeline(session.messages, { engine: scoped?.engine, streaming }),
+    [buildTimeline, session.messages, scoped?.engine, streaming],
   );
   // 结构快照里的消息与行成对使用（分叉锚点按消息对象查找）。正文与思考的
   // 增量不影响用户锚点、行键和分组。渲染、搜索和跟随滚动则始终读取最新内容。
@@ -1018,6 +1021,8 @@ export const MessageTimeline = memo(function MessageTimeline({
   // and load-earlier both flip `session.loading`, and an empty new chat
   // must still animate the first live tools.
   const [seenTools] = useState(() => new Set<string>(collectToolKeys(rows)));
+  const [processChoices] = useState<ProcessExpansionChoices>(() => ({ groups: new Map(), tools: new Set() }));
+  const codex = scoped?.engine === "codex";
   const [primed, setPrimed] = useState(() => rows.length > 0);
   if (!primed && rows.length > 0) {
     for (const key of collectToolKeys(rows)) seenTools.add(key);
@@ -1040,13 +1045,13 @@ export const MessageTimeline = memo(function MessageTimeline({
     // Structure-only: roles and seqs never change on a text-only flush, so
     // taking the layout snapshot keeps the streaming path O(1) (row and layout
     // lengths always match — `updateTail` only replaces tail elements).
-    const answeredSeqs = answeredRunSeqs(layout.messages);
+    const answeredSeqs = answeredRunSeqs(layout.messages, scoped?.engine);
     // firstSeq keeps the panel stable. Its last step owns the fold decision
     // when a hidden resume request separates tools in the same panel.
     return layout.rows.map(
       (row) => row.kind === "process" && answeredSeqs.has(row.lastSeq),
     );
-  }, [layout]);
+  }, [layout, scoped?.engine]);
   // Live stream rows are ordinary rows that grow in place; the only extra
   // tail item is the turn-status indicator below them.
   // The tail indicator stays mounted AND visible for the whole turn — a
@@ -1281,6 +1286,11 @@ export const MessageTimeline = memo(function MessageTimeline({
             {virtualizer.getVirtualItems().map((item) => {
               const isTail = item.index >= rows.length;
               const row = currentRows[item.index];
+              const codexProcess = codex && row?.kind === "process";
+              const rowTurnLive = codexProcess
+                ? turnLive && (turnStartSeq !== null && row.lastSeq >= turnStartSeq)
+                : turnLive;
+              const activeCodexProcess = codexProcess && rowTurnLive;
               return (
                 <div
                   key={item.key}
@@ -1341,16 +1351,19 @@ export const MessageTimeline = memo(function MessageTimeline({
                       row={row}
                       activeCompactCommand={row.kind === "curtain" && row.seq === compactCommandSeq}
                       workspacePath={workspacePath}
-                      turnLive={turnLive}
+                      turnLive={rowTurnLive}
                       turnStartSeq={turnStartSeq}
                       autoExpand={
-                        rowKey(rows[item.index]) === lastProcessKey ||
+                        activeCodexProcess ||
+                        (codexProcess && !thinkingAutoCollapse) ||
+                        (rowKey(row!) === lastProcessKey && (!turnLive || rowTurnLive)) ||
                         item.index === currentSearchRow
                       }
-                      answered={processAnswered[item.index]}
+                      answered={activeCodexProcess ? false : processAnswered[item.index]}
                       thinkingAutoCollapse={thinkingAutoCollapse}
                       alwaysShowReplyDetails={alwaysShowReplyDetails}
                       seenTools={seenTools}
+                      processChoices={codexProcess ? processChoices : undefined}
                       searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
                       forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
                       sessionRemote={sessionRemote}

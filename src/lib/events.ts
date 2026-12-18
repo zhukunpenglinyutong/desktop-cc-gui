@@ -7,10 +7,13 @@ export interface EngineEventPayload {
   sessionId: string | null;
   engine: string;
   seq: number;
+  assistantItemId?: string;
+  assistantPhase?: string;
   kind:
     | "delta"
     | "thinking"
     | "message"
+    | "assistant_phase"
     | "session"
     | "usage"
     | "error"

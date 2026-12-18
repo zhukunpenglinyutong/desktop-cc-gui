@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Message } from "@/lib/ipc";
 import { buildRows } from "./timeline-rows";
+import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
 import {
   findTimelineMatches,
   paintSearchHighlights,
@@ -50,6 +51,49 @@ describe("findTimelineMatches", () => {
     expect(findTimelineMatches(rows, "read_file")).toEqual([
       { rowIndex: 1, start: 22, end: 31 },
     ]);
+  });
+
+  it("searches visible Codex answers and process text without matching hidden memory citations", () => {
+    const citation = "<oai-mem-citation>\n<citation_entries>\nMEMORY.md:302-302|note=[installer binary verification]\n</citation_entries>\n<rollout_ids>\n4fea259a-1b05-4aea-9f78-bbf659fa6e9e\n</rollout_ids>\n</oai-mem-citation>";
+    const commentary: Message = { ...msg(2, "assistant", `过程说明\n\n${citation}`), assistantPhase: "commentary" };
+    const answer: Message = { ...msg(4, "assistant", `最终答复\n\n${citation}`), assistantPhase: "final_answer" };
+    const rows = buildRows([
+      msg(1, "user", "请检查"), commentary, msg(3, "tool", "read"), answer,
+    ], { engine: "codex", streaming: false });
+
+    expect(findTimelineMatches(rows, "过程说明")).toHaveLength(1);
+    expect(findTimelineMatches(rows, "最终答复")).toHaveLength(1);
+    expect(findTimelineMatches(rows, "MEMORY.md:302-302")).toEqual([]);
+    expect(findTimelineMatches(rows, "4fea259a-1b05-4aea-9f78-bbf659fa6e9e")).toEqual([]);
+    expect(findTimelineMatches(rows, "oai-mem-citation")).toEqual([]);
+    expect(commentary.text).toContain(citation);
+    expect(answer.text).toContain(citation);
+  });
+
+  it("searches the paired Codex summary once without exposing citation metadata", () => {
+    const text = "报表摘要\n\n<oai-mem-citation><citation_entries>MEMORY.md:2-4|note=[来源]</citation_entries></oai-mem-citation>";
+    const rows = buildRows([
+      msg(1, "user", "/compact"),
+      { ...msg(2, COMPACT_SUMMARY_ROLE, text), compactCommandSeq: 1 },
+    ], { engine: "codex" });
+    expect(findTimelineMatches(rows, "报表摘要")).toEqual([{ rowIndex: 0, start: 0, end: 4 }]);
+    expect(findTimelineMatches(rows, "MEMORY.md")).toEqual([]);
+  });
+
+  it("keeps visible streaming text searchable while buffering a split citation tag", () => {
+    const live: Message = { ...msg(2, "assistant", "已处理\n\n<oai-mem"), live: true };
+    const rows = buildRows([msg(1, "user", "请检查"), live], { engine: "codex", streaming: true });
+
+    expect(findTimelineMatches(rows, "已处理")).toHaveLength(1);
+    expect(findTimelineMatches(rows, "oai-mem")).toEqual([]);
+  });
+
+  it("keeps other engines' memory-citation-shaped text searchable", () => {
+    const text = "答复\n\n<oai-mem-citation> <citation_entries> MEMORY.md:302-302|note=[test] </citation_entries> <rollout_ids> </rollout_ids> </oai-mem-citation>";
+    const rows = buildRows([msg(1, "user", "请检查"), msg(2, "assistant", text)], { engine: "claude" });
+
+    expect(findTimelineMatches(rows, "答复")).toHaveLength(1);
+    expect(findTimelineMatches(rows, "MEMORY.md:302-302")).toHaveLength(1);
   });
 
   it("does not overlap occurrences", () => {

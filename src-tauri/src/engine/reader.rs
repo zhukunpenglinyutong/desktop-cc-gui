@@ -255,7 +255,7 @@ impl TurnState {
         kind: &str,
         data: Value,
     ) {
-        self.push_meta(sink, run_id, engine_id, kind, data, None)
+        self.push_meta(sink, run_id, engine_id, kind, data, None, None)
     }
 
     /// Push a usage/done report carrying the measured generation window.
@@ -268,7 +268,7 @@ impl TurnState {
         data: Value,
         gen_ms: Option<u64>,
     ) {
-        self.push_meta(sink, run_id, engine_id, kind, data, gen_ms)
+        self.push_meta(sink, run_id, engine_id, kind, data, gen_ms, None)
     }
 
     fn push_meta(
@@ -279,6 +279,7 @@ impl TurnState {
         kind: &str,
         data: Value,
         gen_ms: Option<u64>,
+        assistant: Option<(Option<String>, Option<String>)>,
     ) {
         if !self.exit_confirmed
             && run_id.starts_with("pa-")
@@ -309,6 +310,14 @@ impl TurnState {
             // report the host could not time; consumers fall back to
             // consecutive-report timing in that case.
             payload["genMs"] = Value::from(gen_ms);
+        }
+        if let Some((item_id, phase)) = assistant {
+            if let Some(item_id) = item_id {
+                payload["assistantItemId"] = Value::String(item_id);
+            }
+            if let Some(phase) = phase {
+                payload["assistantPhase"] = Value::String(phase);
+            }
         }
         sink.push(payload);
     }
@@ -560,7 +569,11 @@ impl TurnCore {
         if state.awaiting_followup
             && matches!(
                 event,
-                EngineEvent::Delta(_) | EngineEvent::Thinking(_) | EngineEvent::Message { .. }
+                EngineEvent::Delta(_)
+                    | EngineEvent::CodexDelta { .. }
+                    | EngineEvent::CodexMessage { .. }
+                    | EngineEvent::Thinking(_)
+                    | EngineEvent::Message { .. }
             )
         {
             state.awaiting_followup = false;
@@ -583,6 +596,55 @@ impl TurnCore {
                     "delta",
                     Value::String(text),
                 )
+            }
+            EngineEvent::CodexDelta {
+                text,
+                item_id,
+                phase,
+            } => {
+                state.gen_begin(false);
+                state.push_meta(
+                    &self.sink,
+                    &self.run_id,
+                    &self.engine_id,
+                    "delta",
+                    Value::String(text),
+                    None,
+                    Some((Some(item_id), phase)),
+                );
+            }
+            EngineEvent::CodexMessage {
+                text,
+                item_id,
+                metadata,
+            } => {
+                if !state.gen_explicit {
+                    state.gen_end();
+                }
+                let mut message = serde_json::json!({"role": "assistant", "text": text});
+                if let Some(citation) = metadata.memory_citation {
+                    message["memoryCitation"] = serde_json::json!(citation);
+                }
+                state.push_meta(
+                    &self.sink,
+                    &self.run_id,
+                    &self.engine_id,
+                    "message",
+                    message,
+                    None,
+                    Some((item_id, metadata.phase)),
+                );
+            }
+            EngineEvent::CodexItemMetadata { item_id, metadata } => {
+                let mut data = serde_json::json!(metadata);
+                data["itemId"] = Value::String(item_id);
+                state.push(
+                    &self.sink,
+                    &self.run_id,
+                    &self.engine_id,
+                    "assistant_phase",
+                    data,
+                );
             }
             EngineEvent::Thinking(text) => {
                 state.gen_begin(false);

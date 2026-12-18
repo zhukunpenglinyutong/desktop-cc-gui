@@ -26,7 +26,8 @@ pub(super) static SCAN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(()
 /// v12：原生标题状态独立存储；迁移时保留已有 GUI 自定义名。
 /// v13：纯图片消息也能使会话可见，升级自 v12 时只需复核原先计数为零的记录。
 /// v14：Codex 导入轮次中的工具和通知不再参与标题、预览和正文搜索。
-pub(super) const TITLE_VERSION: &str = "14";
+/// v15：Codex 侧栏预览使用可见答复，压缩摘要归入处理过程。
+pub(super) const TITLE_VERSION: &str = "15";
 
 /// Compaction rows affect the sidebar count, timestamp and last real reply
 /// even when the title and source file have not changed. Migrate only engines
@@ -334,9 +335,8 @@ fn prefetch_stat_keys(
             Ok((path, indexed, count)) => {
                 // Earlier title migrations require rebuilding every summary.
                 let needs_refresh = match (tier1.title_version.as_deref(), TITLE_VERSION) {
-                    (Some(previous @ ("12" | "13")), "14") => {
-                        (previous == "12" && count == 0)
-                            || (indexed.engine == "codex" && tier1.codex_imports.contains(&indexed.session_id))
+                    (Some(previous @ ("12" | "13" | "14")), "15") => {
+                        indexed.engine == "codex" || (previous == "12" && count == 0)
                     }
                     (previous, current) => previous != Some(current),
                 };
@@ -1958,7 +1958,7 @@ pub(super) mod tests {
             "UPDATE sessions SET message_count=0 WHERE session_id='picture';
              UPDATE meta SET value='12' WHERE key='title_version';"
         ).unwrap();
-        assert_eq!(scan_with(&db, || {})?.reparsed, 2);
+        assert_eq!(scan_with(&db, || {})?.reparsed, 3);
         assert_eq!(counts(), [0, 1, 1]);
         assert_eq!(scan_with(&db, || {})?.reparsed, 0);
         write("empty", Some(serde_json::json!({"type":"input_text","text":"hello"})));
@@ -2640,7 +2640,7 @@ pub(super) mod tests {
              INSERT INTO session_messages(engine, session_id, seq, role, text)
                  VALUES('codex','imported',3,'assistant','[external_agent_tool_result] log');"
         ).unwrap();
-        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        assert_eq!(scan_with(&db, || {})?.reparsed, 2);
         assert_eq!(crate::history::search::index_pending(&db)?, 1);
         let (count, preview, custom, indexed): (i64, String, String, bool) = db.0.lock().query_row(
             "SELECT message_count, preview, custom_title,

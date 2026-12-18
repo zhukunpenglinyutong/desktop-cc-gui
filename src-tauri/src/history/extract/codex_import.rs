@@ -92,7 +92,7 @@ impl Compaction {
             }
             if let Some(usage) = rows.first_mut() {
                 if let Some(pending) = &mut self.pending {
-                    pending.usage = usage.usage.take();
+                    super::replace_usage(&mut pending.usage, usage.usage.take());
                     return Vec::new();
                 }
                 usage.request_scope = self.request_scope;
@@ -153,10 +153,11 @@ impl Compaction {
         let public = std::mem::take(&mut self.public_message);
         let [row] = rows.as_mut_slice() else { return };
         let metadata = &payload["internal_chat_message_metadata_passthrough"];
-        if self.turn_id.is_none() || metadata["turn_id"].as_str() != self.turn_id.as_deref() {
+        if metadata["turn_id"].as_str() != self.turn_id.as_deref() {
             return;
         }
-        if row.role == "user"
+        if self.turn_id.is_some()
+            && row.role == "user"
             && row.text.trim() == "/compact"
             && row.images.is_empty()
             && !row.images_omitted
@@ -192,10 +193,13 @@ impl Compaction {
             if consistent
                 && response_id.is_some()
                 && response_id.as_deref() == compact_id
-                && message
-                    .strip_suffix(&row.text)
-                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
+                && matches_compaction_text(message, &row.text)
             {
+                row.assistant_phase = None;
+                if self.turn_id.is_none() {
+                    row.role = "context_summary".into();
+                    return vec![row];
+                }
                 row.role = COMPACT_SUMMARY_ROLE.into();
                 row.confirmed_compact = true;
                 row.ts = ts.or(row.ts);
@@ -211,6 +215,30 @@ impl Compaction {
         rows.push(marker);
         rows
     }
+}
+
+fn matches_compaction_text(summary: &str, answer: &str) -> bool {
+    // The recovery prompt may prepend an introduction and omit the source
+    // block. Keep the original text and sources on the history row.
+    let matches = |body: &str| {
+        !body.is_empty()
+            && summary.trim_end()
+                .strip_suffix(body)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
+    };
+    let answer = answer.trim_end();
+    if matches(answer) {
+        return true;
+    }
+    let Some((before_tag, _)) = answer
+        .strip_suffix("</oai-mem-citation>")
+        .and_then(|text| text.rsplit_once("<oai-mem-citation>"))
+    else {
+        return false;
+    };
+    before_tag.rsplit_once('\n').is_some_and(|(body, indent)| {
+        indent.len() <= 3 && indent.bytes().all(|byte| byte == b' ') && matches(body.trim_end())
+    })
 }
 
 fn record_id(value: &Value) -> Option<String> {
