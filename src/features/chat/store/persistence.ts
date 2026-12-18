@@ -1,5 +1,6 @@
 import { readStoredJson, writeStored } from "@/lib/storage";
 import type { EffortLevel } from "@/components/application/ai-chat/cli-menu";
+import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
 
 /**
  * Tab/active-session persistence (localStorage) plus the session-key helpers
@@ -16,6 +17,8 @@ export interface ActiveSession {
   model?: string;
   /** Per-tab effort override; undefined => follow the engine's global default. */
   effort?: EffortLevel;
+  /** Codex sandbox and plan selection, retained with this open tab only. */
+  permission?: ComposerPermission;
   /** Per-tab channel override; undefined => follow the engine's `current`.
    *  Only a pending (sessionId === null) tab may carry this; native sessions
    *  own the channel in SessionState / session_providers. */
@@ -99,7 +102,11 @@ export function persistTabs(
   openTabs: ActiveSession[],
   active: ActiveSession | null,
 ) {
-  writeStored(OPEN_TABS_KEY, JSON.stringify(openTabs));
+  // Record the default explicitly so later changes to other engines cannot
+  // look like an old shared permission when restoring Codex tabs.
+  const saved = openTabs.map(tab => tab.engine === "codex" && tab.permission === undefined
+    ? { ...tab, permission: "auto" as const } : tab);
+  writeStored(OPEN_TABS_KEY, JSON.stringify(saved));
   persistActiveTab(active);
 }
 
@@ -133,11 +140,19 @@ function isActiveSession(t: unknown): t is ActiveSession {
 }
 
 export function readPersistedTabs(): ActiveSession[] {
-  return dedupeTabs(
+  const tabs = dedupeTabs(
     readPersistedValue(OPEN_TABS_KEY, LEGACY_OPEN_TABS_KEY, (raw) =>
       Array.isArray(raw) ? raw.filter(isActiveSession) : null,
     ) ?? [],
   );
+  // Migrate once, before another CLI can change the shared preference.
+  if (!tabs.some(tab => tab.engine === "codex" && tab.permission === undefined)) return tabs;
+  const permission: ComposerPermission =
+    localStorage.getItem(PERMISSION_PREF_KEY) === "manual" ? "manual" : "auto";
+  const migrated = tabs.map(tab => tab.engine === "codex" && tab.permission === undefined
+    ? { ...tab, permission } : tab);
+  writeStored(OPEN_TABS_KEY, JSON.stringify(migrated));
+  return migrated;
 }
 
 export function readPersistedActive(): ActiveSession | null {

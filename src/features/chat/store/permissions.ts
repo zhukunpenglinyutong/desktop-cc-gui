@@ -1,6 +1,6 @@
 import type { EngineInfo } from "@/lib/ipc";
 import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
-import { PERMISSION_PREF_KEY } from "./persistence";
+import { PERMISSION_PREF_KEY, type ActiveSession } from "./persistence";
 
 const PERMISSION_MODES: readonly ComposerPermission[] = [
   "auto",
@@ -15,6 +15,17 @@ export function readPermissionPref(): ComposerPermission {
   return PERMISSION_MODES.includes(raw as ComposerPermission)
     ? (raw as ComposerPermission)
     : "auto";
+}
+
+/** Do not inherit another tab's plan or full-access selection. */
+export function tabPermission(
+  engine: string,
+  tab: ActiveSession | null,
+  preference: ComposerPermission,
+): ComposerPermission {
+  if (engine !== "codex") return preference;
+  const selected = tab?.engine === engine ? tab.permission : undefined;
+  return selected && PERMISSION_MODES.includes(selected) ? selected : "auto";
 }
 
 /** The mode actually sent for an engine: the user's pick when the engine

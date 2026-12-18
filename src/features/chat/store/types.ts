@@ -52,9 +52,8 @@ export interface ChatStore {
   /** Open conversation tabs, in display order. Persisted in localStorage. */
   openTabs: ActiveSession[];
   activeEngine: string;
-  /** Composer permission mode ("auto" | "manual" | "plan" | "bypass"),
-   * persisted in localStorage; engines resolve unsupported modes to their
-   * first supported one at send time (and the picker greys them out). */
+  nextChatModel?: { sourceKey: string; engine: string; model: string };
+  /** Shared preference for engines other than Codex. */
   permission: ComposerPermission;
   /** Per-engine reasoning effort ("low" | … | "ultra"), persisted in app settings. */
   efforts: Record<string, EffortLevel>;
@@ -200,11 +199,11 @@ export interface ChatStore {
   setWorkspaceDefaultEngine: (workspaceId: string, engine: string) => Promise<void>;
   startNewChat: (workspacePath: string, engineOverride?: string, onOpened?: () => void) => void;
   setActiveEngine: (engine: string) => void;
-  setPermission: (permission: ComposerPermission) => void;
-  setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
+  setPermission: (permission: ComposerPermission, target?: ActiveSession) => void;
+  setEffort: (engine: string, effort: EffortLevel, target?: ActiveSession) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
-  setModel: (engine: string, model: string) => Promise<void>;
+  setModel: (engine: string, model: string, target?: ActiveSession) => Promise<void>;
   /** Session-scoped channel. An existing conversation keeps the pick; only a
    *  pending new-chat tab also updates the engine default for the next chat. */
   setProvider: (engine: string, providerId: string) => Promise<void>;

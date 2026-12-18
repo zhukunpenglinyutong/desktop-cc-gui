@@ -59,6 +59,7 @@ export interface ModelOption {
   /** "" selects the CLI/provider default model. */
   id: string;
   label: string;
+  supportsPersistent?: boolean;
   /** Secondary line under the label (e.g. "Custom Opus model"). */
   description?: string;
   /** Catalog provider ("kimi-code"); derived from the "provider/model" id
@@ -180,6 +181,9 @@ function CliMenuTrigger({
   // shrink the trigger mid-session and slide the popover.
   const lockedMinWidth = useLockedMinWidth(isOpen, triggerRef);
   const hasEffort = supportsEffort(engine);
+  const effortLabels: readonly EffortLevel[] = model?.supportsPersistent || effort === "persistent"
+    ? [...EFFORT_LEVELS, "persistent"]
+    : EFFORT_LEVELS;
   const selectionLabel = `${engineName}${model ? ` / ${model.label}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[effort])}` : ""}`;
   return (
     <Tooltip isDisabled={isOpen}>
@@ -207,7 +211,7 @@ function CliMenuTrigger({
               </span>
               {/* Reserve the widest localized level so the right-aligned popover stays put. */}
               <span className="inline-grid shrink-0 max-md:hidden">
-                {EFFORT_LEVELS.map(level => (
+                {effortLabels.map(level => (
                   <span key={level} aria-hidden={level !== effort} className={cx("col-start-1 row-start-1", level !== effort && "invisible")}>
                     {t(EFFORT_LABEL_KEYS[level])}
                   </span>
@@ -322,6 +326,7 @@ function EngineMenuBody({
             // and must not leak into the next engine's flyout.
             key={flyoutOption.id}
             option={flyoutOption}
+            isCurrentEngine={flyoutOption.id === value}
             models={modelsByEngine[flyoutOption.id] ?? []}
             selectedModelId={models[flyoutOption.id] ?? ""}
             query={query}
@@ -349,6 +354,7 @@ function EngineMenuBody({
  *  an engine row opens the same EngineModelPanel in a modal instead. */
 function EngineModelDialog({
   option,
+  activeEngine,
   modelsByEngine,
   models,
   efforts,
@@ -368,6 +374,7 @@ function EngineModelDialog({
 }: {
   /** Engine being configured; undefined when the dialog is closed. */
   option: MenuOption | undefined;
+  activeEngine: string;
   modelsByEngine: Record<string, ModelOption[]>;
   models: Record<string, string>;
   efforts: Record<string, EffortLevel>;
@@ -393,6 +400,7 @@ function EngineModelDialog({
     >
       <EngineModelPanel
         option={option}
+        isCurrentEngine={option.id === activeEngine}
         models={modelsByEngine[option.id] ?? []}
         selectedModelId={models[option.id] ?? ""}
         query={query}
@@ -646,6 +654,7 @@ export function CliMenu({
 
     <EngineModelDialog
       option={dialogOption}
+      activeEngine={value}
       modelsByEngine={modelsByEngine}
       models={models}
       efforts={efforts}

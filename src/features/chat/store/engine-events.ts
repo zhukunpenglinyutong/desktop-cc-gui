@@ -616,7 +616,9 @@ function stampedEffort(
   const tab = s.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
-  return resolveSessionEffort(tab, s.bySession[key], s.efforts[engine]) || null;
+  const session = s.bySession[key];
+  if (session?.streaming && session.nextEffort) return session.activeEffort ?? null;
+  return resolveSessionEffort(tab, session, s.efforts[engine]) || null;
 }
 
 /** Apply an engine-reported model to the display (activeModel + live row). */
@@ -1031,6 +1033,7 @@ function onSession(
       ?.catch(() => {});
   }
   const sentEffort =
+    (fromKey === pendingKey ? state.bySession[fromKey]?.nextEffort : undefined) ??
     pendingSessionEfforts.get(fromKey) ?? pendingSessionEfforts.get(key);
   if (sentEffort) {
     pendingSessionEfforts.delete(fromKey);

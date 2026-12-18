@@ -395,6 +395,26 @@ describe("useEngineModels probe dispatch", () => {
 });
 
 describe("useEngineModels refresh scope", () => {
+  it("刷新 Codex 模型目录后立即更新同一模型的持久模式支持状态", async () => {
+    const id = "gpt-6.3-astra";
+    const efforts = ["low", "medium", "high", "xhigh", "max", "ultra"];
+    const catalog = (levels: string[]): EngineCatalog => ({
+      models: [{ id, provider: "codex" }],
+      authoritative: true,
+      supportedReasoningEfforts: { [id]: levels },
+    });
+    vi.mocked(ipc.listEngineModels)
+      .mockResolvedValueOnce(catalog(efforts))
+      .mockResolvedValueOnce(catalog([...efforts, "persistent"]));
+
+    await show([engineInfo("codex", true)]);
+    expect(latest.modelsByEngine.codex[0]).toMatchObject({ id, supportsPersistent: false });
+    await act(async () => {
+      await latest.refresh();
+    });
+    expect(latest.modelsByEngine.codex[0]).toMatchObject({ id, supportsPersistent: true });
+  });
+
   it("刷新模型全局生效:本地工作区共用一份目录,刷新后切到别的工作区也是新目录", async () => {
     vi.mocked(ipc.listEngineModels).mockResolvedValue({
       models: [{ id: "stale-m", provider: "pi" }],

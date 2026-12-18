@@ -220,6 +220,9 @@ pub struct EngineModel {
 #[serde(rename_all = "camelCase")]
 pub struct EngineCatalog {
     pub models: Vec<EngineModel>,
+    /// Efforts advertised by the CLI, keyed by model selector.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub supported_reasoning_efforts: std::collections::BTreeMap<String, Vec<String>>,
     /// True when `models` is exactly what the CLI's model flag resolves
     /// (config/registry/binary-derived). A stored pick outside it cannot
     /// run, so the frontend resets it to the leading entry.
@@ -235,6 +238,7 @@ impl EngineCatalog {
     fn authoritative(models: Vec<EngineModel>) -> Self {
         Self {
             models,
+            supported_reasoning_efforts: Default::default(),
             authoritative: true,
             remote: false,
         }
@@ -244,9 +248,8 @@ impl EngineCatalog {
     /// suppresses the frontend's local-config fallback.
     fn authoritative_remote(models: Vec<EngineModel>) -> Self {
         Self {
-            models,
-            authoritative: true,
             remote: true,
+            ..Self::authoritative(models)
         }
     }
 }
@@ -789,21 +792,19 @@ fn flatten_llm_models(catalog: &serde_json::Value) -> Vec<EngineModel> {
 async fn codex_catalog() -> (EngineCatalog, bool) {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = super::engine_bin(&settings, "codex");
-    if let Ok(mut models) = codex::run_codex_debug_models(&bin).await {
-        if !models.is_empty() {
+    if let Ok(mut catalog) = codex::run_codex_debug_models(&bin).await {
+        if !catalog.models.is_empty() {
             let configured = codex::codex_config_model();
             // The explicit CLI setting overrides its catalog default (e.g.
             // a configured 1M window). max_context_window alone is capability,
             // not the window this request actually uses.
             if let Some(window) = configured.as_ref().and_then(|model| model.context_window) {
-                for model in &mut models {
+                for model in &mut catalog.models {
                     model.context_window = Some(window);
                 }
             }
-            return (
-                EngineCatalog::authoritative(with_default_first(models, configured)),
-                true,
-            );
+            catalog.models = with_default_first(catalog.models, configured);
+            return (catalog, true);
         }
     }
     (

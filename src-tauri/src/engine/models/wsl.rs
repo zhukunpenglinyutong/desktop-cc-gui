@@ -31,12 +31,14 @@ pub(super) async fn codex_catalog_remote(transport: &WslTransport) -> EngineCata
     };
     let script = format!("cd {cwd} 2>/dev/null; {bin} debug models 2>/dev/null");
     if let Ok(stdout) = crate::engine::wsl_transport::run_script_output(transport, &script).await {
-        if let Ok(models) = super::codex::parse_codex_models_json(&stdout) {
-            if !models.is_empty() {
-                return EngineCatalog::authoritative_remote(super::with_default_first(
-                    models,
+        if let Ok(mut catalog) = super::codex::parse_codex_models_json(&stdout) {
+            if !catalog.models.is_empty() {
+                catalog.models = super::with_default_first(
+                    catalog.models,
                     codex_config_model_remote(transport).await,
-                ));
+                );
+                catalog.remote = true;
+                return catalog;
             }
         }
     }

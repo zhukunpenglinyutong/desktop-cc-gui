@@ -5,11 +5,13 @@ import i18n from "@/lib/i18n";
 import {
   dedupeTabs,
   persistTabs,
+  sameTab,
   sessionKey,
   type ActiveSession,
 } from "./persistence";
 import {
   EMPTY_SESSION,
+  type QueuedMessage,
   applyPendingStream,
   cancelPendingQuestions,
   drainPending,
@@ -55,7 +57,7 @@ import { ownsComputerUse, releaseComputerUseIfIdle, setComputerUseShortcut } fro
 import { computerUseRefusalKey } from "../computer-use";
 import type { SendOptions } from "./types";
 import { movePendingPlanReviews, patchPlanReview, planReviewsIn, updatePendingPlanReviews } from "./plan-review";
-import { effectivePermission } from "./permissions";
+import { effectivePermission, tabPermission } from "./permissions";
 import {
   buildBotBlock,
   hasAgentBlock,
@@ -165,7 +167,8 @@ export function createMessagingActions(
   const { set, get, loadHistoryPage, subscribe } = deps;
   // A replacement turn can reset the session's shared interrupted flag.
   // Keep cancellation attached to the send waiting on hooks or its ACK.
-  const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
+  type PendingSend = { cancelled: boolean; runId: string; restoreUnsent?: () => void };
+  const pendingSends = new Map<string, PendingSend>();
 
   /**
    * Send a prompt to a specific tab. Unlike the public `send` action this is
@@ -173,12 +176,21 @@ export function createMessagingActions(
    * tab after its turn finishes there.
    */
   async function sendPrompt(
-    tab: ActiveSession,
+    target: ActiveSession,
     prompt: string,
     images: string[],
     options?: SendOptions,
+    queued?: QueuedMessage,
   ) {
     if (!prompt.trim() && images.length === 0) return;
+    const originalPrompt = prompt;
+    const state = get();
+    const tab = state.openTabs.find((candidate) =>
+      sameTab(candidate, target.engine, target.sessionId, target.workspacePath),
+    ) ?? target;
+    const permission = effectivePermission(
+      state.engines, tab.engine, tabPermission(tab.engine, tab, state.permission),
+    );
     // A pinned bot's assembled prompt rides along as a tail block the
     // transcript keeps (the bubble strips it back out for display). Slash
     // prompts ("/compact") never get it, and a re-sent committed message
@@ -248,7 +260,10 @@ export function createMessagingActions(
       ? computerUseRefusalKey(get().engines, engine)
       : null;
     if (cuaRefusal) {
-      patchSession(set, key, { error: i18n.t(cuaRefusal) });
+      patchSession(set, key, {
+        error: i18n.t(cuaRefusal),
+        ...(queued ? { queue: [queued, ...(get().bySession[key]?.queue ?? [])] } : {}),
+      });
       return;
     }
     // Resolve BEFORE the optimistic rows land: the patch below writes
@@ -261,6 +276,74 @@ export function createMessagingActions(
     const model =
       resolveLaunchModel(tab, get().bySession[key], get().models[engine]) ||
       null;
+    const effort =
+      resolveSessionEffort(tab, get().bySession[key], get().efforts[engine]) ??
+      null;
+    const hookRunId = newId();
+    const previousSend = pendingSends.get(key);
+    if (previousSend) previousSend.cancelled = true;
+    const pendingSend: PendingSend = { cancelled: false, runId: hookRunId };
+    pendingSends.set(key, pendingSend);
+    const releaseUnacked = trackUnackedSend(key, hookRunId);
+    if (engine === "codex" && effort === "persistent") {
+      // Until validation succeeds the prompt has neither a transcript row nor a run.
+      pendingSend.restoreUnsent = () => {
+        if (options?.onStarted || options?.nativeCompact) return;
+        const current = get();
+        const queue = current.bySession[key]?.queue ?? [];
+        if (queued || queue.length || current.drafts[key] || current.composerAttachments[key]?.images.length) {
+          const head = queued ?? {
+            id: newId(), text: originalPrompt, images, queuedAt: Date.now(),
+            computerUse: options?.computerUse === true,
+          };
+          patchSession(set, key, { queue: [head, ...queue] });
+        } else {
+          current.setDraft(key, options?.computerUse ? "/ccgui-cua " + originalPrompt : originalPrompt);
+          if (images.length) current.setComposerAttachments(key, { images, previews: {}, error: null });
+        }
+      };
+      // Keep Stop available without committing a message or starting plugin hooks.
+      set(s => ({
+        streamingByKey: setSessionFlag(s.streamingByKey, key, true),
+        bySession: {
+          ...s.bySession,
+          [key]: { ...(s.bySession[key] ?? EMPTY_SESSION), streaming: true, interrupted: false, error: null },
+        },
+      }));
+      let failure: string | null = null;
+      try {
+        const catalog = await ipc.listEngineModels(engine, tab.workspacePath);
+        if (!model || !catalog.supportedReasoningEfforts?.[model]?.includes("persistent")) {
+          failure = i18n.t("chat.effortPersistentUnavailable");
+        }
+      } catch (error) {
+        failure = i18n.t("chat.effortCatalogFailed", { reason: errorText(error) });
+      }
+      if (pendingSend.cancelled || failure) {
+        releaseUnacked();
+        if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
+      }
+      if (pendingSend.cancelled) return;
+      if (failure) {
+        set(s => {
+          const current = s.bySession[key] ?? EMPTY_SESSION;
+          return {
+            streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+            bySession: {
+              ...s.bySession,
+              [key]: {
+                ...current, streaming: false, error: failure,
+              },
+            },
+          };
+        });
+        if (options?.onStarted || options?.nativeCompact) throw new Error(failure);
+        pendingSend.restoreUnsent();
+        return;
+      }
+      pendingSend.restoreUnsent = undefined;
+    }
+    const nextEffort = get().bySession[key]?.nextEffort;
     // Remember what this session runs, spelled as the picker spells it: the
     // engine's own transcript keeps only the bare model name, so this record
     // is what a restart or another client reads back (see
@@ -275,16 +358,13 @@ export function createMessagingActions(
         rememberModelForRun(key, model);
       }
     }
-    const effort =
-      resolveSessionEffort(tab, get().bySession[key], get().efforts[engine]) ??
-      null;
     // Remember the level the way the model is remembered: the picker follows
     // the session, so a reopened session — here, in another window, or on the
     // phone — keeps running the level it ran instead of the engine default.
     if (effort) {
       if (tab.sessionId) {
         void ipc
-          .rememberSessionEffort?.(engine, tab.sessionId, effort)
+          .rememberSessionEffort?.(engine, tab.sessionId, nextEffort ?? effort)
           ?.catch(() => {});
       } else {
         rememberEffortForRun(key, effort);
@@ -307,14 +387,6 @@ export function createMessagingActions(
     }
     // Optimistic user message.
     const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
-    const hookRunId = newId();
-    const previousSend = pendingSends.get(key);
-    if (previousSend) previousSend.cancelled = true;
-    const pendingSend = { cancelled: false, runId: hookRunId };
-    pendingSends.set(key, pendingSend);
-    // Until the host acknowledges the send, it does not know this run, and a
-    // refresh must not read an empty liveRuns answer as "the turn is gone".
-    const releaseUnacked = trackUnackedSend(key, hookRunId);
     // Optimistic user message, right away: the hooks below can take up to
     // their timeout, and the turn must be visible (and stoppable) meanwhile.
     set((s) => ({
@@ -341,6 +413,7 @@ export function createMessagingActions(
         // The launch record: this is what the next send starts from.
         requestedModel: model,
         activeEffort: effort,
+        nextEffort: nextEffort === effort ? undefined : nextEffort,
         activeProvider: provider,
         // 电脑操控 is per-send opt-in (never sticky: a later ordinary
         // message must not silently regain machine control). The record only
@@ -448,11 +521,7 @@ export function createMessagingActions(
         imagePaths: images.length ? images : null,
         model,
         effort,
-        permission: effectivePermission(
-          get().engines,
-          engine,
-          get().permission,
-        ),
+        permission,
         providerId: provider,
         computerUse: options?.computerUse === true,
         memoryBot: memoryToolAvailable ? pinnedBot.id : null,
@@ -521,9 +590,10 @@ export function createMessagingActions(
             .rememberSessionModel?.(engine, result.sessionId, model)
             ?.catch(() => {});
         }
-        if (effort) {
+        const savedEffort = get().bySession[key]?.nextEffort ?? effort;
+        if (savedEffort && stillPending) {
           void ipc
-            .rememberSessionEffort?.(engine, result.sessionId, effort)
+            .rememberSessionEffort?.(engine, result.sessionId, savedEffort)
             ?.catch(() => {});
         }
         if (provider) {
@@ -735,7 +805,7 @@ export function createMessagingActions(
     }));
     void sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
-    });
+    }, head);
   }
 
   function settleInterruptedSession(key: string) {
@@ -841,6 +911,7 @@ export function createMessagingActions(
     if (pendingSend) {
       pendingSend.cancelled = true;
       pendingSends.delete(key);
+      pendingSend.restoreUnsent?.();
     }
     // 停止范围在等待 IPC 前固定，后发轮次不在这次请求内。
     const deadRunIds: string[] = [];
@@ -881,7 +952,16 @@ export function createMessagingActions(
 
     send: async (prompt, images, options, target) => {
       const session = target === undefined ? get().active : target;
-      if (session) await sendPrompt(session, prompt, images, options);
+      if (!session) return;
+      const key = keyOfTarget(session, null);
+      const current = get().bySession[key];
+      if (current?.queue.length && !current.streaming && !current.interrupted &&
+          !options?.onStarted && !options?.nativeCompact) {
+        get().queueMessage(prompt, images, options, session);
+        drainQueue(key);
+        return;
+      }
+      await sendPrompt(session, prompt, images, options);
     },
 
     respondToGrant: async (key, seq, accept) => {
@@ -1025,7 +1105,7 @@ export function createMessagingActions(
       const tab =
         s.openTabs.find(
           (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
-        ) ?? s.active;
+        ) ?? (keyOfTarget(null, s.active) === key ? s.active : null);
       if (tab)
         await sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
           computerUse: s.bySession[key]?.activeComputerUse === true,
@@ -1128,9 +1208,10 @@ export function createMessagingActions(
       const targetKey = resolveKey(key, get().active);
       if (!targetKey) return;
       const session = get().bySession[targetKey];
-      const item = session?.queue.find((entry) => entry.id === id);
-      if (!item || !session) return;
-      const running = session.streaming;
+      if (!session?.queue.some(entry => entry.id === id)) return;
+      if (session.streaming) await interruptByKey(targetKey);
+      const item = get().bySession[targetKey]?.queue.find(entry => entry.id === id);
+      if (!item) return;
       set((s) => {
         const prev = s.bySession[targetKey] ?? EMPTY_SESSION;
         return {
@@ -1144,7 +1225,6 @@ export function createMessagingActions(
           },
         };
       });
-      if (running) await interruptByKey(targetKey);
       drainQueue(targetKey);
     },
 
