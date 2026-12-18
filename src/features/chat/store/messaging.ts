@@ -10,6 +10,7 @@ import {
 } from "./persistence";
 import {
   EMPTY_SESSION,
+  type QueuedMessage,
   applyPendingStream,
   cancelPendingQuestions,
   drainPending,
@@ -177,6 +178,7 @@ export function createMessagingActions(
     prompt: string,
     images: string[],
     options?: SendOptions,
+    queued?: QueuedMessage,
   ) {
     if (!prompt.trim() && images.length === 0) return;
     // A pinned bot's assembled prompt rides along as a tail block the
@@ -248,7 +250,10 @@ export function createMessagingActions(
       ? computerUseRefusalKey(get().engines, engine)
       : null;
     if (cuaRefusal) {
-      patchSession(set, key, { error: i18n.t(cuaRefusal) });
+      patchSession(set, key, {
+        error: i18n.t(cuaRefusal),
+        ...(queued ? { queue: [queued, ...(get().bySession[key]?.queue ?? [])] } : {}),
+      });
       return;
     }
     // Resolve BEFORE the optimistic rows land: the patch below writes
@@ -735,7 +740,7 @@ export function createMessagingActions(
     }));
     void sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
-    });
+    }, head);
   }
 
   function settleInterruptedSession(key: string) {
@@ -881,7 +886,16 @@ export function createMessagingActions(
 
     send: async (prompt, images, options, target) => {
       const session = target === undefined ? get().active : target;
-      if (session) await sendPrompt(session, prompt, images, options);
+      if (!session) return;
+      const key = keyOfTarget(session, null);
+      const current = get().bySession[key];
+      if (current?.queue.length && !current.streaming && !current.interrupted &&
+          !options?.onStarted && !options?.nativeCompact) {
+        get().queueMessage(prompt, images, options, session);
+        drainQueue(key);
+        return;
+      }
+      await sendPrompt(session, prompt, images, options);
     },
 
     respondToGrant: async (key, seq, accept) => {
@@ -1128,9 +1142,10 @@ export function createMessagingActions(
       const targetKey = resolveKey(key, get().active);
       if (!targetKey) return;
       const session = get().bySession[targetKey];
-      const item = session?.queue.find((entry) => entry.id === id);
-      if (!item || !session) return;
-      const running = session.streaming;
+      if (!session?.queue.some(entry => entry.id === id)) return;
+      if (session.streaming) await interruptByKey(targetKey);
+      const item = get().bySession[targetKey]?.queue.find(entry => entry.id === id);
+      if (!item) return;
       set((s) => {
         const prev = s.bySession[targetKey] ?? EMPTY_SESSION;
         return {
@@ -1144,7 +1159,6 @@ export function createMessagingActions(
           },
         };
       });
-      if (running) await interruptByKey(targetKey);
       drainQueue(targetKey);
     },
 
