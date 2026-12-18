@@ -230,6 +230,7 @@ export const zh = {
     followupDeliveryUnknown: "消息已写入 Claude，但处理结果未知。请先核对会话记录，以免重复执行。",
     followupReplyFailed: "无法回复 Claude 的后台提问，已结束该轮等待。",
     sessionEditRunning: "请先停止正在运行的会话，再编辑会话文件。",
+    sessionEditCompressed: "这条会话以 zstd 压缩格式保存（.jsonl.zst），暂不支持编辑会话文件",
     sessionRefreshRunning: "请先停止正在运行的会话，再刷新渲染。",
     sessionRefreshFailed: "刷新会话渲染失败：{{error}}",
     sessionRefreshCheckFailed: "无法确认会话是否仍在运行，未刷新渲染：{{error}}",
@@ -249,6 +250,7 @@ export const zh = {
      *  点击守卫，文案才 hover / focus 得到）。 */
     forkUnavailableRemote: "远程（WSL）会话暂不支持创建分支",
     forkUnavailableEngine: "当前引擎暂不支持创建分支",
+    forkUnavailableCompressed: "这条会话以 zstd 压缩格式保存（.jsonl.zst），暂不支持创建分支",
     forkUnavailableImageOnly: "这一轮只有图片、没有文字，暂不支持创建分支",
     copied: "已复制",
     searchPlaceholder: "搜索对话内容",

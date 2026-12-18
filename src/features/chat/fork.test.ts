@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { FORK_ENGINES, engineSupportsFork, forkUnavailableReason } from "./fork";
+import { FORK_ENGINES, compressedRollout, engineSupportsFork, forkUnavailableReason } from "./fork";
 
 /** 分叉入口的可用性判定：引擎白名单必须与后端 `fork_session` 的允许集合一致，
  *  原因按"用户最该先知道的那一件事"取。 */
@@ -55,6 +55,32 @@ describe("fork availability", () => {
     expect(forkUnavailableReason({ ...base, engine: "" })).toBe("engine");
   });
 
+  it("reports a compressed codex rollout and outranks per-turn blockers", () => {
+    // Codex 把转录本存成 `.jsonl.zst`：后端在写文件前就拒绝（分叉链路只认明文），
+    // 入口在这里同样置灰。它属于会话级阻塞——比"这一轮只有图片/还在跑"更根本。
+    expect(
+      forkUnavailableReason({ ...base, engine: "codex", compressedRollout: true }),
+    ).toBe("compressed");
+    expect(
+      forkUnavailableReason({
+        ...base,
+        engine: "codex",
+        compressedRollout: true,
+        imageOnly: true,
+        live: true,
+      }),
+    ).toBe("compressed");
+    // 远程与引擎不支持仍排在它前面：那些情况根本走不到压缩格式这一步。
+    expect(
+      forkUnavailableReason({ ...base, engine: "codex", compressedRollout: true, remote: true }),
+    ).toBe("remote");
+    expect(
+      forkUnavailableReason({ ...base, engine: "kimi", compressedRollout: true }),
+    ).toBe("engine");
+    // 明文会话不受影响。
+    expect(forkUnavailableReason({ ...base, engine: "codex", compressedRollout: false })).toBeNull();
+  });
+
   it("reports an image-only turn, after the session-level blockers", () => {
     // 纯图片轮：定位得到但没有文本摘要可当锚点。它比"这一轮还在跑"更持久、也更
     // 贴近用户刚点的那条消息，所以排在会话级阻塞之后、进行态之前。
@@ -82,5 +108,18 @@ describe("fork availability", () => {
       "busy",
     );
     expect(forkUnavailableReason({ ...base, live: true })).toBe("live");
+  });
+});
+
+/** 压缩格式的判定：分叉入口与「编辑会话」共用同一份判定，两处各写一句就会漂移。 */
+describe("compressed rollout", () => {
+  it("matches only the zstd suffix codex writes", () => {
+    expect(compressedRollout("/h/.codex/sessions/2026/12/12/rollout-x.jsonl.zst")).toBe(true);
+    // 明文、其它引擎的压缩会话（dsh 也能编辑）、缺失与空值都不算。
+    expect(compressedRollout("/h/.codex/sessions/2026/12/12/rollout-x.jsonl")).toBe(false);
+    expect(compressedRollout("/h/.dsh/sessions/-ws/s-1/session.jsonl.zstd")).toBe(false);
+    expect(compressedRollout(null)).toBe(false);
+    expect(compressedRollout(undefined)).toBe(false);
+    expect(compressedRollout("")).toBe(false);
   });
 });

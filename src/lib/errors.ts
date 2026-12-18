@@ -31,6 +31,16 @@ export function errorText(err: unknown): string {
     if (text === "CCGUI_SESSION_NOT_FOUND") {
       return i18n.t("chat.renameSessionMissing") || text;
     }
+    // Codex 的压缩转录本（`.jsonl.zst`）还不在分叉链路里：后端在写文件前拒绝，
+    // 这里把它翻成一句人话，而不是把内部错误码丢到界面上。
+    if (text === "CCGUI_FORK_COMPRESSED_SOURCE") {
+      return i18n.t("chat.forkUnavailableCompressed") || text;
+    }
+    // 压缩转录本也不能当文本编辑：原生编辑器读出来是乱码、存回去会把 zstd 帧覆盖成
+    // 明文。入口已置灰，这里是后端不同意时的一句人话。
+    if (text === "CCGUI_SESSION_EDIT_COMPRESSED") {
+      return i18n.t("chat.sessionEditCompressed") || text;
+    }
     if (text.startsWith("CCGUI_SESSION_NATIVE_BUSY:")) {
       return i18n.t("chat.nativeSessionBusy") || text;
     }

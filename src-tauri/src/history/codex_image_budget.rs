@@ -1401,10 +1401,22 @@ fn originals_backup_path(source: &Path) -> Result<PathBuf, String> {
         .file_name()
         .ok_or_else(|| "Codex rollout has no filename".to_string())?
         .to_string_lossy();
-    Ok(source.with_file_name(format!(
-        "{name}.ccgui-originals-{}",
-        uuid::Uuid::new_v4().simple()
-    )))
+    // 备份归属写进名字：附属文件没有 `session_meta`，只凭“这个名字现在是谁的”判
+    // 归属，路径一旦被复用（B 压缩后 A 占了 B 的旧明文名）就会把 B 的原图当成 A 的
+    // 删掉（评审实测）。读不出稳定会话 id 时退回纯随机后缀，读方按副本集合保守判定。
+    let owner = crate::history::codex_rollout_identity(source)
+        .map(|(id, _)| id)
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
+    let suffix = match owner {
+        Some(id) => format!("{}.sid-{id}", uuid::Uuid::new_v4().simple()),
+        None => uuid::Uuid::new_v4().simple().to_string(),
+    };
+    Ok(source.with_file_name(format!("{name}.ccgui-originals-{suffix}")))
 }
 
 fn flush_rewrite_batch(
@@ -2621,6 +2633,33 @@ mod tests {
         shrink_file(&path, budget).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), first);
         assert_eq!(original_backup_files(&path), backups);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// 第 7 轮 · 问题 3：新写的原图备份把**稳定的会话 ID** 写进名字。
+    ///
+    /// 附属文件没有 `session_meta`，归属只能靠文件名。路径一旦被复用（B 压缩后 A
+    /// 占了 B 的旧明文名），只凭“这个名字现在是谁的”会把 B 的原图判给 A 删掉。
+    #[test]
+    fn original_backup_name_records_the_session_id() {
+        let dir = scratch("originals-owner");
+        let path = dir.join("rollout-2026-11-24T13-21-15-owner.jsonl");
+        let head = serde_json::json!({"type":"session_meta","payload":{"id":"owner","cwd":"/ws"}});
+        std::fs::write(&path, format!("{head}\n{}", four_images(0))).unwrap();
+        let name = originals_backup_path(&path).unwrap();
+        let name = name.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.contains(".ccgui-originals-"), "{name}");
+        assert!(
+            name.ends_with(".sid-owner"),
+            "the backup must record the session id: {name}"
+        );
+
+        // 读不出身份时退回纯随机后缀：读方按副本集合保守判定。
+        let unknown = dir.join("rollout-2026-11-24T13-21-15-unknown.jsonl");
+        std::fs::write(&unknown, four_images(1)).unwrap();
+        let name = originals_backup_path(&unknown).unwrap();
+        let name = name.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!name.contains(".sid-"), "{name}");
         std::fs::remove_dir_all(dir).ok();
     }
 

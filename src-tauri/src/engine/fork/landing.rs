@@ -196,11 +196,10 @@ pub(crate) fn materialize_trimmed_fork(
     // 体积护栏由 `fork_session` 在**解析之前**统一把关
     // （`ensure_fork_source_within_limit`），这里不再重复检查：本函数是它唯一的
     // 调用方，两处判断会变成两个事实来源。
-    (support.copy_prefix)(
-        Path::new(&source.file_path),
-        target_session_id,
-        keep_records,
-    )
+    // 复制前**再解析一次**：检查（体积护栏 / 切点）与复制之间源文件可能换了格式。
+    // 不重查就会把压缩字节当明文搬进分支——那份分支能登记成功，却读出 0 条消息。
+    let source_path = super::fork_source_path(engine, source_session_id, &source.file_path)?;
+    (support.copy_prefix)(&source_path, target_session_id, keep_records)
 }
 
 
@@ -552,6 +551,18 @@ pub(crate) fn register_fork_landing_with_path(
         }
     }
     let row = branch_row(engine, target.as_deref(), &frames, &source, title)?;
+    // 一条消息都读不出来，而源会话是有内容的：这条分支是从空/只剩文件头的副本切
+    // 出来的（评审实测：移走压缩版、只放回一行完整 `session_meta` 的明文后，分叉
+    // 照样报成功，新行 `message_count=0`）。宁可报错回滚，也不登记一条空分支。
+    if row.message_count == 0 && source.message_count > 0 {
+        if let Some(path) = target.as_deref() {
+            return Err(format!(
+                "分支转录本没有可读消息（源会话有 {} 条）: {}",
+                source.message_count,
+                path.display()
+            ));
+        }
+    }
     insert_branch_rows(
         db,
         engine,

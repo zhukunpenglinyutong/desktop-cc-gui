@@ -96,6 +96,11 @@ fn physical_source(engine: &str, session_id: &str, path: &Path) -> Result<PathBu
 }
 
 fn validate_source_shape(engine: &str, session_id: &str, path: &Path) -> Result<(), String> {
+    // Codex 的压缩转录本（`.jsonl.zst`）不是文本：读出来是二进制，存回去会把 zstd
+    // 帧覆盖成明文。按名字检查会给一句指错方向的"路径不匹配"——这里直接说清楚。
+    if engine == "codex" && super::zstd_session_file(engine, path) {
+        return Err("CCGUI_SESSION_EDIT_COMPRESSED".into());
+    }
     let name = path.file_name().and_then(|name| name.to_str())
         .ok_or_else(|| "native source has no valid filename".to_string())?;
     let valid = match engine {
@@ -1578,6 +1583,13 @@ mod tests {
         assert!(validate_source_shape("claude", "one", Path::new("two.jsonl")).is_err());
         assert!(validate_source_shape("omp", "one", Path::new("2026_one.jsonl")).is_ok());
         assert!(validate_source_shape("dsh", "one", Path::new("session.v03.jsonl.zstd")).is_err());
+        // Codex 的压缩转录本不能当文本编辑：读出来是二进制、存回去会把 zstd 帧覆盖成
+        // 明文。必须报"压缩"，而不是让文件名形状检查给一句"路径不匹配"。
+        assert_eq!(
+            validate_source_shape("codex", "one", Path::new("rollout-2026-12-12T00-00-00-one.jsonl.zst")),
+            Err("CCGUI_SESSION_EDIT_COMPRESSED".into())
+        );
+        assert!(validate_source_shape("codex", "one", Path::new("rollout-2026-12-12T00-00-00-one.jsonl")).is_ok());
         assert!(validate_remote_path("opencode", "one", "/home/dev/opencode.db").unwrap_err().contains("unsupported"));
         assert!(validate_remote_path("agy", "one", "/home/dev/conversations/one.db").unwrap_err().contains("unsupported"));
     }

@@ -228,7 +228,8 @@ pub(super) fn fork_keep_count(
 
     let file = std::fs::File::open(path).ok()?;
     let lines =
-        crate::history::user_row_lines("claude", std::io::BufReader::new(file), accepted_frames);
+        crate::history::user_row_lines("claude", std::io::BufReader::new(file), accepted_frames)
+            .ok()?;
     // 切在**锚点轮之后**那条用户记录的行上：分支**包含**用户点的那一轮
     // （"请教一个数学题"这一轮 + 之前所有内容），而不是把它排除在外。
     // `user_row_lines` 自带末尾哨兵，锚点轮是最后一轮时这里拿到的是整份文件。
@@ -264,8 +265,10 @@ pub(super) fn fork_keep_count_codex(
     let anchor_user_ordinal = anchor_turn(parsed, anchor)?;
 
     let file = std::fs::File::open(path).ok()?;
+    // 读流失败（压缩帧损坏）时按"定位失败"处理：分叉本来就走不通，错误由调用方
+    // 统一报成分叉失败，不在这里猜一份错误的切点表。
     let user_lines =
-        crate::history::codex_fork_lines(std::io::BufReader::new(file), accepted_frames);
+        crate::history::codex_fork_lines(std::io::BufReader::new(file), accepted_frames).ok()?;
     // 锚点那条消息的源行号。哨兵 `usize::MAX` 只有在锚点序号超出可见 user 条数时才
     // 会被取到，而 `anchor_turn` 的序号一定落在范围内，所以这里不会拿到它。
     let anchor_line = *user_lines.get(anchor_user_ordinal)?;

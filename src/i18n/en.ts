@@ -234,6 +234,8 @@ export const en: Messages = {
     followupDeliveryUnknown: "The message was written to Claude, but the outcome is unknown. Check the conversation before retrying to avoid running it twice.",
     followupReplyFailed: "Could not respond to a background question from Claude. This turn stopped waiting.",
     sessionEditRunning: "Stop the running session before editing its file.",
+    sessionEditCompressed:
+      "This session is stored compressed (.jsonl.zst), so its file cannot be edited yet",
     sessionRefreshRunning: "Stop the running session before refreshing its rendering.",
     sessionRefreshFailed: "Failed to refresh conversation rendering: {{error}}",
     sessionRefreshCheckFailed: "Could not check whether the session is still running, so its rendering was not refreshed: {{error}}",
@@ -254,6 +256,7 @@ export const en: Messages = {
      *  carries this as a `title` plus aria-disabled, so it stays reachable). */
     forkUnavailableRemote: "Remote (WSL) sessions cannot be forked yet",
     forkUnavailableEngine: "This engine cannot fork conversations yet",
+    forkUnavailableCompressed: "This session is stored compressed (.jsonl.zst), which cannot be forked yet",
     forkUnavailableImageOnly: "This turn has images but no text, so it cannot be forked yet",
     copied: "Copied",
     searchPlaceholder: "Search conversation",
