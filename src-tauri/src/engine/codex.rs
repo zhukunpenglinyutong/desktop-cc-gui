@@ -649,7 +649,7 @@ pub(super) fn apply_custom_provider_collaboration_compat_with_home(
         .and_then(toml::Value::as_str)
         .map(|path| resolve_catalog_path(path, native_home))
         .transpose()?;
-    let explicit_catalog = channel_catalog.or(native_catalog);
+    let explicit_catalog = channel_catalog.clone().or(native_catalog);
     let disabled = multi_agent_setting(&config)
         .or_else(|| native_config.as_ref().and_then(multi_agent_setting))
         == Some(false);
