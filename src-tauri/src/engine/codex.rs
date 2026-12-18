@@ -282,7 +282,7 @@ fn official_openai_provider(config: &toml::Table, base_url: Option<&str>) -> boo
     selected.eq_ignore_ascii_case("openai")
 }
 
-fn catalog_with_v1_collaboration(catalog: &mut Value) -> Result<bool, String> {
+fn catalog_with_collaboration(catalog: &mut Value, disabled: bool) -> Result<bool, String> {
     let models = catalog
         .get_mut("models")
         .and_then(Value::as_array_mut)
@@ -308,9 +308,26 @@ fn catalog_with_v1_collaboration(catalog: &mut Value) -> Result<bool, String> {
                     "Codex model catalog entry {index} has an invalid multi_agent_version"
                 ));
             }
+            if version
+                .as_str()
+                .is_some_and(|version| !matches!(version, "disabled" | "v1" | "v2"))
+            {
+                return Err(format!(
+                    "Codex model catalog entry {index} has an invalid multi_agent_version"
+                ));
+            }
         }
-        if object.get("multi_agent_version").and_then(Value::as_str) == Some("v2") {
-            object.insert("multi_agent_version".into(), Value::String("v1".into()));
+        let version = object.get("multi_agent_version").and_then(Value::as_str);
+        let replacement = if disabled {
+            matches!(version, Some("v1") | Some("v2")).then_some("disabled")
+        } else {
+            (version == Some("v2")).then_some("v1")
+        };
+        if let Some(replacement) = replacement {
+            object.insert(
+                "multi_agent_version".into(),
+                Value::String(replacement.into()),
+            );
             changed = true;
         }
     }
@@ -336,15 +353,28 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> std::io::Result<(Vec<u8>
         }
         if read > remaining {
             overflow = true;
+            break;
         }
     }
     Ok((output, overflow))
 }
 
-fn terminate_bundled_catalog_child(child: &mut std::process::Child) {
-    super::kill_process_group(child.id());
+fn terminate_bundled_catalog_child(pid: u32, child: &mut std::process::Child) {
+    #[cfg(unix)]
+    super::kill_process_group(pid);
+    #[cfg(windows)]
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        // If the wrapper already exited, taskkill cannot find its descendants.
+        // The Windows Job Object guard handles that case when it is dropped.
+        super::kill_process_group(pid);
+    }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+enum CatalogPipeMessage {
+    Stdout(std::io::Result<(Vec<u8>, bool)>),
+    Stderr(std::io::Result<(Vec<u8>, bool)>),
 }
 
 fn bundled_catalog_with_limits(
@@ -366,53 +396,102 @@ fn bundled_catalog_with_limits(
         .into_std()
         .spawn()
         .map_err(|error| format!("failed to render the Codex bundled model catalog: {error}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture the Codex bundled model catalog output".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "failed to capture the Codex bundled model catalog errors".to_string())?;
-    let stdout_reader = std::thread::spawn(move || read_bounded(stdout, max_bytes));
-    let stderr_reader =
-        std::thread::spawn(move || read_bounded(stderr, BUNDLED_CATALOG_STDERR_MAX_BYTES));
+    let pid = child.id();
+    #[cfg(windows)]
+    let tree_guard = super::job::assign_kill_on_close_std(&child);
+    let Some(stdout) = child.stdout.take() else {
+        terminate_bundled_catalog_child(pid, &mut child);
+        #[cfg(windows)]
+        drop(tree_guard);
+        return Err("failed to capture the Codex bundled model catalog output".to_string());
+    };
+    let Some(stderr) = child.stderr.take() else {
+        terminate_bundled_catalog_child(pid, &mut child);
+        #[cfg(windows)]
+        drop(tree_guard);
+        return Err("failed to capture the Codex bundled model catalog errors".to_string());
+    };
+    let (pipe_tx, pipe_rx) = std::sync::mpsc::channel();
+    let stdout_tx = pipe_tx.clone();
+    let stderr_tx = pipe_tx;
+    let stdout_reader = std::thread::spawn(move || {
+        let _ = stdout_tx.send(CatalogPipeMessage::Stdout(read_bounded(stdout, max_bytes)));
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let _ = stderr_tx.send(CatalogPipeMessage::Stderr(read_bounded(
+            stderr,
+            BUNDLED_CATALOG_STDERR_MAX_BYTES,
+        )));
+    });
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                terminate_bundled_catalog_child(&mut child);
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
-                return Err(format!(
-                    "timed out after {} ms waiting for the Codex bundled model catalog",
-                    timeout.as_millis()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(error) => {
-                terminate_bundled_catalog_child(&mut child);
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
-                return Err(format!(
-                    "failed to wait for the Codex bundled model catalog: {error}"
-                ));
+    let mut status = None;
+    let mut stdout_result = None;
+    let mut stderr_result = None;
+    loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(waited)) => status = Some(waited),
+                Ok(None) => {}
+                Err(error) => {
+                    terminate_bundled_catalog_child(pid, &mut child);
+                    #[cfg(windows)]
+                    drop(tree_guard);
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(format!(
+                        "failed to wait for the Codex bundled model catalog: {error}"
+                    ));
+                }
             }
         }
-    };
-    let (stdout, stdout_overflow) = stdout_reader
-        .join()
-        .map_err(|_| "failed to read the Codex bundled model catalog output".to_string())?
+        if status.is_some() && stdout_result.is_some() && stderr_result.is_some() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            terminate_bundled_catalog_child(pid, &mut child);
+            #[cfg(windows)]
+            drop(tree_guard);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(format!(
+                "timed out after {} ms waiting for the Codex bundled model catalog",
+                timeout.as_millis()
+            ));
+        }
+        let wait = (deadline - now).min(Duration::from_millis(10));
+        match pipe_rx.recv_timeout(wait) {
+            Ok(CatalogPipeMessage::Stdout(result)) => stdout_result = Some(result),
+            Ok(CatalogPipeMessage::Stderr(result)) => stderr_result = Some(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if stdout_result.is_none() || stderr_result.is_none() {
+                    terminate_bundled_catalog_child(pid, &mut child);
+                    #[cfg(windows)]
+                    drop(tree_guard);
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err("failed to read the Codex bundled model catalog pipes".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    let _ = stdout_reader.join();
+    let _ = stderr_reader.join();
+    #[cfg(windows)]
+    drop(tree_guard);
+    let (stdout, stdout_overflow) = stdout_result
+        .expect("stdout completes before returning")
         .map_err(|error| {
             format!("failed to read the Codex bundled model catalog output: {error}")
         })?;
-    let (stderr, _) = stderr_reader
-        .join()
-        .map_err(|_| "failed to read the Codex bundled model catalog errors".to_string())?
+    let (stderr, _) = stderr_result
+        .expect("stderr completes before returning")
         .map_err(|error| {
             format!("failed to read the Codex bundled model catalog errors: {error}")
         })?;
+    let status = status.expect("child status completes before returning");
     if stdout_overflow {
         return Err(format!(
             "Codex bundled model catalog output exceeded {max_bytes} bytes"
@@ -468,6 +547,21 @@ fn pass_existing_catalog(built: &mut BuiltCommand, path: &std::path::Path) {
     ));
 }
 
+fn load_collaboration_catalog(
+    explicit: Option<&std::path::Path>,
+    bin: &str,
+) -> Result<Value, String> {
+    match explicit {
+        Some(source) => {
+            let bytes = std::fs::read(source)
+                .map_err(|error| format!("failed to read the Codex model catalog: {error}"))?;
+            serde_json::from_slice(&bytes)
+                .map_err(|_| "Invalid Codex model catalog JSON".to_string())
+        }
+        None => bundled_catalog(bin),
+    }
+}
+
 fn resolve_catalog_path(
     raw: &str,
     native_home: &std::path::Path,
@@ -493,13 +587,12 @@ fn read_native_config(native_home: &std::path::Path) -> Result<Option<toml::Tabl
     }
 }
 
-fn multi_agent_explicitly_disabled(config: &toml::Table) -> bool {
+fn multi_agent_setting(config: &toml::Table) -> Option<bool> {
     config
         .get("features")
         .and_then(toml::Value::as_table)
         .and_then(|features| features.get("multi_agent"))
         .and_then(toml::Value::as_bool)
-        == Some(false)
 }
 
 /// Custom Responses providers cannot decrypt V2 collaboration payloads. Use
@@ -514,13 +607,14 @@ pub(super) fn apply_custom_provider_collaboration_compat(
     env: &std::collections::HashMap<String, String>,
     req: &SendRequest,
 ) -> Result<(), String> {
+    let native_home = super::codex_home_for_command(&built.command);
     apply_custom_provider_collaboration_compat_with_home(
         built,
         bin,
         provider,
         env,
         req,
-        &super::codex_home(),
+        &native_home,
     )
 }
 
@@ -548,19 +642,31 @@ pub(super) fn apply_custom_provider_collaboration_compat_with_home(
         .and_then(toml::Value::as_str)
         .map(|path| resolve_catalog_path(path, native_home))
         .transpose()?;
-    let base_url = env.get("OPENAI_BASE_URL").map(String::as_str);
-    if official_openai_provider(&config, base_url) {
-        if let Some(source) = channel_catalog {
+    let native_config = read_native_config(native_home)?;
+    let native_catalog = native_config
+        .as_ref()
+        .and_then(|config| config.get("model_catalog_json"))
+        .and_then(toml::Value::as_str)
+        .map(|path| resolve_catalog_path(path, native_home))
+        .transpose()?;
+    let explicit_catalog = channel_catalog.or(native_catalog);
+    let disabled = multi_agent_setting(&config)
+        .or_else(|| native_config.as_ref().and_then(multi_agent_setting))
+        == Some(false);
+    if disabled {
+        built.command.arg("-c").arg("features.multi_agent=false");
+        built.command.arg("-c").arg("features.multi_agent_v2=false");
+        let mut catalog = load_collaboration_catalog(explicit_catalog.as_deref(), bin)?;
+        if catalog_with_collaboration(&mut catalog, true)? {
+            let directory = stage_catalog(&catalog)?;
+            pass_staged_catalog(built, &directory);
+        } else if let Some(source) = explicit_catalog {
             pass_existing_catalog(built, &source);
         }
         return Ok(());
     }
-    let native_config = read_native_config(native_home)?;
-    if multi_agent_explicitly_disabled(&config)
-        || native_config
-            .as_ref()
-            .is_some_and(multi_agent_explicitly_disabled)
-    {
+    let base_url = env.get("OPENAI_BASE_URL").map(String::as_str);
+    if official_openai_provider(&config, base_url) {
         if let Some(source) = channel_catalog {
             pass_existing_catalog(built, &source);
         }
@@ -569,23 +675,8 @@ pub(super) fn apply_custom_provider_collaboration_compat_with_home(
     built.command.arg("-c").arg("features.multi_agent_v2=false");
     built.command.arg("-c").arg("features.multi_agent=true");
 
-    let native_catalog = native_config
-        .as_ref()
-        .and_then(|config| config.get("model_catalog_json"))
-        .and_then(toml::Value::as_str)
-        .map(|path| resolve_catalog_path(path, native_home))
-        .transpose()?;
-    let explicit_catalog = channel_catalog.or(native_catalog);
-    let mut catalog = match explicit_catalog.as_ref() {
-        Some(source) => {
-            let bytes = std::fs::read(source)
-                .map_err(|error| format!("failed to read the Codex model catalog: {error}"))?;
-            serde_json::from_slice(&bytes)
-                .map_err(|_| "Invalid Codex model catalog JSON".to_string())?
-        }
-        None => bundled_catalog(bin)?,
-    };
-    if catalog_with_v1_collaboration(&mut catalog)? {
+    let mut catalog = load_collaboration_catalog(explicit_catalog.as_deref(), bin)?;
+    if catalog_with_collaboration(&mut catalog, false)? {
         let directory = stage_catalog(&catalog)?;
         pass_staged_catalog(built, &directory);
     } else if let Some(source) = explicit_catalog {
@@ -1125,6 +1216,22 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn fake_catalog_with_lingering_descendant(directory: &std::path::Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let catalog = r#"{"models":[{"slug":"custom","multi_agent_version":"v1"}]}"#;
+        let path = directory.join("fake-codex-with-descendant");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nprintf '%s\\n' '{catalog}'\nsleep 12 &\n"),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
     #[test]
     fn custom_providers_stage_a_v1_catalog_without_modifying_the_source() {
         let fixture = fixture_dir("catalog");
@@ -1150,8 +1257,10 @@ mod tests {
         let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
         apply_channel(&mut built.command, &provider, &env, &req).unwrap();
 
-        apply_custom_provider_collaboration_compat(&mut built, "fake-bin", &provider, &env, &req)
-            .unwrap();
+        apply_custom_provider_collaboration_compat_with_home(
+            &mut built, "fake-bin", &provider, &env, &req, &fixture,
+        )
+        .unwrap();
 
         let config = overrides(&built.command);
         assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(false));
@@ -1178,18 +1287,20 @@ mod tests {
 
     #[test]
     fn official_openai_channels_keep_the_native_collaboration_protocol() {
+        let fixture = fixture_dir("official");
         let provider = serde_json::json!({"settingsConfig": {"config":
             "model_provider = \"ccgui\"\n[model_providers.ccgui]\nbase_url = \"https://api.openai.com/v1\"\n"
         }});
         let req = base_req();
         let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
 
-        apply_custom_provider_collaboration_compat(
+        apply_custom_provider_collaboration_compat_with_home(
             &mut built,
             "fake-bin",
             &provider,
             &Default::default(),
             &req,
+            &fixture,
         )
         .unwrap();
 
@@ -1198,6 +1309,7 @@ mod tests {
         assert!(config["features"].get("multi_agent").is_none());
         assert!(config.get("model_catalog_json").is_none());
         assert!(built.cleanup_files.is_empty());
+        std::fs::remove_dir_all(fixture).unwrap();
     }
 
     #[test]
@@ -1216,12 +1328,13 @@ mod tests {
         let req = base_req();
         let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
 
-        apply_custom_provider_collaboration_compat(
+        apply_custom_provider_collaboration_compat_with_home(
             &mut built,
             "fake-bin",
             &provider,
             &Default::default(),
             &req,
+            &fixture,
         )
         .unwrap();
 
@@ -1279,6 +1392,7 @@ mod tests {
     #[test]
     fn custom_channels_respect_explicitly_disabled_multi_agent() {
         let fixture = fixture_dir("disabled");
+        let bin = fake_catalog_bin(&fixture);
         let home = fixture.join("home");
         std::fs::create_dir(&home).unwrap();
         std::fs::write(
@@ -1289,6 +1403,85 @@ mod tests {
         let provider = serde_json::json!({"settingsConfig": {"config":
             "model_provider = \"relay\"\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n"
         }});
+        let req = base_req();
+        let mut built = CodexEngine.host_command(&req, &bin).unwrap();
+        apply_channel(&mut built.command, &provider, &Default::default(), &req).unwrap();
+
+        apply_custom_provider_collaboration_compat_with_home(
+            &mut built,
+            &bin,
+            &provider,
+            &Default::default(),
+            &req,
+            &home,
+        )
+        .unwrap();
+
+        let config = overrides(&built.command);
+        assert_eq!(config["features"]["multi_agent"].as_bool(), Some(false));
+        assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(false));
+        let staged = std::path::PathBuf::from(
+            config["model_catalog_json"]
+                .as_str()
+                .expect("disabled bundled catalog must be staged"),
+        );
+        let catalog: Value = serde_json::from_slice(&std::fs::read(&staged).unwrap()).unwrap();
+        assert_eq!(catalog["models"][0]["multi_agent_version"], "disabled");
+        assert!(catalog["models"][1]["multi_agent_version"].is_null());
+        super::super::cleanup_staged_files(&built.cleanup_files);
+        assert!(!staged.exists());
+
+        let channel_provider = serde_json::json!({"settingsConfig": {"config":
+            "model_provider = \"relay\"\n[features]\nmulti_agent = false\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n"
+        }});
+        let mut built = CodexEngine.host_command(&req, &bin).unwrap();
+        apply_channel(
+            &mut built.command,
+            &channel_provider,
+            &Default::default(),
+            &req,
+        )
+        .unwrap();
+        apply_custom_provider_collaboration_compat_with_home(
+            &mut built,
+            &bin,
+            &channel_provider,
+            &Default::default(),
+            &req,
+            &fixture.join("empty-home"),
+        )
+        .unwrap();
+        let config = overrides(&built.command);
+        assert_eq!(config["features"]["multi_agent"].as_bool(), Some(false));
+        assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(false));
+        let staged = std::path::PathBuf::from(
+            config["model_catalog_json"]
+                .as_str()
+                .expect("channel-disabled bundled catalog must be staged"),
+        );
+        let catalog: Value = serde_json::from_slice(&std::fs::read(&staged).unwrap()).unwrap();
+        assert_eq!(catalog["models"][0]["multi_agent_version"], "disabled");
+        super::super::cleanup_staged_files(&built.cleanup_files);
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn disabled_channels_override_model_catalog_collaboration_versions() {
+        let fixture = fixture_dir("disabled-catalog");
+        let home = fixture.join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "[features]\nmulti_agent = false\nmulti_agent_v2 = false\n",
+        )
+        .unwrap();
+        let source = fixture.join("models.json");
+        let source_text = r#"{"models":[{"slug":"v2","multi_agent_version":"v2"},{"slug":"v1","multi_agent_version":"v1"},{"slug":"fallback","multi_agent_version":null}]}"#;
+        std::fs::write(&source, source_text).unwrap();
+        let provider = serde_json::json!({"settingsConfig": {"config": format!(
+            "model_provider = \"relay\"\nmodel_catalog_json = {}\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n",
+            toml_string(&source.to_string_lossy())
+        )}});
         let req = base_req();
         let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
         apply_channel(&mut built.command, &provider, &Default::default(), &req).unwrap();
@@ -1304,46 +1497,61 @@ mod tests {
         .unwrap();
 
         let config = overrides(&built.command);
-        assert!(config
-            .get("features")
-            .and_then(toml::Value::as_table)
-            .and_then(|features| features.get("multi_agent"))
-            .is_none());
-        assert!(config
-            .get("features")
-            .and_then(toml::Value::as_table)
-            .and_then(|features| features.get("multi_agent_v2"))
-            .is_none());
-        assert!(config.get("model_catalog_json").is_none());
-        assert!(built.cleanup_files.is_empty());
+        assert_eq!(config["features"]["multi_agent"].as_bool(), Some(false));
+        assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(false));
+        let staged = std::path::PathBuf::from(
+            config["model_catalog_json"]
+                .as_str()
+                .expect("disabled catalog must be staged"),
+        );
+        let catalog: Value = serde_json::from_slice(&std::fs::read(&staged).unwrap()).unwrap();
+        assert_eq!(catalog["models"][0]["multi_agent_version"], "disabled");
+        assert_eq!(catalog["models"][1]["multi_agent_version"], "disabled");
+        assert!(catalog["models"][2]["multi_agent_version"].is_null());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), source_text);
+        super::super::cleanup_staged_files(&built.cleanup_files);
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
 
-        let channel_provider = serde_json::json!({"settingsConfig": {"config":
-            "model_provider = \"relay\"\n[features]\nmulti_agent = false\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n"
+    #[test]
+    fn custom_channels_read_native_config_from_the_command_codex_home() {
+        let fixture = fixture_dir("command-home");
+        let codex_home = fixture.join("custom-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "[features]\nmulti_agent = false\nmulti_agent_v2 = false\n",
+        )
+        .unwrap();
+        let bin = fake_catalog_bin(&fixture);
+        let provider = serde_json::json!({"settingsConfig": {"config":
+            "model_provider = \"relay\"\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n"
         }});
-        let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
-        apply_channel(
-            &mut built.command,
-            &channel_provider,
-            &Default::default(),
-            &req,
-        )
-        .unwrap();
-        apply_custom_provider_collaboration_compat_with_home(
+        let req = base_req();
+        let mut built = CodexEngine.host_command(&req, &bin).unwrap();
+        built.command.env("CODEX_HOME", &codex_home);
+        apply_channel(&mut built.command, &provider, &Default::default(), &req).unwrap();
+
+        apply_custom_provider_collaboration_compat(
             &mut built,
-            "fake-bin",
-            &channel_provider,
+            &bin,
+            &provider,
             &Default::default(),
             &req,
-            &fixture.join("empty-home"),
         )
         .unwrap();
+
         let config = overrides(&built.command);
-        assert!(config
-            .get("features")
-            .and_then(toml::Value::as_table)
-            .and_then(|features| features.get("multi_agent_v2"))
-            .is_none());
-        assert!(built.cleanup_files.is_empty());
+        assert_eq!(config["features"]["multi_agent"].as_bool(), Some(false));
+        assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(false));
+        let staged = std::path::PathBuf::from(
+            config["model_catalog_json"]
+                .as_str()
+                .expect("disabled catalog from command CODEX_HOME must be staged"),
+        );
+        let catalog: Value = serde_json::from_slice(&std::fs::read(&staged).unwrap()).unwrap();
+        assert_eq!(catalog["models"][0]["multi_agent_version"], "disabled");
+        super::super::cleanup_staged_files(&built.cleanup_files);
         std::fs::remove_dir_all(fixture).unwrap();
     }
 
@@ -1394,6 +1602,14 @@ mod tests {
         for (label, text) in [
             ("null-entry", r#"{"models":[null]}"#),
             ("missing-slug", r#"{"models":[{}]}"#),
+            (
+                "non-string-version",
+                r#"{"models":[{"slug":"custom","multi_agent_version":2}]}"#,
+            ),
+            (
+                "unknown-version",
+                r#"{"models":[{"slug":"custom","multi_agent_version":"future"}]}"#,
+            ),
         ] {
             let fixture = fixture_dir(&format!("invalid-{label}"));
             let home = fixture.join("home");
@@ -1566,6 +1782,25 @@ mod tests {
         std::fs::remove_dir_all(fixture).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn bundled_catalog_timeout_includes_descendants_holding_pipes() {
+        let fixture = fixture_dir("bundled-descendant");
+        let bin = fake_catalog_with_lingering_descendant(&fixture);
+        let started = Instant::now();
+
+        let error =
+            bundled_catalog_with_limits(&bin, Duration::from_millis(200), 1024).unwrap_err();
+
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout was not bounded by the configured deadline: {:?}",
+            started.elapsed()
+        );
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
     #[test]
     fn bundled_catalog_rejects_oversized_output() {
         let fixture = fixture_dir("bundled-oversize");
@@ -1616,12 +1851,13 @@ mod tests {
         let req = base_req();
         let mut built = CodexEngine.host_command(&req, "fake-bin").unwrap();
 
-        let error = apply_custom_provider_collaboration_compat(
+        let error = apply_custom_provider_collaboration_compat_with_home(
             &mut built,
             "fake-bin",
             &provider,
             &Default::default(),
             &req,
+            missing.parent().unwrap(),
         )
         .unwrap_err();
 

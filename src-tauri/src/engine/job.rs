@@ -17,6 +17,7 @@
 
 #![cfg(windows)]
 
+use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::sync::Arc;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -50,8 +51,8 @@ impl Drop for KillOnCloseJob {
 /// keeps the taskkill-based cleanup as its only backstop, exactly as today.
 /// Failure modes: the child already exited between spawn and assignment, or
 /// it sits inside a job that forbids nesting (rare since Windows 8).
-pub(crate) fn assign_kill_on_close(child: &tokio::process::Child) -> Option<Arc<KillOnCloseJob>> {
-    let raw = child.raw_handle()?;
+fn assign_kill_on_close_handle(raw: Option<RawHandle>) -> Option<Arc<KillOnCloseJob>> {
+    let raw = raw?;
     let process = HANDLE(raw);
     unsafe {
         let job = match CreateJobObjectW(None, None) {
@@ -85,6 +86,14 @@ pub(crate) fn assign_kill_on_close(child: &tokio::process::Child) -> Option<Arc<
         }
         Some(Arc::new(KillOnCloseJob(job)))
     }
+}
+
+pub(crate) fn assign_kill_on_close(child: &tokio::process::Child) -> Option<Arc<KillOnCloseJob>> {
+    assign_kill_on_close_handle(child.raw_handle())
+}
+
+pub(crate) fn assign_kill_on_close_std(child: &std::process::Child) -> Option<Arc<KillOnCloseJob>> {
+    assign_kill_on_close_handle(Some(child.as_raw_handle()))
 }
 #[cfg(test)]
 mod tests {

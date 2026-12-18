@@ -2563,13 +2563,19 @@ fn plan_decision_host_command(
     provider: Option<&serde_json::Value>,
     channel_env: &HashMap<String, String>,
 ) -> Result<BuiltCommand, String> {
-    plan_decision_host_command_with_home(
-        req,
-        bin,
-        provider,
-        channel_env,
-        &super::codex_home(),
-    )
+    let mut built = plan_decision_host_command_base(req, bin, provider, channel_env)?;
+    if let Some(provider) = provider {
+        let native_home = super::codex_home_for_command(&built.command);
+        super::codex::apply_custom_provider_collaboration_compat_with_home(
+            &mut built,
+            bin,
+            provider,
+            channel_env,
+            req,
+            &native_home,
+        )?;
+    }
+    Ok(built)
 }
 
 fn plan_decision_host_command_with_home(
@@ -2579,13 +2585,8 @@ fn plan_decision_host_command_with_home(
     channel_env: &HashMap<String, String>,
     native_home: &Path,
 ) -> Result<BuiltCommand, String> {
-    let mut built = super::codex::CodexEngine.host_command(req, bin)?;
-    built.command.current_dir(&req.workspace);
-    for (key, value) in channel_env {
-        built.command.env(key, value);
-    }
+    let mut built = plan_decision_host_command_base(req, bin, provider, channel_env)?;
     if let Some(provider) = provider {
-        super::codex::apply_channel(&mut built.command, provider, channel_env, req)?;
         super::codex::apply_custom_provider_collaboration_compat_with_home(
             &mut built,
             bin,
@@ -2594,6 +2595,23 @@ fn plan_decision_host_command_with_home(
             req,
             native_home,
         )?;
+    }
+    Ok(built)
+}
+
+fn plan_decision_host_command_base(
+    req: &SendRequest,
+    bin: &str,
+    provider: Option<&serde_json::Value>,
+    channel_env: &HashMap<String, String>,
+) -> Result<BuiltCommand, String> {
+    let mut built = super::codex::CodexEngine.host_command(req, bin)?;
+    built.command.current_dir(&req.workspace);
+    for (key, value) in channel_env {
+        built.command.env(key, value);
+    }
+    if let Some(provider) = provider {
+        super::codex::apply_channel(&mut built.command, provider, channel_env, req)?;
     }
     Ok(built)
 }
@@ -4636,9 +4654,14 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                 allowed_tools: None,
                 no_tools: false,
             };
-            let built =
-                plan_decision_host_command(&req, "fake-bin", Some(&provider), &HashMap::new())
-                    .unwrap();
+            let built = plan_decision_host_command_with_home(
+                &req,
+                "fake-bin",
+                Some(&provider),
+                &HashMap::new(),
+                &fixture,
+            )
+            .unwrap();
 
             let config = command_overrides(&built.command);
             assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(false));
@@ -4649,7 +4672,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     }
 
     #[test]
-    fn plan_decisions_respect_explicitly_disabled_multi_agent() {
+    fn plan_decisions_use_command_codex_home_and_respect_disabled_multi_agent() {
         let fixture = std::env::temp_dir().join(format!(
             "ccgui-codex-plan-disabled-{}",
             uuid::Uuid::new_v4()
@@ -4660,10 +4683,15 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             "[features]\nmulti_agent = false\nmulti_agent_v2 = false\n",
         )
         .unwrap();
+        let source = fixture.join("models.json");
+        let source_text = r#"{"models":[{"slug":"gpt-6-astra","multi_agent_version":"v2"}]}"#;
+        std::fs::write(&source, source_text).unwrap();
         let provider = json!({"settingsConfig": {"config":
-            "model_provider = \"relay\"\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n"
+            "model_provider = \"relay\"\nmodel_catalog_json = \"models.json\"\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n"
         }});
         let review = next_turn_review();
+        let mut channel_env = HashMap::new();
+        channel_env.insert("CODEX_HOME".into(), fixture.to_string_lossy().into_owned());
 
         for (decision, feedback) in [
             (PlanDecision::Approve, None),
@@ -4688,28 +4716,21 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                 allowed_tools: None,
                 no_tools: false,
             };
-            let built = plan_decision_host_command_with_home(
-                &req,
-                "fake-bin",
-                Some(&provider),
-                &HashMap::new(),
-                &fixture,
-            )
-            .unwrap();
+            let built = plan_decision_host_command(&req, "fake-bin", Some(&provider), &channel_env)
+                .unwrap();
 
             let config = command_overrides(&built.command);
-            assert!(config
-                .get("features")
-                .and_then(toml::Value::as_table)
-                .and_then(|features| features.get("multi_agent"))
-                .is_none());
-            assert!(config
-                .get("features")
-                .and_then(toml::Value::as_table)
-                .and_then(|features| features.get("multi_agent_v2"))
-                .is_none());
-            assert!(config.get("model_catalog_json").is_none());
-            assert!(built.cleanup_files.is_empty());
+            assert_eq!(config["features"]["multi_agent"].as_bool(), Some(false));
+            assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(false));
+            let staged = std::path::PathBuf::from(
+                config["model_catalog_json"]
+                    .as_str()
+                    .expect("disabled catalog must be staged"),
+            );
+            let catalog: Value = serde_json::from_slice(&std::fs::read(&staged).unwrap()).unwrap();
+            assert_eq!(catalog["models"][0]["multi_agent_version"], "disabled");
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), source_text);
+            super::super::cleanup_staged_files(&built.cleanup_files);
         }
         std::fs::remove_dir_all(fixture).unwrap();
     }
