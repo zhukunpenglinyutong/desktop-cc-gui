@@ -7,6 +7,8 @@
 //! and the /file route reject anything without it. The token rides in the URL
 //! (?token=…) because <img> tags cannot set auth headers.
 
+mod wire;
+
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -740,6 +742,8 @@ struct TokenQuery {
     /// the web UI rendered with no data in it.
     #[serde(default)]
     token: Option<String>,
+    protocol: Option<String>,
+    encoding: Option<String>,
 }
 
 async fn ws_handler(
@@ -756,7 +760,8 @@ async fn ws_handler(
             if token_required(&headers, peer) && supplied != &*ctx.token {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            ws.on_upgrade(move |socket| handle_socket(ctx, socket, device, relayed(&headers, peer)))
+            let wire = wire::Encoding::negotiate(q.protocol.as_deref(), q.encoding.as_deref());
+            ws.on_upgrade(move |socket| handle_socket(ctx, socket, device, relayed(&headers, peer), wire))
         }
     }
 }
@@ -771,24 +776,23 @@ struct InvokeReq {
     args: Value,
 }
 
-async fn handle_socket(ctx: WebCtx, socket: WebSocket, device: String, remote: bool) {
+async fn handle_socket(ctx: WebCtx, socket: WebSocket, device: String, remote: bool, wire: wire::Encoding) {
     // Counted for as long as this socket lives, however it ends.
     let _remote_session = RemoteSession::enter(&ctx.app, remote);
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let hello = json!({"type": "hello", "version": env!("CARGO_PKG_VERSION")}).to_string();
-    if ws_tx.send(Message::Text(hello.into())).await.is_err() {
+    if ws_tx.send(wire.hello(env!("CARGO_PKG_VERSION"))).await.is_err() {
         return;
     }
 
     // Outbound: invoke responses (mpsc) + broadcast events, merged.
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
     let mut events_rx = ctx.events.subscribe();
     let mut stop_writer = ctx.stop.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 msg = out_rx.recv() => match msg {
-                    Some(m) => if ws_tx.send(Message::Text(m.into())).await.is_err() { break },
+                    Some(m) => if ws_tx.send(m).await.is_err() { break },
                     None => break,
                 },
                 ev = events_rx.recv() => match ev {
@@ -818,10 +822,13 @@ async fn handle_socket(ctx: WebCtx, socket: WebSocket, device: String, remote: b
                         let out = out_tx.clone();
                         tokio::spawn(async move {
                             let frame = match dispatch(&app, &req.cmd, req.args).await {
-                                Ok(payload) => json!({"type": "response", "id": req.id, "ok": true, "payload": payload}),
-                                Err(error) => json!({"type": "response", "id": req.id, "ok": false, "error": error}),
+                                Ok(payload) => {
+                                    let text = json!({"type": "response", "id": req.id, "ok": true, "payload": payload}).to_string();
+                                    wire.response(&req.cmd, text).await
+                                }
+                                Err(error) => Message::Text(json!({"type": "response", "id": req.id, "ok": false, "error": error}).to_string().into()),
                             };
-                            let _ = out.send(frame.to_string()).await;
+                            let _ = out.send(frame).await;
                         });
                     }
                     // Ping/pong handled by tungstenite; ignore the rest.
