@@ -85,6 +85,7 @@ import { normalizeEngineEvent, type EngineTerminalFact } from "../normalized-run
 import { workspaceMetadata } from "./lifecycle";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
+import { claimNativePrompt, consumeNativeContent, finishHistoryReplay, mergeInitialHistory, transcriptRows } from "./remote-history";
 import type { AfterTurnEvent, InternalMessageCapture, WorkspaceMetadata } from "@ccgui/plugin-sdk";
 import { migrateSelectedBot } from "@/features/bots/selected-bot";
 interface RunLifecycle {
@@ -118,6 +119,25 @@ const KNOWN_RUN_ID_LIMIT = 512;
 const bufferedEarlyEvents = new Map<string, ChatEngineEvent[]>();
 const BUFFERED_EARLY_RUN_LIMIT = 64;
 const BUFFERED_EARLY_EVENT_LIMIT = 256;
+
+// Before the host knows a native session id, the request id is the only
+// stable destination. A parked Claude process can serve several requests.
+const remotePrefixes = new Map<string, ChatEngineEvent[]>();
+
+function bufferRemotePrefix(event: ChatEngineEvent): void {
+  const id = event.remoteRequestId!;
+  const events = remotePrefixes.get(id) ?? [];
+  const previous = events.at(-1);
+  if (previous && (event.kind === "delta" || event.kind === "thinking") &&
+      previous.kind === event.kind && typeof previous.data === "string" && typeof event.data === "string") {
+    previous.data += event.data;
+  } else {
+    events.push({ ...event });
+  }
+  remotePrefixes.delete(id);
+  remotePrefixes.set(id, events);
+  if (remotePrefixes.size > BUFFERED_EARLY_RUN_LIMIT) remotePrefixes.delete(remotePrefixes.keys().next().value!);
+}
 
 function bufferEarlyEvent(event: ChatEngineEvent): void {
   const buffered = bufferedEarlyEvents.get(event.runId) ?? [];
@@ -813,6 +833,38 @@ function dropStreamDisplayContext(runId: string) {
   streamDisplayContexts.delete(runId);
 }
 
+function applyNativeReplay(
+  event: ChatEngineEvent, key: string, deps: EngineEventDeps,
+  role: string, text: string, delta: boolean, tool?: ToolMessageInput,
+): boolean {
+  const match = consumeNativeContent(event.remoteRequestId, role, text, delta, event.ts);
+  if (!match) return false;
+  const session = deps.get().bySession[key];
+  const rows = session?.messages;
+  const index = rows?.findIndex((row) => row.seq === match.seq) ?? -1;
+  if (!rows || index < 0) return false;
+  const native = rows[index];
+  // A delta may end exactly at the last character present on disk. Mark
+  // that row live so the next delta extends the same paragraph.
+  const live = delta && index === rows.length - 1;
+  const observedTurn = session?.observedTurn;
+  if (match.remainder || live !== Boolean(native.live) || tool ||
+      (observedTurn != null && native.observedTurn !== observedTurn)) {
+    const updated = rows.slice();
+    updated[index] = {
+      ...native, text: native.text + match.remainder, live,
+      ...(observedTurn != null && { observedTurn }),
+      ...(tool?.toolCallId ? { toolCallId: tool.toolCallId } : {}),
+      ...(tool?.args != null && native.args == null ? { args: tool.args } : {}),
+      ...(tool?.result != null && native.result == null ? { result: tool.result } : {}),
+      ...(tool?.todos && !native.todos ? { todos: tool.todos } : {}),
+      ...(tool?.path && !native.path ? { path: tool.path } : {}),
+    };
+    patchSession(deps.set, key, { messages: updated });
+  }
+  return true;
+}
+
 function onDelta(
   event: ChatEngineEvent,
   key: string,
@@ -824,6 +876,7 @@ function onDelta(
   if (retryingKeys.has(key)) clearRetry(key, deps);
   const text = filterInternalFrameDelta(event.runId, event.data as string);
   if (!text) return;
+  if (applyNativeReplay(event, key, deps, "assistant", text, true)) return;
   const display = streamDisplayContext(event.runId, key, event.engine, deps);
   bufferStreamPart(
     key,
@@ -842,6 +895,7 @@ function onThinking(
 ) {
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
+  if (applyNativeReplay(event, key, deps, "thinking", event.data as string, true)) return;
   const display = streamDisplayContext(event.runId, key, event.engine, deps);
   bufferStreamPart(
     key,
@@ -871,6 +925,7 @@ function onMessage(
   const text =
     filterInternalFrameDelta(event.runId, data.text) +
     flushInternalFrameDelta(event.runId);
+  if (text && applyNativeReplay(event, key, deps, "assistant", text, false)) return;
   // Full-snapshot assistant lines (kimi/codex non-delta) append as settled
   // messages; any live row above is finished growing even when the snapshot
   // contained only an accepted internal frame.
@@ -2146,6 +2201,8 @@ function adoptObservedRun(
     patchSession(deps.set, key, {
       ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
+      ...(event.remoteRequestId && !cur?.messages.length && cur?.historyLoaded === undefined
+        ? { historyLoaded: false } : {}),
       observedTurn: ++nextObservedTurn,
       responseCheck: null,
       turnUsage: null,
@@ -2157,6 +2214,62 @@ function adoptObservedRun(
       streamingByKey: setSessionFlag(s.streamingByKey, key, true),
     }));
   }
+}
+
+function onRemotePrompt(event: ChatEngineEvent, key: string, deps: EngineEventDeps): void {
+  const { remoteRequestId, remotePrompt, sessionId, workspacePath } = event;
+  if (!remoteRequestId || !remotePrompt || !sessionId || !workspacePath || knownRunIds.has(remoteRequestId)) return;
+  if (deps.get().bySession[key]?.messages.some((row) => row.remoteRequestId === remoteRequestId)) return;
+  rememberRunId(remoteRequestId);
+  if (remoteRequestId !== event.runId && settledRuns.has(event.runId)) {
+    reopenSettledRun(event, deps);
+  }
+  const state = deps.get();
+  const previous = state.bySession[key];
+  const pending = drainPending(key);
+  const existing = previous?.messages ?? [];
+  const rows = settleLiveRows(applyPendingStream(previous ?? EMPTY_SESSION, pending)).slice();
+  if (!claimNativePrompt(rows, remoteRequestId, remotePrompt)) {
+    rows.push({
+      seq: (rows.at(-1)?.seq ?? 0) + 1,
+      role: "user",
+      text: remotePrompt.text,
+      ts: new Date(remotePrompt.ts).toISOString(),
+      images: remotePrompt.images?.length ? remotePrompt.images : undefined,
+      remoteRequestId,
+      remoteAcceptedAt: remotePrompt.ts,
+    });
+  }
+  patchSession(deps.set, key, {
+    messages: rows,
+    historyLoaded: previous?.historyLoaded ?? (existing.length > 0 && !previous?.loading),
+    error: null,
+    interrupted: false,
+    turnStartedAt: remotePrompt.ts,
+  });
+  if (!state.sessions.some((session) => session.sessionId === sessionId && session.engine === event.engine) &&
+      !state.archivedSessionKeys[key]) {
+    deps.upsertSessionMeta(optimisticMeta(event.engine, sessionId, workspacePath, firstLineTitle(remotePrompt.text)));
+  }
+}
+
+function acceptLocalPrompt(event: ChatEngineEvent, deps: EngineEventDeps): void {
+  if (!event.remotePrompt || !event.remoteRequestId) return;
+  const key = runRouting.get(event.runId) ?? (event.sessionId
+    ? sessionKey(event.engine, event.sessionId, event.workspacePath ?? "") : undefined);
+  const session = key && deps.get().bySession[key];
+  if (!key || !session) return;
+  const index = session.messages.findIndex((row) =>
+    row.role === "user" && row.remoteRequestId === event.remoteRequestId && !transcriptRows.has(row));
+  if (index < 0) return;
+  const rows = session.messages.slice();
+  rows[index] = { ...rows[index], remoteAcceptedAt: event.remotePrompt.ts };
+  // If the read finished before the echo, the optimistic row can already
+  // follow its native counterpart. Reconcile now using the host's timestamp.
+  const messages = session.historyLoaded
+    ? mergeInitialHistory(rows.slice(0, index), rows.slice(index), session.streaming)
+    : rows;
+  patchSession(deps.set, key, { messages });
 }
 
 // Retain terminal run identities after routing is removed. A delayed retry
@@ -2198,6 +2311,7 @@ export function handleEngineEvents(
     if (toolBatch && (
       !isTool ||
       event.runId !== toolBatch.event.runId ||
+      event.remoteRequestId !== toolBatch.event.remoteRequestId ||
       event.engine !== toolBatch.event.engine ||
       event.sessionId !== toolBatch.event.sessionId
     )) {
@@ -2219,6 +2333,28 @@ export function handleEngineEvents(
     if (stopping && (event.kind === "done" || event.kind === "error")) {
       stopping.push(event);
       continue;
+    }
+    const remoteObserver = event.remoteRequestId !== undefined &&
+      !runLifecycles.has(event.remoteRequestId) && !runLifecycles.has(event.runId);
+    if (!remoteObserver && event.remotePrompt) acceptLocalPrompt(event, deps);
+    const remoteKey = remoteObserver && event.sessionId
+      ? sessionKey(event.engine, event.sessionId, event.workspacePath ?? "")
+      : undefined;
+    if (remoteObserver && !remoteKey) {
+      bufferRemotePrefix(event);
+      continue;
+    }
+    if (remoteKey) {
+      if (event.kind === "turn_resumed" && event.remotePrompt && knownRunIds.has(event.remoteRequestId!)) continue;
+      onRemotePrompt(event, remoteKey, deps);
+      const id = event.remoteRequestId!;
+      const prefix = remotePrefixes.get(id);
+      if (prefix) {
+        remotePrefixes.delete(id);
+        handleEngineEvents(prefix.map((early) => ({
+          ...early, sessionId: event.sessionId, workspacePath: event.workspacePath,
+        })), deps);
+      }
     }
     if (event.kind === "turn_resumed") {
       reopenSettledRun(event, deps);
@@ -2246,7 +2382,7 @@ export function handleEngineEvents(
     // A fast engine's events can land before the send returns its run id:
     // adopt the pre-registered lifecycle (and route the run) so no session,
     // runtime, or afterTurn event is dropped.
-    if (!settled && !isCardSettlement && bindUnboundRun(event)) {
+    if (!remoteObserver && !settled && !isCardSettlement && bindUnboundRun(event)) {
       const lifecycle = runLifecycles.get(event.runId);
       if (lifecycle) {
         void reapOrphanedRuns(
@@ -2268,7 +2404,7 @@ export function handleEngineEvents(
       replayBufferedEngineEvents(event.runId, deps);
     }
     const state = deps.get();
-    let key = runRouting.get(event.runId) ?? terminal?.evictedKey ?? Object.keys(state.bySession).find(
+    let key = remoteKey ?? runRouting.get(event.runId) ?? terminal?.evictedKey ?? Object.keys(state.bySession).find(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     );
     if (key) touchRun(event.runId);
@@ -2285,8 +2421,9 @@ export function handleEngineEvents(
     noteSessionActivity(key);
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
     if (!settled && (event.kind === "done" || event.kind === "error")) {
+      finishHistoryReplay(event.remoteRequestId);
       recordTerminal(event.runId, event.kind);
-      if (runRouting.has(event.runId) && ownsComputerUse(state.bySession[key], event.runId)) {
+      if (!remoteObserver && runRouting.has(event.runId) && ownsComputerUse(state.bySession[key], event.runId)) {
         releaseComputerUseIfIdle(state, event.runId);
       }
     }
@@ -2333,6 +2470,7 @@ export function handleEngineEvents(
       case "message":
         if (isTool && data) {
           if (retryingKeys.has(key)) clearRetry(key, deps);
+          if (!data.patch && applyNativeReplay(event, key, deps, "tool", data.text, false, data)) break;
           toolBatch ??= { event, key, tools: [] };
           toolBatch.tools.push({ ...data, patch: data.patch === true });
         } else {
@@ -2340,7 +2478,7 @@ export function handleEngineEvents(
         }
         break;
       case "session":
-        onSession(event, key, deps);
+        if (!remoteObserver) onSession(event, key, deps);
         break;
       case "usage":
         onUsage(event, key, deps);

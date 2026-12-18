@@ -1,6 +1,7 @@
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
+import { isWeb } from "@/lib/transport";
 import i18n from "@/lib/i18n";
 import {
   dedupeTabs,
@@ -320,6 +321,8 @@ export function createMessagingActions(
     set((s) => ({
       streamingByKey: setSessionFlag(s.streamingByKey, key, true),
     }));
+    const timeline = get().bySession[key];
+    const sentAt = Date.now();
     appendCommittedRows(
       set,
       key,
@@ -327,7 +330,11 @@ export function createMessagingActions(
         {
           role: "user",
           text: prompt,
-          ts: new Date().toISOString(),
+          ts: new Date(sentAt).toISOString(),
+          ...(timeline?.loading || timeline?.historyLoaded === false ? {
+            remoteRequestId: hookRunId,
+            remoteAcceptedAt: isWeb ? undefined : sentAt,
+          } : {}),
           images: images.length ? [...images] : undefined,
         },
       ],

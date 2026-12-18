@@ -112,6 +112,9 @@ export interface QuestionSpec {
 export const AGENT_STATUS_ROLE = "__agent_status__";
 
 export interface Message {
+  /** Identifies a prompt while reconciling live rows with native history. */
+  remoteRequestId?: string;
+  remoteAcceptedAt?: number;
   seq: number;
   /** On a confirmed compaction summary, the command's seq in this transcript. */
   compactCommandSeq?: number;

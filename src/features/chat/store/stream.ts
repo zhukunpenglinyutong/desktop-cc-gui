@@ -28,6 +28,8 @@ export interface SessionState {
   subagentHistory: Message[];
   nextBefore: number | null;
   loading: boolean;
+  /** False while an observer only has live rows for a previously unopened session. */
+  historyLoaded?: boolean;
   /** Ownership of an explicit history reload; live updates retain it until completion. */
   historyReloadId?: number;
   /** First-page/pagination read still owned by this particular cached entry. */
