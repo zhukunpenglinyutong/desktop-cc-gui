@@ -25,6 +25,9 @@ function gitErrorText(text: string): string | null {
 export function errorText(err: unknown): string {
   const text = typeof err === "string" ? err : err instanceof Error ? err.message : null;
   if (text !== null) {
+    if (text === "CCGUI_SESSION_DELETE_REFUSED") {
+      return i18n.t("chat.sessionDeleteRefused") || text;
+    }
     if (text === "CCGUI_SESSION_NOT_FOUND") {
       return i18n.t("chat.renameSessionMissing") || text;
     }

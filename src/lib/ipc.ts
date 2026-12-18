@@ -1,11 +1,11 @@
 // Transport picks Tauri IPC natively and the web-access WS bridge in browsers.
-import { invoke, listen } from "./transport";
+import { invoke, isWeb, listen } from "./transport";
 import type { NativePerformanceDiagnostics } from "./performance-types";
 import { withGrantRetry } from "./grant";
 
 // Async Tauri commands can start out of call order. Preserve the caller's
-// order only where an older write would otherwise overwrite a newer choice.
-// Other resources and read commands remain independent.
+// order for writes that could overwrite a newer choice and permission reads
+// that must observe a pending write. Independent resources run in parallel.
 const persistenceTails = new Map<string, Promise<unknown>>();
 
 function invokePersisted<T>(
@@ -29,6 +29,16 @@ function invokePersisted<T>(
     if (persistenceTails.get(key) === settled) persistenceTails.delete(key);
   });
   return result;
+}
+
+export interface PiTrustTarget {
+  root: string;
+  directoryId: string;
+}
+
+function desktopPermission<T = boolean>(key: string, command: string, args?: Record<string, unknown>): Promise<T> {
+  if (isWeb) return Promise.reject(new Error("Execution permissions are desktop-only"));
+  return invokePersisted<T>(key, command, args);
 }
 
 // ==================== Shared types (mirror Rust serde camelCase) ====================
@@ -103,6 +113,8 @@ export const AGENT_STATUS_ROLE = "__agent_status__";
 
 export interface Message {
   seq: number;
+  /** On a confirmed compaction summary, the command's seq in this transcript. */
+  compactCommandSeq?: number;
   role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
   text: string;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
@@ -1313,6 +1325,15 @@ let settingsPromise: Promise<AppSettings> | null = null;
 void listen("settings://changed", () => {
   settingsPromise = null;
 });
+// Cold-start DSH autostart finishes asynchronously after the window mounts;
+// bridge the backend event onto the DOM event that useEngineModels listens to.
+void listen<boolean>("dsh-host://changed", (event) => {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("ccgui:dsh-host-changed", { detail: Boolean(event.payload) }),
+    );
+  }
+});
 
 function fetchAppSettings(): Promise<AppSettings> {
   return (settingsPromise ??= invoke<AppSettings>("get_app_settings").catch((e) => {
@@ -1569,6 +1590,17 @@ export const ipc = {
   /** 拉取模型: probe the channel's /v1/models endpoint for its model list. */
   fetchProviderModels: (baseUrl: string, apiKey: string) =>
     invoke<ProviderModelList>("fetch_provider_models", { baseUrl, apiKey }),
+  // Local execution permissions are independent of the AppSettings cache.
+  getPiWorkspaceTrust: (workspaceId: string, workspacePath: string) =>
+    desktopPermission(`pi-trust:${workspaceId}`, "get_pi_workspace_trust", { workspaceId, workspacePath }),
+  preparePiWorkspaceTrust: (workspaceId: string, workspacePath: string) =>
+    desktopPermission<PiTrustTarget>(`pi-trust:${workspaceId}`, "prepare_pi_workspace_trust", { workspaceId, workspacePath }),
+  setPiWorkspaceTrust: (workspaceId: string, workspacePath: string, trusted: boolean, expected?: PiTrustTarget) =>
+    desktopPermission(`pi-trust:${workspaceId}`, "set_pi_workspace_trust", { workspaceId, workspacePath, trusted, expected }),
+  getOmpWorkspaceExtensions: () =>
+    desktopPermission("omp-extensions", "get_omp_workspace_extensions"),
+  setOmpWorkspaceExtensions: (enabled: boolean) =>
+    desktopPermission("omp-extensions", "set_omp_workspace_extensions", { enabled }),
   // settings
   getAppSettings: fetchAppSettings,
   /** De-cached read: settings the backend changed on its own (the pairing key

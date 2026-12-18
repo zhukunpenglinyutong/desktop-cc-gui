@@ -56,22 +56,36 @@ pub struct ChildEntry {
 /// differ must not be written into it — it falls back to a fresh process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FollowupPrefs {
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub permission: Option<String>,
+    pub workspace: std::path::PathBuf,
+    pub bin: String,
+    pub signature: Option<[u8; 32]>,
     pub provider_id: Option<String>,
-    pub memory_bot: Option<String>,
-    pub allowed_tools: Option<Vec<String>>,
-    /// The run mounted the computer-use driver (pre-approved). Only a
-    /// computer-use send may continue it; any other send gets a fresh
-    /// process, so the driver never outlives the send that opted in.
-    pub computer_use: bool,
 }
+impl FollowupPrefs {
+    pub(crate) fn can_reuse(&self, next: &Self) -> bool {
+        self.signature.is_some() && self == next
+    }
+}
+
 /// A settled run kept alive for the CLI's self-started follow-up turn.
-#[derive(Debug, Clone)]
 pub(crate) struct AwaitingFollowup {
+    session_id: String,
     pub run_id: String,
     pub prefs: FollowupPrefs,
+}
+
+struct ParkedTurn {
+    identity: Arc<AwaitingFollowup>,
+    input: Option<oneshot::Sender<FollowupRequest>>,
+}
+
+pub(crate) struct FollowupRequest {
+    pub run_id: String,
+    pub payload: Option<String>,
+    pub stdin: Option<tokio::sync::OwnedMutexGuard<Option<tokio::process::ChildStdin>>>,
+    /// The CLI can consume a complete line before the old turn gives up ownership.
+    pub committed: Arc<std::sync::atomic::AtomicBool>,
+    pub reply: oneshot::Sender<Result<bool, String>>,
 }
 
 #[derive(Default)]
@@ -80,7 +94,7 @@ pub struct ProcessRegistry(
     Mutex<HashMap<(String, String), oneshot::Sender<Result<Value, String>>>>,
     /// native session id -> settled-but-parked run waiting for a background
     /// task's self-started follow-up turn.
-    Mutex<HashMap<String, AwaitingFollowup>>,
+    Mutex<HashMap<String, ParkedTurn>>,
     /// Sessions being saved; leases never hold the live-process map across I/O.
     Mutex<HashSet<String>>,
     /// CodeBuddy children between turns, excluded from active-run accounting.
@@ -235,7 +249,7 @@ impl ProcessRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
-            .map(|waiting| waiting.run_id.clone())
+            .map(|waiting| waiting.identity.run_id.clone())
             .collect();
         let map = self
             .0
@@ -278,23 +292,30 @@ impl ProcessRegistry {
     /// Err when the run is unknown, its stdin is already closed, or the
     /// pipe refuses the write — a swallowed failure would leave the CLI
     /// parked while the caller believes the answer landed.
-    pub(crate) async fn write_line(&self, key: &str, line: String) -> Result<(), String> {
-        let stdin = self
-            .get(key)
-            .and_then(|entry| entry.stdin)
-            .ok_or_else(|| "the session is no longer accepting input".to_string())?;
-        let mut guard = stdin.lock().await;
-        let handle = guard
-            .as_mut()
-            .ok_or_else(|| "the session's stdin is already closed".to_string())?;
-        handle
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("write to the session's stdin: {e}"))?;
-        handle
-            .write_all(b"\n")
-            .await
-            .map_err(|e| format!("write to the session's stdin: {e}"))
+    // Capture the pipe before spawning a reply. A turn switch can retire its
+    // run id while the previous frame still holds the write lock.
+    pub(crate) fn write_line(
+        &self,
+        key: &str,
+        line: String,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+        let stdin = self.get(key).and_then(|entry| entry.stdin);
+        async move {
+            let stdin =
+                stdin.ok_or_else(|| "the session is no longer accepting input".to_string())?;
+            let mut guard = stdin.lock().await;
+            let handle = guard
+                .as_mut()
+                .ok_or_else(|| "the session's stdin is already closed".to_string())?;
+            handle
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|e| format!("write to the session's stdin: {e}"))?;
+            handle
+                .write_all(b"\n")
+                .await
+                .map_err(|e| format!("write to the session's stdin: {e}"))
+        }
     }
 
     /// Close a run's interactive stdin: the CLI treats EOF as the end of the
@@ -370,16 +391,22 @@ impl ProcessRegistry {
         session_id: &str,
         run_id: &str,
         prefs: FollowupPrefs,
-    ) {
+    ) -> oneshot::Receiver<FollowupRequest> {
+        let (sender, receiver) = oneshot::channel();
         if let Ok(mut map) = self.2.lock() {
             map.insert(
                 session_id.to_string(),
-                AwaitingFollowup {
+                ParkedTurn {
+                    input: Some(sender),
+                    identity: Arc::new(AwaitingFollowup {
+                    session_id: session_id.to_string(),
                     run_id: run_id.to_string(),
                     prefs,
+                    }),
                 },
             );
         }
+        receiver
     }
 
     /// Whether `run_id` settled its turn but stays for a background task's
@@ -389,22 +416,87 @@ impl ProcessRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
-            .any(|waiting| waiting.run_id == run_id)
+            .any(|waiting| waiting.identity.run_id == run_id)
     }
 
     /// The run no longer waits (follow-up arrived, run settled or exited).
     pub(crate) fn clear_awaiting_followup(&self, run_id: &str) {
         if let Ok(mut map) = self.2.lock() {
-            map.retain(|_, waiting| waiting.run_id != run_id);
+            map.retain(|_, waiting| waiting.identity.run_id != run_id);
         }
     }
 
-    /// Take the run idling on `session_id` for a follow-up turn, if any. The
-    /// caller either writes the new prompt into that live process or — when
-    /// its settings no longer match or it is unwritable — kills it and falls
-    /// back to a fresh `--resume` launch, which must not race the idle one.
-    pub(crate) fn take_awaiting_followup(&self, session_id: &str) -> Option<AwaitingFollowup> {
-        self.2.lock().ok().and_then(|mut map| map.remove(session_id))
+    pub(crate) fn awaiting_followup(&self, session_id: &str) -> Option<Arc<AwaitingFollowup>> {
+        let map = self.2.lock().ok()?;
+        let parked = map.get(session_id)?;
+        parked.input.as_ref().map(|_| Arc::clone(&parked.identity))
+    }
+
+    // Keep MCP waiting while the CLI is starting its own reply.
+    pub(crate) fn close_followup_input(&self, run: &str) {
+        if let Ok(mut map) = self.2.lock() {
+            if let Some(parked) = map.values_mut().find(|p| p.identity.run_id == run) {
+                parked.input.take();
+            }
+        }
+    }
+
+    // Compare the exact generation and claim the sender under the same lock.
+    pub(crate) fn take_awaiting_followup(
+        &self,
+        expected: &Arc<AwaitingFollowup>,
+    ) -> Option<oneshot::Sender<FollowupRequest>> {
+        let mut map = self.2.lock().ok()?;
+        let current = map.get_mut(&expected.session_id)?;
+        if !Arc::ptr_eq(&current.identity, expected) {
+            return None;
+        }
+        // Claim only the input. MCP must keep waiting until the reader actually
+        // switches owners, publishes a resumption, or exits.
+        current.input.take()
+    }
+
+    // 由读取器串行切换轮次。只有进程和管道属于旧轮，新轮使用自己的取消标志和回调。
+    pub(crate) fn switch_claude_turn(
+        &self,
+        session: &str,
+        old: &str,
+        new: &str,
+        reuse: bool,
+    ) -> Result<ChildEntry, String> {
+        let mut map = self.0.lock().map_err(|e| e.to_string())?;
+        let previous = map.get(old).ok_or("CCGUI_FOLLOWUP_CHANGED")?.clone();
+        let mut next = map.get(new).ok_or("CCGUI_FOLLOWUP_CHANGED")?.clone();
+        if previous.killed.load(std::sync::atomic::Ordering::SeqCst)
+            || next.killed.load(std::sync::atomic::Ordering::SeqCst)
+            || map.get(session).is_none_or(|e| e.run_id != old)
+        {
+            return Err("CCGUI_FOLLOWUP_CHANGED".into());
+        }
+        if reuse {
+            next.child = previous.child;
+            next.pid = previous.pid;
+            next.stdin = previous.stdin;
+            next.reader_abort = previous.reader_abort;
+            map.retain(|_, entry| entry.run_id != old);
+            map.insert(new.to_string(), next.clone());
+            let mut senders = self.5.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sender) = senders.remove(old) {
+                senders.insert(new.to_string(), sender);
+            }
+        }
+        map.insert(session.to_string(), next.clone());
+        drop(map);
+        self.clear_awaiting_followup(old);
+        Ok(next)
+    }
+
+    pub(crate) fn release_claude_session(&self, session: &str, run: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            if session != run && map.get(session).is_some_and(|e| e.run_id == run) {
+                map.remove(session);
+            }
+        }
     }
 
     pub(crate) fn close_idle_codebuddy(&self, session_id: &str) {
@@ -792,26 +884,24 @@ mod registry_tests {
     fn awaiting_followup_is_taken_once_per_session_and_cleared_by_run() {
         let registry = ProcessRegistry::default();
         let prefs = || FollowupPrefs {
-            model: None,
-            effort: None,
-            permission: None,
+            workspace: Default::default(),
+            bin: "claude".into(),
+            signature: Some([0; 32]),
             provider_id: None,
-            memory_bot: None,
-            allowed_tools: None,
-            computer_use: false,
         };
         registry.set_awaiting_followup("s-1", "run-1", prefs());
         registry.set_awaiting_followup("s-2", "run-2", prefs());
 
-        assert_eq!(
-            registry.take_awaiting_followup("s-1").map(|a| a.run_id).as_deref(),
-            Some("run-1")
-        );
-        assert!(registry.take_awaiting_followup("s-1").is_none());
-        assert!(registry.take_awaiting_followup("unknown").is_none());
+        let waiting = registry.awaiting_followup("s-1").unwrap();
+        assert_eq!(waiting.run_id, "run-1");
+        assert!(registry.take_awaiting_followup(&waiting).is_some());
+        assert!(registry.take_awaiting_followup(&waiting).is_none());
+        assert!(registry.awaiting_followup("s-1").is_none());
+        assert!(registry.is_awaiting_followup("run-1"));
+        assert!(registry.awaiting_followup("unknown").is_none());
 
         registry.clear_awaiting_followup("run-2");
-        assert!(registry.take_awaiting_followup("s-2").is_none());
+        assert!(registry.awaiting_followup("s-2").is_none());
     }
 
     /// rekey must COPY (not move) so both the session-id and run-id keys
@@ -1108,13 +1198,10 @@ mod registry_tests {
         // Parked for a background follow-up: the process lives on, but its
         // turn already sent done — an observer that missed it must recover.
         let prefs = FollowupPrefs {
-            model: None,
-            effort: None,
-            permission: None,
+            workspace: Default::default(),
+            bin: "claude".into(),
+            signature: Some([0; 32]),
             provider_id: None,
-            memory_bot: None,
-            allowed_tools: None,
-            computer_use: false,
         };
         registry.set_awaiting_followup("session-b", "run-b", prefs);
         assert!(registry.live_run_ids(&asked).is_empty());
@@ -1182,6 +1269,22 @@ mod registry_tests {
     /// The concurrency limit counts RUNS, not map entries: a run keyed
     /// under both its run id and its session alias is one run — an entry
     /// count halved the real ceiling (16 felt like 8).
+    #[test]
+    fn at_capacity_only_the_replaced_session_can_borrow_a_slot() {
+        let registry = ProcessRegistry::default();
+        registry.insert("session".into(), stub_entry("old", 101));
+        for n in 1..super::super::MAX_CONCURRENT_RUNS {
+            let id = format!("run-{n}");
+            registry.insert(id.clone(), stub_entry(&id, 0));
+        }
+        let reserve =
+            |id, old| super::super::reserve_chat_run(&registry, "claude", Some("session"), id, false, old);
+        assert!(reserve("new", None).is_err());
+        assert!(reserve("new", Some("other")).is_err());
+        assert!(reserve("new", Some("old")).is_ok());
+        assert!(reserve("racing", Some("old")).is_err());
+    }
+
     #[test]
     fn active_run_count_dedupes_session_alias_keys() {
         let registry = ProcessRegistry::default();

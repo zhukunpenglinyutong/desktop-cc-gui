@@ -178,10 +178,12 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
     }
 }
 
-/// Shared role tag for compaction summaries. The timeline draws it as
-/// one grey line ("Conversation compacted") instead of the user bubble it used
-/// to render as; the frontend mirrors this constant in `internal-rows.ts`, so
-/// the two strings must stay identical.
+/// Shared role tag for compaction summaries. The timeline draws it as one grey
+/// line ("Conversation compacted") instead of the user bubble it used to render
+/// as; the frontend mirrors this constant in `internal-rows.ts`, so the two
+/// strings must stay identical. Claude Code tags the row in the transcript
+/// itself (`isCompactSummary`); Codex writes the summary as an ordinary
+/// assistant turn and `codex_import::Compaction` folds it onto its `compacted`.
 const COMPACT_SUMMARY_ROLE: &str = "__compact_summary__";
 
 /// True for the compaction summary the CLI writes into the transcript after
@@ -393,17 +395,18 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     let mut messages = Vec::<Message>::new();
     let mut seq = 0i64;
     let mut last_user_ts: Option<i64> = None;
+    let mut usage_target: Option<(usize, usize)> = None; // (request scope, message index)
+    let mut compact_command = None;
     // tool call id -> index in `messages`. Results arrive in completion order,
     // so pairing them back up by the latest row still missing one mislabels
     // parallel calls; the id is what actually names the call.
     let mut call_rows: HashMap<String, usize> = HashMap::new();
     for row in rows {
-        // A post-compaction context reading belongs to the marker. Replacing
-        // the preceding assistant's usage would change a completed reply.
+        // A request with no output can still report usage. An older turn's
+        // reply must never receive that report, even after filtering a row.
         if row.role == "__usage__" {
-            if let Some(last) = messages.iter_mut().rev().find(|m| {
-                matches!(m.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE)
-            }) {
+            if let Some((_, index)) = usage_target.filter(|(scope, _)| *scope == row.request_scope) {
+                let last = &mut messages[index];
                 let mut new_usage = row.usage;
                 if let (Some(prev), Some(next)) = (last.usage.as_ref(), new_usage.as_mut()) {
                     if let (Some(mcw), Some(obj)) =
@@ -446,7 +449,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         // must be dropped there, or "the n-th user message" drifts by a turn.
         // Hidden rows are intentionally textless and must survive: the
         // agent-status delivery, and a compaction whose body was empty (the
-        // marker is the information — issue #1618).
+        // marker is the information — issues #1618, #1628).
         if row.role != "__agent_status__"
             && row.role != COMPACT_SUMMARY_ROLE
             && !row.has_content()
@@ -468,12 +471,25 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             None
         });
         seq += 1;
+        if matches!(row.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE) {
+            usage_target = Some((row.request_scope, messages.len()));
+        }
+        // Keep both records for forks and pagination. Only the immediately
+        // preceding, identified command can own this marker.
+        let compact_command_seq = compact_command
+            .filter(|(scope, _)| {
+                *scope == row.request_scope && row.confirmed_compact && row.role == COMPACT_SUMMARY_ROLE
+            })
+            .map(|(_, seq)| seq);
+        compact_command = (row.confirmed_compact && row.role == "user")
+            .then_some((row.request_scope, seq));
         let call_id = crate::engine::tool_call_identity(row.tool_call_id.as_deref());
         if let Some(id) = &call_id {
             call_rows.insert(id.clone(), messages.len());
         }
         messages.push(Message {
             seq,
+            compact_command_seq,
             role: row.role,
             text: row.text,
             ts: row.ts,
@@ -763,6 +779,11 @@ fn text_of_parts(parts: &[Value], typed_only: bool, sep: &str) -> String {
 /// One extracted row from a native session line.
 struct LineRow {
     role: String,
+    /// The Codex adapter separates requests before normalization hides boundaries.
+    /// Other formats retain their existing transcript-wide usage association.
+    request_scope: usize,
+    /// The native turn identity agrees with this command or compaction marker.
+    confirmed_compact: bool,
     text: String,
     ts: Option<String>,
     path: Option<String>,
@@ -787,6 +808,8 @@ impl LineRow {
     fn new(role: &str, text: String, ts: Option<String>) -> Self {
         Self {
             role: role.to_string(),
+            request_scope: 0,
+            confirmed_compact: false,
             text,
             ts,
             path: None,
@@ -2665,6 +2688,30 @@ mod tests {
             parsed.messages[0].ts.as_deref(),
             Some("2026-12-11T02:09:31.484Z")
         );
+    }
+
+    #[test]
+    fn adjacent_commands_in_other_transcripts_do_not_imply_a_pair() {
+        for engine in ["claude", "pi", "omp"] {
+            let (user, marker) = if engine == "claude" {
+                (claude_user("/compact", false), claude_compact_summary("摘要"))
+            } else {
+                (
+                    serde_json::json!({"type":"message","message":{"role":"user","content":"/compact"}}),
+                    serde_json::json!({"type":"compaction","summary":"摘要"}),
+                )
+            };
+            let input = format!("{user}\n{marker}");
+            let parsed = collect_session(
+                input.as_bytes(),
+                &extractor_for(engine, ImageMode::Collect),
+                &HashSet::new(),
+            );
+            assert_eq!(parsed.messages.len(), 2, "{engine}");
+            assert_eq!(parsed.messages[0].role, "user");
+            assert_eq!(parsed.messages[1].role, COMPACT_SUMMARY_ROLE);
+            assert_eq!(parsed.messages[1].compact_command_seq, None);
+        }
     }
 
     /// A compaction entry with no summary body (`fromHook` compactions can be

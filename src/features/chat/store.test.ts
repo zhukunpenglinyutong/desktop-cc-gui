@@ -1,6 +1,7 @@
 import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type PlanReview, type SessionPage, type ForkPlan, type SessionMeta } from "@/lib/ipc";
+import i18n from "@/lib/i18n";
 import {
   pluginBus,
   resetPluginBusForTests,
@@ -10,11 +11,11 @@ import {
 import { COMPACT_SUMMARY_ROLE } from "./internal-rows";
 import { setPluginSessionEffort, useChatStore } from "./store";
 import { OPEN_TABS_KEY, persistTabs, sessionKey } from "./store/persistence";
-import { EMPTY_SESSION, runRouting, untrackRun } from "./store/stream";
+import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./store/stream";
 import { selectActiveMonitorStatuses } from "./active-monitor";
-import { listenEngineEvents } from "@/lib/events";
+import { listenComputerUseEscape, listenEngineEvents } from "@/lib/events";
 import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./store/engine-events";
-import { registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
+import { registerRuntimeSwitchHooks, registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { startPluginChatRun, interruptPluginChatRun } from "@/features/plugins/runtime/session-run-bridge";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
@@ -36,6 +37,8 @@ vi.mock("@/lib/ipc", () => ({
     listSessions: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
     listPlanReviews: vi.fn(async () => []),
+    liveRuns: vi.fn(async () => []),
+    computerUseSetActive: vi.fn(async () => {}),
     archiveSession: vi.fn(async () => {}),
     restoreSession: vi.fn(async () => {}),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
@@ -68,7 +71,10 @@ const WS = "/tmp/ws";
 
 function resetStore() {
   localStorage.clear();
-  // Independent tests reuse mock run ids.
+  // Independent tests reuse mock run ids and session keys. A route left
+  // by a prior launch is now sufficient to trigger a live-runs check.
+  for (const id of runRouting.keys()) untrackRun(id);
+  runRouting.clear();
   settledRuns.clear();
   resetPluginBusForTests();
   vi.mocked(ipc.sendMessage).mockClear();
@@ -760,6 +766,68 @@ describe("compactContext and refreshSessionUsage", () => {
     expect(ipc.loadSessionPage).toHaveBeenLastCalledWith("codex", "before-send", 100);
     expect(ipc.sendMessage).toHaveBeenCalled();
     history.resolve({ messages: [], nextBefore: null, subagentHistory: [] });
+  });
+
+  it.each([true, false])("restores an unsent prompt without draining the queue (resume first: %s)", async (resumeFirst) => {
+    const tab = { engine: "claude", sessionId: "race", workspacePath: WS };
+    const key = "claude/race";
+    const event = { runId: "parked", sessionId: "race", engine: "claude" };
+    useChatStore.setState({
+      active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked"] } },
+    });
+    const drainQueue = vi.fn();
+    const deps = { ...engineDeps(), drainQueue };
+    const resume = () => handleEngineEvents([{ ...event, seq: 2, kind: "turn_resumed", data: null }], deps);
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      useChatStore.getState().setDraft(key, "new draft");
+      useChatStore.getState().setComposerAttachments(key, { images: ["new.png"], previews: {}, error: null });
+      useChatStore.getState().queueMessage("queued", [], undefined, tab);
+      if (resumeFirst) resume();
+      throw new Error("CCGUI_FOLLOWUP_CHANGED");
+    });
+    await useChatStore.getState().send("hello", ["old.png"]);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().bySession[key].queue).toHaveLength(1);
+    expect(drainQueue).not.toHaveBeenCalled();
+    if (!resumeFirst) resume();
+    expect(useChatStore.getState().bySession[key].streaming).toBe(true);
+    expect(useChatStore.getState().streamingByKey[key]).toBe(true);
+    expect(useChatStore.getState().bySession[key].error).toBeTruthy();
+    handleEngineEvents([
+      { ...event, seq: 3, kind: "delta", data: "background" },
+      { ...event, seq: 4, kind: "done", data: {} },
+    ], deps);
+    const state = useChatStore.getState();
+    expect(state.bySession[key].messages.some(m => m.text === "hello")).toBe(false);
+    expect(state.drafts[key]).toBe("hello\nnew draft");
+    expect(state.composerAttachments[key].images).toEqual(["old.png", "new.png"]);
+    expect(state.bySession[key].streaming).toBe(false);
+    expect(drainQueue).toHaveBeenCalledExactlyOnceWith(key);
+  });
+
+  it("finishes a Claude insertion before its late IPC acknowledgement exactly once", async () => {
+    const tab = { engine: "claude", sessionId: "early", workspacePath: WS };
+    const key = "claude/early";
+    useChatStore.setState({ active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["old"] } } });
+    const finished: string[] = [];
+    const dispose = registerTurnHooks("test.claude-early", {
+      afterTurn: e => { finished.push(e.turnId); },
+    });
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+        const done = { engine: "claude", runId: runId!, sessionId: "early", kind: "done" as const, data: {}, seq: 1 };
+        handleEngineEvents([{ ...done, runId: "old" }, done, done], engineDeps());
+        return { runId: runId!, sessionId: "early" };
+      });
+      await useChatStore.getState().send("hello", []);
+      await vi.waitFor(() => expect(finished).toEqual([vi.mocked(ipc.sendMessage).mock.calls[0][0].runId]));
+      expect(useChatStore.getState().bySession[key].streaming).toBe(false);
+      expect(useChatStore.getState().bySession[key].error).toBeFalsy();
+    } finally {
+      dispose();
+    }
   });
 
   it("refreshes again when a send fails before any engine event", async () => {
@@ -1725,6 +1793,522 @@ describe("reloadSession renders the edited native history", () => {
   });
 });
 
+describe("reloadSession on a session that still shows as running", () => {
+  const target: SessionMeta = {
+    engine: "claude", sessionId: "stuck", workspacePath: WS,
+    filePath: "/home/me/.claude/projects/ws/stuck.jsonl",
+    fileSize: 10, fileMtimeMs: 1, title: "Stuck session", preview: "",
+    createdAt: 1, updatedAt: 1, messageCount: 2, pinned: false, customTitle: null,
+  };
+  const key = "claude/stuck";
+  const tab = { engine: "claude", sessionId: "stuck", workspacePath: WS };
+  const row = (seq: number, text: string, live = false) => ({ seq, role: "assistant", text, ts: null, ...(live ? { live } : {}) });
+
+  beforeEach(() => {
+    resetStore();
+    runRouting.clear();
+    vi.mocked(ipc.liveRuns).mockReset();
+    vi.mocked(ipc.loadSessionPage).mockReset();
+    vi.mocked(ipc.listPlanReviews).mockResolvedValue([]);
+    useChatStore.setState({
+      sessions: [target],
+      actionError: null,
+      bySession: { [key]: { ...EMPTY_SESSION, messages: [row(1, "Half an answer", true)], streaming: true } },
+      streamingByKey: { [key]: true },
+    });
+  });
+
+  afterEach(() => {
+    runRouting.clear();
+    useChatStore.setState({ actionError: null, bySession: {}, streamingByKey: {} });
+  });
+
+  it("settles a run the host no longer runs and shows the turns written after it", async () => {
+    routeRun("run-dead", key);
+    vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+      messages: [row(1, "Full answer"), row(2, "Follow-up after a background task")],
+      nextBefore: null,
+      subagentHistory: [],
+    });
+
+    await useChatStore.getState().reloadSession(target);
+
+    const state = useChatStore.getState();
+    expect(ipc.liveRuns).toHaveBeenCalledWith(["run-dead"]);
+    expect(runRouting.has("run-dead")).toBe(false);
+    expect(state.streamingByKey[key]).toBeFalsy();
+    expect(state.bySession[key]).toMatchObject({ streaming: false, loading: false });
+    expect(state.bySession[key].messages.map((message) => message.text)).toEqual([
+      "Full answer",
+      "Follow-up after a background task",
+    ]);
+    expect(state.actionError).toBeNull();
+  });
+
+  it("refuses while the host still runs the session's turn", async () => {
+    routeRun("run-live", key);
+    vi.mocked(ipc.liveRuns).mockResolvedValueOnce(["run-live"]);
+    const before = useChatStore.getState().bySession[key];
+
+    await useChatStore.getState().reloadSession(target);
+
+    const state = useChatStore.getState();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(runRouting.get("run-live")).toBe(key);
+    expect(state.streamingByKey[key]).toBe(true);
+    expect(state.bySession[key]).toBe(before);
+    expect(state.actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+  });
+
+  it("keeps the session running when the host cannot answer", async () => {
+    routeRun("run-unknown", key);
+    vi.mocked(ipc.liveRuns).mockRejectedValueOnce(new Error("host unreachable"));
+
+    await useChatStore.getState().reloadSession(target);
+
+    const state = useChatStore.getState();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(runRouting.get("run-unknown")).toBe(key);
+    expect(state.streamingByKey[key]).toBe(true);
+    expect(state.actionError).toContain("host unreachable");
+  });
+
+  it("leaves a turn that starts during the host check running", async () => {
+    routeRun("run-dead", key);
+    const answer = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+
+    const refresh = useChatStore.getState().reloadSession(target);
+    routeRun("run-new", key);
+    answer.resolve([]);
+    await refresh;
+
+    const state = useChatStore.getState();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(runRouting.get("run-new")).toBe(key);
+    expect(state.streamingByKey[key]).toBe(true);
+    expect(state.bySession[key].streaming).toBe(true);
+    expect(state.actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+  });
+
+  it("does not ask the host while a send still waits for its run id", async () => {
+    await useChatStore.getState().reloadSession(target);
+
+    expect(ipc.liveRuns).not.toHaveBeenCalled();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+  });
+
+  const event = { engine: "claude", sessionId: "stuck" } as const;
+  const texts = () => useChatStore.getState().bySession[key].messages.map((message) => message.text);
+  const emptyPage = { messages: [], nextBefore: null, subagentHistory: [] };
+
+  describe("sends that wait for their acknowledgment", () => {
+    beforeEach(() => {
+      vi.mocked(ipc.loadSessionPage).mockResolvedValue(emptyPage);
+      useChatStore.setState({ activeEngine: "claude", openTabs: [tab], active: tab });
+    });
+
+    it("keeps a send whose provisional run id the host does not know yet", async () => {
+      useChatStore.setState({
+        bySession: { [key]: { ...EMPTY_SESSION, messages: [row(1, "Earlier answer")] } },
+        streamingByKey: {},
+      });
+      const finished: string[] = [];
+      const dispose = registerTurnHooks("test.refresh-unacked", {
+        afterTurn: (turn) => { finished.push(turn.status); },
+      });
+      const launch = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
+      vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
+      vi.mocked(ipc.liveRuns).mockResolvedValue([]);
+      try {
+        const sending = useChatStore.getState().send("Next question", []);
+        await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+        const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+        expect(runRouting.get(runId)).toBe(key);
+
+        await useChatStore.getState().reloadSession(target);
+
+        let state = useChatStore.getState();
+        expect(ipc.liveRuns).not.toHaveBeenCalled();
+        expect(state.actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+        expect(runRouting.get(runId)).toBe(key);
+        expect(state.streamingByKey[key]).toBe(true);
+        expect(texts()).toContain("Next question");
+
+        launch.resolve({ runId, sessionId: "stuck" });
+        await sending;
+        handleEngineEvents([
+          { ...event, runId, seq: 1, kind: "delta", data: "Fresh reply" },
+          { ...event, runId, seq: 2, kind: "done", data: { usage: null } },
+        ], engineDeps());
+        await Promise.resolve();
+
+        state = useChatStore.getState();
+        expect(texts()).toEqual(["Earlier answer", "Next question", "Fresh reply"]);
+        expect(state.streamingByKey[key]).toBeFalsy();
+        expect(finished).toEqual(["completed"]);
+      } finally {
+        launch.resolve({ runId: "unused", sessionId: null });
+        dispose();
+        vi.mocked(ipc.liveRuns).mockReset();
+      }
+    });
+
+    it.each(["before", "during"] as const)(
+      "keeps a replacement still in beforeTurn when it starts %s the host check", async (when) => {
+        routeRun("run-dead", key);
+        const preparation = Promise.withResolvers<void>();
+        let preparing = 0;
+        const dispose = registerTurnHooks("test.refresh-before-turn", {
+          beforeTurn: () => {
+            preparing++;
+            return preparation.promise;
+          },
+        });
+        const answer = Promise.withResolvers<string[]>();
+        vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+        let sending: Promise<void> | undefined;
+        try {
+          if (when === "before") {
+            sending = useChatStore.getState().send("Replacement", []);
+            await vi.waitFor(() => expect(preparing).toBe(1));
+          }
+          const refresh = useChatStore.getState().reloadSession(target);
+          if (when === "during") {
+            sending = useChatStore.getState().send("Replacement", []);
+            await vi.waitFor(() => expect(preparing).toBe(1));
+          }
+          answer.resolve([]);
+          await refresh;
+
+          const state = useChatStore.getState();
+          if (when === "before") expect(ipc.liveRuns).not.toHaveBeenCalled();
+          expect(state.actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+          expect(runRouting.get("run-dead")).toBe(key);
+          expect(state.streamingByKey[key]).toBe(true);
+          expect(state.bySession[key].streaming).toBe(true);
+          expect(texts()).toContain("Replacement");
+        } finally {
+          preparation.resolve();
+          await sending;
+          dispose();
+        }
+      });
+  });
+
+  it("discards a host answer when the same run resumes and streams during the check", async () => {
+    routeRun("run-dead", key);
+    const answer = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+
+    const refresh = useChatStore.getState().reloadSession(target);
+    handleEngineEvents([
+      { ...event, runId: "run-dead", seq: 1, kind: "turn_resumed", data: null },
+      { ...event, runId: "run-dead", seq: 2, kind: "delta", data: " and fresh text" },
+    ], engineDeps());
+    answer.resolve([]);
+    await refresh;
+
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(runRouting.get("run-dead")).toBe(key);
+    expect(useChatStore.getState().streamingByKey[key]).toBe(true);
+    expect(useChatStore.getState().actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+    handleEngineEvents([{ ...event, runId: "run-dead", seq: 3, kind: "done", data: { usage: null } }], engineDeps());
+    expect(texts().join("")).toContain("and fresh text");
+    expect(useChatStore.getState().streamingByKey[key]).toBeFalsy();
+  });
+
+  it("discards a host answer when a replacement starts and finishes during the check", async () => {
+    routeRun("run-dead", key);
+    const answer = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+
+    const refresh = useChatStore.getState().reloadSession(target);
+    handleEngineEvents([
+      { ...event, runId: "run-quick", seq: 1, kind: "delta", data: "Quick reply" },
+      { ...event, runId: "run-quick", seq: 2, kind: "done", data: { usage: null } },
+    ], engineDeps());
+    expect(runRouting.has("run-quick")).toBe(false);
+    answer.resolve([]);
+    await refresh;
+
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(runRouting.get("run-dead")).toBe(key);
+    expect(texts().join("")).toContain("Quick reply");
+    expect(useChatStore.getState().actionError).toBe(i18n.t("chat.sessionRefreshRunning"));
+  });
+
+  it("retires only the questions and tool approvals of the confirmed dead run", async () => {
+    const card = (seq: number, runId: string, permission = false) => ({
+      seq, role: "question", text: permission ? "Bash" : "Pick one", ts: null,
+      question: {
+        runId, requestId: `req-${seq}`, questions: [],
+        ...(permission ? { permission: { toolName: "Bash", input: { command: "ls" } } } : {}),
+        status: "pending" as const,
+      },
+    });
+    useChatStore.setState({
+      bySession: {
+        [key]: {
+          ...EMPTY_SESSION,
+          streaming: true,
+          messages: [row(1, "Half an answer", true), card(2, "run-dead"), card(3, "run-dead", true), card(4, "run-elsewhere")],
+        },
+      },
+    });
+    routeRun("run-dead", key);
+    vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({ messages: [row(1, "Full answer")], nextBefore: null, subagentHistory: [] });
+
+    await useChatStore.getState().reloadSession(target);
+
+    const messages = useChatStore.getState().bySession[key].messages;
+    expect(messages.filter((message) => message.question?.status === "pending").map((message) => message.question?.runId))
+      .toEqual(["run-elsewhere"]);
+    expect(messages.map((message) => message.text)).toEqual(["Full answer", "Pick one"]);
+    expect(useChatStore.getState().actionError).toBeNull();
+  });
+
+  it("refreshes the requested window even when an older page is loading", async () => {
+    const older = Promise.withResolvers<SessionPage>();
+    const { loadEarlier, reloadSession } = useChatStore.getState();
+    useChatStore.setState((s) => ({
+      active: tab, openTabs: [tab],
+      bySession: { [key]: { ...s.bySession[key], nextBefore: 10 } },
+    }));
+    routeRun("stuck", key);
+    vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(older.promise)
+      .mockResolvedValueOnce({ ...emptyPage, messages: [row(1, "Fresh")] });
+
+    const paging = loadEarlier();
+    await reloadSession(target);
+    expect(ipc.loadSessionPage).toHaveBeenLastCalledWith("claude", "stuck", 101, null, true);
+    older.resolve({ ...emptyPage, messages: [row(1, "Stale")] });
+    await paging;
+    expect(texts()).toEqual(["Fresh"]);
+    expect(useChatStore.getState().bySession[key].loading).toBe(false);
+  });
+
+  it("never overwrites a whole follow-up between host confirmation and reading history", async () => {
+    const answer = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(emptyPage);
+    routeRun("parked", key);
+    const reload = useChatStore.getState().reloadSession(target);
+    answer.resolve([]);
+    queueMicrotask(() => handleEngineEvents([
+      { ...event, runId: "parked", seq: 1, kind: "turn_resumed", data: null },
+      { ...event, runId: "parked", seq: 2, kind: "delta", data: "续答🙂" },
+      { ...event, runId: "parked", seq: 3, kind: "done", data: {} },
+    ], engineDeps()));
+    await reload;
+    expect(texts().join("")).toContain("续答🙂");
+  });
+
+  it("keeps both recovered run identities through eviction and a new send to a parked Claude run", async () => {
+    routeRun("first", key);
+    routeRun("second", key);
+    vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValue({ ...emptyPage, messages: [row(1, "Saved")] });
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    const { reloadSession, closeTab, selectSession, send } = useChatStore.getState();
+    await reloadSession(target);
+    closeTab("claude", "stuck", WS);
+    for (let i = 0; i < 4; i++) {
+      await selectSession("claude", "other-" + i, WS);
+      closeTab("claude", "other-" + i, WS);
+    }
+    expect(useChatStore.getState().bySession[key]).toBeUndefined();
+    for (const runId of ["first", "second"]) {
+      handleEngineEvents([{ ...event, runId, seq: 1, kind: "delta", data: "late" }], engineDeps());
+      expect(runRouting.has(runId)).toBe(false);
+      expect(settledRuns.get(runId)?.evictedKey).toBe(key);
+    }
+    await selectSession("claude", "stuck", WS);
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "second", sessionId: "stuck" });
+    await send("New question", []);
+    handleEngineEvents([
+      { ...event, runId: "second", seq: 2, kind: "turn_resumed", data: null },
+      { ...event, runId: "second", seq: 3, kind: "delta", data: "Fresh answer" },
+      { ...event, runId: "second", seq: 4, kind: "done", data: {} },
+    ], engineDeps());
+    expect(texts()).toEqual(["Saved", "New question", "Fresh answer"]);
+    expect(useChatStore.getState().streamingByKey[key]).toBeFalsy();
+  });
+
+  it.each(["before", "after"])("keeps a replacement when old done beats Stop, refreshing %s launch ACK", async (when) => {
+    routeRun("old", key);
+    const stop = Promise.withResolvers<boolean>();
+    const ack = Promise.withResolvers<{ runId: string; sessionId: string }>();
+    vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(ack.promise);
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    const { interrupt, send, reloadSession } = useChatStore.getState();
+    const stopping = interrupt();
+    const sending = send("Replacement", []);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+    const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    const result = { runId, sessionId: "stuck" };
+    try {
+      handleEngineEvents([{ ...event, runId: "old", seq: 1, kind: "done", data: {} }], engineDeps());
+      expect(useChatStore.getState().streamingByKey[key]).toBe(true);
+      stop.resolve(true);
+      await stopping;
+      if (when === "after") {
+        ack.resolve(result);
+        await sending;
+      }
+      // Even a stale idle indicator must not authorize a disk replacement.
+      useChatStore.setState((s) => ({
+        streamingByKey: {}, bySession: { [key]: { ...s.bySession[key], streaming: false } },
+      }));
+      vi.mocked(ipc.liveRuns).mockResolvedValueOnce([runId]);
+      vi.mocked(ipc.loadSessionPage).mockClear();
+      await reloadSession(target);
+      expect(ipc.liveRuns).toHaveBeenCalledTimes(when === "after" ? 1 : 0);
+      expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+      expect(texts()).toContain("Replacement");
+    } finally {
+      stop.resolve(true);
+      ack.resolve(result);
+      await Promise.all([sending, stopping]);
+      handleEngineEvents([{ ...event, runId, seq: 1, kind: "done", data: {} }], engineDeps());
+    }
+  });
+
+  it("ignores the host reply after another client archives the session", async () => {
+    const answer = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+    routeRun("archived", key);
+    const onAccepted = vi.fn();
+    const reload = useChatStore.getState().reloadSession(target, { onAccepted });
+    vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([target]);
+    await useChatStore.getState().refreshSessions();
+    answer.resolve([]);
+    await reload;
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().bySession[key]).toBeUndefined();
+  });
+
+  describe("the selection callback", () => {
+    it.each([
+      ["the host still runs the turn", () => vi.mocked(ipc.liveRuns).mockResolvedValueOnce(["run-x"])],
+      ["the host check fails", () => vi.mocked(ipc.liveRuns).mockRejectedValueOnce(new Error("host unreachable"))],
+    ])("is not called when %s", async (_case, answer) => {
+      routeRun("run-x", key);
+      answer();
+      const onAccepted = vi.fn();
+
+      await useChatStore.getState().reloadSession(target, { onAccepted });
+
+      expect(onAccepted).not.toHaveBeenCalled();
+      expect(useChatStore.getState().actionError).toBeTruthy();
+    });
+
+    it("is called once the refresh is accepted", async () => {
+      routeRun("run-dead", key);
+      vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(emptyPage);
+      const onAccepted = vi.fn(() => {
+        expect(useChatStore.getState().bySession[key].loading).toBe(true);
+      });
+
+      await useChatStore.getState().reloadSession(target, { onAccepted });
+
+      expect(onAccepted).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("drops the check when the session is deleted while the host is asked", async () => {
+    routeRun("run-dead", key);
+    const answer = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
+    const onAccepted = vi.fn();
+
+    const refresh = useChatStore.getState().reloadSession(target, { onAccepted });
+    await useChatStore.getState().deleteSession("claude", "stuck");
+    answer.resolve([]);
+    await refresh;
+
+    const state = useChatStore.getState();
+    expect(state.bySession[key]).toBeUndefined();
+    expect(state.streamingByKey[key]).toBeUndefined();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(state.actionError).toBeNull();
+  });
+
+  describe("the global Esc-to-stop", () => {
+    beforeEach(() => vi.mocked(ipc.computerUseSetActive!).mockClear());
+
+    it("targets the remaining computer-use run after sidebar recovery, even if a third chat finishes", async () => {
+      await useChatStore.getState().init();
+      const escape = vi.mocked(listenComputerUseEscape).mock.calls.at(-1)![0];
+      const other = { ...target, sessionId: "other" };
+      useChatStore.setState((s) => ({
+        sessions: [target, other], active: { ...tab, sessionId: "other" }, openTabs: [tab, { ...tab, sessionId: "other" }],
+        bySession: {
+          [key]: { ...EMPTY_SESSION, streaming: true },
+          "claude/other": { ...EMPTY_SESSION, streaming: true, activeComputerUse: true, computerUseRunId: "driving" },
+        },
+        streamingByKey: { ...s.streamingByKey, [key]: true, "claude/other": true },
+      }));
+      routeRun("stale", key);
+      routeRun("driving", "claude/other");
+      vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+      vi.mocked(ipc.loadSessionPage).mockResolvedValue(emptyPage);
+      await useChatStore.getState().reloadSession(target, {
+        onAccepted: () => void useChatStore.getState().selectSession("claude", "stuck", WS),
+      });
+      expect(useChatStore.getState().active?.sessionId).toBe("stuck");
+      handleEngineEvents([{ ...event, sessionId: "third", runId: "third", seq: 1, kind: "done", data: {} }], engineDeps());
+      expect(ipc.computerUseSetActive).not.toHaveBeenCalledWith(false);
+      escape();
+      await vi.waitFor(() => expect(ipc.computerUseSetActive).toHaveBeenCalledWith(false));
+      expect(ipc.interruptSession).toHaveBeenCalledExactlyOnceWith("driving");
+      expect(useChatStore.getState().streamingByKey["claude/other"]).toBeFalsy();
+    });
+
+    it("is released when refresh settles the last computer-use turn", async () => {
+      useChatStore.setState((s) => ({
+        bySession: { [key]: { ...s.bySession[key], activeComputerUse: true } },
+      }));
+      routeRun("run-dead", key);
+      vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(emptyPage);
+
+      await useChatStore.getState().reloadSession(target);
+
+      expect(useChatStore.getState().streamingByKey[key]).toBeFalsy();
+      expect(ipc.computerUseSetActive).toHaveBeenCalledWith(false);
+    });
+
+    it("stays armed while another computer-use turn still runs", async () => {
+      const other = "claude/other";
+      useChatStore.setState((s) => ({
+        bySession: {
+          [key]: { ...s.bySession[key], activeComputerUse: true },
+          [other]: { ...EMPTY_SESSION, streaming: true, activeComputerUse: true },
+        },
+        streamingByKey: { [key]: true, [other]: true },
+      }));
+      routeRun("run-dead", key);
+      routeRun("run-other", other);
+      vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(emptyPage);
+
+      await useChatStore.getState().reloadSession(target);
+
+      expect(useChatStore.getState().streamingByKey[key]).toBeFalsy();
+      expect(ipc.computerUseSetActive).not.toHaveBeenCalled();
+    });
+  });
+});
+
 describe("session://activated emissions", () => {
   beforeEach(resetStore);
 
@@ -2294,6 +2878,29 @@ describe("插件续接原生会话", () => {
     useChatStore.setState({ sessions: [target] });
   });
 
+  it("宿主冲突不污染用户草稿", async () => {
+    useChatStore.getState().setDraft(key, "个人草稿");
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(Error("CCGUI_FOLLOWUP_CHANGED"));
+    await expect(startPluginChatRun("host-conflict", def)).rejects.toThrow("CCGUI_FOLLOWUP_CHANGED");
+    expect(useChatStore.getState().drafts[key]).toBe("个人草稿");
+    expect(useChatStore.getState().bySession[key].messages).toEqual([]);
+  });
+
+  it.each(["done", "error"] as const)("插件在回执前收到 %s 仍只结算一次", async kind => {
+    const seen: string[] = [];
+    const dispose = pluginBus.on("plugin-run://early-host", e => seen.push((e as {kind:string}).kind));
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({runId}) => {
+        handleEngineEvents([{ ...def, runId: runId!, seq: 1, kind, data: kind === "done" ? {} : "early failure" }], engineDeps());
+        return {runId: runId!, sessionId: target.sessionId};
+      });
+      await startPluginChatRun("early-host", def);
+      expect(seen).toEqual(["started", kind]);
+    } finally {
+      dispose();
+    }
+  });
+
   it.each(["插件中心", "插件页签"])("从%s续接时显示聊天并保留历史", async (surface) => {
     if (surface === "插件中心") usePluginHubStore.getState().openHub();
     else usePluginTabsStore.getState().openTab("plugin:board");
@@ -2701,5 +3308,374 @@ describe("selectSession tab-switch stability", () => {
     await useChatStore.getState().selectSession("codex", "s-b", "/ws");
     expect(useChatStore.getState().openTabs).toBe(openTabsBefore);
     expect(useChatStore.getState().active).toBe(tabB);
+  });
+});
+
+describe("Claude parked send ownership", () => {
+  const tab = { engine: "claude", sessionId: "ownership", workspacePath: WS };
+  const key = "claude/ownership";
+  const get = useChatStore.getState;
+  beforeEach(() => {
+    resetStore();
+    useChatStore.setState({ active: tab, openTabs: [tab], composerAttachments: {},
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
+  });
+
+  it.each([true, false])("resends only the original computer-use grant (%s)", async original => {
+    const guard = vi.spyOn(await import("./computer-use"), "computerUseRefusalKey").mockReturnValue(null);
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+        handleEngineEvents([{ ...tab, runId: runId!, kind: "done", seq: 1, data: {} }], engineDeps());
+        return { runId: runId!, sessionId: tab.sessionId };
+      }).mockRejectedValueOnce(Error("CCGUI_FOLLOWUP_CHANGED"));
+      await get().send("original", [], { computerUse: original });
+      await get().send("withdrawn", [], { computerUse: !original });
+      await get().resendLastUser(key);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: "original", computerUse: original }));
+    } finally {
+      guard.mockRestore();
+    }
+  });
+
+  it.each(["CCGUI_FOLLOWUP_CHANGED", "invalid image"])("restores the rejected send before releasing the queue (%s)", async failure => {
+    await get().init();
+    useChatStore.setState({ active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
+    const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    const e = { ...tab, runId: "parked-owner" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      get().setDraft(key, "new");
+      get().queueMessage("queued", [], undefined, tab);
+      emit([{ ...e, seq: 2, kind: "turn_resumed", data: null },
+        { ...e, seq: 3, kind: "delta", data: "background" },
+        { ...e, seq: 4, kind: "done", data: {} }]);
+      throw Error(failure);
+    }).mockImplementationOnce(async ({runId}) => ({runId: runId!, sessionId: tab.sessionId}));
+    await get().send("unsent", ["old.png"]);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual(["background", "queued"]);
+    expect(get().drafts[key]).toBe("unsent\nnew");
+    expect(get().composerAttachments[key].images).toEqual(["old.png"]);
+    expect(get().bySession[key].streaming).toBe(true);
+  });
+
+  it("restores a late rejection without disturbing a replacement send", async () => {
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      get().setDraft(key, "new");
+      await get().send("replacement", []);
+      throw Error("invalid image");
+    }).mockImplementationOnce(async ({ runId }) => ({ runId: runId!, sessionId: tab.sessionId }));
+    await get().send("unsent", ["old.png"]);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual(["replacement"]);
+    expect(get().drafts[key]).toBe("unsent\nnew");
+    expect(get().composerAttachments[key].images).toEqual(["old.png"]);
+    expect(get().bySession[key].streaming).toBe(true);
+  });
+
+  it.each(["success", "stop"])("holds the queue across the old done and the new launch (%s)", async outcome => {
+    await get().init();
+    useChatStore.setState({ active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
+    const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    const old = { ...tab, runId: "parked-owner" };
+    const ack = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      get().queueMessage("queued", [], undefined, tab);
+      emit([{ ...old, seq: 2, kind: "turn_resumed", data: null },
+        { ...old, seq: 3, kind: "delta", data: "background" },
+        { ...old, seq: 4, kind: "done", data: {} }]);
+      ready.resolve();
+      await ack.promise;
+      return { runId: runId!, sessionId: tab.sessionId };
+    });
+    const send = get().send("interject", []);
+    await ready.promise;
+    const next = { ...tab, runId: vi.mocked(ipc.sendMessage).mock.calls[0][0].runId! };
+    try {
+      expect(get().bySession[key].streaming).toBe(true);
+      expect(get().streamingByKey[key]).toBe(true);
+      expect(get().bySession[key].queue.map(item => item.text)).toEqual(["queued"]);
+      emit([{ ...next, seq: 1, kind: "launch", data: { model: "claude" } }]);
+      if (outcome === "stop") await get().interrupt();
+    } finally {
+      ack.resolve();
+      await send;
+    }
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+    emit([{ ...next, seq: 2, kind: "delta", data: "new answer" },
+      { ...next, seq: 3, kind: "done", data: {} }]);
+    if (outcome === "stop") {
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(get().bySession[key].queue.map(item => item.text)).toEqual(["queued"]);
+    } else {
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+      expect(get().bySession[key].messages.slice(-2).map(m => m.text)).toEqual(["new answer", "queued"]);
+    }
+  });
+
+  it("restores missing images even when the old reply has already finished", async () => {
+    const e = { ...tab, runId: "parked-owner" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([{ ...e, seq: 2, kind: "turn_resumed", data: null },
+        { ...e, seq: 3, kind: "delta", data: "background" },
+        { ...e, seq: 4, kind: "done", data: {} }], engineDeps());
+      throw Error("image not found");
+    });
+    await get().send("unsent", ["missing.png"]);
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual(["background"]);
+    expect(get().drafts[key]).toBe("unsent");
+    expect(get().composerAttachments[key].images).toEqual(["missing.png"]);
+    expect(get().bySession[key].streaming).toBe(false);
+  });
+
+  it.each([true, false])("keeps uncertain delivery visible without retrying (old error first %s)", async early => {
+    await get().init();
+    useChatStore.setState({ active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
+    const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    const e = { ...tab, runId: "parked-owner" };
+    const failOld = () => emit([{ ...e, seq: 4, kind: "error", data: "old failed" }]);
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      get().queueMessage("later", [], undefined, tab);
+      emit([{ ...e, seq: 2, kind: "turn_resumed", data: null },
+        { ...e, seq: 3, kind: "delta", data: "background" }]);
+      if (early) failOld();
+      throw Error("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
+    });
+    await get().send("possibly sent", []);
+    if (!early) failOld();
+    emit([{ ...e, seq: 5, kind: "warn", data: "late stderr" }]);
+    const session = get().bySession[key];
+    expect(session.error).toBe(i18n.t("chat.followupDeliveryUnknown"));
+    expect(session.messages.map(m => m.text)).toContain("possibly sent");
+    expect(get().drafts[key]).toBeFalsy();
+    expect(session.queue.map(item => item.text)).toEqual(["later"]);
+    expect(session.streaming).toBe(false);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("replays a foreign provisional done, resumption and answer in order", async () => {
+    const e = { ...tab, runId: "other-auto" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([{ ...e, seq: 1, kind: "launch", data: {} },
+        { ...e, seq: 2, kind: "delta", data: "first" },
+        { ...e, seq: 3, kind: "done", data: { awaitingFollowup: true } }], engineDeps());
+      handleEngineEvents([{ ...e, seq: 4, kind: "turn_resumed", data: null },
+        { ...e, seq: 5, kind: "delta", data: "last" },
+        { ...e, seq: 6, kind: "done", data: {} }], engineDeps());
+      throw Error("CCGUI_FOLLOWUP_CHANGED");
+    });
+    await get().send("unsent", []);
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual(["first", "last"]);
+    expect(get().bySession[key].streaming).toBe(false);
+  });
+
+  it("routes an unidentified prefix once a different session is known", async () => {
+    const e = { ...tab, sessionId: "other-session", runId: "other-prefix" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([{ ...e, sessionId: null, seq: 1, kind: "delta", data: "prefix" },
+        { ...e, seq: 2, kind: "done", data: {} }], engineDeps());
+      throw Error("CCGUI_FOLLOWUP_CHANGED");
+    });
+    await get().send("unsent", []);
+    expect(get().bySession["claude/other-session"].messages.map(m => m.text)).toEqual(["prefix"]);
+  });
+
+  it("does not drain between a buffered provisional done and its resumption", async () => {
+    await get().init();
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: { [key]: { ...EMPTY_SESSION } } });
+    const e = { ...tab, runId: "remote-resuming" };
+    const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      get().queueMessage("later", [], undefined, tab);
+      emit([{ ...e, seq: 1, kind: "delta", data: "first" },
+        { ...e, seq: 2, kind: "done", data: { awaitingFollowup: true } },
+        { ...e, seq: 3, kind: "turn_resumed", data: null },
+        { ...e, seq: 4, kind: "delta", data: "final" }]);
+      throw Error("CCGUI_FOLLOWUP_CHANGED");
+    });
+    await get().send("unsent", []);
+    expect(get().bySession[key].queue.map(item => item.text)).toEqual(["later"]);
+    emit([{ ...e, seq: 5, kind: "done", data: {} }]);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual(["first", "final", "later"]);
+  });
+
+  it("replays foreign question and plan settlements after the cards", async () => {
+    const e = { ...tab, runId: "other-approval" };
+    const plan = { ...e, planId: "p", revision: 1, title: "Plan", content: "Steps", status: "awaiting_review" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([{ ...e, seq: 1, kind: "launch", data: {} },
+        { ...e, seq: 2, kind: "question", data: { requestId: "r", permission: { toolName: "Read", input: {} } } },
+        { ...e, seq: 3, kind: "question_settled", data: { requestId: "r", decision: "deny" } },
+        { ...e, seq: 4, kind: "plan_review", data: plan },
+        { ...e, seq: 5, kind: "done", data: {} },
+        { ...e, seq: 6, kind: "plan_review_settled", data: { ...plan, status: "expired" } }], engineDeps());
+      throw Error("CCGUI_FOLLOWUP_CHANGED");
+    });
+    await get().send("unsent", []);
+    const rows = get().bySession[key].messages;
+    expect(rows.find(m => m.question)?.question?.status).toBe("dismissed");
+    expect(rows.find(m => m.planReview)?.planReview?.status).toBe("expired");
+  });
+
+  it("replays a legacy backend's early answer after its ACK confirms ownership", async () => {
+    const finished = vi.fn();
+    const dispose = registerTurnHooks("test.legacy-owner", { afterTurn: finished });
+    const e = { ...tab, runId: "legacy-owner" };
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+        handleEngineEvents([
+          ...Array.from({ length: 300 }, (_, seq) => ({ ...e, seq, kind: "delta" as const, data: "字" })),
+          { ...e, seq: 300, kind: "done", data: {} },
+        ], engineDeps());
+        expect(finished).not.toHaveBeenCalled();
+        return { runId: e.runId, sessionId: e.sessionId };
+      });
+      await get().send("local", []);
+      await vi.waitFor(() => expect(finished).toHaveBeenCalledTimes(1));
+      expect(finished.mock.calls[0][0]).toMatchObject({ status: "completed", runId: e.runId });
+      expect(get().bySession[key].messages.map(m => m.text)).toEqual(["local", "字".repeat(300)]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it.each(["beforeSwitch", "beforeTurn"])("withdraws a send replaced during %s without losing its draft", async hook => {
+    await get().init();
+    useChatStore.setState({ active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
+    const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const pause = () => { entered.resolve(); return gate.promise; };
+    if (hook === "beforeSwitch") {
+      useChatStore.setState({ pendingRuntimeSwitch: {
+        sourceEngine: "codex", sourceSessionId: "source", targetEngine: tab.engine,
+        targetSessionId: tab.sessionId, workspacePath: tab.workspacePath,
+      } });
+    }
+    const dispose = hook === "beforeSwitch"
+      ? registerRuntimeSwitchHooks("test.prepare-queue", { beforeSwitch: pause })
+      : registerTurnHooks("test.prepare-queue", { beforeTurn: pause });
+    try {
+      const first = get().send("unsent", ["lost.png"]);
+      await entered.promise;
+      get().queueMessage("queued", [], undefined, tab);
+      const e = { ...tab, runId: "parked-owner" };
+      emit([{ ...e, seq: 2, kind: "turn_resumed", data: null },
+        { ...e, seq: 3, kind: "delta", data: "background" },
+        { ...e, seq: 4, kind: "done", data: {} }]);
+      gate.resolve();
+      await first;
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      expect(get().bySession[key].messages.map(m => m.text)).toEqual(["background", "queued"]);
+      expect(get().drafts[key]).toBe("unsent");
+      expect(get().composerAttachments[key].images).toEqual(["lost.png"]);
+    } finally {
+      gate.resolve();
+      dispose();
+    }
+  });
+
+  it("keeps an automatically resumed run alive after an image error", async () => {
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      const e = { ...tab, runId: "parked-owner" };
+      handleEngineEvents([{ ...e, seq: 2, kind: "turn_resumed", data: null },
+        { ...e, seq: 3, kind: "delta", data: "background" }], engineDeps());
+      throw Error("image not found");
+    });
+    await get().send("rejected", ["missing.png"]);
+    expect(get().bySession[key].streaming).toBe(true);
+    expect(get().streamingByKey[key]).toBe(true);
+    expect(get().drafts[key]).toBe("rejected");
+    handleEngineEvents([{ ...tab, runId: "parked-owner", seq: 3, kind: "done", data: {} }], engineDeps());
+  });
+
+  it("settles an oversized early answer and marks the local history for recovery", async () => {
+    const e = { ...tab, runId: "large-legacy" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([
+        { ...e, seq: 0, kind: "delta", data: "大".repeat(1024 * 1024) },
+        { ...e, seq: 1, kind: "done", data: {} },
+      ], engineDeps());
+      return { runId: e.runId, sessionId: e.sessionId };
+    });
+    await get().send("local", []);
+    expect(get().bySession[key].streaming).toBe(false);
+    expect(get().bySession[key].historyEvicted).toBe(true);
+  });
+
+  it("reloads history after done when oversized early events arrived before ACK", async () => {
+    const e = { ...tab, runId: "large-still-streaming" };
+    const meta = {
+      engine: tab.engine,
+      sessionId: tab.sessionId,
+      workspacePath: "/w",
+      title: "t",
+      updatedAt: new Date().toISOString(),
+      messageCount: 1,
+    };
+    const reloadSession = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ sessions: [meta] as never, reloadSession });
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([
+        { ...e, seq: 0, kind: "delta", data: "大".repeat(1024 * 1024) },
+      ], engineDeps());
+      return { runId: e.runId, sessionId: e.sessionId };
+    });
+    await get().send("local", []);
+    await Promise.resolve();
+    expect(get().bySession[key].streaming).toBe(true);
+    expect(get().bySession[key].historyEvicted).toBe(true);
+    expect(reloadSession).not.toHaveBeenCalled();
+
+    handleEngineEvents([{ ...e, seq: 1, kind: "done", data: {} }], engineDeps());
+    await Promise.resolve();
+    expect(get().bySession[key].streaming).toBe(false);
+    expect(reloadSession).toHaveBeenCalledTimes(1);
+    expect(reloadSession).toHaveBeenCalledWith(meta);
+  });
+
+  it("preserves alternating early thinking and text beyond the old event cap", async () => {
+    const e = { ...tab, runId: "mixed-legacy" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([
+        ...Array.from({ length: 300 }, (_, seq) => ({ ...e, seq,
+          kind: seq % 2 ? "thinking" as const : "delta" as const, data: String(seq) + "|" })),
+        { ...e, seq: 300, kind: "done", data: {} },
+      ], engineDeps());
+      return { runId: e.runId, sessionId: e.sessionId };
+    });
+    await get().send("local", []);
+    const rows = get().bySession[key].messages.slice(1);
+    for (const [offset, role] of ["assistant", "thinking"].entries()) {
+      expect(rows.filter(m => m.role === role).map(m => m.text).join("")).toBe(
+        Array.from({ length: 150 }, (_, i) => (2 * i + offset) + "|").join(""),
+      );
+    }
+    expect(get().bySession[key].streaming).toBe(false);
+  });
+
+  it("does not give a foreign turn the local afterTurn hook", async () => {
+    const finished = vi.fn();
+    const dispose = registerTurnHooks("test.foreign", { afterTurn: finished });
+    const e = { ...tab, runId: "foreign-owner" };
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+        handleEngineEvents([{ ...e, seq: 1, kind: "launch", data: {} },
+          { ...e, seq: 2, kind: "delta", data: "remote" }], engineDeps());
+        throw Error("CCGUI_FOLLOWUP_CHANGED");
+      });
+      await get().send("local", []);
+      handleEngineEvents([{ ...e, seq: 3, kind: "done", data: {} }], engineDeps());
+      await vi.waitFor(() => expect(finished).toHaveBeenCalledTimes(1));
+      expect(finished.mock.calls[0][0].status).toBe("failed");
+      expect(get().bySession[key].messages.map(m => m.text)).toContain("remote");
+    } finally {
+      dispose();
+    }
   });
 });

@@ -943,7 +943,7 @@ fn set_claude_disabled_in(
 /// `ensure_allowed` 规范化后是 `\\?\S:\a\b`。比较前统一去掉 `\\?\` 前缀、分隔符
 /// 换成 `/`、去尾部分隔符，Windows 上再忽略大小写；仍对不上时用 canonicalize
 /// 兜底（符号链接）。
-pub(super) fn workspace_key(projects: &Map<String, Value>, workspace: &str) -> Option<String> {
+pub(crate) fn workspace_key(projects: &Map<String, Value>, workspace: &str) -> Option<String> {
     if projects.contains_key(workspace) {
         return Some(workspace.to_string());
     }

@@ -20,9 +20,11 @@ export function turnStartIndex(messages: readonly Message[], observedTurn?: numb
  *  it into the grey curtain line instead of a bubble. */
 export const COMPACT_COMMAND_TEXT = "/compact";
 
-/** Role tag on Claude Code's compaction summary row (the transcript line the
- *  CLI stamps with `isCompactSummary`). Mirrors `COMPACT_SUMMARY_ROLE` in
- *  `src-tauri/src/history/extract.rs`; the two strings must stay identical. */
+/** Role tag on a reloaded transcript's compaction summary row. Claude Code
+ *  stamps its own `isCompactSummary`; Codex folds the summary turn onto its
+ *  `compacted` record (`codex_import::Compaction`). Mirrors
+ *  `COMPACT_SUMMARY_ROLE` in `src-tauri/src/history/extract.rs`; the two strings
+ *  must stay identical. */
 export const COMPACT_SUMMARY_ROLE = "__compact_summary__";
 
 /** Nudge the footer sends after a threshold compaction. Identity for the
