@@ -1496,7 +1496,7 @@ async fn parked_claude_stop_during_blocked_write_never_resends() {
         APPROVAL_INIT,
         APPROVAL_BACKGROUND_TASK,
         APPROVAL_RESULT,
-        "exec sleep 30\n",
+        "dd bs=1 count=1 > started 2>/dev/null\nexec sleep 30\n",
     ]
     .concat();
     let (app, events, old, ws) = start_approval_run("parked-stop", &body, "auto").await;
@@ -1504,11 +1504,10 @@ async fn parked_claude_stop_during_blocked_write_never_resends() {
     let prompt = "x".repeat(512 * 1024);
     let send = interject(&app, &ws, "blocked", &prompt, None, None);
     let stop = async {
-        eventually(|| {
-            (!app.state::<AppState>().processes.is_awaiting_followup(&old)).then_some(())
-        })
-        .await
-        .unwrap();
+        eventually(|| (std::fs::metadata(ws.join("started")).ok()?.len() == 1).then_some(()))
+            .await
+            .expect("the CLI must have started reading the interjection");
+        assert!(app.state::<AppState>().processes.is_awaiting_followup(&old));
         assert!(engine::interrupt_run(app.state(), "bg-1".into())
             .await
             .unwrap());
@@ -1815,6 +1814,87 @@ async fn parked_claude_drains_auto_reply_during_partial_write() {
             (Value::from("new"), Value::from("NEW-ANSWER"))
         ]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_declines_questions_that_have_no_visible_owner() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (tag, close) in [("parked-ask", false), ("parked-ask-closed", true)] {
+        let body = [
+            APPROVAL_INIT,
+            APPROVAL_BACKGROUND_TASK,
+            APPROVAL_RESULT,
+            if close { "exec 0<&-\n" } else { "" },
+            r#"echo '{"type":"control_request","parent_tool_use_id":"p","request_id":"ask","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"which?"}]}}}'
+"#,
+            if close { "exec sleep 30\n" } else { APPROVAL_RECORD_REPLY },
+        ].concat();
+        let (app, events, old, ws) = start_approval_run(tag, &body, "auto").await;
+        if close {
+            let idx = eventually(|| position(&events, "error"))
+                .await
+                .expect("failed decline");
+            assert_eq!(
+                events.lock().unwrap()[idx]["data"],
+                "CCGUI_FOLLOWUP_REPLY_FAILED"
+            );
+            assert!(!app.state::<AppState>().processes.is_awaiting_followup(&old));
+        } else {
+            let reply = eventually(|| recorded_reply(&ws)).await;
+            let _ = engine::interrupt_run(app.state(), old).await;
+            let reply = reply.expect("a parked question must not block the CLI");
+            assert_eq!(reply["response"]["request_id"], "ask");
+            assert_eq!(reply["response"]["response"]["behavior"], "deny");
+        }
+        assert!(position(&events, "question").is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn committed_interjection_is_not_reported_as_unsent_on_old_turn_failure() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (tag, end) in [
+        (
+            "queued-error",
+            r#"echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"old failed","session_id":"bg-1"}'"#,
+        ),
+        ("queued-eof", "exit 0"),
+    ] {
+        let body = [
+            APPROVAL_INIT, APPROVAL_BACKGROUND_TASK, APPROVAL_RESULT,
+            r#"dd bs=1 count=1 > user.json 2>/dev/null
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"prior"}}}'
+echo '{"type":"control_request","request_id":"bg","request":{"subtype":"elicitation"}}'
+read -r rest || exit 1
+printf '%s' "$rest" >> user.json
+read -r control || exit 1
+echo "$control" > reply.json
+"#,
+            end,
+        ].concat();
+        let (app, events, _, ws) = start_approval_run(tag, &body, "auto").await;
+        eventually(|| position(&events, "done")).await.unwrap();
+        let text = "x".repeat(512 * 1024);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            interject(&app, &ws, "new", &text, None, None),
+        )
+        .await
+        .unwrap();
+        let received: Value =
+            serde_json::from_slice(&std::fs::read(ws.join("user.json")).unwrap()).unwrap();
+        assert_eq!(
+            received["message"]["content"][0]["text"].as_str(),
+            Some(text.as_str())
+        );
+        assert_eq!(recorded_reply(&ws).unwrap()["response"]["request_id"], "bg");
+        assert_eq!(result.unwrap_err(), "CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
+    }
 }
 
 #[cfg(unix)]

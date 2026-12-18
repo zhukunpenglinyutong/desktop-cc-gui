@@ -1310,6 +1310,7 @@ async fn deliver_to_idle_followup(
         _ => None,
     };
     let (reply, result) = tokio::sync::oneshot::channel();
+    let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sender = registry
         .take_awaiting_followup(parked)
         .ok_or("CCGUI_FOLLOWUP_CHANGED")?;
@@ -1318,10 +1319,18 @@ async fn deliver_to_idle_followup(
             run_id: run_id.to_string(),
             payload,
             stdin,
+            committed: Arc::clone(&committed),
             reply,
         })
         .map_err(|_| "CCGUI_FOLLOWUP_CHANGED")?;
-    result.await.map_err(|_| "CCGUI_FOLLOWUP_CHANGED")?
+    let outcome = result
+        .await
+        .unwrap_or_else(|_| Err("CCGUI_FOLLOWUP_CHANGED".into()));
+    if !matches!(outcome, Ok(true)) && committed.load(std::sync::atomic::Ordering::Acquire) {
+        // Even an aborted reader cannot safely replay a committed frame.
+        return Err("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN".into());
+    }
+    outcome
 }
 
 /// Body of [`send_message_inner`] once the run id is reserved: the caller id
@@ -4333,6 +4342,7 @@ mod retry_lifecycle_tests {
             .await
             .unwrap());
         assert_eq!(ctx.core.run_id, "new");
+        assert!(!ctx.core.registry.is_awaiting_followup("old"));
         assert!(!ctx.core.registry.kill("old"));
         assert_eq!(ctx.core.registry.get("session").unwrap().run_id, "new");
         ctx.core.registry.close_stdin("new");

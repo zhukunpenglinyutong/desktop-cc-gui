@@ -83,6 +83,8 @@ pub(crate) struct FollowupRequest {
     pub run_id: String,
     pub payload: Option<String>,
     pub stdin: Option<tokio::sync::OwnedMutexGuard<Option<tokio::process::ChildStdin>>>,
+    /// The CLI can consume a complete line before the old turn gives up ownership.
+    pub committed: Arc<std::sync::atomic::AtomicBool>,
     pub reply: oneshot::Sender<Result<bool, String>>,
 }
 
@@ -449,9 +451,9 @@ impl ProcessRegistry {
         if !Arc::ptr_eq(&current.identity, expected) {
             return None;
         }
-        let input = current.input.take()?;
-        map.remove(&expected.session_id);
-        Some(input)
+        // Claim only the input. MCP must keep waiting until the reader actually
+        // switches owners, publishes a resumption, or exits.
+        current.input.take()
     }
 
     // 由读取器串行切换轮次。只有进程和管道属于旧轮，新轮使用自己的取消标志和回调。
@@ -484,6 +486,8 @@ impl ProcessRegistry {
             }
         }
         map.insert(session.to_string(), next.clone());
+        drop(map);
+        self.clear_awaiting_followup(old);
         Ok(next)
     }
 
@@ -893,6 +897,7 @@ mod registry_tests {
         assert!(registry.take_awaiting_followup(&waiting).is_some());
         assert!(registry.take_awaiting_followup(&waiting).is_none());
         assert!(registry.awaiting_followup("s-1").is_none());
+        assert!(registry.is_awaiting_followup("run-1"));
         assert!(registry.awaiting_followup("unknown").is_none());
 
         registry.clear_awaiting_followup("run-2");

@@ -3337,7 +3337,7 @@ describe("Claude parked send ownership", () => {
     }
   });
 
-  it.each(["CCGUI_FOLLOWUP_CHANGED", "invalid image"])("restores a rejected send after the queue takes over (%s)", async failure => {
+  it.each(["CCGUI_FOLLOWUP_CHANGED", "invalid image"])("restores the rejected send before releasing the queue (%s)", async failure => {
     await get().init();
     useChatStore.setState({ active: tab, openTabs: [tab],
       bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
@@ -3349,14 +3349,176 @@ describe("Claude parked send ownership", () => {
       emit([{ ...e, seq: 2, kind: "turn_resumed", data: null },
         { ...e, seq: 3, kind: "delta", data: "background" },
         { ...e, seq: 4, kind: "done", data: {} }]);
-      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
       throw Error(failure);
     }).mockImplementationOnce(async ({runId}) => ({runId: runId!, sessionId: tab.sessionId}));
     await get().send("unsent", ["old.png"]);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
     expect(get().bySession[key].messages.map(m => m.text)).toEqual(["background", "queued"]);
     expect(get().drafts[key]).toBe("unsent\nnew");
     expect(get().composerAttachments[key].images).toEqual(["old.png"]);
     expect(get().bySession[key].streaming).toBe(true);
+  });
+
+  it("restores a late rejection without disturbing a replacement send", async () => {
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      get().setDraft(key, "new");
+      await get().send("replacement", []);
+      throw Error("invalid image");
+    }).mockImplementationOnce(async ({ runId }) => ({ runId: runId!, sessionId: tab.sessionId }));
+    await get().send("unsent", ["old.png"]);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual(["replacement"]);
+    expect(get().drafts[key]).toBe("unsent\nnew");
+    expect(get().composerAttachments[key].images).toEqual(["old.png"]);
+    expect(get().bySession[key].streaming).toBe(true);
+  });
+
+  it.each(["success", "stop"])("holds the queue across the old done and the new launch (%s)", async outcome => {
+    await get().init();
+    useChatStore.setState({ active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
+    const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    const old = { ...tab, runId: "parked-owner" };
+    const ack = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      get().queueMessage("queued", [], undefined, tab);
+      emit([{ ...old, seq: 2, kind: "turn_resumed", data: null },
+        { ...old, seq: 3, kind: "delta", data: "background" },
+        { ...old, seq: 4, kind: "done", data: {} }]);
+      ready.resolve();
+      await ack.promise;
+      return { runId: runId!, sessionId: tab.sessionId };
+    });
+    const send = get().send("interject", []);
+    await ready.promise;
+    const next = { ...tab, runId: vi.mocked(ipc.sendMessage).mock.calls[0][0].runId! };
+    try {
+      expect(get().bySession[key].streaming).toBe(true);
+      expect(get().streamingByKey[key]).toBe(true);
+      expect(get().bySession[key].queue.map(item => item.text)).toEqual(["queued"]);
+      emit([{ ...next, seq: 1, kind: "launch", data: { model: "claude" } }]);
+      if (outcome === "stop") await get().interrupt();
+    } finally {
+      ack.resolve();
+      await send;
+    }
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+    emit([{ ...next, seq: 2, kind: "delta", data: "new answer" },
+      { ...next, seq: 3, kind: "done", data: {} }]);
+    if (outcome === "stop") {
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(get().bySession[key].queue.map(item => item.text)).toEqual(["queued"]);
+    } else {
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+      expect(get().bySession[key].messages.slice(-2).map(m => m.text)).toEqual(["new answer", "queued"]);
+    }
+  });
+
+  it("restores missing images even when the old reply has already finished", async () => {
+    const e = { ...tab, runId: "parked-owner" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([{ ...e, seq: 2, kind: "turn_resumed", data: null },
+        { ...e, seq: 3, kind: "delta", data: "background" },
+        { ...e, seq: 4, kind: "done", data: {} }], engineDeps());
+      throw Error("image not found");
+    });
+    await get().send("unsent", ["missing.png"]);
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual(["background"]);
+    expect(get().drafts[key]).toBe("unsent");
+    expect(get().composerAttachments[key].images).toEqual(["missing.png"]);
+    expect(get().bySession[key].streaming).toBe(false);
+  });
+
+  it.each([true, false])("keeps uncertain delivery visible without retrying (old error first %s)", async early => {
+    await get().init();
+    useChatStore.setState({ active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
+    const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    const e = { ...tab, runId: "parked-owner" };
+    const failOld = () => emit([{ ...e, seq: 4, kind: "error", data: "old failed" }]);
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      get().queueMessage("later", [], undefined, tab);
+      emit([{ ...e, seq: 2, kind: "turn_resumed", data: null },
+        { ...e, seq: 3, kind: "delta", data: "background" }]);
+      if (early) failOld();
+      throw Error("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
+    });
+    await get().send("possibly sent", []);
+    if (!early) failOld();
+    emit([{ ...e, seq: 5, kind: "warn", data: "late stderr" }]);
+    const session = get().bySession[key];
+    expect(session.error).toBe(i18n.t("chat.followupDeliveryUnknown"));
+    expect(session.messages.map(m => m.text)).toContain("possibly sent");
+    expect(get().drafts[key]).toBeFalsy();
+    expect(session.queue.map(item => item.text)).toEqual(["later"]);
+    expect(session.streaming).toBe(false);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("replays a foreign provisional done, resumption and answer in order", async () => {
+    const e = { ...tab, runId: "other-auto" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([{ ...e, seq: 1, kind: "launch", data: {} },
+        { ...e, seq: 2, kind: "delta", data: "first" },
+        { ...e, seq: 3, kind: "done", data: { awaitingFollowup: true } }], engineDeps());
+      handleEngineEvents([{ ...e, seq: 4, kind: "turn_resumed", data: null },
+        { ...e, seq: 5, kind: "delta", data: "last" },
+        { ...e, seq: 6, kind: "done", data: {} }], engineDeps());
+      throw Error("CCGUI_FOLLOWUP_CHANGED");
+    });
+    await get().send("unsent", []);
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual(["first", "last"]);
+    expect(get().bySession[key].streaming).toBe(false);
+  });
+
+  it("routes an unidentified prefix once a different session is known", async () => {
+    const e = { ...tab, sessionId: "other-session", runId: "other-prefix" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([{ ...e, sessionId: null, seq: 1, kind: "delta", data: "prefix" },
+        { ...e, seq: 2, kind: "done", data: {} }], engineDeps());
+      throw Error("CCGUI_FOLLOWUP_CHANGED");
+    });
+    await get().send("unsent", []);
+    expect(get().bySession["claude/other-session"].messages.map(m => m.text)).toEqual(["prefix"]);
+  });
+
+  it("does not drain between a buffered provisional done and its resumption", async () => {
+    await get().init();
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: { [key]: { ...EMPTY_SESSION } } });
+    const e = { ...tab, runId: "remote-resuming" };
+    const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      get().queueMessage("later", [], undefined, tab);
+      emit([{ ...e, seq: 1, kind: "delta", data: "first" },
+        { ...e, seq: 2, kind: "done", data: { awaitingFollowup: true } },
+        { ...e, seq: 3, kind: "turn_resumed", data: null },
+        { ...e, seq: 4, kind: "delta", data: "final" }]);
+      throw Error("CCGUI_FOLLOWUP_CHANGED");
+    });
+    await get().send("unsent", []);
+    expect(get().bySession[key].queue.map(item => item.text)).toEqual(["later"]);
+    emit([{ ...e, seq: 5, kind: "done", data: {} }]);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual(["first", "final", "later"]);
+  });
+
+  it("replays foreign question and plan settlements after the cards", async () => {
+    const e = { ...tab, runId: "other-approval" };
+    const plan = { ...e, planId: "p", revision: 1, title: "Plan", content: "Steps", status: "awaiting_review" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([{ ...e, seq: 1, kind: "launch", data: {} },
+        { ...e, seq: 2, kind: "question", data: { requestId: "r", permission: { toolName: "Read", input: {} } } },
+        { ...e, seq: 3, kind: "question_settled", data: { requestId: "r", decision: "deny" } },
+        { ...e, seq: 4, kind: "plan_review", data: plan },
+        { ...e, seq: 5, kind: "done", data: {} },
+        { ...e, seq: 6, kind: "plan_review_settled", data: { ...plan, status: "expired" } }], engineDeps());
+      throw Error("CCGUI_FOLLOWUP_CHANGED");
+    });
+    await get().send("unsent", []);
+    const rows = get().bySession[key].messages;
+    expect(rows.find(m => m.question)?.question?.status).toBe("dismissed");
+    expect(rows.find(m => m.planReview)?.planReview?.status).toBe("expired");
   });
 
   it("replays a legacy backend's early answer after its ACK confirms ownership", async () => {

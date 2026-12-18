@@ -130,7 +130,8 @@ fn claude_user_mcp_summary(
 ) -> Option<Vec<u8>> {
     let bytes = match read_signature_config(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        // First startup can create a stats-only file. Both states have an empty MCP summary.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(b"{}".to_vec()),
         Err(_) => return None,
     };
     let root: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -175,6 +176,29 @@ pub(super) fn claude_digest(
     claude_home: &std::path::Path,
     claude_user_json: &std::path::Path,
 ) -> Option<[u8; 32]> {
+    // A channel can override the desktop's config root in the child only.
+    // Use that same root for settings and for the user MCP configuration.
+    let child_env = |name: &str| {
+        command.as_std().get_envs().find_map(|(key, value)| {
+            let matches = key == name || (cfg!(windows) && key.eq_ignore_ascii_case(name));
+            matches.then_some(value)
+        })
+    };
+    let profile;
+    let profile_json;
+    let (claude_home, claude_user_json) = match child_env("CLAUDE_CONFIG_DIR") {
+        Some(Some(dir)) if !dir.is_empty() => {
+            profile = workspace.join(dir);
+            profile_json = profile.join(".claude.json");
+            (profile.as_path(), profile_json.as_path())
+        }
+        // An explicit unset or a different home invalidates the inherited paths.
+        Some(_) => return None,
+        None if child_env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).is_some() => {
+            return None
+        }
+        None => (claude_home, claude_user_json),
+    };
     let user_mcp = claude_user_mcp_summary(claude_user_json, workspace)?;
     digest_with_extra(
         command,
@@ -229,6 +253,28 @@ fn claude_digest_tracks_native_configs_and_ignores_runtime_stats() {
         let command = tokio::process::Command::new("claude");
         claude_digest(&command, &[], &workspace, &claude_home, &claude_json)
     };
+
+    let no_config = sig().unwrap();
+    std::fs::write(&claude_json, r#"{"numStartups":1}"#).unwrap();
+    assert_eq!(no_config, sig().unwrap());
+
+    let profile = root.join("channel-profile");
+    std::fs::create_dir(&profile).unwrap();
+    let channel_sig = || {
+        let mut command = tokio::process::Command::new("claude");
+        command.env("CLAUDE_CONFIG_DIR", &profile);
+        claude_digest(&command, &[], &workspace, &claude_home, &claude_json).unwrap()
+    };
+    let initial = channel_sig();
+    std::fs::write(profile.join("settings.json"), r#"{"model":"opus"}"#).unwrap();
+    let edited = channel_sig();
+    assert_ne!(initial, edited);
+    std::fs::write(
+        profile.join(".claude.json"),
+        r#"{"mcpServers":{"demo":{}}}"#,
+    )
+    .unwrap();
+    assert_ne!(edited, channel_sig());
 
     let ws_key = workspace.to_string_lossy().to_string();
     std::fs::write(

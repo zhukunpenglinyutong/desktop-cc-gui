@@ -1504,7 +1504,11 @@ async fn finish_frame(request: &mut super::registry::FollowupRequest) -> bool {
         tokio::time::timeout(READER_SETTLE_GRACE, writer.write_all(b"\n")).await,
         Ok(Ok(()))
     );
-    if !ok {
+    if ok {
+        request
+            .committed
+            .store(true, std::sync::atomic::Ordering::Release);
+    } else {
         *guard = None;
     }
     ok
@@ -1678,6 +1682,9 @@ pub(crate) async fn run_process_reader(
         Queued(FollowupRequest),
     }
     let mut frame = Frame::Idle;
+    // A decline may have to wait for a partial user frame to release stdin.
+    // Keep draining stdout and surface a failed reply to its original owner.
+    let mut declines = tokio::task::JoinSet::new();
     'read: loop {
         let handoff = !matches!(frame, Frame::Idle);
         let can_commit =
@@ -1775,6 +1782,17 @@ pub(crate) async fn run_process_reader(
             } => {
                 ctx.dispatch_event(&mut state, EngineEvent::Error("CCGUI_FOLLOWUP_TIMEOUT".into()));
                 break;
+            }
+            Some(reply) = declines.join_next(), if !declines.is_empty() => {
+                match reply {
+                    Ok((_, true)) => {}
+                    Ok((owner, false)) if owner != ctx.core.run_id => {}
+                    _ => {
+                        ctx.dispatch_event(&mut state, EngineEvent::Error("CCGUI_FOLLOWUP_REPLY_FAILED".into()));
+                        break;
+                    }
+                }
+                continue;
             }
             Some(decision) = async { decisions.as_mut()?.recv().await }, if !child_exited => {
                 let verdict = if decision.allow { Ok(()) } else { Err(ToolDenial::User) };
@@ -1920,6 +1938,24 @@ pub(crate) async fn run_process_reader(
                     &mut frame
                 {
                     *needs_reply = true;
+                }
+            }
+            // No interactive card can be answered on a parked or retiring
+            // Claude run. Deny before registering it as awaiting user input.
+            if ctx.core.engine_id == "claude" && (state.awaiting_followup || handoff) {
+                if let EngineEvent::Question { request_id, .. } = &event {
+                    let line = super::claude::tool_permission_response(
+                        request_id,
+                        "AskUserQuestion",
+                        Err(ToolDenial::Unshown),
+                    );
+                    let owner = ctx.core.run_id.clone();
+                    let write = ctx.core.registry.write_line(&owner, line.to_string());
+                    declines.spawn(async move {
+                        let sent = tokio::time::timeout(READER_SETTLE_GRACE, write).await;
+                        (owner, matches!(sent, Ok(Ok(()))))
+                    });
+                    continue;
                 }
             }
             let idle = match (&event, signature) {
@@ -3064,6 +3100,7 @@ mod plan_dispatch_tests {
             run_id: "r-timeout".into(),
             payload: Some("x".repeat(512 * 1024)),
             stdin: Some(guard),
+            committed: Default::default(),
             reply,
         };
         let returned = stage_claude_frame(request).await;

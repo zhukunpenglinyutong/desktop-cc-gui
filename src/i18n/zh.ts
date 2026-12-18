@@ -227,6 +227,8 @@ export const zh = {
     sessionRefreshing: "正在刷新会话渲染…",
     followupTimeout: "后台任务已结束，但等待 Claude 续答超时。可以重新发送消息。",
     followupChanged: "后台任务状态已变化，消息未发送。请在当前回复结束后重试。",
+    followupDeliveryUnknown: "消息已写入 Claude，但处理结果未知。请先核对会话记录，以免重复执行。",
+    followupReplyFailed: "无法回复 Claude 的后台提问，已结束该轮等待。",
     sessionEditRunning: "请先停止正在运行的会话，再编辑会话文件。",
     sessionRefreshRunning: "请先停止正在运行的会话，再刷新渲染。",
     sessionRefreshFailed: "刷新会话渲染失败：{{error}}",

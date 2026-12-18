@@ -95,6 +95,8 @@ interface RunLifecycle {
   captures: RegisteredInternalMessageCapture[];
   acceptedFrames?: string[];
   launchSettled?: boolean;
+  /** A previous Claude turn settled while this send still owned the composer. */
+  priorTurnSettled?: boolean;
   deferredAfterTurn?: AfterTurnEvent;
 }
 
@@ -149,7 +151,8 @@ function bufferEarlyEvent(event: ChatEngineEvent): void {
   if (batch.bytes + size > EARLY_BYTES_PER_RUN && event.kind !== "done" && event.kind !== "error") {
     batch.incomplete = true;
     // Leave a bounded reserve for routing and interactive cards.
-    const interactive = event.kind === "question" || event.kind === "plan_review" || event.kind === "session";
+    const interactive = event.kind === "question" || event.kind === "plan_review" || event.kind === "session" ||
+      event.kind === "turn_resumed" || event.kind === "question_settled" || event.kind === "plan_review_settled";
     if (!interactive || batch.bytes + size > 2 * EARLY_BYTES_PER_RUN) return;
   }
   batch.bytes += size;
@@ -299,9 +302,25 @@ export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps)
   if (!batch) return;
   bufferedEarlyEvents.delete(runId);
   const originalKey = runRouting.get(runId);
-  handleEngineEvents(batch.events, deps);
-  if (!batch.incomplete) return;
   const native = batch.events.find(e => e.sessionId);
+  // A foreign launch can precede its session id. Resolve that prefix before
+  // replay so an unrelated pending send cannot buffer the same prefix again.
+  if (!originalKey && native) {
+    for (let i = 0; i < batch.events.length && !batch.events[i].sessionId; i++) {
+      batch.events[i] = { ...batch.events[i], sessionId: native.sessionId };
+    }
+  }
+  // A provisional done and a resumption may both be in this one replay.
+  // Let the last event decide whether the session is ready for more input.
+  const drains = new Set<string>();
+  handleEngineEvents(batch.events, { ...deps, drainQueue: key => { drains.add(key); } });
+  for (const key of drains) {
+    const session = deps.get().bySession[key];
+    if (session && !session.streaming && !session.interrupted && !session.deliveryUncertain) {
+      deps.drainQueue(key);
+    }
+  }
+  if (!batch.incomplete) return;
   const key = runRouting.get(runId) ?? (native ? sessionKey(native.engine, native.sessionId, "") : originalKey);
   if (key && deps.get().bySession[key]) {
     patchSession(deps.set, key, { historyEvicted: true });
@@ -1400,6 +1419,20 @@ function usageSnapshot(totals: ParsedUsage): Record<string, number> {
   };
 }
 
+// A resumed turn can end between a local send and its ACK (or just after
+// the ACK). Settle the old rows, but leave the composer and queue to the
+// registered send. Remember the overlap even after the old route is gone.
+function hasLocalSuccessor(event: ChatEngineEvent, key: string): boolean {
+  if (event.engine !== "claude") return false;
+  for (const [id, lifecycle] of runLifecycles) {
+    if (id !== event.runId && runRouting.get(id) === key && !stoppingRuns.has(id)) {
+      lifecycle.priorTurnSettled = true;
+      return true;
+    }
+  }
+  return false;
+}
+
 function onError(
   event: ChatEngineEvent,
   key: string,
@@ -1424,6 +1457,7 @@ function onError(
   // Fold unflushed chunks into rows and settle them: the turn stops here,
   // and the scheduled flush must not write them in after the fact.
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
+  const continuing = prev.resumedRunId === event.runId && hasLocalSuccessor(event, key);
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
@@ -1443,14 +1477,15 @@ function onError(
         [key]: {
           ...cur,
           messages,
-          error: errorMessage,
-          streaming: false,
-          turnStartedAt: null,
+          error: cur.deliveryUncertain ? cur.error : errorMessage,
+          resumedRunId: undefined,
+          streaming: continuing,
+          turnStartedAt: continuing ? cur.turnStartedAt : null,
           turnUsage: null,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, continuing),
       retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
@@ -1476,12 +1511,13 @@ function onError(
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked.
-  if (!prev.interrupted) deps.drainQueue(key);
+  if (!prev.interrupted && !continuing && !prev.deliveryUncertain) deps.drainQueue(key);
   deps.refreshSubagentStatus?.(key);
 }
 
 function localizedEngineError(message: string): string {
   if (message === "CCGUI_FOLLOWUP_TIMEOUT") return i18n.t("chat.followupTimeout");
+  if (message === "CCGUI_FOLLOWUP_REPLY_FAILED") return i18n.t("chat.followupReplyFailed");
   if (message === "CCGUI_FOLLOWUP_CHANGED") return i18n.t("chat.followupChanged");
   const permissionFailure = "CCGUI_OPENCODE_PERMISSION_REPLY_FAILED: ";
   if (message.startsWith(permissionFailure)) {
@@ -1938,6 +1974,7 @@ function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   // banner, but the turn is still alive — streaming state, unflushed chunks,
   // and run routing all stay untouched. Cleared by onDone when the turn
   // recovers, overwritten by onError if it ends up failing.
+  if (deps.get().bySession[key]?.deliveryUncertain) return;
   patchSession(deps.set, key, { error: localizedEngineError(event.data as string) });
 }
 
@@ -2022,6 +2059,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   if (askLoops.get(key)?.runId === event.runId) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
+  const continuing = prev.resumedRunId === event.runId && hasLocalSuccessor(event, key);
   const data = event.data as { usage: unknown };
   const buffered = flushInternalFrameDelta(event.runId);
   if (buffered) {
@@ -2085,16 +2123,17 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
         [key]: {
           ...cur,
           messages,
-          error: null,
-          streaming: false,
-          turnStartedAt: null,
+          error: cur.deliveryUncertain ? cur.error : null,
+          resumedRunId: undefined,
+          streaming: continuing,
+          turnStartedAt: continuing ? cur.turnStartedAt : null,
           usage: settledUsage,
           turnUsage: null,
           interrupted: false,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, continuing),
       retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
@@ -2120,7 +2159,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     // have raised its own notice already; notifyTurnComplete skips the second.
     const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
     void notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
-    deps.drainQueue(key);
+    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP
     // `usage_update` only carries total `used`/`size` without the per-bucket
@@ -2165,6 +2204,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
         [key]: {
           ...cur,
           ...(partial && { historyEvicted: true, loading: false, historyReadId: undefined, historyReceipts: undefined }),
+          resumedRunId: event.runId,
           settledRunIds: cur?.settledRunIds?.filter((id) => id !== event.runId),
         },
       },
@@ -2266,6 +2306,16 @@ export function handleEngineEvents(
     const stopping = interruptingRunTerminals.get(event.runId);
     if (stopping && (event.kind === "done" || event.kind === "error")) {
       stopping.push(event);
+      continue;
+    }
+    // A resumption or card settlement must never overtake its buffered
+    // done/question. Replay removes the buffer before dispatching the batch.
+    const early = bufferedEarlyEvents.get(event.runId);
+    if (early) {
+      bufferEarlyEvent(event);
+      if (event.sessionId && !awaitingOwner(event) && !early.events.some(awaitingOwner)) {
+        replayBufferedEngineEvents(event.runId, deps);
+      }
       continue;
     }
     if (event.kind === "turn_resumed") {

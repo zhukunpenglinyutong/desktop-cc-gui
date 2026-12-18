@@ -220,6 +220,8 @@ export const ko: Messages = {
     sessionRefreshing: "세션 렌더링 새로고침 중…",
     followupTimeout: "백그라운드 작업이 끝났지만 Claude의 후속 응답 시간이 초과되었습니다. 메시지를 다시 보낼 수 있습니다.",
     followupChanged: "백그라운드 작업 상태가 변경되어 메시지를 보내지 못했습니다. 현재 답변이 끝나면 다시 시도하세요.",
+    followupDeliveryUnknown: "메시지를 Claude에 전달했지만 처리 결과를 확인할 수 없습니다. 중복 실행을 방지하려면 다시 보내기 전에 대화 기록을 확인하세요.",
+    followupReplyFailed: "Claude의 백그라운드 질문에 응답하지 못해 이 턴의 대기를 종료했습니다.",
     sessionEditRunning: "실행 중인 세션을 중지한 뒤 세션 파일을 편집하세요.",
     sessionRefreshRunning: "실행 중인 세션을 중지한 뒤 렌더링을 새로고침하세요.",
     sessionRefreshFailed: "세션 렌더링 새로고침 실패: {{error}}",

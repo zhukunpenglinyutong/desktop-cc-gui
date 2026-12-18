@@ -73,7 +73,11 @@ export interface SessionState {
   turnUsage: unknown;
   /** Bounded terminal-run history; late events must not revive a finished turn. */
   settledRunIds?: string[];
+  /** Only this automatic continuation may finish during a local handoff. */
+  resumedRunId?: string;
   error: string | null;
+  /** Keep the warning and queued prompts through a late terminal event. */
+  deliveryUncertain?: boolean;
   /** Live provider-retry progress for the running turn ("重试中 2/5"). The
    * CLI is backing off and will re-issue the request, so this is progress,
    * not a failure: it clears on the next content event or when the turn

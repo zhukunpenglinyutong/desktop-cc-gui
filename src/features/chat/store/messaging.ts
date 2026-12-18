@@ -345,6 +345,7 @@ export function createMessagingActions(
         streaming: true,
         observedTurn: undefined,
         error: null,
+        deliveryUncertain: false,
         interrupted: false,
         turnStartedAt: Date.now(),
         activeModel: model,
@@ -436,13 +437,15 @@ export function createMessagingActions(
     // Register the run lifecycle BEFORE the send: a fast engine's
     // session/delta/done events may outrun the send result, and unregistered
     // events would lose their runtime and afterTurn delivery.
-    const settleLaunch = registerPendingRunLifecycle(hookRunId, {
+    const lifecycle = {
       turnId: hookRunId,
       engine,
       sessionId: tab.sessionId,
       workspace,
       captures: beforeTurn.internalMessageCaptures.filter(isInternalMessageCaptureActive),
-    });
+      priorTurnSettled: false,
+    };
+    const settleLaunch = registerPendingRunLifecycle(hookRunId, lifecycle);
     // Refresh independently: a slow history read must not delay sending or Stop.
     void get().refreshSessionUsage(key);
     // Stop and early events must address the same lifecycle registered above.
@@ -709,22 +712,30 @@ export function createMessagingActions(
       const failedKey = runRouting.get(requestedRunId) ?? key;
       runRouting.delete(requestedRunId);
       const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
-      const sendError = conflict ? i18n.t("chat.followupChanged") : String(error);
+      const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
+      const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
+        : conflict ? i18n.t("chat.followupChanged") : String(error);
       const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
       const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
-      if (!ownsSend || conflict || resumed || options?.onStarted) withdrawUnsent(failedKey);
+      if (!uncertain && (!ownsSend || conflict || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+        withdrawUnsent(failedKey);
+      }
       untrackRun(requestedRunId);
       dropRunUsage(requestedRunId);
       if (ownsSend) {
         if (options?.computerUse) releaseComputerUseIfIdle(get());
         if (!resumed) {
           set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false) }));
-          patchSession(set, failedKey, { error: sendError, streaming: false, turnStartedAt: null });
+          patchSession(set, failedKey, {
+            error: sendError, deliveryUncertain: uncertain, streaming: false, turnStartedAt: null,
+          });
           // A failed launch has no terminal event to drain its queue.
           void get().refreshSessionUsage(failedKey);
-          if (!conflict && !get().bySession[failedKey]?.interrupted) drainQueue(failedKey);
-        } else if (!options?.onStarted) {
-          patchSession(set, failedKey, { error: sendError });
+          if (!uncertain && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
+            drainQueue(failedKey);
+          }
+        } else if (uncertain || !options?.onStarted) {
+          patchSession(set, failedKey, { error: sendError, deliveryUncertain: uncertain });
         }
       }
       if (options?.onStarted) throw error;
