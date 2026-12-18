@@ -565,6 +565,9 @@ export function ConversationFooter({
   /** Composer attachment chip lightbox: preview URL + display name. */
   const [zoomImage, setZoomImage] = useState<ZoomImage>(null);
   // 宽幕布: the queue follows the same track as the composer below it.
+  const editQueued = useChatStore(state => state.editQueued);
+  const finishQueuedEdit = useChatStore(state => state.finishQueuedEdit);
+  const queueKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
   const wideLayout = useChatStore((s) => s.wideLayout);
   // While the CLI waits on an AskUserQuestion the panel takes the composer's
   // place — it covers the input box instead of floating beside it.
@@ -602,7 +605,16 @@ export function ConversationFooter({
             </span>
           </div>
         )}
-        <MessageQueue queue={queue} onRemove={onRemoveQueued} onMove={onMoveQueued} onSendNow={onSendQueuedNow} onClear={onClearQueued} className={centerColumnClass(wideLayout)} />
+        <MessageQueue
+          queue={queue}
+          onEdit={(id, text) => editQueued(id, text, queueKey)}
+          onFinishEdit={(id, save) => finishQueuedEdit(id, save, queueKey)}
+          onRemove={onRemoveQueued}
+          onMove={onMoveQueued}
+          onSendNow={onSendQueuedNow}
+          onClear={onClearQueued}
+          className={centerColumnClass(wideLayout)}
+        />
         <ErrorBanner message={imageError} onDismiss={onDismissImageError} />
         <ErrorBanner message={branchError} onDismiss={onDismissBranchError} />
         <AttachmentChips

@@ -200,6 +200,8 @@ export const en: Messages = {
     resizeInput: "Drag to resize the input height",
     send: "Send",
     stop: "Stop",
+    queueEdit: "Edit queued message",
+    queueWaiting: "Save to send the edit or cancel to send the original",
     queueRemove: "Remove from queue",
     queueSendNow: "Send",
     queueMoveUp: "Move up",

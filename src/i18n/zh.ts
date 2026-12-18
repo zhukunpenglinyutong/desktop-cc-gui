@@ -196,6 +196,8 @@ export const zh = {
     resizeInput: "拖拽调整输入框高度",
     send: "发送",
     stop: "停止",
+    queueEdit: "编辑排队消息",
+    queueWaiting: "保存后发送，取消则发送原文",
     queueRemove: "移出队列",
     queueSendNow: "发送",
     queueMoveUp: "上移",

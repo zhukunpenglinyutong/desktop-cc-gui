@@ -150,6 +150,8 @@ export function createMessagingActions(
   | "respondToQuestion"
   | "resendLastUser"
   | "queueMessage"
+  | "editQueued"
+  | "finishQueuedEdit"
   | "removeQueued"
   | "moveQueued"
   | "clearQueue"
@@ -732,6 +734,10 @@ export function createMessagingActions(
     );
     if (!tab) return;
     const [head, ...rest] = session.queue;
+    if (head.editText !== undefined) {
+      patchSession(set, key, { queue: [{ ...head, waitingForEdit: true }, ...rest] });
+      return;
+    }
     set((prev) => ({
       bySession: {
         ...prev.bySession,
@@ -1077,9 +1083,32 @@ export function createMessagingActions(
       });
     },
 
+    editQueued: (id, text, key) => {
+      const target = resolveKey(key, get().active);
+      const queue = get().bySession[target]?.queue;
+      if (!queue?.some(item => item.id === id)) return;
+      patchSession(set, target, {
+        queue: queue.map(item => item.id === id ? { ...item, editText: text } : item),
+      });
+    },
+    finishQueuedEdit: (id, save, key) => {
+      const target = resolveKey(key, get().active);
+      const session = get().bySession[target];
+      const item = session?.queue.find(entry => entry.id === id);
+      if (!item || item.editText === undefined) return;
+      const { editText, waitingForEdit, ...original } = item;
+      if (save && !editText.trim() && !item.images.length) return;
+      const updated = save ? { ...original, text: editText } : original;
+      patchSession(set, target, {
+        queue: session.queue.map(entry => entry.id === id ? updated : entry),
+      });
+      if (waitingForEdit && !session.interrupted) drainQueue(target);
+    },
     removeQueued: (id, key) => {
       const targetKey = resolveKey(key, get().active);
       if (!targetKey) return;
+      const session = get().bySession[targetKey];
+      const head = session?.queue[0];
       set((s) => {
         const prev = s.bySession[targetKey];
         if (!prev) return {};
@@ -1093,6 +1122,7 @@ export function createMessagingActions(
           },
         };
       });
+      if (head?.id === id && head.waitingForEdit && !session.interrupted) drainQueue(targetKey);
     },
     /** Reorder one queued message a single step. The card paints newest
      *  first, so "up" walks the row toward the end of the send order (sent
@@ -1142,10 +1172,10 @@ export function createMessagingActions(
       const targetKey = resolveKey(key, get().active);
       if (!targetKey) return;
       const session = get().bySession[targetKey];
-      if (!session?.queue.some(entry => entry.id === id)) return;
+      if (!session?.queue.some(entry => entry.id === id && entry.editText === undefined)) return;
       if (session.streaming) await interruptByKey(targetKey);
       const item = get().bySession[targetKey]?.queue.find(entry => entry.id === id);
-      if (!item) return;
+      if (!item || item.editText !== undefined) return;
       set((s) => {
         const prev = s.bySession[targetKey] ?? EMPTY_SESSION;
         return {

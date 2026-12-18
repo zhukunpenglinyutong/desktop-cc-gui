@@ -189,6 +189,8 @@ export const ko: Messages = {
     resizeInput: "드래그하여 입력창 높이 조절",
     send: "보내기",
     stop: "중지",
+    queueEdit: "대기 중인 메시지 편집",
+    queueWaiting: "저장하면 수정본을, 취소하면 원문을 전송합니다",
     queueRemove: "대기열에서 제거",
     queueSendNow: "보내기",
     queueMoveUp: "위로 이동",
