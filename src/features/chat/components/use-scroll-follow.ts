@@ -35,6 +35,24 @@ export interface ScrollFollow {
   scrollToEdge: (edge: ScrollEdge) => void;
 }
 
+/** Whether the timeline should (re)pin to the latest message right now.
+ *
+ *  A fresh send is the one moment the viewport belongs at the tail: the user
+ *  asked for a prompt there, so a deliberate history-browsing pause is
+ *  overridden. Without a send, only an at-bottom viewport the user has not
+ *  paused follows — scrolling up to read history is never yanked back. */
+export function shouldReturnToTail({
+  justSent,
+  atBottom,
+  userPaused,
+}: {
+  justSent: boolean;
+  atBottom: boolean;
+  userPaused: boolean;
+}): boolean {
+  return justSent || (atBottom && !userPaused);
+}
+
 /** Smooth edge jumps become instant jumps for motion-sensitive users. */
 export function prefersReducedMotion(): boolean {
   return (
@@ -318,28 +336,73 @@ export function useTailPin({
   count,
   items,
   streaming,
+  turnStartedAt,
+  atBottomRef,
+  userPausedRef,
   isFollowing,
   scrollToBottom,
+  resumeFollow,
 }: {
   scrollRef: RefObject<HTMLDivElement | null>;
   count: number;
   items: Message[];
   streaming: boolean;
+  /** The session's turn start: a send stamps it, settling clears it. */
+  turnStartedAt: number | null;
+  atBottomRef: MutableRefObject<boolean>;
+  userPausedRef: MutableRefObject<boolean>;
   isFollowing: () => boolean;
   scrollToBottom: () => void;
+  resumeFollow: () => void;
 }) {
-  // Scroll to bottom when switching sessions (new page loaded) or when a new
-  // message is appended while following the tail.
+  // Scroll to bottom when switching sessions (new page loaded), when a new
+  // message is appended while following the tail, or when sending (the one
+  // moment the viewport returns to the latest message even if the user was
+  // reading history).
   const lastCountRef = useRef(0);
+  const lastTurnStartRef = useRef<number | null | undefined>(undefined);
   useLayoutEffect(() => {
-    if (!scrollRef.current || count === 0) return;
+    const startedAt = turnStartedAt ?? null;
+    // `undefined` is the first observation, not a send: a cold mount into a
+    // live turn lands on the tail through the switch branch below.
+    const justSent =
+      lastTurnStartRef.current !== undefined
+      && startedAt !== null
+      && startedAt !== lastTurnStartRef.current;
+    lastTurnStartRef.current = startedAt;
+    if (!scrollRef.current || count === 0) {
+      lastCountRef.current = count;
+      return;
+    }
     const grew = count > lastCountRef.current;
     const switched = lastCountRef.current === 0;
-    if (switched || (grew && isFollowing())) {
-      scrollToBottom();
-    }
     lastCountRef.current = count;
-  }, [count, isFollowing, scrollToBottom, scrollRef]);
+    if (switched) {
+      scrollToBottom();
+      return;
+    }
+    if (!grew && !justSent) return;
+    if (
+      !shouldReturnToTail({
+        justSent,
+        atBottom: atBottomRef.current,
+        userPaused: userPausedRef.current,
+      })
+    ) {
+      return;
+    }
+    // A send also clears the browsing pause, so the reply keeps following.
+    if (justSent) resumeFollow();
+    else scrollToBottom();
+  }, [
+    count,
+    turnStartedAt,
+    atBottomRef,
+    userPausedRef,
+    scrollToBottom,
+    resumeFollow,
+    scrollRef,
+  ]);
   // Keep the tail pinned while stream rows grow, if the user is at bottom.
   // `items` changes identity on every flush, so this tracks both thinking
   // and text growth.

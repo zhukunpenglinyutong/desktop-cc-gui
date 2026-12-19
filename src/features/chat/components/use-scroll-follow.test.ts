@@ -2,7 +2,11 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useScrollFollow, type ScrollFollow } from "./use-scroll-follow";
+import {
+  shouldReturnToTail,
+  useScrollFollow,
+  type ScrollFollow,
+} from "./use-scroll-follow";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -263,5 +267,37 @@ describe("useScrollFollow touch intent", () => {
     });
     expect(geometry.scrollTop).toBe(1000);
     expect(follow.isFollowing()).toBe(true);
+  });
+});
+
+describe("tail return decision", () => {
+  it("a send returns to the tail even while the user reads history", () => {
+    expect(
+      shouldReturnToTail({ justSent: true, atBottom: false, userPaused: true }),
+    ).toBe(true);
+  });
+
+  it("a send at the tail keeps following", () => {
+    expect(
+      shouldReturnToTail({ justSent: true, atBottom: true, userPaused: false }),
+    ).toBe(true);
+  });
+
+  it("browsing history does not get yanked back to the tail", () => {
+    expect(
+      shouldReturnToTail({ justSent: false, atBottom: false, userPaused: true }),
+    ).toBe(false);
+  });
+
+  it("a deliberate pause at the tail stays paused", () => {
+    expect(
+      shouldReturnToTail({ justSent: false, atBottom: true, userPaused: true }),
+    ).toBe(false);
+  });
+
+  it("an at-bottom viewport without a send keeps following", () => {
+    expect(
+      shouldReturnToTail({ justSent: false, atBottom: true, userPaused: false }),
+    ).toBe(true);
   });
 });
