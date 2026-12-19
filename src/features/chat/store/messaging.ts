@@ -171,6 +171,9 @@ export function createMessagingActions(
   invalidateQueuePreparation: (key: string) => void;
 } {
   const { set, get, loadHistoryPage, subscribe } = deps;
+  // Bumped when a tab closes. Besides invalidating in-flight queue head
+  // preparation, this is the open-tab generation for deferred send-now
+  // requests; a focus switch does not bump it.
   const queuePreparationVersions = new Map<string, number>();
   function invalidateQueuePreparation(key: string) {
     queuePreparationVersions.set(key, (queuePreparationVersions.get(key) ?? 0) + 1);
@@ -822,7 +825,24 @@ export function createMessagingActions(
   }
 
   const drainingQueue = new Set<string>();
-  const drainRequested = new Set<string>();
+  type DeferredSendNow = {
+    messageId: string;
+    openTabGeneration: number;
+  };
+  const drainRequested = new Map<string, DeferredSendNow>();
+
+  /** A deferred send-now belongs to one queued message and one open-tab
+   *  generation. closeTab bumps queuePreparationVersions, while a focus switch
+   *  leaves both the tab and its generation intact. */
+  function deferredSendNowIsCurrent(key: string, request: DeferredSendNow) {
+    const state = get();
+    const tabOpen = state.openTabs.some((candidate) =>
+      sessionKey(candidate.engine, candidate.sessionId, candidate.workspacePath) === key,
+    );
+    return tabOpen
+      && (queuePreparationVersions.get(key) ?? 0) === request.openTabGeneration
+      && state.bySession[key]?.queue[0]?.id === request.messageId;
+  }
 
   /** After a turn ends, send the oldest queued message for that session. */
   function drainQueue(key: string) {
@@ -860,9 +880,15 @@ export function createMessagingActions(
         });
       },
     }).finally(() => {
-      if (!accepted) {
-        drainingQueue.delete(key);
-        if (drainRequested.delete(key)) drainQueue(key);
+      if (accepted) {
+        drainRequested.delete(key);
+        return;
+      }
+      drainingQueue.delete(key);
+      const request = drainRequested.get(key);
+      drainRequested.delete(key);
+      if (request && deferredSendNowIsCurrent(key, request)) {
+        drainQueue(key);
       }
     });
   }
@@ -1277,9 +1303,15 @@ const acceptedSession = await sessionStop;
       if (!item || !session) return;
       // A drain may be preparing an older head (for example resolving its
       // assistant preset) while streaming is already false. Preserve this
-      // explicit send-now request until that stale preparation releases its
-      // per-session drain lock.
-      if (drainingQueue.has(targetKey)) drainRequested.add(targetKey);
+      // explicit send-now request, bound to the selected message and the
+      // current open-tab generation, until that stale preparation releases its
+      // per-session drain lock. Closing/reopening the tab or removing the
+      // selected message invalidates it; a focus switch does not.
+      const request: DeferredSendNow = {
+        messageId: id,
+        openTabGeneration: queuePreparationVersions.get(targetKey) ?? 0,
+      };
+      if (drainingQueue.has(targetKey)) drainRequested.set(targetKey, request);
       const running = session.streaming;
       set((s) => {
         const prev = s.bySession[targetKey] ?? EMPTY_SESSION;
@@ -1295,7 +1327,7 @@ const acceptedSession = await sessionStop;
         };
       });
       if (running) await interruptByKey(targetKey);
-      drainQueue(targetKey);
+      if (deferredSendNowIsCurrent(targetKey, request)) drainQueue(targetKey);
     },
 
     interrupt: async (target, runId) => {
