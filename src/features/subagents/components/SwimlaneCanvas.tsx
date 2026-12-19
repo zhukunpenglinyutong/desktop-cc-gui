@@ -353,7 +353,8 @@ export const SwimlaneCanvas = memo(function SwimlaneCanvas({
             {t("subagents.logsAction")}
           </button>
           {stop && selected?.key !== pinnedPersistent.key && (
-            <SwimlaneStopButton stop={stop} nodeKey={pinnedPersistent.key} nativeTaskId={pinnedPersistent.nativeTaskId} />
+            <SwimlaneStopButton stop={stop} nodeKey={pinnedPersistent.key} nativeTaskId={pinnedPersistent.nativeTaskId}
+              nativeTaskRunId={pinnedPersistent.nativeTaskRunId} nativeTaskRunAmbiguous={pinnedPersistent.nativeTaskRunAmbiguous} />
           )}
         </div>
       )}

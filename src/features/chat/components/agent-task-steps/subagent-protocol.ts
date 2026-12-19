@@ -410,6 +410,28 @@ type ClaudeTaskReport = {
   endedAtMs?: number;
 };
 
+/** A successful TaskStop names a task id, optionally with a run id. Run-id'd
+ *  reports are keyed by `id\0runId`; resolve the receipt to the single report
+ *  it can confirm: an explicit run id, the only report for the task, or the
+ *  only active one when an id was reused. Ambiguous reuse leaves every run
+ *  untouched rather than stopping the wrong one. */
+function stoppableClaudeReport(
+  byId: Map<string, ClaudeTaskReport>,
+  id: string,
+  runId?: string,
+): { key: string; report: ClaudeTaskReport } | undefined {
+  if (runId) {
+    const key = `${id}\u0000${runId}`;
+    const report = byId.get(key);
+    return report ? { key, report } : undefined;
+  }
+  const matches = [...byId.entries()].filter(([, report]) => report.id === id);
+  if (matches.length === 1) return { key: matches[0][0], report: matches[0][1] };
+  const active = matches.filter(([, report]) => report.state === "active");
+  if (active.length === 1) return { key: active[0][0], report: active[0][1] };
+  return undefined;
+}
+
 const claudeReports = new WeakMap<Message[], {
   byId: Map<string, ClaudeTaskReport>;
   byToolCall: Map<string, ClaudeTaskReport>;
@@ -423,9 +445,12 @@ export function claudeTaskReports(messages: Message[]) {
     if (row.role === "tool" && /^(?:taskstop|task_stop|kill_shell|stop_background)$/.test(row.text.split("·")[0].trim().toLowerCase().replace(/-/g, "_"))) {
       const args = recordOf(row.args);
       const id = argText(args.task_id) ?? argText(args.taskId) ?? argText(args.shell_id) ?? argText(args.id);
-      const previous = id ? byId.get(id) : undefined;
-      if (previous && row.result != null && !resultIndicatesFailure(row.result)) {
-        byId.set(id!, { ...previous, state: "stopped", index, endedAtMs: parseTimestampMs(row.ts) });
+      const runId = argText(args.run_id) ?? argText(args.runId);
+      if (id && row.result != null && !resultIndicatesFailure(row.result)) {
+        const target = stoppableClaudeReport(byId, id, runId);
+        if (target) {
+          byId.set(target.key, { ...target.report, state: "stopped", index, endedAtMs: parseTimestampMs(row.ts) });
+        }
       }
       continue;
     }

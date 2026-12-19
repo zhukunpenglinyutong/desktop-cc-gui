@@ -141,17 +141,22 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean, e
     const isCurrentTurn = i >= turnStart;
 
     let state: BackgroundTaskState = "active";
-    const partialResult = message.result != null && typeof message.result === "object" &&
-      (message.result as Record<string, unknown>).partialResult === true;
+    const resultRecord = message.result != null && typeof message.result === "object"
+      ? message.result as Record<string, unknown> : undefined;
+    const partialResult = resultRecord?.partialResult === true;
+    const reported = resultRecord ? agentState(resultRecord.status) : undefined;
+    const hasExitCode = !!resultRecord &&
+      ["exitCode", "exit_code"].some((key) => typeof resultRecord[key] === "number");
     if (resultIndicatesFailure(message.result, command)) {
       state = "failed";
+    } else if (reported === "paused" || reported === "stopped") {
+      state = reported;
+    } else if (hasExitCode) {
+      state = "complete";
     } else if (engine === "codex" && partialResult &&
-      [undefined, "active"].includes(agentState((message.result as Record<string, unknown>).status)) &&
-      !["exitCode", "exit_code"].some((key) => typeof (message.result as Record<string, unknown>)[key] === "number")) {
-      state = "stopped";
+      (reported === undefined || reported === "active")) {
+      state = streaming ? "active" : "stopped";
     } else if (message.result != null) {
-      const result = typeof message.result === "object" ? message.result as Record<string, unknown> : {};
-      const reported = agentState(result.status);
       state = reported ?? (resultIndicatesBackgroundRunning(message.result) ? streaming ? "active" : "pending" : "complete");
     } else if (!isCurrentTurn || !streaming) {
       state = "pending";
