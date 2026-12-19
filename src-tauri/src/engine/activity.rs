@@ -232,11 +232,12 @@ impl RunActivity {
                     let same_owner = active.as_ref() == Some(&task_run_id);
                     let different_run = task_run_id.is_some()
                         && active.as_ref().is_some_and(|current| current != &task_run_id);
+                    let superseded = different_run && !is_start;
                     let terminal = task_run_id.as_ref().is_some_and(|run| {
                         !same_owner && self.terminal_claude_tasks.contains(&(id.clone(), run.clone()))
                     });
                     if !terminal
-                        && !different_run
+                        && !superseded
                         && (is_start || !active.as_ref().is_some_and(Option::is_some))
                         && (self.claude_tasks.len() < 256 || same_owner)
                     {
@@ -746,5 +747,63 @@ mod tests {
         assert!(wire.get("touchedMs").is_none(), "internal field stays private");
         end(id);
         assert!(snapshot(&[id.to_string()]).is_empty());
+    }
+
+    #[test]
+    fn claude_task_new_run_start_takes_ownership_and_terminal_run_is_not_revived() {
+        let task = |status: &str, event: Option<&str>, run: &str| {
+            let mut details = serde_json::Map::new();
+            if let Some(event) = event {
+                details.insert("event".into(), Value::String(event.into()));
+            }
+            details.insert("run_id".into(), Value::String(run.into()));
+            EngineEvent::ClaudeTask {
+                id: "task1".into(),
+                status: status.into(),
+                details,
+            }
+        };
+
+        let mut a = RunActivity::new("r", "claude", 0);
+        a.apply(&task("running", Some("started"), "runA"), 1);
+        a.apply(&task("running", Some("started"), "runB"), 2);
+        assert_eq!(
+            a.claude_tasks.get("task1"),
+            Some(&Some("runB".to_string())),
+            "task_started with a new run must take ownership"
+        );
+        a.apply(&task("running", Some("progress"), "runA"), 3);
+        assert_eq!(
+            a.claude_tasks.get("task1"),
+            Some(&Some("runB".to_string())),
+            "stale runA progress must not overwrite runB ownership"
+        );
+        a.apply(&task("failed", None, "runA"), 4);
+        assert_eq!(
+            a.claude_tasks.get("task1"),
+            Some(&Some("runB".to_string())),
+            "stale runA terminal must not clear runB ownership"
+        );
+        assert!(a.terminal_claude_tasks.contains(&("task1".to_string(), "runA".to_string())));
+        a.apply(&task("running", Some("started"), "runA"), 5);
+        assert_eq!(
+            a.claude_tasks.get("task1"),
+            Some(&Some("runB".to_string())),
+            "terminal runA must not be revived or displace runB"
+        );
+        a.apply(&task("running", Some("progress"), "runA"), 6);
+        assert_eq!(
+            a.claude_tasks.get("task1"),
+            Some(&Some("runB".to_string())),
+            "terminal runA must not be revived by stale progress"
+        );
+
+        a.apply(&task("failed", None, "runB"), 7);
+        assert!(!a.claude_tasks.contains_key("task1"));
+        assert!(a.terminal_claude_tasks.contains(&("task1".to_string(), "runB".to_string())));
+        a.apply(&task("running", Some("started"), "runB"), 8);
+        assert!(!a.claude_tasks.contains_key("task1"), "terminal runB must not be revived by a late start");
+        a.apply(&task("running", Some("progress"), "runB"), 9);
+        assert!(!a.claude_tasks.contains_key("task1"), "terminal runB must not be revived by late progress");
     }
 }

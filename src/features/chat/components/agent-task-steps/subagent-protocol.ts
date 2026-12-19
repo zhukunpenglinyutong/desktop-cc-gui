@@ -464,6 +464,11 @@ export function claudeTaskReports(messages: Message[]) {
     const reportKey = runId ? `${id}\u0000${runId}` : id;
     const previous = byId.get(reportKey);
     const state = task.status === "failed" ? "failed" : agentState(task.status) ?? previous?.state ?? "active";
+    // A late task_progress from a run that already ended (the task id may have
+    // been reused by a newer run) must not resurrect the archived report: only
+    // an explicit task_started may reopen a terminal run.
+    const previousTerminal = previous?.state === "failed" || previous?.state === "complete" || previous?.state === "stopped";
+    if (previousTerminal && state === "active" && task.event !== "started") continue;
     const lastTool = argText(task.last_tool_name);
     const summary = argText(task.summary);
     let activity = previous?.activity;

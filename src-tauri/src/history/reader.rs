@@ -4160,16 +4160,23 @@ mod tests {
         bash.text = "bash · sleep 30".into();
         bash.tool_call_id = Some("background-bash-1".into());
         bash.args = Some(json!({"command": "sleep 30"}));
-        bash.result = Some(json!({"isError": true, "aggregatedOutput": "Exit code 1"}));
+        bash.result = Some(json!({"aggregatedOutput": "Command running in background"}));
         let mut messages = vec![bash];
-        messages.extend((1..=110).map(|seq| {
+        let mut started = plain(1, "__agent_status__");
+        started.result = Some(json!({"claudeTask": {
+            "id": "bg-1", "run_id": "run1", "tool_use_id": "background-bash-1", "status": "running"
+        }}));
+        messages.push(started);
+        messages.extend((2..=111).map(|seq| {
             let mut read = plain(seq, "tool");
             read.text = format!("Read · file-{seq}.txt");
             read.tool_call_id = Some(format!("read-{seq}"));
             read
         }));
-        let mut failure = plain(111, "__agent_status__");
-        failure.result = Some(json!({"claudeTask": {"id": "bg-1", "tool_use_id": "background-bash-1", "status": "failed", "summary": "Exit code 1"}}));
+        let mut failure = plain(112, "__agent_status__");
+        failure.result = Some(json!({"claudeTask": {
+            "id": "bg-1", "run_id": "run1", "status": "failed", "summary": "Exit code 1"
+        }}));
         messages.push(failure);
 
         let fold = subagent_fold(&messages);
@@ -4181,11 +4188,27 @@ mod tests {
 
         let summarized_call = page.subagent_history.iter().find(|m| m.tool_call_id.as_deref() == Some("background-bash-1") && m.args.is_some()).expect("old Bash call identity survives pagination");
         assert_eq!(summarized_call.args.as_ref().unwrap()["command"], "sleep 30");
-        assert_eq!(summarized_call.result.as_ref().unwrap()["isError"], true);
-        assert_eq!(summarized_call.result.as_ref().unwrap()["aggregatedOutput"], "Exit code 1");
-        let failed_status = page.messages.iter().find(|m| m.result.as_ref().and_then(|r| r.get("claudeTask")).and_then(|task| task.get("status")).and_then(serde_json::Value::as_str) == Some("failed")).expect("background failure notification survives pagination");
-        assert_eq!(failed_status.result.as_ref().unwrap()["claudeTask"]["tool_use_id"], summarized_call.tool_call_id.as_deref().unwrap());
-        assert!(full.messages.iter().any(|m| m.tool_call_id.as_deref() == Some("background-bash-1") && m.result.is_some()));
+        assert_ne!(summarized_call.result.as_ref().and_then(|r| r.get("isError")).and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(summarized_call.result.as_ref().unwrap()["aggregatedOutput"], "Command running in background");
+        let startup = page.subagent_history.iter().find(|m| m.role == "__agent_status__" && m.result.as_ref().and_then(|r| r.get("claudeTask")).and_then(|task| task.get("status")).and_then(serde_json::Value::as_str) == Some("running")).expect("startup task identity survives pagination");
+        assert_eq!(startup.result.as_ref().unwrap()["claudeTask"]["tool_use_id"], "background-bash-1");
+        assert_eq!(startup.result.as_ref().unwrap()["claudeTask"]["run_id"], "run1");
+
+        let failed_tasks = |messages: &[Message]| -> Vec<serde_json::Value> {
+            messages.iter().filter_map(|message| {
+                let task = message.result.as_ref()?.get("claudeTask")?;
+                (task.get("status").and_then(serde_json::Value::as_str) == Some("failed")).then(|| task.clone())
+            }).collect()
+        };
+        let page_failed = failed_tasks(&page.messages);
+        let full_failed = failed_tasks(&full.messages);
+        assert_eq!(page_failed.len(), 1, "background failure notification survives pagination");
+        assert_eq!(page_failed, full_failed, "paged failed-task state/count matches the full page");
+        assert_eq!(page_failed[0]["id"], "bg-1");
+        assert_eq!(page_failed[0]["run_id"], "run1");
+        assert_eq!(page_failed[0]["status"], "failed");
+        assert!(page_failed[0].get("tool_use_id").is_none(), "failure notification omits tool_use_id");
+        assert!(full.messages.iter().any(|m| m.tool_call_id.as_deref() == Some("background-bash-1") && m.args.is_some()));
     }
 
     /// Cutting the cached full fold at a page start must reproduce a fresh

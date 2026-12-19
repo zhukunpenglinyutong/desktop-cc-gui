@@ -4106,6 +4106,90 @@ mod retry_lifecycle_tests {
         activity::end(&core.run_id);
     }
 
+    #[tokio::test]
+    async fn control_claude_task_uses_the_run_that_owns_the_task_after_a_run_id_less_terminal() {
+        use tokio::io::AsyncBufReadExt;
+
+        let engine = claude::ClaudeEngine::new();
+        let activity_run = "claude-task-registry-run";
+        let feed = |frame: Value| {
+            let mut events = Vec::new();
+            engine.parse_line(&frame.to_string(), &mut events);
+            for event in &events {
+                activity::observe(activity_run, "claude", event);
+            }
+        };
+        feed(serde_json::json!({"type":"system","subtype":"task_started","task_id":"task1","run_id":"runA","is_backgrounded":true}));
+        feed(serde_json::json!({"type":"system","subtype":"task_notification","task_id":"task1","status":"failed"}));
+        feed(serde_json::json!({"type":"system","subtype":"task_started","task_id":"task1","run_id":"runB","is_backgrounded":true}));
+        feed(serde_json::json!({"type":"system","subtype":"task_progress","task_id":"task1","run_id":"runA"}));
+
+        let mut command = if cfg!(windows) {
+            let mut command = tokio::process::Command::new("cmd");
+            command.args(["/C", "more"]);
+            command
+        } else {
+            tokio::process::Command::new("cat")
+        };
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let registry = Arc::new(ProcessRegistry::default());
+        let entry = ChildEntry {
+            child: None,
+            pid,
+            run_id: activity_run.into(),
+            killed: Arc::default(),
+            reader_abort: Arc::default(),
+            stdin: Some(Arc::new(TokioMutex::new(child.stdin.take()))),
+            questions: Arc::default(),
+            plans: Arc::default(),
+        };
+        registry.insert("claude-task-session".into(), entry.clone());
+        registry.insert(activity_run.into(), entry);
+
+        let rejected = control_claude_task_in_registry(
+            &registry,
+            "claude-task-session",
+            "task1",
+            Some("runA"),
+            true,
+        )
+        .await;
+        assert_eq!(rejected.unwrap_err(), "The CLI task has ended");
+
+        let reader_registry = Arc::clone(&registry);
+        let reader = tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            let line = lines.next_line().await.unwrap().expect("control request line");
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["request"]["subtype"], "stop_task");
+            assert_eq!(request["request"]["task_id"], "task1");
+            let request_id = request["request_id"].as_str().unwrap();
+            assert!(reader_registry.resolve_pending_rpc_reply(
+                activity_run,
+                request_id,
+                Ok(serde_json::json!({"stopped": true})),
+            ));
+        });
+        let accepted = control_claude_task_in_registry(
+            &registry,
+            "claude-task-session",
+            "task1",
+            Some("runB"),
+            true,
+        )
+        .await;
+        assert_eq!(accepted.unwrap(), serde_json::json!({"stopped": true}));
+        reader.await.unwrap();
+        activity::end(activity_run);
+    }
+
     /// 后台 subagent 的输出（带 `parent_tool_use_id`）在主轮次 result 之后
     /// 到达时，不得被当成主轮次 follow-up 补发 `turn_resumed`，也不得把它
     /// 的工具行混进主时间线；只有真正的主轮次 follow-up 才重新打开 run

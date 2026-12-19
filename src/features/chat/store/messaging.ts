@@ -320,6 +320,9 @@ export function createMessagingActions(
     const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
     const hookRunId = newId();
     const priorRoutes = new Set(routedRunsFor(key));
+    // A backend that reuses a run id for this new turn must not inherit a
+    // rejected-stop intent remembered for the previous run.
+    const staleRejectedStopRuns = new Set(rejectedStopRuns);
     // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
     const pendingSend = { cancelled: false, runId: hookRunId };
     pendingSends.set(key, pendingSend);
@@ -461,6 +464,7 @@ export function createMessagingActions(
       // failed spawn), so the system-wide hotkey never outlives the run.
       setComputerUseShortcut(true);
     }
+    let resolvedRunId: string | undefined;
     try {
       // Read-only launch observation, after the lifecycle registration so a
       // fast engine's events cannot precede it, and before the send so the
@@ -494,6 +498,7 @@ export function createMessagingActions(
         computerUse: options?.computerUse === true,
         memoryBot: memoryToolAvailable ? pinnedBot.id : null,
       });
+      resolvedRunId = result.runId;
       confirmPromptContributions(promptContributions);
       if (switchEvent) {
         set((s) => ({
@@ -506,6 +511,9 @@ export function createMessagingActions(
       // early event already bound it) and adopt the native session id.
       bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
       settleLaunch(result.sessionId ?? tab.sessionId);
+      // A reused run id opens a new lifecycle: the old rejected-stop intent
+      // must not park this turn's queue.
+      if (staleRejectedStopRuns.has(result.runId)) rejectedStopRuns.delete(result.runId);
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
         const ownerKey = runRouting.get(requestedRunId);
@@ -514,6 +522,7 @@ export function createMessagingActions(
         }
         runRouting.delete(requestedRunId);
         untrackRun(requestedRunId);
+        rejectedStopRuns.delete(requestedRunId);
       }
       // 宿主能力（插件轮次）靠这个钩子在 spawn 成功后拿到轮次身份；
       // 聊天发送不传，行为不变。
@@ -694,6 +703,8 @@ export function createMessagingActions(
           ? sessionKey(engine, result.sessionId, tab.workspacePath)
           : key);
       if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
+        rejectedStopRuns.delete(result.runId);
+        rejectedStopRuns.delete(requestedRunId);
         finishRunLifecycle(result.runId, "cancelled");
         patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
         runRouting.delete(result.runId);
@@ -712,6 +723,8 @@ export function createMessagingActions(
       if (settledRuns.has(requestedRunId)) return;
       const failedKey = runRouting.get(requestedRunId) ?? key;
       runRouting.delete(requestedRunId);
+      rejectedStopRuns.delete(requestedRunId);
+      if (resolvedRunId) rejectedStopRuns.delete(resolvedRunId);
       const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
       const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
       const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
@@ -807,7 +820,6 @@ export function createMessagingActions(
   }
 
   function settleInterruptedRun(key: string, runId: string) {
-    rejectedStopRuns.delete(runId);
     finishRunLifecycle(runId, "cancelled");
     const session = get().bySession[key];
     if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });

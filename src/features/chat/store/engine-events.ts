@@ -2200,6 +2200,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
   if (key) noteSessionActivity(key);
   if (!key || state.archivedSessionKeys?.[key]) return;
   settledRuns.delete(event.runId);
+  rejectedStopRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
     // Only the follow-up will be in memory. A later tab selection must
@@ -2235,6 +2236,7 @@ function adoptObservedRun(
 ) {
   deps.cancelSubagentStatusRefresh?.(key);
   if (!runRouting.has(event.runId)) {
+    rejectedStopRuns.delete(event.runId);
     void reapOrphanedRuns(deps.set, routeRun(event.runId, key));
   }
   const cur = deps.get().bySession[key];
@@ -2310,14 +2312,18 @@ export function handleEngineEvents(
       event.kind === "plan_review_settled";
     const isCardSettlement =
       event.kind === "question_settled" || event.kind === "plan_review_settled";
-    // User Stop has already settled the visible turn. In particular, its
-    // late done/error must not finish or drain a newer send on this key.
-    if (stoppingRuns.has(event.runId) && !isPlanEvent && !isCardSettlement) continue;
+    // A terminal that races an in-flight Stop is buffered for replay once the
+    // acknowledgement lands, even while stoppingRuns marks the run: session
+    // Stop (interruptByKey) sets both, and dropping the terminal here would
+    // lose it when the stop is rejected.
     const stopping = interruptingRunTerminals.get(event.runId);
     if (stopping && (event.kind === "done" || event.kind === "error")) {
       stopping.push(event);
       continue;
     }
+    // User Stop has already settled the visible turn. In particular, its
+    // late done/error must not finish or drain a newer send on this key.
+    if (stoppingRuns.has(event.runId) && !isPlanEvent && !isCardSettlement) continue;
     // A resumption or card settlement must never overtake its buffered
     // done/question. Replay removes the buffer before dispatching the batch.
     const early = bufferedEarlyEvents.get(event.runId);

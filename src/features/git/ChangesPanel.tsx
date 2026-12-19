@@ -310,6 +310,13 @@ function useChangesActions(
   };
 }
 
+/** Normalize a path for equality checks: unify separators, drop trailing
+ *  slashes, and fold case for Windows drive-letter and UNC paths. */
+function comparablePath(path: string, windows: boolean): string {
+  const unified = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  return windows ? unified.toLowerCase() : unified;
+}
+
 export function ChangesPanel({
   workspacePath,
   repoPath,
@@ -345,10 +352,16 @@ export function ChangesPanel({
     void git.refresh(gitWorkspacePath, true).then(() => {
       if (!current || useGitStore.getState().changesTarget !== requested) return;
       const status = useGitStore.getState().statusByWorkspace[gitWorkspacePath];
-      const root = gitWorkspacePath.replace(/\\/g, "/").replace(/\/$/, "");
-      const path = requested.path.replace(/\\/g, "/");
-      const same = (a: string, b: string) => /^[a-z]:/i.test(root) ? a.toLowerCase() === b.toLowerCase() : a === b;
-      const matches = (file: { path: string }) => same(file.path, path) || same(root + "/" + file.path, path);
+      const unifiedRoot = gitWorkspacePath.replace(/\\/g, "/");
+      const windows = /^[a-z]:/i.test(unifiedRoot) || unifiedRoot.startsWith("//");
+      const root = comparablePath(gitWorkspacePath, windows);
+      const requestedPath = comparablePath(requested.path, windows);
+      const relativePath = requestedPath.startsWith(`${root}/`)
+        ? requestedPath.slice(root.length + 1)
+        : requestedPath;
+      const matches = (file: { path: string }) =>
+        comparablePath(file.path, windows) === relativePath
+        || comparablePath(`${root}/${file.path}`, windows) === requestedPath;
       const unstaged = status?.unstaged.find(matches) ?? status?.untracked.find(matches);
       const staged = status?.staged.find(matches);
       if (unstaged || staged) git.openDiff(gitWorkspacePath, { file: (unstaged ?? staged)!.path, staged: !unstaged });

@@ -64,6 +64,30 @@ describe("native Claude task reports", () => {
     expect(graph.backgroundTasks[0]).toMatchObject({ nativeTaskId: "task1", nativeTaskRunId: "runA", state: "failed" });
     expect(graph.backgroundTasks[1]).toMatchObject({ nativeTaskId: undefined, nativeTaskRunId: undefined, state: "pending" });
   });
+
+  it("does not let stale task_progress from a failed run flip a reused task id active", () => {
+    const rows = [
+      { ...tool(1, "Bash", { command: "first", run_in_background: true }), toolCallId: "call-a" },
+      claudeTask(2, { id: "task1", run_id: "runA", tool_use_id: "call-a", status: "running", is_backgrounded: true }),
+      claudeTask(3, { id: "task1", run_id: "runA", status: "failed", summary: "old failure" }),
+      { ...tool(4, "Bash", { command: "second", run_in_background: true }), toolCallId: "call-b" },
+      claudeTask(5, { id: "task1", run_id: "runB", tool_use_id: "call-b", status: "running", is_backgrounded: true }),
+      claudeTask(6, { id: "task1", run_id: "runA", status: "running", event: "progress", last_tool_name: "Bash" }),
+    ];
+    const graph = deriveSessionRunGraph(rows, [], true, "claude");
+    const operable = (task: (typeof graph.backgroundTasks)[number]) =>
+      task.state === "active" && !!task.nativeTaskId && !task.nativeTaskRunAmbiguous;
+    expect(graph.backgroundTasks[0]).toMatchObject({
+      nativeTaskId: "task1", nativeTaskRunId: "runA", state: "failed", nativeTaskRunAmbiguous: false,
+    });
+    expect(graph.backgroundTasks[1]).toMatchObject({
+      nativeTaskId: "task1", nativeTaskRunId: "runB", state: "active", nativeTaskRunAmbiguous: false,
+    });
+    expect(operable(graph.backgroundTasks[0])).toBe(false);
+    expect(operable(graph.backgroundTasks[1])).toBe(true);
+    expect(graph.activeCount).toBe(1);
+  });
+
   it("replays serialized Claude history with stable failure and background completion", () => {
     const rows: Message[] = JSON.parse(JSON.stringify([
       { ...tool(1, "Bash", { command: "exit 2" }, { isError: true, aggregatedOutput: "Exit code 2" }), toolCallId: "failed-call" },
