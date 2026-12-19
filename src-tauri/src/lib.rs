@@ -42,6 +42,7 @@ pub mod proxy;
 pub mod quit_guard;
 pub mod relay;
 pub mod settings;
+pub mod single_instance;
 pub mod scoped_asset;
 pub mod skills_hub;
 pub mod slash_commands;
@@ -52,6 +53,7 @@ pub mod usage_limits;
 pub mod usage_stats;
 pub mod web;
 pub mod window_state;
+mod workspace_extensions;
 
 use std::sync::Arc;
 use tauri::Emitter;
@@ -128,8 +130,14 @@ pub fn run() {
         settings::apply_codex_home(&settings);
     }
 
+    // 单实例必须注册为第一个插件（官方要求）：插件按注册顺序执行，第二个进程
+    // 要在其它插件的 setup 与建窗之前就被识别并退出，否则它会照常开一个窗口。
+    // 它对本实例的开销只是建一个隐藏的消息窗口与命名互斥量。
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(single_instance::activate_main_window));
+
     plugins::asset_protocol::register(preview_protocol::register(scoped_asset::register(
-        tauri::Builder::default(),
+        builder,
     )))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -264,8 +272,14 @@ pub fn run() {
                         return;
                     }
                     let state = handle.state::<AppState>();
-                    if let Err(error) = dsh_host::ensure_host(&state.dsh_host, &settings).await {
-                        eprintln!("[dsh] autostart failed: {error}");
+                    match dsh_host::ensure_host(&state.dsh_host, &settings).await {
+                        Ok(()) => {
+                            engine::models::invalidate_local_catalog("dsh");
+                            let _ = handle.emit(dsh_host::HOST_CHANGED_EVENT, true);
+                        }
+                        Err(error) => {
+                            eprintln!("[dsh] autostart failed: {error}");
+                        }
                     }
                 });
             }
@@ -431,6 +445,11 @@ pub fn run() {
             settings::get_app_settings,
             settings::update_app_settings,
             settings::set_workspace_default_engine,
+            workspace_extensions::prepare_pi_workspace_trust,
+            workspace_extensions::get_pi_workspace_trust,
+            workspace_extensions::set_pi_workspace_trust,
+            workspace_extensions::get_omp_workspace_extensions,
+            workspace_extensions::set_omp_workspace_extensions,
             settings::set_window_theme,
             // uploaded font files (设置 → 外观 字体行)
             fonts::read_font_file,
@@ -724,6 +743,7 @@ pub fn run() {
                 // Destroyed（见 quit_guard.rs），只走到这里：兜底落盘最后一次窗口
                 // 变化。其余平台窗口关闭时已 flush，这里重复写同一份快照，无害。
                 window_state::flush();
+                slash_commands::snapshot::flush();
                 if let Some(metrics) = app.try_state::<metrics::MetricsState>() {
                     metrics.stop();
                 }

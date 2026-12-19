@@ -22,6 +22,7 @@ import {
   resolveSessionEffort,
   resolveSessionProvider,
   routeRun,
+  routedRunsFor,
   rememberSettledRun,
   runRouting,
   settledRuns,
@@ -31,19 +32,21 @@ import {
   untrackRun,
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
-import { moveComposerState } from "./attachments";
+import { EMPTY_ATTACHMENTS, mergeAttachments, moveComposerState } from "./attachments";
 import {
   bindRunLifecycle,
   finishRunLifecycle,
   handleEngineEvents,
   interruptingRunTerminals,
   type ChatEngineEvent,
+  type EngineEventDeps,
   dropRunUsage,
   firstLineTitle,
   optimisticMeta,
   patchGrantBySeq,
   registerPendingRunLifecycle,
   replayBufferedEngineEvents,
+  replayUnclaimedEvents,
   rememberModelForRun,
   rememberEffortForRun,
   patchQuestionByRequestId,
@@ -166,8 +169,14 @@ export function createMessagingActions(
   markUnseenIfBackground: (key: string) => void;
 } {
   const { set, get, loadHistoryPage, subscribe } = deps;
-  // A replacement turn can reset the session's shared interrupted flag.
-  // Keep cancellation attached to the send waiting on hooks or its ACK.
+  // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
+  const computerUseRows = new WeakSet<object>();
+  const replayDeps: EngineEventDeps = {
+    set, get, drainQueue, markUnseenIfBackground,
+    upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
+    refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
+  };
+  // A replacement can reset the shared interrupted flag. Track cancellation per send.
   const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
   // Only the newest user turn per cached session is retryable. Bound originals
   // independently of transcript length, and let eviction release them.
@@ -186,6 +195,7 @@ export function createMessagingActions(
     options?: SendOptions,
   ) {
     if (!prompt.trim() && images.length === 0) return;
+    const composerText = prompt;
     // A pinned bot's assembled prompt rides along as a tail block the
     // transcript keeps (the bubble strips it back out for display). Slash
     // prompts ("/compact") never get it, and a re-sent committed message
@@ -319,8 +329,8 @@ export function createMessagingActions(
     // Optimistic user message.
     const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
     const hookRunId = newId();
-    const previousSend = pendingSends.get(key);
-    if (previousSend) previousSend.cancelled = true;
+    const priorRoutes = new Set(routedRunsFor(key));
+    // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
     const pendingSend = { cancelled: false, runId: hookRunId };
     pendingSends.set(key, pendingSend);
     // Until the host acknowledges the send, it does not know this run, and a
@@ -347,6 +357,7 @@ export function createMessagingActions(
         streaming: true,
         observedTurn: undefined,
         error: null,
+        deliveryUncertain: false,
         interrupted: false,
         turnStartedAt: Date.now(),
         activeModel: model,
@@ -354,9 +365,7 @@ export function createMessagingActions(
         requestedModel: model,
         activeEffort: effort,
         activeProvider: provider,
-        // 电脑操控 is per-send opt-in (never sticky: a later ordinary
-        // message must not silently regain machine control). The record only
-        // feeds resendLastUser, which repeats this very message.
+        // Only the current local launch owns the stop shortcut.
         activeComputerUse: options?.computerUse === true,
         computerUseRunId: options?.computerUse ? hookRunId : undefined,
         // The tail indicator counts this reply, not the one before it.
@@ -365,98 +374,119 @@ export function createMessagingActions(
         responseCheck: null,
       },
     );
-    let settleLaunch: ((sessionId?: string | null, frames?: string[]) => void) | undefined;
-    const requestedRunId = hookRunId;
-    try {
-      const userRow = get().bySession[key]?.messages.at(-1);
-      for (const row of get().bySession[key].messages) pasteRecovery.delete(row);
-      if (userRow && options?.pastedTexts) {
-        const originals = Object.entries(options.pastedTexts).filter(([mention]) => prompt.includes(mention));
-        const bytes = new TextEncoder().encode(JSON.stringify(originals)).length;
-        if (bytes <= MAX_RETRY_PASTE_BYTES) {
-          pasteRecovery.set(userRow, structuredClone(Object.fromEntries(originals)));
-        }
+    const optimisticRow = get().bySession[key]?.messages.at(-1);
+    const userRow = optimisticRow;
+    if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
+    for (const row of get().bySession[key].messages) pasteRecovery.delete(row);
+    if (userRow && options?.pastedTexts) {
+      const originals = Object.entries(options.pastedTexts).filter(([mention]) => prompt.includes(mention));
+      const bytes = new TextEncoder().encode(JSON.stringify(originals)).length;
+      if (bytes <= MAX_RETRY_PASTE_BYTES) {
+        pasteRecovery.set(userRow, structuredClone(Object.fromEntries(originals)));
       }
-      // A pending switch prepares its handoff in beforeSwitch, which must run
-      // before the turn's contributions are collected so the first target turn
-      // carries the handoff (and not the second one).
-      const pendingSwitch = get().pendingRuntimeSwitch;
-      let switchEvent: RuntimeSwitchEvent | null = null;
-      if (
-        pendingSwitch &&
-        pendingSwitch.targetEngine === engine &&
-        pendingSwitch.workspacePath === tab.workspacePath
-      ) {
-        switchEvent = {
-          switchId: hookRunId,
-          sourceEngine: pendingSwitch.sourceEngine,
-          targetEngine: pendingSwitch.targetEngine,
-          sourceSessionId: pendingSwitch.sourceSessionId,
-          targetSessionId: tab.sessionId,
-          workspace,
-          occurredAt: new Date().toISOString(),
-        };
-        await runBeforeSwitch(switchEvent);
-        if (pendingSend.cancelled) {
-          releaseUnacked();
-          return;
-        }
+    }
+    // Only the original row belongs to this request. An automatic reply or a
+    // newly drained queue item may already follow it when the rejection lands.
+    function withdrawUnsent(target: string) {
+      if (pendingSend.cancelled || !optimisticRow) return;
+      const state = get();
+      const session = state.bySession[target];
+      if (!session?.messages.includes(optimisticRow)) return;
+      patchSession(set, target, {
+        messages: session.messages.filter(row => row !== optimisticRow),
+        ...(session.messages.findLast(row => row.role === "user") === optimisticRow && {
+          activeComputerUse: false, computerUseRunId: undefined,
+        }),
+      });
+      if (options?.onStarted) return; // Host prompts never belong to the composer.
+      state.setDraft(target, [composerText, state.drafts[target]].filter(Boolean).join("\n"));
+      if (images.length) {
+        state.setComposerAttachments(target, mergeAttachments(
+          { ...EMPTY_ATTACHMENTS, images }, state.composerAttachments[target] ?? EMPTY_ATTACHMENTS,
+        ));
       }
-      const scope = sessionContributionScope(engine, tab.sessionId, tab.workspacePath);
-      const beforeTurn = await collectBeforeTurnContributions({
-        runId: hookRunId,
-        turnId: hookRunId,
-        engine,
-        sessionId: tab.sessionId,
+    }
+
+    function abandonedDuringPreparation() {
+      if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
+      releaseUnacked();
+      withdrawUnsent(key);
+      if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
+      return true;
+    }
+    // A pending switch prepares its handoff in beforeSwitch, which must run
+    // before the turn's contributions are collected so the first target turn
+    // carries the handoff (and not the second one).
+    const pendingSwitch = get().pendingRuntimeSwitch;
+    let switchEvent: RuntimeSwitchEvent | null = null;
+    if (
+      pendingSwitch &&
+      pendingSwitch.targetEngine === engine &&
+      pendingSwitch.workspacePath === tab.workspacePath
+    ) {
+      switchEvent = {
+        switchId: hookRunId,
+        sourceEngine: pendingSwitch.sourceEngine,
+        targetEngine: pendingSwitch.targetEngine,
+        sourceSessionId: pendingSwitch.sourceSessionId,
+        targetSessionId: tab.sessionId,
         workspace,
         occurredAt: new Date().toISOString(),
-      });
-      if (pendingSend.cancelled) {
-        releaseUnacked();
-        return;
-      }
-      // Retire old owners and withdraw their native-history instructions once.
-      const prepared = prepareSessionContributions(
-        get().sessionContributions,
-        scope,
-        beforeTurn.promptContributions,
-        tab.sessionId !== null,
-      );
-      if (prepared.next) set({ sessionContributions: prepared.next });
-      const promptContributions = prepared.promptContributions;
-      // Register the run lifecycle BEFORE the send: a fast engine's
-      // session/delta/done events may outrun the send result, and unregistered
-      // events would lose their runtime and afterTurn delivery.
-      // This matches the backend and AGY reader: normalize line endings only,
-      // preserving leading and trailing user text so changed bodies never match.
-      const agentPromptHash = hostAppendedBot
-        ? sha256Hex(prompt.replace(/\r\n?/g, "\n"))
-        : null;
-      if (pendingSend.cancelled) {
-        releaseUnacked();
-        return;
-      }
-      settleLaunch = registerPendingRunLifecycle(hookRunId, {
-        turnId: hookRunId,
-        engine,
-        sessionId: tab.sessionId,
-        workspace,
-        captures: beforeTurn.internalMessageCaptures.filter(isInternalMessageCaptureActive),
-        acceptedFrames: [],
-      });
-      // Refresh independently: a slow history read must not delay sending or Stop.
-      void get().refreshSessionUsage(key);
-      // Stop and early events must address the same lifecycle registered above.
-      void reapOrphanedRuns(set, routeRun(requestedRunId, key));
-      if (agentResolveError) {
-        patchSession(set, key, { error: agentResolveError });
-      }
-      if (options?.computerUse) {
-        // Arm the global Esc-to-stop for this run: the escape hatch out of a
-        // machine-driving turn. Disarmed when the turn settles (onDone / a
-        // failed spawn), so the system-wide hotkey never outlives the run.
-        void ipc.computerUseSetActive?.(true)?.catch(() => {});
-      }
+      };
+      await runBeforeSwitch(switchEvent);
+      if (abandonedDuringPreparation()) return;
+    }
+    const scope = sessionContributionScope(engine, tab.sessionId, tab.workspacePath);
+    const beforeTurn = await collectBeforeTurnContributions({
+      runId: hookRunId,
+      turnId: hookRunId,
+      engine,
+      sessionId: tab.sessionId,
+      workspace,
+      occurredAt: new Date().toISOString(),
+    });
+    if (abandonedDuringPreparation()) return;
+    // Retire old owners and withdraw their native-history instructions once.
+    const prepared = prepareSessionContributions(
+      get().sessionContributions,
+      scope,
+      beforeTurn.promptContributions,
+      tab.sessionId !== null,
+    );
+    if (prepared.next) set({ sessionContributions: prepared.next });
+    const promptContributions = prepared.promptContributions;
+    // This matches the backend and AGY reader: normalize line endings only,
+    // preserving leading and trailing user text so changed bodies never match.
+    const agentPromptHash = hostAppendedBot
+      ? sha256Hex(prompt.replace(/\r\n?/g, "\n"))
+      : null;
+    // Register the run lifecycle BEFORE the send: a fast engine's
+    // session/delta/done events may outrun the send result, and unregistered
+    // events would lose their runtime and afterTurn delivery.
+    const lifecycle = {
+      turnId: hookRunId,
+      engine,
+      sessionId: tab.sessionId,
+      workspace,
+      captures: beforeTurn.internalMessageCaptures.filter(isInternalMessageCaptureActive),
+      priorTurnSettled: false,
+    };
+    const settleLaunch = registerPendingRunLifecycle(hookRunId, lifecycle);
+    // Refresh independently: a slow history read must not delay sending or Stop.
+    void get().refreshSessionUsage(key);
+    // Stop and early events must address the same lifecycle registered above.
+    const requestedRunId = hookRunId;
+    void reapOrphanedRuns(set, routeRun(requestedRunId, key));
+    if (agentResolveError) {
+      patchSession(set, key, { error: agentResolveError });
+    }
+    if (options?.computerUse) {
+      // Arm the global Esc-to-stop for this run: the escape hatch out of a
+      // machine-driving turn. Disarmed when the turn settles (onDone / a
+      // failed spawn), so the system-wide hotkey never outlives the run.
+      setComputerUseShortcut(true);
+    }
+    try {
       // Read-only launch observation, after the lifecycle registration so a
       // fast engine's events cannot precede it, and before the send so the
       // hook sees the turn start rather than its result. Same turnId as
@@ -699,14 +729,7 @@ export function createMessagingActions(
         // the id back would resurrect a dead pending key on the next event.
         void reapOrphanedRuns(set, routeRun(result.runId, key));
       }
-      replayBufferedEngineEvents(result.runId, {
-        set,
-        get,
-        drainQueue,
-        markUnseenIfBackground,
-        upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
-        refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
-      });
+      replayBufferedEngineEvents(result.runId, replayDeps);
       // Stop can precede native spawn while invoke is still in flight; retry
       // the interrupt now that the backend has registered the child.
       // Session adoption may have moved the state, so read the live key.
@@ -733,27 +756,38 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
       if (settledRuns.has(requestedRunId)) return;
       const failedKey = runRouting.get(requestedRunId) ?? key;
       runRouting.delete(requestedRunId);
+      const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
+      const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
+      const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
+        : conflict ? i18n.t("chat.followupChanged") : String(error);
+      const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
+      const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
+      if (!uncertain && (!ownsSend || conflict || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+        withdrawUnsent(failedKey);
+      }
       untrackRun(requestedRunId);
       dropRunUsage(requestedRunId);
-      if (pendingSend.cancelled) return;
-      if (options?.computerUse) releaseComputerUseIfIdle(get());
-      set((s) => ({
-        streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false),
-      }));
-      patchSession(set, failedKey, {
-        error: String(error),
-        streaming: false,
-        turnStartedAt: null,
-      });
-      // The send never became a turn, so no engine event will report one:
-      // without this the rest of the queue waits for a settle that is not
-      // coming. Each drain consumes one item, so a run of failures empties
-      // the queue instead of looping.
-      void get().refreshSessionUsage(failedKey);
-      if (!get().bySession[failedKey]?.interrupted) drainQueue(failedKey);
+      if (ownsSend) {
+        if (options?.computerUse) releaseComputerUseIfIdle(get());
+        if (!resumed) {
+          set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false) }));
+          patchSession(set, failedKey, {
+            error: sendError, deliveryUncertain: uncertain, streaming: false, turnStartedAt: null,
+          });
+          // A failed launch has no terminal event to drain its queue.
+          void get().refreshSessionUsage(failedKey);
+          if (!uncertain && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
+            drainQueue(failedKey);
+          }
+        } else if (uncertain || !options?.onStarted) {
+          patchSession(set, failedKey, { error: sendError, deliveryUncertain: uncertain });
+        }
+      }
+      if (options?.onStarted) throw error;
     } finally {
       releaseUnacked();
       if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
+      replayUnclaimedEvents(replayDeps);
     }
   }
 
@@ -1086,7 +1120,7 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
         ) ?? s.active;
       if (tab)
         await sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
-          computerUse: s.bySession[key]?.activeComputerUse === true,
+          computerUse: computerUseRows.has(lastUser),
           hostAppendedBot: lastUser.hostAppendedBot,
           ...(pastedTexts ? { pastedTexts } : {}),
         });

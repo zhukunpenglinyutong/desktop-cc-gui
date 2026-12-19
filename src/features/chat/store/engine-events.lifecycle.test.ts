@@ -464,14 +464,16 @@ describe("binding a run that outran the send result", () => {
     expect(filterInternalFrameDelta("run-early", "")).toBe("");
   });
 
-  it("binds an event that arrives before the send result to the unique pending run", async () => {
+  it("waits for the ACK before binding a different id even with one candidate", async () => {
     await pending("placeholder-2");
     handleEngineEvents(
       [{ runId: "run-late", sessionId: null, engine: "claude", seq: 1, kind: "delta", data: "" }],
       fakeDeps(),
     );
 
-    // Bound to the real run id: its frame is now filtered and routed.
+    const frame = '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>';
+    expect(filterInternalFrameDelta("run-late", frame)).toBe(frame);
+    bindRunLifecycle("placeholder-2", "run-late");
     expect(filterInternalFrameDelta("run-late", '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>')).toBe("");
   });
 
@@ -593,7 +595,7 @@ describe("binding a run that outran the send result", () => {
     expect(filterInternalFrameDelta("run-x", frame)).toBe(frame);
   });
 
-  it("drains the buffered prefix when ownership resolves before the send result", async () => {
+  it("drains the entire buffered prefix only when the ACK confirms ownership", async () => {
     await pending("placeholder-a");
     await pending("placeholder-b");
     const key = "new:claude:/tmp/workspace";
@@ -642,15 +644,17 @@ describe("binding a run that outran the send result", () => {
     handleEngineEvents([snapshot(1, "first")], deps as never);
     // The other send resolves, leaving exactly one owner candidate.
     bindRunLifecycle("placeholder-b", "run-late");
-    // The next snapshot identifies the owner by itself and must not leapfrog
-    // the buffered prefix.
+    // A unique candidate still cannot claim a broadcast from another client.
     handleEngineEvents([snapshot(2, "second")], deps as never);
-    // A terminal event settles the turn and cleans the run's lifecycle; the
-    // buffered prefix must already be part of the transcript.
+    expect(state.bySession[key].messages).toEqual([]);
     handleEngineEvents(
       [{ runId: "run-y", sessionId: null, engine: "claude", seq: 3, kind: "done", data: { usage: null } }],
       deps as never,
     );
+    expect(state.bySession[key].messages).toEqual([]);
+    bindRunLifecycle("placeholder-a", "run-y");
+    routeRun("run-y", key);
+    replayBufferedEngineEvents("run-y", deps as never);
     await Promise.resolve();
     unregisterRunLifecycle("run-y");
 
