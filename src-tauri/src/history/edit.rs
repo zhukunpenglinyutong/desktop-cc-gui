@@ -757,10 +757,46 @@ pub(crate) fn preserve_source_permissions(source: &File, staged: &File) -> Resul
         }
         #[cfg(target_os = "macos")]
         {
+            use std::os::fd::AsRawFd;
+            unsafe extern "C" {
+                fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+                fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+                fn acl_delete_fd_np(fd: libc::c_int, ty: libc::c_int) -> libc::c_int;
+            }
             // fcopyfile SECURITY copies ownership/mode and the native extended
             // ACL, never the data. No chmod follows and clears its ACL mask.
             if unsafe { libc::fcopyfile(source.as_raw_fd(), staged.as_raw_fd(), std::ptr::null_mut(), libc::COPYFILE_SECURITY) } != 0 {
                 return Err(format!("preserve native security metadata: {}", std::io::Error::last_os_error()));
+            }
+            let source_acl = unsafe { acl_get_fd(source.as_raw_fd()) };
+            if source_acl.is_null() {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(format!("inspect source native ACL: {err}"));
+                }
+                let staged_acl = unsafe { acl_get_fd(staged.as_raw_fd()) };
+                if staged_acl.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ENOENT) {
+                        return Err(format!("inspect staged native ACL: {err}"));
+                    }
+                } else {
+                    unsafe { acl_free(staged_acl); }
+                    if unsafe { acl_delete_fd_np(staged.as_raw_fd(), 0x0000_0100) } != 0 {
+                        return Err(format!("remove inherited native ACL: {}", std::io::Error::last_os_error()));
+                    }
+                }
+                let check = unsafe { acl_get_fd(staged.as_raw_fd()) };
+                if !check.is_null() {
+                    unsafe { acl_free(check); }
+                    return Err("inherited native ACL remains on staged export".into());
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(format!("verify staged native ACL removal: {err}"));
+                }
+            } else {
+                unsafe { acl_free(source_acl); }
             }
             return Ok(());
         }
@@ -806,8 +842,39 @@ fn replacement_error(error: std::io::Error, preserved_path: Option<&Path>) -> Re
     ReplaceExistingError { error, preserved_path: preserved_path.map(Path::to_path_buf) }
 }
 
+fn staged_content_matches(path: &Path, expected_hash: &str) -> std::io::Result<bool> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop { let n = file.read(&mut buffer)?; if n == 0 { break; } digest.update(&buffer[..n]); }
+    Ok(format!("{:x}", digest.finalize()) == expected_hash)
+}
+
+fn verify_rolled_back_stage(
+    temp: &Path, target: &Path, staged_hash: &str,
+) -> Result<(), ReplaceExistingError> {
+    let preserved = |detail: String| replacement_error(
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "export conflict; rollback succeeded but {} no longer contains the unmodified staged export (target {}); both paths preserved ({detail})",
+                temp.display(), target.display()
+            ),
+        ),
+        Some(temp),
+    );
+    match staged_content_matches(temp, staged_hash) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(preserved("staged export hash differs".into())),
+        Err(error) => Err(preserved(format!("cannot verify staged export: {error}"))),
+    }
+}
+
 pub(crate) fn finish_swapped_replacement(
-    temp: &Path, matched: std::io::Result<bool>, rollback: impl FnOnce() -> std::io::Result<()>,
+    temp: &Path, target: &Path, matched: std::io::Result<bool>, staged_hash: Option<&str>,
+    rollback: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<(), ReplaceExistingError> {
     if matches!(&matched, Ok(true)) {
         return std::fs::remove_file(temp).map_err(|e| replacement_error(e, Some(temp)));
@@ -816,6 +883,9 @@ pub(crate) fn finish_swapped_replacement(
         return Err(replacement_error(std::io::Error::other(format!(
             "export conflict; rollback failed, original file preserved at {}: {rollback_error}", temp.display()
         )), Some(temp)));
+    }
+    if let Some(staged_hash) = staged_hash {
+        verify_rolled_back_stage(temp, target, staged_hash)?;
     }
     match matched {
         Err(error) => Err(replacement_error(error, None)),
@@ -836,7 +906,7 @@ fn failed_rollback_reports_and_preserves_original_bytes_at_temp_path() {
     let original = b"original bytes\0\xff";
     std::fs::write(&target, b"staged export").unwrap();
     std::fs::write(&temp, original).unwrap(); // state after the atomic swap
-    let result = finish_swapped_replacement(&temp, Ok(false), || {
+    let result = finish_swapped_replacement(&temp, &target, Ok(false), None, || {
         // Simulate an external writer occupying the target and a failed rollback.
         std::fs::write(&target, b"external change").unwrap();
         Err(std::io::Error::other("simulated rollback failure"))
@@ -862,7 +932,7 @@ pub(crate) fn export_displaced_path(temp: &Path) -> PathBuf {
 /// byte-for-byte and the staged export is discarded as a conflict.
 #[cfg(target_os = "linux")]
 pub(crate) fn replace_existing_if_unchanged(
-    temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str,
+    temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str, staged_hash: &str,
 ) -> Result<(), ReplaceExistingError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -872,14 +942,14 @@ pub(crate) fn replace_existing_if_unchanged(
         return Err(replacement_error(std::io::Error::last_os_error(), None));
     }
     let matched = destination_matches(temp, expected, expected_hash);
-    finish_swapped_replacement(temp, matched, || {
+    finish_swapped_replacement(temp, path, matched, Some(staged_hash), || {
         if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE) } != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     })
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn replace_existing_if_unchanged(
-    temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str,
+    temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str, staged_hash: &str,
 ) -> Result<(), ReplaceExistingError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -889,14 +959,14 @@ pub(crate) fn replace_existing_if_unchanged(
         return Err(replacement_error(std::io::Error::last_os_error(), None));
     }
     let matched = destination_matches(temp, expected, expected_hash);
-    finish_swapped_replacement(temp, matched, || {
+    finish_swapped_replacement(temp, path, matched, Some(staged_hash), || {
         if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     })
 }
 
 #[cfg(windows)]
 pub(crate) fn replace_existing_if_unchanged(
-    temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str,
+    temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str, staged_hash: &str,
 ) -> Result<(), ReplaceExistingError> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
@@ -925,6 +995,7 @@ pub(crate) fn replace_existing_if_unchanged(
         if unsafe { ReplaceFileW(target_w.as_ptr(), backup_w.as_ptr(), rejected_w.as_ptr(), 1, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
             return Err(replacement_error(std::io::Error::other(format!("export conflict; displaced target preserved at {}: {}", displaced.display(), std::io::Error::last_os_error())), Some(&displaced)));
         }
+        verify_rolled_back_stage(temp, path, staged_hash)?;
         match matched {
             Err(error) => Err(replacement_error(error, None)),
             Ok(false) => Err(replacement_error(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "The export target changed after selection"), None)),
@@ -935,7 +1006,7 @@ pub(crate) fn replace_existing_if_unchanged(
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn replace_existing_if_unchanged(
-    _temp: &Path, _path: &Path, _expected: &Metadata, _expected_hash: &str,
+    _temp: &Path, _path: &Path, _expected: &Metadata, _expected_hash: &str, _staged_hash: &str,
 ) -> Result<(), ReplaceExistingError> {
     Err(replacement_error(std::io::Error::new(std::io::ErrorKind::Unsupported, "atomic conflict-safe replacement is unavailable"), None))
 }
@@ -953,13 +1024,7 @@ fn destination_matches(path: &Path, expected: &Metadata, expected_hash: &str) ->
     }
     if current.len() != expected.len() || current.modified().ok() != expected.modified().ok()
         || current.created().ok() != expected.created().ok() { return Ok(false); }
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut file = File::open(path)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop { let n = file.read(&mut buffer)?; if n == 0 { break; } digest.update(&buffer[..n]); }
-    Ok(format!("{:x}", digest.finalize()) == expected_hash)
+    staged_content_matches(path, expected_hash)
 }
 
 #[cfg(windows)]

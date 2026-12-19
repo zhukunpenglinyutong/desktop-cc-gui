@@ -312,6 +312,8 @@ fn claude_drop_local_command(value: &Value, open: &mut bool) -> bool {
 
 /// Line-loop skeleton shared by the full parse and the scan summary: decode
 /// one NDJSON line, extract rows, normalize, hand each to `consume`.
+/// Returns `true` when an incomplete/truncated Codex `response_item` line was
+/// skipped. Browsing may ignore the signal; export callers must fail closed.
 ///
 /// `line` 是该行在文件里的行号（0 起），随每条 row 一起交给 `consume`：会话
 /// 分叉要按"锚点轮结束在第几行"复制前缀，行号只有在这一层拿得到（row 一旦
@@ -321,7 +323,8 @@ fn walk_lines(
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
     mut consume: impl FnMut(usize, LineRow),
-) {
+) -> bool {
+    let mut incomplete_response_item = false;
     let mut emit = |line, value: &Value| {
         for row in extract(value) {
             if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
@@ -336,6 +339,9 @@ fn walk_lines(
             continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            if trimmed.contains("\"response_item") {
+                incomplete_response_item = true;
+            }
             continue;
         };
         emit(line, &value);
@@ -344,6 +350,53 @@ fn walk_lines(
     // the Codex extractor's one pending assistant message, including when
     // reading a still-open rollout. Fork anchors are never deferred.
     emit(usize::MAX, &Value::Null);
+    incomplete_response_item
+}
+
+#[cfg(test)]
+mod walk_lines_signal_tests {
+    use super::*;
+
+    const CODEX_USER_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+    const CODEX_COMPLETE_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"complete"}]}}"#;
+    const CODEX_TRUNCATED_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"truncated"}]}"#;
+
+    fn walk_codex(input: &str) -> (bool, ParsedSession) {
+        let extract = extractor_for("codex", ImageMode::Collect);
+        let mut rows = Vec::new();
+        let incomplete = walk_lines(
+            std::io::Cursor::new(input),
+            &extract,
+            &HashSet::new(),
+            |_, row| rows.push(row),
+        );
+        (incomplete, fold_rows(rows))
+    }
+
+    #[test]
+    fn incomplete_codex_response_item_alone_signals_and_stays_tolerant() {
+        let (incomplete, parsed) = walk_codex(CODEX_TRUNCATED_ASSISTANT_RECORD);
+        assert!(incomplete);
+        assert!(parsed.messages.is_empty());
+    }
+
+    #[test]
+    fn incomplete_codex_response_item_after_user_still_signals() {
+        let input = format!("{CODEX_USER_RECORD}\n{CODEX_TRUNCATED_ASSISTANT_RECORD}");
+        let (incomplete, parsed) = walk_codex(&input);
+        assert!(incomplete);
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].role, "user");
+        assert_eq!(parsed.messages[0].text, "hello");
+    }
+
+    #[test]
+    fn complete_codex_records_do_not_signal_incomplete() {
+        let input = format!("{CODEX_USER_RECORD}\n{CODEX_COMPLETE_ASSISTANT_RECORD}");
+        let (incomplete, parsed) = walk_codex(&input);
+        assert!(!incomplete);
+        assert_eq!(parsed.messages.len(), 2);
+    }
 }
 
 /// 分叉切点用的**用户消息源行号**，按出现顺序排列；最后一个元素是 `usize::MAX`
@@ -992,24 +1045,71 @@ pub(super) fn strip_recorded_internal_frames(
 /// Old transcripts without a recorded identity are preserved, including templates.
 pub(crate) fn strip_recorded_agent_prompt(text: &str, accepted: &HashSet<String>) -> String {
     let normalized = normalize_text_line_endings(text);
-    let normalized = strip_internal_prompt_tail(&normalized);
-    if !accepted.contains(&format!("agent:{}", agent_prompt_hash(normalized))) {
-        return text.to_string();
+    if let Some(stripped) = verified_agent_prompt_prefix(strip_internal_prompt_tail(&normalized), accepted) {
+        return stripped;
     }
-    let Some((body, end)) = normalized.rsplit_once("\n<!-- ccgui:agent-end:") else { return text.to_string() };
-    let Some(end) = end.strip_suffix(" -->") else { return text.to_string() };
-    let Some((id, length)) = end.split_once(':') else { return text.to_string() };
-    if uuid::Uuid::parse_str(id).is_err() { return text.to_string(); }
-    let Ok(length) = length.parse::<usize>() else { return text.to_string() };
+    if let Some(unspaced) = agy_safe_prompt_arg_unwrap(&normalized) {
+        if let Some(stripped) = verified_agent_prompt_prefix(strip_internal_prompt_tail(unspaced), accepted) {
+            return stripped;
+        }
+    }
+    if let Some(inner) = grok_user_query_inner(&normalized) {
+        if let Some(stripped) = verified_agent_prompt_prefix(strip_internal_prompt_tail(inner), accepted) {
+            return stripped;
+        }
+        if let Some(unspaced) = agy_safe_prompt_arg_unwrap(inner) {
+            if let Some(stripped) = verified_agent_prompt_prefix(strip_internal_prompt_tail(unspaced), accepted) {
+                return stripped;
+            }
+        }
+    }
+    text.to_string()
+}
+
+fn verified_agent_prompt_prefix(candidate: &str, accepted: &HashSet<String>) -> Option<String> {
+    if !accepted.contains(&format!("agent:{}", agent_prompt_hash(candidate))) {
+        return None;
+    }
+    let (body, end) = candidate.rsplit_once("\n<!-- ccgui:agent-end:")?;
+    let end = end.strip_suffix(" -->")?;
+    let (id, length) = end.split_once(':')?;
+    if uuid::Uuid::parse_str(id).is_err() { return None; }
+    let length = length.parse::<usize>().ok()?;
     let prefix = format!("\n\n<!-- ccgui:agent-start:{id} -->\n");
-    let Some(start) = body.rfind(&prefix) else { return text.to_string() };
-    if body[start..].encode_utf16().count() != length { return text.to_string(); }
-    normalized[..start].to_string()
+    let start = body.rfind(&prefix)?;
+    if body[start..].encode_utf16().count() != length { return None; }
+    Some(body[..start].to_string())
+}
+
+/// agy records `safe_prompt_arg` output verbatim: a single leading space is
+/// added only when the prompt starts with `@`. Strip that artifact only after
+/// the exact prompt hash authorizes the candidate.
+fn agy_safe_prompt_arg_unwrap(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(' ')?;
+    rest.starts_with('@').then_some(rest)
+}
+
+/// Grok wraps the submitted prompt as
+/// `<image_files>...</image_files>\n\n<user_query>...</user_query>`. Require
+/// the exact whole-text envelope so quoted templates and user whitespace stay.
+fn grok_user_query_inner(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("<image_files>")?;
+    let (_, query) = rest.split_once("</image_files>\n\n<user_query>")?;
+    query.strip_suffix("</user_query>")
 }
 
 #[cfg(test)]
 mod agent_provenance_tests {
     use super::*;
+
+    fn accepted_prompt(prompt: &str) -> HashSet<String> {
+        let record = format!(
+            "<CCGUI_INTERNAL_agentpromptv1>{}</CCGUI_INTERNAL_agentpromptv1>",
+            serde_json::json!({"ccguiAgentPromptHash": internal_frame_hash(prompt)})
+        );
+        HashSet::from([recordable_internal_frame_hash(&record).unwrap()])
+    }
+
     #[test]
     fn only_the_exact_recorded_prompt_loses_its_host_tail() {
         let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
@@ -1030,6 +1130,53 @@ mod agent_provenance_tests {
         assert_eq!(strip_recorded_agent_prompt(&format!("{prompt}\n\n[CCGUI internal request-tail]\nplugin"), &accepted), "Question\n```ts\n你好");
         let after = format!("{prompt}\nReal question");
         assert_eq!(strip_recorded_agent_prompt(&after, &accepted), after);
+    }
+
+    #[test]
+    fn grok_wrapper_is_unwrapped_only_for_the_exact_recorded_prompt() {
+        let id = "2f8e5c6a-3b7d-4a91-9c14-7d2e8f0a1b23";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate");
+        let visible = "  Question\t\n```ts\n你好  ";
+        let prompt = format!("{visible}{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let accepted = accepted_prompt(&prompt);
+        let wrapped = format!("<image_files>\n1. /tmp/a.png\n</image_files>\n\n<user_query>{prompt}</user_query>");
+        assert_eq!(strip_recorded_agent_prompt(&wrapped, &accepted), visible);
+        assert_eq!(strip_recorded_agent_prompt(&wrapped.replace('\n', "\r\n"), &accepted), visible);
+
+        let quoted = format!("Example template:\n{wrapped}");
+        assert_eq!(strip_recorded_agent_prompt(&quoted, &accepted), quoted);
+        let padded = format!("{wrapped}\n");
+        assert_eq!(strip_recorded_agent_prompt(&padded, &accepted), padded);
+
+        let literal = format!("Example template:\n{wrapped}");
+        let literal_prompt = format!("{literal}{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let literal_accepted = accepted_prompt(&literal_prompt);
+        let outer = format!("<image_files>1. /tmp/b.png</image_files>\n\n<user_query>{literal_prompt}</user_query>");
+        assert_eq!(strip_recorded_agent_prompt(&outer, &literal_accepted), literal);
+    }
+
+    #[test]
+    fn agy_safe_prompt_arg_space_is_unwrapped_without_trimming_user_whitespace() {
+        let id = "7d2e8f0a-1b23-4c45-8d67-9e0fa1b2c3d4";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate");
+        let visible = "@src/main.rs 请检查";
+        let prompt = format!("{visible}{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let accepted = accepted_prompt(&prompt);
+        let spaced = format!(" {prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&spaced, &accepted), visible);
+
+        let typed_space = format!(" @typed{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let typed_accepted = accepted_prompt(&typed_space);
+        assert_eq!(strip_recorded_agent_prompt(&typed_space, &typed_accepted), " @typed");
+
+        let own_space = format!("  @src/main.rs 保留缩进{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let own_accepted = accepted_prompt(&own_space);
+        assert_eq!(strip_recorded_agent_prompt(&own_space, &own_accepted), "  @src/main.rs 保留缩进");
+
+        let two_spaces = format!("  {prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&two_spaces, &accepted), two_spaces);
+        let quoted = format!("Example:\n {prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&quoted, &accepted), quoted);
     }
 }
 
@@ -2235,22 +2382,35 @@ const MAX_OPENCODE_PARTS_PER_MESSAGE: usize = 512;
 /// Scan-mode cap on one part file — tool outputs run to MB and the scanner
 /// only keeps title/preview/count.
 const SCAN_OPENCODE_PART_BYTES: u64 = 256 * 1024;
-/// Summary reads allow a larger serialized tool part so its useful metadata
-/// can survive; the potentially huge output is removed before row extraction.
+/// Scan-mode read budget for one serialized part. Oversized parts are skipped
+/// instead of failing the whole session; export passes no cap so strict
+/// completeness checks still parse and validate every part.
 const SCAN_OPENCODE_PART_READ_BYTES: u64 = 2 * 1024 * 1024;
 
 /// A missing child directory is OpenCode's representation of zero records.
 /// All other I/O, malformed JSON and budget exhaustion are incomplete reads.
-fn read_json_file(path: &Path, byte_cap: Option<u64>) -> Result<Value, String> {
+fn read_json_file_opt(path: &Path, byte_cap: Option<u64>) -> Result<Option<Value>, String> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     file.take(byte_cap.unwrap_or(u64::MAX).saturating_add(1))
         .read_to_end(&mut bytes).map_err(|e| format!("Read {}: {e}", path.display()))?;
     if byte_cap.is_some_and(|cap| bytes.len() as u64 > cap) {
-        return Err(format!("Incomplete OpenCode read: {} exceeds part budget", path.display()));
+        return Ok(None);
     }
-    serde_json::from_slice(&bytes).map_err(|e| format!("Parse {}: {e}", path.display()))
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| format!("Parse {}: {e}", path.display()))
+}
+
+fn read_json_file(path: &Path, byte_cap: Option<u64>) -> Result<Value, String> {
+    read_json_file_opt(path, byte_cap)?
+        .ok_or_else(|| format!("Incomplete OpenCode read: {} exceeds part budget", path.display()))
+}
+
+/// Scan mode skips an oversized part body while keeping one row so the
+/// sidebar still shows the message. Export parses the full part (no cap) and
+/// remains strict about malformed or incomplete data.
+fn opencode_skipped_part() -> Value {
+    serde_json::json!({"type": "tool"})
 }
 
 fn opencode_list_json(dir: &Path, cap: usize) -> Result<Vec<PathBuf>, String> {
@@ -2304,7 +2464,8 @@ fn opencode_usage(part: &Value) -> Option<Value> {
 }
 
 /// Walk one OpenCode session into extracted rows. `part_byte_cap` bounds
-/// per-part reads (scan mode); None reads fully (reader mode). The session is
+/// per-part reads (scan mode; oversized parts are skipped without failing);
+/// None reads fully and strictly (reader/export mode). The session is
 /// addressed either by a legacy storage-tree metadata path or by the virtual
 /// SQLite address emitted by `discover_opencode`.
 fn opencode_rows(
@@ -2350,7 +2511,10 @@ fn opencode_tree_messages(session_meta: &Path, part_byte_cap: Option<u64>) -> Re
         let id = message.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or("OpenCode message missing id")?;
         let mut parts = Vec::new();
         for path in opencode_list_json(&storage.join("part").join(id), MAX_OPENCODE_PARTS_PER_MESSAGE)? {
-            parts.push(read_json_file(&path, part_byte_cap)?);
+            parts.push(match read_json_file_opt(&path, part_byte_cap)? {
+                Some(part) => part,
+                None => opencode_skipped_part(),
+            });
         }
         out.push((message, parts));
     }
@@ -2381,8 +2545,11 @@ fn opencode_db_messages(db: &Path, session_id: &str, part_byte_cap: Option<u64>)
             let mut parts = Vec::new();
             for row in rows {
                 let data = row.map_err(|e| e.to_string())?;
-                if part_byte_cap.is_some_and(|cap| data.len() as u64 > cap) { return Err("Incomplete OpenCode read: part byte budget exceeded".into()); }
-                parts.push(serde_json::from_str::<Value>(&data).map_err(|e| format!("part JSON: {e}"))?);
+                if part_byte_cap.is_some_and(|cap| data.len() as u64 > cap) {
+                    parts.push(opencode_skipped_part());
+                } else {
+                    parts.push(serde_json::from_str::<Value>(&data).map_err(|e| format!("part JSON: {e}"))?);
+                }
                 if parts.len() > MAX_OPENCODE_PARTS_PER_MESSAGE { return Err("Incomplete OpenCode read: part budget exceeded".into()); }
             }
             out.push((message, parts));
@@ -4582,6 +4749,32 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn opencode_scan_skips_oversized_tree_tool_output_while_export_stays_strict() {
+        let (dir, meta) = opencode_fixture();
+        let tool_part = opencode_storage_root(&meta).unwrap().join("part/msg_2000/prt_02.json");
+        let mut tool: Value = serde_json::from_slice(&std::fs::read(&tool_part).unwrap()).unwrap();
+        tool["state"]["output"] = Value::String("x".repeat(2_100_000));
+        std::fs::write(&tool_part, tool.to_string()).unwrap();
+
+        let summary = scan_summary_file("opencode", &meta, &HashSet::new()).unwrap();
+        assert_eq!(summary.title, "hello opencode");
+        assert_eq!(summary.preview, "done");
+        assert_eq!(summary.message_count, 4);
+
+        let full = parse_session_file("opencode", &meta, &HashSet::new()).unwrap();
+        assert_eq!(full.messages[2].text, "read");
+        assert_eq!(full.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 2_100_000);
+
+        // Scan skips an oversized incomplete part, while export still rejects it.
+        let broken = format!("{{\"type\":\"tool\",\"state\":{{\"output\":\"{}", "x".repeat(2_100_000));
+        std::fs::write(&tool_part, broken).unwrap();
+        let summary = scan_summary_file("opencode", &meta, &HashSet::new()).unwrap();
+        assert_eq!(summary.message_count, 4);
+        assert!(parse_session_file("opencode", &meta, &HashSet::new()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// minimax transcript line: content parts spell text/thinking/toolCall,
     /// usage rides the assistant message, toolResult resolves by toolCallId,
     /// and the ACP image-injection marker is stripped from user turns.
@@ -4756,6 +4949,38 @@ mod tests {
         assert_eq!(summary.last_ts, Some(1_700_000_001_000));
         assert_eq!(summary.message_count, 4);
         assert_eq!(parsed.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 270_000);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opencode_db_scan_skips_oversized_tool_output_while_export_stays_strict() {
+        let (dir, db) = opencode_db_fixture();
+        let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let data = serde_json::json!({"type": "tool", "callID": "c1", "tool": "read",
+            "state": {"status": "completed", "input": {"path": "src/main.rs"},
+            "output": "x".repeat(2_100_000)}}).to_string();
+        conn.execute("UPDATE part SET data=?1 WHERE id='prt_03'", [&data]).unwrap();
+        drop(conn);
+
+        let summary = scan_summary_file("opencode", &address, &HashSet::new()).unwrap();
+        assert_eq!(summary.title, "hello opencode");
+        assert_eq!(summary.preview, "done");
+        assert_eq!(summary.message_count, 4);
+
+        let parsed = parse_session_file("opencode", &address, &HashSet::new()).unwrap();
+        assert_eq!(parsed.messages[2].text, "read");
+        assert_eq!(parsed.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 2_100_000);
+
+        // Scan skips an oversized incomplete part, while export still rejects it.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let broken = format!("{{\"type\":\"tool\",\"state\":{{\"output\":\"{}", "x".repeat(2_100_000));
+        conn.execute("UPDATE part SET data=?1 WHERE id='prt_03'", [&broken]).unwrap();
+        drop(conn);
+        let summary = scan_summary_file("opencode", &address, &HashSet::new()).unwrap();
+        assert_eq!(summary.message_count, 4);
+        assert!(parse_session_file("opencode", &address, &HashSet::new())
+            .err().unwrap().contains("part JSON"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -676,20 +676,14 @@ fn write_export_staged(
         options.mode(0o600);
     }
     let mut file = options.open(tmp).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Some(source) = existing {
-        // Do this after writing: writes can clear special mode bits. On macOS
-        // fcopyfile copies the ACL and its effective mode; chmod afterward
-        // changes the ACL mask, so leave all security metadata to this helper.
-        crate::history::edit::preserve_source_permissions(source, &file)?;
-    } else {
-        // Unix export stages must clear inherited ACLs before publication. On
-        // Windows, user-selected exports need the destination directory's
-        // inherited DACL; the private DACL helper is reserved for internal
-        // backups and is not suitable for a file hard-linked into that path.
-        #[cfg(not(windows))]
-        crate::history::edit::secure_private_file(&file)?;
-    }
+    // Clear inherited ACLs before writing; existing source metadata is
+    // restored below after writes have finished.
+    #[cfg(not(windows))]
+    crate::history::edit::secure_private_file(&file)?;
     file.write_all(content.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if let Some(source) = existing {
+        crate::history::edit::preserve_source_permissions(source, &file)?;
+    }
     file.sync_all().map_err(|e| format!("flush {}: {e}", tmp.display()))
 }
 
@@ -710,7 +704,7 @@ fn atomic_export_checked_with_replace(
     content: &str,
     existing: Option<&std::fs::Metadata>,
     check: impl FnOnce() -> Result<(), String>,
-    replace: impl FnOnce(&std::path::Path, &std::path::Path, &std::fs::Metadata, &str)
+    replace: impl FnOnce(&std::path::Path, &std::path::Path, &std::fs::Metadata, &str, &str)
         -> Result<(), crate::history::edit::ReplaceExistingError>,
 ) -> Result<(), String> {
     let expected_hash = if existing.is_some() {
@@ -729,16 +723,22 @@ fn atomic_export_checked_with_replace(
         .join(format!(".ccgui-write-{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut preserved_path = None;
     let mut recovery_record = None;
+    let mut staged_hash = None;
     let source = existing.map(|_| std::fs::File::open(target)
         .map_err(|e| format!("open export security metadata: {e}"))).transpose()?;
     let mut result = write_export_staged(&tmp, content, source.as_ref()).and_then(|()| {
+        let hash = export_file_hash(&tmp)
+            .map_err(|e| format!("Read staged export {}: {e}", tmp.display()))?;
+        staged_hash = Some(hash);
         check()?;
         if existing.is_some() {
             // Persist before the swap: recovery must not depend on another
             // successful write/rename after rollback has already failed.
             recovery_record = Some(create_export_recovery_record(target, &tmp)?);
             replace(
-                &tmp, target, existing.expect("checked above"), expected_hash.as_deref().expect("checked above"),
+                &tmp, target, existing.expect("checked above"),
+                expected_hash.as_deref().expect("checked above"),
+                staged_hash.as_deref().expect("hashed above"),
             ).map_err(|e| {
                 preserved_path = e.preserved_path.clone();
                 format!("Replace export: {e}{}", e.preserved_path.as_ref().map(|path| format!("; recoverable file preserved at {}", path.display())).unwrap_or_default())
@@ -750,11 +750,49 @@ fn atomic_export_checked_with_replace(
     // rename consumes the stage; hard_link and failed publication leave it.
     let mut keep_record = preserved_path.is_some();
     if preserved_path.as_deref() != Some(tmp.as_path()) {
-        if let Err(e) = std::fs::remove_file(&tmp) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                keep_record = true;
-                result = Err(format!("{}; remove staged export {}: {e}",
-                    result.err().unwrap_or_else(|| "Export written".into()), tmp.display()));
+        let mut remove_stage = true;
+        if let Some(expected) = staged_hash.as_deref() {
+            match std::fs::symlink_metadata(&tmp) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // A successful swap already consumed the staged file.
+                    remove_stage = false;
+                }
+                Err(error) => {
+                    remove_stage = false;
+                    keep_record = true;
+                    result = Err(format!(
+                        "{}; cannot verify staged export {} after rollback (target {}): {error}; both paths preserved",
+                        result.err().unwrap_or_else(|| "Export written".into()), tmp.display(), target.display()
+                    ));
+                }
+                Ok(_) => match export_file_hash(&tmp) {
+                    Ok(actual) if actual == expected => {}
+                    Ok(actual) => {
+                        remove_stage = false;
+                        keep_record = true;
+                        result = Err(format!(
+                            "{}; staged export {} no longer contains the staged bytes after rollback (target {}; expected hash {expected}, found {actual}); both paths preserved",
+                            result.err().unwrap_or_else(|| "Export written".into()), tmp.display(), target.display()
+                        ));
+                    }
+                    Err(error) => {
+                        remove_stage = false;
+                        keep_record = true;
+                        result = Err(format!(
+                            "{}; cannot verify staged export {} after rollback (target {}): {error}; both paths preserved",
+                            result.err().unwrap_or_else(|| "Export written".into()), tmp.display(), target.display()
+                        ));
+                    }
+                },
+            }
+        }
+        if remove_stage {
+            if let Err(e) = std::fs::remove_file(&tmp) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    keep_record = true;
+                    result = Err(format!("{}; remove staged export {}: {e}",
+                        result.err().unwrap_or_else(|| "Export written".into()), tmp.display()));
+                }
             }
         }
     }
@@ -1445,7 +1483,7 @@ mod tests {
             let selected = std::fs::metadata(&target).unwrap();
             let mut recorded_before_swap = Vec::new();
             let error = atomic_export_checked_with_replace(&target, "new export", Some(&selected), || Ok(()),
-                |temp, target, _, _| {
+                |temp, target, _, _, _| {
                     recorded_before_swap = std::fs::read(&record).unwrap();
                     let metadata: serde_json::Value = serde_json::from_slice(&recorded_before_swap).unwrap();
                     let native_displaced = crate::history::edit::export_displaced_path(temp);
@@ -1461,7 +1499,7 @@ mod tests {
                     let matched = if validation_error {
                         Err(std::io::Error::other("simulated validation error"))
                     } else { Ok(false) };
-                    crate::history::edit::finish_swapped_replacement(&displaced, matched, || {
+                    crate::history::edit::finish_swapped_replacement(&displaced, target, matched, None, || {
                         std::fs::write(target, "external winner").unwrap();
                         Err(std::io::Error::other("simulated rollback failure"))
                     })
@@ -1493,12 +1531,12 @@ mod tests {
         std::fs::write(&target, "original").unwrap();
         let selected = std::fs::metadata(&target).unwrap();
         let error = atomic_export_checked_with_replace(&target, "new", Some(&selected), || Ok(()),
-            |temp, target, _, _| {
+            |temp, target, _, _, staged_hash| {
                 let holding = dir.join("simulated-swap");
                 std::fs::rename(target, &holding).unwrap();
                 std::fs::rename(temp, target).unwrap();
                 std::fs::rename(&holding, temp).unwrap();
-                crate::history::edit::finish_swapped_replacement(temp, Ok(false), || {
+                crate::history::edit::finish_swapped_replacement(temp, target, Ok(false), Some(staged_hash), || {
                     std::fs::rename(target, &holding)?;
                     std::fs::rename(temp, target)?;
                     std::fs::rename(&holding, temp)
@@ -1507,6 +1545,94 @@ mod tests {
         assert!(error.contains("changed after selection"));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_rollback_race_preserves_external_versions_a_and_b() {
+        let dir = write_scratch();
+        let target = dir.join("report.md");
+        let original = b"original export!";
+        let version_a = b"version A export";
+        let version_b = b"version B export";
+        assert_eq!(original.len(), version_a.len());
+        std::fs::write(&target, original).unwrap();
+        let selected = std::fs::metadata(&target).unwrap();
+        let original_modified = selected.modified().unwrap();
+        let record = dir.join(format!(
+            ".ccgui-export-recovery-{}.json",
+            sha2::Sha256::digest(b"report.md").iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+        ));
+        let mut staged_path = None;
+        let mut recorded_before_swap = Vec::new();
+        let error = atomic_export_checked_with_replace(
+            &target, "staged export", Some(&selected), || Ok(()),
+            |temp, target, _selected, expected_hash, staged_hash| {
+                staged_path = Some(temp.to_path_buf());
+                recorded_before_swap = std::fs::read(&record).unwrap();
+                assert_eq!(staged_hash, export_file_hash(temp).unwrap());
+                assert_eq!(std::fs::read(temp).unwrap().as_slice(), &b"staged export"[..]);
+
+                // After the final check, an external writer replaces the target
+                // with A, keeping the same size and mtime as the original.
+                std::fs::write(target, version_a).unwrap();
+                std::fs::OpenOptions::new().write(true).open(target).unwrap()
+                    .set_modified(original_modified).unwrap();
+                assert_eq!(std::fs::metadata(target).unwrap().len(), selected.len());
+                assert_eq!(std::fs::metadata(target).unwrap().modified().unwrap(), original_modified);
+
+                // First swap exchanges the staged export with A.
+                let holding = dir.join("swap1-holding");
+                std::fs::rename(target, &holding).unwrap();
+                std::fs::rename(temp, target).unwrap();
+                std::fs::rename(&holding, temp).unwrap();
+                assert_eq!(std::fs::read(target).unwrap().as_slice(), &b"staged export"[..]);
+                assert_eq!(std::fs::read(temp).unwrap().as_slice(), &version_a[..]);
+
+                // While A is being verified, another thread renames B onto target.
+                let b_source = dir.join("version-b-source");
+                std::fs::write(&b_source, version_b).unwrap();
+                let (verification_started, wait_for_verification) = std::sync::mpsc::channel();
+                let (b_installed, wait_for_b) = std::sync::mpsc::channel();
+                let target_for_writer = target.to_path_buf();
+                let writer = std::thread::spawn(move || {
+                    wait_for_verification.recv().unwrap();
+                    std::fs::rename(&b_source, &target_for_writer).unwrap();
+                    b_installed.send(()).unwrap();
+                });
+                let a_bytes = std::fs::read(temp).unwrap();
+                verification_started.send(()).unwrap();
+                wait_for_b.recv().unwrap();
+                writer.join().unwrap();
+                assert_eq!(a_bytes.as_slice(), &version_a[..]);
+                assert_eq!(std::fs::read(target).unwrap().as_slice(), &version_b[..]);
+                let matched = Ok(export_file_hash(temp).unwrap() == expected_hash);
+
+                // Rollback swaps B into temp; the staged export was displaced.
+                crate::history::edit::finish_swapped_replacement(
+                    temp, target, matched, Some(staged_hash), || {
+                        let rollback_holding = dir.join("rollback-holding");
+                        std::fs::rename(target, &rollback_holding)?;
+                        std::fs::rename(temp, target)?;
+                        std::fs::rename(&rollback_holding, temp)
+                    },
+                )
+            },
+        ).unwrap_err();
+
+        let staged_path = staged_path.expect("replace was called");
+        assert_eq!(std::fs::read(&target).unwrap().as_slice(), &version_a[..], "A stays recoverable at target");
+        assert_eq!(std::fs::read(&staged_path).unwrap().as_slice(), &version_b[..], "B stays recoverable at staged path");
+        assert_eq!(std::fs::read(&record).unwrap(), recorded_before_swap, "recovery record retained");
+        assert!(error.contains(&target.display().to_string()), "{error}");
+        assert!(error.contains(&staged_path.display().to_string()), "{error}");
+        assert!(error.contains(&record.display().to_string()), "{error}");
+        let leftovers = std::fs::read_dir(&dir).unwrap()
+            .map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+        assert_eq!(leftovers.len(), 3, "only target, staged path, and record remain: {leftovers:?}");
+        assert!(leftovers.contains(&target));
+        assert!(leftovers.contains(&staged_path));
+        assert!(leftovers.contains(&record));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1648,41 +1774,238 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn export_overwrite_preserves_everyone_deny_write_acl() {
-        use std::ffi::{CStr, CString};
-        use std::os::fd::AsRawFd;
+    mod macos_acl {
+        pub(super) const ACL_TYPE_EXTENDED: libc::c_uint = 0x0000_0100;
+        pub(super) const ACL_EXTENDED_ALLOW: libc::c_uint = 1;
+        pub(super) const ACL_EXTENDED_DENY: libc::c_uint = 2;
+        pub(super) const ACL_READ_DATA: libc::c_uint = 0x2;
+        pub(super) const ACL_WRITE_DATA: libc::c_uint = 0x4;
+        pub(super) const ACL_ENTRY_FILE_INHERIT: libc::c_uint = 0x20;
+        pub(super) const ACL_ENTRY_DIRECTORY_INHERIT: libc::c_uint = 0x40;
+
+        #[repr(align(4))]
+        struct EveryoneUuid([u8; 16]);
+        static EVERYONE_UUID: EveryoneUuid = EveryoneUuid([
+            0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD,
+            0xEF, 0xAB, 0xCD, 0xEF, 0x00, 0x00, 0x00, 0x0C,
+        ]);
+
         unsafe extern "C" {
-            fn acl_from_text(text: *const libc::c_char) -> *mut libc::c_void;
-            fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
+            fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+            fn acl_create_entry(
+                acl_p: *mut *mut libc::c_void,
+                entry_p: *mut *mut libc::c_void,
+            ) -> libc::c_int;
+            fn acl_set_tag_type(
+                entry_d: *mut libc::c_void,
+                tag_type: libc::c_uint,
+            ) -> libc::c_int;
+            fn acl_set_qualifier(
+                entry_d: *mut libc::c_void,
+                tag_qualifier_p: *const libc::c_void,
+            ) -> libc::c_int;
+            fn acl_get_permset(
+                entry_d: *mut libc::c_void,
+                permset_p: *mut *mut libc::c_void,
+            ) -> libc::c_int;
+            fn acl_add_perm(
+                permset_d: *mut libc::c_void,
+                perm: libc::c_uint,
+            ) -> libc::c_int;
+            fn acl_get_flagset_np(
+                obj_p: *mut libc::c_void,
+                flagset_p: *mut *mut libc::c_void,
+            ) -> libc::c_int;
+            fn acl_add_flag_np(
+                flagset_d: *mut libc::c_void,
+                flag: libc::c_uint,
+            ) -> libc::c_int;
+            fn acl_set_file(
+                path_p: *const libc::c_char,
+                ty: libc::c_uint,
+                acl: *mut libc::c_void,
+            ) -> libc::c_int;
+            fn acl_get_file(
+                path_p: *const libc::c_char,
+                ty: libc::c_uint,
+            ) -> *mut libc::c_void;
             fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
-            fn acl_to_text(acl: *mut libc::c_void, len: *mut libc::ssize_t) -> *mut libc::c_char;
+            fn acl_to_text(
+                acl: *mut libc::c_void,
+                len_p: *mut libc::ssize_t,
+            ) -> *mut libc::c_char;
             fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
         }
-        fn text_for(file: &std::fs::File) -> String {
-            let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
-            assert!(!acl.is_null(), "fixture must have an extended ACL: {}", std::io::Error::last_os_error());
+
+        fn c_path(path: &std::path::Path) -> std::ffi::CString {
+            std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap()
+        }
+
+        fn build(
+            tag: libc::c_uint,
+            perm: libc::c_uint,
+            flags: &[libc::c_uint],
+        ) -> *mut libc::c_void {
+            let mut acl = unsafe { acl_init(1) };
+            assert!(
+                !acl.is_null(),
+                "create ACL: {}",
+                std::io::Error::last_os_error()
+            );
+            let mut entry: *mut libc::c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { acl_create_entry(&mut acl, &mut entry) },
+                0,
+                "add ACL entry: {}",
+                std::io::Error::last_os_error()
+            );
+            assert!(!entry.is_null(), "add ACL entry did not populate entry");
+            assert_eq!(
+                unsafe { acl_set_tag_type(entry, tag) },
+                0,
+                "set ACL tag: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                unsafe { acl_set_qualifier(entry, EVERYONE_UUID.0.as_ptr().cast::<libc::c_void>()) },
+                0,
+                "set everyone ACL qualifier: {}",
+                std::io::Error::last_os_error()
+            );
+            let mut permset: *mut libc::c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { acl_get_permset(entry, &mut permset) },
+                0,
+                "get ACL permset: {}",
+                std::io::Error::last_os_error()
+            );
+            assert!(!permset.is_null(), "get ACL permset returned null");
+            assert_eq!(
+                unsafe { acl_add_perm(permset, perm) },
+                0,
+                "add ACL permission: {}",
+                std::io::Error::last_os_error()
+            );
+            let mut flagset: *mut libc::c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { acl_get_flagset_np(entry, &mut flagset) },
+                0,
+                "get ACL flagset: {}",
+                std::io::Error::last_os_error()
+            );
+            assert!(!flagset.is_null(), "get ACL flagset returned null");
+            for flag in flags {
+                assert_eq!(
+                    unsafe { acl_add_flag_np(flagset, *flag) },
+                    0,
+                    "add ACL flag: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            acl
+        }
+
+        pub(super) fn set_path(
+            path: &std::path::Path,
+            tag: libc::c_uint,
+            perm: libc::c_uint,
+            flags: &[libc::c_uint],
+        ) {
+            let path = c_path(path);
+            let acl = build(tag, perm, flags);
+            let result = unsafe { acl_set_file(path.as_ptr(), ACL_TYPE_EXTENDED, acl) };
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                unsafe { acl_free(acl) },
+                0,
+                "free ACL fixture: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(result, 0, "install ACL fixture: {err}");
+        }
+
+        fn acl_text(acl: *mut libc::c_void) -> String {
             let text = unsafe { acl_to_text(acl, std::ptr::null_mut()) };
-            assert!(!text.is_null(), "read ACL text: {}", std::io::Error::last_os_error());
-            let value = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
-            unsafe { acl_free(text.cast()); acl_free(acl); }
+            if text.is_null() {
+                let err = std::io::Error::last_os_error();
+                assert_eq!(
+                    unsafe { acl_free(acl) },
+                    0,
+                    "free ACL handle: {}",
+                    std::io::Error::last_os_error()
+                );
+                panic!("read ACL text: {err}");
+            }
+            let value = unsafe { std::ffi::CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(
+                unsafe { acl_free(text.cast::<libc::c_void>()) },
+                0,
+                "free ACL text: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                unsafe { acl_free(acl) },
+                0,
+                "free ACL handle: {}",
+                std::io::Error::last_os_error()
+            );
             value
         }
+
+        pub(super) fn text_for_fd(file: &std::fs::File) -> String {
+            use std::os::fd::AsRawFd;
+            let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+            assert!(
+                !acl.is_null(),
+                "fixture must have an extended ACL: {}",
+                std::io::Error::last_os_error()
+            );
+            acl_text(acl)
+        }
+
+        pub(super) fn text_for_path(path: &std::path::Path) -> String {
+            let path = c_path(path);
+            let acl = unsafe { acl_get_file(path.as_ptr(), ACL_TYPE_EXTENDED) };
+            assert!(
+                !acl.is_null(),
+                "fixture must have an extended ACL: {}",
+                std::io::Error::last_os_error()
+            );
+            acl_text(acl)
+        }
+
+        pub(super) fn assert_no_fd_acl(file: &std::fs::File) {
+            use std::os::fd::AsRawFd;
+            let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+            let err = std::io::Error::last_os_error();
+            if !acl.is_null() {
+                assert_eq!(
+                    unsafe { acl_free(acl) },
+                    0,
+                    "free unexpected ACL: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            assert!(acl.is_null(), "new export must have no extended ACL: {err}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn export_overwrite_preserves_everyone_deny_write_acl() {
         let scratch = write_scratch();
         let target = scratch.join("export.json");
         std::fs::write(&target, "old").unwrap();
         let source = std::fs::OpenOptions::new().read(true).write(true).open(&target).unwrap();
-        let spec = CString::new("everyone deny write").unwrap();
-        let acl = unsafe { acl_from_text(spec.as_ptr()) };
-        assert!(!acl.is_null(), "create everyone deny ACL: {}", std::io::Error::last_os_error());
-        assert_eq!(unsafe { acl_set_fd(source.as_raw_fd(), acl) }, 0, "install ACL fixture: {}", std::io::Error::last_os_error());
-        unsafe { acl_free(acl); }
-        let before = text_for(&source);
+        macos_acl::set_path(&target, macos_acl::ACL_EXTENDED_DENY, macos_acl::ACL_WRITE_DATA, &[]);
+        let before = macos_acl::text_for_fd(&source);
         assert!(before.contains("everyone deny") && before.contains("write"), "fixture ACL: {before}");
         let original = source.metadata().unwrap();
         atomic_export_checked(&target, "new sensitive export", Some(&original), || Ok(())).unwrap();
         let saved = std::fs::File::open(&target).unwrap();
-        assert_eq!(text_for(&saved), before, "the entire ACL must survive unchanged");
+        assert_eq!(macos_acl::text_for_fd(&saved), before, "the entire ACL must survive unchanged");
         use std::os::unix::fs::MetadataExt;
         let updated = saved.metadata().unwrap();
         assert_eq!(updated.mode() & 0o7777, original.mode() & 0o7777);
@@ -1694,30 +2017,31 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn new_export_clears_inherited_acl_before_publishing() {
-        use std::ffi::CString;
-        use std::os::fd::AsRawFd;
-        unsafe extern "C" {
-            fn acl_from_text(text: *const libc::c_char) -> *mut libc::c_void;
-            fn acl_set_file(path: *const libc::c_char, ty: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
-            fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
-            fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
-        }
         let scratch = write_scratch();
         let dir = scratch.join("inherited");
         std::fs::create_dir(&dir).unwrap();
-        let spec = CString::new("everyone allow read file_inherit directory_inherit").unwrap();
-        let acl = unsafe { acl_from_text(spec.as_ptr()) };
-        assert!(!acl.is_null(), "create inheritable ACL: {}", std::io::Error::last_os_error());
-        let path = CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
-        // Darwin defines ACL_TYPE_EXTENDED as 0x00000100.
-        assert_eq!(unsafe { acl_set_file(path.as_ptr(), 0x0000_0100, acl) }, 0, "install inherited ACL fixture: {}", std::io::Error::last_os_error());
-        unsafe { acl_free(acl); }
+        macos_acl::set_path(
+            &dir,
+            macos_acl::ACL_EXTENDED_ALLOW,
+            macos_acl::ACL_READ_DATA,
+            &[
+                macos_acl::ACL_ENTRY_FILE_INHERIT,
+                macos_acl::ACL_ENTRY_DIRECTORY_INHERIT,
+            ],
+        );
+        let before = macos_acl::text_for_path(&dir);
+        assert!(
+            before.contains("everyone allow")
+                && before.contains("read")
+                && before.contains("file_inherit")
+                && before.contains("directory_inherit"),
+            "fixture ACL: {before}"
+        );
         let target = dir.join("new-export.json");
         atomic_export_checked(&target, "sensitive export", None, || Ok(())).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "sensitive export");
         let file = std::fs::File::open(&target).unwrap();
-        let inherited = unsafe { acl_get_fd(file.as_raw_fd()) };
-        assert!(inherited.is_null(), "new export must have no extended ACL: {}", std::io::Error::last_os_error());
+        macos_acl::assert_no_fd_acl(&file);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(scratch);

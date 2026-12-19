@@ -818,14 +818,58 @@ pub(super) fn load_session_page_blocking(
     Ok(page_from_cached(&cached, limit, before_seq))
 }
 
+/// Codex export snapshots fail closed on malformed or truncated JSONL records,
+/// while history browsing keeps skipping bad lines. A genuinely empty snapshot
+/// is complete and remains exportable.
+fn validate_codex_export_snapshot(path: &Path) -> Result<(), String> {
+    use std::io::BufRead;
+    let reader = super::extract::open_line_reader("codex", path)?;
+    for (line, text) in reader.lines().enumerate() {
+        let text = text.map_err(|error| {
+            format!(
+                "incomplete Codex transcript {} line {}: {error}",
+                path.display(),
+                line + 1
+            )
+        })?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        serde_json::from_str::<serde_json::Value>(trimmed).map_err(|error| {
+            format!(
+                "incomplete Codex transcript {} line {}: {error}",
+                path.display(),
+                line + 1
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn parse_export_snapshot(
+    engine: &str,
+    path: &Path,
+    accepted_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    match engine {
+        "claude" => super::extract::parse_claude_session_for_export(path, accepted_frames),
+        "codex" => {
+            validate_codex_export_snapshot(path)?;
+            parse_session_file(engine, path, accepted_frames)
+        }
+        _ => parse_session_file(engine, path, accepted_frames),
+    }
+}
+
 /// Force one fresh parse and retain it for every page of a local export.
 pub(super) fn local_markdown_snapshot(
     db: &crate::db::Db, engine: &str, session_id: &str,
 ) -> Result<Arc<CachedSession>, String> {
     let path = session_file_path(db, engine, session_id)?;
     let (frames, signature) = db.accepted_internal_frames(engine, session_id)?;
-    if engine == "claude" {
-        let mut parsed = super::extract::parse_claude_session_for_export(&path, &frames)?;
+    if matches!(engine, "claude" | "codex") {
+        let mut parsed = parse_export_snapshot(engine, &path, &frames)?;
         super::images::externalize_messages(&mut parsed.messages);
         let fold = subagent_fold(&parsed.messages);
         return Ok(Arc::new(CachedSession { parsed, fold, footprint: 0 }));
@@ -985,11 +1029,7 @@ pub(super) fn markdown_snapshot_from_bytes(
     drop(file);
     let parsed = written.map_err(|e| format!("写入导出快照失败: {e}"))
         .and_then(|()| {
-            let mut parsed = if engine == "claude" {
-                super::extract::parse_claude_session_for_export(&path, accepted_frames)?
-            } else {
-                parse_session_file(engine, &path, accepted_frames)?
-            };
+            let mut parsed = parse_export_snapshot(engine, &path, accepted_frames)?;
             parsed.messages.retain(|message| matches!(message.role.as_str(), "user" | "assistant"));
             super::images::externalize_messages(&mut parsed.messages);
             Ok(parsed)
@@ -3051,6 +3091,64 @@ mod tests {
             "opencode", &other, &HashSet::new(), "", false,
         ).unwrap()));
         drop(conn);
+    }
+
+    const CODEX_USER_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+    const CODEX_COMPLETE_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"complete"}]}}"#;
+    const CODEX_TRUNCATED_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"truncated"}]}"#;
+
+    fn truncated_codex_transcripts() -> [String; 2] {
+        [
+            CODEX_TRUNCATED_ASSISTANT_RECORD.to_string(),
+            format!("{CODEX_USER_RECORD}\n{CODEX_TRUNCATED_ASSISTANT_RECORD}"),
+        ]
+    }
+
+    #[test]
+    fn codex_local_markdown_export_snapshot_rejects_truncated_assistant_records() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        for (index, transcript) in truncated_codex_transcripts().into_iter().enumerate() {
+            let id = format!("codex-truncated-local-{index}");
+            let file = scratch.0.join(format!("{id}.jsonl"));
+            std::fs::write(&file, transcript).unwrap();
+            register_history_source(&db, "codex", &id, &file);
+            let error = local_markdown_snapshot(&db, "codex", &id)
+                .err()
+                .expect("truncated Codex export snapshot must fail closed");
+            assert!(error.contains("incomplete Codex transcript"), "{error}");
+            let page = load_session_page_blocking(&db, "codex", &id, None, None, true).unwrap();
+            assert_eq!(page.messages.len(), index);
+        }
+    }
+
+    #[test]
+    fn codex_remote_markdown_export_snapshot_rejects_truncated_assistant_records() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("remote-snapshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        for transcript in truncated_codex_transcripts() {
+            let error = markdown_snapshot_from_bytes(
+                &dir,
+                "codex",
+                &HashSet::new(),
+                transcript.as_bytes(),
+            )
+            .err()
+            .expect("truncated remote Codex export snapshot must fail closed");
+            assert!(error.contains("incomplete Codex transcript"), "{error}");
+        }
+        let complete = markdown_snapshot_from_bytes(
+            &dir,
+            "codex",
+            &HashSet::new(),
+            format!("{CODEX_USER_RECORD}\n{CODEX_COMPLETE_ASSISTANT_RECORD}\n").as_bytes(),
+        )
+        .expect("a complete Codex snapshot stays exportable");
+        assert_eq!(page_from_cached(&complete, None, None).messages.len(), 2);
+        let empty = markdown_snapshot_from_bytes(&dir, "codex", &HashSet::new(), b"")
+            .expect("a genuinely empty Codex snapshot stays exportable");
+        assert!(page_from_cached(&empty, None, None).messages.is_empty());
     }
 
     #[test]
