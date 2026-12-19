@@ -202,6 +202,24 @@ impl Turn {
             if self.skipped.contains(&path) {
                 continue;
             }
+            let root = self.root().map(|root| {
+                let path: &std::path::Path = root.as_ref();
+                path.to_path_buf()
+            });
+            let skipped_alias = self.skipped.iter().any(|skipped| {
+                skipped != &path
+                    && match root
+                        .as_deref()
+                        .and_then(|root| same_file(root, skipped, &path))
+                    {
+                        Some(same) => same,
+                        None => path_alias(skipped, &path),
+                    }
+            });
+            if skipped_alias {
+                self.skip(path);
+                continue;
+            }
             let current = self.root().and_then(|root| read_file(root, &path).ok());
             let Some(current) = current else {
                 self.skip(path);
@@ -225,10 +243,43 @@ impl Turn {
                 continue;
             }
             let after = current.map(|file| file.stamp);
-            if let Some(earlier) = self.files.get_mut(&path) {
+            let mut same_entries = Vec::new();
+            let mut unresolved_aliases = Vec::new();
+            for existing in self.files.keys().cloned().collect::<Vec<_>>() {
+                if existing == path {
+                    same_entries.push(existing);
+                    continue;
+                }
+                match root
+                    .as_deref()
+                    .and_then(|root| same_file(root, &existing, &path))
+                {
+                    Some(true) => same_entries.push(existing),
+                    Some(false) => {}
+                    None if path_alias(&existing, &path) => {
+                        unresolved_aliases.push(existing);
+                    }
+                    None => {}
+                }
+            }
+            if !unresolved_aliases.is_empty() || same_entries.len() > 1 {
+                for alias in same_entries.into_iter().chain(unresolved_aliases) {
+                    if alias != path {
+                        self.skip(alias);
+                    }
+                }
+                self.skip(path);
+                continue;
+            }
+            if let Some(existing) = same_entries.pop() {
+                let earlier = self
+                    .files
+                    .get_mut(&existing)
+                    .expect("matched snapshot entry");
                 if earlier.after.as_ref() == before.as_ref().map(|file| &file.stamp) {
                     earlier.after = after;
                 } else {
+                    self.skip(existing);
                     self.skip(path);
                 }
             } else {
@@ -246,6 +297,47 @@ impl Turn {
 
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn same_file<P: AsRef<std::path::Path>, Q: AsRef<std::path::Path>>(
+    root: &std::path::Path,
+    left: P,
+    right: Q,
+) -> Option<bool> {
+    let left = root.join(left.as_ref());
+    let right = root.join(right.as_ref());
+    if left == right {
+        return Some(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let left = std::fs::metadata(left).ok()?;
+        let right = std::fs::metadata(right).ok()?;
+        Some(left.dev() == right.dev() && left.ino() == right.ino())
+    }
+    #[cfg(windows)]
+    {
+        let left = std::fs::canonicalize(left).ok()?;
+        let right = std::fs::canonicalize(right).ok()?;
+        Some(left == right)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (left, right);
+        None
+    }
+}
+
+fn path_alias<P: AsRef<std::path::Path>, Q: AsRef<std::path::Path>>(
+    left: P,
+    right: Q,
+) -> bool {
+    let left: &std::path::Path = left.as_ref();
+    let right: &std::path::Path = right.as_ref();
+    let left = left.to_string_lossy();
+    let right = right.to_string_lossy();
+    same_path(&left, &right)
 }
 
 pub(super) fn start(

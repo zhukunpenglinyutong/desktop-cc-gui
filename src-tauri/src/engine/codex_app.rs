@@ -4896,6 +4896,44 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     }
 
     #[tokio::test]
+    async fn status_only_file_change_completion_applies_to_all_planned_paths() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        handle_item(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "type": "fileChange", "id": "legacy", "status": "inProgress",
+                "changes": [
+                    {"path": "me.txt", "diff": "+me"},
+                    {"path": "other.txt", "diff": "+other"},
+                ],
+            }),
+            false,
+            None,
+        );
+        handle_item(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({"type": "fileChange", "id": "legacy", "status": "completed"}),
+            true,
+            None,
+        );
+        let rows = tool_rows(&core, &emitter);
+        assert_eq!(rows.len(), 4);
+        let (starts, receipts) = rows.split_at(2);
+        for (start, receipt) in starts.iter().zip(receipts) {
+            let result = &receipt.2;
+            assert_eq!(result["status"], "completed");
+            assert!(result.get("isError").is_none());
+            assert_eq!(result["details"]["path"], start.1["path"]);
+        }
+    }
+
+    #[tokio::test]
     async fn identical_commands_keep_distinct_ids_and_exit_codes() {
         let (core, _registry, emitter) = test_core();
         let mut state = TurnState::new(None);
