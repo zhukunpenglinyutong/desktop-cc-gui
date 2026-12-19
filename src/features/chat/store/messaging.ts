@@ -699,6 +699,39 @@ export function createMessagingActions(
         result.sessionId && !tab.sessionId
           ? sessionKey(engine, result.sessionId, tab.workspacePath)
           : key);
+      const adoptedKey = result.sessionId && !tab.sessionId
+        ? sessionKey(engine, result.sessionId, tab.workspacePath)
+        : null;
+      const settledKey = get().bySession[liveKey]
+        ? liveKey
+        : adoptedKey && get().bySession[adoptedKey]
+          ? adoptedKey
+          : null;
+      // A legacy backend can finish under its own run id while the provisional
+      // launch id is still routed. The terminal event then saw that provisional
+      // route as a concurrent run and left this session streaming. The late
+      // acknowledgement retires both P and R; if no genuine run is still
+      // routed, restore idle and release the queue exactly once.
+      const lateAckKey =
+        result.runId !== requestedRunId &&
+        settled &&
+        settledKey &&
+        pendingSends.get(key) === pendingSend &&
+        !pendingSend.cancelled &&
+        !get().bySession[settledKey]?.interrupted
+          ? settledKey
+          : null;
+      if (lateAckKey) {
+        runRouting.delete(result.runId);
+        untrackRun(result.runId);
+        if (routedRunsFor(lateAckKey).length === 0) {
+          patchSession(set, lateAckKey, { streaming: false, turnStartedAt: null });
+          set((s) => ({
+            streamingByKey: setSessionFlag(s.streamingByKey, lateAckKey, false),
+          }));
+          drainQueue(lateAckKey);
+        }
+      }
       if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
         clearPendingSessionMetadata(hookRunId);
         clearPendingSessionMetadata(requestedRunId);
