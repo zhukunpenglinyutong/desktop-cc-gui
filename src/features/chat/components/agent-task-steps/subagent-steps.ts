@@ -183,12 +183,14 @@ export function deriveAgentTaskSteps(
       );
       if (boundToCurrentRun) return true;
       if (ambiguousStatusIds.has(id) && !boundToCurrentRun) {
-        const sourceDispatches = statusRowDispatches.get(message);
-        if (sourceDispatches) {
+        // A page without its own dispatch record cannot identify the run a
+        // receipt belongs to. Fall through to the clock check below instead
+        // of rejecting the retry's own completion.
+        const sourceDispatch = statusRowDispatches.get(message)?.get(id);
+        if (sourceDispatch) {
           const owner = owners.get(id);
-          const sourceDispatch = sourceDispatches.get(id);
           const currentDispatch = owner && dispatchMessages.get(owner);
-          if (!sourceDispatch || !currentDispatch || staleDispatches.has(sourceDispatch)) return false;
+          if (!currentDispatch || staleDispatches.has(sourceDispatch)) return false;
           if (JSON.stringify(sourceDispatch.args ?? null) !== JSON.stringify(currentDispatch.args ?? null)) return false;
           const sourceTime = parseTimestampMs(sourceDispatch.ts);
           const sameDispatch = sourceDispatch === currentDispatch;
@@ -196,11 +198,11 @@ export function deriveAgentTaskSteps(
           // run's terminal report; identical args cannot separate the runs.
           const previousBoundary = priorTerminalTime.get(id) ?? priorDispatchTime.get(id);
           if (!sameDispatch && sourceTime !== undefined && previousBoundary !== undefined &&
-            sourceTime <= previousBoundary) return false;
-          // Refresh merges live rows ahead of the page, so a page carrying only
-          // a late receipt can name the local retry as its source. A receipt
-          // cannot predate its source dispatch on the source clock.
-          if (reportTime !== undefined && sourceTime !== undefined && reportTime < sourceTime) return false;
+            sourceTime <= previousBoundary) {
+            const retryTime = redispatchTime.get(id);
+            if (reportTime === undefined || reportTime <= previousBoundary ||
+              retryTime === undefined || reportTime < retryTime) return false;
+          }
           return true;
         }
         const previousTerminal = priorTerminalTime.get(id);

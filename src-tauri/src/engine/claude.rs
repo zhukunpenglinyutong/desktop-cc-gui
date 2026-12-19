@@ -488,12 +488,12 @@ impl ClaudeEngine {
                         ) {
                             let current = running.get(task_id).cloned();
                             match backgrounded {
-                                Some(true) => {
+                                true => {
                                     if started || event_run_id.is_some() || current.is_none() {
                                         running.insert(task_id.to_string(), event_run_id.clone());
                                     }
                                 }
-                                Some(false) if started || current.as_ref() == Some(&event_run_id) => {
+                                false if started || current.as_ref() == Some(&event_run_id) => {
                                     running.remove(task_id);
                                 }
                                 _ => {}
