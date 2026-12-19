@@ -1324,6 +1324,7 @@ export function settleOrphanedRuns(
   for (const [runId, key] of orphaned) {
     runRouting.delete(runId);
     untrackRun(runId);
+    rejectedStopRuns.delete(runId);
     recordTerminal(runId, "error", true);
     if (askLoops.get(key)?.runId === runId) askLoops.delete(key);
     const ids = byKey.get(key);
@@ -1498,9 +1499,10 @@ function onError(
   // Failed turns can still create a transcript; index it just as onDone does.
   ipc.rescanSessions().catch(() => {});
   deps.markUnseenIfBackground(key);
+  const stopRejected = rejectedStopRuns.delete(event.runId);
   dispatchNormalized(event);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
-  if (!prev.interrupted) {
+  if (!prev.interrupted || stopRejected) {
     if (looksLikeDisconnection(rawError)) {
       void notifyInterrupted(key, errorMessage);
     } else {
@@ -1511,8 +1513,8 @@ function onError(
   // An error settles the turn exactly like done does — the messages typed
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
-  // own call: that queue stays parked.
-  if (!prev.interrupted && !continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+  // own call: that queue stays parked, even when the stop was rejected.
+  if (!prev.interrupted && !stopRejected && !continuing && !prev.deliveryUncertain) deps.drainQueue(key);
   deps.refreshSubagentStatus?.(key);
 }
 
@@ -2141,8 +2143,11 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   // The run is over: drop its routing entry so the map cannot grow forever.
   runRouting.delete(event.runId);
   const reloadIncompleteEarly = incompleteEarlyRuns.delete(event.runId);
-  const cancelled = prev.interrupted && !rejectedStopRuns.has(event.runId);
-  rejectedStopRuns.delete(event.runId);
+  // A rejected Stop keeps the queue parked even when the turn itself finishes
+  // normally. Keep that intent separate from `interrupted`, which is restored
+  // before a terminal that raced the stop is replayed.
+  const stopRejected = rejectedStopRuns.delete(event.runId);
+  const cancelled = prev.interrupted && !stopRejected;
   dispatchNormalized(event, { status: cancelled ? "cancelled" : "completed" });
   finishRunLifecycle(event.runId, cancelled ? "cancelled" : "completed", undefined, event.sessionId);
   untrackRun(event.runId);
@@ -2154,14 +2159,15 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   // 复盘由记忆模块判断（features/bots/memory-review.ts）。
   deps.turnSettled?.(key);
   // An interrupted turn settles here too: keep the queue parked — the user
-  // stopped the session, the next message is theirs to send.
-  if (!prev.interrupted) {
+  // stopped the session, the next message is theirs to send. A rejected Stop
+  // is a normal completion, but its queue stays parked as well.
+  if (!cancelled) {
     const finalMessages = deps.get().bySession[key]?.messages ?? [];
     // A card this turn ended on (question, plan review, trailing grant) may
     // have raised its own notice already; notifyTurnComplete skips the second.
     const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
     void notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
-    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+    if (!continuing && !prev.deliveryUncertain && !stopRejected) deps.drainQueue(key);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP
     // `usage_update` only carries total `used`/`size` without the per-bucket

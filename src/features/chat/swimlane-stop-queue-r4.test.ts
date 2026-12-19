@@ -1,0 +1,262 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createStore } from "zustand/vanilla";
+import { ipc, type Message, type SessionPage } from "@/lib/ipc";
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
+import { resetPluginBusForTests } from "@/features/plugins/runtime/events";
+import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
+import { deriveAgentTaskSteps } from "./components/agent-task-steps";
+import { statusRowDispatches } from "./components/agent-task-steps/history";
+import { useChatStore } from "./store";
+import type { LoadHistoryPage } from "./store/context";
+import {
+  handleEngineEvents,
+  interruptingRunTerminals,
+  rejectedStopRuns,
+  settledRuns,
+  type EngineEventDeps,
+} from "./store/engine-events";
+import { sessionKey } from "./store/persistence";
+import { createSessionActions } from "./store/sessions";
+import { EMPTY_SESSION, runRouting, untrackRun } from "./store/stream";
+import { createTabActions } from "./store/tabs";
+import type { ChatStore } from "./store/types";
+
+vi.mock("@/lib/ipc", () => ({
+  AGENT_STATUS_ROLE: "__agent_status__",
+  ipc: {
+    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
+    interruptSession: vi.fn(async () => true),
+    rememberSessionModel: vi.fn(async () => {}),
+    rememberSessionEffort: vi.fn(async () => {}),
+    listWorkspaces: vi.fn(async () => []),
+    listEngines: vi.fn(async () => []),
+    listPendingPlanReviews: vi.fn(async () => []),
+    listSessions: vi.fn(async () => []),
+    listArchivedSessions: vi.fn(async () => []),
+    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
+    getAppSettings: vi.fn(async () => ({})),
+    updateAppSettings: vi.fn(async () => {}),
+    rescanSessions: vi.fn(async () => {}),
+    getCliConfig: vi.fn(async () => null),
+  },
+}));
+
+vi.mock("@/lib/events", () => ({
+  listenEngineEvents: vi.fn(async () => () => {}),
+  listenSessionsChanged: vi.fn(async () => () => {}),
+  listenComputerUseEscape: vi.fn(async () => () => {}),
+}));
+
+const WS = "/tmp/ws";
+
+function engineDeps(drainQueue: (key: string) => void = () => {}): EngineEventDeps {
+  return {
+    set: (fn) => useChatStore.setState(fn),
+    get: () => useChatStore.getState(),
+    drainQueue,
+    markUnseenIfBackground: () => {},
+    upsertSessionMeta: () => {},
+  };
+}
+
+describe("Item 3: rejected Stop keeps the queued message parked", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    for (const id of runRouting.keys()) untrackRun(id);
+    runRouting.clear();
+    settledRuns.clear();
+    rejectedStopRuns.clear();
+    interruptingRunTerminals.clear();
+    resetPluginBusForTests();
+    vi.clearAllMocks();
+    vi.mocked(ipc.interruptSession).mockResolvedValue(true);
+    useChatStore.setState({
+      initialized: false,
+      openTabs: [],
+      active: null,
+      activeEngine: "claude",
+      workspaceDefaultEngines: {},
+      unavailableNewChat: null,
+      models: { omp: "kimi-k3" },
+      providers: {},
+      efforts: {},
+      archivedSessionKeys: {},
+      pendingPlanReviewsByKey: {},
+      bySession: {},
+      streamingByKey: {},
+      retryingByKey: {},
+      forkingByKey: {},
+      unseen: {},
+      drafts: {},
+      restoredSessionKeys: {},
+      createdSessionKeys: {},
+      sessionContributions: {},
+      pendingRuntimeSwitch: null,
+    });
+  });
+
+  async function prepareRun(sessionId: string, runId: string) {
+    const tab = { engine: "claude", sessionId, workspacePath: WS };
+    const key = sessionKey(tab.engine, sessionId, WS);
+    useChatStore.setState({ active: tab, openTabs: [tab], activeEngine: tab.engine });
+    const started: string[] = [];
+    const finished: Array<{ turnId: string; status: string }> = [];
+    const dispose = registerTurnHooks(`test.${sessionId}`, {
+      onTurnStarted: (event) => { started.push(event.turnId); },
+      afterTurn: (event) => { finished.push({ turnId: event.turnId, status: event.status }); },
+    });
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId });
+    await useChatStore.getState().send("message 1", []);
+    useChatStore.setState((state) => ({
+      bySession: {
+        ...state.bySession,
+        [key]: {
+          ...state.bySession[key],
+          queue: [{ id: "q-2", text: "queued message 2", images: [], queuedAt: 1 }],
+        },
+      },
+    }));
+    return { tab, key, runId, started, finished, dispose };
+  }
+
+  it("keeps message 2 queued and reports one completion when Stop is rejected before done", async () => {
+    const { tab, key, runId, started, finished, dispose } = await prepareRun("stop-before-done", "run-before-done");
+    try {
+      vi.mocked(ipc.interruptSession).mockResolvedValue(false);
+      await expect(useChatStore.getState().interrupt(tab, runId)).rejects.toThrow("run_stop_failed");
+
+      const drainQueue = vi.fn();
+      handleEngineEvents([{
+        runId, sessionId: tab.sessionId, engine: tab.engine, seq: 1,
+        kind: "done", data: { usage: null },
+      }], engineDeps(drainQueue));
+      await Promise.resolve();
+
+      expect(drainQueue).not.toHaveBeenCalled();
+      expect(useChatStore.getState().bySession[key].queue.map((item) => item.id)).toEqual(["q-2"]);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(finished).toEqual([{ turnId: started[0], status: "completed" }]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("keeps message 2 queued and reports one completion when Stop is rejected after done", async () => {
+    const { tab, key, runId, started, finished, dispose } = await prepareRun("stop-after-done", "run-after-done");
+    try {
+      const ack = Promise.withResolvers<boolean>();
+      vi.mocked(ipc.interruptSession).mockReturnValueOnce(ack.promise);
+      const stopping = useChatStore.getState().interrupt(tab, runId);
+      await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledWith(runId));
+
+      handleEngineEvents([{
+        runId, sessionId: tab.sessionId, engine: tab.engine, seq: 1,
+        kind: "done", data: { usage: null },
+      }], engineDeps());
+      await Promise.resolve();
+      expect(finished).toEqual([]);
+
+      ack.resolve(false);
+      await expect(stopping).resolves.toBe(false);
+      await Promise.resolve();
+
+      expect(useChatStore.getState().bySession[key].queue.map((item) => item.id)).toEqual(["q-2"]);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(finished).toEqual([{ turnId: started[0], status: "completed" }]);
+    } finally {
+      dispose();
+    }
+  });
+});
+
+describe("Item 6: OMP same-name/same-args retry store attribution", () => {
+  const KEY = "omp/session-r4";
+  const TAB = { engine: "omp", sessionId: "session-r4", workspacePath: "/tmp/workspace" };
+
+  function dispatch(seq: number, ts: string): Message {
+    return {
+      seq, role: "tool", text: "task · Dispatching workers", ts,
+      args: { tasks: [{ name: "Worker", task: "same task" }] },
+    };
+  }
+
+  function receipt(seq: number, status: string, ts: string): Message {
+    return {
+      seq, role: AGENT_STATUS_ROLE, text: "", ts,
+      result: { details: { jobs: [{ id: "Worker", status }] } },
+    };
+  }
+
+  function page(messages: Message[]): SessionPage {
+    return { messages, subagentHistory: [], nextBefore: null };
+  }
+
+  function setupOmp(messages: Message[]) {
+    const store = createStore<ChatStore>(() => ({
+      archivedSessionKeys: {},
+      pendingPlanReviewsByKey: {},
+      bySession: { [KEY]: { ...EMPTY_SESSION, messages, subagentHistory: [], nextBefore: 77 } },
+      openTabs: [TAB], active: TAB, activeEngine: "omp", sessions: [], unseen: {}, providers: {}, models: {},
+      restoredSessionKeys: { [KEY]: true }, streamingByKey: {}, retryingByKey: {},
+    }) as unknown as ChatStore);
+    const loadHistoryPage = vi.fn<LoadHistoryPage>(async () => page([]));
+    const tabs = createTabActions({ set: store.setState, get: store.getState });
+    store.subscribe(tabs.onClosedTabChange);
+    const actions = createSessionActions({
+      set: store.setState,
+      get: store.getState,
+      loadHistoryPage,
+      eventTeardowns: [],
+      activateTab: tabs.activateTab,
+      removeTab: tabs.removeTab,
+      forgetClosedTab: tabs.forgetClosedTab,
+      drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(),
+      turnSettled: vi.fn(),
+    });
+    store.setState(actions);
+    return { store, actions, loadHistoryPage };
+  }
+
+  const first = dispatch(1, "2026-12-16T00:09:00Z");
+  const failed = receipt(2, "failed", "2026-12-16T00:09:00Z");
+  const retry = dispatch(4, "2026-12-16T00:10:00Z");
+  const live: Message[] = [first, failed, { seq: 3, role: "user", text: "retry", ts: null }, retry];
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it("does not complete the 00:10 retry from a 00:09:30 receipt on a page without the old dispatch", async () => {
+    const { store, actions, loadHistoryPage } = setupOmp(live);
+    loadHistoryPage.mockResolvedValueOnce(page([receipt(5, "completed", "2026-12-16T00:09:30Z")]));
+
+    await actions.refreshSubagentStatus(KEY);
+
+    const session = store.getState().bySession[KEY];
+    const folded = session.messages.find((row) => row.ts === "2026-12-16T00:09:30Z");
+    expect(folded).toBeDefined();
+    expect(statusRowDispatches.get(folded!)?.get("Worker")).toBeNull();
+    expect(
+      deriveAgentTaskSteps([...session.subagentHistory, ...session.messages], false, "omp")
+        .map((step) => step.state),
+    ).toEqual(["failed", "active"]);
+  });
+
+  it("attributes the 00:09:30 receipt to the matching store dispatch, not the live retry", async () => {
+    const { store, actions, loadHistoryPage } = setupOmp(live);
+    loadHistoryPage.mockResolvedValueOnce(page([
+      dispatch(1, "2026-12-16T00:09:00Z"),
+      receipt(5, "completed", "2026-12-16T00:09:30Z"),
+    ]));
+
+    await actions.refreshSubagentStatus(KEY);
+
+    const session = store.getState().bySession[KEY];
+    const folded = session.messages.find((row) => row.ts === "2026-12-16T00:09:30Z");
+    expect(folded).toBeDefined();
+    expect(statusRowDispatches.get(folded!)?.get("Worker")).toBe(first);
+  });
+});
