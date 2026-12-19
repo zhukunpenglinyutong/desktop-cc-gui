@@ -445,6 +445,49 @@ function statusRowSignature(message: Message): string | null {
   }
 }
 
+function isDispatchForJob(row: Message, jobId: string): boolean {
+  return row.role === "tool" && dispatchRefsFromArgs(row.args).some((ref) => ref.id === jobId);
+}
+
+/** Two rows from the engine transcript describe the same dispatch even when
+ *  one came from a cached page and the other from the fresh read. */
+function sameDispatchRow(left: Message, right: Message): boolean {
+  if (left === right) return true;
+  if (left.role !== "tool" || right.role !== "tool") return false;
+  if (left.seq !== right.seq || (left.ts ?? null) !== (right.ts ?? null)) return false;
+  if ((left.toolCallId ?? null) !== (right.toolCallId ?? null)) return false;
+  return JSON.stringify(left.args ?? null) === JSON.stringify(right.args ?? null);
+}
+
+/** Resolve the dispatch a status receipt followed in the source transcript to
+ *  the matching row in the store's history. The page carries every older
+ *  delegation in source order, so a receipt belongs to the last dispatch
+ *  before it there — never to a newer local dispatch that merely shares the
+ *  same name and arguments. */
+function sourceDispatchFor(
+  sourceHistory: Message[],
+  storeHistory: Message[],
+  source: Message,
+  jobId: string,
+): Message | null {
+  const sourceIndex = sourceHistory.indexOf(source);
+  if (sourceIndex < 0) return null;
+  const sourceDispatches = sourceHistory.slice(0, sourceIndex).filter((row) => isDispatchForJob(row, jobId));
+  if (sourceDispatches.length === 0) return null;
+  const storeDispatches = storeHistory.filter((row) => isDispatchForJob(row, jobId));
+  let matched = 0;
+  while (
+    matched < sourceDispatches.length &&
+    matched < storeDispatches.length &&
+    sameDispatchRow(sourceDispatches[matched], storeDispatches[matched])
+  ) matched++;
+  if (matched === sourceDispatches.length) return storeDispatches[matched - 1];
+  const sourceRemaining = sourceDispatches.length - matched;
+  const storeRemaining = storeDispatches.length - matched;
+  if (storeRemaining >= sourceRemaining) return storeDispatches[matched + sourceRemaining - 1];
+  return sourceDispatches[sourceDispatches.length - 1];
+}
+
 function freshStatusRows(
   current: Message[],
   pageMessages: Message[],
@@ -517,10 +560,7 @@ function freshStatusRows(
     transcriptRows.add(appended);
     const dispatches = new Map<string, Message | null>();
     for (const job of jobs) {
-      const dispatchesBeforeReceipt = transcript.slice(0, transcript.indexOf(source)).filter((row) =>
-        row.role === "tool" && dispatchRefsFromArgs(row.args).some((ref) => ref.id === job.id),
-      );
-      dispatches.set(job.id, dispatchesBeforeReceipt.at(-1) ?? null);
+      dispatches.set(job.id, sourceDispatchFor(pageMessages, current, source, job.id));
     }
     statusRowDispatches.set(appended, dispatches);
     statusRowSources.set(appended, {

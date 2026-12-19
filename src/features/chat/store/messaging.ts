@@ -807,6 +807,7 @@ export function createMessagingActions(
   }
 
   function settleInterruptedRun(key: string, runId: string) {
+    rejectedStopRuns.delete(runId);
     finishRunLifecycle(runId, "cancelled");
     const session = get().bySession[key];
     if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
@@ -839,14 +840,16 @@ export function createMessagingActions(
         try {
           stopped = await ipc.interruptSession(runId);
         } catch (error) {
-          if (!terminals.length) throw error;
+          if (!terminals.length) {
+            rejectedStopRuns.add(runId);
+            throw error;
+          }
           stopped = false;
         }
-        if (!stopped && !terminals.length) throw new Error("run_stop_failed");
       }
       // A terminal that raced the acknowledgement is not proof that the stop
-      // was accepted. Replay it after this guard is removed and report the
-      // actual stop acknowledgement to the caller.
+      // was accepted. Remember the rejected stop so a natural terminal still
+      // keeps the queue parked, then replay it after this guard is removed.
       if (!stopped) {
         rejectedStopRuns.add(runId);
         if (!terminals.length) throw new Error("run_stop_failed");
@@ -932,7 +935,8 @@ export function createMessagingActions(
     }
     // `interrupted` parks the queue while the request is pending. It does not
     // mean the backend accepted the stop; restore it before replaying any
-    // terminal that arrived during the request.
+    // terminal that arrived during the request. The rejected-stop intent
+    // recorded above keeps the queue parked through that replay.
     if (!complete && [...terminalsByRun.values()].some((terminals) => terminals.length > 0)) {
       patchSession(set, key, { interrupted: wasInterrupted });
     }

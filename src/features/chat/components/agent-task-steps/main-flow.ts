@@ -110,24 +110,26 @@ export function deriveMainFlowSteps(
     const startedAtMs = parseTimestampMs(row.ts);
     const next = messages[index + 1];
     const nextTime = next ? parseTimestampMs(next.ts) : undefined;
-    const reported = row.result && typeof row.result === "object"
-      ? agentState((row.result as Record<string, unknown>).status) : undefined;
+    const resultRecord = row.result && typeof row.result === "object"
+      ? row.result as Record<string, unknown> : undefined;
+    const reported = resultRecord ? agentState(resultRecord.status) : undefined;
     const complete = !streaming || (reported !== "active" &&
       (row.result != null || (!row.toolCallId && index < messages.length - 1))) || dispatch;
     const command = classification.kind === "dispatch"
       ? undefined
       : classification.command ?? commandArgument(row.args) ?? row.text.split("·")[0].trim();
-    const partialResult = row.result != null && typeof row.result === "object" &&
-      (row.result as Record<string, unknown>).partialResult === true;
+    const partialResult = resultRecord?.partialResult === true;
+    const hasExitCode = !!resultRecord &&
+      ["exitCode", "exit_code"].some((key) => typeof resultRecord[key] === "number");
     const state = resultIndicatesFailure(row.result, command)
       ? "failed"
       : reported === "paused" || reported === "stopped"
         ? reported
-        : partialResult && (reported === undefined || reported === "active") &&
-          !(row.result && typeof row.result === "object" &&
-            ["exitCode", "exit_code"].some((key) => typeof (row.result as Record<string, unknown>)[key] === "number"))
-          ? "stopped"
-        : complete ? "complete" : "active";
+        : hasExitCode
+          ? "complete"
+          : partialResult && (reported === undefined || reported === "active")
+            ? streaming ? "active" : "stopped"
+            : complete ? "complete" : "active";
     const { output, stderr } = dispatch ? {} : commandOutput(row.result);
     const result = output ?? (!dispatch && row.result != null && typeof row.result === "object"
       ? JSON.stringify(row.result, null, 2) : undefined);

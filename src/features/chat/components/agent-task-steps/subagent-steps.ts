@@ -116,6 +116,8 @@ export function deriveAgentTaskSteps(
   const waitOwners = new Map<SubagentRef, SubagentRef>();
   const evidenceTime = new Map<string, number>();
   const priorTerminalTime = new Map<string, number>();
+  const priorDispatchTime = new Map<string, number>();
+  const staleDispatches = new WeakSet<Message>();
   const redispatchTime = new Map<string, number>();
   // Hidden OMP status rows contain a job name and receipt time, but no dispatch
   // identity. A same-name retry needs either a dispatch binding from the
@@ -140,6 +142,12 @@ export function deriveAgentTaskSteps(
           if (previousId === id) ambiguousStatusIds.add(id);
           const time = evidenceTime.get(previousId);
           if (time !== undefined) priorTerminalTime.set(id, time);
+          const previousDispatch = dispatchMessages.get(previous);
+          if (previousDispatch) {
+            staleDispatches.add(previousDispatch);
+            const previousDispatchTime = parseTimestampMs(previousDispatch.ts);
+            if (previousDispatchTime !== undefined) priorDispatchTime.set(id, previousDispatchTime);
+          }
           const dispatchTime = parseTimestampMs(message.ts);
           if (dispatchTime !== undefined) redispatchTime.set(id, dispatchTime);
           else redispatchTime.delete(id);
@@ -180,8 +188,20 @@ export function deriveAgentTaskSteps(
           const owner = owners.get(id);
           const sourceDispatch = sourceDispatches.get(id);
           const currentDispatch = owner && dispatchMessages.get(owner);
-          return !!sourceDispatch && !!currentDispatch &&
-            JSON.stringify(sourceDispatch.args ?? null) === JSON.stringify(currentDispatch.args ?? null);
+          if (!sourceDispatch || !currentDispatch || staleDispatches.has(sourceDispatch)) return false;
+          if (JSON.stringify(sourceDispatch.args ?? null) !== JSON.stringify(currentDispatch.args ?? null)) return false;
+          const sourceTime = parseTimestampMs(sourceDispatch.ts);
+          const sameDispatch = sourceDispatch === currentDispatch;
+          // In the source transcript a retry dispatch follows the previous
+          // run's terminal report; identical args cannot separate the runs.
+          const previousBoundary = priorTerminalTime.get(id) ?? priorDispatchTime.get(id);
+          if (!sameDispatch && sourceTime !== undefined && previousBoundary !== undefined &&
+            sourceTime <= previousBoundary) return false;
+          // Refresh merges live rows ahead of the page, so a page carrying only
+          // a late receipt can name the local retry as its source. A receipt
+          // cannot predate its source dispatch on the source clock.
+          if (reportTime !== undefined && sourceTime !== undefined && reportTime < sourceTime) return false;
+          return true;
         }
         const previousTerminal = priorTerminalTime.get(id);
         const currentDispatch = redispatchTime.get(id);
