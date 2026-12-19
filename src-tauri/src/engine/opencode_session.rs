@@ -949,7 +949,13 @@ async fn handle_server_event(
             // Finished assistant messages carry the authoritative token usage.
             if let Some(tokens) = info.get("tokens").filter(|t| !t.is_null()) {
                 let message_id = info.get("id").and_then(Value::as_str);
-                let usage = attach_context_window(v2_usage(tokens), &info, &view.context_windows);
+                let mut usage =
+                    attach_context_window(v2_usage(tokens), &info, &view.context_windows);
+                if let Some(id) = message_id {
+                    if let Some(object) = usage.as_object_mut() {
+                        object.insert("usage_step_id".to_string(), Value::from(id));
+                    }
+                }
                 let should_emit = message_id.is_none_or(|id| {
                     if view.usage_message_snapshots.get(id) == Some(&usage) {
                         false
@@ -1544,6 +1550,35 @@ mod tests {
         assert_eq!(usages[0]["data"]["input_tokens"], 50);
         assert_eq!(usages[1]["data"]["input_tokens"], 63);
         assert_eq!(view.last_usage.as_ref(), Some(&usages[1]["data"]));
+    }
+
+    #[tokio::test]
+    async fn v1_usage_reports_carry_the_assistant_message_id_as_usage_step_id() {
+        use crate::event_sink::{Emit, EventSink};
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Value>>);
+        impl Emit for Sink {
+            fn emit_json(&self, _: &str, raw: &str) {
+                self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        let core = TurnCore { sink: EventSink::new(sink.clone()), registry: Arc::default(),
+            engine_id: "opencode".into(), run_id: "test".into(), db: None, followup: None };
+        let server = ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v1"})).unwrap();
+        let (mut state, mut view) = (TurnState::new(Some("ses_1".into())), TurnView::default());
+        for (id, input) in [("msg_a", 50), ("msg_a", 63), ("msg_b", 70)] {
+            handle_server_event(&core, &mut state, &mut view, &json!({"type":"message.updated","properties":{"info":{"id":id,"role":"assistant","tokens":{"input":input}}}}), &server, "", "once").await;
+        }
+        core.sink.flush();
+        let events = sink.0.lock().unwrap();
+        let usages = events.iter().filter(|event| event["kind"] == "usage").collect::<Vec<_>>();
+        assert_eq!(usages.len(), 3);
+        assert_eq!(usages[0]["data"]["usage_step_id"], "msg_a");
+        assert_eq!(usages[1]["data"]["usage_step_id"], "msg_a");
+        assert_eq!(usages[1]["data"]["input_tokens"], 63);
+        assert_eq!(usages[2]["data"]["usage_step_id"], "msg_b");
     }
 
     fn asked() -> Value {

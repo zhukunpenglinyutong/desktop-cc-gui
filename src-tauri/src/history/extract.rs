@@ -396,19 +396,28 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     let mut seq = 0i64;
     let mut last_user_ts: Option<i64> = None;
     // Codex token_count and OpenCode tool-only steps may report usage without
-    // a visible assistant row. Keep such usage inside its source user turn.
+    // a visible assistant row. Keep such usage inside its source user turn and
+    // aggregate it independently of whatever row happens to be visible.
     let mut turn_start = 0usize;
     let mut pending_turn_usage: Option<Value> = None;
     let mut pending_usage_scope = 0usize;
-    // Codex rows carry a request scope so a reading can never land on an
-    // older reply; other formats leave every row at scope 0.
-    let request_scoped = rows.iter().any(|row| row.request_scope != 0);
     let mut usage_target: Option<(usize, usize)> = None; // (request scope, message index)
     let mut compact_command = None;
     // tool call id -> index in `messages`. Results arrive in completion order,
     // so pairing them back up by the latest row still missing one mislabels
     // parallel calls; the id is what actually names the call.
     let mut call_rows: HashMap<String, usize> = HashMap::new();
+    // Codex rows carry a request scope and report snapshots of one request;
+    // the newest snapshot replaces the previous one. Other formats leave every
+    // row at scope 0, where separate source steps in one turn add up.
+    let combine_usage: fn(Option<Value>, Option<Value>) -> Option<Value> = if rows
+        .iter()
+        .any(|row| row.request_scope != 0)
+    {
+        replace_request_usage
+    } else {
+        combine_turn_usage
+    };
     for row in rows {
         // A request with no output can still report usage. An older turn's
         // reply must never receive that report, even after filtering a row.
@@ -417,35 +426,18 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
                 .filter(|(scope, index)| *scope == row.request_scope && *index >= turn_start);
             if let Some((_, index)) = target {
                 let last = &mut messages[index];
-                if request_scoped {
-                    // Codex token_count readings are snapshots of one request:
-                    // the latest reading replaces the previous one, but keep
-                    // the context window the request already reported.
-                    let mut new_usage = row.usage;
-                    if let (Some(prev), Some(next)) = (last.usage.as_ref(), new_usage.as_mut()) {
-                        if let (Some(mcw), Some(obj)) =
-                            (prev.get("model_context_window"), next.as_object_mut())
-                        {
-                            if !obj.contains_key("model_context_window") {
-                                obj.insert("model_context_window".to_string(), mcw.clone());
-                            }
-                        }
-                    }
-                    last.usage = new_usage;
-                } else {
-                    // Separate source steps in one turn add up.
-                    last.usage = add_historical_usage(last.usage.take(), row.usage);
-                }
+                // Add separate source steps, or replace a request-scoped
+                // Codex snapshot; `context_usage` keeps the latest occupancy.
+                last.usage = combine_usage(last.usage.take(), row.usage);
             } else {
                 // No reply for this request or turn yet: keep the reading for
                 // the reply this turn produces instead of backfilling an older
-                // answer.
+                // answer. A reading from another scope must not carry over.
+                if pending_usage_scope != row.request_scope {
+                    pending_turn_usage = None;
+                }
                 pending_usage_scope = row.request_scope;
-                pending_turn_usage = if request_scoped {
-                    row.usage
-                } else {
-                    add_historical_usage(pending_turn_usage, row.usage)
-                };
+                pending_turn_usage = combine_usage(pending_turn_usage, row.usage);
             }
             continue;
         }
@@ -522,11 +514,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         let mut usage = row.usage;
         if row.role == "assistant" || row.role == COMPACT_SUMMARY_ROLE {
             if pending_turn_usage.is_some() && pending_usage_scope == row.request_scope {
-                usage = if request_scoped {
-                    pending_turn_usage.take().or(usage)
-                } else {
-                    add_historical_usage(usage, pending_turn_usage.take())
-                };
+                usage = combine_usage(usage, pending_turn_usage.take());
             } else {
                 // A reading from another request must not ride on this reply.
                 pending_turn_usage = None;
@@ -553,7 +541,11 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     ParsedSession { messages }
 }
 
-/// Combine counters from separate source steps in one user turn.
+const USAGE_METADATA_KEYS: [&str; 2] = ["context_usage", "model_context_window"];
+
+/// Combine counters from separate source steps in one user turn. Only additive
+/// token counts are summed; the context window and latest occupancy snapshot
+/// are metadata and must never be summed.
 fn add_historical_usage(previous: Option<Value>, next: Option<Value>) -> Option<Value> {
     let (previous, next) = match (previous, next) {
         (Some(previous), Some(next)) => (previous, next),
@@ -563,13 +555,109 @@ fn add_historical_usage(previous: Option<Value>, next: Option<Value>) -> Option<
         return Some(next.clone());
     };
     for (key, value) in next {
-        if let (Some(total), Some(count)) = (previous.get(key).and_then(Value::as_i64), value.as_i64()) {
-            previous.insert(key.clone(), Value::from(total.saturating_add(count)));
-        } else {
+        if USAGE_METADATA_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let Some(count) = value.as_i64() else {
             previous.insert(key.clone(), value.clone());
+            continue;
+        };
+        match previous.get(key).and_then(Value::as_i64) {
+            Some(total) => {
+                previous.insert(key.clone(), Value::from(total.saturating_add(count)));
+            }
+            None => {
+                previous.insert(key.clone(), value.clone());
+            }
         }
     }
     Some(Value::Object(previous))
+}
+
+/// Combine one step with the whole-turn aggregate. The top-level counters stay
+/// additive for the message row, while `context_usage` keeps the latest valid
+/// single-step snapshot for the context meter. The window is retained from the
+/// latest report that actually supplied one.
+fn combine_turn_usage(previous: Option<Value>, next: Option<Value>) -> Option<Value> {
+    let occupancy = latest_occupancy(previous.as_ref(), next.as_ref());
+    let window = occupancy
+        .as_ref()
+        .and_then(valid_context_window)
+        .or_else(|| previous.as_ref().and_then(valid_context_window))
+        .or_else(|| next.as_ref().and_then(valid_context_window));
+    let mut combined = add_historical_usage(previous, next);
+    let Some(object) = combined.as_mut().and_then(Value::as_object_mut) else {
+        return combined;
+    };
+    if let Some(window) = window {
+        object.insert("model_context_window".to_string(), window);
+    }
+    if let Some(occupancy) = occupancy {
+        object.insert("context_usage".to_string(), occupancy);
+    }
+    combined
+}
+
+/// Codex request-scoped `token_count` readings are snapshots of one request:
+/// the newest reading replaces the counters instead of adding to them, while
+/// the latest valid context window survives a counter-only snapshot.
+fn replace_request_usage(previous: Option<Value>, next: Option<Value>) -> Option<Value> {
+    let occupancy = latest_occupancy(previous.as_ref(), next.as_ref());
+    let window = occupancy
+        .as_ref()
+        .and_then(valid_context_window)
+        .or_else(|| previous.as_ref().and_then(valid_context_window))
+        .or_else(|| next.as_ref().and_then(valid_context_window));
+    let mut replaced = match (previous, next) {
+        (_, Some(next)) => next,
+        (previous, None) => return previous,
+    };
+    let Some(object) = replaced.as_object_mut() else {
+        return Some(replaced);
+    };
+    if let Some(window) = window {
+        object.insert("model_context_window".to_string(), window);
+    }
+    Some(replaced)
+}
+
+/// Latest non-empty single-step snapshot, ignoring an aggregate that already
+/// carries its own nested occupancy.
+fn latest_occupancy(previous: Option<&Value>, next: Option<&Value>) -> Option<Value> {
+    next.filter(|value| value.is_object())
+        .map(|value| {
+            value
+                .get("context_usage")
+                .filter(|nested| nested.is_object())
+                .unwrap_or(value)
+                .clone()
+        })
+        .or_else(|| {
+            previous.filter(|value| value.is_object()).map(|value| {
+                value
+                    .get("context_usage")
+                    .filter(|nested| nested.is_object())
+                    .unwrap_or(value)
+                    .clone()
+            })
+        })
+}
+
+fn valid_context_window(value: &Value) -> Option<Value> {
+    let window = value.get("model_context_window")?;
+    if let Some(number) = window.as_i64() {
+        return (number > 0).then(|| Value::from(number));
+    }
+    if let Some(number) = window.as_u64() {
+        return (number > 0).then(|| Value::from(number));
+    }
+    let text = window.as_str()?.trim();
+    let digits = text.strip_suffix(['k', 'K']).or_else(|| text.strip_suffix(['m', 'M']));
+    let (number, multiplier) = match digits {
+        Some(number) => (number.trim().parse::<i64>().ok()?, text.ends_with(['k', 'K']).then_some(1000).unwrap_or(1_000_000)),
+        None => (text.parse::<i64>().ok()?, 1),
+    };
+    (number > 0).then(|| Value::from(number.saturating_mul(multiplier)))
 }
 
 /// Bounded scan accumulator: keeps only what the sessions table stores.

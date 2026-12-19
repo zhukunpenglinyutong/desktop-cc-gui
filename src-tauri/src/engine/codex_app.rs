@@ -138,9 +138,12 @@ struct TurnView {
     /// Last `thread/tokenUsage/updated` payload, folded into this turn's Done:
     /// the terminal notification itself carries no usage.
     last_usage: Option<Value>,
-    /// The cumulative report identifies duplicate token notifications. Window
-    /// metadata is refreshed separately without billing the same tokens twice.
-    last_usage_report: Option<Value>,
+    /// Token report snapshots emitted this turn, in emission order. Comparing
+    /// the whole tokenUsage report (both `total` and `last`) rejects non-adjacent
+    /// replays while keeping distinct steps whose per-step counts happen to match.
+    /// The last entry is the newest emitted report, whose window metadata may
+    /// still refresh without billing the same tokens twice.
+    usage_reports: Vec<Value>,
     exit_unconfirmed: bool,
     isolated_home: Option<std::path::PathBuf>,
     /// This run is a human-approved planning turn (`permission == "plan"`):
@@ -516,14 +519,16 @@ fn handle_notification(
                     .or_else(|| params.get("modelContextWindow").filter(|window| !window.is_null()))
                     .or_else(|| view.last_usage.as_ref()?.get("model_context_window"));
                 if let Some(payload) = usage_payload(usage, context_window) {
-                    view.last_usage = Some(payload.clone());
-                    // Context-window metadata can change while the counters
-                    // remain identical. Keep the newest payload for Done, but
-                    // emit usage only when its token counters change.
                     let counters = usage_without_context_window(usage);
-                    if view.last_usage_report.as_ref() != Some(&counters) {
-                        view.last_usage_report = Some(counters);
+                    if !view.usage_reports.contains(&counters) {
+                        view.usage_reports.push(counters);
+                        view.last_usage = Some(payload.clone());
                         core.dispatch_event(state, EngineEvent::Usage(payload));
+                    } else if view.usage_reports.last() == Some(&counters) {
+                        // Context-window metadata can change while the counters
+                        // remain identical. Keep the newest payload for Done
+                        // without emitting another usage report.
+                        view.last_usage = Some(payload);
                     }
                 }
             }
@@ -3948,6 +3953,68 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         assert_eq!(events[0].1["total_tokens"], 42);
         assert_eq!(events[1].1["total_tokens"], 84);
         assert_eq!(view.last_usage.as_ref().unwrap()["total_tokens"], 84);
+    }
+
+    #[tokio::test]
+    async fn token_usage_reports_deduplicate_non_adjacent_replays() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        view.turn_id = Some("turn-current".into());
+        // A + B bill 30 output at 50% cache; replaying A would inflate them to
+        // 40 output and ~63% cache if its non-adjacent duplicate were emitted.
+        let step_a = json!({
+            "last": { "inputTokens": 50, "cachedInputTokens": 45, "outputTokens": 10, "totalTokens": 60 },
+            "total": { "inputTokens": 50, "cachedInputTokens": 45, "outputTokens": 10, "totalTokens": 60 }
+        });
+        let step_b = json!({
+            "last": { "inputTokens": 50, "cachedInputTokens": 5, "outputTokens": 20, "totalTokens": 70 },
+            "total": { "inputTokens": 100, "cachedInputTokens": 50, "outputTokens": 30, "totalTokens": 130 }
+        });
+        for token_usage in [step_a.clone(), step_b.clone(), step_a.clone()] {
+            route(
+                &core, &mut state, &mut view,
+                &json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": { "turnId": "turn-current", "tokenUsage": token_usage }
+                }),
+            );
+        }
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events.iter().all(|(kind, _)| kind == "usage"));
+        assert_eq!(events[0].1["output_tokens"], 10);
+        assert_eq!(events[1].1["output_tokens"], 20);
+        assert_eq!(view.last_usage, Some(events[1].1.clone()));
+    }
+
+    #[tokio::test]
+    async fn token_usage_reports_keep_distinct_steps_with_matching_last_counts() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        view.turn_id = Some("turn-current".into());
+        for total in [
+            json!({ "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 }),
+            json!({ "inputTokens": 60, "outputTokens": 24, "totalTokens": 84 }),
+        ] {
+            route(
+                &core, &mut state, &mut view,
+                &json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "turnId": "turn-current",
+                        "tokenUsage": {
+                            "last": { "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 },
+                            "total": total
+                        }
+                    }
+                }),
+            );
+        }
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events.iter().all(|(kind, data)| kind == "usage" && data["output_tokens"] == 12));
     }
 
     #[tokio::test]
