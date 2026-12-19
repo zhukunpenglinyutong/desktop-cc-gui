@@ -1,7 +1,7 @@
 name: Export and pasted text regressions
 on:
   pull_request:
-    branches: [main]
+    branches: [main, v1.3.1]
   push:
     branches: [pr/long-paste-and-markdown-export]
   workflow_dispatch:
@@ -46,6 +46,10 @@ jobs:
           cargo test --locked --lib opencode
           cargo test --locked --lib live_and_reloaded_bot_turn
           cargo test --locked --lib pasted_text
+          cargo test --locked --lib history::edit::
+          cargo test --locked --lib settings::tests::export_
+          cargo test --locked --lib settings::tests::new_export_
+          cargo test --locked --lib settings::tests::successful_export
           cargo test --locked --test ask_live --no-run
       - name: Repeat concurrent first-use twelve times
         working-directory: src-tauri
