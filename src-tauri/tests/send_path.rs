@@ -126,6 +126,7 @@ async fn send_message_streams_events_end_to_end() {
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .expect("send_message must succeed");
@@ -251,6 +252,7 @@ done
                 app.state(), "codebuddy".into(), home.to_string_lossy().into_owned(),
                 session.map(str::to_owned), run.into(), Vec::new(), None, None,
                 Some(model.into()), None, None, None, Some(run.into()), None, None,
+                None, // send_source
             ).await.unwrap();
             assert_eq!(result.run_id, run);
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -354,6 +356,7 @@ sleep 0.3
                 app.state(), "codebuddy".into(), home.to_string_lossy().into_owned(),
                 session.map(str::to_owned), run.into(), Vec::new(), None, None,
                 None, None, None, None, Some(run.into()), None, None,
+                None, // send_source
             ).await.map(|result| result.run_id)
         }
     };
@@ -410,6 +413,7 @@ sleep 60
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();
@@ -637,6 +641,7 @@ done
             None,
             None,
             None,
+            None, // send_source
         )
         .await
         .unwrap();
@@ -745,6 +750,7 @@ async fn codebuddy_question_round(
         Some(run_id.clone()),
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();
@@ -838,6 +844,7 @@ echo '{"type":"result","subtype":"success","session_id":"fake-approval","permiss
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();
@@ -1104,6 +1111,7 @@ async fn start_approval_run(
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap()

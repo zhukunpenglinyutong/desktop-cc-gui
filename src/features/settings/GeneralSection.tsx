@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { setPromptSuggestionsEnabled } from "@/features/chat/prompt-suggestions";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -14,6 +15,7 @@ import {
   SettingsSectionLabel,
 } from "@/components/application/settings/settings-rows";
 import { ipc, type AppSettings } from "@/lib/ipc";
+import { APP_SETTINGS_CHANGED_EVENT } from "@/lib/settings-events";
 import { IS_WINDOWS, isWeb, pickFile } from "@/lib/platform";
 import { applyTheme } from "./theme";
 import ChevronDown from "lucide-react/dist/esm/icons/chevron-down";
@@ -89,6 +91,7 @@ let replyDetailsRevision = 0;
 function useGeneralSettingsState() {
   const { t, i18n } = useTranslation();
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [promptSuggestionsBusy, setPromptSuggestionsBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Raw digits while editing the thread limit; null = show the saved value.
   const [limitText, setLimitText] = useState<string | null>(null);
@@ -97,6 +100,9 @@ function useGeneralSettingsState() {
   const [fontBusy, setFontBusy] = useState<FontField | null>(null);
   // 窗口当前是否有系统装饰（isDecorated）；null = 还没读回来。
   const [decorated, setDecorated] = useState<boolean | null>(null);
+  // Reconnect/settings notifications can overlap. Only the newest read may
+  // touch the switch and the chat suggestion cache.
+  const settingsReadRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -117,6 +123,26 @@ function useGeneralSettingsState() {
 
   // "system" theme follows the OS via a listener bound at the app root
   // (App.tsx → bindSystemThemeSync), so it works without opening Settings.
+
+  // Another surface (Desktop ↔ Web) changed settings: keep the switch in sync
+  // with the persisted value instead of the stale page snapshot.
+  useEffect(() => {
+    const onSettingsChanged = () => {
+      const read = ++settingsReadRef.current;
+      void ipc
+        .refreshAppSettings()
+        .then((latest) => {
+          if (read !== settingsReadRef.current) return;
+          setSettings((current) =>
+            current ? { ...current, promptSuggestions: latest.promptSuggestions } : current,
+          );
+          setPromptSuggestionsEnabled(latest.promptSuggestions === true);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+    return () => window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+  }, []);
 
   // The controls are optimistic. A completed write must not replace newer
   // screen values with the older snapshot it sent.
@@ -246,6 +272,32 @@ function useGeneralSettingsState() {
     useChatStore.getState().setWideLayout(wide);
     void save({ chatWideLayout: wide });
   };
+  const onPromptSuggestionsChange = async (value: boolean) => {
+    if (!settings || promptSuggestionsBusy) return;
+    const previous = settings.promptSuggestions;
+    setPromptSuggestionsBusy(true);
+    setSettings({ ...settings, promptSuggestions: value });
+    try {
+      await ipc.setPromptSuggestions(value);
+      setPromptSuggestionsEnabled(value);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+      // 命令可能在写盘成功后才因其它设置校验返回警告；按磁盘实际值同步，
+      // 既不让界面停在假状态，也不吞掉原始错误。
+      try {
+        const actual = await ipc.refreshAppSettings();
+        setPromptSuggestionsEnabled(actual.promptSuggestions === true);
+        setSettings((current) => current && { ...current, promptSuggestions: actual.promptSuggestions });
+      } catch (readError) {
+        setSettings((current) => current ? { ...current, promptSuggestions: previous } : current);
+        setPromptSuggestionsEnabled(previous === true);
+        setError([String(e), String(readError)].join("\n"));
+      }
+    } finally {
+      setPromptSuggestionsBusy(false);
+    }
+  };
   const onNotificationPrefChange = (patch: Partial<AppSettings>) => {
     if (!settings) return;
     setSettings({ ...settings, ...patch });
@@ -348,6 +400,8 @@ function useGeneralSettingsState() {
     onFontModeChange,
     onFontFilePick,
     onNotificationPrefChange,
+    onPromptSuggestionsChange,
+    promptSuggestionsBusy,
   };
 }
 
@@ -832,12 +886,16 @@ function BehaviorCard({
   onThinkingAutoCollapseChange,
   onAlwaysShowReplyDetailsChange,
   onNotificationPrefChange,
+  onPromptSuggestionsChange,
+  promptSuggestionsBusy,
 }: {
   settings: AppSettings;
   onSendShortcutChange: (key: Key | null) => void;
   onThinkingAutoCollapseChange: (autoCollapse: boolean) => void;
   onAlwaysShowReplyDetailsChange: (alwaysShow: boolean) => void;
   onNotificationPrefChange: (patch: Partial<AppSettings>) => void;
+  onPromptSuggestionsChange: (value: boolean) => Promise<void>;
+  promptSuggestionsBusy: boolean;
 }) {
   const { t } = useTranslation();
   return (
@@ -976,6 +1034,10 @@ function BehaviorCard({
             </SettingsRow>
           </>
         )}
+        <SettingsRow anchor="promptSuggestions" label={t("settings.promptSuggestions")} description={t("settings.promptSuggestionsDesc")}>
+          <Switch size="sm" aria-label={t("settings.promptSuggestions")} isSelected={settings.promptSuggestions === true}
+            isDisabled={promptSuggestionsBusy} onChange={(value) => void onPromptSuggestionsChange(value)} />
+        </SettingsRow>
         <PromptHistoryToggleRow />
         <FileTreeHideIgnoredRow />
       </SettingsCard>
@@ -1008,6 +1070,8 @@ export function GeneralSection() {
     onFontModeChange,
     onFontFilePick,
     onNotificationPrefChange,
+    onPromptSuggestionsChange,
+    promptSuggestionsBusy,
   } = useGeneralSettingsState();
   return (
     <div className="flex w-full flex-col gap-6">
@@ -1045,6 +1109,8 @@ export function GeneralSection() {
           onThinkingAutoCollapseChange={onThinkingAutoCollapseChange}
           onAlwaysShowReplyDetailsChange={onAlwaysShowReplyDetailsChange}
           onNotificationPrefChange={onNotificationPrefChange}
+          onPromptSuggestionsChange={onPromptSuggestionsChange}
+          promptSuggestionsBusy={promptSuggestionsBusy}
         />
       )}
       {settings && <PromptHistoryManager />}

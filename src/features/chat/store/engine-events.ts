@@ -87,6 +87,11 @@ import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import type { AfterTurnEvent, InternalMessageCapture, WorkspaceMetadata } from "@ccgui/plugin-sdk";
 import { migrateSelectedBot } from "@/features/bots/selected-bot";
+import {
+  beginPromptSuggestionTurn, bindPromptSuggestionRun, invalidatePromptSuggestionRun,
+  migratePromptSuggestionRun, observePromptSuggestion,
+} from "../prompt-suggestions";
+
 interface RunLifecycle {
   turnId: string;
   engine: string;
@@ -245,6 +250,7 @@ export function bindRunLifecycle(
   runId: string,
   sessionId?: string | null,
 ): void {
+  bindPromptSuggestionRun(placeholderId, runId);
   const pending = pendingRuns.get(placeholderId);
   if (!pending) {
     // An early event already bound it (or the lifecycle is gone). Still record
@@ -343,6 +349,7 @@ export function finishRunLifecycle(
   error?: string,
   sessionId?: string | null,
 ): void {
+  if (status !== "completed") invalidatePromptSuggestionRun(runId);
   const lifecycle = runLifecycles.get(runId);
   if (!lifecycle) return;
   if (sessionId) lifecycle.sessionId = sessionId;
@@ -1113,6 +1120,7 @@ function onSession(
   }
 
   void reapOrphanedRuns(deps.set, routeRun(event.runId, newKey));
+  migratePromptSuggestionRun(event.runId, newKey);
   // Unflushed stream chunks sit under the pre-migration key; move them too.
   migratePendingStream(fromKey, newKey);
   // A delta-only engine reports no native id from the send, so a remembered
@@ -2181,7 +2189,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
  *  a follow-up turn on its own. The run was settled at `done`, so reopen it:
  *  forget the terminal fact and re-adopt it as running — the follow-up's
  *  events then flow like any live turn and its own `done` settles it again. */
-function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
+function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): string | undefined {
   const state = deps.get();
   const evictedKey = settledRuns.get(event.runId)?.evictedKey;
   const key =
@@ -2211,6 +2219,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
     };
   });
   adoptObservedRun(event, key, deps);
+  return key;
 }
 
 // A background follow-up can reuse a run id, so each adoption gets its own turn.
@@ -2279,6 +2288,18 @@ export function handleEngineEvents(
     appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
   };
   for (const event of events) {
+    // 预测是完成后的旁路信息，不重新登记运行、不触发插件回合或消息持久化。
+    if (event.kind === "prompt_suggestion") {
+      const settled = settledRuns.get(event.runId);
+      if (!interruptingRunTerminals.has(event.runId) && settled?.kind !== "error") {
+        const key =
+          runRouting.get(event.runId) ??
+          settled?.evictedKey ??
+          (event.sessionId ? sessionKey(event.engine, event.sessionId, "") : undefined);
+        observePromptSuggestion(key, event);
+      }
+      continue;
+    }
     const data = event.kind === "message"
       ? event.data as ToolMessageInput & { role: string }
       : undefined;
@@ -2319,7 +2340,16 @@ export function handleEngineEvents(
       continue;
     }
     if (event.kind === "turn_resumed") {
+      const state = deps.get();
+      const resumedKey =
+        runRouting.get(event.runId) ??
+        Object.keys(state.bySession).find((candidate) =>
+          state.bySession[candidate]?.settledRunIds?.includes(event.runId),
+        ) ??
+        settledRuns.get(event.runId)?.evictedKey ??
+        (event.sessionId ? sessionKey(event.engine, event.sessionId, "") : undefined);
       reopenSettledRun(event, deps);
+      if (resumedKey) beginPromptSuggestionTurn(resumedKey, event.runId, true);
       continue;
     }
     const terminal = settledRuns.get(event.runId);
@@ -2365,6 +2395,12 @@ export function handleEngineEvents(
     // An open refresh check for this session must not trust its answer now.
     noteSessionActivity(key);
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
+    // 另一端未指定模型时可能没有 launch。只在首次接收时切换，旧回合的尾事件不能抢回建议。
+    if (!settled && !isCardSettlement && !state.bySession[key]?.settledRunIds?.includes(event.runId)
+        && (!runRouting.has(event.runId) || event.kind === "launch")) {
+      beginPromptSuggestionTurn(key, event.runId);
+    }
+    observePromptSuggestion(key, event);
     if (!settled && (event.kind === "done" || event.kind === "error")) {
       recordTerminal(event.runId, event.kind);
       const recorded = settledRuns.get(event.runId)!;

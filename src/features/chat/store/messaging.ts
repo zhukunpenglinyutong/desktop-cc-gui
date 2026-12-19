@@ -31,6 +31,12 @@ import {
   untrackRun,
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
+import {
+  abandonPendingPromptSuggestion,
+  beginPromptSuggestionTurn,
+  bindPromptSuggestionRun,
+  migratePromptSuggestionRun,
+} from "../prompt-suggestions";
 import { EMPTY_ATTACHMENTS, mergeAttachments, moveComposerState } from "./attachments";
 import {
   bindRunLifecycle,
@@ -189,6 +195,12 @@ export function createMessagingActions(
   ) {
     if (!prompt.trim() && images.length === 0) return;
     const composerText = prompt;
+    const engine = tab.engine;
+    const key = sessionKey(engine, tab.sessionId, tab.workspacePath);
+    const hookRunId = newId();
+    const sendSource = options?.sendSource ?? "user";
+    // 在解析 Bot 或等待插件前就接收本轮编辑，后续绑定真实 runId 时保留忽略状态。
+    if (sendSource === "user") beginPromptSuggestionTurn(key, hookRunId, false, true);
     // A pinned bot's assembled prompt rides along as a tail block the
     // transcript keeps (the bubble strips it back out for display). Slash
     // prompts ("/compact") never get it, and a re-sent committed message
@@ -245,8 +257,6 @@ export function createMessagingActions(
         }
       }
     }
-    const engine = tab.engine;
-    const key = sessionKey(engine, tab.sessionId, tab.workspacePath);
     if (options?.onStarted && tab.sessionId && (get().streamingByKey[key] || get().bySession[key]?.loading)) {
       throw new Error("session_busy: the session is already running or loading");
     }
@@ -261,6 +271,8 @@ export function createMessagingActions(
       patchSession(set, key, { error: i18n.t(cuaRefusal) });
       return;
     }
+    // 插件可能因会话忙而被拒绝，确认能发送后再清除上一轮建议。
+    if (sendSource !== "user") beginPromptSuggestionTurn(key, hookRunId, false, true);
     // Resolve BEFORE the optimistic rows land: the patch below writes
     // requestedModel, and a resolver reading it afterwards would see its own
     // write instead of the session's own record.
@@ -317,7 +329,6 @@ export function createMessagingActions(
     }
     // Optimistic user message.
     const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
-    const hookRunId = newId();
     const priorRoutes = new Set(routedRunsFor(key));
     // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
     const pendingSend = { cancelled: false, runId: hookRunId };
@@ -480,6 +491,7 @@ export function createMessagingActions(
         sessionId: tab.sessionId,
         prompt,
         promptContributions,
+        sendSource,
         nativeCompact: options?.nativeCompact === true,
         imagePaths: images.length ? images : null,
         model,
@@ -504,6 +516,9 @@ export function createMessagingActions(
       // Rekey the pre-registered lifecycle to the real run id (a no-op when an
       // early event already bound it) and adopt the native session id.
       bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
+      // The real run may already have arrived through `turn_resumed`; bind by
+      // session key as well so that order cannot strand the placeholder state.
+      bindPromptSuggestionRun(hookRunId, result.runId, key);
       settleLaunch(result.sessionId ?? tab.sessionId);
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
@@ -568,6 +583,7 @@ export function createMessagingActions(
             ?.catch(() => {});
         }
         if (!settled) void reapOrphanedRuns(set, routeRun(result.runId, newKey));
+        migratePromptSuggestionRun(result.runId, newKey);
         // Whether this set is the one that hands the active tab its native
         // id: when the session event beat this response, onSession already
         // adopted it and announced the activation.
@@ -705,6 +721,7 @@ export function createMessagingActions(
     } catch (error) {
       if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
       else finishRunLifecycle(hookRunId, "failed", String(error));
+      if (pendingSends.get(key) === pendingSend) abandonPendingPromptSuggestion(key);
       settleLaunch();
       // An authoritative terminal event already completed this turn. Its
       // late transport error must not fail another turn using the same key.
@@ -1263,7 +1280,7 @@ export function createMessagingActions(
       });
 
       try {
-        await sendPrompt(targetTab, "/compact", [], { nativeCompact: true });
+        await sendPrompt(targetTab, "/compact", [], { nativeCompact: true, sendSource: "compact" });
       } catch (error) {
         cleanup?.();
         patchSession(set, targetKey, { compaction: null });

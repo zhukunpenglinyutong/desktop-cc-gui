@@ -443,6 +443,7 @@ pub fn run() {
             // settings
             settings::get_app_settings,
             settings::update_app_settings,
+            settings::set_prompt_suggestions,
             settings::set_workspace_default_engine,
             workspace_extensions::prepare_pi_workspace_trust,
             workspace_extensions::get_pi_workspace_trust,

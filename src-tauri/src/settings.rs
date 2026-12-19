@@ -211,6 +211,9 @@ pub struct AppSettings {
     /// docks fill their pane (only the 16px gutter stays).
     #[serde(default)]
     pub chat_wide_layout: Option<bool>,
+    /// 原生下一句预测，缺省关闭；仅用于用户主动发送的聊天回合。
+    #[serde(default)]
+    pub prompt_suggestions: Option<bool>,
     /// File tree entries Git ignores (设置 → 通用 → 行为): None/Some(false) =
     /// listed, drawn faded; Some(true) = hidden from the tree.
     #[serde(default)]
@@ -463,6 +466,7 @@ impl Default for AppSettings {
             notify_on_error: None,
             notify_when_unfocused_only: None,
             chat_wide_layout: None,
+            prompt_suggestions: None,
             file_tree_hide_ignored: None,
             beta_features: HashMap::new(),
             mcp_launch_modes: HashMap::new(),
@@ -892,14 +896,15 @@ pub fn get_app_settings() -> Result<AppSettings, String> {
     read_settings()
 }
 
-/// Fields owned by a dedicated command keep their stored value when a
-/// full-object write leaves them unset: `update_app_settings` replaces the
-/// whole file, and a surface that never loaded the field must not silently
-/// reset the user's choice (an "off" analytics switch turning back on).
-pub(crate) fn keep_unset_dedicated_fields(incoming: &mut AppSettings, current: &AppSettings) {
+/// Command-owned settings survive a full-object write. Analytics keeps the
+/// stored choice when the incoming object leaves it unset; prompt suggestions
+/// always comes from `set_prompt_suggestions`, so a stale full object from a
+/// disconnected Web client changing the theme cannot flip the switch back.
+pub(crate) fn preserve_dedicated_settings(incoming: &mut AppSettings, current: &AppSettings) {
     if incoming.analytics_enabled.is_none() {
         incoming.analytics_enabled = current.analytics_enabled;
     }
+    incoming.prompt_suggestions = current.prompt_suggestions;
 }
 
 #[tauri::command]
@@ -932,6 +937,23 @@ pub fn set_workspace_default_engine<R: tauri::Runtime>(
     Ok(engines)
 }
 
+/// Prepare a full-object write against the stored snapshot. Read failures are
+/// authoritative for every surface: a corrupt settings file must never let a
+/// stale full object re-enable command-owned fields such as predictions.
+fn merge_full_settings_for_write(
+    mut settings: AppSettings,
+    current: Result<AppSettings, String>,
+    remote_merge: Option<fn(AppSettings, &AppSettings) -> AppSettings>,
+) -> Result<(AppSettings, Option<String>), String> {
+    let current = current.as_ref().map_err(|e| format!("read settings: {e}"))?;
+    if let Some(merge) = remote_merge {
+        settings = merge(settings, current);
+    }
+    preserve_dedicated_settings(&mut settings, current);
+    settings.workspace_default_engines = current.workspace_default_engines.clone();
+    Ok((settings, current.codex_home.clone()))
+}
+
 /// Full-object settings write. Reading the stored copy, merging fields the
 /// incoming object must not reset, and persisting all happen under the one
 /// settings write lock: read-then-lock let a concurrent dedicated write
@@ -945,27 +967,27 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
 ) -> Result<(), String> {
     let (prev_home, result) = {
         let _guard = settings_write_lock();
-        let current = read_settings();
-        if let Some(merge) = remote_merge {
-            let current = current.as_ref().map_err(|e| format!("read settings: {e}"))?;
-            settings = merge(settings, current);
+        let (merged, prev_home) =
+            merge_full_settings_for_write(settings, read_settings(), remote_merge)?;
+        settings = merged;
+        let committed = persist_settings_committed(&mut settings);
+        // 写盘成功但有警告仍算关闭。只取消已完成聊天的预测，不中断正在生成的回复。
+        if committed.is_ok() && settings.prompt_suggestions != Some(true) {
+            use tauri::Manager;
+            if let Some(state) = app.try_state::<crate::AppState>() {
+                state.processes.cancel_predictions();
+            }
         }
-        let current = current.ok();
-        let prev_home = current.as_ref().and_then(|s| s.codex_home.clone());
-        if let Some(current) = current.as_ref() {
-            keep_unset_dedicated_fields(&mut settings, current);
-            settings.workspace_default_engines = current.workspace_default_engines.clone();
-        }
-        let result = match persist_settings_committed(&mut settings) {
+        let result = match committed {
             Ok(Some(warning)) => Err(warning),
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
         (prev_home, result)
     };
-    // Other surfaces (the composer's proxy toggle) follow along without
-    // re-reading settings.json.
-    let _ = app.emit("settings://changed", ());
+    // Other surfaces, including browsers attached through the Web bridge, follow
+    // along without re-reading settings.json.
+    announce_settings(&app);
     // persist_settings reports committed-with-warnings as Err; the home change
     // is already on disk by then, so gate on the value, not on result.
     if prev_home != settings.codex_home {
@@ -977,6 +999,34 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
             );
         }
     }
+    result
+}
+
+/// 下一句预测由专用命令写入，避免其它端的整份设置回写覆盖最新开关。
+/// 提交成功但返回警告时仍按磁盘值执行关闭清理，并广播给所有界面。
+#[tauri::command]
+pub fn set_prompt_suggestions<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    enabled: bool,
+) -> Result<(), String> {
+    let result = {
+        let _guard = settings_write_lock();
+        let mut settings = read_settings()?;
+        settings.prompt_suggestions = Some(enabled);
+        let committed = persist_settings_committed(&mut settings);
+        if committed.is_ok() && !enabled {
+            use tauri::Manager;
+            if let Some(state) = app.try_state::<crate::AppState>() {
+                state.processes.cancel_predictions();
+            }
+        }
+        match committed {
+            Ok(Some(warning)) => Err(warning),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        }
+    };
+    announce_settings(&app);
     result
 }
 
@@ -1169,7 +1219,7 @@ pub fn rotate_web_auth_key(app: &tauri::AppHandle) -> Result<(), String> {
 
 /// Through the sink: the webview *and* every browser attached over the bridge
 /// must see the new code, or a phone would keep showing one that is spent.
-pub(crate) fn announce_settings(app: &tauri::AppHandle) {
+pub(crate) fn announce_settings<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use crate::event_sink::Emit;
     use tauri::Manager;
     app.state::<crate::AppState>()
@@ -1180,6 +1230,15 @@ pub(crate) fn announce_settings(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_suggestions_default_off_and_round_trip() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.prompt_suggestions, None);
+        let settings: AppSettings = serde_json::from_str(r#"{"promptSuggestions":true}"#).unwrap();
+        assert_eq!(settings.prompt_suggestions, Some(true));
+        assert_eq!(serde_json::to_value(settings).unwrap()["promptSuggestions"], true);
+    }
 
     fn write_scratch() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ccgui-atomic-{}", uuid::Uuid::new_v4()));
@@ -1318,14 +1377,57 @@ mod tests {
         stored.analytics_enabled = Some(false);
         // A full-object write from a surface that never saw the field.
         let mut incoming = AppSettings::default();
-        keep_unset_dedicated_fields(&mut incoming, &stored);
+        preserve_dedicated_settings(&mut incoming, &stored);
         assert_eq!(incoming.analytics_enabled, Some(false));
 
         // An explicit value is never overridden.
         let mut explicit = AppSettings::default();
         explicit.analytics_enabled = Some(true);
-        keep_unset_dedicated_fields(&mut explicit, &stored);
+        preserve_dedicated_settings(&mut explicit, &stored);
         assert_eq!(explicit.analytics_enabled, Some(true));
+    }
+
+    #[test]
+    fn full_update_requires_a_readable_settings_file() {
+        let mut incoming = AppSettings::default();
+        incoming.prompt_suggestions = Some(true);
+
+        // A normal file keeps command-owned fields and workspace defaults.
+        let mut stored = AppSettings::default();
+        stored.prompt_suggestions = Some(false);
+        stored.workspace_default_engines.insert("ws".into(), "claude".into());
+        let (merged, home) =
+            merge_full_settings_for_write(incoming.clone(), Ok(stored), None).unwrap();
+        assert_eq!(merged.prompt_suggestions, Some(false));
+        assert_eq!(merged.workspace_default_engines.get("ws").map(String::as_str), Some("claude"));
+        assert_eq!(home, None);
+
+        // A corrupt file aborts before the stale object can re-enable the field.
+        let error = merge_full_settings_for_write(
+            incoming,
+            Err("parse error at settings.json:1".into()),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.starts_with("read settings:"), "{error}");
+    }
+
+    #[test]
+    fn full_update_cannot_toggle_the_prompt_suggestion_command_field() {
+        let mut stored = AppSettings::default();
+        stored.prompt_suggestions = Some(false);
+
+        // A Web client that missed settings://changed saves an old theme with
+        // promptSuggestions: true; the dedicated command remains authoritative.
+        let mut stale = AppSettings::default();
+        stale.prompt_suggestions = Some(true);
+        preserve_dedicated_settings(&mut stale, &stored);
+        assert_eq!(stale.prompt_suggestions, Some(false));
+
+        // An absent field must not turn the switch off either.
+        let mut absent = AppSettings::default();
+        preserve_dedicated_settings(&mut absent, &stored);
+        assert_eq!(absent.prompt_suggestions, Some(false));
     }
 
     #[test]

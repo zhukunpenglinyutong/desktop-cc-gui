@@ -1,3 +1,5 @@
+import { setPromptSuggestionsEnabled } from "../prompt-suggestions";
+import { APP_SETTINGS_CHANGED_EVENT } from "@/lib/settings-events";
 import { normalizeOmpServiceTier } from "@/lib/omp-service-tier";
 import {
   AGENT_STATUS_ROLE,
@@ -69,6 +71,8 @@ import {
   isCompleteJobsRoster,
   type AgentTaskStepState,
 } from "../components/agent-task-steps";
+
+let settingsRefreshSeq = 0;
 
 // Match the Windows host paths even when the UI runs in a remote browser.
 function windowsAgyWorkspace(tab: ActiveSession, sessions: SessionMeta[]) {
@@ -937,6 +941,24 @@ export function createSessionActions(
           }),
         ),
       );
+      // Any surface persisted settings: refresh the in-memory prediction gate
+      // so another window or Web client cannot leave the cache showing a
+      // suggestion after the user turned the feature off.
+      const onSettingsChanged = () => {
+        settingsRefreshSeq += 1;
+        const read = settingsRefreshSeq;
+        void ipc
+          .refreshAppSettings()
+          .then((settings) => {
+            if (read !== settingsRefreshSeq) return;
+            setPromptSuggestionsEnabled(settings.promptSuggestions === true);
+          })
+          .catch(() => {});
+      };
+      window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+      eventTeardowns.push(() =>
+        window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged),
+      );
       // Settings' CLI enable switch / channel edits: re-filter history and
       // picker options without a restart.
       const onCliConfigChanged = () => void get().refreshEngines();
@@ -1038,6 +1060,7 @@ export function createSessionActions(
           alwaysShowReplyDetails: settings.alwaysShowReplyDetails ?? false,
           wideLayout: settings.chatWideLayout ?? false,
         });
+        setPromptSuggestionsEnabled(settings.promptSuggestions === true);
       }
       await Promise.resolve(ipc.getCliConfig?.())
         .then((config) => {

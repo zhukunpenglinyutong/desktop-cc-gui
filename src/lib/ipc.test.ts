@@ -1,10 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  APP_SETTINGS_CHANGED_EVENT,
+  WEB_BRIDGE_RECONNECTED_EVENT,
+} from "./settings-events";
 
 /** The transport is the only backend edge this module has. */
-const { invoke, platform } = vi.hoisted(() => ({ invoke: vi.fn(), platform: { isWeb: false } }));
+const { invoke, listen, platform } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  listen: vi.fn(async (..._args: unknown[]) => () => {}),
+  platform: { isWeb: false },
+}));
 vi.mock("./transport", () => ({
   invoke: (...args: unknown[]) => invoke(...args),
-  listen: vi.fn(async () => () => {}),
+  listen: (...args: unknown[]) => listen(...args),
   get isWeb() { return platform.isWeb; },
   webToken: null,
   serverVersion: async () => null,
@@ -18,6 +26,7 @@ const settings = (over: Record<string, unknown>) =>
 let ipc: (typeof import("./ipc"))["ipc"];
 beforeEach(async () => {
   invoke.mockReset();
+  listen.mockClear();
   platform.isWeb = false;
   vi.resetModules();
   ({ ipc } = await import("./ipc"));
@@ -42,6 +51,71 @@ describe("app settings cache", () => {
     await expect(ipc.getAppSettings()).resolves.toMatchObject({
       webAuthKey: "BBBB3333",
     });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the dedicated command for prompt suggestions and invalidates the cache", async () => {
+    invoke.mockResolvedValueOnce(settings({ promptSuggestions: true }));
+    await ipc.getAppSettings();
+    invoke.mockResolvedValueOnce(undefined);
+    await ipc.setPromptSuggestions(false);
+    expect(invoke).toHaveBeenLastCalledWith("set_prompt_suggestions", { enabled: false });
+    invoke.mockResolvedValueOnce(settings({ promptSuggestions: false }));
+    await expect(ipc.getAppSettings()).resolves.toMatchObject({ promptSuggestions: false });
+  });
+
+  it("invalidates cached settings even when the prompt command returns a warning", async () => {
+    invoke.mockResolvedValueOnce(settings({ promptSuggestions: false }));
+    await ipc.getAppSettings();
+    invoke.mockRejectedValueOnce(new Error("rejected settings: terminalShellPath"));
+    await expect(ipc.setPromptSuggestions(true)).rejects.toThrow("terminalShellPath");
+    invoke.mockResolvedValueOnce(settings({ promptSuggestions: true }));
+    await expect(ipc.getAppSettings()).resolves.toMatchObject({ promptSuggestions: true });
+  });
+
+  it("forwards settings://changed to in-window subscribers", async () => {
+    const changed = vi.fn();
+    window.addEventListener(APP_SETTINGS_CHANGED_EVENT, changed);
+    try {
+      const callback = listen.mock.calls.find((call) => call[0] === "settings://changed")?.[1] as
+        | (() => void)
+        | undefined;
+      expect(callback).toBeTypeOf("function");
+      callback?.();
+      expect(changed).toHaveBeenCalledOnce();
+    } finally {
+      window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, changed);
+    }
+  });
+
+  it("drops a stale settings read that finishes after a newer refresh", async () => {
+    let resolveOld!: (value: unknown) => void;
+    let resolveNew!: (value: unknown) => void;
+    const oldRead = new Promise<unknown>((resolve) => { resolveOld = resolve; });
+    const newRead = new Promise<unknown>((resolve) => { resolveNew = resolve; });
+    invoke.mockImplementationOnce(() => oldRead).mockImplementationOnce(() => newRead);
+
+    const oldRefresh = ipc.refreshAppSettings();
+    const newRefresh = ipc.refreshAppSettings();
+    resolveNew(settings({ promptSuggestions: false }));
+    await expect(newRefresh).resolves.toMatchObject({ promptSuggestions: false });
+    resolveOld(settings({ promptSuggestions: true }));
+    // The older caller must receive the newest completed snapshot, not its own
+    // stale value, so neither the settings page nor the chat cache can reopen.
+    await expect(oldRefresh).resolves.toMatchObject({ promptSuggestions: false });
+    await expect(ipc.getAppSettings()).resolves.toMatchObject({ promptSuggestions: false });
+  });
+
+  it("re-reads cached settings after the web bridge reconnects", async () => {
+    platform.isWeb = true;
+    vi.resetModules();
+    ({ ipc } = await import("./ipc"));
+    invoke.mockResolvedValueOnce(settings({ promptSuggestions: true }));
+    await expect(ipc.getAppSettings()).resolves.toMatchObject({ promptSuggestions: true });
+
+    invoke.mockResolvedValueOnce(settings({ promptSuggestions: false }));
+    window.dispatchEvent(new Event(WEB_BRIDGE_RECONNECTED_EVENT));
+    await expect(ipc.getAppSettings()).resolves.toMatchObject({ promptSuggestions: false });
     expect(invoke).toHaveBeenCalledTimes(2);
   });
 

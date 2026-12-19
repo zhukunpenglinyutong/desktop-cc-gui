@@ -1,5 +1,6 @@
 import type { OmpServiceTier } from "@/lib/omp-service-tier";
 import type {
+  ChatSendSource,
   EngineInfo,
   PlanReview,
   PlanReviewDecision,
@@ -28,6 +29,8 @@ export type PlanReviewRespondResult =
 
 /** Per-send options carried from the composer to the spawn request. */
 export interface SendOptions {
+  /** 插件与自动操作也走聊天通道，需保留来源供宿主判断能否请求预测。 */
+  sendSource?: ChatSendSource;
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP
    *  server + virtual pointer overlay) for this turn. Engines that cannot
    *  mount it are refused before the send (see computer-use.ts). */

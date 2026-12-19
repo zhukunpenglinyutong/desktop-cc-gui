@@ -3576,6 +3576,7 @@ rl.on("close", () => {
         req.model = None;
         req.effort = None;
         let core = TurnCore {
+            prompt_suggestions: false,
             sink, registry: registry.clone(), engine_id: "omp".into(), run_id: run.into(),
             db: None, followup: None,
         };
@@ -3652,6 +3653,7 @@ rl.on("close", () => {
             fn emit_json(&self, _: &str, _: &str) {}
         }
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: crate::event_sink::EventSink::new(Arc::new(Discard)),
             registry: Arc::new(crate::engine::ProcessRegistry::default()),
             engine_id: "omp".into(),

@@ -1105,7 +1105,7 @@ describe("compactContext and refreshSessionUsage", () => {
 
     // Verify /compact message was sent
     await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ prompt: "/compact" }),
+      expect.objectContaining({ prompt: "/compact", nativeCompact: true, sendSource: "compact" }),
     ));
 
     // Simulate completion by clearing streamingByKey

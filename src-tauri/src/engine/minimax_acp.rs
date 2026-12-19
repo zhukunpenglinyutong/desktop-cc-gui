@@ -1110,6 +1110,7 @@ mod tests {
             },
         );
         let core = TurnCore {
+            prompt_suggestions: false,
             sink: EventSink::new(emitter.clone()),
             registry: Arc::clone(&registry),
             engine_id: "minimax".to_string(),
