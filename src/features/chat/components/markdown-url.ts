@@ -11,10 +11,11 @@ import { SAFE_DATA_IMAGE_URL } from "./markdown-image-source";
 export function transformMarkdownUrl(url: string): string {
   if (isFileLinkUrl(url) || SAFE_DATA_IMAGE_URL.test(url)) return url;
   if (/^(https?|mailto):/i.test(url)) return url;
-  // A drive letter looks like a one-letter scheme: keep `C:/…` paths. The
-  // `C:\…` form arrives as `C:%5C…` (mdast normalizes the URL first) and
-  // stays blanked, as it always was.
-  if (/^[A-Za-z]:\//.test(url)) return url;
+  // mdast percent-encodes backslashes. Normalize just drive separators,
+  // leaving filename escapes for the single decode in resolveFilePath.
+  if (/^\/?[a-z]:(?:[\\/]|%5c)/i.test(url)) {
+    return url.replace(/^\//, "").replace(/\\|%5c/gi, "/");
+  }
   // Anything else without a scheme is a relative reference ("#anchor",
   // "/abs", "./rel" or a bare "dir/file.png"). Scheme-bearing URLs
   // (file:, javascript:, vbscript:, …) stay blanked.

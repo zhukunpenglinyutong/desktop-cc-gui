@@ -255,6 +255,17 @@ body {
   color: var(--color-text-secondary);
   font-size: 0.9em;
 }
+.prose-chat .md-pdf {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-block: 0.4em;
+  padding: 0.6rem 0.8rem;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--md-border);
+  border-radius: 10px;
+  background: var(--color-background-secondary-default);
+}
 
 /* ---- Headings: chat-scaled doc hierarchy, h1/h2 get a hairline ---- */
 .prose-chat :where(h1, h2, h3, h4, h5, h6) {

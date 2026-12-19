@@ -29,7 +29,13 @@ import { planLiveMarkdown, type LiveMarkdown } from "./live-markdown";
 import { codeTokens, createCachedHighlighter, fenceTokens, sharedCachedHighlighter } from "./cached-highlight";
 import { readLongFence } from "./long-fence";
 import { splitMarkdown } from "./markdown-chunks";
-import { openExternal } from "@/lib/platform";
+import { isWeb, openExternal } from "@/lib/platform";
+import { ipc } from "@/lib/ipc";
+import { errorText } from "@/lib/errors";
+import { fileName } from "@/features/files/store";
+import { resolveChatFileLink } from "@/features/chat/file-link-resolution";
+import FileText from "lucide-react/dist/esm/icons/file-text";
+import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import { useTranslation } from "react-i18next";
 import Copy from "lucide-react/dist/esm/icons/copy";
 import Check from "lucide-react/dist/esm/icons/check";
@@ -44,6 +50,7 @@ import {
   markdownImageCache,
 } from "./markdown-image-source";
 import { transformMarkdownUrl } from "./markdown-url";
+import { chatPdfAttachments, localPdfPath } from "./markdown-pdf";
 import { openChatFilePath } from "@/features/chat/open-chat-file";
 import {
   decodeFileLink,
@@ -82,7 +89,7 @@ function openExternalUrl(url: string) {
 }
 
 function MarkdownImage({
-  src,
+  src = "",
   alt = "",
   title,
   workspacePath,
@@ -92,8 +99,9 @@ function MarkdownImage({
   title?: string;
   workspacePath: string;
 }) {
-  const source = src ?? "";
-  const direct = isDirectImageSource(source);
+  // Strip URL suffixes before decoding (%23 is part of the filename).
+  const direct = isDirectImageSource(src);
+  const source = direct ? src : src.replace(/[?#].*$/, "");
   const key = imageCacheKey(source, workspacePath);
   // Keyed by source so a changed src never shows the previous image.
   const [loaded, setLoaded] = useState<{ key: string; url: string | null } | null>(null);
@@ -116,10 +124,20 @@ function MarkdownImage({
     : loaded?.key === key
       ? loaded.url
       : markdownImageCache.peek(key)?.dataUrl ?? null;
-  if (!imageUrl) {
+  const [failed, setFailed] = useState<string | null>(null);
+  if (!imageUrl || failed === imageUrl) {
     return alt ? <span className="md-image-fallback">{alt}</span> : null;
   }
-  return <img src={imageUrl} alt={alt} title={title} className="md-image" loading="lazy" />;
+  return (
+    <img
+      src={imageUrl}
+      alt={alt}
+      title={title}
+      className="md-image"
+      loading="lazy"
+      onError={() => setFailed(imageUrl)}
+    />
+  );
 }
 
 /** Green dotted-underline file link (parity with desktop-cc-gui). */
@@ -162,6 +180,52 @@ function FileLink({
         />
       )}
     </>
+  );
+}
+
+/** A PDF is binary in the editor. Keep the usual file link and context
+ * menu, plus a direct way to locate it without launching an external app. */
+function PdfAttachment({ path, workspacePath, children }: {
+  path: string;
+  workspacePath: string;
+  children: ReactNode;
+}) {
+  const { t } = useTranslation();
+  const [error, setError] = useState("");
+  const resolved = resolveFilePath(path, workspacePath);
+  const name = fileName(resolved ?? path);
+  const label = extractText(children).trim();
+  async function reveal() {
+    setError("");
+    try {
+      const target = await resolveChatFileLink(path, workspacePath);
+      if (target) await ipc.revealInFileManager(target);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
+  return (
+    <span className="md-pdf">
+      <FileText className="size-5 shrink-0 text-text-secondary" aria-hidden />
+      <span className="min-w-0 flex-1">
+        <FileLink href={toFileLink(path)} path={path} workspacePath={workspacePath}>
+          {label ? children : name}
+        </FileLink>
+        {label && label !== name && <span className="block text-caption-1-regular text-text-secondary">{name}</span>}
+        {error && <span role="alert" className="block">{t("files.opFailed", { message: error })}</span>}
+      </span>
+      {!isWeb && resolved && (
+        <button
+          type="button"
+          onClick={reveal}
+          className="shrink-0 cursor-pointer rounded-md p-2 hover:bg-background-tertiary-hover"
+          aria-label={t("files.revealInFileManager")}
+          title={t("files.revealInFileManager")}
+        >
+          <FolderOpen className="size-4" aria-hidden />
+        </button>
+      )}
+    </span>
   );
 }
 
@@ -502,7 +566,7 @@ export default memo(function Markdown({
       img: ({ src, alt, title }) => (
         <MarkdownImage src={src} alt={alt} title={title} workspacePath={workspacePath} />
       ),
-      a: ({ href, children }) => {
+      a: ({ href, className, children }) => {
         const url = href ?? "";
         if (isFileLinkUrl(url)) {
           return (
@@ -526,9 +590,13 @@ export default memo(function Markdown({
           );
         }
         // A relative/absolute link target that is itself a file path.
-        if (url && isLinkableFilePath(url)) {
+        const pdf = localPdfPath(url);
+        if (pdf && className === "md-pdf-link") {
+          return <PdfAttachment key={pdf} path={pdf} workspacePath={workspacePath}>{children}</PdfAttachment>;
+        }
+        if (pdf || (url && isLinkableFilePath(url))) {
           return (
-            <FileLink href={url} path={url} workspacePath={workspacePath}>
+            <FileLink href={url} path={pdf ?? url} workspacePath={workspacePath}>
               {children}
             </FileLink>
           );
@@ -588,6 +656,7 @@ export default memo(function Markdown({
     () =>
       [
         restoreMathDollars,
+        chatPdfAttachments,
         rehypeKatex,
         [cachedHighlight, { streaming: false, directTokensFrom }],
         ...contributions.flatMap((c) => c.rehypePlugins ?? []),
@@ -602,6 +671,7 @@ export default memo(function Markdown({
         // syntax-highlight the TeX as if it were source code. The dollar
         // restore runs before KaTeX so nested `$...$` reaches the renderer.
         restoreMathDollars,
+        chatPdfAttachments,
         rehypeKatex,
         [cachedHighlight, { streaming, directTokensFrom }],
         ...contributions.flatMap((c) => c.rehypePlugins ?? []),
