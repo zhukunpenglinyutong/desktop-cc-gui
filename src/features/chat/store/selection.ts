@@ -23,7 +23,7 @@ export interface SelectionState {
   openTabs: ActiveSession[];
   bySession: Record<
     string,
-    Pick<SessionState, "activeProvider" | "activeModel" | "messages" | "requestedModel">
+    Pick<SessionState, "activeProvider" | "activeModel" | "messages" | "requestedModel"> & { streaming?: boolean }
   >;
   providers: Record<string, string>;
   models: Record<string, string>;
@@ -50,11 +50,23 @@ export function selectionDefaultModel(state: SelectionState, tab: ActiveSession,
 
 export function sessionLaunchModel(state: SelectionState, tab: ActiveSession): string | undefined {
   const session = state.bySession[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)];
+  const meta = tab.sessionId ? state.sessions.find((item) =>
+    item.engine === tab.engine && item.sessionId === tab.sessionId,
+  ) : undefined;
   const own = resolveLaunchModel(tab, session);
-  if (own !== undefined) return own;
-  const saved = tab.sessionId ? state.sessions.find((meta) =>
-    meta.engine === tab.engine && meta.sessionId === tab.sessionId)?.model : undefined;
-  return saved ?? selectionDefaultModel(state, tab);
+  const provider = sessionProvider(state, tab);
+  const providerChanged = !session?.streaming && session?.activeProvider != null &&
+    meta?.provider != null && provider !== meta.provider;
+  const staleOwn = own !== undefined && meta?.provider != null && !session?.streaming && (
+    providerChanged ||
+    (meta.model != null && own !== meta.model &&
+      (session?.requestedModel == null || own === session.requestedModel)) ||
+    (meta.model == null && session?.requestedModel != null && own === session.requestedModel)
+  );
+  if (own !== undefined && !staleOwn) return own;
+  const saved = tab.sessionId ? meta?.model : undefined;
+  if (saved !== undefined && saved !== null && (staleOwn || own === undefined)) return saved;
+  return selectionDefaultModel(state, tab);
 }
 
 /** Preserve a bound id even if it is missing from the current config. The
@@ -65,11 +77,16 @@ export function sessionProvider(
 ): string | undefined {
   const { engine, sessionId, workspacePath } = tab;
   const session = state.bySession[sessionKey(engine, sessionId, workspacePath)];
-  const provider = resolveSessionProvider(tab, session);
-  if (provider !== undefined) return provider;
   const meta = sessionId
     ? state.sessions.find((item) => item.engine === engine && item.sessionId === sessionId)
     : undefined;
+  // During a turn activeProvider is the request that is actually in flight.
+  // After it settles, refreshed persistence is the next-turn source of truth.
+  if (!session?.streaming && meta?.provider !== undefined && meta.provider !== null) {
+    return meta.provider;
+  }
+  const provider = resolveSessionProvider(tab, session);
+  if (provider !== undefined) return provider;
   if (meta?.provider !== undefined && meta.provider !== null) return meta.provider;
   const remoteWorkspace = isRemoteWorkspace(state, workspacePath);
   return remoteWorkspace ? undefined : state.providers[engine];
