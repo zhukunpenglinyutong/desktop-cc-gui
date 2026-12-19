@@ -2657,6 +2657,7 @@ mod launch_tests {
                 model: resolve_launch_model("claude", true, selected, None, &native_aliases),
                 effort: None, service_tier: None, permission: None, additional_dirs: Vec::new(),
                 provider_id: None, computer_use: None, memory_bot: None, allowed_tools: None, no_tools: false,
+                workspace_extensions: false,
             };
             let built = claude::ClaudeEngine::new().build_command(&req, "claude").unwrap();
             let args: Vec<_> = built.command.as_std().get_args()

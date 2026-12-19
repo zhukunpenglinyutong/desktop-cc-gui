@@ -298,13 +298,7 @@ async fn turn_inner(
     let settings = crate::settings::read_settings().unwrap_or_default();
     let origin = crate::dsh_host::configured_origin(&settings);
     crate::dsh_host::ensure_host(host, &settings).await?;
-    let selector = match req.model.as_deref() {
-        Some(model) => Some(super::models::dsh_model_selector(
-            &origin, model, req.provider_id.as_deref(),
-        ).await?),
-        None => None,
-    };
-    connected_turn(core, state, view, req, origin, selector, killed).await
+    connected_turn(core, state, view, req, origin, killed).await
 }
 
 async fn connected_turn(
@@ -313,7 +307,6 @@ async fn connected_turn(
     view: &mut TurnView,
     req: &SendRequest,
     origin: String,
-    selector: Option<String>,
     killed: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let cookie = crate::dsh_host::host_cookie(&origin);
@@ -380,12 +373,17 @@ async fn connected_turn(
 
     let prompt_images = dsh_images::load_prompt_images(&req.images, &req.workspace)?;
     let mut selected = None;
-    if let Some(model) = selector.as_deref() {
-        let (provider, model) = model.split_once('/').unwrap_or(("", model));
+    if let Some(model) = req.model.as_deref() {
+        if killed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let resolved = super::models::dsh_selector(&origin, model).await;
+        if killed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let (provider, model) = resolved?;
+        let (provider, model) = (provider.trim(), model.trim());
         if !provider.is_empty() && !model.is_empty() {
-            if killed.load(Ordering::SeqCst) {
-                return Ok(());
-            }
             let mut args = json!({ "request": { "sessionId": session_id, "provider": provider, "model": model } });
             if let Some(effort) = req.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
                 args["request"]["effort"] = json!(effort);
