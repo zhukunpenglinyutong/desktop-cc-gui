@@ -41,7 +41,7 @@ it.each([true, false])("归档父工作区的确认框只在确认时写入一�
   const close = vi.fn();
   try {
     await act(async () => root.render(
-      <ChatPageDialogs dialog={{ kind: "archiveWorkspace", workspaceId: "parent" }} onClose={close} />,
+      <ChatPageDialogs dialog={{ kind: "archiveWorkspace", workspaceId: "parent" }} onClose={close} composerInputRef={{ current: null }} />,
     ));
     const label = i18n.t(confirm ? "worktree.cascadeArchiveConfirm" : "common.cancel");
     const button = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]

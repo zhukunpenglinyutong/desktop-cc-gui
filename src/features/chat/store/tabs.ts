@@ -589,6 +589,13 @@ export function createTabActions(
       // is exactly what gets announced.
       const before = get();
       const beforeActive = before.active;
+      const beforeNewKey = beforeActive
+        ? sessionKey(engine, null, beforeActive.workspacePath)
+        : null;
+      const retargetDestinationOwnsDraft =
+        beforeNewKey !== null &&
+        (Boolean(before.drafts[beforeNewKey]) ||
+          !isEmptyAttachments(before.composerAttachments[beforeNewKey]));
       const retargets =
         !!beforeActive &&
         beforeActive.sessionId === null &&
@@ -624,13 +631,16 @@ export function createTabActions(
         );
         const destinationDraft = s.drafts[newKey];
         const destinationAttachments = s.composerAttachments[newKey];
+        // An empty string is not a draft worth keeping; any actual typed text
+        // or unsent attachment belongs to the destination conversation, even
+        // when its tab was closed (the draft cache outlives the tab).
         const destinationOwnsDraft =
-          destinationDraft !== undefined || !isEmptyAttachments(destinationAttachments);
+          Boolean(destinationDraft) || !isEmptyAttachments(destinationAttachments);
         // Carry one pending conversation as a unit. If the destination already
         // has its own composer state, keep the source pending tab and its
         // summary separate instead of copying only bySession (which would make
         // the destination's ordinary draft send with the source continuation).
-        const keepSourcePending = Boolean(existing && destinationOwnsDraft);
+        const keepSourcePending = destinationOwnsDraft;
         const moveSourceState = !keepSourcePending;
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
@@ -667,6 +677,16 @@ export function createTabActions(
                   ),
               );
           nextActive = existing;
+        } else if (keepSourcePending) {
+          // The destination tab was closed but still holds a cached draft or
+          // attachments. Open its pending tab beside the source so neither
+          // conversation's draft, summary, or attachments are folded in.
+          nextActive = {
+            engine,
+            sessionId: null,
+            workspacePath: active.workspacePath,
+          };
+          openTabs = [...s.openTabs, nextActive];
         } else {
           // Engine retarget: the old engine's model/effort overrides don't
           // apply to the new one — drop them so defaults resolve fresh.
@@ -691,8 +711,13 @@ export function createTabActions(
           bySession,
           drafts,
           ...attachments,
-          pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, oldKey, newKey),
-          streamingByKey: moveSessionFlag(s.streamingByKey, oldKey, newKey),
+          ...(moveSourceState
+            ? {
+                pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, oldKey, newKey),
+                streamingByKey: moveSessionFlag(s.streamingByKey, oldKey, newKey),
+                retryingByKey: moveSessionFlag(s.retryingByKey, oldKey, newKey),
+              }
+            : {}),
           pendingRuntimeSwitch: {
             sourceEngine: active.engine,
             targetEngine: engine,
@@ -700,9 +725,21 @@ export function createTabActions(
             targetSessionId: null,
             workspacePath: active.workspacePath,
           },
-          retryingByKey: moveSessionFlag(s.retryingByKey, oldKey, newKey),
         };
       });
+      if (retargets && beforeActive && !retargetDestinationOwnsDraft) {
+        // A pending tab's pinned bot belongs to the conversation, not the
+        // engine: carry the exact selection (with its frozen prompt block) to
+        // the new engine's draft slot and clear the old slot so a later new
+        // chat on the old engine does not inherit it.
+        const pinned = getSelectedBot(beforeActive.workspacePath, null, beforeActive.engine);
+        if (pinned) {
+          if (!getSelectedBot(beforeActive.workspacePath, null, engine)) {
+            restoreSelectedBot(beforeActive.workspacePath, null, pinned, engine);
+          }
+          clearSelectedBot(beforeActive.workspacePath, null, beforeActive.engine);
+        }
+      }
       if (retargets) {
         const nextActive = get().active;
         if (nextActive) prewarmOmpSession(nextActive);

@@ -6,6 +6,7 @@ import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { engineSupportsFork, revertUnavailableReason } from "../fork";
 import { inspectTurnFiles } from "../turn-snapshots";
 import { getSelectedBot, restoreSelectedBot } from "@/features/bots/selected-bot";
+import { dropComposerState } from "./attachments";
 import type { LoadHistoryPage, StoreGet, StoreSet } from "./context";
 import { persistTabs, sameTab, sessionKey, type ActiveSession } from "./persistence";
 import { buildRewindContext } from "./rewind-context";
@@ -29,6 +30,11 @@ function canUseSummary(error: unknown) {
   return code === "rewind_native_context_too_large" || code === "rewind_native_unavailable";
 }
 
+const AMBIGUOUS_TARGET_ERROR =
+  "rewind_source_changed: selected turn is ambiguous; refresh the conversation and try again";
+
+class AmbiguousRewindTargetError extends Error {}
+
 async function readPrefix(source: SessionState, anchor: TurnAnchor, load: (before: number | null) => ReturnType<LoadHistoryPage>) {
   let { messages, nextBefore } = source;
   let pages = 0;
@@ -38,36 +44,60 @@ async function readPrefix(source: SessionState, anchor: TurnAnchor, load: (befor
     const candidates = rows.flatMap((row, index) =>
       row.role === "user" && sha256Hex(row.text) === anchor.userTextSha256 ? [{ row, index }] : [],
     );
+    if (!candidates.length) return { index: undefined, ambiguous: false };
     if (anchor.liveTurnId) {
       const live = candidates.filter(({ row }) => row.liveTurnId === anchor.liveTurnId);
-      if (live.length === 1) return live[0].index;
+      if (live.length === 1) return { index: live[0].index, ambiguous: false };
     }
     const timestamped = anchor.transcriptTimestamp
       ? candidates.filter(({ row }) => row.ts === anchor.transcriptTimestamp)
       : [];
-    if (timestamped.length === 1) return timestamped[0].index;
-    const scoped = timestamped.length > 1 ? timestamped : candidates;
-    if (!scoped.length) return undefined;
+    if (timestamped.length === 1) return { index: timestamped[0].index, ambiguous: false };
+    // `tailOccurrence` counts every same-text user turn from the end of the
+    // conversation. It is only valid against the full candidate list; indexing
+    // the timestamp-filtered subset with it selects an older message whenever
+    // same-text turns exist outside the filter.
     if (anchor.tailOccurrence !== undefined) {
-      const tail = scoped[scoped.length - 1 - anchor.tailOccurrence];
-      if (tail) return tail.index;
+      const tail = candidates[candidates.length - 1 - anchor.tailOccurrence];
+      if (tail && (timestamped.length === 0 || tail.row.ts === anchor.transcriptTimestamp)) {
+        return { index: tail.index, ambiguous: false };
+      }
     }
     if (anchor.seqHint !== undefined) {
+      const scoped = timestamped.length > 1 ? timestamped : candidates;
       const distances = scoped.map(({ row }) => Math.abs(row.seq - anchor.seqHint!));
       const best = Math.min(...distances);
       const nearest = scoped.filter((_, i) => distances[i] === best);
-      if (nearest.length === 1) return nearest[0].index;
+      if (nearest.length === 1) return { index: nearest[0].index, ambiguous: false };
     }
-    return undefined;
+    return { index: undefined, ambiguous: true };
   };
 
   for (;;) {
-    const index = targetIndex(messages);
-    const previous = index === undefined ? undefined : messages.slice(0, index).findLast((row) => row.role === "user");
+    const { index, ambiguous } = targetIndex(messages);
     if (index !== undefined) {
-      return { prefix: messages.slice(0, index), previous, newer: messages.slice(index), target: messages[index] };
+      const target = messages[index];
+      const newer = messages.slice(index);
+      let prefix = messages.slice(0, index);
+      let previous = prefix.findLast((row) => row.role === "user");
+      // The current page can begin at the selected question while earlier
+      // pages still contain its preceding user turn. Keep loading until that
+      // turn is found or the start of history is confirmed; only then is this
+      // the first turn.
+      while (!previous && nextBefore !== null && pages < MAX_HISTORY_PAGES) {
+        const page = await load(nextBefore);
+        if (page.nextBefore !== null && page.nextBefore >= nextBefore) throw new Error("history pagination did not advance");
+        previous = page.messages.findLast((row) => row.role === "user");
+        prefix = [...page.messages, ...prefix];
+        nextBefore = page.nextBefore;
+        pages++;
+      }
+      return { prefix, previous, newer, target };
     }
-    if (nextBefore === null || pages === MAX_HISTORY_PAGES) break;
+    if (nextBefore === null || pages === MAX_HISTORY_PAGES) {
+      if (ambiguous) throw new AmbiguousRewindTargetError(AMBIGUOUS_TARGET_ERROR);
+      break;
+    }
     const page = await load(nextBefore);
     if (page.nextBefore !== null && page.nextBefore >= nextBefore) throw new Error("history pagination did not advance");
     messages = [...page.messages, ...messages];
@@ -135,7 +165,8 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     let history: Awaited<ReturnType<typeof readPrefix>>;
     try {
       history = await readPrefix(source, turnAnchor, (before) => loadHistoryPage(engine, sessionId, workspacePath, MAX_PREVIEW_ROWS, before));
-    } catch {
+    } catch (error) {
+      if (error instanceof AmbiguousRewindTargetError) throw error;
       throw new Error(i18n.t("chat.revertHistoryFailed"));
     }
     const { prefix, previous, newer } = history;
@@ -251,7 +282,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
           : tabs.map((tab, i) => i === index ? replacement : tab);
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
-        const composerAttachments = { ...s.composerAttachments };
+        let composerAttachments = { ...s.composerAttachments };
         const parkedPendingChats = { ...s.parkedPendingChats };
         const displaced = s.openTabs.find((tab) => sameTab(tab, engine, null, workspacePath));
         if (isPending && (drafts[pendingKey] || composerAttachments[pendingKey] || pendingBot)) {
@@ -263,7 +294,15 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
           };
         }
         delete drafts[targetKey];
-        delete composerAttachments[targetKey];
+        // This edit/revert reuses (or replaces) the target composer slot.
+        // Retire pastes still being saved for the displaced draft so a late
+        // IPC result cannot land in the new edit page; already landed
+        // attachments stay in the parked draft above.
+        const retired = dropComposerState(
+          { composerAttachments, composerAttachmentMoves: s.composerAttachmentMoves },
+          [targetKey],
+        );
+        composerAttachments = retired.composerAttachments;
         if (context.kind === "native") {
           bySession[targetKey] = { ...(bySession[targetKey] ?? EMPTY_SESSION), rewindAttachments: true };
         } else {
@@ -291,7 +330,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
         const handoff = s.pendingRuntimeSwitch;
         return {
           openTabs, active: replacement, activeEngine: replacement.engine, bySession, drafts,
-          composerAttachments, parkedPendingChats,
+          composerAttachments, composerAttachmentMoves: retired.composerAttachmentMoves, parkedPendingChats,
           pendingRuntimeSwitch: isPending && handoff?.targetEngine === engine && handoff.workspacePath === workspacePath ? null : handoff,
         };
       });
