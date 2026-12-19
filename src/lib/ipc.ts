@@ -1,8 +1,11 @@
 // Transport picks Tauri IPC natively and the web-access WS bridge in browsers.
-import { invoke, listen } from "./transport";
+import { invoke, isWeb, listen } from "./transport";
 import type { NativePerformanceDiagnostics } from "./performance-types";
 import { withGrantRetry } from "./grant";
-import { APP_SETTINGS_CHANGED_EVENT } from "./settings-events";
+import {
+  APP_SETTINGS_CHANGED_EVENT,
+  WEB_BRIDGE_RECONNECTED_EVENT,
+} from "./settings-events";
 
 // Async Tauri commands can start out of call order. Preserve the caller's
 // order only where an older write would otherwise overwrite a newer choice.
@@ -1315,6 +1318,9 @@ export interface CliUpdatePlan {
 // Shared in-flight/cached app-settings promise: startup, the settings page
 // and the chat store all read the same settings, so fetch once.
 let settingsPromise: Promise<AppSettings> | null = null;
+let settingsReadSeq = 0;
+let latestSettings: AppSettings | undefined;
+const settingsReads = new Map<number, Promise<AppSettings>>();
 // Every persisted settings change broadcasts this event; drop the shared cache
 // and notify in-window subscribers (prompt-suggestion cache, open settings UI)
 // so a later read-modify-write cannot resurrect pre-write values.
@@ -1324,6 +1330,14 @@ void listen("settings://changed", () => {
     window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
   }
 });
+// The Web socket may have been down while the desktop persisted settings. A
+// reconnect is the browser's first chance to learn about that offline change.
+if (isWeb && typeof window !== "undefined") {
+  window.addEventListener(WEB_BRIDGE_RECONNECTED_EVENT, () => {
+    settingsPromise = null;
+    window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
+  });
+}
 
 function fetchAppSettings(): Promise<AppSettings> {
   return (settingsPromise ??= invoke<AppSettings>("get_app_settings").catch((e) => {
@@ -1331,6 +1345,37 @@ function fetchAppSettings(): Promise<AppSettings> {
     settingsPromise = null;
     throw e;
   }));
+}
+
+/** Read uncached settings, discarding a result superseded by a newer read. */
+function fetchLatestAppSettings(): Promise<AppSettings> {
+  const id = ++settingsReadSeq;
+  const read = invoke<AppSettings>("get_app_settings");
+  settingsReads.set(id, read);
+  const latest = (async () => {
+    let value: AppSettings;
+    try {
+      value = await read;
+    } finally {
+      settingsReads.delete(id);
+    }
+    if (id === settingsReadSeq) {
+      latestSettings = value;
+      return value;
+    }
+    // An older request resolved after a newer refresh started. Wait for the
+    // newer snapshot so callers never apply a stale prompt-suggestions value.
+    const newer = settingsReads.get(settingsReadSeq);
+    return newer ? newer.catch(() => value) : (latestSettings ?? value);
+  })();
+  settingsPromise = latest.then(
+    (value) => value,
+    (error) => {
+      settingsPromise = null;
+      throw error;
+    },
+  );
+  return latest;
 }
 
 // ---- pi-family (pi/omp) provider auth & custom providers (供应商认证) ----
@@ -1585,10 +1630,7 @@ export const ipc = {
   /** De-cached read: settings the backend changed on its own (the pairing key
    *  rotates after a pairing and on a timer) never pass through a write here,
    *  so the cached copy would keep showing the retired code. */
-  refreshAppSettings: () => {
-    settingsPromise = null;
-    return fetchAppSettings();
-  },
+  refreshAppSettings: () => fetchLatestAppSettings(),
   setWorkspaceDefaultEngine: async (workspaceId: string, engine: string) => {
     const engines = await invoke<Record<string, string>>("set_workspace_default_engine", { workspaceId, engine });
     settingsPromise = null;

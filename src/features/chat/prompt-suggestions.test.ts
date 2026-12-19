@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
 import {
+  abandonPendingPromptSuggestion,
   beginPromptSuggestionTurn, bindPromptSuggestionRun, dismissPromptSuggestion,
   getPromptSuggestion, observePromptSuggestion, resetPromptSuggestions,
   setPromptSuggestionsEnabled,
@@ -69,6 +70,43 @@ describe("原生下一句建议", () => {
     observePromptSuggestion("claude/s1", event("prompt_suggestion"));
     expect(getPromptSuggestion("claude/s1")).toBeNull();
   });
+  it.each(["turn_resumed 早于回执", "回执早于 turn_resumed"])(
+    "%s 时保留本轮发送后用户已经忽略的建议",
+    (order) => {
+      beginPromptSuggestionTurn("claude/s1", "pending-send", false, true);
+      dismissPromptSuggestion("claude/s1");
+      if (order === "turn_resumed 早于回执") {
+        beginPromptSuggestionTurn("claude/s1", "run-2", true);
+        bindPromptSuggestionRun("pending-send", "run-2", "claude/s1");
+      } else {
+        bindPromptSuggestionRun("pending-send", "run-2", "claude/s1");
+        beginPromptSuggestionTurn("claude/s1", "run-2", true);
+      }
+      observePromptSuggestion("claude/s1", event("done", "run-2"));
+      observePromptSuggestion("claude/s1", event("prompt_suggestion", "run-2", "不应重现"));
+      expect(getPromptSuggestion("claude/s1")).toBeNull();
+    },
+  );
+
+  it("等待回执的发送未忽略时，恢复回合仍正常显示建议", () => {
+    beginPromptSuggestionTurn("claude/s1", "pending-send", false, true);
+    beginPromptSuggestionTurn("claude/s1", "run-2", true);
+    bindPromptSuggestionRun("pending-send", "run-2", "claude/s1");
+    observePromptSuggestion("claude/s1", event("done", "run-2"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion", "run-2", "恢复建议"));
+    expect(getPromptSuggestion("claude/s1")).toBe("恢复建议");
+  });
+
+  it("发送失败后清理等待回执的建议状态", () => {
+    beginPromptSuggestionTurn("claude/s1", "pending-send", false, true);
+    dismissPromptSuggestion("claude/s1");
+    beginPromptSuggestionTurn("claude/s1", "run-2", true);
+    abandonPendingPromptSuggestion("claude/s1");
+    observePromptSuggestion("claude/s1", event("done", "run-2"));
+    observePromptSuggestion("claude/s1", event("prompt_suggestion", "run-2", "失败后不显示"));
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+
   it("真正的新回合使用新 runId，不继承上一回合的忽略状态", () => {
     beginPromptSuggestionTurn("claude/s1", "run-1");
     observePromptSuggestion("claude/s1", event("done"));

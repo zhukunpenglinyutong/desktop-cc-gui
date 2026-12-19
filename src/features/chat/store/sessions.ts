@@ -67,6 +67,8 @@ import {
   type AgentTaskStepState,
 } from "../components/agent-task-steps";
 
+let settingsRefreshSeq = 0;
+
 // Match the Windows host paths even when the UI runs in a remote browser.
 function windowsAgyWorkspace(tab: ActiveSession, sessions: SessionMeta[]) {
   if (tab.engine !== "agy" || !tab.sessionId || !/^[a-z]:[\\/]/i.test(tab.workspacePath)) {
@@ -912,9 +914,14 @@ export function createSessionActions(
       // so another window or Web client cannot leave the cache showing a
       // suggestion after the user turned the feature off.
       const onSettingsChanged = () => {
+        settingsRefreshSeq += 1;
+        const read = settingsRefreshSeq;
         void ipc
           .refreshAppSettings()
-          .then((settings) => setPromptSuggestionsEnabled(settings.promptSuggestions === true))
+          .then((settings) => {
+            if (read !== settingsRefreshSeq) return;
+            setPromptSuggestionsEnabled(settings.promptSuggestions === true);
+          })
           .catch(() => {});
       };
       window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);

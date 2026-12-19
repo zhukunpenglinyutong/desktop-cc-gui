@@ -1,5 +1,6 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
+import { WEB_BRIDGE_RECONNECTED_EVENT } from "./settings-events";
 
 /**
  * Transport layer: identical invoke/listen surface as the Tauri IPC API, but
@@ -80,6 +81,9 @@ class WebBridge {
     ws.onopen = () => {
       this.retryMs = 1000;
       resolve();
+      // The desktop may have changed settings while this client was offline;
+      // listeners that cache desktop-owned state re-read it on this signal.
+      window.dispatchEvent(new Event(WEB_BRIDGE_RECONNECTED_EVENT));
     };
     // Frames arrive as text through the relay only after the Worker learns the
     // frame type; until then they come back as bytes, and String(blob) is

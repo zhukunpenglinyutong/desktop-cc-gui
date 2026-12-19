@@ -542,7 +542,20 @@ impl TurnCore {
 
     fn expire_prompt_suggestion(&self, state: &mut TurnState) {
         state.prompt_suggestion_expired = true;
-        self.dispatch_event(state, EngineEvent::PromptSuggestion(None));
+        // Timeout cleanup must not depend on the per-run permission: after the
+        // user turns predictions off, the normal PromptSuggestion(None) event
+        // is filtered, which used to leave the deadline and parked child alive.
+        if state.prompt_suggestion_deadline.take().is_some() && !state.prompt_suggestion_received {
+            state.prompt_suggestion_received = true;
+            state.push(
+                &self.sink,
+                &self.run_id,
+                &self.engine_id,
+                "prompt_suggestion",
+                serde_json::json!({ "text": null }),
+            );
+            self.finish_claude_prediction();
+        }
     }
 
     fn finish_claude_prediction(&self) {
@@ -1189,9 +1202,17 @@ impl TurnCore {
                     // the reader alive (saw_done stays false) so that turn is
                     // still received; `turn_resumed` reopens the run for it.
                     state.awaiting_followup = true;
+                    // The CLI's self-started follow-up is not an explicit
+                    // user send. Revoke this run's prediction gate now so a
+                    // late suggestion cannot ride the previous user turn.
+                    self.registry.allow_prompt_suggestions(&self.run_id, false);
                     if let Some(id) = state.native_session_id.as_deref() {
-                        self.registry
-                            .set_awaiting_followup(id, &self.run_id, prefs);
+                        self.registry.set_awaiting_followup(
+                            id,
+                            &self.run_id,
+                            prefs,
+                            self.prompt_suggestions,
+                        );
                     }
                 } else {
                     state.saw_done = true;
@@ -2338,6 +2359,147 @@ mod terminal_event_tests {
             ["done", "prompt_suggestion"]);
         assert!(events[1]["data"]["text"].is_null());
         registry.remove_run_if_pid(&core.run_id, pid);
+    }
+
+    fn insert_prediction_run(registry: &Arc<ProcessRegistry>, run_id: &str) -> Arc<std::sync::atomic::AtomicBool> {
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        registry.insert(run_id.to_string(), super::super::registry::ChildEntry {
+            child: None,
+            pid: 4_242,
+            run_id: run_id.to_string(),
+            killed: Arc::clone(&killed),
+            reader_abort: Arc::new(std::sync::OnceLock::new()),
+            stdin: None,
+            questions: Arc::new(Mutex::new(HashMap::new())),
+            plans: Arc::new(Mutex::new(HashMap::new())),
+        });
+        killed
+    }
+
+    #[tokio::test]
+    async fn revoking_prediction_mid_reply_does_not_park_or_forward_late_suggestions() {
+        let registry = Arc::new(ProcessRegistry::default());
+        // Positive control: with a registered child and the gate still open,
+        // Done really enters the bounded prediction wait.
+        registry.allow_prompt_suggestions("prediction-control", true);
+        insert_prediction_run(&registry, "prediction-control");
+        let control = TurnCore {
+            prompt_suggestions: true,
+            sink: event_sink::EventSink::new(Arc::new(Collector::default())),
+            registry: Arc::clone(&registry),
+            engine_id: "claude".into(),
+            run_id: "prediction-control".into(),
+            db: None,
+            followup: None,
+        };
+        let mut control_state = TurnState::new(None);
+        control.dispatch_event(&mut control_state, EngineEvent::Done { session_id: None, usage: None });
+        assert!(control_state.prompt_suggestion_deadline.is_some());
+        assert!(registry.prediction("prediction-control").is_some());
+
+        let collector = Arc::new(Collector::default());
+        registry.allow_prompt_suggestions("prediction-run", true);
+        insert_prediction_run(&registry, "prediction-run");
+        let core = TurnCore {
+            prompt_suggestions: true,
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::clone(&registry),
+            engine_id: "claude".into(),
+            run_id: "prediction-run".into(),
+            db: None,
+            followup: None,
+        };
+        let mut state = TurnState::new(Some("s1".into()));
+        // Turning the setting off clears the per-run gate without touching the
+        // active reply; Done then closes stdin instead of parking for prediction.
+        registry.cancel_predictions();
+        core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+        assert!(state.saw_done);
+        assert!(state.prompt_suggestion_deadline.is_none());
+        assert!(registry.prediction("prediction-run").is_none());
+        core.dispatch_event(&mut state, EngineEvent::PromptSuggestion(Some("late".into())));
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["done"]);
+    }
+
+    #[tokio::test]
+    async fn prediction_timeout_cleans_up_even_after_permission_revoked() {
+        let registry = Arc::new(ProcessRegistry::default());
+        registry.allow_prompt_suggestions("prediction-revoked", true);
+        let killed = insert_prediction_run(&registry, "prediction-revoked");
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            prompt_suggestions: true,
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::clone(&registry),
+            engine_id: "claude".into(),
+            run_id: "prediction-revoked".into(),
+            db: None,
+            followup: None,
+        };
+        let mut state = TurnState::new(Some("s1".into()));
+        core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+        assert!(state.prompt_suggestion_deadline.is_some());
+        assert!(registry.prediction("prediction-revoked").is_some());
+
+        // Simulate cancellation landing after parking but before timeout. The
+        // normal PromptSuggestion(None) event would be filtered; expiry must
+        // still clear the deadline and reclaim the parked child.
+        registry.allow_prompt_suggestions("prediction-revoked", false);
+        core.expire_prompt_suggestion(&mut state);
+        assert!(state.prompt_suggestion_deadline.is_none());
+        for _ in 0..100 {
+            if killed.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["done", "prompt_suggestion"]);
+        assert!(events[1]["data"]["text"].is_null());
+    }
+
+    #[tokio::test]
+    async fn background_followup_revokes_prediction_gate_before_self_resume() {
+        let registry = Arc::new(ProcessRegistry::default());
+        registry.allow_prompt_suggestions("bg-resume", true);
+        insert_prediction_run(&registry, "bg-resume");
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            prompt_suggestions: true,
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::clone(&registry),
+            engine_id: "claude".into(),
+            run_id: "bg-resume".into(),
+            db: None,
+            followup: Some(super::super::registry::FollowupPrefs {
+                model: None,
+                effort: None,
+                permission: None,
+                provider_id: None,
+                memory_bot: None,
+                allowed_tools: None,
+                computer_use: false,
+            }),
+        };
+        let mut state = TurnState::new(Some("s-bg".into()));
+        core.dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 1 });
+        core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+        assert!(!state.saw_done);
+        assert!(!registry.prompt_suggestions_allowed("bg-resume"));
+        let awaiting = registry.take_awaiting_followup("s-bg").expect("run waits for its background task");
+        assert_eq!(awaiting.run_id, "bg-resume");
+        assert!(awaiting.prompt_suggestions);
+        core.dispatch_event(&mut state, EngineEvent::PromptSuggestion(Some("late".into())));
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["done"]);
     }
 
     #[tokio::test]

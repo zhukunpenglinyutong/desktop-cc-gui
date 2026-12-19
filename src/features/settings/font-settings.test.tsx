@@ -496,6 +496,35 @@ describe("General section rows", () => {
     expect(getPromptSuggestion("claude/s1")).toBeNull();
   });
 
+  it("设置回读乱序时丢弃较早的开关结果", async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    await mount({ promptSuggestions: true });
+    seedSuggestion();
+
+    let resolveOld!: (value: unknown) => void;
+    let resolveNew!: (value: unknown) => void;
+    const oldRead = new Promise<unknown>((resolve) => { resolveOld = resolve; });
+    const newRead = new Promise<unknown>((resolve) => { resolveNew = resolve; });
+    refreshAppSettings
+      .mockImplementationOnce(() => oldRead as never)
+      .mockImplementationOnce(() => newRead as never);
+    await act(async () => {
+      window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
+      window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
+    });
+    await act(async () => {
+      resolveNew({ ...SETTINGS, promptSuggestions: false });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      resolveOld({ ...SETTINGS, promptSuggestions: true });
+      await Promise.resolve();
+    });
+    expect(predictionSwitch().checked).toBe(false);
+    expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+
   it("independent px sizes and weight persist and restore before paint", async () => {
     await press(row("typographyAdvanced"));
     await editSize("uiFontSize", "18");

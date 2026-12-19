@@ -26,7 +26,12 @@ import {
   untrackRun,
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
-import { beginPromptSuggestionTurn, migratePromptSuggestionRun } from "../prompt-suggestions";
+import {
+  abandonPendingPromptSuggestion,
+  beginPromptSuggestionTurn,
+  bindPromptSuggestionRun,
+  migratePromptSuggestionRun,
+} from "../prompt-suggestions";
 import { moveComposerState } from "./attachments";
 import {
   bindRunLifecycle,
@@ -180,7 +185,7 @@ export function createMessagingActions(
     const hookRunId = newId();
     const sendSource = options?.sendSource ?? "user";
     // 在解析 Bot 或等待插件前就接收本轮编辑，后续绑定真实 runId 时保留忽略状态。
-    if (sendSource === "user") beginPromptSuggestionTurn(key, hookRunId);
+    if (sendSource === "user") beginPromptSuggestionTurn(key, hookRunId, false, true);
     // A pinned bot's assembled prompt rides along as a tail block the
     // transcript keeps (the bubble strips it back out for display). Slash
     // prompts ("/compact") never get it, and a re-sent committed message
@@ -252,7 +257,7 @@ export function createMessagingActions(
       return;
     }
     // 插件可能因会话忙而被拒绝，确认能发送后再清除上一轮建议。
-    if (sendSource !== "user") beginPromptSuggestionTurn(key, hookRunId);
+    if (sendSource !== "user") beginPromptSuggestionTurn(key, hookRunId, false, true);
     // Resolve BEFORE the optimistic rows land: the patch below writes
     // requestedModel, and a resolver reading it afterwards would see its own
     // write instead of the session's own record.
@@ -460,6 +465,9 @@ export function createMessagingActions(
       // Rekey the pre-registered lifecycle to the real run id (a no-op when an
       // early event already bound it) and adopt the native session id.
       bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
+      // The real run may already have arrived through `turn_resumed`; bind by
+      // session key as well so that order cannot strand the placeholder state.
+      bindPromptSuggestionRun(hookRunId, result.runId, key);
       settleLaunch(result.sessionId ?? tab.sessionId);
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
@@ -664,6 +672,7 @@ export function createMessagingActions(
       }
     } catch (error) {
       finishRunLifecycle(hookRunId, "failed", String(error));
+      if (pendingSends.get(key) === pendingSend) abandonPendingPromptSuggestion(key);
       settleLaunch();
       // An authoritative terminal event already completed this turn. Its
       // late transport error must not fail another turn using the same key.

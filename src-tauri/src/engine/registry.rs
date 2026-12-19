@@ -74,6 +74,11 @@ pub(crate) struct FollowupPrefs {
 pub(crate) struct AwaitingFollowup {
     pub run_id: String,
     pub prefs: FollowupPrefs,
+    /// Whether the live process was initialized with Claude prediction
+    /// capability. A reused process cannot take new launch flags, so a turn
+    /// is allowed to receive suggestions only when both this capability and
+    /// the current send's per-turn gate are true.
+    pub prompt_suggestions: bool,
 }
 
 /// 已完成、只等待预测的本应用子进程，附带会话 id 以便同会话新发送或按会话停止时清理。
@@ -492,6 +497,7 @@ impl ProcessRegistry {
         session_id: &str,
         run_id: &str,
         prefs: FollowupPrefs,
+        prompt_suggestions: bool,
     ) {
         if let Ok(mut map) = self.2.lock() {
             map.insert(
@@ -499,6 +505,7 @@ impl ProcessRegistry {
                 AwaitingFollowup {
                     run_id: run_id.to_string(),
                     prefs,
+                    prompt_suggestions,
                 },
             );
         }
@@ -946,8 +953,8 @@ mod registry_tests {
             allowed_tools: None,
             computer_use: false,
         };
-        registry.set_awaiting_followup("s-1", "run-1", prefs());
-        registry.set_awaiting_followup("s-2", "run-2", prefs());
+        registry.set_awaiting_followup("s-1", "run-1", prefs(), true);
+        registry.set_awaiting_followup("s-2", "run-2", prefs(), true);
 
         assert_eq!(
             registry.take_awaiting_followup("s-1").map(|a| a.run_id).as_deref(),
@@ -1262,7 +1269,7 @@ mod registry_tests {
             allowed_tools: None,
             computer_use: false,
         };
-        registry.set_awaiting_followup("session-b", "run-b", prefs);
+        registry.set_awaiting_followup("session-b", "run-b", prefs, true);
         assert!(registry.live_run_ids(&asked).is_empty());
         registry.clear_awaiting_followup("run-b");
         assert_eq!(registry.live_run_ids(&asked), ["run-b"]);

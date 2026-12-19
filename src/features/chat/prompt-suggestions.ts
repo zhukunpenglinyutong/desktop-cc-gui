@@ -8,6 +8,9 @@ interface SuggestionState {
   status: "running" | "done" | "error";
   text: string | null;
   dismissed: boolean;
+  /** The local send has not returned its real run id yet. A resumed event may
+   * arrive first; preserve the user's dismissal until the send receipt binds. */
+  pendingBind: boolean;
 }
 const suggestions = new Map<string, SuggestionState>();
 const listeners = new Set<() => void>();
@@ -57,19 +60,46 @@ export function migratePromptSuggestionRun(runId: string, key: string): void {
   put(key, source[1]);
 }
 /** 重复 launch 幂等；后台续回合只刷新运行态，不重置用户已做的忽略。 */
-export function beginPromptSuggestionTurn(key: string, runId: string, resumed = false): void {
+export function beginPromptSuggestionTurn(
+  key: string,
+  runId: string,
+  resumed = false,
+  pending = false,
+): void {
   if (!enabled) return;
   migratePromptSuggestionRun(runId, key);
   const current = suggestions.get(key);
-  if (!resumed && current?.runId === runId) return;
-  const dismissed = resumed && current?.runId === runId ? current.dismissed : false;
-  put(key, { runId, status: "running", text: null, dismissed });
+  const sameRun = current?.runId === runId;
+  if (!resumed && sameRun && current?.pendingBind === pending) return;
+  // `turn_resumed` can precede the local send receipt. In that window the
+  // entry still belongs to this send's placeholder, so keep its dismissal;
+  // a genuinely foreign run id starts clean.
+  const pendingBind = pending || (resumed && !!current?.pendingBind);
+  const dismissed = resumed && current && (sameRun || current.pendingBind)
+    ? current.dismissed
+    : false;
+  put(key, { runId, status: "running", text: null, dismissed, pendingBind });
 }
-export function bindPromptSuggestionRun(placeholderId: string, runId: string): void {
-  if (placeholderId === runId) return;
-  for (const [key, entry] of [...suggestions]) {
-    if (entry.runId === placeholderId) put(key, { ...entry, runId });
+export function bindPromptSuggestionRun(placeholderId: string, runId: string, key?: string): void {
+  const targets = key
+    ? (suggestions.get(key) ? [[key, suggestions.get(key)!] as [string, SuggestionState]] : [])
+    : [...suggestions].filter(([, entry]) => entry.runId === placeholderId);
+  for (const [targetKey, entry] of targets) {
+    if (
+      entry.pendingBind &&
+      (entry.runId === placeholderId || entry.runId === runId)
+    ) {
+      put(targetKey, { ...entry, runId, pendingBind: false });
+    } else if (entry.runId === placeholderId) {
+      put(targetKey, { ...entry, runId });
+    }
   }
+}
+/** A failed local send owns no turn; clear its provisional suggestion state. */
+export function abandonPendingPromptSuggestion(key: string): void {
+  const entry = suggestions.get(key);
+  if (!entry?.pendingBind) return;
+  put(key, { ...entry, status: "error", text: null, dismissed: true, pendingBind: false });
 }
 export function observePromptSuggestion(key: string | undefined, event: EngineEventPayload): void {
   if (!enabled) return;

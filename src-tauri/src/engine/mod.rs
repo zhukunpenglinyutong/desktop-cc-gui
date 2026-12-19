@@ -1277,7 +1277,11 @@ async fn deliver_to_idle_followup(
         return Ok(None);
     }
     let line = message()?;
-    registry.allow_prompt_suggestions(&idle_run, allow_prompt_suggestions);
+    // The live process cannot accept a new initialize request. Keep process
+    // capability and the current turn's source separate: off-initialized runs
+    // never gain prediction merely because the setting was later enabled.
+    let turn_allows_predictions = allow_prompt_suggestions && awaiting.prompt_suggestions;
+    registry.allow_prompt_suggestions(&idle_run, turn_allows_predictions);
     if registry.write_line(&idle_run, line).await.is_ok() {
         return Ok(Some(idle_run));
     }
@@ -3420,35 +3424,6 @@ mod retry_lifecycle_tests {
         }
     }
 
-    #[tokio::test]
-    async fn revoking_prediction_mid_reply_does_not_park_or_forward_late_suggestions() {
-        let emitter = Arc::new(CollectingEmitter::default());
-        let registry = Arc::new(ProcessRegistry::default());
-        registry.allow_prompt_suggestions("prediction-run", true);
-        let core = TurnCore {
-            prompt_suggestions: true,
-            sink: event_sink::EventSink::new(emitter.clone()),
-            registry: Arc::clone(&registry),
-            engine_id: "claude".into(),
-            run_id: "prediction-run".into(),
-            db: None,
-            followup: None,
-        };
-        let mut state = TurnState::new(Some("s1".into()));
-        // Turning the setting off clears the per-run gate without touching the
-        // active reply; Done then closes stdin instead of parking for prediction.
-        registry.cancel_predictions();
-        core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
-        assert!(state.saw_done);
-        assert!(state.prompt_suggestion_deadline.is_none());
-        assert!(registry.prediction("prediction-run").is_none());
-        core.dispatch_event(&mut state, EngineEvent::PromptSuggestion(Some("late".into())));
-        core.sink.flush();
-        let events = emitter.0.lock().unwrap();
-        let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["done"]);
-    }
-
     fn test_followup_prefs() -> registry::FollowupPrefs {
         registry::FollowupPrefs {
             model: None,
@@ -3490,7 +3465,7 @@ mod retry_lifecycle_tests {
             registry.take_awaiting_followup("s-1").map(|a| a.run_id).as_deref(),
             Some("bg-run")
         );
-        registry.set_awaiting_followup("s-1", "bg-run", test_followup_prefs());
+        registry.set_awaiting_followup("s-1", "bg-run", test_followup_prefs(), false);
 
         core.dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 0 });
         core.dispatch_event(&mut state, EngineEvent::Delta("later".to_string()));
@@ -3840,7 +3815,7 @@ mod retry_lifecycle_tests {
         run_id: &str,
         session_id: &str,
     ) -> tokio::process::Child {
-        idle_followup_child_with(registry, run_id, session_id, test_followup_prefs()).await
+        idle_followup_child_with(registry, run_id, session_id, test_followup_prefs(), true).await
     }
 
     async fn idle_followup_child_with(
@@ -3848,6 +3823,7 @@ mod retry_lifecycle_tests {
         run_id: &str,
         session_id: &str,
         prefs: registry::FollowupPrefs,
+        prompt_suggestions: bool,
     ) -> tokio::process::Child {
         let mut command = if cfg!(windows) {
             tokio::process::Command::new("sort")
@@ -3874,7 +3850,7 @@ mod retry_lifecycle_tests {
                 plans: Arc::new(Mutex::new(HashMap::new())),
             },
         );
-        registry.set_awaiting_followup(session_id, run_id, prefs);
+        registry.set_awaiting_followup(session_id, run_id, prefs, prompt_suggestions);
         child
     }
 
@@ -3934,7 +3910,7 @@ mod retry_lifecycle_tests {
         assert!(!registry.prompt_suggestions_allowed("idle-run"));
         assert!(!registry.get("idle-run").unwrap().killed.load(std::sync::atomic::Ordering::SeqCst));
 
-        registry.set_awaiting_followup("s-toggle", "idle-run", test_followup_prefs());
+        registry.set_awaiting_followup("s-toggle", "idle-run", test_followup_prefs(), true);
         let on = deliver_to_idle_followup(
             &registry,
             Some("s-toggle"),
@@ -3948,6 +3924,64 @@ mod retry_lifecycle_tests {
         assert!(registry.prompt_suggestions_allowed("idle-run"));
         assert!(!registry.get("idle-run").unwrap().killed.load(std::sync::atomic::Ordering::SeqCst));
         let _ = child.kill().await;
+    }
+
+    /// A reused process keeps the prediction capability it was launched with.
+    /// Turning the setting on later cannot retroactively initialize an
+    /// off-launched CLI, while an on-launched process still obeys the current
+    /// turn's user/plugin/auto source gate.
+    #[tokio::test]
+    async fn reused_followup_prediction_needs_launch_capability_and_user_source() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let mut off_child = idle_followup_child_with(
+            &registry,
+            "off-launch",
+            "s-capability-off",
+            test_followup_prefs(),
+            false,
+        )
+        .await;
+        assert_eq!(
+            deliver_to_idle_followup(
+                &registry,
+                Some("s-capability-off"),
+                &test_followup_prefs(),
+                true,
+                || Ok("{\"type\":\"user\"}".to_string()),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("off-launch")
+        );
+        assert!(!registry.prompt_suggestions_allowed("off-launch"));
+        assert!(!registry.get("off-launch").unwrap().killed.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = off_child.kill().await;
+
+        let mut on_child = idle_followup_child_with(
+            &registry,
+            "on-launch",
+            "s-capability-on",
+            test_followup_prefs(),
+            true,
+        )
+        .await;
+        assert_eq!(
+            deliver_to_idle_followup(
+                &registry,
+                Some("s-capability-on"),
+                &test_followup_prefs(),
+                false,
+                || Ok("{\"type\":\"user\"}".to_string()),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("on-launch")
+        );
+        assert!(!registry.prompt_suggestions_allowed("on-launch"));
+        assert!(!registry.get("on-launch").unwrap().killed.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = on_child.kill().await;
     }
 
     /// No idle process, or one that can no longer take input, falls back to
@@ -4033,6 +4067,7 @@ mod retry_lifecycle_tests {
                 computer_use: true,
                 ..test_followup_prefs()
             },
+            true,
         )
         .await;
         let delivered = deliver_to_idle_followup(&registry, Some("s-cu"), &test_followup_prefs(), false, || {

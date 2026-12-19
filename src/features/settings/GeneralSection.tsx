@@ -1,5 +1,5 @@
 import { setPromptSuggestionsEnabled } from "@/features/chat/prompt-suggestions";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -100,6 +100,9 @@ function useGeneralSettingsState() {
   const [fontBusy, setFontBusy] = useState<FontField | null>(null);
   // 窗口当前是否有系统装饰（isDecorated）；null = 还没读回来。
   const [decorated, setDecorated] = useState<boolean | null>(null);
+  // Reconnect/settings notifications can overlap. Only the newest read may
+  // touch the switch and the chat suggestion cache.
+  const settingsReadRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -125,9 +128,11 @@ function useGeneralSettingsState() {
   // with the persisted value instead of the stale page snapshot.
   useEffect(() => {
     const onSettingsChanged = () => {
+      const read = ++settingsReadRef.current;
       void ipc
         .refreshAppSettings()
         .then((latest) => {
+          if (read !== settingsReadRef.current) return;
           setSettings((current) =>
             current ? { ...current, promptSuggestions: latest.promptSuggestions } : current,
           );

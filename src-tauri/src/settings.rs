@@ -928,6 +928,23 @@ pub fn set_workspace_default_engine<R: tauri::Runtime>(
     Ok(engines)
 }
 
+/// Prepare a full-object write against the stored snapshot. Read failures are
+/// authoritative for every surface: a corrupt settings file must never let a
+/// stale full object re-enable command-owned fields such as predictions.
+fn merge_full_settings_for_write(
+    mut settings: AppSettings,
+    current: Result<AppSettings, String>,
+    remote_merge: Option<fn(AppSettings, &AppSettings) -> AppSettings>,
+) -> Result<(AppSettings, Option<String>), String> {
+    let current = current.as_ref().map_err(|e| format!("read settings: {e}"))?;
+    if let Some(merge) = remote_merge {
+        settings = merge(settings, current);
+    }
+    preserve_dedicated_settings(&mut settings, current);
+    settings.workspace_default_engines = current.workspace_default_engines.clone();
+    Ok((settings, current.codex_home.clone()))
+}
+
 /// Full-object settings write. Reading the stored copy, merging fields the
 /// incoming object must not reset, and persisting all happen under the one
 /// settings write lock: read-then-lock let a concurrent dedicated write
@@ -941,17 +958,9 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
 ) -> Result<(), String> {
     let (prev_home, result) = {
         let _guard = settings_write_lock();
-        let current = read_settings();
-        if let Some(merge) = remote_merge {
-            let current = current.as_ref().map_err(|e| format!("read settings: {e}"))?;
-            settings = merge(settings, current);
-        }
-        let current = current.ok();
-        let prev_home = current.as_ref().and_then(|s| s.codex_home.clone());
-        if let Some(current) = current.as_ref() {
-            preserve_dedicated_settings(&mut settings, current);
-            settings.workspace_default_engines = current.workspace_default_engines.clone();
-        }
+        let (merged, prev_home) =
+            merge_full_settings_for_write(settings, read_settings(), remote_merge)?;
+        settings = merged;
         let committed = persist_settings_committed(&mut settings);
         // 写盘成功但有警告仍算关闭。只取消已完成聊天的预测，不中断正在生成的回复。
         if committed.is_ok() && settings.prompt_suggestions != Some(true) {
@@ -1325,6 +1334,31 @@ mod tests {
         explicit.analytics_enabled = Some(true);
         preserve_dedicated_settings(&mut explicit, &stored);
         assert_eq!(explicit.analytics_enabled, Some(true));
+    }
+
+    #[test]
+    fn full_update_requires_a_readable_settings_file() {
+        let mut incoming = AppSettings::default();
+        incoming.prompt_suggestions = Some(true);
+
+        // A normal file keeps command-owned fields and workspace defaults.
+        let mut stored = AppSettings::default();
+        stored.prompt_suggestions = Some(false);
+        stored.workspace_default_engines.insert("ws".into(), "claude".into());
+        let (merged, home) =
+            merge_full_settings_for_write(incoming.clone(), Ok(stored), None).unwrap();
+        assert_eq!(merged.prompt_suggestions, Some(false));
+        assert_eq!(merged.workspace_default_engines.get("ws").map(String::as_str), Some("claude"));
+        assert_eq!(home, None);
+
+        // A corrupt file aborts before the stale object can re-enable the field.
+        let error = merge_full_settings_for_write(
+            incoming,
+            Err("parse error at settings.json:1".into()),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.starts_with("read settings:"), "{error}");
     }
 
     #[test]
