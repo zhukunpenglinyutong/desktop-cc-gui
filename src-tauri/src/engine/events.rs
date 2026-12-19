@@ -288,7 +288,7 @@ pub(crate) fn parse_tool_args_value(value: &Value) -> Option<Value> {
 /// Engines spell "no id" two ways: an absent field and an empty string. Both
 /// mean unpaired, and the frontend only correlates on a non-blank id, so
 /// normalize here instead of in every adapter.
-fn tool_call_identity(id: Option<&str>) -> Option<String> {
+pub(crate) fn tool_call_identity(id: Option<&str>) -> Option<String> {
     id.map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string)

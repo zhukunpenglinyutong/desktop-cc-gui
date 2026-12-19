@@ -2,6 +2,7 @@ mod activity;
 pub mod agy;
 pub mod claude;
 mod claude_channel;
+mod launch_signature;
 
 /// Claude 渠道下的实际模型名（opus/sonnet/haiku/fable 别名 → 渠道的槽位模型，
 /// `default` → 渠道默认）。后台复盘直接对渠道发 HTTP，需要和 spawn 用同一份
@@ -18,7 +19,7 @@ pub mod codebuddy;
 mod codex_app;
 mod codex_provider_env;
 mod codex_read_only;
-mod codex_usage;
+pub(crate) mod codex_usage;
 pub mod dsh;
 mod dsh_images;
 mod dsh_session;
@@ -57,7 +58,7 @@ pub(crate) use resolve::command_for_binary;
 // Event types and tool-call/todo payload helpers (events.rs).
 pub(crate) use events::{
     assistant_message, parse_todo_args, parse_todo_result, parse_tool_args_value, push_session_id, safe_prompt_arg,
-    tool_call_message, tool_call_message_with_id, tool_call_patch_with_id,
+    tool_call_identity, tool_call_message, tool_call_message_with_id, tool_call_patch_with_id,
     tool_path_arg, tool_result_patch, tool_result_patch_with_id, tool_settled,
 };
 pub use events::{EngineEvent, TodoItem, TodosPayload};
@@ -179,6 +180,10 @@ pub struct SendRequest {
     /// MCP、不加载扩展。输入是不可信的第三方文本，必须真正零工具；引擎
     /// 不能兑现（`Engine::supports_no_tools`）时 prepare_launch 直接拒绝。
     pub no_tools: bool,
+    /// Load project-local `.pi` extensions/resources for `pi` (`--approve`) or
+    /// `omp` (`-e <workspace>/.pi/extensions`). Ignored when `no_tools` or
+    /// `allowed_tools` restricts extensions.
+    pub workspace_extensions: bool,
 }
 pub struct BuiltCommand {
     pub command: Command,
@@ -547,6 +552,41 @@ fn ensure_plan_approval(
     }
     Ok(())
 }
+/// Resolve once for both command construction and daemon selection. Never
+/// inspect a WSL path on the host or attach a host directory to remote argv.
+fn workspace_extensions_for_launch(
+    db: &crate::db::Db,
+    engine: &str,
+    req: &mut SendRequest,
+    wsl: bool,
+) -> Result<bool, String> {
+    if req.allowed_tools.is_some() || req.no_tools {
+        return Ok(false);
+    }
+    match engine {
+        "pi" if !wsl => Ok(crate::workspace_extensions::approve_pi_launch(db, req)),
+        "omp" => omp_workspace_extensions_for_launch(db, &req.workspace, wsl),
+        _ => Ok(false),
+    }
+}
+
+fn omp_workspace_extensions_for_launch(
+    db: &crate::db::Db,
+    workspace: &std::path::Path,
+    wsl: bool,
+) -> Result<bool, String> {
+    let path = workspace.to_str().ok_or("invalid workspace path")?;
+    if !wsl && crate::workspace_extensions::remote_registration(db, path)? {
+        return Err("WSL 工作区连接信息不完整，无法在本机启动 OMP。".into());
+    }
+    if !crate::workspace_extensions::omp_enabled(db)? {
+        return Ok(false);
+    }
+    if wsl || crate::workspace_extensions::wsl_share(path) {
+        return Err("OMP 工作区扩展仅支持本机。请在桌面端关闭 OMP 的工作区扩展后再使用 WSL。".into());
+    }
+    Ok(pi_family::omp_workspace_extension_dir(workspace).is_dir())
+}
 
 /// Engines that run the host's compact entry as a driver-level command instead
 /// of a chat message: omp has a native `compact` rpc, and the codex app-server
@@ -558,13 +598,21 @@ fn honors_native_compact(engine: &str) -> bool {
 
 /// Resolved launch parameters for one send: request, binary, built command.
 struct Launch {
+    claude_signature: Option<[u8; 32]>,
     comparison_model: Option<Option<String>>,
     req: SendRequest,
     bin: String,
     built: BuiltCommand,
     engine_impl: Box<dyn Engine>,
 }
+
+enum LaunchPurpose<'a> {
+    Send(&'a crate::db::Db),
+    /// Already checked for a workspace mount before staging any files.
+    OmpPrewarm,
+}
 fn prepare_launch(
+    purpose: LaunchPurpose<'_>,
     engine: &str,
     workspace_path: &str,
     session_id: Option<String>,
@@ -647,7 +695,7 @@ fn prepare_launch(
         .filter(|e| !e.trim().is_empty())
         .or_else(|| settings.default_efforts.get(engine).cloned())
         .filter(|e| !e.trim().is_empty());
-    let req = SendRequest {
+    let mut req = SendRequest {
         session_id: session_id.filter(|s| !s.trim().is_empty()),
         workspace: PathBuf::from(workspace_path),
         prompt: effective_prompt(&prompt, prompt_contributions),
@@ -662,8 +710,6 @@ fn prepare_launch(
             _ => None,
         },
         permission: permission.filter(|p| !p.trim().is_empty()),
-        // Cap defensively: the list lands on a command line, and a
-        // hand-edited db should not produce an argv bomb.
         additional_dirs: additional_dirs
             .into_iter()
             .map(|d| d.trim().to_string())
@@ -688,7 +734,17 @@ fn prepare_launch(
             .filter(|_| engine_impl.supports_memory()),
         allowed_tools,
         no_tools,
+        workspace_extensions: false,
     };
+    match purpose {
+        LaunchPurpose::Send(db) => {
+            req.workspace_extensions = workspace_extensions_for_launch(db, engine, &mut req, wsl)?;
+        }
+        LaunchPurpose::OmpPrewarm if !omp_daemon::should_use_daemon(engine, &req, wsl) => {
+            return Err("ineligible OMP prewarm".into());
+        }
+        LaunchPurpose::OmpPrewarm => {}
+    }
     let bin = engine_bin(&settings, engine);
     // Host-transport engines spawn through their driver instead: codex/grok
     // hand back the real app-server / ACP command the driver spawns verbatim
@@ -765,7 +821,21 @@ fn prepare_launch(
             wsl,
         )
     });
+    let claude_signature = if engine == "claude" && req.computer_use != Some(true) {
+        let claude_home = engine_home(Some("CLAUDE_CONFIG_DIR"), ".claude");
+        let claude_user_json = crate::mcp::config::claude_user_config_path();
+        launch_signature::claude_digest(
+            &built.command,
+            &built.cleanup_files,
+            &req.workspace,
+            &claude_home,
+            &claude_user_json,
+        )
+    } else {
+        None
+    };
     Ok(Launch {
+        claude_signature,
         comparison_model,
         req,
         bin,
@@ -1030,46 +1100,6 @@ async fn send_message_inner_with_sink(
     no_tools: bool,
     user_chat: bool,
 ) -> Result<SendResult, String> {
-    // A claude process may still be alive for a background task's follow-up
-    // turn on this very session. A new process would stop that task, so the
-    // prompt goes into the live one instead and its events keep their run id.
-    // Chat sends only: plugin and mission turns report on their own event
-    // streams, and the idle process reports on the chat one. Computer-use
-    // sends must launch fresh — the driver is mounted via launch flags.
-    if engine == "claude" && Arc::ptr_eq(&sink, &state.sink) && computer_use != Some(true) {
-        let workspace = PathBuf::from(&workspace_path);
-        let images = image_paths.clone().unwrap_or_default();
-        let effective = effective_prompt(&prompt, prompt_contributions.clone());
-        let allow_prompt_suggestions = user_chat
-            && !no_tools
-            && permission.as_deref() != Some("plan")
-            && allowed_tools.is_none()
-            && prompt_suggestions::enabled();
-        let prefs = registry::FollowupPrefs {
-            model: model.clone(),
-            effort: effort.clone(),
-            permission: permission.clone(),
-            provider_id: provider_id.clone(),
-            memory_bot: memory_bot.clone(),
-            allowed_tools: allowed_tools.clone(),
-            // Only non-computer-use sends reach this branch.
-            computer_use: false,
-        };
-        if let Some(live_run) = deliver_to_idle_followup(
-            &state.processes,
-            session_id.as_deref(),
-            &prefs,
-            allow_prompt_suggestions,
-            || images::claude_stdin_message(&effective, &images, &workspace),
-        )
-        .await?
-        {
-            return Ok(SendResult {
-                run_id: live_run,
-                session_id,
-            });
-        }
-    }
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
         || run_id.len() > 128
@@ -1079,10 +1109,28 @@ async fn send_message_inner_with_sink(
     {
         return Err("invalid run id".into());
     }
-    let (killed, reader_abort) = reserve_chat_run(&state, session_id.as_deref(), &run_id)?;
+    let session_id = if engine == "omp" {
+        session_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    } else {
+        session_id
+    };
+    let claude_chat = engine == "claude" && Arc::ptr_eq(&sink, &state.sink);
+    let parked = session_id
+        .as_deref()
+        .filter(|_| claude_chat)
+        .and_then(|id| state.processes.awaiting_followup(id));
+    let (killed, reader_abort) = reserve_chat_run(
+        &state.processes,
+        &engine,
+        session_id.as_deref(),
+        &run_id,
+        claude_chat && parked.is_none(),
+        parked.as_ref().map(|p| p.run_id.as_str()),
+    )?;
     let reserved = run_id.clone();
     let result = send_reserved(
         state,
+        parked,
         sink,
         engine,
         workspace_path,
@@ -1114,9 +1162,12 @@ async fn send_message_inner_with_sink(
 /// owns the run's killed/reader_abort handles so Stop landing during launch
 /// still settles the turn; every error path drops the reservation.
 fn reserve_chat_run(
-    state: &crate::AppState,
+    processes: &registry::ProcessRegistry,
+    engine: &str,
     session_id: Option<&str>,
     run_id: &str,
+    require_idle: bool,
+    replacing: Option<&str>,
 ) -> Result<
     (
         Arc<std::sync::atomic::AtomicBool>,
@@ -1126,12 +1177,25 @@ fn reserve_chat_run(
 > {
     let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader_abort = Arc::new(std::sync::OnceLock::new());
-    let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
-    state.processes.ensure_session_not_editing(session_id)?;
-    if map.contains_key(run_id) || state.processes.prediction(run_id).is_some() {
+    let mut map = processes.0.lock().map_err(|e| e.to_string())?;
+    processes.ensure_session_not_editing(session_id)?;
+    if require_idle && session_id.is_some_and(|id| map.contains_key(id)) {
+        return Err("CCGUI_FOLLOWUP_CHANGED".into());
+    }
+    // The session alias spans launch, shared ACP and isolated processes.
+    // Do not let another send acquire the transcript during a handoff.
+    if engine == "omp" && session_id.is_some_and(|sid| map.contains_key(sid)) {
+        return Err("该 OMP 会话正在运行或启动，请等待上一轮结束后重试".into());
+    }
+    if map.contains_key(run_id) || processes.prediction(run_id).is_some() {
         return Err("run id already active".into());
     }
-    if registry::active_run_count(&map) >= MAX_CONCURRENT_RUNS {
+    // The replacement borrows exactly one live slot, including a fallback
+    // launch: switch_claude_turn retires the old process before spawning.
+    let shares_slot = session_id
+        .and_then(|id| map.get(id))
+        .is_some_and(|entry| Some(entry.run_id.as_str()) == replacing && entry.pid != 0);
+    if registry::active_run_count(&map) >= MAX_CONCURRENT_RUNS + usize::from(shares_slot) {
         return Err(format!(
             "too many concurrent runs ({MAX_CONCURRENT_RUNS}); wait for one to finish"
         ));
@@ -1173,67 +1237,62 @@ pub async fn prewarm_omp_session(
     {
         return Ok(());
     }
-    let db = Arc::clone(&state.db);
-    let ws = workspace_path.clone();
-    let session_for_launch = session_id.clone();
-    let model_for_launch = model.clone();
-    let effort_for_launch = effort.clone();
-    let permission_for_launch = permission.clone();
-    let provider_for_launch = provider_id.clone();
-    let (wsl_tp, mut launch, child_search_path) =
-        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
-            let wsl_tp = wsl_transport::transport_for_workspace(&db, &ws);
-            if wsl_tp.is_some() {
-                return Ok((wsl_tp, None, None));
-            }
-            let launch = prepare_launch(
-                "omp",
-                &ws,
-                session_for_launch,
-                String::new(),
-                Vec::new(),
-                None,
-                None,
-                model_for_launch,
-                effort_for_launch,
-                permission_for_launch,
-                Vec::new(),
-                provider_for_launch,
-                None,
-                None,
-                None,
-                false,
-                false,
-            )?;
-            let child_search_path = resolve::cli_search_path();
-            Ok((None, Some(launch), Some(child_search_path)))
-        })
-        .await
-        .map_err(|e| format!("prepare omp prewarm failed: {e}"))??;
-    if wsl_tp.is_some() {
+    // Register before checking the reservation. A concurrent isolated send
+    // either sees and invalidates this ticket, or already owns the session.
+    let ticket = state.omp_daemon.prewarm_ticket(session_id.as_deref());
+    if session_id.as_deref().is_some_and(|sid| state.processes.get(sid.trim()).is_some()) {
         return Ok(());
     }
-    let Some(mut launch) = launch.take() else {
+    let db = Arc::clone(&state.db);
+    let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        // Decide once, before command construction can touch .omp/mcp.json.
+        // A later settings change applies to the next real send.
+        if wsl_transport::transport_for_workspace(&db, &workspace_path).is_some()
+            || omp_workspace_extensions_for_launch(&db, std::path::Path::new(&workspace_path), false)?
+        {
+            return Ok(None);
+        }
+        let launch = prepare_launch(
+            LaunchPurpose::OmpPrewarm,
+            "omp",
+            &workspace_path,
+            session_id,
+            String::new(),
+            Vec::new(),
+            None,
+            None,
+            model,
+            effort,
+            permission,
+            Vec::new(),
+            provider_id,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )?;
+        Ok(Some((launch, resolve::cli_search_path())))
+    })
+    .await
+    .map_err(|e| format!("prepare omp prewarm failed: {e}"))??;
+    let Some((mut launch, child_search_path)) = prepared else {
         return Ok(());
     };
-    let use_daemon = omp_daemon::should_use_daemon("omp", &launch.req, false);
     if let Some(restore) = &launch.built.mcp_restore {
         restore.restore();
     }
     cleanup_staged_files(&launch.built.cleanup_files);
-    if !use_daemon {
-        return Ok(());
-    }
     pi_family_env::apply(&mut launch.built.command, "omp").await;
     let spec = omp_daemon::OmpDaemonSpec::from_launch(
         launch.bin,
         &launch.req,
         &launch.built.command,
-        child_search_path,
+        Some(child_search_path),
     )?;
     state
         .omp_daemon
-        .prewarm(&spec, &launch.req.workspace, launch.req.session_id.as_deref())
+        .prewarm(&spec, &launch.req.workspace, ticket)
         .await
 }
 
@@ -1248,46 +1307,52 @@ pub async fn close_omp_session(
     Ok(())
 }
 
-/// Write a new prompt into the process that settled its turn but stays alive
-/// for a background task's follow-up turn on `session_id`. Returns that run's
-/// id, or None when no such process exists, its launch settings no longer
-/// match this send (a live process cannot take new launch flags), or it can
-/// no longer take input — a mismatched or unwritable one is killed so the
-/// caller's normal `--resume` launch cannot race it on the same session.
+// 图片和启动配置已经校验。等待 stdin 期间读取器仍可处理自动续答，领取后
+// 交给同一个读取器裁决，不能由发送端直接向可能已经恢复的进程写入。
+/// A reused process cannot be re-initialized. Prediction for that turn is
+/// allowed only when the current send is an eligible user chat and the process
+/// itself was launched with Claude prediction capability.
+fn followup_prompt_suggestions(
+    parked: &registry::AwaitingFollowup,
+    send_allows_predictions: bool,
+) -> bool {
+    send_allows_predictions && parked.prompt_suggestions
+}
+
 async fn deliver_to_idle_followup(
     registry: &Arc<ProcessRegistry>,
-    session_id: Option<&str>,
-    prefs: &registry::FollowupPrefs,
-    allow_prompt_suggestions: bool,
-    message: impl FnOnce() -> Result<String, String>,
-) -> Result<Option<String>, String> {
-    let Some(awaiting) = session_id.and_then(|id| registry.take_awaiting_followup(id)) else {
-        return Ok(None);
+    parked: &Arc<registry::AwaitingFollowup>,
+    run_id: &str,
+    payload: Option<String>,
+) -> Result<bool, String> {
+    let stdin = match registry.get(&parked.run_id).and_then(|entry| entry.stdin) {
+        Some(stdin) if payload.is_some() => Some(stdin.lock_owned().await),
+        _ => None,
     };
-    let idle_run = awaiting.run_id;
-    let kill_idle = |registry: &Arc<ProcessRegistry>, run: &str| {
-        let registry = Arc::clone(registry);
-        let run = run.to_string();
-        async move {
-            let _ = tauri::async_runtime::spawn_blocking(move || registry.kill(&run)).await;
-        }
-    };
-    if &awaiting.prefs != prefs {
-        kill_idle(registry, &idle_run).await;
-        return Ok(None);
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sender = registry
+        .take_awaiting_followup(parked)
+        .ok_or("CCGUI_FOLLOWUP_CHANGED")?;
+    sender
+        .send(registry::FollowupRequest {
+            run_id: run_id.to_string(),
+            payload,
+            stdin,
+            committed: Arc::clone(&committed),
+            reply,
+        })
+        .map_err(|_| "CCGUI_FOLLOWUP_CHANGED")?;
+    let outcome = result
+        .await
+        .unwrap_or_else(|_| Err("CCGUI_FOLLOWUP_CHANGED".into()));
+    if !matches!(outcome, Ok(true)) && committed.load(std::sync::atomic::Ordering::Acquire) {
+        // Even an aborted reader cannot safely replay a committed frame.
+        return Err("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN".into());
     }
-    let line = message()?;
-    // The live process cannot accept a new initialize request. Keep process
-    // capability and the current turn's source separate: off-initialized runs
-    // never gain prediction merely because the setting was later enabled.
-    let turn_allows_predictions = allow_prompt_suggestions && awaiting.prompt_suggestions;
-    registry.allow_prompt_suggestions(&idle_run, turn_allows_predictions);
-    if registry.write_line(&idle_run, line).await.is_ok() {
-        return Ok(Some(idle_run));
-    }
-    kill_idle(registry, &idle_run).await;
-    Ok(None)
+    outcome
 }
+
 /// Body of [`send_message_inner`] once the run id is reserved: the caller id
 /// is used as-is (never regenerated — the frontend pre-routes events by it),
 /// and the placeholder's killed/reader_abort handles carry into the real
@@ -1295,6 +1360,7 @@ async fn deliver_to_idle_followup(
 #[allow(clippy::too_many_arguments)]
 async fn send_reserved(
     state: &crate::AppState,
+    parked: Option<Arc<registry::AwaitingFollowup>>,
     sink: Arc<event_sink::EventSink>,
     engine: String,
     workspace_path: String,
@@ -1323,19 +1389,20 @@ async fn send_reserved(
     let db = Arc::clone(&state.db);
     let engine_for_launch = engine.clone();
     let workspace_for_launch = workspace_path.clone();
-    let (wsl_tp, mut launch, child_search_path) =
+    let parked_claude = parked.is_some();
+    let (wsl_tp, mut launch, child_search_path, slash_catalog) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
-            // Every user-granted directory rides along as a launch argument, so
-            // a grant approved mid-conversation takes effect on the next send
-            // (each send is a fresh process). Tool-less runs have no file tool
-            // to hand them to.
+            // 授权目录通过启动参数传递。无工具轮次不挂载目录。
             let additional_dirs = if no_tools {
                 Vec::new()
+            } else if parked_claude {
+                db.granted_roots()?
             } else {
                 db.granted_roots().unwrap_or_default()
             };
             let launch = prepare_launch(
+                LaunchPurpose::Send(&db),
                 &engine_for_launch,
                 &workspace_for_launch,
                 session_id,
@@ -1354,10 +1421,62 @@ async fn send_reserved(
                 no_tools,
                 wsl_tp.is_some(),
             )?;
-            Ok((wsl_tp, launch, resolve::cli_search_path()))
+            // Capture the local registration before spawn. A late init must
+            // never attach to a replacement workspace at the same path.
+            let slash_catalog = if engine_for_launch == "claude" && wsl_tp.is_none() {
+                crate::files::canonicalize_lenient(&launch.req.workspace)
+                    .ok()
+                    .and_then(|root| crate::slash_commands::snapshot::open(&db, &workspace_for_launch, &root))
+            } else {
+                None
+            };
+            Ok((wsl_tp, launch, resolve::cli_search_path(), slash_catalog))
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
+    let prompt_suggestions = wsl_tp.is_none()
+        && prompt_suggestions::enabled_for(&engine, &launch.req, user_chat && Arc::ptr_eq(&sink, &state.sink));
+    if prompt_suggestions && engine == "claude" {
+        if let Some(payload) = launch.built.stdin_payload.take() {
+            launch.built.stdin_payload = Some(prompt_suggestions::claude_payload(&payload));
+        }
+    }
+    let followup =
+        (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| registry::FollowupPrefs {
+            workspace: launch.req.workspace.clone(),
+            bin: launch.bin.clone(),
+            signature: launch.claude_signature,
+            provider_id: launch.req.provider_id.clone(),
+        });
+    if let Some(waiting) = parked {
+        let compatible = followup
+            .as_ref()
+            .is_some_and(|prefs| waiting.prefs.can_reuse(prefs));
+        let payload = if compatible {
+            launch.built.stdin_payload.clone()
+        } else {
+            None
+        };
+        let sent = deliver_to_idle_followup(&state.processes, &waiting, &run_id, payload).await;
+        if !matches!(sent, Ok(false)) {
+            cleanup_staged_files(&launch.built.cleanup_files);
+            if let Some(restore) = &launch.built.mcp_restore {
+                restore.restore();
+            }
+            sent?;
+            // The reader switches this follow-up to `run_id`, but the CLI
+            // itself keeps the prediction capability it was launched with.
+            // Gate this turn on both the explicit user send and that capability.
+            state.processes.allow_prompt_suggestions(
+                &run_id,
+                followup_prompt_suggestions(&waiting, prompt_suggestions),
+            );
+            return Ok(SendResult {
+                run_id,
+                session_id: launch.req.session_id,
+            });
+        }
+    }
     if wsl_tp.is_none() && matches!(engine.as_str(), "pi" | "omp") {
         // 只向登录 shell 查询当前引擎配置中的变量：PI 用 $VAR，OMP 用裸名字。
         // 只注入这次子进程；WSL 不带本机 env，跳过。
@@ -1390,13 +1509,18 @@ async fn send_reserved(
         )
         .await;
     }
-    // Non-daemon OMP send (plan / computer-use / memory-bot / tool-constrained
-    // / WSL): close any idle handle the resident ACP daemon holds on this
-    // session so `--resume` on the isolated process never collides with the
+    // Non-daemon OMP send (including workspace extensions): close any idle
+    // handle in the resident daemon so `--resume` never collides with the
     // daemon's session lock file or cached state.
     if engine == "omp" {
         if let Some(sid) = launch.req.session_id.as_deref() {
-            state.omp_daemon.close_session(sid).await;
+            if let Err(error) = state.omp_daemon.release_for_send(sid, &killed).await {
+                cleanup_staged_files(&launch.built.cleanup_files);
+                if let Some(restore) = &launch.built.mcp_restore {
+                    restore.restore();
+                }
+                return Err(error);
+            }
         }
     }
     // pi/omp: the injected extension observes the provider response's own
@@ -1418,13 +1542,6 @@ async fn send_reserved(
             state.processes.stop_predictions_for_session(&engine, sid).await;
         }
     }
-    let prompt_suggestions = wsl_tp.is_none()
-        && prompt_suggestions::enabled_for(&engine, &launch.req, user_chat && Arc::ptr_eq(&sink, &state.sink));
-    if prompt_suggestions && engine == "claude" {
-        if let Some(payload) = launch.built.stdin_payload.take() {
-            launch.built.stdin_payload = Some(prompt_suggestions::claude_payload(&payload));
-        }
-    }
     // Host-stream engines drive their own transport: no child process — the
     // registry entry only routes interrupts to the transport task. Their
     // drivers spawn locally, so a remote workspace either keeps the CLI
@@ -1444,6 +1561,7 @@ async fn send_reserved(
         if engine == "codex" && !codex_read_only::requested(&launch.req) {
             codex_provider_env::apply(&mut launch.built.command).await;
         }
+        limit_codex_rollout_if_needed(&engine, false, &launch.built.command, &launch.req).await;
         return send_host_stream(
             state,
             sink,
@@ -1503,6 +1621,7 @@ async fn send_reserved(
         // "exit code: 1" banner. Fail fast with an actionable message.
         codex::check_exec_support(&launch.bin, launch.req.session_id.is_some()).await?;
         codex_provider_env::apply(&mut command).await;
+        limit_codex_rollout_if_needed(&engine, false, &command, &launch.req).await;
     }
     command
         .stdin(
@@ -1578,6 +1697,13 @@ async fn send_reserved(
         }
     }
 
+    if parked_claude && killed.load(std::sync::atomic::Ordering::SeqCst) {
+        cleanup_staged_files(&cleanup_files);
+        if let Some(restore) = &launch.built.mcp_restore {
+            restore.restore();
+        }
+        return Err("send cancelled".into());
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1654,7 +1780,7 @@ async fn send_reserved(
         );
     }
 
-    let (stderr_buf, stderr_reset) = if signature.is_some() {
+    let (stderr_buf, stderr_reset) = if signature.is_some() || followup.is_some() {
         let (buffer, reset) = reader::spawn_reusable_stderr_capture(stderr);
         (buffer, Some(reset))
     } else {
@@ -1682,19 +1808,7 @@ async fn send_reserved(
             engine_id: engine.clone(),
             run_id: run_id.clone(),
             db: Some(Arc::clone(&state.db)),
-            // Only chat claude runs park for a background follow-up turn;
-            // snapshot the launch settings so a later send can detect drift.
-            followup: (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| {
-                registry::FollowupPrefs {
-                    model: launch.req.model.clone(),
-                    effort: launch.req.effort.clone(),
-                    permission: launch.req.permission.clone(),
-                    provider_id: launch.req.provider_id.clone(),
-                    memory_bot: launch.req.memory_bot.clone(),
-                    allowed_tools: launch.req.allowed_tools.clone(),
-                    computer_use: launch.req.computer_use == Some(true),
-                }
-            }),
+            followup,
         },
         engine_impl: launch.engine_impl,
         pid,
@@ -1719,6 +1833,7 @@ async fn send_reserved(
         ctx,
         signature.map(|signature| (signature, workspace_path)),
         stderr_reset,
+        slash_catalog,
         #[cfg(windows)]
         agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
     ));
@@ -1730,6 +1845,48 @@ async fn send_reserved(
         run_id,
         session_id: launch.built.preassigned_session_id,
     })
+}
+
+fn rollout_budget_session<'a>(
+    engine: &str,
+    local: bool,
+    session_id: Option<&'a str>,
+) -> Option<&'a str> {
+    (engine == "codex" && local)
+        .then_some(session_id)
+        .flatten()
+        .filter(|id| !id.trim().is_empty())
+}
+
+async fn limit_codex_rollout_if_needed(
+    engine: &str,
+    wsl: bool,
+    command: &Command,
+    req: &SendRequest,
+) {
+    let Some(session_id) = rollout_budget_session(engine, !wsl, req.session_id.as_deref()) else {
+        return;
+    };
+    let home = codex_home_for_command(command);
+    let reserved = crate::history::codex_image_budget::current_attachment_chars(
+        &req.images,
+        &req.workspace,
+    );
+    crate::history::codex_image_budget::limit_rollout(&home, Some(session_id), reserved).await;
+}
+
+fn codex_home_for_command(command: &Command) -> PathBuf {
+    command
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| {
+            key.to_string_lossy()
+                .eq_ignore_ascii_case("CODEX_HOME")
+                .then(|| value.map(PathBuf::from))
+                .flatten()
+        })
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(codex_home)
 }
 
 /// Virtual run path for engines that drive their own transport
@@ -2467,10 +2624,89 @@ mod prompt_contribution_tests {
 }
 
 #[cfg(test)]
-mod codebuddy_launch_tests {
+mod launch_tests {
     use super::*;
 
-    struct ScratchHome {
+    #[cfg(unix)]
+    #[test]
+    fn pi_link_and_real_path_sessions_survive_index_and_resume() {
+        let home = ScratchHome::new();
+        crate::paths::ensure_dirs().unwrap();
+        let db = crate::db::Db::open_at(&home.dir.join("app.db")).unwrap();
+        let real = home.dir.canonicalize().unwrap().join("real");
+        let alias = home.dir.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        assert!(crate::plugins::test_support::create_dir_link(&alias, &real));
+        let sessions = home.dir.join(".pi/agent/sessions/test");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        for (name, ws) in [("link", &alias), ("real", &real)] {
+            let path = ws.to_str().unwrap();
+            db.0.lock()
+                .execute(
+                    "INSERT INTO workspaces(id,path,name) VALUES(?1,?2,?1)",
+                    [name, path],
+                )
+                .unwrap();
+            crate::workspace_extensions::save_pi(&db, name, path, true).unwrap();
+            let launch = |id| {
+                prepare_launch(
+                    LaunchPurpose::Send(&db),
+                    "pi",
+                    path,
+                    id,
+                    String::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                )
+                .unwrap()
+            };
+            let first = launch(None);
+            assert!(first.req.workspace_extensions);
+            let header = serde_json::json!({
+                "type": "session", "version": 3, "id": name,
+                "timestamp": "2026-12-10T00:00:00.000Z", "cwd": first.req.workspace,
+            });
+            let user = serde_json::json!({
+                "type":"message", "id":"01",
+                "message":{"role":"user","content":[{"type":"text","text":"smoke"}]},
+            });
+            let transcript = sessions.join(format!("2026-12-10_{name}.jsonl"));
+            std::fs::write(&transcript, format!("{header}\n{user}\n")).unwrap();
+            crate::history::scanner::scan_with(&db, || {}).unwrap();
+            let indexed: String = db.read().query_row(
+                "SELECT workspace_path FROM sessions WHERE engine='pi' AND session_id=?1",
+                [name], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(indexed, path);
+            let next = launch(Some(name.to_string()));
+            assert!(next.req.workspace_extensions);
+            assert_eq!(next.req.workspace, real);
+            assert_eq!(next.req.session_id.as_deref(), transcript.canonicalize().unwrap().to_str());
+            if name == "real" {
+                // An exact real-path registration takes precedence for new
+                // transcripts. The authorized alias can still resume this one.
+                let mut via_link = first.req;
+                via_link.workspace = alias.clone();
+                via_link.session_id = Some(name.to_owned());
+                assert!(crate::workspace_extensions::approve_pi_launch(&db, &mut via_link));
+                assert_eq!(via_link.session_id, next.req.session_id);
+            }
+        }
+    }
+
+    pub(super) struct ScratchHome {
         dir: PathBuf,
         previous_home: Option<std::ffi::OsString>,
         previous_profile: Option<std::ffi::OsString>,
@@ -2478,10 +2714,10 @@ mod codebuddy_launch_tests {
     }
 
     impl ScratchHome {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let lock = crate::paths::HOME_ENV_LOCK.lock();
             let dir = std::env::temp_dir().join(format!(
-                "ccgui-codebuddy-launch-test-{}",
+                "ccgui-launch-test-{}",
                 uuid::Uuid::new_v4()
             ));
             std::fs::create_dir_all(&dir).unwrap();
@@ -2529,7 +2765,9 @@ mod codebuddy_launch_tests {
         )
         .unwrap();
 
+        let db = crate::db::Db::open_at(&home.dir.join("app.db")).unwrap();
         let launch = prepare_launch(
+            LaunchPurpose::Send(&db),
             "codebuddy",
             home.dir.join("workspace").to_str().unwrap(),
             None,
@@ -2648,6 +2886,124 @@ mod permission_tests {
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
+        }
+    }
+
+    #[test]
+    fn workspace_extensions_require_local_unrestricted_launch_and_a_real_mount() {
+        use crate::workspace_extensions::{save_omp, save_pi};
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        let workspace = scratch.path("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let path = workspace.to_str().unwrap();
+        db.0.lock().execute("INSERT INTO workspaces(id, path, name) VALUES ('w', ?1, 'local')", [path]).unwrap();
+        let enabled = |engine: &str, remote, limited, no_tools| {
+            let mut request = req(None);
+            request.workspace = workspace.clone();
+            if limited {
+                request.allowed_tools = Some(vec!["read".into()]);
+            }
+            request.no_tools = no_tools;
+            workspace_extensions_for_launch(&db, engine, &mut request, remote)
+        };
+        assert_eq!(enabled("pi", false, false, false), Ok(false));
+        save_pi(&db, "w", path, true).unwrap();
+        save_omp(&db, true).unwrap();
+        let dir = pi_family::omp_workspace_extension_dir(&workspace);
+        assert_eq!(enabled("omp", false, false, false), Ok(false));
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+        assert_eq!(enabled("omp", false, false, false), Ok(false));
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        for engine in ["pi", "omp", "codex"] {
+            assert_eq!(enabled(engine, false, false, false), Ok(engine != "codex"));
+            for remote in [true, false] {
+                for (limited, no_tools) in [(true, false), (false, true), (true, true)] {
+                    assert_eq!(enabled(engine, remote, limited, no_tools), Ok(false));
+                }
+            }
+        }
+        assert_eq!(enabled("pi", true, false, false), Ok(false));
+        assert!(enabled("omp", true, false, false).unwrap_err().contains("WSL"));
+        save_omp(&db, false).unwrap();
+        assert_eq!(enabled("omp", true, false, false), Ok(false));
+        assert_eq!(enabled("omp", false, false, false), Ok(false));
+        assert_eq!(enabled("pi", false, false, false), Ok(true));
+    }
+
+    #[test]
+    fn workspace_extensions_reject_partial_wsl_registrations_before_local_mount() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        let workspace = scratch.path("project");
+        let path = workspace.to_str().unwrap();
+        std::fs::create_dir_all(pi_family::omp_workspace_extension_dir(&workspace)).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO workspaces(id, path, name, meta) VALUES ('w', ?1, 'remote', ?2)",
+            [path, r#"{"wsl":{"distro":"Ubuntu"}}"#],
+        ).unwrap();
+        assert!(wsl_transport::transport_for_workspace(&db, path).is_none());
+        let mut request = req(None);
+        request.workspace = workspace;
+        for enabled in [true, false] {
+            crate::workspace_extensions::save_omp(&db, enabled).unwrap();
+            let err = workspace_extensions_for_launch(&db, "omp", &mut request, false).unwrap_err();
+            assert!(err.contains("WSL"));
+        }
+    }
+
+    #[test]
+    fn workspace_extensions_pin_the_verified_pi_transcript_and_recheck_its_cwd() {
+        let _home = super::launch_tests::ScratchHome::new();
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        let workspace = scratch.path("A");
+        let other = scratch.path("B");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let path = workspace.to_str().unwrap();
+        let file = scratch.path("session.jsonl");
+        let filename = file.to_str().unwrap();
+        db.0.lock().execute("INSERT INTO workspaces(id, path, name) VALUES ('a', ?1, 'A')", [path]).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
+             VALUES ('pi', 'sid', ?1, ?2, 0, 0)", [path, filename],
+        ).unwrap();
+        crate::workspace_extensions::save_pi(&db, "a", path, true).unwrap();
+        let launch = |session: Option<&str>| {
+            let mut request = req(None);
+            request.workspace = workspace.clone();
+            request.session_id = session.map(str::to_owned);
+            request.workspace_extensions = workspace_extensions_for_launch(&db, "pi", &mut request, false).unwrap();
+            argv(&pi_family::pi(), &request)
+        };
+        let approved = |session: Option<&str>| launch(session).iter().any(|arg| arg == "--approve");
+        let header = |id: &str, cwd: &Path| {
+            let line = serde_json::json!({"type":"session", "id":id, "cwd":cwd});
+            std::fs::write(&file, format!("{line}\n")).unwrap();
+        };
+        assert!(approved(None));
+        assert!(!approved(Some("sid")));
+        assert!(!approved(Some("unknown")));
+        header("sid", &workspace);
+        db.0.lock().execute("UPDATE sessions SET workspace_path='unrelated'", []).unwrap();
+        assert!(!approved(Some("sid")));
+        assert!(!approved(Some(filename)));
+        db.0.lock().execute("UPDATE sessions SET workspace_path=?1", [path]).unwrap();
+        for selector in ["sid", filename] {
+            header("sid", &workspace);
+            let args = launch(Some(selector));
+            assert!(args.iter().any(|arg| arg == "--approve"));
+            assert!(args.windows(2).any(|pair| pair[0] == "--session" && pair[1] == filename));
+            header("sid", &other);
+            assert!(!approved(Some(selector)));
+            header("other-id", &workspace);
+            assert!(!approved(Some(selector)));
+            std::fs::write(&file, "{}\n").unwrap();
+            assert!(!approved(Some(selector)));
         }
     }
 
@@ -2656,6 +3012,7 @@ mod permission_tests {
         for session_id in [None, Some("existing-session".to_string())] {
             let mut request = req(None);
             request.session_id = session_id;
+            request.workspace_extensions = true;
             request.allowed_tools = Some(vec![
                 "read".into(),
                 "grep".into(),
@@ -2668,6 +3025,7 @@ mod permission_tests {
                 .any(|args| args == ["--tools", "read,grep,find,ls"]));
             assert!(args.contains(&"--no-extensions".to_string()));
             assert!(!args.contains(&"--extension".to_string()));
+            assert!(!args.contains(&"--approve".to_string()));
             assert!(!args.contains(&"--auto-approve".to_string()));
         }
     }
@@ -2723,11 +3081,13 @@ mod permission_tests {
     fn pi_no_tools_launch_disables_tools_mcp_and_extensions() {
         let mut request = req(None);
         request.no_tools = true;
+        request.workspace_extensions = true;
         let args = argv(&pi_family::pi(), &request);
         for flag in ["--no-tools", "--no-mcp", "--no-extensions", "--no-session"] {
             assert!(args.contains(&flag.to_string()), "{flag} missing from {args:?}");
         }
         assert!(!args.contains(&"--extension".to_string()));
+        assert!(!args.contains(&"--approve".to_string()));
         assert!(!args.contains(&"--tools".to_string()));
         assert!(!pi_family::loads_served_model_bridge("pi", &request));
     }
@@ -3426,14 +3786,29 @@ mod retry_lifecycle_tests {
 
     fn test_followup_prefs() -> registry::FollowupPrefs {
         registry::FollowupPrefs {
-            model: None,
-            effort: None,
-            permission: None,
+            workspace: Default::default(),
+            bin: "claude".into(),
+            signature: Some([0; 32]),
             provider_id: None,
-            memory_bot: None,
-            allowed_tools: None,
-            computer_use: false,
         }
+    }
+
+    #[test]
+    fn rollout_budget_targets_only_a_local_codex_session() {
+        let id = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        assert_eq!(rollout_budget_session("codex", true, Some(id)), Some(id));
+        assert_eq!(rollout_budget_session("codex", false, Some(id)), None);
+        assert_eq!(rollout_budget_session("claude", true, Some(id)), None);
+        assert_eq!(rollout_budget_session("codex", true, None), None);
+        assert_eq!(rollout_budget_session("codex", true, Some("  ")), None);
+    }
+
+    #[test]
+    fn rollout_budget_uses_the_launches_codex_home() {
+        let home = PathBuf::from("E:/tmp/channel-codex-home");
+        let mut command = Command::new("codex");
+        command.env("CODEX_HOME", &home);
+        assert_eq!(codex_home_for_command(&command), home);
     }
 
     /// Done with a background task pending settles the turn but parks the run
@@ -3462,14 +3837,29 @@ mod retry_lifecycle_tests {
         core.dispatch_event(&mut state, done());
         assert!(!state.saw_done, "the run must stay open for the follow-up turn");
         assert_eq!(
-            registry.take_awaiting_followup("s-1").map(|a| a.run_id).as_deref(),
+            registry
+                .awaiting_followup("s-1")
+                .as_ref()
+                .map(|a| a.run_id.as_str()),
             Some("bg-run")
         );
-        registry.set_awaiting_followup("s-1", "bg-run", test_followup_prefs(), false);
 
+        let parked = registry.awaiting_followup("s-1").unwrap();
         core.dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 0 });
+        assert!(
+            registry.is_awaiting_followup("bg-run"),
+            "MCP still awaits the final answer"
+        );
+        assert!(registry.awaiting_followup("s-1").is_none());
+        assert!(registry.take_awaiting_followup(&parked).is_none());
         core.dispatch_event(&mut state, EngineEvent::Delta("later".to_string()));
-        assert!(registry.take_awaiting_followup("s-1").is_none(), "resumed run is no longer idle");
+        assert!(state.followup_deadline.is_none());
+        let send = deliver_to_idle_followup(&registry, &parked, "new", Some("late".into())).await;
+        assert_eq!(send.unwrap_err(), "CCGUI_FOLLOWUP_CHANGED");
+        assert!(
+            registry.awaiting_followup("s-1").is_none(),
+            "resumed run is no longer idle"
+        );
 
         core.dispatch_event(&mut state, done());
         assert!(state.saw_done);
@@ -3657,6 +4047,43 @@ mod retry_lifecycle_tests {
         serde_json::json!({"type":"system","subtype":"background_tasks_changed","tasks":tasks})
     }
 
+    #[tokio::test]
+    async fn claude_background_subagent_does_not_resume_parent_turn() {
+        use serde_json::json;
+
+        let mut followup = claude_text_delta("parent reply");
+        followup["parent_tool_use_id"] = Value::Null;
+        let events = replay_engine_output(
+            "claude",
+            Box::new(claude::ClaudeEngine::new()),
+            &[
+                json!({"type":"system","subtype":"background_tasks_changed",
+                    "tasks":[{"task_id":"bg1","task_type":"local_agent"}]}),
+                claude_text_delta("parent started"),
+                claude_result(),
+                // CLI 2.1.346 sends child tool results as full user messages.
+                json!({"type":"assistant","parent_tool_use_id":"agent1",
+                    "message":{"model":"child-model","content":[{"type":"tool_use","id":"read1","name":"Read"}]}}),
+                json!({"type":"user","parent_tool_use_id":"agent1","message":{"content":[
+                    {"type":"tool_result","tool_use_id":"read1","content":"child output"}]}}),
+                json!({"type":"stream_event","parent_tool_use_id":"agent1","event":{
+                    "type":"content_block_delta","index":0,
+                    "delta":{"type":"text_delta","text":"child output"}}}),
+                json!({"type":"system","subtype":"task_notification","task_id":"bg1","status":"completed"}),
+                claude_tasks_changed(&[]),
+                followup,
+                claude_result(),
+            ],
+        )
+        .await;
+        let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["delta", "done", "turn_resumed", "delta", "done"]);
+        assert_eq!(events[0]["data"], "parent started");
+        assert_eq!(events[3]["data"], "parent reply");
+        let output = json!(events).to_string();
+        assert!(!output.contains("read1") && !output.contains("child output"));
+    }
+
     /// Event order captured from the real CLI (`run_in_background` Bash):
     /// result #1 lands while the task still runs, the CLI then starts a
     /// second turn on its own when the task completes and reports there.
@@ -3689,6 +4116,158 @@ mod retry_lifecycle_tests {
             "{events:?}"
         );
         assert_eq!(events[3]["data"], "background task finished");
+    }
+
+    /// 后台 subagent 的输出（带 `parent_tool_use_id`）在主轮次 result 之后
+    /// 到达时，不得被当成主轮次 follow-up 补发 `turn_resumed`，也不得把它
+    /// 的工具行混进主时间线；只有真正的主轮次 follow-up 才重新打开 run
+    /// （issue #1641）。
+    #[tokio::test]
+    async fn claude_background_subagent_stream_does_not_resume_main_turn() {
+        let sub = |line: Value| {
+            let mut line = line;
+            line["parent_tool_use_id"] = serde_json::json!("toolu_bg_agent");
+            line
+        };
+        let events = replay_engine_output(
+            "claude",
+            Box::new(claude::ClaudeEngine::new()),
+            &[
+                serde_json::json!({"type":"system","subtype":"init"}),
+                claude_tasks_changed(&["bg-agent"]),
+                claude_text_delta("main started"),
+                claude_result(),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"message_start","message":{"id":"msg_sub"}}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_start","index":0,"content_block":{
+                        "type":"tool_use","id":"toolu_sub_bash","name":"Bash"
+                    }}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_delta","index":0,"delta":{
+                        "type":"input_json_delta",
+                        "partial_json":"{\"command\":\"echo sub\"}"
+                    }}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_stop","index":0}
+                })),
+                sub(serde_json::json!({
+                    "type":"user",
+                    "message":{"role":"user","content":[{
+                        "type":"tool_result","tool_use_id":"toolu_sub_bash","content":"sub output"
+                    }]}
+                })),
+                sub(serde_json::json!({
+                    "type":"stream_event",
+                    "event":{"type":"content_block_delta","index":1,"delta":{
+                        "type":"text_delta","text":"subagent working"
+                    }}
+                })),
+                serde_json::json!({
+                    "type":"system","subtype":"task_notification",
+                    "task_id":"bg-agent","status":"completed"
+                }),
+                claude_tasks_changed(&[]),
+                serde_json::json!({"type":"system","subtype":"init"}),
+                claude_text_delta("background agent finished"),
+                claude_result(),
+            ],
+        )
+        .await;
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["delta", "done", "turn_resumed", "delta", "done"],
+            "{events:?}"
+        );
+        let text: String = events
+            .iter()
+            .filter(|event| event["kind"] == "delta")
+            .filter_map(|event| event["data"].as_str())
+            .collect();
+        assert_eq!(text, "main startedbackground agent finished", "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.to_string().contains("toolu_sub_bash")
+                    || event.to_string().contains("subagent working")),
+            "subagent activity leaked into the main timeline: {events:?}"
+        );
+    }
+
+    /// CodeBuddy 2.179.2 的真实样本（脱敏）：前台 `Agent`
+    /// （`run_in_background: false`）在子代理里 `Write` 建 child.txt。CodeBuddy
+    /// 与 Claude 共用同一份解析逻辑，但只有 Claude 过滤 `parent_tool_use_id`；
+    /// 过滤一旦漏到 CodeBuddy，子代理的写文件会连同行记录、`file-changed`
+    /// 通知和会话归属一起消失（#1647）。
+    #[tokio::test]
+    async fn codebuddy_foreground_subagent_write_stays_in_the_main_timeline() {
+        let lines: Vec<Value> = include_str!("testdata/codebuddy_foreground_subagent.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let events = replay_engine_output(
+            "codebuddy",
+            Box::new(codebuddy::CodeBuddyEngine::new()),
+            &lines,
+        )
+        .await;
+
+        // 文件记录：Write 的开始 / 参数更新 / 结果三行都要落在主时间线。
+        let write_rows: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["kind"] == "message" && event["data"]["text"] == "Write")
+            .collect();
+        assert_eq!(write_rows.len(), 3, "Write 开始/参数/结果缺行: {events:?}");
+        // 前端把带 path 的参数行挂到 toolCallId 上，再用同 id 的结果行结算，
+        // 所以这两行各出现一次 = 插件只收到一次 `file-changed`。
+        let pending: Vec<&Value> = write_rows
+            .iter()
+            .copied()
+            .filter(|event| event["data"]["path"] == "/tmp/ws/child.txt")
+            .collect();
+        assert_eq!(pending.len(), 1, "child.txt 只应记录一次: {events:?}");
+        assert_eq!(pending[0]["data"]["toolCallId"], "toolu_child");
+        let settled: Vec<&Value> = write_rows
+            .iter()
+            .copied()
+            .filter(|event| event["data"].get("result").is_some())
+            .collect();
+        assert_eq!(settled.len(), 1, "file-changed 只能触发一次: {events:?}");
+        assert_eq!(settled[0]["data"]["toolCallId"], "toolu_child");
+
+        // 会话归属：子代理 init 把当前会话切到 child，父工具结束（`user`
+        // tool_result）和主回复首个增量都必须已经切回 main。若过滤误用在这里，
+        // main 只在结尾的完整 assistant 快照上才回来，中途一直是 child。
+        fn session_of(event: &Value) -> Option<&str> {
+            event["sessionId"].as_str()
+        }
+        let parent_result = events
+            .iter()
+            .find(|event| event.to_string().contains("Agent completed"))
+            .expect("父工具结束缺失");
+        assert_eq!(session_of(parent_result), Some("main"), "父工具结束归属错误: {events:?}");
+        let followup_delta = events
+            .iter()
+            .find(|event| event["kind"] == "delta" && event["data"] == "MAIN_FOLLOWUP")
+            .expect("主回复首个增量缺失");
+        assert_eq!(session_of(followup_delta), Some("main"), "主回复增量归属错误: {events:?}");
+        let sessions: Vec<&str> = events
+            .iter()
+            .filter(|event| event["kind"] == "session")
+            .filter_map(session_of)
+            .collect();
+        assert_eq!(sessions, ["main", "child", "main"], "{events:?}");
     }
 
     /// Raw stream captured from the real CLI (`run_in_background` Bash,
@@ -3810,281 +4389,245 @@ mod retry_lifecycle_tests {
         assert_eq!(kinds.last(), Some(&"done"), "{events:?}");
     }
 
-    async fn idle_followup_child(
-        registry: &Arc<ProcessRegistry>,
-        run_id: &str,
-        session_id: &str,
-    ) -> tokio::process::Child {
-        idle_followup_child_with(registry, run_id, session_id, test_followup_prefs(), true).await
+    async fn parked_claude() -> (RunContext, TurnState) {
+        parked_claude_with(false).await
     }
 
-    async fn idle_followup_child_with(
-        registry: &Arc<ProcessRegistry>,
-        run_id: &str,
-        session_id: &str,
-        prefs: registry::FollowupPrefs,
-        prompt_suggestions: bool,
-    ) -> tokio::process::Child {
-        let mut command = if cfg!(windows) {
-            tokio::process::Command::new("sort")
-        } else {
-            tokio::process::Command::new("cat")
-        };
-        let mut child = command
+    async fn parked_claude_with(prompt_suggestions: bool) -> (RunContext, TurnState) {
+        let registry = Arc::new(ProcessRegistry::default());
+        let mut child = tokio::process::Command::new(if cfg!(windows) { "sort" } else { "cat" })
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
-        registry.insert(
-            run_id.to_string(),
-            ChildEntry {
-                child: None,
-                pid: child.id().unwrap(),
-                run_id: run_id.to_string(),
-                killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                reader_abort: Arc::new(std::sync::OnceLock::new()),
-                stdin: Some(stdin),
-                questions: Arc::new(Mutex::new(HashMap::new())),
-                plans: Arc::new(Mutex::new(HashMap::new())),
+        let pid = child.id().unwrap();
+        let mut entry = ChildEntry {
+            child: None,
+            pid,
+            run_id: "old".into(),
+            killed: Arc::default(),
+            reader_abort: Arc::default(),
+            stdin: Some(Arc::new(TokioMutex::new(child.stdin.take()))),
+            questions: Arc::default(),
+            plans: Arc::default(),
+        };
+        let killed = Arc::clone(&entry.killed);
+        registry.insert("old".into(), entry.clone());
+        registry.rekey("old", "session".into());
+        entry.run_id = "new".into();
+        entry.killed = Arc::default();
+        entry.pid = 0;
+        entry.stdin = None;
+        registry.insert("new".into(), entry);
+        let ctx = RunContext {
+            core: TurnCore {
+                prompt_suggestions,
+                sink: event_sink::EventSink::new(Arc::new(CollectingEmitter::default())),
+                registry,
+                engine_id: "claude".into(),
+                run_id: "old".into(),
+                db: None,
+                followup: Some(test_followup_prefs()),
+            },
+            engine_impl: Box::new(claude::ClaudeEngine::new()),
+            pid,
+            preassigned_session_id: Some("session".into()),
+            initial_model: None,
+            comparison_model: None,
+            initial_effort: None,
+            child: Arc::new(TokioMutex::new(child)),
+            killed,
+            cleanup_files: Vec::new(),
+            mcp_restore: None,
+            stderr_buf: Arc::default(),
+            stdout_plain_buf: Arc::default(),
+            #[cfg(windows)]
+            _tree_guard: None,
+        };
+        let mut state = TurnState::new(Some("session".into()));
+        ctx.core
+            .dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 1 });
+        ctx.core.dispatch_event(
+            &mut state,
+            EngineEvent::Done {
+                session_id: None,
+                usage: None,
             },
         );
-        registry.set_awaiting_followup(session_id, run_id, prefs, prompt_suggestions);
-        child
+        (ctx, state)
     }
 
-    /// A send on a session whose process idles for a background follow-up goes
-    /// into that live process under its own run id, so the task keeps running.
+    async fn submit_parked(
+        ctx: &mut RunContext,
+        state: &mut TurnState,
+        payload: Option<String>,
+    ) -> Result<bool, String> {
+        let registry = Arc::clone(&ctx.core.registry);
+        let parked = registry.awaiting_followup("session").unwrap();
+        let send = deliver_to_idle_followup(&registry, &parked, "new", payload);
+        let accept = async {
+            let request = state.followup_rx.take().unwrap().await.unwrap();
+            let mut request = reader::stage_claude_frame(request).await;
+            let result = reader::accept_claude_turn(ctx, state, &mut request, false).await;
+            request.reply.send(result).unwrap();
+        };
+        tokio::join!(send, accept).0
+    }
+
+    #[tokio::test]
+    async fn followup_prediction_needs_launch_capability_and_current_user_send() {
+        let (off, _) = parked_claude_with(false).await;
+        let off_waiting = off
+            .core
+            .registry
+            .awaiting_followup("session")
+            .expect("off-initialized run parks");
+        assert!(!off_waiting.prompt_suggestions);
+        assert!(!followup_prompt_suggestions(&off_waiting, true));
+
+        let (on, _) = parked_claude_with(true).await;
+        let on_waiting = on
+            .core
+            .registry
+            .awaiting_followup("session")
+            .expect("on-initialized run parks");
+        assert!(on_waiting.prompt_suggestions);
+        assert!(followup_prompt_suggestions(&on_waiting, true));
+        assert!(!followup_prompt_suggestions(&on_waiting, false));
+    }
+
     #[tokio::test]
     async fn send_during_idle_followup_is_written_to_the_live_process() {
         use tokio::io::AsyncReadExt;
-        let registry = Arc::new(ProcessRegistry::default());
-        let mut child = idle_followup_child(&registry, "idle-run", "s-1").await;
-
-        let delivered =
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), true, || {
-                Ok("{\"type\":\"user\"}".to_string())
-            })
+        let (mut ctx, mut state) = parked_claude().await;
+        let payload = r#"{"type":"user"}"#;
+        assert!(submit_parked(&mut ctx, &mut state, Some(payload.into()))
             .await
-            .unwrap();
-        assert_eq!(delivered.as_deref(), Some("idle-run"));
-
-        // EOF the process's stdin so it flushes what it received.
-        registry
-            .get("idle-run")
-            .and_then(|entry| entry.stdin)
-            .unwrap()
-            .lock()
-            .await
-            .take();
+            .unwrap());
+        assert_eq!(ctx.core.run_id, "new");
+        assert!(!ctx.core.registry.is_awaiting_followup("old"));
+        assert!(!ctx.core.registry.kill("old"));
+        assert_eq!(ctx.core.registry.get("session").unwrap().run_id, "new");
+        ctx.core.registry.close_stdin("new");
         let mut echoed = String::new();
-        let read = tokio::time::timeout(
+        let mut stdout = ctx.child.lock().await.stdout.take().unwrap();
+        tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            child.stdout.take().unwrap().read_to_string(&mut echoed),
-        )
-        .await;
-        let _ = child.kill().await;
-        read.expect("process echoed its stdin before the timeout")
-            .unwrap();
-        assert_eq!(echoed.trim(), "{\"type\":\"user\"}");
-    }
-
-    /// Toggling prediction off/on must not retire a Claude process that is
-    /// preserving a background task. The per-turn gate follows the latest send.
-    #[tokio::test]
-    async fn prompt_toggle_reuses_idle_followup_without_killing_background_work() {
-        let registry = Arc::new(ProcessRegistry::default());
-        let mut child = idle_followup_child(&registry, "idle-run", "s-toggle").await;
-
-        let off = deliver_to_idle_followup(
-            &registry,
-            Some("s-toggle"),
-            &test_followup_prefs(),
-            false,
-            || Ok("{\"type\":\"user\"}".to_string()),
+            stdout.read_to_string(&mut echoed),
         )
         .await
+        .unwrap()
         .unwrap();
-        assert_eq!(off.as_deref(), Some("idle-run"));
-        assert!(!registry.prompt_suggestions_allowed("idle-run"));
-        assert!(!registry.get("idle-run").unwrap().killed.load(std::sync::atomic::Ordering::SeqCst));
-
-        registry.set_awaiting_followup("s-toggle", "idle-run", test_followup_prefs(), true);
-        let on = deliver_to_idle_followup(
-            &registry,
-            Some("s-toggle"),
-            &test_followup_prefs(),
-            true,
-            || Ok("{\"type\":\"user\"}".to_string()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(on.as_deref(), Some("idle-run"));
-        assert!(registry.prompt_suggestions_allowed("idle-run"));
-        assert!(!registry.get("idle-run").unwrap().killed.load(std::sync::atomic::Ordering::SeqCst));
-        let _ = child.kill().await;
+        assert_eq!(echoed.trim(), payload);
     }
 
-    /// A reused process keeps the prediction capability it was launched with.
-    /// Turning the setting on later cannot retroactively initialize an
-    /// off-launched CLI, while an on-launched process still obeys the current
-    /// turn's user/plugin/auto source gate.
-    #[tokio::test]
-    async fn reused_followup_prediction_needs_launch_capability_and_user_source() {
-        let registry = Arc::new(ProcessRegistry::default());
-        let mut off_child = idle_followup_child_with(
-            &registry,
-            "off-launch",
-            "s-capability-off",
-            test_followup_prefs(),
-            false,
-        )
-        .await;
-        assert_eq!(
-            deliver_to_idle_followup(
-                &registry,
-                Some("s-capability-off"),
-                &test_followup_prefs(),
-                true,
-                || Ok("{\"type\":\"user\"}".to_string()),
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("off-launch")
-        );
-        assert!(!registry.prompt_suggestions_allowed("off-launch"));
-        assert!(!registry.get("off-launch").unwrap().killed.load(std::sync::atomic::Ordering::SeqCst));
-        let _ = off_child.kill().await;
-
-        let mut on_child = idle_followup_child_with(
-            &registry,
-            "on-launch",
-            "s-capability-on",
-            test_followup_prefs(),
-            true,
-        )
-        .await;
-        assert_eq!(
-            deliver_to_idle_followup(
-                &registry,
-                Some("s-capability-on"),
-                &test_followup_prefs(),
-                false,
-                || Ok("{\"type\":\"user\"}".to_string()),
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("on-launch")
-        );
-        assert!(!registry.prompt_suggestions_allowed("on-launch"));
-        assert!(!registry.get("on-launch").unwrap().killed.load(std::sync::atomic::Ordering::SeqCst));
-        let _ = on_child.kill().await;
-    }
-
-    /// No idle process, or one that can no longer take input, falls back to
-    /// the normal launch; the unwritable one is left unregistered as idle.
-    #[tokio::test]
-    async fn send_without_a_writable_idle_process_falls_back_to_launch() {
-        let registry = Arc::new(ProcessRegistry::default());
-        let make = || Ok("{}".to_string());
-        assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), true, make)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            deliver_to_idle_followup(&registry, None, &test_followup_prefs(), false, make)
-                .await
-                .unwrap(),
-            None
-        );
-
-        let mut child = idle_followup_child(&registry, "idle-run", "s-2").await;
-        registry
-            .get("idle-run")
-            .and_then(|entry| entry.stdin)
-            .unwrap()
-            .lock()
-            .await
-            .take();
-        assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-2"), &test_followup_prefs(), true, make)
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(registry.take_awaiting_followup("s-2").is_none());
-        let _ = child.kill().await;
-    }
-
-    /// A live process cannot take new launch flags: a send whose model (or
-    /// any launch setting) drifted from the parked run's falls back to a
-    /// fresh process, and the idle one is killed so the resume cannot race
-    /// it on the same session. The message closure must not even run.
     #[tokio::test]
     async fn send_with_drifted_settings_kills_the_idle_process_and_falls_back() {
-        let registry = Arc::new(ProcessRegistry::default());
-        let mut child = idle_followup_child(&registry, "idle-run", "s-3").await;
-        let drifted = registry::FollowupPrefs {
-            model: Some("opus".to_string()),
-            ..test_followup_prefs()
-        };
-        let delivered = deliver_to_idle_followup(&registry, Some("s-3"), &drifted, true, || {
-            panic!("the prompt must not be built for a mismatched process")
-        })
-        .await
-        .unwrap();
-        assert_eq!(delivered, None);
-        assert!(registry.take_awaiting_followup("s-3").is_none());
-        // kill() goes through spawn_blocking; the run's killed flag is how a
-        // child-less entry records it (the real path start_kills the child).
-        let killed = registry.get("idle-run").unwrap().killed;
-        for _ in 0..100 {
-            if killed.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = child.kill().await;
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        panic!("idle run was not killed after settings drift");
+        let (mut ctx, mut state) = parked_claude().await;
+        let mut prefs = test_followup_prefs();
+        prefs.signature = Some([1; 32]);
+        assert!(!ctx.core.followup.as_ref().unwrap().can_reuse(&prefs));
+        assert!(!submit_parked(&mut ctx, &mut state, None).await.unwrap());
+        assert!(ctx.killed.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    /// A run launched for computer use has the driver mounted and
-    /// pre-approved. A later ordinary send (desktop or remote) must never be
-    /// written into it: computer use is opted into per send.
+    #[test]
+    fn different_resolved_claude_program_requires_restart() {
+        let original = test_followup_prefs();
+        let mut next = original.clone();
+        next.bin = "/opt/other/claude".into();
+        assert!(!original.can_reuse(&next));
+    }
+
+    #[test]
+    fn plain_send_never_reuses_a_parked_computer_use_process() {
+        let mut prefs = test_followup_prefs();
+        prefs.signature = None;
+        assert!(!prefs.can_reuse(&test_followup_prefs()));
+        assert!(!prefs.can_reuse(&prefs));
+    }
+
     #[tokio::test]
-    async fn plain_send_never_reuses_a_parked_computer_use_process() {
-        let registry = Arc::new(ProcessRegistry::default());
-        let mut child = idle_followup_child_with(
-            &registry,
-            "cu-run",
-            "s-cu",
-            registry::FollowupPrefs {
-                computer_use: true,
-                ..test_followup_prefs()
-            },
-            true,
-        )
-        .await;
-        let delivered = deliver_to_idle_followup(&registry, Some("s-cu"), &test_followup_prefs(), false, || {
-            panic!("the prompt must not reach the computer-use process")
-        })
-        .await
-        .unwrap();
-        assert_eq!(delivered, None);
-        let killed = registry.get("cu-run").unwrap().killed;
-        for _ in 0..100 {
-            if killed.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = child.kill().await;
-                return;
+    async fn send_without_a_writable_idle_process_falls_back_to_launch() {
+        let (mut ctx, mut state) = parked_claude().await;
+        let registry = Arc::clone(&ctx.core.registry);
+        assert!(registry.awaiting_followup("missing").is_none());
+        registry
+            .get("old")
+            .unwrap()
+            .stdin
+            .unwrap()
+            .lock()
+            .await
+            .take();
+        assert!(!submit_parked(&mut ctx, &mut state, Some("{}".into()))
+            .await
+            .unwrap());
+        assert!(registry.awaiting_followup("session").is_none());
+        assert!(ctx.killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!registry
+            .get("new")
+            .unwrap()
+            .killed
+            .load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn delayed_stdin_does_not_write_after_automatic_resume_or_repark() {
+        for repark in [false, true] {
+            let (ctx, mut state) = parked_claude().await;
+            let registry = &ctx.core.registry;
+            let parked = registry.awaiting_followup("session").unwrap();
+            let lock = registry
+                .get("old")
+                .unwrap()
+                .stdin
+                .unwrap()
+                .lock_owned()
+                .await;
+            let send = deliver_to_idle_followup(registry, &parked, "new", Some("stale".into()));
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                result = &mut send => panic!("should wait for stdin: {result:?}"),
+                _ = tokio::task::yield_now() => {}            }
+            ctx.core
+                .dispatch_event(&mut state, EngineEvent::Delta("auto".into()));
+            if repark {
+                ctx.core.dispatch_event(
+                    &mut state,
+                    EngineEvent::Done {
+                        session_id: None,
+                        usage: None,
+                    },
+                );
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(lock);
+            assert_eq!(send.await.unwrap_err(), "CCGUI_FOLLOWUP_CHANGED");
+            assert_eq!(registry.is_awaiting_followup("old"), repark);
+            assert_eq!(registry.get("session").unwrap().run_id, "old");
         }
-        panic!("parked computer-use run was not killed");
+    }
+
+    #[tokio::test]
+    async fn stopped_request_never_falls_back_after_a_broken_pipe() {
+        let (mut ctx, mut state) = parked_claude().await;
+        ctx.core
+            .registry
+            .get("old")
+            .unwrap()
+            .stdin
+            .unwrap()
+            .lock()
+            .await
+            .take();
+        assert!(ctx.core.registry.kill("new"));
+        assert!(
+            submit_parked(&mut ctx, &mut state, Some("cancelled".into()))
+                .await
+                .is_err()
+        );
     }
 
     /// The first turn settles at its own result even with a task pending, so

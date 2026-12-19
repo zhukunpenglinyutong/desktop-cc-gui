@@ -40,12 +40,6 @@ vi.mock("./api", () => ({
   skillsHubApi: api,
 }));
 
-vi.mock("@/lib/transport", () => ({ isWeb: false }));
-
-vi.mock("@/features/files/MarkdownPreview", () => ({
-  MarkdownPreview: ({ draft }: { draft: string }) => <pre data-testid="markdown">{draft}</pre>,
-}));
-
 import "@/lib/i18n";
 import { DiscoverPane } from "./DiscoverPane";
 
@@ -138,12 +132,31 @@ describe("DiscoverPane", () => {
     await renderPane();
     await openDetails();
     expect(api.remoteContent).toHaveBeenCalledWith(popularSkill);
-    expect(document.querySelector('[data-testid="markdown"]')?.textContent).toContain(
+    expect(document.querySelector('[data-markdown-preview-scroll]')?.textContent).toContain(
       "Ask one question at a time.",
     );
     expect(document.body.textContent).toContain(
       "A relentless interview to sharpen a plan or design.",
     );
+  });
+
+  it("never resolves a GitHub skill's pictures against the local working directory", async () => {
+    api.remoteContent.mockResolvedValue({
+      ...remote,
+      markdown: [
+        "![nearby](./pic.png)",
+        "![absolute](/tmp/pic.png)",
+        "![online](https://images.example.invalid/logo.png)",
+      ].join("\n\n"),
+    });
+    await renderPane();
+    await openDetails();
+    const preview = document.querySelector("[data-markdown-preview-scroll]")!;
+    expect([...preview.querySelectorAll("img")].map((img) => img.getAttribute("src"))).toEqual([
+      "https://images.example.invalid/logo.png",
+    ]);
+    expect(preview.textContent).toContain("nearby");
+    expect(preview.textContent).toContain("absolute");
   });
 
   it("explains a missing SKILL.md and offers the repository instead of the raw error", async () => {

@@ -33,7 +33,7 @@ describe("EngineModelPanel channel picker", () => {
     container.remove();
   });
 
-  const render = (selectedChannelId: string) =>
+  const render = (selectedChannelId: string, onRefresh?: () => Promise<void>) =>
     act(() => {
       root.render(
         <EngineModelPanel
@@ -46,6 +46,7 @@ describe("EngineModelPanel channel picker", () => {
           onPickModel={() => {}}
           onEffortChange={() => {}}
           channels={CHANNELS}
+          onRefresh={onRefresh}
           selectedChannelId={selectedChannelId}
           onPickChannel={onPickChannel}
           ompServiceTier={null}
@@ -59,6 +60,14 @@ describe("EngineModelPanel channel picker", () => {
   /** The dropdown trigger is the only aria-expanded control on the panel. */
   const trigger = () =>
     container.querySelector<HTMLButtonElement>("button[aria-expanded]");
+
+  it("刷新失败时显示简短提示，不展示原始错误", async () => {
+    render("p2", async () => { throw new Error("private detail"); });
+    const button = container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("common.refresh")}"]`);
+    await act(async () => button!.click());
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(i18n.t("chat.modelRefreshFailed"));
+    expect(container.textContent).not.toContain("private detail");
+  });
 
   it("shows only the selected channel until the dropdown is opened", () => {
     render("p2");

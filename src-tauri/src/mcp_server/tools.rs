@@ -222,11 +222,11 @@ async fn run(app: &tauri::AppHandle, name: &str, arguments: Value) -> Result<Val
         }
         "stop_session" => {
             let args: RunRef = parse(arguments)?;
-            app.state::<McpServerState>()
-                .runs
-                .request_stop(&args.run_id)?;
             let processes = Arc::clone(&app.state::<crate::AppState>().processes);
             let run_id = args.run_id;
+            app.state::<McpServerState>()
+                .runs
+                .request_stop(&run_id, || processes.is_awaiting_followup(&run_id))?;
             // `kill` spawns its reader-abort timer, so it needs the runtime.
             let stopped = tauri::async_runtime::spawn_blocking(move || processes.kill(&run_id))
                 .await

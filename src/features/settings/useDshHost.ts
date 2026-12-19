@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { ipc, type AppSettings, type DshHostStatus } from "@/lib/ipc";
 import { pickFile } from "@/lib/platform";
+import { DSH_HOST_CHANGED_EVENT, type DshHostChange } from "./providers";
 import { useCliUpdateFlow, type CliUpdateFlow } from "./useCliUpdateFlow";
 import { useCliVersionStatus } from "./useCliVersionStatus";
 
@@ -90,38 +91,55 @@ function useDshHostProbe() {
   // (open when the host is down or auto-start is off).
   const [connOpen, setConnOpen] = useState<boolean | null>(null);
 
+  const revision = useRef(0);
+  const previous = useRef<DshHostStatus | null>(null);
+  const publish = useCallback((next: DshHostStatus, started = false) => {
+    const last = previous.current;
+    previous.current = next;
+    setStatus(next);
+    if (started || (!last && next.running) || (last && (last.running !== next.running || last.origin !== next.origin))) {
+      const detail = { origin: next.origin, running: next.running, recheck: !last && !started };
+      window.dispatchEvent(new CustomEvent<DshHostChange>(DSH_HOST_CHANGED_EVENT, { detail }));
+    }
+  }, []);
+
   const refreshStatus = useCallback(async (manual = false) => {
+    const id = ++revision.current;
     if (manual) setChecking(true);
     try {
       const next = await ipc.dshHostStatus();
-      setStatus(next);
+      if (id !== revision.current) return;
+      publish(next);
       setProbeError(null);
       setConnOpen((open) => open ?? (!next.running || next.autoStart === false));
     } catch (e) {
-      setProbeError(String(e));
+      if (id === revision.current) setProbeError(String(e));
     } finally {
-      setChecking(false);
+      if (id === revision.current) setChecking(false);
     }
-  }, []);
+  }, [publish]);
 
   const start = useCallback(async () => {
     setStarting(true);
     try {
       const next = await ipc.dshHostStart();
-      setStatus(next);
+      revision.current++;
+      setChecking(false);
+      publish(next, true);
       setProbeError(null);
     } catch (e) {
       setProbeError(String(e));
     } finally {
       setStarting(false);
     }
-  }, []);
+  }, [publish]);
 
   const stop = useCallback(async () => {
     setStopping(true);
     try {
       await ipc.dshHostStop();
-      setStatus((s) => (s ? { ...s, running: false, ownership: null, describe: null } : s));
+      const last = previous.current;
+      if (last) publish({ ...last, running: false, ownership: null, describe: null });
       setProbeError(null);
       // Confirm against the real probe (stop may have missed an adopted host).
       void refreshStatus();
@@ -130,7 +148,7 @@ function useDshHostProbe() {
     } finally {
       setStopping(false);
     }
-  }, [refreshStatus]);
+  }, [publish, refreshStatus]);
 
   useEffect(() => {
     void refreshStatus();

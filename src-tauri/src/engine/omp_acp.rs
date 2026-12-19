@@ -1081,6 +1081,7 @@ mod tests {
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         }
     }
 
@@ -1310,6 +1311,7 @@ mod tests {
 
     #[test]
     fn session_local_roots_scans_the_session_artifacts_dir() {
+        let _guard = crate::paths::HOME_ENV_LOCK.lock();
         let base = temp_dir("roots");
         let sessions_root = base.join("sessions");
         // 工作区放临时目录里，编码名由同一函数算出（扫描逻辑与编码解耦测）。

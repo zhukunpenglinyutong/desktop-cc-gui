@@ -67,6 +67,9 @@ export async function readRemoteAware(
     }
     if (content !== null) {
       remotePaths.add(path);
+      // The marker has to travel *with the body*: `remotePaths` is keyed by path
+      // and a path can come back from the local disk later, while this content
+      // object stays on screen after the reader is gone.
       return { ...content, readOnly: true };
     }
   }

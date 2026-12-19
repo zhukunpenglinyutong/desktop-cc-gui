@@ -1,6 +1,6 @@
 import type { NormalizedRuntimeEvent } from "@ccgui/plugin-sdk";
 import type { EngineEventPayload } from "@/lib/events";
-import { reportedEdits } from "./edit-results";
+import { collectFileChangePaths, resolveEditedFiles, type EditedFile } from "./edit-results";
 
 /**
  * Terminal facts resolved by the engine lifecycle, outside the event payload.
@@ -54,9 +54,6 @@ const MUTATING_TOOLS: Record<string, true> = {
   notebook_edit: true,
   write_file: true,
 };
-
-/** Arg keys a mutating tool uses to name its target path, in priority order. */
-const PATH_ARGS = ["path", "file_path", "filePath"] as const;
 
 /** Arg keys an engine uses to carry the shell command text. */
 const COMMAND_ARGS = ["command"] as const;
@@ -156,51 +153,21 @@ export function normalizeEngineEvent(
     if (Object.hasOwn(MUTATING_TOOLS, toolName) && data.hasResult) {
       const pending =
         data.toolCallId !== null ? takePendingFileChange(event.runId, data.toolCallId) : null;
-      const perFile = resultPerFileChanges(data.result, context.workspacePath);
-      // null permits the original argument fallback. [] suppresses it.
-      if (perFile === null || perFile.length > 0) {
-        if (perFile !== null) {
-          return perFile.length === 1
-            ? fileChange(perFile[0], base)
-            : perFile.map((entry, index) =>
-                fileChange(entry, { ...base, eventId: `${base.eventId}:file:${index}` }));
-        } else {
-          // 同包和分包使用同一份目标列表。单文件以引擎解析后的路径为准，
-          // 多文件只回报一个路径时仍保留其他目标及其原始顺序。
-          const requested = collectFileChangePaths(args, pending?.paths);
-          const reported = cleanTargetPath(resultDetailsPath(data.result) ?? "");
-          const paths = !reported ? requested
-            : requested.length > 1 ? [...requested, reported] : [reported];
-          const relativePaths = dedupeFilePaths(paths, context.workspacePath);
-          if (relativePaths.length > 0) {
-            // 过滤非文件目标后即使只剩一个文件，整段预览仍会包含其他目标的内容。
-            const preview =
-              relativePaths.length === 1 && !requested.some(path => NON_FILE_SCHEME_RE.test(path))
-                ? (resultDetailsDiff(data.result) ??
-                  (args ? fileChangePreview(args) : null) ??
-                  pending?.preview ??
-                  null)
-                : null;
-            const change = {
-              ...base,
-              kind: "file-changed" as const,
-              change: "touched" as const,
-              ...(preview === null ? {} : { preview }),
-            };
-            if (relativePaths.length === 1) {
-              return { ...change, path: relativePaths[0] };
-            }
-            // 一次调用可改多个文件（hashline 的多 `[path#tag]` 段、apply_patch
-            // 的多文件 patch）：每个路径一条事件，eventId 加稳定后缀避免被
-            // 消费方当重复事件丢掉。
-            return relativePaths.map((path, index) => ({
-              ...change,
-              eventId: `${base.eventId}:file:${index}`,
-              path,
-            }));
-          }
-        }
-      }
+      const files = resolveEditedFiles(data.result, context.workspacePath, args, pending?.paths);
+      const change = (file: EditedFile, index: number) => {
+        const preview = file.diff ? boundedPreview(file.diff)
+          : file.useRequest ? (args && fileChangePreview(args)) ?? pending?.preview : undefined;
+        return {
+          ...base,
+          ...(files.length > 1 && { eventId: `${base.eventId}:file:${index}` }),
+          kind: "file-changed" as const,
+          change: "touched" as const,
+          path: file.path,
+          ...(preview == null ? {} : { preview }),
+        };
+      };
+      if (files.length === 1) return change(files[0], 0);
+      if (files.length > 1) return files.map(change);
     }
 
     // A non-blank command arg means the engine invoked this command. Calls
@@ -349,77 +316,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null
     ? (value as Record<string, unknown>)
     : null;
-}
-
-/** 非文件路径的 URI 协议前缀（如 OMP 的 `proc://`、`xd://`、`agent://`）。
- *  Windows 盘符 `C:\` / `C:/` 不含 `://`，不会匹配。 */
-const NON_FILE_SCHEME_RE = /^[a-z][a-z0-9+.-]+:\/\//i;
-
-interface PerFileChange {
-  path: string;
-  preview: string | null;
-}
-
-function fileChange(entry: PerFileChange, base: NormalizedBase) {
-  return {
-    ...base,
-    kind: "file-changed" as const,
-    change: "touched" as const,
-    path: entry.path,
-    ...(entry.preview === null ? {} : { preview: entry.preview }),
-  };
-}
-
-function resultPerFileChanges(
-  result: unknown,
-  workspacePath: string,
-): PerFileChange[] | null {
-  const raw = reportedEdits(result);
-  if (raw === null) return null;
-  const byPath = new Map<string, PerFileChange>();
-  for (const record of raw) {
-    const rawPath = firstString(record, [...PATH_ARGS, "resolvedPath"]);
-    if (!rawPath) continue;
-    const cleaned = cleanTargetPath(rawPath);
-    if (!cleaned || NON_FILE_SCHEME_RE.test(cleaned)) continue;
-    const relative = workspaceRelative(cleaned, workspacePath);
-    const diff = stringArg(record, ["diff", "patch"]);
-    const preview = diff !== null && diff.trim() ? boundedPreview(diff) : null;
-    const existing = byPath.get(relative);
-    if (!existing) {
-      byPath.set(relative, { path: relative, preview });
-    } else if (existing.preview === null && preview !== null) {
-      existing.preview = preview;
-    }
-  }
-  return [...byPath.values()];
-}
-
-/** 过滤非文件 URI 并按工作区相对路径去重。 */
-function dedupeFilePaths(paths: readonly string[], workspacePath: string): string[] {
-  const relativePaths: string[] = [];
-  for (const raw of paths) {
-    const cleaned = cleanTargetPath(raw);
-    if (!cleaned || NON_FILE_SCHEME_RE.test(cleaned)) continue;
-    const relative = workspaceRelative(cleaned, workspacePath);
-    if (!relativePaths.includes(relative)) relativePaths.push(relative);
-  }
-  return relativePaths;
-}
-
-/** OMP edit results report the authoritative target at result.details.path
- *  (`resolvedPath` for write); Claude-style results may carry neither. */
-function resultDetailsPath(result: unknown): string | null {
-  const details = asRecord(asRecord(result)?.details);
-  return details ? firstString(details, [...PATH_ARGS, "resolvedPath"]) : null;
-}
-
-/** Engine-reported post-edit diff (OMP edit `details.diff`), when it is a
- *  displayable string; structured patch objects stay out of the event. */
-function resultDetailsDiff(result: unknown): string | null {
-  const details = asRecord(asRecord(result)?.details);
-  const diff = details ? stringArg(details, ["diff", "patch"]) : null;
-  return diff !== null && diff.trim() ? boundedPreview(diff) : null;
 }
 
 /** First arg whose value is a non-blank string, in declared priority order. */
@@ -582,85 +478,6 @@ function boundedPreview(text: string): string {
   return `${text.slice(0, end)}\n…（预览已截断）`;
 }
 
-/** Strip header quotes and explicit current-directory prefixes before checking
- *  for URI targets or matching an argument against an engine-resolved path. */
-function cleanTargetPath(value: string): string {
-  let trimmed = value.trim();
-  if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'")))
-  ) {
-    trimmed = trimmed.slice(1, -1).trim();
-  }
-  return trimmed.replace(/^(?:\.[/\\])+/, "");
-}
-
-/**
- * Paths carried by OMP-style `input` patch strings: hashline sections
- * (`[path#TAG]`) and apply_patch / sloppy file headers. Structured `path`
- * args still win; this is the fallback for tools whose only path lives in
- * the patch text.
- */
-function inputFilePaths(args: Record<string, unknown> | null): string[] {
-  if (!args) return [];
-  const input = stringArg(args, ["input"]);
-  if (input === null) return [];
-  const paths: string[] = [];
-  let inApplyPatch = false;
-  for (const rawLine of input.split("\n")) {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (/^[ \t]*\*\*\* Begin Patch[ \t]*$/.test(line)) {
-      inApplyPatch = true;
-      continue;
-    }
-    if (/^[ \t]*\*\*\* End Patch[ \t]*$/.test(line)) {
-      inApplyPatch = false;
-      continue;
-    }
-    const applyHeader = /^[ \t]*\*\*\* (?:Add|Update|Delete|Edit) File:[ \t]*(.+)$/.exec(line);
-    if (applyHeader) {
-      paths.push(applyHeader[1]);
-      continue;
-    }
-    const moveHeader = /^[ \t]*\*\*\* Move to:[ \t]*(.+)$/.exec(line);
-    if (moveHeader) {
-      paths.push(moveHeader[1]);
-      continue;
-    }
-    // apply_patch 内部上下文/改动行（如 ` [PR#12]: ...`）不是 hashline 段头；
-    // hashline 段头固定为行首 `[<path>#<4-hex>]`，贪婪匹配最后一个 `#` 以支持
-    // 含 `]` 或 `#` 的路径（如 `app/[id]/page.tsx`、`src/C#/Program.cs`）。
-    if (!inApplyPatch) {
-      const hashlineHeader = /^[ \t]*\[(.+)#[0-9A-Fa-f]{4}\][ \t]*$/.exec(line);
-      if (hashlineHeader) {
-        paths.push(hashlineHeader[1]);
-      }
-    }
-  }
-  return paths;
-}
-
-/** Collect requested targets separately from the engine's resolved path. */
-function collectFileChangePaths(args: Record<string, unknown> | null, previous: string[] = []): string[] {
-  if (!args) return previous;
-  const paths: string[] = [];
-  const seen = new Set<string>();
-  const add = (value: string | null | undefined) => {
-    if (typeof value !== "string") return;
-    const trimmed = cleanTargetPath(value);
-    if (!trimmed) return;
-    const key = trimmed.replace(/\\/g, "/");
-    if (seen.has(key)) return;
-    seen.add(key);
-    paths.push(trimmed);
-  };
-  previous.forEach(add);
-  add(firstString(args, PATH_ARGS));
-  for (const path of inputFilePaths(args)) add(path);
-  return paths;
-}
-
 /**
  * 展示用改动预览（不保证是合法 patch）：优先引擎给的 patch/diff，其次
  * patch 原文（apply_patch / OMP hashline 的 `input`），再次整份新内容，
@@ -702,20 +519,4 @@ function fileChangePreview(args: Record<string, unknown> | null): string | null 
     if (chunks.length > 0) return boundedPreview(chunks.join("\n@@\n"));
   }
   return null;
-}
-
-/** Windows tools can mix relative backslashes and resolved absolute paths.
- * Keep absolute paths outside the workspace as reported. */
-function workspaceRelative(path: string, workspacePath: string): string {
-  const file = path.replace(/\\/g, "/");
-  const root = workspacePath.replace(/\\/g, "/").replace(/\/+$/, "");
-  if (!root) return path;
-  const windows = /^[a-z]:($|\/)/i.test(root) || root.startsWith("//");
-  if (windows && !/^(?:[a-z]:|\/)/i.test(file)) return file;
-  const boundary = `${root}/`;
-  const prefix = file.slice(0, boundary.length);
-  const under = windows
-    ? prefix.toLowerCase() === boundary.toLowerCase()
-    : prefix === boundary;
-  return under ? file.slice(boundary.length) : path;
 }

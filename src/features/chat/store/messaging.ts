@@ -1,4 +1,4 @@
-import { ipc, type Message } from "@/lib/ipc";
+import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
@@ -11,18 +11,23 @@ import {
 import {
   EMPTY_SESSION,
   applyPendingStream,
+  cancelPendingQuestions,
   drainPending,
   moveSessionFlag,
+  cancelRefreshCheck,
+  stoppingRuns,
   patchSession,
   resolveLaunchModel,
   resolveSessionEffort,
   resolveSessionProvider,
   routeRun,
+  routedRunsFor,
   rememberSettledRun,
   runRouting,
   settledRuns,
   setSessionFlag,
   settleLiveRows,
+  trackUnackedSend,
   untrackRun,
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
@@ -32,19 +37,21 @@ import {
   bindPromptSuggestionRun,
   migratePromptSuggestionRun,
 } from "../prompt-suggestions";
-import { moveComposerState } from "./attachments";
+import { EMPTY_ATTACHMENTS, mergeAttachments, moveComposerState } from "./attachments";
 import {
   bindRunLifecycle,
   finishRunLifecycle,
   handleEngineEvents,
   interruptingRunTerminals,
   type ChatEngineEvent,
+  type EngineEventDeps,
   dropRunUsage,
   firstLineTitle,
   optimisticMeta,
   patchGrantBySeq,
   registerPendingRunLifecycle,
   replayBufferedEngineEvents,
+  replayUnclaimedEvents,
   rememberModelForRun,
   rememberEffortForRun,
   patchQuestionByRequestId,
@@ -53,6 +60,7 @@ import {
   upsertSessionMetaInto,
 } from "./engine-events";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
+import { ownsComputerUse, releaseComputerUseIfIdle, setComputerUseShortcut } from "./computer-use";
 import { computerUseRefusalKey } from "../computer-use";
 import type { SendOptions } from "./types";
 import { movePendingPlanReviews, patchPlanReview, planReviewsIn, updatePendingPlanReviews } from "./plan-review";
@@ -164,8 +172,14 @@ export function createMessagingActions(
   markUnseenIfBackground: (key: string) => void;
 } {
   const { set, get, loadHistoryPage, subscribe } = deps;
-  // A replacement turn can reset the session's shared interrupted flag.
-  // Keep cancellation attached to the send waiting on hooks or its ACK.
+  // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
+  const computerUseRows = new WeakSet<object>();
+  const replayDeps: EngineEventDeps = {
+    set, get, drainQueue, markUnseenIfBackground,
+    upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
+    refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
+  };
+  // A replacement can reset the shared interrupted flag. Track cancellation per send.
   const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
 
   /**
@@ -180,6 +194,7 @@ export function createMessagingActions(
     options?: SendOptions,
   ) {
     if (!prompt.trim() && images.length === 0) return;
+    const composerText = prompt;
     const engine = tab.engine;
     const key = sessionKey(engine, tab.sessionId, tab.workspacePath);
     const hookRunId = newId();
@@ -314,10 +329,13 @@ export function createMessagingActions(
     }
     // Optimistic user message.
     const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
-    const previousSend = pendingSends.get(key);
-    if (previousSend) previousSend.cancelled = true;
+    const priorRoutes = new Set(routedRunsFor(key));
+    // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
     const pendingSend = { cancelled: false, runId: hookRunId };
     pendingSends.set(key, pendingSend);
+    // Until the host acknowledges the send, it does not know this run, and a
+    // refresh must not read an empty liveRuns answer as "the turn is gone".
+    const releaseUnacked = trackUnackedSend(key, hookRunId);
     // Optimistic user message, right away: the hooks below can take up to
     // their timeout, and the turn must be visible (and stoppable) meanwhile.
     set((s) => ({
@@ -338,6 +356,7 @@ export function createMessagingActions(
         streaming: true,
         observedTurn: undefined,
         error: null,
+        deliveryUncertain: false,
         interrupted: false,
         turnStartedAt: Date.now(),
         activeModel: model,
@@ -345,16 +364,46 @@ export function createMessagingActions(
         requestedModel: model,
         activeEffort: effort,
         activeProvider: provider,
-        // 电脑操控 is per-send opt-in (never sticky: a later ordinary
-        // message must not silently regain machine control). The record only
-        // feeds resendLastUser, which repeats this very message.
+        // Only the current local launch owns the stop shortcut.
         activeComputerUse: options?.computerUse === true,
+        computerUseRunId: options?.computerUse ? hookRunId : undefined,
         // The tail indicator counts this reply, not the one before it.
         turnUsage: null,
         // The check belongs to this run: the launch event reopens it.
         responseCheck: null,
       },
     );
+    const optimisticRow = get().bySession[key]?.messages.at(-1);
+    if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
+    // Only the original row belongs to this request. An automatic reply or a
+    // newly drained queue item may already follow it when the rejection lands.
+    function withdrawUnsent(target: string) {
+      if (pendingSend.cancelled || !optimisticRow) return;
+      const state = get();
+      const session = state.bySession[target];
+      if (!session?.messages.includes(optimisticRow)) return;
+      patchSession(set, target, {
+        messages: session.messages.filter(row => row !== optimisticRow),
+        ...(session.messages.findLast(row => row.role === "user") === optimisticRow && {
+          activeComputerUse: false, computerUseRunId: undefined,
+        }),
+      });
+      if (options?.onStarted) return; // Host prompts never belong to the composer.
+      state.setDraft(target, [composerText, state.drafts[target]].filter(Boolean).join("\n"));
+      if (images.length) {
+        state.setComposerAttachments(target, mergeAttachments(
+          { ...EMPTY_ATTACHMENTS, images }, state.composerAttachments[target] ?? EMPTY_ATTACHMENTS,
+        ));
+      }
+    }
+
+    function abandonedDuringPreparation() {
+      if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
+      releaseUnacked();
+      withdrawUnsent(key);
+      if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
+      return true;
+    }
     // A pending switch prepares its handoff in beforeSwitch, which must run
     // before the turn's contributions are collected so the first target turn
     // carries the handoff (and not the second one).
@@ -375,7 +424,7 @@ export function createMessagingActions(
         occurredAt: new Date().toISOString(),
       };
       await runBeforeSwitch(switchEvent);
-      if (pendingSend.cancelled) return;
+      if (abandonedDuringPreparation()) return;
     }
     const scope = sessionContributionScope(engine, tab.sessionId, tab.workspacePath);
     const beforeTurn = await collectBeforeTurnContributions({
@@ -386,7 +435,7 @@ export function createMessagingActions(
       workspace,
       occurredAt: new Date().toISOString(),
     });
-    if (pendingSend.cancelled) return;
+    if (abandonedDuringPreparation()) return;
     // Retire old owners and withdraw their native-history instructions once.
     const prepared = prepareSessionContributions(
       get().sessionContributions,
@@ -399,13 +448,15 @@ export function createMessagingActions(
     // Register the run lifecycle BEFORE the send: a fast engine's
     // session/delta/done events may outrun the send result, and unregistered
     // events would lose their runtime and afterTurn delivery.
-    const settleLaunch = registerPendingRunLifecycle(hookRunId, {
+    const lifecycle = {
       turnId: hookRunId,
       engine,
       sessionId: tab.sessionId,
       workspace,
       captures: beforeTurn.internalMessageCaptures.filter(isInternalMessageCaptureActive),
-    });
+      priorTurnSettled: false,
+    };
+    const settleLaunch = registerPendingRunLifecycle(hookRunId, lifecycle);
     // Refresh independently: a slow history read must not delay sending or Stop.
     void get().refreshSessionUsage(key);
     // Stop and early events must address the same lifecycle registered above.
@@ -418,7 +469,7 @@ export function createMessagingActions(
       // Arm the global Esc-to-stop for this run: the escape hatch out of a
       // machine-driving turn. Disarmed when the turn settles (onDone / a
       // failed spawn), so the system-wide hotkey never outlives the run.
-      void ipc.computerUseSetActive?.(true)?.catch(() => {});
+      setComputerUseShortcut(true);
     }
     try {
       // Read-only launch observation, after the lifecycle registration so a
@@ -471,6 +522,10 @@ export function createMessagingActions(
       settleLaunch(result.sessionId ?? tab.sessionId);
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
+        const ownerKey = runRouting.get(requestedRunId);
+        if (ownerKey && get().bySession[ownerKey]?.computerUseRunId === requestedRunId) {
+          patchSession(set, ownerKey, { computerUseRunId: result.runId });
+        }
         runRouting.delete(requestedRunId);
         untrackRun(requestedRunId);
       }
@@ -645,14 +700,7 @@ export function createMessagingActions(
         // the id back would resurrect a dead pending key on the next event.
         void reapOrphanedRuns(set, routeRun(result.runId, key));
       }
-      replayBufferedEngineEvents(result.runId, {
-        set,
-        get,
-        drainQueue,
-        markUnseenIfBackground,
-        upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
-        refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
-      });
+      replayBufferedEngineEvents(result.runId, replayDeps);
       // Stop can precede native spawn while invoke is still in flight; retry
       // the interrupt now that the backend has registered the child.
       // Session adoption may have moved the state, so read the live key.
@@ -671,7 +719,8 @@ export function createMessagingActions(
         await ipc.interruptSession(result.runId).catch(() => false);
       }
     } catch (error) {
-      finishRunLifecycle(hookRunId, "failed", String(error));
+      if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
+      else finishRunLifecycle(hookRunId, "failed", String(error));
       if (pendingSends.get(key) === pendingSend) abandonPendingPromptSuggestion(key);
       settleLaunch();
       // An authoritative terminal event already completed this turn. Its
@@ -679,27 +728,38 @@ export function createMessagingActions(
       if (settledRuns.has(requestedRunId)) return;
       const failedKey = runRouting.get(requestedRunId) ?? key;
       runRouting.delete(requestedRunId);
+      const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
+      const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
+      const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
+        : conflict ? i18n.t("chat.followupChanged") : String(error);
+      const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
+      const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
+      if (!uncertain && (!ownsSend || conflict || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+        withdrawUnsent(failedKey);
+      }
       untrackRun(requestedRunId);
       dropRunUsage(requestedRunId);
-      if (options?.computerUse) {
-        void ipc.computerUseSetActive?.(false)?.catch(() => {});
+      if (ownsSend) {
+        if (options?.computerUse) releaseComputerUseIfIdle(get());
+        if (!resumed) {
+          set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false) }));
+          patchSession(set, failedKey, {
+            error: sendError, deliveryUncertain: uncertain, streaming: false, turnStartedAt: null,
+          });
+          // A failed launch has no terminal event to drain its queue.
+          void get().refreshSessionUsage(failedKey);
+          if (!uncertain && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
+            drainQueue(failedKey);
+          }
+        } else if (uncertain || !options?.onStarted) {
+          patchSession(set, failedKey, { error: sendError, deliveryUncertain: uncertain });
+        }
       }
-      set((s) => ({
-        streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false),
-      }));
-      patchSession(set, failedKey, {
-        error: String(error),
-        streaming: false,
-        turnStartedAt: null,
-      });
-      // The send never became a turn, so no engine event will report one:
-      // without this the rest of the queue waits for a settle that is not
-      // coming. Each drain consumes one item, so a run of failures empties
-      // the queue instead of looping.
-      void get().refreshSessionUsage(failedKey);
-      if (!get().bySession[failedKey]?.interrupted) drainQueue(failedKey);
+      if (options?.onStarted) throw error;
     } finally {
+      releaseUnacked();
       if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
+      replayUnclaimedEvents(replayDeps);
     }
   }
 
@@ -735,21 +795,6 @@ export function createMessagingActions(
     });
   }
 
-  function cancelPendingQuestions(messages: Message[], runId?: string): Message[] {
-    return messages.map((message) => {
-      const question = message.question;
-      if (question?.status !== "pending" || (runId && question.runId !== runId)) return message;
-      return {
-        ...message,
-        question: {
-          ...question,
-          status: "cancelled",
-          ...(question.permission ? { permission: { toolName: question.permission.toolName } } : {}),
-        },
-      };
-    });
-  }
-
   function settleInterruptedSession(key: string) {
     // Settle locally FIRST: the killed run's done event can arrive while
     // the kill IPCs below are still in flight, and onDone drains the queue
@@ -779,39 +824,54 @@ export function createMessagingActions(
 
   function settleInterruptedRun(key: string, runId: string) {
     finishRunLifecycle(runId, "cancelled");
-    patchSession(set, key, {
-      settledRunIds: rememberSettledRun(get().bySession[key], runId),
-    });
+    const session = get().bySession[key];
+    if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
     runRouting.delete(runId);
     untrackRun(runId);
     dropRunUsage(runId);
   }
 
   async function interruptOwnedRun(runId: string) {
-    if (!runRouting.has(runId)) return;
-    if (interruptingRunTerminals.has(runId)) throw new Error("run_stop_pending");
+    const originalKey = runRouting.get(runId);
+    if (!originalKey) return;
+    if (stoppingRuns.has(runId) || interruptingRunTerminals.has(runId)) throw new Error("run_stop_pending");
+    cancelRefreshCheck(originalKey);
     const terminals: ChatEngineEvent[] = [];
     interruptingRunTerminals.set(runId, terminals);
     try {
-      let stopped: boolean;
-      try {
-        stopped = await ipc.interruptSession(runId);
-      } catch (error) {
-        if (!terminals.length) throw error;
-        stopped = false;
+      // Esc can arrive before spawn, even after an early session adoption.
+      // Remember it by launch ID. sendPrompt retries with the acknowledged
+      // ID if this first interrupt reaches the host before registration.
+      const launching = ownsComputerUse(get().bySession[originalKey], runId)
+        ? [...pendingSends.values()].find(send => send.runId === runId)
+        : undefined;
+      if (launching) {
+        launching.cancelled = true;
+        void ipc.interruptSession(runId).catch(() => false);
+      } else {
+        let stopped: boolean;
+        try {
+          stopped = await ipc.interruptSession(runId);
+        } catch (error) {
+          if (!terminals.length) throw error;
+          stopped = false;
+        }
+        if (!stopped && !terminals.length) throw new Error("run_stop_failed");
       }
-      if (!stopped && !terminals.length) throw new Error("run_stop_failed");
       const key = runRouting.get(runId);
       if (!key) return;
       const pending = pendingSends.get(key);
+      const computerUse = ownsComputerUse(get().bySession[key], runId);
+      if (pending?.runId === runId) pending.cancelled = true;
       const shared = (pending && pending.runId !== runId)
         || [...runRouting].some(([other, route]) => other !== runId && route === key);
       if (!shared) settleInterruptedSession(key);
       else {
         const messages = get().bySession[key]?.messages;
-        if (messages) patchSession(set, key, { messages: cancelPendingQuestions(messages, runId) });
+        if (messages) patchSession(set, key, { messages: cancelPendingQuestions(messages, [runId]) });
       }
       settleInterruptedRun(key, runId);
+      if (computerUse) releaseComputerUseIfIdle(get());
       if (!shared) void get().refreshSessionUsage(key);
     } finally {
       interruptingRunTerminals.delete(runId);
@@ -831,6 +891,7 @@ export function createMessagingActions(
   /** 按会话 key 中断：公共 `interrupt(target)` 与队列「立即发送」共用。
    *  key 而不是会话对象，是因为后台会话的排队项只有 key。 */
   async function interruptByKey(key: string) {
+    cancelRefreshCheck(key);
     // An in-flight send is awaiting plugin beforeTurn hooks: mark it cancelled
     // so its late launch does not start a run the user already stopped.
     const pendingSend = pendingSends.get(key);
@@ -841,8 +902,11 @@ export function createMessagingActions(
     // 停止范围在等待 IPC 前固定，后发轮次不在这次请求内。
     const deadRunIds: string[] = [];
     for (const [runId, routed] of runRouting) {
-      if (routed === key) deadRunIds.push(runId);
+      if (routed !== key || stoppingRuns.has(runId)) continue;
+      deadRunIds.push(runId);
+      stoppingRuns.add(runId);
     }
+    const computerUse = deadRunIds.some(id => ownsComputerUse(get().bySession[key], id));
     settleInterruptedSession(key);
     // Registry is keyed by native session id once known; before that the
     // run id routes. Try both.
@@ -858,8 +922,10 @@ export function createMessagingActions(
     for (const runId of deadRunIds) {
       // Plugins observing this turn must receive its cancelled terminal state;
       // without it a registered lifecycle never settles.
+      stoppingRuns.delete(runId);
       settleInterruptedRun(key, runId);
     }
+    if (computerUse) releaseComputerUseIfIdle(get());
     // Refresh without holding Stop: the read can take three loads with
     // backoff, and Stop must complete immediately (every other caller
     // fires and forgets).
@@ -1019,7 +1085,7 @@ export function createMessagingActions(
         ) ?? s.active;
       if (tab)
         await sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
-          computerUse: s.bySession[key]?.activeComputerUse === true,
+          computerUse: computerUseRows.has(lastUser),
         });
     },
 

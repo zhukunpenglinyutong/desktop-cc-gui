@@ -4,7 +4,7 @@ import { deriveEditedFiles } from "./components/agent-task-steps";
 import { createEditLineStatsBuilder } from "./components/edit-line-stats";
 import { appendToolMessages, EMPTY_SESSION, type BySessionSlice, type ToolMessageInput } from "./store/stream";
 
-function replay(batches: ToolMessageInput[][]) {
+function replay(batches: ToolMessageInput[][], workspacePath = "/work") {
   let state: BySessionSlice = { bySession: { k: { ...EMPTY_SESSION, messages: [] } } };
   let seq = 0;
   const files: { path: string; preview?: string }[] = [];
@@ -15,7 +15,7 @@ function replay(batches: ToolMessageInput[][]) {
         runId: "run", sessionId: "s", engine: "omp", seq: ++seq,
         kind: "message", data: { role: "tool", ...tool },
       }, {
-        turnId: "t", workspaceId: "w", workspacePath: "/work", occurredAt: "2026-12-15T10:00:00Z",
+        turnId: "t", workspaceId: "w", workspacePath, occurredAt: "2026-12-15T10:00:00Z",
       });
       for (const event of Array.isArray(events) ? events : [events]) {
         if (event?.kind === "file-changed") files.push({ path: event.path, preview: event.preview });
@@ -23,7 +23,11 @@ function replay(batches: ToolMessageInput[][]) {
     }
   }
   const messages = state.bySession.k.messages;
-  return { files, messages, paths: deriveEditedFiles(messages), stats: createEditLineStatsBuilder()(messages) };
+  return {
+    files, messages,
+    paths: deriveEditedFiles(messages, workspacePath),
+    stats: createEditLineStatsBuilder(workspacePath)(messages),
+  };
 }
 
 const start = (id: string, path: string): ToolMessageInput =>
@@ -32,6 +36,86 @@ const finish = (id: string, result: unknown): ToolMessageInput =>
   ({ text: "edit", toolCallId: id, patch: true, result });
 
 describe("settled edits across the timeline, edited-file counts and plugin events", () => {
+  it.each(["S:/work/project", "s:\\work\\PROJECT\\", "//server/project"])(
+    "binds one Windows receipt to one file and its own diff under %s",
+    workspace => {
+      const root = workspace.startsWith("//") ? "//SERVER/project" : "S:/work/project";
+      const { files, messages, paths, stats } = replay([[
+        start("a", "src/a.ts"),
+        finish("a", { details: { perFileResults: [
+          { path: "src\\a.ts" },
+          { path: root + "/src/a.ts", diff: "+one" },
+          { path: root + "/./src/a.ts", diff: "+duplicate" },
+          { path: '".\\src\\a.ts"', diff: "+duplicate" },
+        ] } }),
+      ]], workspace);
+      expect(files).toEqual([{ path: "src/a.ts", preview: "+one" }]);
+      expect(paths).toEqual(["src/a.ts"]);
+      expect([...stats]).toEqual([["src/a.ts", { additions: 1, deletions: 0 }]]);
+      // Reusing a row while another workspace is selected must not leak cached projections.
+      expect(deriveEditedFiles(messages, "/other")).toContain(root + "/src/a.ts");
+      expect(deriveEditedFiles(messages, workspace)).toEqual(paths);
+    },
+  );
+
+  it("normalizes Windows separators outside the workspace without dropping the drive", () => {
+    const { paths, files } = replay([[
+      start("a", "src/a.ts"),
+      finish("a", { details: { perFileResults: [
+        { path: "D:\\other\\file.ts" }, { path: "D:/other/file.ts", diff: "+one" },
+        { path: "E:/other/file.ts", diff: "+two" },
+      ] } }),
+    ]], "C:/ws");
+    expect(paths).toEqual(["D:/other/file.ts", "E:/other/file.ts"]);
+    expect(files.map(file => file.path)).toEqual(paths);
+  });
+
+  it("counts a write and an edit of the same file once but adds both calls' line counts", () => {
+    const { files, paths, stats } = replay([[
+      { text: "write", toolCallId: "w", path: "a.ts", args: { path: "a.ts", content: "1\n2" } },
+      { text: "write", toolCallId: "w", patch: true, result: { details: { resolvedPath: "/work/a.ts" } } },
+      start("e", "a.ts"), finish("e", { details: { path: "a.ts" } }),
+    ]]);
+    expect(files.map(file => file.path)).toEqual(["a.ts", "a.ts"]);
+    expect(paths).toEqual(["a.ts"]);
+    expect([...stats]).toEqual([["a.ts", { additions: 3, deletions: 1 }]]);
+  });
+
+  it("keeps similarly named external files separate and excludes non-file URIs", () => {
+    const { files, paths, stats } = replay([[
+      start("a", "./a.ts"), finish("a", null),
+      start("b", "/work2/a.ts"), finish("b", null),
+      start("c", "/Work/a.ts"), finish("c", null),
+      start("d", "./proc://hidden"), finish("d", null),
+    ]]);
+    expect(paths).toEqual(["a.ts", "/work2/a.ts", "/Work/a.ts"]);
+    expect(files.map(file => file.path)).toEqual(paths);
+    expect([...stats.keys()]).toEqual(paths);
+  });
+
+  it("keeps a confirmed before/after pair when another alias has only a path", () => {
+    const { files, paths, stats } = replay([[
+      start("a", "src/a.ts"),
+      finish("a", { details: { perFileResults: [
+        { path: "./src/a.ts" },
+        { path: "/work/src/a.ts", oldText: "a", newText: "b\nc" },
+      ] } }),
+    ]]);
+    expect(files).toEqual([{ path: "src/a.ts" }]);
+    expect(paths).toEqual(["src/a.ts"]);
+    expect([...stats]).toEqual([["src/a.ts", { additions: 2, deletions: 1 }]]);
+  });
+
+  it("shares hashline target identities without counting the merged diff against each file", () => {
+    const { files, paths, stats } = replay([[
+      { text: "edit", toolCallId: "a", args: { input: "[a.ts#1234]\n+x\n[b.ts#5678]\n+y" } },
+      finish("a", { details: { path: "/work/a.ts", diff: "+x\n+y" } }),
+    ]]);
+    expect(files).toEqual([{ path: "a.ts" }, { path: "b.ts" }]);
+    expect(paths).toEqual(["a.ts", "b.ts"]);
+    expect(stats.size).toBe(0);
+  });
+
   it("isolates receipts even when two restored tool rows share a sequence number", () => {
     const messages = ["a", "b"].map(id => ({
       text: "edit", path: id, role: "tool" as const, ts: null, seq: 3, toolCallId: id,

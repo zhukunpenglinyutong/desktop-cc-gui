@@ -270,12 +270,12 @@ const sharedEditLineCache = new WeakMap<Message, EditLineStat | null>();
  * Repeated edits of one path accumulate — the session's total churn, not the
  * last call's.
  */
-export function createEditLineStatsBuilder() {
+export function createEditLineStatsBuilder(workspacePath = "") {
   const cache = sharedEditLineCache;
   let previous: readonly Message[] = [];
   let stats = new Map<string, EditLineStat>();
   return (messages: Message[]): Map<string, EditLineStat> => {
-    const edits = editToolRows(messages);
+    const edits = editToolRows(messages, workspacePath);
     if (edits.length === previous.length && edits.every((message, index) => message === previous[index])) return stats;
     const next = new Map<string, EditLineStat>();
     for (const message of edits) {
