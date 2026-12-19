@@ -21,7 +21,7 @@ let cachedItems: string[] | null = null;
 let cachedCounts: Record<string, number> | null = null;
 // Recovery payloads stay in memory only: prompt history must never persist the
 // potentially very large clipboard contents in localStorage.
-const PASTE_MENTION_RE = /@(?:"[^"\r\n]*[\/]pasted-texts[\/]paste-[^"\r\n]+\.txt"|[^\s"]*[\/]pasted-texts[\/]paste-[^\s"]+\.txt)/g;
+const PASTE_MENTION_RE = /@(?:"[^"\r\n]*[\\/]pasted-texts[\\/]paste-[^"\r\n]+\.txt"|[^\s"]*[\\/]pasted-texts[\\/]paste-[^\s"]+\.txt)/g;
 const pasteRecovery = new Map<string, PastedTextAttachments>();
 
 function validateItems(value: unknown): string[] | null {
@@ -95,10 +95,14 @@ export function recordPrompt(text: string, pastedTexts?: PastedTextAttachments):
   const existing = items.indexOf(entry);
   if (existing !== -1) items.splice(existing, 1);
   items.push(entry);
-  if (pastedTexts) {
-    const entryMentions = new Set(extractPasteMentions(entry));
-    for (const [mention, attachment] of Object.entries(pastedTexts)) {
-      if (!entryMentions.has(mention) || pasteRecovery.has(mention)) continue;
+  for (const mention of extractPasteMentions(entry)) {
+    const attachment =
+      pastedTexts && Object.prototype.hasOwnProperty.call(pastedTexts, mention)
+        ? pastedTexts[mention]
+        : undefined;
+    if (attachment === undefined) {
+      pasteRecovery.delete(mention);
+    } else if (!pasteRecovery.has(mention)) {
       pasteRecovery.set(mention, createPasteSnapshot(mention, attachment));
     }
   }
