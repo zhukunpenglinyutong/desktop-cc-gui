@@ -55,7 +55,7 @@ import {
   upsertSessionMetaInto,
 } from "./engine-events";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
-import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
+import { ownsComputerUse, releaseComputerUseIfIdle, setComputerUseShortcut } from "./computer-use";
 import { computerUseRefusalKey } from "../computer-use";
 import type { SendOptions } from "./types";
 import { movePendingPlanReviews, patchPlanReview, planReviewsIn, updatePendingPlanReviews } from "./plan-review";
@@ -64,6 +64,7 @@ import {
   buildBotBlock,
   frameLegacyAgentBlock,
   hasAgentBlock,
+  isFramedAgentBlock,
   stripAppendedAgentBlock,
 } from "../components/agent-block";
 import {
@@ -218,7 +219,9 @@ export function createMessagingActions(
     let hostAppendedBot = options?.hostAppendedBot === true;
     if (selectedBot && !prompt.startsWith("/") && !hasAgentBlock(prompt)) {
       if (selectedBot.block) {
-        prompt += frameLegacyAgentBlock(selectedBot.block);
+        prompt += isFramedAgentBlock(selectedBot.block)
+          ? selectedBot.block
+          : frameLegacyAgentBlock(selectedBot.block);
         hostAppendedBot = true;
       } else if (selectedBot.source === "builtIn") {
         // Built-in picks store no prompt: resolve the current catalog prompt
@@ -377,14 +380,6 @@ export function createMessagingActions(
     const optimisticRow = get().bySession[key]?.messages.at(-1);
     const userRow = optimisticRow;
     if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
-    for (const row of get().bySession[key].messages) pasteRecovery.delete(row);
-    if (userRow && options?.pastedTexts) {
-      const originals = Object.entries(options.pastedTexts).filter(([mention]) => prompt.includes(mention));
-      const bytes = new TextEncoder().encode(JSON.stringify(originals)).length;
-      if (bytes <= MAX_RETRY_PASTE_BYTES) {
-        pasteRecovery.set(userRow, structuredClone(Object.fromEntries(originals)));
-      }
-    }
     // Only the original row belongs to this request. An automatic reply or a
     // newly drained queue item may already follow it when the rejection lands.
     function withdrawUnsent(target: string) {
@@ -487,6 +482,14 @@ export function createMessagingActions(
       setComputerUseShortcut(true);
     }
     try {
+      for (const row of get().bySession[key].messages) pasteRecovery.delete(row);
+      if (userRow && options?.pastedTexts) {
+        const originals = Object.entries(options.pastedTexts).filter(([mention]) => prompt.includes(mention));
+        const bytes = new TextEncoder().encode(JSON.stringify(originals)).length;
+        if (bytes <= MAX_RETRY_PASTE_BYTES) {
+          pasteRecovery.set(userRow, structuredClone(Object.fromEntries(originals)));
+        }
+      }
       // Read-only launch observation, after the lifecycle registration so a
       // fast engine's events cannot precede it, and before the send so the
       // hook sees the turn start rather than its result. Same turnId as

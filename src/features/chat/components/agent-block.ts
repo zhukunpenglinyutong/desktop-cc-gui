@@ -32,6 +32,11 @@ function appendedFrame(text: string): { start: number; block: string } | null {
   return { start, block };
 }
 
+/** True when a stored block already is a complete, valid agent frame. */
+export function isFramedAgentBlock(block: string): boolean {
+  return appendedFrame(block) !== null;
+}
+
 export function stripAppendedAgentBlock(text: string): string {
   const frame = appendedFrame(text);
   return frame ? text.slice(0, frame.start) : text;
@@ -71,7 +76,8 @@ export function buildBotBlock(input: {
 /** Upgrade a persisted pre-frame block when it is attached to a new turn. */
 export function frameLegacyAgentBlock(block: string): string {
   const identity = crypto.randomUUID();
-  const frame = `\n\n<!-- ccgui:agent-start:${identity} -->\n${block.replace(/\r\n?/g, "\n")}`;
+  const legacy = block.replace(/\r\n?/g, "\n").replace(/^\n+/, "");
+  const frame = `\n\n<!-- ccgui:agent-start:${identity} -->\n${legacy}`;
   return `${frame}\n<!-- ccgui:agent-end:${identity}:${frame.length} -->`;
 }
 

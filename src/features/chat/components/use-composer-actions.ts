@@ -66,7 +66,12 @@ export function useComposerActions({
       // Capture before clearing the draft. A queued send may run after the
       // cached file expires, and still needs the original clipboard text.
       const pastedTexts = useChatStore.getState().composerAttachments[sessionKey]?.pastedTexts;
-      const recoveredPastes = pastedTexts ?? getPromptPasteRecovery(value);
+      const restoredPastes = getPromptPasteRecovery(value);
+      const recoveredPastes = pastedTexts
+        ? restoredPastes
+          ? { ...pastedTexts, ...restoredPastes }
+          : pastedTexts
+        : restoredPastes;
       const pasteMentions = value.match(/@(?:"[^"\r\n]*[\/]pasted-texts[\/]paste-[^"\r\n]+\.txt"|[^\s"]*[\/]pasted-texts[\/]paste-[^\s"]+\.txt)/g) ?? [];
       if (pasteMentions.some((mention) => !recoveredPastes?.[mention])) {
         setSessionError(sessionKey, t("chat.longPasteReattach"));
@@ -103,10 +108,10 @@ export function useComposerActions({
         // The task rides the queue with its flag, so a drained turn still
         // drives the machine instead of silently running text-only.
         if (streaming) {
-          queueMessage(appCommand.arg, images, { computerUse: true, pastedTexts }, active);
+          queueMessage(appCommand.arg, images, { computerUse: true, pastedTexts: recoveredPastes }, active);
           return;
         }
-        void send(appCommand.arg, images, { computerUse: true, pastedTexts }, active);
+        void send(appCommand.arg, images, { computerUse: true, pastedTexts: recoveredPastes }, active);
         return;
       }
       if (appCommand?.command === "new") {

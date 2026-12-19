@@ -21,6 +21,7 @@ let cachedItems: string[] | null = null;
 let cachedCounts: Record<string, number> | null = null;
 // Recovery payloads stay in memory only: prompt history must never persist the
 // potentially very large clipboard contents in localStorage.
+const PASTE_MENTION_RE = /@(?:"[^"\r\n]*[\/]pasted-texts[\/]paste-[^"\r\n]+\.txt"|[^\s"]*[\/]pasted-texts[\/]paste-[^\s"]+\.txt)/g;
 const pasteRecovery = new Map<string, PastedTextAttachments>();
 
 function validateItems(value: unknown): string[] | null {
@@ -32,6 +33,47 @@ function validateCounts(value: unknown): Record<string, number> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   if (!Object.values(value).every((v) => typeof v === "number")) return null;
   return value as Record<string, number>;
+}
+
+function extractPasteMentions(text: string): string[] {
+  PASTE_MENTION_RE.lastIndex = 0;
+  const mentions: string[] = [];
+  for (let match = PASTE_MENTION_RE.exec(text); match; match = PASTE_MENTION_RE.exec(text)) {
+    mentions.push(match[0]);
+  }
+  PASTE_MENTION_RE.lastIndex = 0;
+  return mentions;
+}
+
+function truncatePromptEntry(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_TEXT_LENGTH) return trimmed;
+  let limit = MAX_TEXT_LENGTH;
+  PASTE_MENTION_RE.lastIndex = 0;
+  for (let match = PASTE_MENTION_RE.exec(trimmed); match; match = PASTE_MENTION_RE.exec(trimmed)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (start < limit && end > limit) {
+      limit = start;
+      break;
+    }
+  }
+  PASTE_MENTION_RE.lastIndex = 0;
+  return trimmed.slice(0, limit).trimEnd();
+}
+
+function createPasteSnapshot(mention: string, attachment: unknown): PastedTextAttachments {
+  return Object.fromEntries([[mention, structuredClone(attachment)]]) as PastedTextAttachments;
+}
+
+function prunePasteRecovery(items: string[]): void {
+  const activeMentions = new Set<string>();
+  for (const item of items) {
+    for (const mention of extractPasteMentions(item)) activeMentions.add(mention);
+  }
+  for (const mention of pasteRecovery.keys()) {
+    if (!activeMentions.has(mention)) pasteRecovery.delete(mention);
+  }
 }
 
 /** All recorded prompts, oldest first (newest is the last element). */
@@ -47,24 +89,23 @@ export function getPromptCounts(): Record<string, number> {
 }
 
 export function recordPrompt(text: string, pastedTexts?: PastedTextAttachments): void {
-  const entry = text.trim().slice(0, MAX_TEXT_LENGTH);
+  const entry = truncatePromptEntry(text);
   if (!entry) return;
   const items = getPromptHistory();
   const existing = items.indexOf(entry);
   if (existing !== -1) items.splice(existing, 1);
   items.push(entry);
   if (pastedTexts) {
-    const retained = Object.fromEntries(Object.entries(pastedTexts).filter(([mention]) => entry.includes(mention)));
-    if (Object.keys(retained).length) pasteRecovery.set(entry, structuredClone(retained));
-    else pasteRecovery.delete(entry);
-  } else pasteRecovery.delete(entry);
+    const entryMentions = new Set(extractPasteMentions(entry));
+    for (const [mention, attachment] of Object.entries(pastedTexts)) {
+      if (!entryMentions.has(mention) || pasteRecovery.has(mention)) continue;
+      pasteRecovery.set(mention, createPasteSnapshot(mention, attachment));
+    }
+  }
   while (items.length > MAX_ITEMS) {
-    const evicted = items.shift();
-    if (evicted && !items.includes(evicted)) pasteRecovery.delete(evicted);
+    items.shift();
   }
-  for (const key of pasteRecovery.keys()) {
-    if (!items.includes(key)) pasteRecovery.delete(key);
-  }
+  prunePasteRecovery(items);
   const counts = getPromptCounts();
   counts[entry] = (counts[entry] ?? 0) + 1;
   writeStored(ITEMS_KEY, JSON.stringify(items));
@@ -74,7 +115,15 @@ export function recordPrompt(text: string, pastedTexts?: PastedTextAttachments):
 
 /** Runtime-only recovery for a recalled long-paste prompt. */
 export function getPromptPasteRecovery(text: string): PastedTextAttachments | undefined {
-  return pasteRecovery.get(text.trim().slice(0, MAX_TEXT_LENGTH));
+  const recovered = {} as PastedTextAttachments;
+  let hasRecovered = false;
+  for (const mention of new Set(extractPasteMentions(text))) {
+    const snapshot = pasteRecovery.get(mention);
+    if (!snapshot) continue;
+    Object.assign(recovered, structuredClone(snapshot));
+    hasRecovered = true;
+  }
+  return hasRecovered ? recovered : undefined;
 }
 /** Remove one entry (and its usage count). */
 export function deletePrompt(text: string): void {
@@ -82,7 +131,7 @@ export function deletePrompt(text: string): void {
   const index = items.indexOf(text);
   if (index === -1) return;
   items.splice(index, 1);
-  pasteRecovery.delete(text);
+  prunePasteRecovery(items);
   const counts = getPromptCounts();
   delete counts[text];
   writeStored(ITEMS_KEY, JSON.stringify(items));

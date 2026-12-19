@@ -111,7 +111,7 @@ function containFence(text: string): string {
   let indent = 0;
   let quote = "";
   let listIndent = 0;
-  for (const line of text.split("\n")) {
+  for (const line of text.split(/\r\n|[\r\n\u2028\u2029]/)) {
     if (fence) {
       // Fence contents are opaque. A greater-than after list indentation is
       // code text, not a newly opened blockquote container.
