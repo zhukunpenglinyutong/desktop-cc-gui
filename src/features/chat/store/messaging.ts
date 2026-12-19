@@ -271,6 +271,13 @@ export function createMessagingActions(
     // The session's own model, not the engine default: continuing a
     const state = get();
     const provider = sessionProvider(state, tab) ?? null;
+    const storedProviderBefore = tab.sessionId
+      ? state.sessions.find((session) =>
+          session.engine === engine &&
+          session.sessionId === tab.sessionId &&
+          session.workspacePath === tab.workspacePath,
+        )?.provider ?? undefined
+      : undefined;
     const model = sessionLaunchModel(state, tab) || null;
     // Remember what this session runs, spelled as the picker spells it: the
     // engine's own transcript keeps only the bare model name, so this record
@@ -503,9 +510,24 @@ export function createMessagingActions(
       // A channel switch can detach the pending turn while invoke is in flight.
       // Follow the run's route, never the reusable new-chat key.
       const launchKey = runRouting.get(requestedRunId) ?? pendingLaunchKey();
-      if (provider && tab.sessionId && sessionProvider(get(), tab) === provider) {
+      const storedProviderNow = tab.sessionId
+        ? get().sessions.find((session) =>
+            session.engine === engine &&
+            session.sessionId === tab.sessionId &&
+            session.workspacePath === tab.workspacePath,
+          )?.provider ?? undefined
+        : undefined;
+      const providerUnchanged = storedProviderNow === storedProviderBefore;
+      if (
+        provider &&
+        tab.sessionId &&
+        providerUnchanged &&
+        sessionProvider(get(), tab) === provider
+      ) {
         patchSession(set, key, { activeProvider: provider });
         void ipc.rememberSessionProvider?.(engine, tab.sessionId, provider)?.catch(() => {});
+      } else if (tab.sessionId && storedProviderNow && storedProviderNow !== provider) {
+        patchSession(set, key, { activeProvider: storedProviderNow });
       }
       confirmPromptContributions(promptContributions);
       if (switchEvent) {
@@ -735,7 +757,13 @@ export function createMessagingActions(
           : knownKey ?? launchKey);
       if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
         finishRunLifecycle(result.runId, "cancelled");
-        patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
+        const liveSession = get().bySession[liveKey];
+        patchSession(set, liveKey, {
+          settledRunIds: rememberSettledRun(liveSession, result.runId),
+          ...(liveSession && (liveSession.activeRunId === hookRunId || liveSession.activeRunId === result.runId)
+            ? { activeRunId: undefined }
+            : {}),
+        });
         runRouting.delete(result.runId);
         untrackRun(result.runId);
         dropRunUsage(result.runId);
@@ -752,7 +780,10 @@ export function createMessagingActions(
       if (settledRuns.has(requestedRunId)) return;
       const failedKey = runRouting.get(requestedRunId) ?? key;
       const failedSession = get().bySession[failedKey];
-      if (failedSession?.activeRunId && failedSession.activeRunId !== requestedRunId) return;
+      if (!failedSession || failedSession.activeRunId !== requestedRunId) {
+        if (options?.onStarted) throw error;
+        return;
+      }
       runRouting.delete(requestedRunId);
       const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
       const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
@@ -861,8 +892,10 @@ export function createMessagingActions(
   function settleInterruptedRun(key: string | undefined, runId: string) {
     finishRunLifecycle(runId, "cancelled");
     if (key && get().bySession[key]) {
+      const session = get().bySession[key];
       patchSession(set, key, {
-        settledRunIds: rememberSettledRun(get().bySession[key], runId),
+        settledRunIds: rememberSettledRun(session, runId),
+        ...(session.activeRunId === runId ? { activeRunId: undefined } : {}),
       });
     }
     runRouting.delete(runId);

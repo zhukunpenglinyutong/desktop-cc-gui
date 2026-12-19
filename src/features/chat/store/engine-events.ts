@@ -928,6 +928,9 @@ function onDelta(
   key: string,
   deps: EngineEventDeps,
 ) {
+  // A late chunk from a replaced or stopped run must never prepend itself to
+  // the reply of the run that now owns this session.
+  if (!activeRunOwnsEvent(deps.get().bySession[key], event.runId)) return;
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   // Before the frame filter: a delta that is nothing but an internal frame
   // still proves the retried request is streaming again.
@@ -950,6 +953,7 @@ function onThinking(
   key: string,
   deps: EngineEventDeps,
 ) {
+  if (!activeRunOwnsEvent(deps.get().bySession[key], event.runId)) return;
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
   const display = streamDisplayContext(event.runId, key, event.engine, deps);
@@ -968,6 +972,7 @@ function onMessage(
   key: string,
   deps: EngineEventDeps,
 ) {
+  if (!activeRunOwnsEvent(deps.get().bySession[key], event.runId)) return;
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
   const data = event.data as {
@@ -1475,6 +1480,9 @@ function onError(
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
+    const ownsActiveRun =
+      cur.activeRunId === event.runId ||
+      (cur.activeRunId !== undefined && runLifecycles.get(event.runId)?.turnId === cur.activeRunId);
     let messages = settleLiveRows(applyPendingStream(
       cur, pending, s.models[event.engine],
       pending && !pending.effort ? stampedEffort(deps, event.engine, key) : null,
@@ -1496,7 +1504,7 @@ function onError(
           streaming: continuing,
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           turnUsage: null,
-          activeRunId: cur.activeRunId === event.runId ? undefined : cur.activeRunId,
+          activeRunId: ownsActiveRun ? undefined : cur.activeRunId,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
@@ -2121,6 +2129,9 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
+    const ownsActiveRun =
+      cur.activeRunId === event.runId ||
+      (cur.activeRunId !== undefined && runLifecycles.get(event.runId)?.turnId === cur.activeRunId);
     const turnStart = cur.turnStartedAt ?? prev.turnStartedAt;
     const durationMs = turnStart ? Math.max(0, Date.now() - turnStart) : null;
     const model = stampedModel(deps, event.engine, key);
@@ -2150,7 +2161,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           usage: settledUsage,
           turnUsage: null,
-          activeRunId: cur.activeRunId === event.runId ? undefined : cur.activeRunId,
+          activeRunId: ownsActiveRun ? undefined : cur.activeRunId,
           interrupted: false,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
@@ -2257,6 +2268,9 @@ function adoptObservedRun(
       ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
       observedTurn: ++nextObservedTurn,
+      // The observed run now owns the session: a stopped local run left its
+      // old id here, which would otherwise reject this run's terminal event.
+      activeRunId: event.runId,
       responseCheck: null,
       turnUsage: null,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),
