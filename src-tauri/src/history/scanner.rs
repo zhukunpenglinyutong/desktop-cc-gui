@@ -214,12 +214,22 @@ pub(crate) fn index_discovered_session(
         }
     }
     let candidates = gather_candidates(&roots, db)?;
+    let mut pi_aliases = std::collections::BTreeMap::new();
+    if candidates.iter().any(|candidate| candidate.engine == "pi") {
+        pi_aliases = crate::workspace_extensions::pi_aliases(db)?;
+        pi_aliases.retain(|root, _| !roots.contains(root));
+    }
     let candidate = candidates.into_iter()
         .filter(|candidate| candidate.engine == engine)
         .find_map(|mut candidate| {
             let (id, cwd) = match (candidate.known_id.take(), candidate.known_workspace.take()) {
                 (Some(id), Some(cwd)) => (id, cwd),
                 _ => identify_head(engine, &candidate.path)?,
+            };
+            let cwd = if engine == "pi" {
+                pi_aliases.get(&cwd).cloned().unwrap_or(cwd)
+            } else {
+                cwd
             };
             if id != session_id || !roots.iter().any(|root| discovered_under(Path::new(&cwd), Path::new(root))) {
                 return None;
@@ -234,7 +244,7 @@ pub(crate) fn index_discovered_session(
     let (hashes, frame_signature) = db.accepted_internal_frames(engine, session_id)?;
     let frames = crate::db::AcceptedFrameSet { hashes, signature: frame_signature };
     let accepted = HashMap::from([(engine.to_string(), HashMap::from([(session_id.to_string(), frames)]))]);
-    let row = prepare_candidate(&candidate, signature, &HashMap::new(), &HashSet::new(), &roots, &accepted)?;
+    let row = prepare_candidate(&candidate, signature, &HashMap::new(), &HashSet::new(), &roots, &pi_aliases, &accepted)?;
     if let Some(row) = row {
         upsert_rows(db, &[row], &HashSet::new(), None, false, false)?;
         return Ok(Some(candidate.path));
