@@ -113,6 +113,13 @@ fn push_task_report(value: &Value, status: &str, backgrounded: Option<bool>, out
         return;
     };
     let mut details = serde_json::Map::new();
+    if let Some(event) = value.get("subtype").and_then(Value::as_str) {
+        if event == "task_started" {
+            details.insert("event".into(), Value::String("started".into()));
+        } else if event == "task_progress" {
+            details.insert("event".into(), Value::String("progress".into()));
+        }
+    }
     for key in ["description", "summary", "task_type", "last_tool_name", "tool_use_id", "run_id"] {
         if let Some(text) = value.get(key).and_then(Value::as_str) {
             details.insert(key.into(), Value::String(text.to_string()));
@@ -446,23 +453,51 @@ impl ClaudeEngine {
                         out.push(EngineEvent::McpServers { servers, tools });
                     }
                 } else if matches!(subtype, Some("task_started" | "task_progress")) {
+                    let started = subtype == Some("task_started");
                     let event_run_id = value.get("run_id").and_then(Value::as_str).map(str::to_string);
                     if let Some(task_id) = value.get("task_id").and_then(Value::as_str) {
+                        let key = (task_id.to_string(), event_run_id.clone());
+                        let known_status = self
+                            .task_statuses
+                            .lock()
+                            .ok()
+                            .and_then(|statuses| statuses.get(&key).cloned());
+                        let latest_run = self
+                            .latest_task_runs
+                            .lock()
+                            .ok()
+                            .and_then(|latest| latest.get(task_id).cloned());
+                        let superseded = latest_run.is_some()
+                            && latest_run != Some(event_run_id.clone());
+                        let terminal = known_status.as_deref().is_some_and(|status| status != "running");
+                        let late_progress = !started && (superseded || terminal);
+                        if late_progress {
+                            return;
+                        }
                         if let Ok(mut statuses) = self.task_statuses.lock() {
-                            statuses.insert((task_id.to_string(), event_run_id.clone()), "running".into());
+                            statuses.insert(key, "running".into());
                         }
                         if let Ok(mut latest) = self.latest_task_runs.lock() {
-                            latest.insert(task_id.to_string(), event_run_id.clone());
+                            if started || event_run_id.is_some() {
+                                latest.insert(task_id.to_string(), event_run_id.clone());
+                            }
                         }
-                    }
-                    if let (Some(task_id), Ok(mut running)) = (
-                        value.get("task_id").and_then(Value::as_str),
-                        self.running_background_tasks.lock(),
-                    ) {
-                        match task_backgrounded(&value) {
-                            Some(true) => { running.insert(task_id.to_string(), event_run_id); }
-                            Some(false) => { running.remove(task_id); }
-                            None => {}
+                        if let (Some(backgrounded), Ok(mut running)) = (
+                            task_backgrounded(&value),
+                            self.running_background_tasks.lock(),
+                        ) {
+                            let current = running.get(task_id).cloned();
+                            match backgrounded {
+                                Some(true) => {
+                                    if started || event_run_id.is_some() || current.is_none() {
+                                        running.insert(task_id.to_string(), event_run_id.clone());
+                                    }
+                                }
+                                Some(false) if started || current.as_ref() == Some(&event_run_id) => {
+                                    running.remove(task_id);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     push_task_report(&value, "running", None, out);
@@ -519,16 +554,25 @@ impl ClaudeEngine {
                                 statuses.insert((task_id.to_string(), event_run_id.clone()), status.to_string());
                             }
                         }
-                        if let (Some(task_id), Ok(mut running)) = (
+                        let arm_stopped_result = if let (Some(task_id), Ok(mut running)) = (
                             value.get("task_id").and_then(Value::as_str),
                             self.running_background_tasks.lock(),
                         ) {
-                            if running.get(task_id).is_some_and(|active| active == &event_run_id) {
+                            let owned = running
+                                .get(task_id)
+                                .is_some_and(|active| active == &event_run_id);
+                            let stale_resume_stop = !owned
+                                && !running.contains_key(task_id)
+                                && status == "stopped";
+                            if owned {
                                 running.remove(task_id);
-                                if status == "stopped" {
-                                    if let Ok(mut lock) = self.stopped_task_result_pending.lock() { *lock = true; }
-                                }
                             }
+                            owned || stale_resume_stop
+                        } else {
+                            false
+                        };
+                        if status == "stopped" && arm_stopped_result {
+                            if let Ok(mut lock) = self.stopped_task_result_pending.lock() { *lock = true; }
                         }
                         push_task_report(&value, status, None, out);
                     }

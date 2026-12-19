@@ -4085,8 +4085,11 @@ mod retry_lifecycle_tests {
         assert!(reply.try_recv().expect("stop request was acknowledged").is_ok());
         assert!(!activity::owns_claude_task(&core.run_id, "bg1", None));
         assert!(activity::owns_claude_task(&core.run_id, "bg2", None));
-        let idle = registry.take_awaiting_followup("claude-task-session").unwrap();
-        assert_eq!(idle.run_id, core.run_id);
+        let parked = registry
+            .awaiting_followup("claude-task-session")
+            .expect("stopped sibling keeps the parked process eligible for follow-up");
+        assert_eq!(parked.run_id, core.run_id);
+        assert!(registry.take_awaiting_followup(&parked).is_some());
 
         feed(serde_json::json!({"type":"system","subtype":"task_notification","task_id":"bg2","status":"completed"}));
         feed(claude_tasks_changed(&[]));

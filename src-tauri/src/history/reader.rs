@@ -589,18 +589,46 @@ type SubagentFold = Vec<(usize, Message)>;
 /// Turn boundaries remain so a reopened session never treats an old spawn as new.
 fn subagent_fold(messages: &[Message]) -> SubagentFold {
     let mut rows = SubagentFold::new();
-    let failed_tool_ids: std::collections::HashSet<&str> = messages
+    let mut task_calls: std::collections::HashMap<(Option<String>, Option<String>), String> =
+        std::collections::HashMap::new();
+    let mut task_calls_by_id: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for message in messages.iter().filter(|message| message.role == "__agent_status__") {
+        let Some(task) = message.result.as_ref().and_then(|result| result.get("claudeTask")) else {
+            continue;
+        };
+        let Some(tool_use_id) = task.get("tool_use_id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let task_id = task.get("id").and_then(serde_json::Value::as_str).map(str::to_string);
+        let run_id = task.get("run_id").and_then(serde_json::Value::as_str).map(str::to_string);
+        if let Some(task_id) = task_id {
+            task_calls.insert((Some(task_id.clone()), run_id), tool_use_id.to_string());
+            task_calls_by_id.entry(task_id).or_insert_with(|| tool_use_id.to_string());
+        }
+    }
+    let failed_tool_ids: std::collections::HashSet<String> = messages
         .iter()
         .filter(|message| message.role == "tool")
         .filter(|message| message.result.as_ref().is_some_and(|result| {
             ["isError", "is_error"].iter().any(|key| result.get(key).and_then(serde_json::Value::as_bool) == Some(true))
                 || result.get("status").and_then(serde_json::Value::as_str) == Some("failed")
         }))
-        .filter_map(|message| message.tool_call_id.as_deref())
+        .filter_map(|message| message.tool_call_id.clone())
         .chain(messages.iter().filter(|message| message.role == "__agent_status__").filter_map(|message| {
             let task = message.result.as_ref()?.get("claudeTask")?;
-            (task.get("status").and_then(serde_json::Value::as_str) == Some("failed"))
-                .then(|| task.get("tool_use_id").and_then(serde_json::Value::as_str)).flatten()
+            if task.get("status").and_then(serde_json::Value::as_str) != Some("failed") {
+                return None;
+            }
+            if let Some(tool_use_id) = task.get("tool_use_id").and_then(serde_json::Value::as_str) {
+                return Some(tool_use_id.to_string());
+            }
+            let task_id = task.get("id").and_then(serde_json::Value::as_str)?;
+            let run_id = task.get("run_id").and_then(serde_json::Value::as_str).map(str::to_string);
+            task_calls
+                .get(&(Some(task_id.to_string()), run_id))
+                .or_else(|| task_calls_by_id.get(task_id))
+                .cloned()
         }))
         .collect();
     let mut last_user = None;

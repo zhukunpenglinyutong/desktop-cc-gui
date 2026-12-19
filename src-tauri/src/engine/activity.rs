@@ -112,6 +112,8 @@ pub struct RunActivity {
     pending_tool_permissions: std::collections::HashSet<String>,
     #[serde(skip)]
     claude_tasks: HashMap<String, Option<String>>,
+    #[serde(skip)]
+    terminal_claude_tasks: std::collections::HashSet<(String, String)>,
 }
 
 impl RunActivity {
@@ -140,6 +142,7 @@ impl RunActivity {
             touched_ms: now,
             pending_tool_permissions: std::collections::HashSet::new(),
             claude_tasks: HashMap::new(),
+            terminal_claude_tasks: std::collections::HashSet::new(),
         }
     }
 
@@ -223,10 +226,43 @@ impl RunActivity {
             EngineEvent::ToolOutput { .. } => self.content("tool_output", now),
             EngineEvent::ClaudeTask { id, status, details } => {
                 let task_run_id = details.get("run_id").and_then(Value::as_str).map(str::to_string);
-                if status == "running" && self.claude_tasks.len() < 256 {
-                    self.claude_tasks.insert(id.clone(), task_run_id);
-                } else if status != "running" && self.claude_tasks.get(id).is_some_and(|active| active == &task_run_id) {
+                if status == "running" {
+                    let is_start = details.get("event").and_then(Value::as_str) == Some("started");
+                    let active = self.claude_tasks.get(id).cloned();
+                    let same_owner = active.as_ref() == Some(&task_run_id);
+                    let different_run = task_run_id.is_some()
+                        && active.as_ref().is_some_and(|current| current != &task_run_id);
+                    let terminal = task_run_id.as_ref().is_some_and(|run| {
+                        !same_owner && self.terminal_claude_tasks.contains(&(id.clone(), run.clone()))
+                    });
+                    if !terminal
+                        && !different_run
+                        && (is_start || !active.as_ref().is_some_and(Option::is_some))
+                        && (self.claude_tasks.len() < 256 || same_owner)
+                    {
+                        self.claude_tasks.insert(id.clone(), task_run_id);
+                    }
+                } else if self.claude_tasks.get(id).is_some_and(|active| active == &task_run_id) {
                     self.claude_tasks.remove(id);
+                    if let Some(run) = task_run_id {
+                        self.terminal_claude_tasks.insert((id.clone(), run));
+                        if self.terminal_claude_tasks.len() > 256 {
+                            if let Some(oldest) = self.terminal_claude_tasks.iter().next().cloned() {
+                                self.terminal_claude_tasks.remove(&oldest);
+                            }
+                        }
+                    }
+                } else if status != "running" {
+                    if let Some(run) = task_run_id {
+                        if !self.terminal_claude_tasks.contains(&(id.clone(), run.clone())) {
+                            self.terminal_claude_tasks.insert((id.clone(), run));
+                            if self.terminal_claude_tasks.len() > 256 {
+                                if let Some(oldest) = self.terminal_claude_tasks.iter().next().cloned() {
+                                    self.terminal_claude_tasks.remove(&oldest);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // A usage report ends the response, as it closes reader.rs's
