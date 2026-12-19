@@ -129,7 +129,7 @@ describe("LaunchScriptActions", () => {
     expect(mocks.terminalOpen).toHaveBeenCalledTimes(1);
     const openArgs = mocks.terminalOpen.mock.calls[0][0];
     expect(openArgs.cwd).toBe(WORKSPACE);
-    expect(mocks.terminalWrite).toHaveBeenCalledWith(openArgs.id, "npm run dev\n");
+    expect(mocks.terminalWrite).toHaveBeenCalledWith(openArgs.id, "npm run dev\r");
     // Dock opened with the launch tab active.
     const state = useTerminalStore.getState();
     expect(state.open).toBe(true);
@@ -143,6 +143,23 @@ describe("LaunchScriptActions", () => {
     expect(mocks.terminalOpen).toHaveBeenCalledTimes(2);
     expect(mocks.terminalOpen.mock.calls[1][0].id).toBe(openArgs.id);
     expect(useTerminalStore.getState().tabsByWorkspace[WORKSPACE]).toHaveLength(1);
+  });
+
+  it("submits every line of a multiline script to the terminal", async () => {
+    writeLaunchScripts(WORKSPACE, [
+      { id: "multi", label: "", script: "echo first\r\necho second\n" },
+    ]);
+    await render();
+
+    await act(async () => {
+      buttonByLabel("运行启动脚本")!.click();
+    });
+
+    const openArgs = mocks.terminalOpen.mock.calls[0][0];
+    expect(mocks.terminalWrite).toHaveBeenCalledWith(
+      openArgs.id,
+      "echo first\recho second\r",
+    );
   });
 
   it("persists the optional label when creating the first script", async () => {

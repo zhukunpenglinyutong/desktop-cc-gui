@@ -675,6 +675,11 @@ fn desktop_only_refusal(cmd: &str) -> Option<String> {
             | "relay_deploy_pack"
             | "relay_deploy"
             | "web_device_approve"
+            | "prepare_pi_workspace_trust"
+            | "get_pi_workspace_trust"
+            | "set_pi_workspace_trust"
+            | "get_omp_workspace_extensions"
+            | "set_omp_workspace_extensions"
     )
     .then(|| format!("{DESKTOP_ONLY_PREFIX}{cmd} is only available on the desktop"))
 }
@@ -702,6 +707,7 @@ fn keep_desktop_owned_settings(
     incoming.web_access_port = current.web_access_port;
     incoming.web_access_token = current.web_access_token.clone();
     incoming.analytics_enabled = current.analytics_enabled;
+    crate::settings::discard_legacy_extension_settings(&mut incoming);
     incoming
 }
 
@@ -1633,6 +1639,11 @@ mod tests {
             "relay_deploy_pack",
             "relay_deploy",
             "web_device_approve",
+            "prepare_pi_workspace_trust",
+            "get_pi_workspace_trust",
+            "set_pi_workspace_trust",
+            "get_omp_workspace_extensions",
+            "set_omp_workspace_extensions",
         ] {
             let error = desktop_only_refusal(cmd).unwrap_or_else(|| panic!("{cmd} must be refused"));
             assert!(error.starts_with(DESKTOP_ONLY_PREFIX), "{error}");
@@ -1679,6 +1690,33 @@ mod tests {
         assert_eq!(merged.web_access_port, Some(8765));
         assert_eq!(merged.web_access_token.as_deref(), Some("lan-token"));
         assert_eq!(merged.analytics_enabled, Some(false));
+    }
+
+    #[test]
+    fn workspace_extensions_remote_preferences_cannot_change_desktop_grants() {
+        use crate::workspace_extensions::{omp_enabled, save_omp, save_pi, trusted_pi_root};
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        let path = scratch.0.to_str().unwrap();
+        db.0.lock().execute("INSERT INTO workspaces(id,path,name) VALUES('w',?1,'w')", [path]).unwrap();
+        for enabled in [false, true] {
+            save_omp(&db, enabled).unwrap();
+            save_pi(&db, "w", path, enabled).unwrap();
+            for incoming in [
+                serde_json::json!({"language":"en"}),
+                serde_json::json!({"language":"en", "ompWorkspaceExtensions":!enabled,
+                    "piApprovedWorkspacePaths": if enabled { vec![] } else { vec![path] }}),
+            ] {
+                let merged = keep_desktop_owned_settings(
+                    serde_json::from_value(incoming).unwrap(), &crate::settings::AppSettings::default(),
+                );
+                assert_eq!(merged.language, "en");
+                assert!(!merged.bin_overrides.contains_key("ompWorkspaceExtensions"));
+                assert!(!merged.bin_overrides.contains_key("piApprovedWorkspacePaths"));
+                assert_eq!(omp_enabled(&db).unwrap(), enabled);
+                assert_eq!(trusted_pi_root(&db, path, None).unwrap().is_some(), enabled);
+            }
+        }
     }
 
     #[test]

@@ -72,7 +72,7 @@ describe("a CLI turn that follows a background task", () => {
     expect(assistantText).toContain("finished");
   });
 
-  it("reopens the same run again for a message sent while the task was running", () => {
+  it("accepts repeated automatic continuations on the same run", () => {
     handleEngineEvents([ev("delta", 1, "started"), ev("done", 2, { usage: null })], deps());
     handleEngineEvents(
       [ev("turn_resumed", 3, null), ev("delta", 4, "PONG2"), ev("done", 5, { usage: null })],
@@ -135,6 +135,27 @@ describe("a CLI turn that follows a background task", () => {
     ], deps());
     const assistant = useChatStore.getState().bySession[KEY].messages.filter((row) => row.role === "assistant");
     expect(assistant.map((row) => row.text)).toEqual(["**part two**"]);
+  });
+
+  it.each(["done", "error"] as const)("settles a new insertion on %s before any text", (kind) => {
+    handleEngineEvents([ev("done", 1, {})], deps());
+    runRouting.set("insert", KEY);
+    const session = useChatStore.getState().bySession[KEY];
+    useChatStore.setState({
+      bySession: { [KEY]: { ...session, streaming: true } },
+      streamingByKey: { [KEY]: true },
+    });
+    handleEngineEvents([ev("done", 2, {}), ev("delta", 3, "late")], deps());
+    expect(useChatStore.getState().bySession[KEY].streaming).toBe(true);
+    const terminal = { ...ev("done", 1, kind === "error" ? "failed" : {}), runId: "insert", kind };
+    const drainQueue = vi.fn();
+    handleEngineEvents([terminal, terminal], { ...deps(), drainQueue });
+    const state = useChatStore.getState();
+    expect(state.bySession[KEY].streaming).toBe(false);
+    expect(state.streamingByKey[KEY]).toBeFalsy();
+    expect(state.bySession[KEY].error).toBe(kind === "error" ? "failed" : null);
+    expect(runRouting.has("insert")).toBe(false);
+    expect(drainQueue).toHaveBeenCalledTimes(1);
   });
 
   it("drops a delta that arrives after done without a resume marker", () => {

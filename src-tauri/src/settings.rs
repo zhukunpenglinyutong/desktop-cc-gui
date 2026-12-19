@@ -588,6 +588,14 @@ pub(crate) fn apply_codex_home(settings: &AppSettings) {
     }
 }
 
+/// Older clients preserved arbitrary extra keys. None of these fields proves
+/// desktop consent, and forwarding them could re-enable them on downgrade.
+pub(crate) fn discard_legacy_extension_settings(settings: &mut AppSettings) {
+    for key in ["piWorkspaceExtensions", "piApprovedWorkspacePaths", "ompWorkspaceExtensions"] {
+        settings.bin_overrides.remove(key);
+    }
+}
+
 pub fn read_settings() -> Result<AppSettings, String> {
     let path = crate::paths::settings_path();
     if !path.exists() {
@@ -601,6 +609,7 @@ pub fn read_settings() -> Result<AppSettings, String> {
     let mut settings: AppSettings =
         serde_json::from_str(&content).map_err(|e| format!("parse {}: {e}", path.display()))?;
     normalize_pet_settings(&mut settings);
+    discard_legacy_extension_settings(&mut settings);
     Ok(settings)
 }
 
@@ -1023,6 +1032,7 @@ fn persist_settings_to(
     // relay's own address and key above stay — only the on/off position is
     // session state.
     settings.bin_overrides.remove("webRelayOn");
+    discard_legacy_extension_settings(settings);
     // Reject only the offending bin-override fields: the rest of the settings
     // still persist, and the warning names what was dropped.
     let mut rejected = Vec::new();
@@ -1195,6 +1205,47 @@ mod tests {
         let decoded: AppSettings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(decoded.workspace_default_engines, settings.workspace_default_engines);
+    }
+
+    #[test]
+    fn workspace_extensions_ignore_legacy_keys_and_late_full_settings_writes() {
+        use crate::workspace_extensions::{omp_enabled, save_omp, save_pi, trusted_pi_root};
+        let scratch = Scratch::new();
+        let root = scratch.path("registered");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.to_str().unwrap();
+        let db_path = scratch.path("app.db");
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        insert_workspace(&db, "w", path);
+        let settings_path = scratch.path("settings.json");
+        let old = serde_json::json!({
+            "piApprovedWorkspacePaths": [path], "piWorkspaceExtensions": true,
+            "ompWorkspaceExtensions": true, "claudeBin": scratch.path("missing-bin"),
+            "unrelatedExtra": true
+        });
+        std::fs::write(&settings_path, old.to_string()).unwrap();
+        let mut late: AppSettings = serde_json::from_value(old).unwrap();
+        assert!(!omp_enabled(&db).unwrap());
+        assert!(trusted_pi_root(&db, path, None).unwrap().is_none());
+        assert!(save_pi(&db, "w", path, true).unwrap());
+        assert!(save_omp(&db, true).unwrap());
+        assert!(trusted_pi_root(&db, path, None).unwrap().is_some());
+        assert!(omp_enabled(&db).unwrap());
+        assert!(!save_pi(&db, "w", path, false).unwrap());
+        assert!(!save_omp(&db, false).unwrap());
+        late.language = "en".into();
+        let warning = persist_settings_to(&mut late, &settings_path).unwrap().unwrap();
+        assert!(warning.contains("claudeBin"));
+        let disk: Value = serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
+        assert_eq!(disk["language"], "en");
+        assert_eq!(disk["unrelatedExtra"], true);
+        for key in ["piApprovedWorkspacePaths", "piWorkspaceExtensions", "ompWorkspaceExtensions"] {
+            assert!(disk.get(key).is_none());
+        }
+        drop(db);
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        assert!(!omp_enabled(&db).unwrap());
+        assert!(trusted_pi_root(&db, path, None).unwrap().is_none());
     }
 
     /// Rewriting another CLI's credential file (auth.json, ~/.claude.json)

@@ -1998,7 +1998,7 @@ fn remove_workspace_blocking(db: &crate::db::Db, id: &str) -> Result<(), String>
             |r| r.get(0),
         )
         .ok();
-    tx.execute("DELETE FROM workspaces WHERE id=?1", rusqlite::params![id])
+    let deleted = tx.execute("DELETE FROM workspaces WHERE id=?1", rusqlite::params![id])
         .map_err(|e| e.to_string())?;
     if let Some(path) = path {
         // Same cleanup as delete_session: these identities are scoped to
@@ -2030,7 +2030,13 @@ fn remove_workspace_blocking(db: &crate::db::Db, id: &str) -> Result<(), String>
         // 审批记录不声明 FK(sessions 行可能晚于计划到达),由清理路径级联。
         crate::engine::plan_review::delete_reviews_for_workspace(&tx, &path)?;
     }
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    drop(conn);
+    // A rolled-back removal must leave both memory and disk intact.
+    if deleted > 0 {
+        crate::slash_commands::snapshot::forget(db, id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3302,6 +3308,44 @@ mod tests {
 
         drop(db);
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn workspace_removal_retires_slash_commands_only_after_commit() {
+        let home = scratch_dir("slash-removal");
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        let path = home.to_str().unwrap();
+        db.0.lock()
+            .execute("INSERT INTO workspaces(id,path,name) VALUES('w',?1,'test')", [path])
+            .unwrap();
+        let catalog = crate::slash_commands::snapshot::open(&db, path, &home).unwrap();
+        catalog.record(vec!["loop".into()]);
+        catalog.persist();
+        let files = || std::fs::read_dir(home.join("slash-commands")).unwrap().count();
+        assert_eq!(files(), 1);
+        db.0.lock().execute_batch(
+            "CREATE TEMP TRIGGER reject_removal BEFORE DELETE ON workspaces
+             BEGIN SELECT RAISE(ABORT, 'rollback'); END;",
+        ).unwrap();
+        assert!(remove_workspace_blocking(&db, "w").is_err());
+        assert_eq!(catalog.names(), ["loop"]);
+        assert_eq!(files(), 1);
+
+        db.0.lock().execute_batch("DROP TRIGGER reject_removal").unwrap();
+        remove_workspace_blocking(&db, "w").unwrap();
+        assert!(catalog.names().is_empty());
+        assert_eq!(files(), 0);
+        db.0.lock()
+            .execute("INSERT INTO workspaces(id,path,name) VALUES('new',?1,'test')", [path])
+            .unwrap();
+        catalog.record(vec!["late".into()]);
+        catalog.persist();
+        assert_eq!(files(), 0);
+        let new = crate::slash_commands::snapshot::open(&db, path, &home).unwrap();
+        assert!(new.names().is_empty());
+        crate::slash_commands::snapshot::forget(&db, "new");
+        drop(db);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

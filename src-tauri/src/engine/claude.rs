@@ -303,9 +303,7 @@ impl Engine for ClaudeEngine {
                 _ => {}
             }
         }
-        // Granted directories ride every launch: the CLI cannot expand its
-        // allowed-dirs mid-process, and each send is a fresh process anyway,
-        // so a grant approved mid-conversation takes effect on the next send.
+        // CLI 只能在启动时设置授权目录，目录变更后下一次发送会重新启动。
         let mut seen_dirs = std::collections::HashSet::new();
         for dir in &req.additional_dirs {
             let dir = dir.trim();
@@ -357,7 +355,9 @@ impl ClaudeEngine {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
         if drop_subagent_lines
+            && matches!(event_type, "assistant" | "user" | "stream_event")
             && value
                 .get("parent_tool_use_id")
                 .and_then(Value::as_str)
@@ -365,7 +365,6 @@ impl ClaudeEngine {
         {
             return;
         }
-        let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
         match event_type {
             "system" => {
                 push_session_id(&value, "session_id", out);
@@ -389,21 +388,19 @@ impl ClaudeEngine {
                     // under `commands/` or `skills/`, so the `/` picker would
                     // never discover them on its own. Capture the advertised
                     // names here and let the catalog merge them.
-                    let commands = value
-                        .get("slash_commands")
-                        .and_then(Value::as_array)
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::trim)
-                                .filter(|name| !name.is_empty())
-                                .map(str::to_string)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    if !commands.is_empty() {
-                        out.push(EngineEvent::SlashCommands(commands));
+                    if let Some(items) = value.get("slash_commands").and_then(Value::as_array) {
+                        let commands: Vec<_> = items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        // [] explicitly disables commands. Missing or malformed
+                        // data is not an authoritative update to the catalog.
+                        if items.is_empty() || !commands.is_empty() {
+                            out.push(EngineEvent::SlashCommands(commands));
+                        }
                     }
                     // `system/init` is the only place the CLI reports which MCP
                     // servers it actually loaded. Capture it as an engine event
@@ -1346,6 +1343,87 @@ mod tests {
         assert!(!out
             .iter()
             .any(|event| matches!(event, EngineEvent::SlashCommands(_))));
+    }
+
+    #[test]
+    fn subagent_stream_does_not_change_parent_tool_state() {
+        use serde_json::json;
+        let engine = ClaudeEngine::new();
+        let mut out = Vec::new();
+        // 主、子代理共用块序号 0。子代理的增量和 stop 都不能改写主工具。
+        let stream = |parent: Value, event: Value| {
+            json!({"type":"stream_event","parent_tool_use_id":parent,"event":event}).to_string()
+        };
+        let start = |id: &str| {
+            json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"tool_use","id":id,"name":"Read","input":{}}})
+        };
+        let input = |path: &str| {
+            json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"input_json_delta","partial_json":json!({"file_path":path}).to_string()}})
+        };
+        let stop = json!({"type":"content_block_stop","index":0});
+        engine.parse_line(&stream(Value::Null, start("parent")), &mut out);
+        engine.parse_line(&stream(Value::Null, input("/parent")), &mut out);
+        out.clear();
+        for event in [
+            json!({"type":"message_start","message":{"id":"sub"}}),
+            start("child"),
+            input("/child"),
+            stop.clone(),
+            json!({"type":"content_block_delta","index":1,
+                "delta":{"type":"thinking_delta","thinking":"child thought"}}),
+            json!({"type":"content_block_delta","index":2,
+                "delta":{"type":"text_delta","text":"child answer"}}),
+            json!({"type":"message_stop"}),
+        ] {
+            let line = stream(json!("agent1"), event);
+            engine.parse_line(&line, &mut out);
+            assert!(out.is_empty(), "{line}");
+        }
+        assert!(!engine.tool_names.lock().unwrap().contains_key("child"));
+        engine.parse_line(&stream(Value::Null, stop), &mut out);
+        assert_eq!(engine.tool_paths.lock().unwrap()["parent"], "/parent");
+        assert!(engine.pending_tool_json.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn subagent_content_filter_preserves_control_requests() {
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type":"control_request", "request_id":"bg", "parent_tool_use_id":"agent1",
+                "request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(
+            matches!(out.as_slice(), [EngineEvent::ControlPermission { request_id, .. }] if request_id == "bg")
+        );
+    }
+
+    #[test]
+    fn slash_commands_distinguish_disabled_from_malformed_reports() {
+        for (payload, disabled) in [
+            (serde_json::json!([]), true),
+            (serde_json::json!(null), false),
+            (serde_json::json!("invalid"), false),
+            (serde_json::json!([7, "  "]), false),
+        ] {
+            let mut events = Vec::new();
+            ClaudeEngine::new().parse_line(
+                &serde_json::json!({
+                    "type": "system", "subtype": "init", "slash_commands": payload
+                }).to_string(),
+                &mut events,
+            );
+            let report = events.iter().find_map(|event| match event {
+                EngineEvent::SlashCommands(names) => Some(names.as_slice()),
+                _ => None,
+            });
+            assert_eq!(report, disabled.then_some(&[][..]), "{payload}");
+        }
     }
 
     #[test]
@@ -2789,6 +2867,7 @@ mod tests {
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         };
         let built = engine.build_command(&request, "claude").unwrap();
         let args: Vec<String> = built
@@ -2842,6 +2921,7 @@ mod tests {
             memory_bot: None,
             allowed_tools: Some(vec!["Read".into(), "Grep".into()]),
             no_tools: false,
+            workspace_extensions: false,
         };
         let built = engine.build_command(&request, "claude").unwrap();
         let args: Vec<String> = built
