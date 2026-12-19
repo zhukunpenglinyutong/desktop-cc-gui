@@ -235,6 +235,21 @@ async function renderedAnchors(spec: PageSpec): Promise<string[]> {
 }
 
 describe("builtinSearchEntries", () => {
+  it("only indexes the OMP workspace extensions switch on desktop", async () => {
+    expect(builtinSearchEntries.filter((row) => row.anchor === "cliWorkspaceExtensions").map((row) => row.page)).toEqual(["cli:omp"]);
+    vi.resetModules();
+    vi.doMock("@/lib/platform", () => ({ isWeb: true, IS_WINDOWS: false }));
+    try {
+      // The index is built at module load, so import it again in Web mode.
+      const web = await import("./builtin-search");
+      expect(web.builtinSearchEntries.some((row) => row.anchor === "cliWorkspaceExtensions")).toBe(false);
+      expect(web.builtinSearchEntries.some((row) => row.page === "cli:omp")).toBe(true);
+    } finally {
+      vi.doUnmock("@/lib/platform");
+      vi.resetModules();
+    }
+  });
+
   it("covers every page this test knows how to render (and nothing else)", () => {
     const known = new Set(PAGES.map((page) => page.page));
     for (const entry of builtinSearchEntries) {

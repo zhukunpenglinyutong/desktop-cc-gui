@@ -961,6 +961,12 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             name TEXT NOT NULL,
             last_opened_at INTEGER
         );
+        CREATE TABLE IF NOT EXISTS pi_workspace_trust(
+            workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+            path TEXT NOT NULL,
+            root TEXT NOT NULL,
+            directory_id TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS sessions(
             engine TEXT NOT NULL,
             session_id TEXT NOT NULL,
