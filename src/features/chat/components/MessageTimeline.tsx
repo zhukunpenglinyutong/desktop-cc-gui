@@ -969,6 +969,7 @@ export const MessageTimeline = memo(function MessageTimeline({
   onLoadEarlier,
   workspacePath,
   visible = true,
+  onRegisterResumeFollow,
 }: {
   session: SessionState;
   streaming: boolean;
@@ -976,6 +977,7 @@ export const MessageTimeline = memo(function MessageTimeline({
   workspacePath: string;
   /** Whether this timeline is the active visible tab inside a keep-alive stack. */
   visible?: boolean;
+  onRegisterResumeFollow?: (resumeFollow: (() => void) | null) => (() => void) | void;
 }) {
   const { t } = useTranslation();
   const thinkingAutoCollapse = useChatStore((s) => s.thinkingAutoCollapse);
@@ -1097,9 +1099,15 @@ export const MessageTimeline = memo(function MessageTimeline({
     userPausedRef,
     isFollowing,
     scrollToBottom,
+    resumeFollow,
     restoreScrollTop,
     scrollToEdge,
   } = useScrollFollow({ scrollRef });
+  useLayoutEffect(() => {
+    if (!visible || !onRegisterResumeFollow) return;
+    const unregister = onRegisterResumeFollow(resumeFollow);
+    return typeof unregister === "function" ? unregister : undefined;
+  }, [visible, onRegisterResumeFollow, resumeFollow]);
   const { activeAnchorId, handleScrollToAnchor, clearTurnSelection } = useAnchorRailScroll({
     scrollRef,
     anchors,
