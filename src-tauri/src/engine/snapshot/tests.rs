@@ -334,6 +334,37 @@ fn same_path_uses_canonical_unicode_equivalence_on_case_insensitive_platforms() 
     }
 }
 
+#[test]
+fn case_alias_writes_in_one_turn_coalesce_to_initial_before_image() {
+    let ws = Workspace::new();
+    let root = &ws.0;
+    fs::write(root.join("list.txt"), "initial\n").unwrap();
+    if !root.join("LIST.txt").exists() {
+        return;
+    }
+    let mut turn = ws.turn();
+    write(&mut turn, root, "list.txt", "middle\n");
+    write(&mut turn, root, "LIST.txt", "final\n");
+    ws.save(&mut turn, "session", FIRST);
+    let plan = preview(&turn.db, root, "claude", "session", root, &anchor(FIRST)).unwrap();
+    assert_eq!(plan.files, ["list.txt"]);
+    assert!(plan.conflicts.is_empty());
+    let report = restore(
+        &turn.db,
+        root,
+        "claude",
+        "session",
+        root,
+        &anchor(FIRST),
+        &plan.files,
+    )
+    .unwrap();
+    assert_eq!(report.reverted, ["list.txt"]);
+    assert!(report.conflicts.is_empty());
+    assert_eq!(fs::read(root.join("list.txt")).unwrap(), b"initial\n");
+    assert_eq!(fs::read(root.join("LIST.txt")).unwrap(), b"initial\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn permission_only_changes_conflict_in_preview_and_restore() {

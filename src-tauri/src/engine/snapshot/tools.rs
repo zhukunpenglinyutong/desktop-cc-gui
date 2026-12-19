@@ -215,6 +215,16 @@ pub(super) fn observe(turn: &mut Turn, event: &EngineEvent) {
     }
 }
 
+fn skip_raw_path(turn: &mut Turn, raw: &str) {
+    match turn
+        .root()
+        .and_then(|root| super::relative_path(&turn.workspace, root, raw))
+    {
+        Some(relative) => turn.skip(relative),
+        None => turn.incomplete = true,
+    }
+}
+
 pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
     let Some(id) = item["id"].as_str() else {
         return;
@@ -225,12 +235,26 @@ pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
             let kind = change["kind"]
                 .as_str()
                 .or_else(|| change["kind"]["type"].as_str());
+            if kind == Some("update") {
+                if let Some(move_path) = change["kind"]["movePath"]
+                    .as_str()
+                    .filter(|path| !path.trim().is_empty())
+                {
+                    // A rename cannot be reversed by a single-path snapshot.
+                    // Mark both ends so preview and earlier turns treat them
+                    // as conflicts.
+                    match change["path"].as_str() {
+                        Some(source) => skip_raw_path(turn, source),
+                        None => turn.incomplete = true,
+                    }
+                    skip_raw_path(turn, move_path);
+                    continue;
+                }
+            }
             let mutation = match (kind, change["diff"].as_str()) {
                 (Some("add"), Some(content)) => Some(Mutation::Create(content)),
                 (Some("delete"), Some(content)) => Some(Mutation::Delete(content)),
-                (Some("update"), Some(diff)) if change["kind"]["movePath"].is_null() => {
-                    Some(Mutation::Patch(diff))
-                }
+                (Some("update"), Some(diff)) => Some(Mutation::Patch(diff)),
                 _ => None,
             };
             if let (Some(path), Some(mutation)) = (change["path"].as_str(), mutation) {
@@ -242,6 +266,32 @@ pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
         turn.incomplete |= changes.len() > super::PATH_LIMIT;
     }
     if completed {
+        if let Some(changes) = item["changes"].as_array() {
+            let retained = changes
+                .iter()
+                .take(super::PATH_LIMIT)
+                .filter_map(|change| change["path"].as_str())
+                .filter_map(|path| {
+                    turn.root()
+                        .and_then(|root| super::relative_path(&turn.workspace, root, path))
+                })
+                .collect::<Vec<_>>();
+            let omitted = turn
+                .pending
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .filter(|candidate| {
+                    !retained
+                        .iter()
+                        .any(|path| super::same_path(path, &candidate.path))
+                })
+                .map(|candidate| candidate.path.clone())
+                .collect::<Vec<_>>();
+            for path in omitted {
+                turn.skip(path);
+            }
+        }
         turn.complete(&key, item["status"] == "completed");
     }
 }
@@ -330,4 +380,237 @@ fn apply_patch(input: &str, diff: &str, reverse: bool) -> Option<String> {
         result.push_str(text);
     }
     (had_hunk && result.len() <= FILE_LIMIT).then_some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        fs, persistence, preview, restore, text_sha256_hex, Db, SnapshotAnchor, Turn,
+    };
+    use super::codex_changes;
+    use serde_json::json;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    const PROMPT: &str = "继续";
+    const FIRST: &str = "2025-12-10T10:00:00Z";
+    const SECOND: &str = "2025-12-10T10:03:00Z";
+
+    struct Workspace(PathBuf);
+
+    impl Workspace {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("ccgui-codex-tools-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(dunce::canonicalize(path).unwrap())
+        }
+
+        fn turn(&self) -> Turn {
+            let db = Arc::new(Db::open_at(&self.0.join("undo.db")).unwrap());
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut turn = Turn::new(&db, "codex", &self.0, None, PROMPT, &id);
+            turn.codex_turn_id = Some(id);
+            turn
+        }
+
+        fn save(&self, turn: &mut Turn, session: &str, timestamp: &str) {
+            turn.started_at_ms = crate::history::parse_ts_ms_str(timestamp).unwrap();
+            let id = turn.codex_turn_id.clone().unwrap();
+            let path = self.0.join(format!("{session}.jsonl"));
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            for row in [
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}}),
+                json!({"type":"response_item","timestamp":timestamp,"payload":{
+                    "type":"message","role":"user","content":[{"type":"input_text","text":PROMPT}]
+                }}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id}}),
+            ] {
+                writeln!(file, "{row}").unwrap();
+            }
+            turn.db
+                .0
+                .lock()
+                .execute(
+                    "INSERT OR IGNORE INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
+                     VALUES (?1, ?2, ?3, ?4, 0, 0)",
+                    rusqlite::params![
+                        turn.engine.as_str(),
+                        session,
+                        self.0.to_str().unwrap(),
+                        path.to_str().unwrap()
+                    ],
+                )
+                .unwrap();
+            persistence::save(turn, session, &self.0).unwrap();
+        }
+    }
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn anchor(timestamp: &str) -> SnapshotAnchor {
+        SnapshotAnchor {
+            user_text_sha256: text_sha256_hex(PROMPT),
+            transcript_timestamp: Some(timestamp.into()),
+            live_turn_id: None,
+        }
+    }
+
+    #[test]
+    fn completed_file_change_skips_paths_omitted_from_final_changes() {
+        let ws = Workspace::new();
+        let root = &ws.0;
+        let mut turn = ws.turn();
+        let start = json!({
+            "id": "batch-1",
+            "status": "inProgress",
+            "changes": [
+                {"path": "me.txt", "kind": {"type": "add"}, "diff": "me"},
+                {"path": "other.txt", "kind": {"type": "add"}, "diff": "other"},
+            ],
+        });
+        codex_changes(&mut turn, &start, false);
+        fs::write(root.join("me.txt"), "me").unwrap();
+        fs::write(root.join("other.txt"), "other").unwrap();
+        let done = json!({
+            "id": "batch-1",
+            "status": "completed",
+            "changes": [
+                {"path": "me.txt", "kind": {"type": "add"}, "diff": "me"},
+            ],
+        });
+        codex_changes(&mut turn, &done, true);
+        ws.save(&mut turn, "session", FIRST);
+
+        let plan = preview(&turn.db, root, "codex", "session", root, &anchor(FIRST)).unwrap();
+        assert_eq!(plan.files, ["me.txt"]);
+        assert_eq!(plan.conflicts, ["other.txt"]);
+        assert!(plan.incomplete);
+        let report = restore(
+            &turn.db,
+            root,
+            "codex",
+            "session",
+            root,
+            &anchor(FIRST),
+            &plan.files,
+        )
+        .unwrap();
+        assert_eq!(report.reverted, ["me.txt"]);
+        assert!(!root.join("me.txt").exists());
+        assert_eq!(fs::read(root.join("other.txt")).unwrap(), b"other");
+    }
+
+    #[test]
+    fn status_only_completed_file_change_preserves_planned_paths() {
+        let ws = Workspace::new();
+        let root = &ws.0;
+        let mut turn = ws.turn();
+        let start = json!({
+            "id": "batch-legacy",
+            "status": "inProgress",
+            "changes": [
+                {"path": "me.txt", "kind": {"type": "add"}, "diff": "me"},
+                {"path": "other.txt", "kind": {"type": "add"}, "diff": "other"},
+            ],
+        });
+        codex_changes(&mut turn, &start, false);
+        fs::write(root.join("me.txt"), "me").unwrap();
+        fs::write(root.join("other.txt"), "other").unwrap();
+        let done = json!({"id": "batch-legacy", "status": "completed"});
+        codex_changes(&mut turn, &done, true);
+        ws.save(&mut turn, "session", FIRST);
+
+        let plan = preview(&turn.db, root, "codex", "session", root, &anchor(FIRST)).unwrap();
+        assert_eq!(plan.files, ["me.txt", "other.txt"]);
+        assert!(plan.conflicts.is_empty());
+        assert!(!plan.incomplete);
+        let report = restore(
+            &turn.db,
+            root,
+            "codex",
+            "session",
+            root,
+            &anchor(FIRST),
+            &plan.files,
+        )
+        .unwrap();
+        assert_eq!(report.reverted, ["me.txt", "other.txt"]);
+        assert!(!root.join("me.txt").exists());
+        assert!(!root.join("other.txt").exists());
+    }
+
+    #[test]
+    fn codex_rename_conflicts_with_both_paths_and_blocks_earlier_delete_restore() {
+        let ws = Workspace::new();
+        let root = &ws.0;
+        let mut first = ws.turn();
+        fs::write(root.join("list.txt"), "v1\n").unwrap();
+        let delete = json!({
+            "id": "delete-1",
+            "status": "inProgress",
+            "changes": [{"path": "list.txt", "kind": {"type": "delete"}, "diff": "v1\n"}],
+        });
+        codex_changes(&mut first, &delete, false);
+        fs::remove_file(root.join("list.txt")).unwrap();
+        let deleted = json!({
+            "id": "delete-1",
+            "status": "completed",
+            "changes": [{"path": "list.txt", "kind": {"type": "delete"}, "diff": "v1\n"}],
+        });
+        codex_changes(&mut first, &deleted, true);
+        ws.save(&mut first, "first-session", FIRST);
+        let approved =
+            preview(&first.db, root, "codex", "first-session", root, &anchor(FIRST)).unwrap();
+        assert_eq!(approved.files, ["list.txt"]);
+
+        let mut second = ws.turn();
+        fs::write(root.join("renamed.txt"), "v1\n").unwrap();
+        let rename = json!({
+            "id": "rename-1",
+            "status": "completed",
+            "changes": [{
+                "path": "list.txt",
+                "kind": {"type": "update", "movePath": "renamed.txt"},
+                "diff": "",
+            }],
+        });
+        codex_changes(&mut second, &rename, true);
+        ws.save(&mut second, "second-session", SECOND);
+
+        let second_plan =
+            preview(&second.db, root, "codex", "second-session", root, &anchor(SECOND)).unwrap();
+        assert!(second_plan.files.is_empty());
+        assert_eq!(second_plan.conflicts, ["list.txt", "renamed.txt"]);
+        assert!(second_plan.incomplete);
+
+        let stale =
+            preview(&first.db, root, "codex", "first-session", root, &anchor(FIRST)).unwrap();
+        assert!(stale.files.is_empty());
+        assert_eq!(stale.conflicts, ["list.txt"]);
+        let report = restore(
+            &first.db,
+            root,
+            "codex",
+            "first-session",
+            root,
+            &anchor(FIRST),
+            &approved.files,
+        )
+        .unwrap();
+        assert!(report.reverted.is_empty());
+        assert_eq!(report.conflicts, ["list.txt"]);
+        assert!(!root.join("list.txt").exists());
+        assert_eq!(fs::read(root.join("renamed.txt")).unwrap(), b"v1\n");
+    }
 }
