@@ -25,6 +25,7 @@ export function useComposerActions({
   importImageFiles,
   supportsImages,
   composerInputRef,
+  onBeforeSend,
 }: {  active: ActiveSession | null;
   sessionKey: string;
   streaming: boolean;
@@ -33,6 +34,7 @@ export function useComposerActions({
   importImageFiles: (paths: string[], supported: boolean) => void;
   supportsImages: boolean;
   composerInputRef: React.RefObject<ComposerInputHandle | null>;
+  onBeforeSend?: () => void;
 }) {
   const { t } = useTranslation();
   const pendingMention = useChatStore((s) => s.pendingMention);
@@ -90,6 +92,7 @@ export function useComposerActions({
         recordPrompt(value);
         setDraft(sessionKey, "");
         clearImages();
+        onBeforeSend?.();
         // The task rides the queue with its flag, so a drained turn still
         // drives the machine instead of silently running text-only.
         if (streaming) {
@@ -119,6 +122,7 @@ export function useComposerActions({
         useMcpPanel.getState().openPanel();
         return;
       }
+      onBeforeSend?.();
       // A turn is in flight: park the message in the session's queue; the
       // store drains it FIFO when the turn ends.
       if (streaming) {
@@ -127,7 +131,7 @@ export function useComposerActions({
       }
       void send(value, images, undefined, active);
     },
-    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
+    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t, onBeforeSend],
   );
 
   // 文件树「+」的 pendingMention 是全局信号：分屏时只有当前聚焦那一栏（就是

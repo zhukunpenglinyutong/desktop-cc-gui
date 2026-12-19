@@ -58,6 +58,7 @@ const FILE = "/repo/源 文件.md";
 const HEADER = "./源 文件.md#L2-L3";
 const QUOTE = `${HEADER}\n>   中文🙂\n>     unsaved\n> `;
 const noop = () => {};
+const onBeforeSend = vi.fn();
 const file = (text: string): FileContent => ({ kind: "text", text, dataUrl: null, truncated: false });
 
 function Fixture() {
@@ -72,6 +73,7 @@ function Fixture() {
   const actions = useComposerActions({
     active, sessionKey: key, streaming, images: [], clearImages: noop,
     importImageFiles: noop, supportsImages: false, composerInputRef: inputRef,
+    onBeforeSend,
   });
   return <>
     {openFiles.map((path) => <EditorPane key={path} path={path} />)}
@@ -106,6 +108,7 @@ describe("#1521 text reference acceptance", () => {
       bySession: { [KEY_A]: { ...EMPTY_SESSION }, [KEY_B]: { ...EMPTY_SESSION } },
       streamingByKey: {}, models: { claude: "claude-sonnet-4" },
     });
+    onBeforeSend.mockClear();
     useFilesStore.setState({ openFiles: [], fileStates: {}, activeFilePath: null, lineLocation: null, dirtyPaths: {} });
     container = document.createElement("div");
     document.body.append(container);
@@ -186,6 +189,14 @@ describe("#1521 text reference acceptance", () => {
     expect(transport.sendMessage).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ sessionId: A.sessionId, workspacePath: A.workspacePath, prompt: visible }),
     );
+    expect(onBeforeSend).toHaveBeenCalledOnce();
+  });
+
+  it("does not resume tail following for an empty submission", async () => {
+    await act(async () => useChatStore.getState().setDraft(KEY_A, ""));
+    await send();
+    expect(onBeforeSend).not.toHaveBeenCalled();
+    expect(transport.sendMessage).not.toHaveBeenCalled();
   });
 
   it("drains the queued quote once to its original session after editing and switching away", async () => {
@@ -196,6 +207,7 @@ describe("#1521 text reference acceptance", () => {
     })));
     await send();
     expect(transport.sendMessage).not.toHaveBeenCalled();
+    expect(onBeforeSend).toHaveBeenCalledOnce();
     expect(useChatStore.getState().bySession[KEY_A].queue.map(({ text }) => text)).toEqual([visible]);
     await act(async () => {
       const view = editor();
