@@ -81,16 +81,17 @@ function ensureRunBridge(): void {
         });
       }
       if (event.kind !== "done" && event.kind !== "error") continue;
-      runs.delete(event.runId);
-      pluginBus.emit(`plugin-run://${record.pluginId}`, {
-        runId: event.runId,
-        sessionId: event.sessionId ?? record.sessionId,
-        engine: record.engine,
-        workspacePath: record.workspacePath,
-        kind: event.kind,
-        error: event.kind === "error" ? errorTextOf(event) : null,
-      });
+      finishPluginRun(event.runId, event.kind, event.sessionId, event.kind === "error" ? errorTextOf(event) : null);
     }
+  });
+}
+
+function finishPluginRun(runId: string, kind: "done" | "error", sessionId: string | null, error: string | null) {
+  const record = runs.get(runId);
+  if (!record) return;
+  runs.delete(runId);
+  pluginBus.emit(`plugin-run://${record.pluginId}`, {
+    engine: record.engine, workspacePath: record.workspacePath, runId, sessionId: sessionId ?? record.sessionId, kind, error,
   });
 }
 
@@ -117,6 +118,7 @@ export async function startPluginChatRun(
 
   // 动态引入：chat store 依赖链重，且本模块被 context.ts 静态引用。
   const chat = await import("@/features/chat/store");
+  const { settledRuns } = await import("@/features/chat/store/stream");
   const store = chat.useChatStore.getState();
   const resumeKey = sessionId ? `${engine}/${sessionId}` : null;
   if (sessionId) {
@@ -184,6 +186,11 @@ export async function startPluginChatRun(
     // 理论上不可达：send 成功返回时 onStarted 已经跑过。
     throw new Error(`${pluginId}: host did not report the run identity`);
   }
+  // A fast terminal event may precede onStarted. Consume the store's
+  // authoritative receipt after legacy run-id adoption and buffered replay.
+  const id = (handle as PluginChatRunHandle).runId;
+  const terminal = settledRuns.get(id);
+  if (terminal) finishPluginRun(id, terminal.kind, terminal.sessionId ?? null, terminal.error ?? null);
   return handle;
 }
 

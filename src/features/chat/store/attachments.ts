@@ -87,6 +87,12 @@ export function moveComposerAttachments(
     next[toKey] = from;
     return next;
   }
+  next[toKey] = mergeAttachments(to, from);
+  return next;
+}
+
+/** Preserve the first list's order. Existing previews and errors win. */
+export function mergeAttachments(to: ComposerAttachments, from: ComposerAttachments): ComposerAttachments {
   const images = [...to.images];
   const seen = new Set(images);
   for (const path of from.images) {
@@ -94,12 +100,11 @@ export function moveComposerAttachments(
     seen.add(path);
     images.push(path);
   }
-  next[toKey] = {
+  return {
     images,
     previews: { ...from.previews, ...to.previews },
     error: to.error ?? from.error,
   };
-  return next;
 }
 
 /** One key change of a conversation (pending tab → native id, engine

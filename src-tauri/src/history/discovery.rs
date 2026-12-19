@@ -1597,6 +1597,21 @@ pub(super) fn is_dsh_subagent_file(path: &Path) -> bool {
         .any(is_dsh_subagent_head)
 }
 
+/// Pi resolves project resources from the session header. For permission
+/// checks we need its exact cwd, including any trailing spaces, not the
+/// normalized spelling used to attribute sessions in the sidebar.
+pub(crate) fn pi_resume_matches(path: &Path, session_id: &str, root: &Path) -> bool {
+    let heads = peek_head_json_lines(path, false, 8);
+    let Some(head) = heads.iter().find(|line| line["type"] == "session") else {
+        return false;
+    };
+    let Some(cwd) = head["cwd"].as_str().map(Path::new) else {
+        return false;
+    };
+    head["id"].as_str() == Some(session_id) && cwd.is_absolute()
+        && dunce::canonicalize(cwd).is_ok_and(|actual| actual == root)
+}
+
 /// Engine file identity from the first JSON line (codex session_meta /
 /// pi-family & dsh session line). Returns (session_id, cwd).
 pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String)> {
