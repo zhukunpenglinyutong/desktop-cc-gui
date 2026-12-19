@@ -27,6 +27,7 @@ const include = [
   "src/features/chat/components/timeline-rows.test.ts",
   "src/features/chat/components/use-composer-images.test.tsx",
   "src/features/chat/components/use-scroll-follow.test.ts",
+  "src/features/chat/components/use-tail-pin.test.tsx",
   "src/features/chat/composer-image-scope.test.tsx",
   "src/features/chat/internal-rows.test.ts",
   "src/features/chat/launch-model.test.ts",

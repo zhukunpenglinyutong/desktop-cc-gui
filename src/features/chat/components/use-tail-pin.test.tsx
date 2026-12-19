@@ -14,19 +14,63 @@ describe("tail pin paint ordering", () => {
   let height: number;
   let top: number;
   let paintedTops: number[];
+  let resumeCalls: number;
   const scrollRef = { current: null as HTMLDivElement | null };
+  const atBottomRef = { current: true };
+  const userPausedRef = { current: false };
   const isFollowing = () => following;
-  const scrollToBottom = () => { top = height - 400; };
+  const scrollToBottom = () => {
+    top = height - 400;
+  };
+  const resumeFollow = () => {
+    resumeCalls += 1;
+    // Mirrors the hook: instant pin plus clearing the browsing pause.
+    following = true;
+    atBottomRef.current = true;
+    userPausedRef.current = false;
+    scrollToBottom();
+  };
   const disconnect = vi.fn();
 
-  function Probe({ count, revision = 0 }: { count: number; revision?: number }) {
-    useTailPin({ scrollRef, count, items: [], streaming: true, isFollowing, scrollToBottom });
-    useLayoutEffect(() => { paintedTops.push(top); }, [count, revision]);
+  /** The user scrolling up to read history: not following, not at bottom. */
+  function pause() {
+    following = false;
+    atBottomRef.current = false;
+    userPausedRef.current = true;
+  }
+
+  function Probe({
+    count,
+    revision = 0,
+    turnStartedAt = null,
+  }: {
+    count: number;
+    revision?: number;
+    turnStartedAt?: number | null;
+  }) {
+    useTailPin({
+      scrollRef,
+      count,
+      items: [],
+      streaming: true,
+      turnStartedAt,
+      atBottomRef,
+      userPausedRef,
+      isFollowing,
+      scrollToBottom,
+      resumeFollow,
+    });
+    useLayoutEffect(() => {
+      paintedTops.push(top);
+    }, [count, revision]);
     return null;
   }
 
   beforeEach(() => {
     following = true;
+    atBottomRef.current = true;
+    userPausedRef.current = false;
+    resumeCalls = 0;
     height = 1000;
     top = 0;
     paintedTops = [];
@@ -34,7 +78,9 @@ describe("tail pin paint ordering", () => {
     vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
     vi.stubGlobal("cancelAnimationFrame", vi.fn());
     vi.stubGlobal("ResizeObserver", class {
-      constructor(callback: () => void) { resize = callback; }
+      constructor(callback: () => void) {
+        resize = callback;
+      }
       observe() {}
       disconnect = disconnect;
     });
@@ -72,7 +118,7 @@ describe("tail pin paint ordering", () => {
 
   it("leaves history untouched while paused and disconnects on unmount", () => {
     act(() => root.render(createElement(Probe, { count: 1 })));
-    following = false;
+    pause();
     top = 200;
     height = 1500;
     act(() => {
@@ -80,7 +126,47 @@ describe("tail pin paint ordering", () => {
       resize();
     });
     expect(top).toBe(200);
+    expect(resumeCalls).toBe(0);
     act(() => root.unmount());
     expect(disconnect).toHaveBeenCalledOnce();
+  });
+
+  it("returns to the tail when a send lands while the user reads history", () => {
+    // A settled turn: no turn start, so mounting is not a send.
+    act(() => root.render(createElement(Probe, { count: 1 })));
+    pause();
+    top = 200;
+    height = 1500;
+    // Sending appends the prompt row and stamps turnStartedAt in one commit.
+    act(() =>
+      root.render(createElement(Probe, { count: 2, turnStartedAt: 200 })),
+    );
+    expect(resumeCalls).toBe(1);
+    expect(top).toBe(1100);
+  });
+
+  it("keeps the viewport where the user left it when the reply grows", () => {
+    act(() => root.render(createElement(Probe, { count: 1 })));
+    pause();
+    top = 200;
+    height = 1500;
+    // The turn is still live but no new send happened: do not steal the view.
+    act(() =>
+      root.render(createElement(Probe, { count: 2, turnStartedAt: 200 })),
+    );
+    expect(resumeCalls).toBe(1);
+    pause();
+    top = 200;
+    height = 1900;
+    act(() =>
+      root.render(createElement(Probe, { count: 3, turnStartedAt: 200 })),
+    );
+    expect(resumeCalls).toBe(1);
+    expect(top).toBe(200);
+  });
+
+  it("does not treat a cold mount into a live turn as a send", () => {
+    act(() => root.render(createElement(Probe, { count: 3, turnStartedAt: 200 })));
+    expect(resumeCalls).toBe(0);
   });
 });

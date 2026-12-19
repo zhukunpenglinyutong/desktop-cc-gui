@@ -1098,6 +1098,7 @@ export const MessageTimeline = memo(function MessageTimeline({
     isFollowing,
     scrollToBottom,
     restoreScrollTop,
+    resumeFollow,
     scrollToEdge,
   } = useScrollFollow({ scrollRef });
   const { activeAnchorId, handleScrollToAnchor, clearTurnSelection } = useAnchorRailScroll({
@@ -1133,8 +1134,12 @@ export const MessageTimeline = memo(function MessageTimeline({
     count,
     items: session.messages,
     streaming,
+    turnStartedAt: session.turnStartedAt ?? null,
+    atBottomRef,
+    userPausedRef,
     isFollowing,
     scrollToBottom,
+    resumeFollow,
   });
 
   // Preserve exact scrollTop across keep-alive hide/reveal (the DOM and
