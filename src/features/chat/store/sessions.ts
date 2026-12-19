@@ -992,7 +992,22 @@ export function createSessionActions(
             allSessions.some(
               (s) => s.engine === t.engine && s.sessionId === t.sessionId,
             )),
-      );
+      ).map((tab) => {
+        if (tab.sessionId === null || tab.model === undefined) return tab;
+        const meta = allSessions.find((item) =>
+          item.engine === tab.engine && item.sessionId === tab.sessionId,
+        );
+        // A restored model is safe only when it belongs to the persisted
+        // provider; null means the new provider has no explicit model.
+        if (meta?.provider != null && (meta.model == null ||
+            (tab.provider != null && tab.provider !== meta.provider))) {
+          return { ...tab, model: undefined };
+        }
+        if (meta?.provider != null && meta.model != null && tab.model !== meta.model) {
+          return { ...tab, model: undefined };
+        }
+        return tab;
+      });
       set({ openTabs: restoredTabs });
       const savedActive = readPersistedActive();
       const persistedActive = savedActive && syncWindowsAgyTab(savedActive, sessions);
@@ -1102,15 +1117,15 @@ export function createSessionActions(
           if (channelChanged) channelChangedKeys.add(key);
           bySession[key] = {
             ...current,
-            // Saved selectors drive the next send, not the model already running.
+            // Persisted metadata is the next-turn choice. Keep the in-flight
+            // provider/model untouched while streaming; messaging.ts consumes
+            // that active run, then the refreshed `sessions` row supplies B on
+            // the following turn instead of refreshing A back into storage.
             activeModel: channelChanged
               ? meta.model ?? ""
               : current.streaming && current.activeModel != null
                 ? current.activeModel
                 : meta.model ?? current.activeModel,
-            // The launch record follows the saved selector too, but keeps
-            // what the running turn sent: the engine's reported name must
-            // never become the next request (#1554).
             requestedModel: channelChanged
               ? meta.model ?? ""
               : current.streaming && current.requestedModel

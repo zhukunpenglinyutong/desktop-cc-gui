@@ -63,10 +63,17 @@ export function createPreferenceActions(
       if (!active || active.sessionId !== null) return { providers, models };
       const key = sessionKey(engine, null, active.workspacePath);
       const current = state.bySession[key];
-      // A failed first launch has no native session to own its selector. Once
-      // the default channel changes, discard that failed round's request and
-      // the pending tab override so the retry follows the new channel default.
+      // A failed first launch has no native session to own its selector. Only
+      // a tab that was following the old engine default may be retargeted;
+      // an explicit provider must remain bound, even when it was deleted.
       if (!current?.error || current.streaming) return { providers, models };
+      const tab = state.openTabs.find((candidate) =>
+        candidate.engine === engine && candidate.sessionId === null && candidate.workspacePath === active.workspacePath,
+      );
+      const explicitProvider = tab?.provider !== undefined ||
+        (current.activeProvider !== undefined &&
+          canonicalProvider(current.activeProvider ?? undefined) !== canonicalProvider(previousId));
+      if (explicitProvider) return { providers, models };
       const bySession = {
         ...state.bySession,
         [key]: {
