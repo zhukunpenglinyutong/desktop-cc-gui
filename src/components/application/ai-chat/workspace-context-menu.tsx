@@ -1,5 +1,7 @@
 import { WorkspaceEngineDialog } from "@/features/chat/WorkspaceEngineDialog";
-import { useEffect, useState } from "react";
+import { ModalShell } from "@/components/dialogs";
+import { Button } from "@/components/base/buttons/button";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import Archive from "lucide-react/dist/esm/icons/archive";
@@ -14,10 +16,13 @@ import Pin from "lucide-react/dist/esm/icons/pin";
 import PinOff from "lucide-react/dist/esm/icons/pin-off";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import Puzzle from "lucide-react/dist/esm/icons/puzzle";
+import ShieldCheck from "lucide-react/dist/esm/icons/shield-check";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import { useChatStore } from "@/features/chat/store";
 import { useWorktreeStore } from "@/features/worktree/store";
-import { ipc, worktreeMetaOf, type Workspace } from "@/lib/ipc";
+import { useWorkspaceExtensionSetting } from "@/features/settings/useWorkspaceExtensionSetting";
+import { isWeb } from "@/lib/platform";
+import { ipc, worktreeMetaOf, type PiTrustTarget, type Workspace } from "@/lib/ipc";
 import { copyText } from "@/lib/clipboard";
 import {
   compareByOrder,
@@ -268,6 +273,53 @@ export function WorkspaceContextMenu({
     onDeleteWorktree,
   });
   const [choosingEngine, setChoosingEngine] = useState(false);
+  const piWorkspace = !isWeb && !menu.archived ? workspace : undefined;
+  const path = piWorkspace?.path;
+  // Also recognize WSL shares opened directly, without plugin metadata.
+  const isWsl = (piWorkspace?.meta && "wsl" in piWorkspace.meta) ||
+    (path && /^[\\/]{2}(?:\?[\\/]unc[\\/])?wsl(?:\$|\.localhost)(?:[\\/]|$)/i.test(path));
+  const id = isWsl ? undefined : piWorkspace?.id;
+  const piTarget = useMemo(() => id && path ? { id, path } : null, [id, path]);
+  const [confirmation, setConfirmation] = useState<{
+    target: NonNullable<typeof piTarget>;
+    snapshot?: PiTrustTarget | null;
+  } | null>(null);
+  useEffect(() => setConfirmation(null), [id]);
+  const prepareConfirmation = () => {
+    if (!piTarget) return;
+    const pending = { target: piTarget };
+    setConfirmation(pending);
+    void ipc.preparePiWorkspaceTrust(piTarget.id, piTarget.path).catch(() => null).then((snapshot) => {
+      setConfirmation((current) => current === pending ? { ...pending, snapshot } : current);
+    });
+  };
+  const trust = useWorkspaceExtensionSetting(piTarget);
+  const trustError = trust.value === null
+    ? t("chat.piWorkspaceTrustUnknown")
+    : trust.failed ? t("chat.piWorkspaceTrustSaveFailed") : null;
+  if (piWorkspace) {
+    const copyPathIndex = builtins.findIndex((entry) => entry !== "separator" && entry.id === "copy-path");
+    let label: string;
+    if (isWsl) label = t("chat.piWorkspaceTrustWsl");
+    else if (trust.value === undefined) label = t("chat.piWorkspaceTrustLoading");
+    else if (trust.value === null) label = t("chat.piWorkspaceTrustUnknown");
+    else {
+      const action = t(trust.value ? "chat.piWorkspaceTrustRevoke" : "chat.piWorkspaceTrustEnable");
+      label = trustError ? `${trustError} · ${action}` : action;
+    }
+    builtins.splice(copyPathIndex + 1, 0, {
+      id: "pi-workspace-trust",
+      label: <span className="whitespace-normal">{label}</span>,
+      icon: <ShieldCheck className="size-4" aria-hidden />,
+      title: trust.value == null ? label : t("chat.piWorkspaceTrustConfirmBody"),
+      disabled: !piTarget || trust.value == null || trust.saving,
+      onSelect: () => {
+        if (trust.value) void trust.save(false);
+        else prepareConfirmation();
+      },
+      keepOpen: true,
+    });
+  }
   if (workspace && !menu.archived) {
     const destructiveIndex = builtins.findIndex((entry) =>
       entry === "separator" || entry.id === "toggle-archive",
@@ -294,6 +346,44 @@ export function WorkspaceContextMenu({
 
   if (choosingEngine && workspace) {
     return <WorkspaceEngineDialog workspace={workspace} onClose={onClose} />;
+  }
+  if (confirmation && confirmation.target.id === piTarget?.id) {
+    const { target, snapshot } = confirmation;
+    const changed = target !== piTarget || (snapshot && trust.changedTarget === snapshot);
+    const error = changed ? t("chat.piWorkspaceTrustChanged")
+      : snapshot === null ? t("chat.piWorkspaceTrustUnknown") : trustError;
+    const confirm = async () => {
+      if (snapshot && !changed && await trust.save(true, snapshot)) {
+        setConfirmation((current) => current === confirmation ? null : current);
+      }
+    };
+    return (
+      <ModalShell
+        label={t("chat.piWorkspaceTrustConfirmTitle")}
+        onClose={() => { if (!trust.saving) setConfirmation(null); }}
+      >
+        <div className="flex flex-col gap-3 text-body-medium">
+          <p className="font-semibold">{t("chat.piWorkspaceTrustConfirmTitle")}</p>
+          <p className="break-all">{target.path}</p>
+          {snapshot === undefined && <p role="status">{t("chat.piWorkspaceTrustLoading")}</p>}
+          {snapshot && snapshot.root !== target.path && <p className="break-all">→ {snapshot.root}</p>}
+          <p>{t("chat.piWorkspaceTrustConfirmBody")}</p>
+          {error && <p role="alert" className="text-text-error-primary">{error}</p>}
+        </div>
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="secondary" size="small" disabled={trust.saving} onClick={() => setConfirmation(null)}>
+            {t("common.cancel")}
+          </Button>
+          <Button
+            size="small"
+            disabled={trust.saving || !snapshot || changed || trust.value !== false}
+            onClick={() => void confirm()}
+          >
+            {t("common.confirm")}
+          </Button>
+        </div>
+      </ModalShell>
+    );
   }
   return (
     <ContextMenu

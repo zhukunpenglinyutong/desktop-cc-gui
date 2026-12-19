@@ -89,6 +89,9 @@ function readWorkspaceExpanded(root: string): Record<string, true> {
  *  invalidate) can resolve out of order; only the newest may write.
  *  Cleared with each tree (root switch), which bounds it. */
 const listingSeq = new Map<string, number>();
+// A refresh can finish before the initial read. Its retry then owns the
+// spinner, even if the superseded read finishes while that retry is pending.
+const initialLoads = new Map<string, symbol>();
 
 /** List `path` for the tree, with Git ignore flags bounded by the tree root.
  *  Resolves null (errors included) once a newer listing of the same
@@ -326,6 +329,7 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
     if (root === get().root) return;
     treeGeneration += 1;
     listingSeq.clear();
+    initialLoads.clear();
     if (root) {
       writeStored(FILES_ROOT_KEY, root);
     } else {
@@ -355,10 +359,13 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
     const s = get();
     if (s.children[path] || s.loadingDirs[path]) return;
     const generation = treeGeneration;
+    const owner = Symbol();
+    initialLoads.set(path, owner);
     set((s) => ({ loadingDirs: { ...s.loadingDirs, [path]: true } }));
     try {
       const entries = await listTreeDir(path, s.root);
-      if (generation !== treeGeneration) return;
+      if (generation !== treeGeneration || initialLoads.get(path) !== owner) return;
+      initialLoads.delete(path);
       set((s) => {
         const loadingDirs = { ...s.loadingDirs };
         delete loadingDirs[path];
@@ -374,7 +381,8 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
       });
       if (entries) await get().loadGitStatus({ [path]: entries });
     } catch (e) {
-      if (generation !== treeGeneration) return;
+      if (generation !== treeGeneration || initialLoads.get(path) !== owner) return;
+      initialLoads.delete(path);
       set((s) => {
         const loadingDirs = { ...s.loadingDirs };
         delete loadingDirs[path];
@@ -516,14 +524,29 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
             // the newer one.
             if (generation !== treeGeneration || !entries) return;
             levels[dir] = entries;
+            initialLoads.delete(dir);
             set((state) => {
+              const loadingDirs = { ...state.loadingDirs };
+              delete loadingDirs[dir];
               const dirErrors = { ...state.dirErrors };
               delete dirErrors[dir];
-              return { children: { ...state.children, [dir]: entries }, dirErrors };
+              return { children: { ...state.children, [dir]: entries }, dirErrors, loadingDirs };
             });
-          } catch {
+          } catch (error) {
             if (generation !== treeGeneration) return;
-            if (s.children[dir]) levels[dir] = s.children[dir];
+            const cached = get().children[dir];
+            if (cached) {
+              levels[dir] = cached;
+            } else {
+              // Refresh superseded the first load, so only this request can
+              // leave an error for the row's retry action.
+              initialLoads.delete(dir);
+              set((state) => {
+                const loadingDirs = { ...state.loadingDirs };
+                delete loadingDirs[dir];
+                return { loadingDirs, dirErrors: { ...state.dirErrors, [dir]: errorText(error) } };
+              });
+            }
           }
         }),
       );

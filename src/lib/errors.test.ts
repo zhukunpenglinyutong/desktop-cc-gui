@@ -51,3 +51,13 @@ it("explains native session contention and a committed title with a failed index
   await i18n.changeLanguage("en");
   expect(errorText(new Error("CCGUI_SESSION_NATIVE_BUSY: running"))).toContain("before renaming or deleting");
 });
+
+it("explains a refused session deletion without claiming success", async () => {
+  const refused = "CCGUI_SESSION_DELETE_REFUSED";
+  await i18n.changeLanguage("zh");
+  expect(errorText(refused)).toContain("会话和备份均已保留");
+  await i18n.changeLanguage("ko");
+  expect(errorText(refused)).toContain("삭제를 취소");
+  await i18n.changeLanguage("en");
+  expect(errorText(new Error(refused))).toContain("backups were kept");
+});

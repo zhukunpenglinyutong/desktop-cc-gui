@@ -696,6 +696,7 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
         },
         ts: message.ts.clone(),
         path: None,
+        compact_command_seq: None,
         tool_call_id: message.tool_call_id.clone(),
         args: if delegation {
             message.args.clone()
@@ -974,15 +975,33 @@ pub async fn load_remote_session_page(
 /// at an arbitrary tree. Returns Ok when the disk state is gone (or wisely
 /// skipped), Err when the removal failed — callers keep the db row on Err
 /// so a session cannot "delete then resurrect" on the next scan.
-fn delete_session_disk(engine: &str, path: &Path) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteOutcome {
+    Deleted,
+    AlreadyAbsent,
+    Refused,
+}
+
+fn delete_session_disk(engine: &str, path: &Path) -> Result<DeleteOutcome, String> {
     match engine {
         "claude" | "codex" | "pi" | "omp" | "agy" | "qoder" | "qoder-cn" => {
             if engine == "claude" {
-                return super::claude_sessions::delete(path);
+                return match std::fs::symlink_metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(DeleteOutcome::AlreadyAbsent)
+                    }
+                    Err(e) => Err(format!("stat {}: {e}", path.display())),
+                    Ok(_) => {
+                        super::claude_sessions::delete(path)?;
+                        Ok(DeleteOutcome::Deleted)
+                    }
+                };
             }
             match std::fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Ok(()) => Ok(DeleteOutcome::Deleted),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(DeleteOutcome::AlreadyAbsent)
+                }
                 Err(e) => Err(format!("remove {}: {e}", path.display())),
             }
         }
@@ -1005,7 +1024,7 @@ fn delete_session_disk(engine: &str, path: &Path) -> Result<(), String> {
 /// the session id from the recorded file, then remove every copy before
 /// reporting success. A missing or confirmed-damaged recorded copy can use its
 /// filename stem; an unreadable copy cannot, because its real id is unknown.
-fn delete_codebuddy_session_disk(path: &Path) -> Result<(), String> {
+fn delete_codebuddy_session_disk(path: &Path) -> Result<DeleteOutcome, String> {
     let mut paths = vec![path.to_path_buf()];
     let stem = || {
         path.file_stem()
@@ -1025,14 +1044,19 @@ fn delete_codebuddy_session_disk(path: &Path) -> Result<(), String> {
             }
         }
     }
+    let mut removed = false;
     for candidate in paths {
         match std::fs::remove_file(&candidate) {
-            Ok(()) => {}
+            Ok(()) => removed = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("remove {}: {e}", candidate.display())),
         }
     }
-    Ok(())
+    Ok(if removed {
+        DeleteOutcome::Deleted
+    } else {
+        DeleteOutcome::AlreadyAbsent
+    })
 }
 
 /// kimi/grok/dsh:db 行指向会话目录内的主转录本,删除整个会话目录
@@ -1040,7 +1064,7 @@ fn delete_codebuddy_session_disk(path: &Path) -> Result<(), String> {
 /// dir_session_anchor_roots 同源——扫得到的会话必然删得掉(含 v0.9
 /// legacy/provider home),stale/损坏的 db 行也无法把 remove_dir_all
 /// 指向任意目录树。
-fn delete_dir_session_disk(engine: &str, path: &Path) -> Result<(), String> {
+fn delete_dir_session_disk(engine: &str, path: &Path) -> Result<DeleteOutcome, String> {
     delete_dir_session_disk_anchored(
         engine,
         path,
@@ -1053,7 +1077,7 @@ fn delete_dir_session_disk_anchored(
     engine: &str,
     path: &Path,
     roots: &[PathBuf],
-) -> Result<(), String> {
+) -> Result<DeleteOutcome, String> {
     // kimi: .../<sessionDir>/agents/main/wire.jsonl -> <sessionDir>
     // grok: .../<sessionDir>/chat_history.jsonl -> <sessionDir>
     // dsh:  .../<sessionDir>/session*.jsonl.zstd -> <sessionDir>
@@ -1102,11 +1126,11 @@ fn delete_dir_session_disk_anchored(
             engine,
             session_dir.display()
         );
-        return Ok(());
+        return Ok(DeleteOutcome::Refused);
     }
     match std::fs::remove_dir_all(session_dir) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(DeleteOutcome::Deleted),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DeleteOutcome::AlreadyAbsent),
         Err(e) => Err(format!("remove {}: {e}", session_dir.display())),
     }
 }
@@ -1117,7 +1141,7 @@ fn delete_dir_session_disk_anchored(
 /// (`…/storage/session/*/*.json`) anchors the removal so a corrupt db row
 /// can never point remove_dir_all at an arbitrary tree — same guard as the
 /// kimi/grok arm above.
-fn delete_opencode_session_disk(path: &Path) -> Result<(), String> {
+fn delete_opencode_session_disk(path: &Path) -> Result<DeleteOutcome, String> {
     // OpenCode ≥1.18: one SQLite file holds every session; the virtual address
     // carries the session id. Delete the row (FK cascades clear message/part).
     if let Some((db, session_id)) = super::split_opencode_db_path(path) {
@@ -1137,7 +1161,7 @@ fn delete_opencode_session_disk(path: &Path) -> Result<(), String> {
             "[history] refusing opencode disk delete outside storage/session layout: {}",
             path.display()
         );
-        return Ok(());
+        return Ok(DeleteOutcome::Refused);
     };
     // Part dirs are keyed by message id, so collect them before the message
     // dir goes away.
@@ -1153,30 +1177,37 @@ fn delete_opencode_session_disk(path: &Path) -> Result<(), String> {
             }
         }
     }
+    let mut removed = false;
     match std::fs::remove_file(path) {
-        Ok(()) => {}
+        Ok(()) => removed = true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("remove {}: {e}", path.display())),
     }
     if message_dir.is_dir() {
         std::fs::remove_dir_all(&message_dir)
             .map_err(|e| format!("remove {}: {e}", message_dir.display()))?;
+        removed = true;
     }
     for id in message_ids {
         let part_dir = storage.join("part").join(&id);
         if part_dir.is_dir() {
             std::fs::remove_dir_all(&part_dir)
                 .map_err(|e| format!("remove {}: {e}", part_dir.display()))?;
+            removed = true;
         }
     }
-    Ok(())
+    Ok(if removed {
+        DeleteOutcome::Deleted
+    } else {
+        DeleteOutcome::AlreadyAbsent
+    })
 }
 
 /// Remove one SQLite-backed OpenCode session: delete its `session` row and let
 /// the schema's `ON DELETE CASCADE` foreign keys take the message, part, todo
 /// and share rows with it. The filename + id-shape guard mirrors the storage
 /// arm so a corrupt history row can never point a delete at an arbitrary db.
-fn delete_opencode_db_session(db: &Path, session_id: &str) -> Result<(), String> {
+fn delete_opencode_db_session(db: &Path, session_id: &str) -> Result<DeleteOutcome, String> {
     let structure_ok = session_id.starts_with("ses_")
         && db.file_name().and_then(|n| n.to_str()) == Some("opencode.db");
     if !structure_ok {
@@ -1185,10 +1216,12 @@ fn delete_opencode_db_session(db: &Path, session_id: &str) -> Result<(), String>
             db.display(),
             session_id
         );
-        return Ok(());
+        return Ok(DeleteOutcome::Refused);
     }
     match std::fs::metadata(db) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DeleteOutcome::AlreadyAbsent)
+        }
         Err(e) => return Err(format!("stat {}: {e}", db.display())),
         Ok(_) => {}
     }
@@ -1197,14 +1230,20 @@ fn delete_opencode_db_session(db: &Path, session_id: &str) -> Result<(), String>
     // would orphan rather than follow the session.
     conn.execute_batch("PRAGMA foreign_keys=ON;")
         .map_err(|e| e.to_string())?;
-    conn.execute(
-        "DELETE FROM session WHERE id=?1",
-        rusqlite::params![session_id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    let deleted = conn
+        .execute(
+            "DELETE FROM session WHERE id=?1",
+            rusqlite::params![session_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(if deleted > 0 {
+        DeleteOutcome::Deleted
+    } else {
+        DeleteOutcome::AlreadyAbsent
+    })
 }
 
+#[cfg(test)]
 /// A deleted transcript must not survive as its editor backup. Only once the
 /// source is really gone: the layout guards above may refuse a delete.
 fn delete_session_backups(engine: &str, path: &Path) -> Result<(), String> {
@@ -1213,7 +1252,11 @@ fn delete_session_backups(engine: &str, path: &Path) -> Result<(), String> {
     if !gone {
         return Ok(());
     }
-    for backup in super::edit::session_backup_files(engine, path) {
+    remove_session_backup_files(&super::edit::session_backup_files(engine, path))
+}
+
+fn remove_session_backup_files(backups: &[std::path::PathBuf]) -> Result<(), String> {
+    for backup in backups {
         match std::fs::remove_file(&backup) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1221,6 +1264,18 @@ fn delete_session_backups(engine: &str, path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Resolve every backup this session owns before deleting the source: a
+/// reverted rollout's `history_base` is only readable while the file exists.
+fn delete_session_with_backups(engine: &str, path: &Path) -> Result<(), String> {
+    let backups = super::edit::session_backup_files(engine, path);
+    match delete_session_disk(engine, path)? {
+        DeleteOutcome::Deleted | DeleteOutcome::AlreadyAbsent => {
+            remove_session_backup_files(&backups)
+        }
+        DeleteOutcome::Refused => Err("CCGUI_SESSION_DELETE_REFUSED".into()),
+    }
 }
 
 /// Sync body of `delete_session` (disk + db work off the main thread).
@@ -1243,8 +1298,7 @@ pub(super) fn delete_session_blocking(
     }
     if let Some(path) = path {
         check_claude_path_identity(engine, session_id, &path)?;
-        delete_session_disk(engine, &path)?;
-        delete_session_backups(engine, &path)?;
+        delete_session_with_backups(engine, &path)?;
     }
     // No indexed transcript after the scan is a valid empty/failed session.
     // Model and effort can already exist even when no transcript was created.
@@ -1918,7 +1972,7 @@ fn remove_workspace_blocking(db: &crate::db::Db, id: &str) -> Result<(), String>
             |r| r.get(0),
         )
         .ok();
-    tx.execute("DELETE FROM workspaces WHERE id=?1", rusqlite::params![id])
+    let deleted = tx.execute("DELETE FROM workspaces WHERE id=?1", rusqlite::params![id])
         .map_err(|e| e.to_string())?;
     if let Some(path) = path {
         // Same cleanup as delete_session: these identities are scoped to
@@ -1950,7 +2004,13 @@ fn remove_workspace_blocking(db: &crate::db::Db, id: &str) -> Result<(), String>
         // 审批记录不声明 FK(sessions 行可能晚于计划到达),由清理路径级联。
         crate::engine::plan_review::delete_reviews_for_workspace(&tx, &path)?;
     }
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    drop(conn);
+    // A rolled-back removal must leave both memory and disk intact.
+    if deleted > 0 {
+        crate::slash_commands::snapshot::forget(db, id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3250,6 +3310,44 @@ mod tests {
     }
 
     #[test]
+    fn workspace_removal_retires_slash_commands_only_after_commit() {
+        let home = scratch_dir("slash-removal");
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        let path = home.to_str().unwrap();
+        db.0.lock()
+            .execute("INSERT INTO workspaces(id,path,name) VALUES('w',?1,'test')", [path])
+            .unwrap();
+        let catalog = crate::slash_commands::snapshot::open(&db, path, &home).unwrap();
+        catalog.record(vec!["loop".into()]);
+        catalog.persist();
+        let files = || std::fs::read_dir(home.join("slash-commands")).unwrap().count();
+        assert_eq!(files(), 1);
+        db.0.lock().execute_batch(
+            "CREATE TEMP TRIGGER reject_removal BEFORE DELETE ON workspaces
+             BEGIN SELECT RAISE(ABORT, 'rollback'); END;",
+        ).unwrap();
+        assert!(remove_workspace_blocking(&db, "w").is_err());
+        assert_eq!(catalog.names(), ["loop"]);
+        assert_eq!(files(), 1);
+
+        db.0.lock().execute_batch("DROP TRIGGER reject_removal").unwrap();
+        remove_workspace_blocking(&db, "w").unwrap();
+        assert!(catalog.names().is_empty());
+        assert_eq!(files(), 0);
+        db.0.lock()
+            .execute("INSERT INTO workspaces(id,path,name) VALUES('new',?1,'test')", [path])
+            .unwrap();
+        catalog.record(vec!["late".into()]);
+        catalog.persist();
+        assert_eq!(files(), 0);
+        let new = crate::slash_commands::snapshot::open(&db, path, &home).unwrap();
+        assert!(new.names().is_empty());
+        crate::slash_commands::snapshot::forget(&db, "new");
+        drop(db);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn workspace_pin_only_applies_to_top_level_rows() {
         let home = scratch_dir("workspace-pin");
         let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
@@ -3601,6 +3699,7 @@ mod tests {
             text: String::new(),
             ts: None,
             path: None,
+            compact_command_seq: None,
             tool_call_id: None,
             args: None,
             result: None,
@@ -4394,6 +4493,76 @@ mod tests {
         std::fs::write(&kept_backup, "previous").unwrap();
         delete_session_backups("omp", &kept).unwrap();
         assert!(kept_backup.exists());
+
+        // Codex's native archive moves only the rollout. Image-original
+        // sidecars stay in the original sessions tree and must still be found
+        // by the rollout's stable filename when CCGUI deletes the archived row.
+        let codex_home = scratch.0.join("codex-home");
+        let active_dir = codex_home.join("sessions/2026/11/24");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let rollout = active_dir.join(
+            "rollout-2026-11-24T13-21-15-01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b.jsonl",
+        );
+        let sidecar = active_dir.join(format!(
+            "{}.ccgui-originals-test",
+            rollout.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&rollout, "{}\n").unwrap();
+        std::fs::write(&sidecar, "original image").unwrap();
+        let archived_dir = codex_home.join("archived_sessions");
+        std::fs::create_dir_all(&archived_dir).unwrap();
+        let archived = archived_dir.join(rollout.file_name().unwrap());
+        std::fs::rename(&rollout, &archived).unwrap();
+        delete_session_disk("codex", &archived).unwrap();
+        delete_session_backups("codex", &archived).unwrap();
+        assert!(!sidecar.exists());
+    }
+
+    #[test]
+    fn deleting_a_reverted_codex_session_removes_only_its_own_backups() {
+        let scratch = Scratch::new();
+        let home = scratch.0.join("codex-home");
+        let day = home.join("sessions/2026/11/24");
+        std::fs::create_dir_all(&day).unwrap();
+        let parent_id = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let child_id = "01a20d5d-1111-7000-8000-000000000011";
+        let parent = day.join(format!("rollout-2026-11-24T13-21-15-{parent_id}.jsonl"));
+        let parent_meta = json!({"type":"session_meta","payload":{"id":parent_id}}).to_string() + "\n";
+        std::fs::write(&parent, &parent_meta).unwrap();
+        let child = day.join(format!(
+            "rollout-2026-11-24T13-22-00-{child_id}_01a20d5d-9999-7000-8000-000000000012.jsonl"
+        ));
+        let child_meta = json!({
+            "type":"session_meta",
+            "payload":{
+                "id":child_id,
+                "history_base":{
+                    "thread_id":parent_id,
+                    "end_ordinal_exclusive":1,
+                    "end_byte_offset":parent_meta.len(),
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        std::fs::write(&child, child_meta).unwrap();
+        let parent_backup = day.join(format!(
+            "{}.ccgui-originals-parent",
+            parent.file_name().unwrap().to_string_lossy()
+        ));
+        let child_backup = day.join(format!(
+            "{}.ccgui-originals-child",
+            child.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&parent_backup, "parent original").unwrap();
+        std::fs::write(&child_backup, "child original").unwrap();
+
+        delete_session_with_backups("codex", &child).unwrap();
+
+        assert!(!child.exists());
+        assert!(!child_backup.exists());
+        assert!(parent.exists());
+        assert!(parent_backup.exists(), "another thread's backup was removed");
     }
 
     /// Unknown engines fail loudly instead of silently skipping the disk
@@ -4518,6 +4687,7 @@ mod tests {
             text: "ok".into(),
             ts: None,
             path: None,
+            compact_command_seq: None,
             tool_call_id: None,
             args,
             result,
@@ -4552,5 +4722,89 @@ mod tests {
             parsed_footprint(&full) > parsed_footprint(&bare) + 39_000,
             "the payloads, not the row, drive the footprint",
         );
+    }
+
+    #[test]
+    fn opencode_delete_blocking_refusal_keeps_source_and_both_backups() {
+        let scratch = Scratch::new();
+        let app_db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let stray = scratch.0.join("random").join("ses_blocked.json");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, "{\"id\":\"ses_blocked\"}").unwrap();
+        let backups = [
+            stray.with_file_name(".ses_blocked.json.ccgui-backup"),
+            stray.with_file_name(".ses_blocked.ccgui-session.json.ccgui-backup"),
+        ];
+        for backup in &backups {
+            std::fs::write(backup, "previous transcript").unwrap();
+        }
+        register_history_source(&app_db, "opencode", "ses_blocked", &stray);
+
+        assert_eq!(delete_session_blocking(&app_db, "opencode", "ses_blocked").unwrap_err(),
+            "CCGUI_SESSION_DELETE_REFUSED");
+        assert!(find_session_file_path(&app_db, "opencode", "ses_blocked").unwrap().is_some());
+
+        assert!(stray.exists(), "refused delete removed the source");
+        for backup in &backups {
+            assert!(backup.exists(), "refused delete removed {}", backup.display());
+        }
+    }
+
+    #[test]
+    fn opencode_delete_blocking_removes_tree_and_sqlite_backups_only_after_delete() {
+        let scratch = Scratch::new();
+        let app_db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let storage = scratch.0.join("data/storage");
+        let meta = storage.join("session/proj/ses_ok.json");
+        std::fs::create_dir_all(meta.parent().unwrap()).unwrap();
+        std::fs::write(&meta, "{\"id\":\"ses_ok\"}").unwrap();
+        let tree_backups = [
+            meta.with_file_name(".ses_ok.json.ccgui-backup"),
+            meta.with_file_name(".ses_ok.ccgui-session.json.ccgui-backup"),
+        ];
+        for backup in &tree_backups {
+            std::fs::write(backup, "previous").unwrap();
+        }
+        register_history_source(&app_db, "opencode", "ses_ok", &meta);
+
+        delete_session_blocking(&app_db, "opencode", "ses_ok").unwrap();
+
+        assert!(!meta.exists());
+        assert!(tree_backups.iter().all(|backup| !backup.exists()));
+
+        let db_path = scratch.0.join("opencode.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY);
+             INSERT INTO session VALUES('ses_db');
+             INSERT INTO session VALUES('bad');",
+        )
+        .unwrap();
+        drop(conn);
+        let address = super::super::opencode_db_session_path(&db_path, "ses_db");
+        let aggregate = db_path.with_file_name("opencode.db.ses_db.json.ccgui-backup");
+        std::fs::write(&aggregate, "previous").unwrap();
+        register_history_source(&app_db, "opencode", "ses_db", &address);
+
+        delete_session_blocking(&app_db, "opencode", "ses_db").unwrap();
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session WHERE id='ses_db'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert!(!aggregate.exists());
+
+        let refused = super::super::opencode_db_session_path(&db_path, "bad");
+        let refused_backup = db_path.with_file_name("opencode.db.bad.json.ccgui-backup");
+        std::fs::write(&refused_backup, "previous").unwrap();
+        register_history_source(&app_db, "opencode", "bad", &refused);
+
+        assert_eq!(delete_session_blocking(&app_db, "opencode", "bad").unwrap_err(),
+            "CCGUI_SESSION_DELETE_REFUSED");
+        assert!(find_session_file_path(&app_db, "opencode", "bad").unwrap().is_some());
+
+        assert!(db_path.exists());
+        assert!(refused_backup.exists(), "SQLite refusal removed its backup");
     }
 }
