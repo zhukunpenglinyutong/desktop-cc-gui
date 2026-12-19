@@ -1,15 +1,24 @@
-import { act, StrictMode } from "react";
+import { act, StrictMode, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSettings, CliConfig, EngineCatalog, EngineInfo, ProviderSection } from "@/lib/ipc";
 import { ipc } from "@/lib/ipc";
 import "@/lib/i18n";
+import i18n from "@/lib/i18n";
 import { notifyCliConfigChanged, PSEUDO_LOCAL } from "@/features/settings/providers";
+import { useDshHost } from "@/features/settings/useDshHost";
 import { useEngineModels, type EngineModelsState } from "./use-engine-models";
 
+vi.mock("@/features/settings/useCliVersionStatus", () => ({
+  useCliVersionStatus: () => ({ updating: false }),
+}));
+vi.mock("@/features/settings/useCliUpdateFlow", () => ({ useCliUpdateFlow: () => ({}) }));
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     getCliConfig: vi.fn(async () => ({})),
+    dshHostStatus: vi.fn(),
+    dshHostStart: vi.fn(),
+    dshHostStop: vi.fn(),
     getAppSettings: vi.fn(async () => ({})),
     listEngineModels: vi.fn(async () => ({ models: [], authoritative: false })),
     fetchProviderModels: vi.fn(async () => ({ models: [], endpoint: "" })),
@@ -72,6 +81,7 @@ afterEach(async () => {
   vi.mocked(ipc.getAppSettings).mockReset();
   vi.mocked(ipc.listEngineModels).mockReset();
   vi.mocked(ipc.fetchProviderModels).mockReset();
+  vi.mocked(ipc.dshHostStatus).mockReset();
 });
 
 function Harness({
@@ -126,7 +136,73 @@ async function show(
 }
 
 describe("useEngineModels channel models", () => {
-  it.each([true, false])("只展示本渠道模型，切回官方配置校验选项（权威目录=%s）", async (authoritative) => {
+  it("首次默认值等待渠道配置", async () => {
+    const catalog = {
+      models: [{ id: "A/one", provider: "A" }, { id: "B/two", provider: "B" }],
+      authoritative: true,
+    };
+    engines = [engineInfo("dsh", true)];
+    const config = Promise.withResolvers<CliConfig>();
+    vi.mocked(ipc.getCliConfig).mockReturnValueOnce(config.promise);
+    vi.mocked(ipc.listEngineModels).mockResolvedValue(catalog);
+    const pinModels = vi.fn(noopPin);
+    await render({ models: {}, pinModels });
+    expect(pinModels).not.toHaveBeenCalled();
+    await act(async () => config.resolve({
+      ...cliConfigWith(EMPTY_SECTION),
+      dsh: { current: "ch", providers: { ch: { name: "DSH", model: "two" } } },
+    }));
+    expect(pinModels).toHaveBeenCalledExactlyOnceWith({ dsh: "B/two" });
+  });
+
+  it("手动刷新首次取得目录时，用本次读取的渠道配置选模", async () => {
+    engines = [engineInfo("dsh", true)];
+    const config = Promise.withResolvers<CliConfig>();
+    vi.mocked(ipc.getCliConfig)
+      .mockResolvedValueOnce(cliConfigWith(EMPTY_SECTION))
+      .mockReturnValueOnce(config.promise);
+    vi.mocked(ipc.listEngineModels)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({
+        authoritative: true,
+        models: [{ id: "A/one", provider: "A" }, { id: "B/org/two", provider: "B" }],
+      });
+    const pinModels = vi.fn(noopPin);
+    await render({ models: {}, pinModels });
+    await act(async () => { void latest.refresh(); });
+    expect(pinModels).not.toHaveBeenCalled();
+    await act(async () => config.resolve({
+      ...cliConfigWith(EMPTY_SECTION),
+      dsh: { current: "ch", providers: { ch: { name: "DSH", model: "org/two" } } },
+    }));
+    expect(pinModels).toHaveBeenCalledExactlyOnceWith({ dsh: "B/org/two" });
+  });
+
+  it.each([
+    ["org/two", ["B/org/two"], "B/org/two"],
+    ["org/two", ["B/org/two", "C/org/two"], null],
+    ["org/two", ["B/org/two", "org/two"], null],
+    ["B/org/two", ["B/org/two"], "B/org/two"],
+  ] as const)("渠道模型 %s 按完整名称或唯一选择器匹配 %j", async (model, ids, expected) => {
+    engines = [engineInfo("dsh", true)];
+    vi.mocked(ipc.getCliConfig).mockResolvedValueOnce({
+      ...cliConfigWith(EMPTY_SECTION),
+      dsh: { current: "ch", providers: { ch: { name: "DSH", model } } },
+    });
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      authoritative: true,
+      models: ["A/one", ...ids].map((id) => ({ id, provider: id.split("/")[0] })),
+    });
+    const pinModels = vi.fn(noopPin);
+    await render({ models: {}, pinModels });
+    if (expected) expect(pinModels).toHaveBeenCalledExactlyOnceWith({ dsh: expected });
+    else expect(pinModels).not.toHaveBeenCalled();
+  });
+
+    // 报告的问题:选中渠道 ss2a 后模型列表仍是官方 settings.json 解析出的行
+    // （后端 catalog 只认 CLI 自己的配置）。渠道自己的 ANTHROPIC_DEFAULT_*_MODEL
+    // 才是这次选择真正会跑的 id，切渠道必须让别名行跟着换。
+  it.each([true, false])("切换渠道后别名行改指该渠道映射的模型；只展示本渠道模型，切回官方配置校验选项（权威目录=%s）", async (authoritative) => {
     vi.mocked(ipc.getCliConfig).mockResolvedValue(
       cliConfigWith({
         current: "a",
@@ -1002,4 +1078,285 @@ it("inline Codex primary receives refreshes in either order and an ambiguous con
   vi.mocked(ipc.getCliConfig).mockResolvedValue({ ...cliConfigWith(EMPTY_SECTION), codex: { current: "relay", providers: { relay: { baseUrl: "https://backup.example", apiKey: "fake", settingsConfig: { config: 'model_provider = "missing"\nmodel_providers = { backup = { base_url = "https://backup.example" } }' } } } } });
   await act(async () => latest.refresh());
   expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
+});
+
+describe("DSH 宿主切换", () => {
+  const catalog = (ids: string[], authoritative = true) => ({
+    models: ids.map((id) => ({ id, provider: id.split("/")[0] })),
+    authoritative,
+  } as EngineCatalog);
+  const ready = () => act(async () => {
+    window.dispatchEvent(new CustomEvent("ccgui:dsh-host-changed", { detail: true }));
+  });
+
+  it("本地分屏单侧刷新同步，宿主变化只查一次且默认值只修正一次", async () => {
+    engines = [engineInfo("dsh", true)];
+    const list = vi.mocked(ipc.listEngineModels).mockResolvedValue(catalog(["A/old"]));
+    const pin = vi.fn(noopPin);
+    const panes: EngineModelsState[] = [];
+    function Split() {
+      const [models, setModels] = useState({ dsh: "A/old" });
+      const save = async (updates: Record<string, string>) => {
+        await pin();
+        if (pin.mock.calls.length < 8) setModels({ dsh: updates.dsh });
+      };
+      panes[0] = useEngineModels(engines, models, save, {}, "/left");
+      panes[1] = useEngineModels(engines, models, save, {}, "/right");
+      return null;
+    }
+    await act(async () => root.render(<Split />));
+    list.mockResolvedValue(catalog(["B/new"]));
+    await act(async () => panes[1].refresh());
+    expect(panes[0].catalogs.dsh).toBe(panes[1].catalogs.dsh);
+    expect(pin).toHaveBeenCalledTimes(1);
+    list.mockClear();
+    await ready();
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(panes[0].catalogs.dsh.models[0].id).toBe("B/new");
+    expect(pin).toHaveBeenCalledTimes(1);
+  });
+
+  it("刷新发起分屏关闭后，仍向剩余分屏发布目录", async () => {
+    engines = [engineInfo("dsh", true)];
+    const list = vi.mocked(ipc.listEngineModels).mockResolvedValue(catalog(["A/old"]));
+    const left = <Harness models={{}} pinModels={noopPin} workspacePath="/left" />;
+    await act(async () => root.render(<>{left}<Harness models={{}} pinModels={noopPin} workspacePath="/right" /></>));
+    const pending = Promise.withResolvers<EngineCatalog>();
+    list.mockReturnValueOnce(pending.promise);
+    await act(async () => { void latest.refresh(); });
+    await act(async () => root.render(<>{left}</>));
+    await act(async () => pending.resolve(catalog(["B/new"])));
+    expect(latest.catalogs.dsh.models[0].id).toBe("B/new");
+  });
+
+  it("手动刷新失败后首次打开设置发现在线，重新查询目录", async () => {
+    engines = [engineInfo("dsh", true)];
+    const list = vi.mocked(ipc.listEngineModels).mockRejectedValue(new Error("offline"));
+    await render({ models: {}, pinModels: noopPin });
+    await act(async () => { await expect(latest.refresh()).rejects.toThrow("offline"); });
+    list.mockResolvedValue(catalog(["B/two"]));
+    vi.mocked(ipc.dshHostStatus).mockResolvedValue({ running: true } as Awaited<ReturnType<typeof ipc.dshHostStatus>>);
+    function Settings() {
+      useDshHost();
+      return null;
+    }
+    await act(async () => root.render(<><Harness models={{}} pinModels={noopPin} /><Settings /></>));
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(latest.catalogs.dsh.models[0].id).toBe("B/two");
+  });
+
+  it("打开设置重查失败保留已有目录，改到另一宿主时即使失败也不串用", async () => {
+    engines = [engineInfo("dsh", true)];
+    const list = vi.mocked(ipc.listEngineModels)
+      .mockResolvedValueOnce(catalog(["A/one", "B/two"]))
+      .mockRejectedValue(new Error("timeout"));
+    let host!: ReturnType<typeof useDshHost>;
+    function Settings() {
+      host = useDshHost();
+      return null;
+    }
+    const status = (port: number) => ({
+      running: true, origin: `http://127.0.0.1:${port}`, port,
+    } as Awaited<ReturnType<typeof ipc.dshHostStatus>>);
+    vi.mocked(ipc.dshHostStatus).mockResolvedValueOnce(status(3080)).mockResolvedValueOnce(status(3081));
+    const pane = <Harness models={{ dsh: "A/one" }} pinModels={noopPin} />;
+    await act(async () => root.render(<>{pane}</>));
+    const previous = latest.catalogs.dsh;
+    expect(previous.models).toHaveLength(2);
+    await act(async () => root.render(<>{pane}<Settings /></>));
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(latest.catalogs.dsh).toBe(previous);
+    await act(async () => host.refreshStatus());
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(latest.catalogs.dsh).toBeUndefined();
+  });
+
+  it.each([true, false])("手动刷新期间旧查询不得修改保存值，旧请求先完成=%s", async (oldFirst) => {
+    engines = [engineInfo("dsh", true), engineInfo("pi", true)];
+    const old = Promise.withResolvers<EngineCatalog>();
+    const fresh = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockImplementation(async (engine, _ws, force) =>
+      engine === "dsh" ? (force ? fresh.promise : old.promise) : catalog([]),
+    );
+    const pinModels = vi.fn(noopPin);
+    await render({ models: { dsh: "B/two" }, pinModels, workspacePath: "/local" });
+    await act(async () => { void latest.refresh(); });
+    const resolveOld = () => act(async () => old.resolve(catalog(["A/one"])));
+    if (oldFirst) await resolveOld();
+    await act(async () => fresh.resolve(catalog(["A/one", "B/two"])));
+    if (!oldFirst) await resolveOld();
+    expect(latest.catalogs.dsh.models).toHaveLength(2);
+    expect(pinModels).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("等待较新的工作区确认归属后再发布本地目录，远程=%s", async (remote) => {
+    engines = [engineInfo("dsh", true)];
+    const first = Promise.withResolvers<EngineCatalog>();
+    const second = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const pinModels = vi.fn(noopPin);
+    const pane = (path: string) => (
+      <Harness models={{ dsh: "B/new" }} pinModels={pinModels} workspacePath={path} />
+    );
+    await act(async () => root.render(<>{pane("/left")}{pane(remote ? WS_REMOTE : "/right")}</>));
+    await act(async () => first.resolve(catalog(["A/old"])));
+    expect(pinModels).not.toHaveBeenCalled();
+    await act(async () => second.resolve({ ...catalog(["B/new"]), remote }));
+    if (remote) expect(pinModels).toHaveBeenCalledExactlyOnceWith({ dsh: "A/old" });
+    else expect(pinModels).not.toHaveBeenCalled();
+  });
+
+  it("设置页启动、重启、切换宿主各查一次，重复状态不触发，裸名保存为唯一复合 ID", async () => {
+    let host!: ReturnType<typeof useDshHost>;
+    function Settings() {
+      host = useDshHost();
+      return null;
+    }
+    const status = (running: boolean, port = 3080) => ({
+      installed: true, running, port, origin: `http://localhost:${port}`,
+    } as Awaited<ReturnType<typeof ipc.dshHostStatus>>);
+    vi.mocked(ipc.dshHostStatus).mockResolvedValue(status(false));
+    vi.mocked(ipc.dshHostStart).mockResolvedValue(status(true));
+    vi.mocked(ipc.dshHostStop).mockResolvedValue({ ok: true });
+    const list = vi.mocked(ipc.listEngineModels)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue(catalog(["A/one", "B/two"]));
+    engines = [engineInfo("dsh", true)];
+    const pinModels = vi.fn(noopPin);
+    await act(async () => {
+      root.render(<><Settings /><Harness models={{ dsh: "two" }} pinModels={pinModels} /></>);
+    });
+    expect(list).toHaveBeenCalledTimes(1);
+    await act(async () => host.start());
+    expect(pinModels).toHaveBeenCalledWith({ dsh: "B/two" });
+    expect(list).toHaveBeenCalledTimes(2);
+    await act(async () => host.stop());
+    await act(async () => host.start());
+    expect(list).toHaveBeenCalledTimes(3);
+    vi.mocked(ipc.dshHostStatus).mockResolvedValue(status(true, 3081));
+    await act(async () => host.refreshStatus());
+    await act(async () => host.refreshStatus());
+    expect(list).toHaveBeenCalledTimes(4);
+  });
+
+  it("离线启动、部分失败、全部失败和恢复都不覆盖已保存的选择", async () => {
+    engines = [engineInfo("dsh", true)];
+    const pinModels = vi.fn(noopPin);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue({} as CliConfig);
+    const list = vi.mocked(ipc.listEngineModels)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(catalog(["A/one"], false))
+      .mockResolvedValueOnce(catalog([], false))
+      .mockResolvedValueOnce(catalog(["A/one", "B/two"]));
+    await render({ models: { dsh: "B/two" }, pinModels });
+    await ready();
+    expect(latest.catalogs.dsh?.models[0]?.id).toBe("A/one");
+    await act(async () => latest.refresh());
+    expect(latest.catalogs.dsh?.models).toHaveLength(0);
+    await ready();
+    expect(latest.catalogs.dsh?.models).toHaveLength(2);
+    expect(list).toHaveBeenCalledTimes(4);
+    expect(pinModels).not.toHaveBeenCalled();
+  });
+
+  it("手动刷新先返回空目录时，迟到的旧列表和已下架选择都不能回填", async () => {
+    engines = [engineInfo("dsh", true)];
+    const stale = Promise.withResolvers<EngineCatalog>();
+    const pinModels = vi.fn(noopPin);
+    vi.mocked(ipc.listEngineModels)
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce(catalog([]))
+      .mockResolvedValueOnce(catalog(["A/one"]));
+    await render({ models: { dsh: "removed/gone" }, pinModels });
+    await act(async () => latest.refresh());
+    await act(async () => stale.resolve(catalog(["removed/gone"])));
+    expect(latest.modelsByEngine.dsh).toEqual([]);
+    expect(pinModels).not.toHaveBeenCalled();
+    await act(async () => latest.refresh());
+    expect(latest.modelsByEngine.dsh.map((model) => model.id)).toEqual(["A/one"]);
+    expect(pinModels).toHaveBeenCalledWith({ dsh: "A/one" });
+  });
+
+  it.each([false, true])("跨工作区迟到的本地目录不能覆盖新结果，第二个工作区远程=%s", async (remote) => {
+    engines = [engineInfo("dsh", true)];
+    const stale = Promise.withResolvers<EngineCatalog>();
+    const list = vi.mocked(ipc.listEngineModels)
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce({ ...catalog(["B/new"]), remote });
+    const pinModels = vi.fn(noopPin);
+    const open = (workspacePath: string) =>
+      render({ workspacePath, models: { dsh: "B/new" }, pinModels });
+    await open("/repo-a");
+    await open(remote ? WS_REMOTE : "/repo-b");
+    await act(async () => stale.resolve(catalog(["A/old"])));
+    expect(latest.catalogs.dsh.models[0].id).toBe("B/new");
+    await open("/repo-a");
+    expect(latest.catalogs.dsh.models[0].id).toBe(remote ? "A/old" : "B/new");
+    expect(latest.pendingEngines.dsh).toBeUndefined();
+    expect(list).toHaveBeenCalledTimes(2);
+    if (!remote) expect(pinModels).not.toHaveBeenCalled();
+  });
+
+  it("部分目录只按供应商之后的完整模型名匹配裸名", async () => {
+    engines = [engineInfo("dsh", true)];
+    const pinModels = vi.fn(noopPin);
+    vi.mocked(ipc.getCliConfig).mockResolvedValue({} as CliConfig);
+    vi.mocked(ipc.listEngineModels)
+      .mockResolvedValueOnce(catalog(["openrouter/anthropic/claude"], false))
+      .mockResolvedValueOnce(catalog(["openrouter/anthropic/claude", "B/claude"], false));
+    await render({ models: { dsh: "claude" }, pinModels });
+    expect(latest.modelsByEngine.dsh.map((m) => m.id)).toEqual(["openrouter/anthropic/claude", "claude"]);
+    await act(async () => latest.refresh());
+    expect(latest.modelsByEngine.dsh.map((m) => m.id)).toEqual(["openrouter/anthropic/claude", "B/claude"]);
+    expect(pinModels).not.toHaveBeenCalled();
+  });
+
+  it("同端口重启后旧请求晚到不能覆盖，停用时不再查询", async () => {
+    const stale = Promise.withResolvers<EngineCatalog>();
+    const list = vi.mocked(ipc.listEngineModels)
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce(catalog(["B/two"]));
+    await show([engineInfo("dsh", true)]);
+    await ready();
+    await act(async () => stale.resolve(catalog(["A/one"])));
+    expect(latest.catalogs.dsh?.models[0]?.id).toBe("B/two");
+    await show([engineInfo("dsh", true, false)]);
+    await ready();
+    expect(list).toHaveBeenCalledTimes(2);
+    list.mockResolvedValueOnce(catalog(["C/new"]));
+    await show([engineInfo("dsh", true)]);
+    expect(latest.catalogs.dsh.models[0].id).toBe("C/new");
+  });
+
+  it("refreshStatus 并发时旧请求结束不提前清除 checking", async () => {
+    let host!: ReturnType<typeof useDshHost>;
+    function Settings() {
+      host = useDshHost();
+      return null;
+    }
+    const status = (running: boolean, port = 3080) => ({
+      installed: true, running, port, origin: `http://localhost:${port}`,
+    } as Awaited<ReturnType<typeof ipc.dshHostStatus>>);
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof ipc.dshHostStatus>>>();
+    const second = Promise.withResolvers<Awaited<ReturnType<typeof ipc.dshHostStatus>>>();
+    vi.mocked(ipc.dshHostStatus)
+      .mockResolvedValueOnce(status(false))
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    await act(async () => {
+      root.render(<Settings />);
+    });
+    expect(host.checking).toBe(false);
+    act(() => {
+      void host.refreshStatus(true);
+      void host.refreshStatus(true);
+    });
+    expect(host.checking).toBe(true);
+    await act(async () => first.resolve(status(false)));
+    expect(host.checking).toBe(true);
+    await act(async () => second.resolve(status(true)));
+    expect(host.checking).toBe(false);
+  });
 });

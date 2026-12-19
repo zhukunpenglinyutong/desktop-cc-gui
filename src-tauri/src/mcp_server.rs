@@ -59,7 +59,10 @@ struct Running {
 /// The user stopped a run in CC GUI (`key`: run or session id).
 pub fn note_interrupted(app: &tauri::AppHandle, key: &str) {
     if let Some(state) = app.try_state::<McpServerState>() {
-        state.runs.note_interrupted(key);
+        let processes = &app.state::<crate::AppState>().processes;
+        state
+            .runs
+            .note_interrupted(key, |id| processes.is_awaiting_followup(id));
     }
 }
 

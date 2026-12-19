@@ -2429,6 +2429,7 @@ pub(crate) async fn run_plan_decision(
         memory_bot: None,
         allowed_tools: None,
         no_tools: false,
+        workspace_extensions: false,
     };
     let mut built = super::codex::CodexEngine.host_command(&req, &bin)?;
     built.command.current_dir(&req.workspace);
@@ -2799,6 +2800,7 @@ mod tests {
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         };
         assert!(crate::engine::codex::CodexEngine
             .build_command(&request, &bin)
@@ -2885,6 +2887,7 @@ mod tests {
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         };
         let built = BuiltCommand {
             command,
@@ -3228,6 +3231,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                 memory_bot: None,
                 allowed_tools: None,
                 no_tools: false,
+                workspace_extensions: false,
             };
             let decision = (mode == "decision").then(|| DecisionCheck {
                 mode: "default",
@@ -3275,6 +3279,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         }
     }
 
@@ -4183,6 +4188,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         };
         let (core, _registry, emitter) = test_core();
         let mut state = TurnState::new(None);
@@ -4756,6 +4762,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         };
         let entry = |run_id: &str, pid: u32| ChildEntry {
             child: None,

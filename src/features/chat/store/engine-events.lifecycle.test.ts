@@ -460,6 +460,19 @@ describe("binding a run that outran the send result", () => {
     expect(filterInternalFrameDelta("run-late", '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>')).toBe("");
   });
 
+  it("waits for the ACK before binding a different id even with one candidate", async () => {
+    await pending("placeholder-2");
+    handleEngineEvents(
+      [{ runId: "run-late", sessionId: null, engine: "claude", seq: 1, kind: "delta", data: "" }],
+      fakeDeps(),
+    );
+
+    const frame = '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>';
+    expect(filterInternalFrameDelta("run-late", frame)).toBe(frame);
+    bindRunLifecycle("placeholder-2", "run-late");
+    expect(filterInternalFrameDelta("run-late", '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>')).toBe("");
+  });
+
   it("leaves an event unbound when two runs of the same engine are pending", async () => {
     await pending("placeholder-a");
     await pending("placeholder-b");
@@ -578,7 +591,73 @@ describe("binding a run that outran the send result", () => {
     expect(filterInternalFrameDelta("run-x", frame)).toBe(frame);
   });
 
-  it("drains the buffered prefix when ownership resolves before the send result", async () => {
+  it("drains the entire buffered prefix only when the ACK confirms ownership", async () => {
+    await pending("placeholder-a");
+    await pending("placeholder-b");
+    const key = "new:claude:/tmp/workspace";
+    const state = {
+      bySession: {
+        [key]: {
+          messages: [] as Array<{ role: string; text: string }>,
+          queue: [],
+          streaming: true,
+          interrupted: false,
+          error: null,
+          turnStartedAt: null,
+          activeModel: null,
+          activeEffort: null,
+          usage: null,
+          turnUsage: null,
+          nextBefore: null,
+          loading: false,
+        },
+      },
+      openTabs: [{ engine: "claude", sessionId: null, workspacePath: workspace.path }],
+      active: { engine: "claude", sessionId: null, workspacePath: workspace.path },
+      models: {},
+      efforts: {},
+      streamingByKey: { [key]: true },
+      retryingByKey: {},
+    };
+    const deps = {
+      set: (update: (current: typeof state) => Partial<typeof state>) =>
+        Object.assign(state, update(state)),
+      get: () => state,
+      drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(),
+      upsertSessionMeta: vi.fn(),
+    };
+    const snapshot = (seq: number, text: string) => ({
+      runId: "run-y",
+      sessionId: null,
+      engine: "claude",
+      seq,
+      kind: "message" as const,
+      data: { role: "assistant", text },
+    });
+
+    // Two same-engine sends make the first snapshot ambiguous: it is buffered.
+    handleEngineEvents([snapshot(1, "first")], deps as never);
+    // The other send resolves, but that cannot identify this event's owner.
+    bindRunLifecycle("placeholder-b", "run-late");
+    // A unique candidate still cannot claim a broadcast from another client.
+    handleEngineEvents([snapshot(2, "second")], deps as never);
+    expect(state.bySession[key].messages).toEqual([]);
+    handleEngineEvents(
+      [{ runId: "run-y", sessionId: null, engine: "claude", seq: 3, kind: "done", data: { usage: null } }],
+      deps as never,
+    );
+    expect(state.bySession[key].messages).toEqual([]);
+    bindRunLifecycle("placeholder-a", "run-y");
+    routeRun("run-y", key);
+    replayBufferedEngineEvents("run-y", deps as never);
+    await Promise.resolve();
+    unregisterRunLifecycle("run-y");
+
+    expect(state.bySession[key].messages.map((row) => row.text)).toEqual(["first", "second"]);
+  });
+
+  it("replays a buffered prefix once the send result identifies its run id", async () => {
     await pending("placeholder-a");
     await pending("placeholder-b");
     const key = "new:claude:/tmp/workspace";
