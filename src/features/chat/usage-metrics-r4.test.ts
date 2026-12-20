@@ -35,6 +35,7 @@ const { useChatStore } = await import("./store");
 const { sessionKey } = await import("./store/persistence");
 const { EMPTY_SESSION, rememberSettledRun, routeRun, runRouting, settledRuns, untrackRun } =
   await import("./store/stream");
+const { handleEngineEvents } = await import("./store/engine-events");
 
 const WS = "/tmp/ws";
 const ENGINE = "claude";
@@ -141,5 +142,84 @@ describe("late backend acknowledgement after an early terminal", () => {
     expect(state.streamingByKey[KEY]).toBe(true);
     expect(state.bySession[KEY]?.queue.map((item) => item.text)).toEqual(["later"]);
     expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("usage_step_id revision replacement", () => {
+  beforeEach(resetStore);
+
+  it("replaces an earlier usage report with the same usage_step_id instead of double-counting", () => {
+    const runId = "usage-rev-run";
+    routeRun(runId, KEY);
+    const deps = {
+      get: () => useChatStore.getState(),
+      set: useChatStore.setState,
+      drainQueue: () => {},
+      markUnseenIfBackground: () => {},
+      upsertSessionMeta: () => {},
+    };
+    const base = {
+      engine: ENGINE,
+      runId,
+      sessionId: SESSION,
+    };
+    handleEngineEvents(
+      [
+        {
+          ...base,
+          seq: 1,
+          kind: "usage",
+          data: {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_input_tokens: 40,
+            model_context_window: 128000,
+            usage_step_id: "step-1",
+          },
+        },
+        {
+          ...base,
+          seq: 2,
+          kind: "usage",
+          data: {
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_read_input_tokens: 60,
+            model_context_window: 128000,
+            usage_step_id: "step-1",
+          },
+        },
+        {
+          ...base,
+          seq: 3,
+          kind: "usage",
+          data: {
+            input_tokens: 50,
+            output_tokens: 10,
+            cache_read_input_tokens: 20,
+            usage_step_id: "step-2",
+          },
+        },
+        {
+          ...base,
+          seq: 4,
+          kind: "delta",
+          data: "done reply",
+        },
+        {
+          ...base,
+          seq: 5,
+          kind: "done",
+          data: { usage: null },
+        },
+      ],
+      deps,
+    );
+
+    const lastUsage = useChatStore.getState().bySession[KEY]?.messages.at(-1)?.usage as Record<string, unknown> | undefined;
+    expect(lastUsage?.input_tokens).toBe(170);
+    expect(lastUsage?.output_tokens).toBe(40);
+    expect(lastUsage?.cache_read_input_tokens).toBe(80);
+    expect(lastUsage?.model_context_window).toBe(128000);
   });
 });

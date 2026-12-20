@@ -554,8 +554,21 @@ fn add_historical_usage(previous: Option<Value>, next: Option<Value>) -> Option<
     let (Some(mut previous), Some(next)) = (previous.as_object().cloned(), next.as_object()) else {
         return Some(next.clone());
     };
+    let prev_has_input = previous.contains_key("input_tokens") || previous.contains_key("input");
+    let next_has_input = next.contains_key("input_tokens") || next.contains_key("input");
+    for key in ["cache_read_input_tokens", "cache_read"] {
+        if previous.contains_key(key) && !next.contains_key(key) && next_has_input {
+            previous.remove(key);
+        }
+    }
     for (key, value) in next {
         if USAGE_METADATA_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        if (key == "cache_read_input_tokens" || key == "cache_read")
+            && !previous.contains_key(key.as_str())
+            && prev_has_input
+        {
             continue;
         }
         let Some(count) = value.as_i64() else {
@@ -4928,5 +4941,33 @@ mod tests {
         assert_eq!(summary.last_ts, Some(1_700_000_001_000));
         assert_eq!(summary.message_count, 4);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn combine_turn_usage_keeps_window_and_latest_occupancy_while_adding_counters() {
+        let usage = combine_turn_usage(
+            Some(serde_json::json!({"input_tokens": 110, "model_context_window": 128000, "context_usage": {"occupancy": 110}})),
+            Some(serde_json::json!({"input_tokens": 120, "model_context_window": 128000, "context_usage": {"occupancy": 120}})),
+        )
+        .unwrap();
+        assert_eq!(usage["model_context_window"], 128000);
+        assert_eq!(usage["context_usage"]["occupancy"], 120);
+        assert_eq!(usage["input_tokens"], 230);
+    }
+
+    #[test]
+    fn opencode_tool_step_usage_is_included_in_final_reply_cache_rate() {
+        let first = opencode_usage(&serde_json::json!({"type": "step-finish", "tokens": {"input": 100, "output": 10, "cache": {"read": 90}}})).unwrap();
+        let second = opencode_usage(&serde_json::json!({"type": "step-finish", "tokens": {"input": 100, "output": 10, "cache": {"read": 10}}})).unwrap();
+        let usage = combine_turn_usage(Some(first), Some(second)).unwrap();
+        assert_eq!(usage["cache_read_input_tokens"].as_f64().unwrap() / usage["input_tokens"].as_f64().unwrap(), 0.5);
+    }
+
+    #[test]
+    fn opencode_tool_step_with_missing_cache_read_does_not_claim_cache_rate() {
+        let first = opencode_usage(&serde_json::json!({"type": "step-finish", "tokens": {"input": 100, "output": 10}})).unwrap();
+        let second = opencode_usage(&serde_json::json!({"type": "step-finish", "tokens": {"input": 100, "output": 10, "cache": {"read": 10}}})).unwrap();
+        let usage = combine_turn_usage(Some(first), Some(second)).unwrap();
+        assert!(usage.get("cache_read_input_tokens").is_none());
     }
 }
