@@ -1839,6 +1839,11 @@ mod tests {
                 ty: libc::c_uint,
             ) -> *mut libc::c_void;
             fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+            fn acl_get_entry(
+                acl: *mut libc::c_void,
+                entry_id: libc::c_int,
+                entry: *mut *mut libc::c_void,
+            ) -> libc::c_int;
             fn acl_to_text(
                 acl: *mut libc::c_void,
                 len_p: *mut libc::ssize_t,
@@ -1988,16 +1993,28 @@ mod tests {
         pub(super) fn assert_no_fd_acl(file: &std::fs::File) {
             use std::os::fd::AsRawFd;
             let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
-            let err = std::io::Error::last_os_error();
-            if !acl.is_null() {
+            if acl.is_null() {
+                let err = std::io::Error::last_os_error();
                 assert_eq!(
-                    unsafe { acl_free(acl) },
-                    0,
-                    "free unexpected ACL: {}",
-                    std::io::Error::last_os_error()
+                    err.raw_os_error(),
+                    Some(libc::ENOENT),
+                    "unexpected error checking cleared ACL: {err}"
                 );
+                return;
             }
-            assert!(acl.is_null(), "new export must have no extended ACL: {err}");
+            let mut entry: *mut libc::c_void = std::ptr::null_mut();
+            let result = unsafe { acl_get_entry(acl, 0, &mut entry) };
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                unsafe { acl_free(acl) },
+                0,
+                "free checked ACL: {}",
+                std::io::Error::last_os_error()
+            );
+            assert!(
+                result == -1 && err.raw_os_error() == Some(libc::EINVAL),
+                "new export must have no extended ACL entries (result={result}, err={err})"
+            );
         }
     }
 
@@ -2010,7 +2027,7 @@ mod tests {
         let source = std::fs::OpenOptions::new().read(true).write(true).open(&target).unwrap();
         macos_acl::set_path(&target, macos_acl::ACL_EXTENDED_DENY, macos_acl::ACL_WRITE_DATA, &[]);
         let before = macos_acl::text_for_fd(&source);
-        assert!(before.contains("everyone deny") && before.contains("write"), "fixture ACL: {before}");
+        assert!(before.contains(":everyone:") && before.contains(":deny:") && before.contains("write"), "fixture ACL: {before}");
         let original = source.metadata().unwrap();
         atomic_export_checked(&target, "new sensitive export", Some(&original), || Ok(())).unwrap();
         let saved = std::fs::File::open(&target).unwrap();
@@ -2040,7 +2057,8 @@ mod tests {
         );
         let before = macos_acl::text_for_path(&dir);
         assert!(
-            before.contains("everyone allow")
+            before.contains(":everyone:")
+                && before.contains(":allow:")
                 && before.contains("read")
                 && before.contains("file_inherit")
                 && before.contains("directory_inherit"),
