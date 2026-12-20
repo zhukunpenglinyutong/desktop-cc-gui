@@ -3984,9 +3984,9 @@ mod retry_lifecycle_tests {
         )
         .await;
         let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["delta", "done", "turn_resumed", "delta", "done"]);
-        assert_eq!(events[0]["data"], "parent started");
-        assert_eq!(events[3]["data"], "parent reply");
+        assert_eq!(kinds, ["message", "delta", "done", "message", "turn_resumed", "delta", "done"]);
+        assert_eq!(events[1]["data"], "parent started");
+        assert_eq!(events[5]["data"], "parent reply");
         let output = json!(events).to_string();
         assert!(!output.contains("read1") && !output.contains("child output"));
     }
@@ -4259,7 +4259,7 @@ mod retry_lifecycle_tests {
             .collect();
         assert_eq!(
             kinds,
-            ["delta", "done", "turn_resumed", "delta", "done"],
+            ["message", "delta", "done", "message", "turn_resumed", "delta", "done"],
             "{events:?}"
         );
         let text: String = events

@@ -65,7 +65,7 @@ function resultIndicatesBackgroundRunning(result: unknown): boolean {
  */
 export function deriveBackgroundTasks(messages: Message[], streaming: boolean, engine?: string): BackgroundTaskItem[] {
   const tasks: BackgroundTaskItem[] = [];
-  const nativeByTaskId = new Map<string, BackgroundTaskItem>();
+  const nativeByTaskId = new Map<string, BackgroundTaskItem[]>();
   const legacyByTaskId = new Map<string, BackgroundTaskItem>();
   const { turnStart, tools } = runRowsOf(messages);
   const reports = claudeTaskReports(messages);
@@ -78,7 +78,15 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean, e
     // TaskStop / kill_shell settles a tracked background task.
     if (head === "taskstop" || head === "task_stop" || head === "kill_shell" || head === "stop_background") {
       const targetId = argText(args.task_id) ?? argText(args.taskId) ?? argText(args.shell_id) ?? argText(args.id);
-      const target = targetId ? nativeByTaskId.get(targetId) ?? legacyByTaskId.get(targetId) : undefined;
+      const targetRunId = argText(args.run_id) ?? argText(args.runId);
+      const nativeMatches = targetId ? nativeByTaskId.get(targetId) : undefined;
+      const target = !targetId
+        ? undefined
+        : targetRunId
+          ? nativeMatches?.find((item) => item.nativeTaskRunId === targetRunId)
+          : nativeMatches
+            ? (nativeMatches.length === 1 ? nativeMatches[0] : undefined)
+            : legacyByTaskId.get(targetId);
       if (target && message.result != null && !resultIndicatesFailure(message.result)) {
         // TaskStop confirms the stop request, not successful completion of
         // the work. Keep the task out of the success count.
@@ -92,7 +100,15 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean, e
     // TaskOutput can update state/output of a tracked background task.
     if (head === "taskoutput" || head === "task_output" || head === "bash_output") {
       const targetId = argText(args.task_id) ?? argText(args.taskId) ?? argText(args.bash_id) ?? argText(args.id);
-      const target = targetId ? nativeByTaskId.get(targetId) ?? legacyByTaskId.get(targetId) : undefined;
+      const targetRunId = argText(args.run_id) ?? argText(args.runId);
+      const nativeMatches = targetId ? nativeByTaskId.get(targetId) : undefined;
+      const target = !targetId
+        ? undefined
+        : targetRunId
+          ? nativeMatches?.find((item) => item.nativeTaskRunId === targetRunId)
+          : nativeMatches
+            ? (nativeMatches.length === 1 ? nativeMatches[0] : undefined)
+            : legacyByTaskId.get(targetId);
       if (target) {
         const { output, stderr } = commandOutput(message.result);
         if (output !== undefined) target.output = output;
@@ -184,8 +200,15 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean, e
     };
     tasks.push(item);
     stateAt.set(item, i);
-    if (report) nativeByTaskId.set(report.id, item);
-    else if (textTaskId) legacyByTaskId.set(textTaskId, item);
+    if (report) {
+      const bucket = nativeByTaskId.get(report.id) ?? [];
+      const existingIdx = report.runId
+        ? bucket.findIndex((entry) => entry.nativeTaskRunId === report.runId)
+        : bucket.findIndex((entry) => entry.nativeTaskRunId === undefined);
+      if (existingIdx >= 0) bucket[existingIdx] = item;
+      else bucket.push(item);
+      nativeByTaskId.set(report.id, bucket);
+    } else if (textTaskId) legacyByTaskId.set(textTaskId, item);
   }
 
   for (const task of tasks) {

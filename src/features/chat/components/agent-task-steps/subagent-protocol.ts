@@ -412,9 +412,9 @@ type ClaudeTaskReport = {
 
 /** A successful TaskStop names a task id, optionally with a run id. Run-id'd
  *  reports are keyed by `id\0runId`; resolve the receipt to the single report
- *  it can confirm: an explicit run id, the only report for the task, or the
- *  only active one when an id was reused. Ambiguous reuse leaves every run
- *  untouched rather than stopping the wrong one. */
+ *  it can confirm: an explicit run id, or the only report for the task.
+ *  Ambiguous reuse (including a terminal old run plus a new active run) leaves
+ *  every run untouched rather than stopping the wrong one. */
 function stoppableClaudeReport(
   byId: Map<string, ClaudeTaskReport>,
   id: string,
@@ -427,8 +427,6 @@ function stoppableClaudeReport(
   }
   const matches = [...byId.entries()].filter(([, report]) => report.id === id);
   if (matches.length === 1) return { key: matches[0][0], report: matches[0][1] };
-  const active = matches.filter(([, report]) => report.state === "active");
-  if (active.length === 1) return { key: active[0][0], report: active[0][1] };
   return undefined;
 }
 

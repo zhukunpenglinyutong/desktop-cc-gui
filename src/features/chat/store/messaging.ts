@@ -321,8 +321,13 @@ export function createMessagingActions(
     const hookRunId = newId();
     const priorRoutes = new Set(routedRunsFor(key));
     // A backend that reuses a run id for this new turn must not inherit a
-    // rejected-stop intent remembered for the previous run.
+    // rejected-stop intent or prior settled state from the previous lifecycle.
     const staleRejectedStopRuns = new Set(rejectedStopRuns);
+    const staleSettledRuns = new Map(settledRuns);
+    const staleSettledByKey = new Map<string, Set<string>>();
+    for (const [k, s] of Object.entries(get().bySession)) {
+      if (s.settledRunIds?.length) staleSettledByKey.set(k, new Set(s.settledRunIds));
+    }
     // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
     const pendingSend = { cancelled: false, runId: hookRunId };
     pendingSends.set(key, pendingSend);
@@ -511,9 +516,31 @@ export function createMessagingActions(
       // early event already bound it) and adopt the native session id.
       bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
       settleLaunch(result.sessionId ?? tab.sessionId);
-      // A reused run id opens a new lifecycle: the old rejected-stop intent
-      // must not park this turn's queue.
+      // A reused run id opens a new lifecycle: clear stale rejected-stop intent
+      // and prior settled entries (only when unchanged since before invoke, so
+      // a turn that genuinely settled during invoke is still recognized).
       if (staleRejectedStopRuns.has(result.runId)) rejectedStopRuns.delete(result.runId);
+      const staleSettledRef = staleSettledRuns.get(result.runId);
+      const currentSettledRef = settledRuns.get(result.runId);
+      const reusedFromSettled =
+        (staleSettledRef !== undefined && staleSettledRef === currentSettledRef) ||
+        (currentSettledRef === undefined && [...staleSettledByKey.values()].some((ids) => ids.has(result.runId)));
+      if (reusedFromSettled) {
+        settledRuns.delete(result.runId);
+        set((s) => {
+          let changed = false;
+          const nextBySession = { ...s.bySession };
+          for (const [k, entry] of Object.entries(s.bySession)) {
+            if (!entry.settledRunIds?.includes(result.runId)) continue;
+            changed = true;
+            nextBySession[k] = {
+              ...entry,
+              settledRunIds: entry.settledRunIds.filter((id) => id !== result.runId),
+            };
+          }
+          return changed ? { bySession: nextBySession } : {};
+        });
+      }
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
         const ownerKey = runRouting.get(requestedRunId);
@@ -945,16 +972,17 @@ export function createMessagingActions(
       if (acceptedRuns.includes(runId)) rejectedStopRuns.delete(runId);
       else rejectedStopRuns.add(runId);
     }
-    // `interrupted` parks the queue while the request is pending. It does not
-    // mean the backend accepted the stop; restore it before replaying any
-    // terminal that arrived during the request. The rejected-stop intent
-    // recorded above keeps the queue parked through that replay.
-    if (!complete && [...terminalsByRun.values()].some((terminals) => terminals.length > 0)) {
-      patchSession(set, key, { interrupted: wasInterrupted });
-    }
     const pendingSendForKey = pendingSends.get(key);
     const shared = (pendingSendForKey && pendingSendForKey !== pendingSend)
       || [...runRouting].some(([runId, routed]) => routed === key && !deadRunIds.includes(runId));
+    // `interrupted` parks the queue while the request is pending (and stays true
+    // when Stop fails with no terminal so the queue stays parked and retryable,
+    // per store.test.ts). Restore it only before replaying a terminal that raced
+    // the request; the rejected-stop intent recorded above keeps the queue parked
+    // through that replay without falsely marking the turn cancelled.
+    if (!complete && !shared && [...terminalsByRun.values()].some((terminals) => terminals.length > 0)) {
+      patchSession(set, key, { interrupted: wasInterrupted });
+    }
     if (complete && !shared) settleInterruptedSession(key);
     // The runs are dead: drop their routing and usage entries so the maps
     // cannot grow forever. (A late done event would also remove them.)
@@ -971,7 +999,29 @@ export function createMessagingActions(
     void get().refreshSessionUsage(key);
     for (const [runId, terminals] of terminalsByRun) {
       interruptingRunTerminals.delete(runId);
-      if (terminals.length) handleEngineEvents(terminals, {
+      if (!terminals.length) continue;
+      const liveSend = pendingSends.get(key);
+      const superseded = Boolean(
+        (liveSend && liveSend !== pendingSend)
+        || [...runRouting].some(([otherId, routed]) => routed === key && otherId !== runId && !deadRunIds.includes(otherId)),
+      );
+      if (superseded && !acceptedRuns.includes(runId)) {
+        const last = terminals[terminals.length - 1];
+        const kind = last.kind === "done" ? "done" : "error";
+        runRouting.delete(runId);
+        rejectedStopRuns.delete(runId);
+        untrackRun(runId);
+        dropRunUsage(runId);
+        settledRuns.set(runId, { kind });
+        finishRunLifecycle(
+          runId,
+          kind === "done" ? "completed" : "failed",
+          kind === "error" && typeof last.data === "string" ? last.data : undefined,
+          last.sessionId,
+        );
+        continue;
+      }
+      handleEngineEvents(terminals, {
         set, get, drainQueue, markUnseenIfBackground,
         upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
         refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),

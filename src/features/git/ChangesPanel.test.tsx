@@ -374,6 +374,33 @@ describe("ChangesPanel Windows path matching", () => {
       staged: false,
     });
   });
+
+  it.each([
+    ["sibling-prefix mismatch", "C:/Repo2/src/feature/file.ts"],
+    ["drive mismatch", "D:/Repo/src/feature/file.ts"],
+  ])("does not open a diff for a %s requested path", async (_label, requestedPath) => {
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    useGitStore.setState({
+      statusByWorkspace: {
+        [repoRoot]: {
+          branch: "main", ahead: 0, behind: 0,
+          staged: [],
+          unstaged: [{ path: "src\\feature\\file.ts", status: "M" }],
+          untracked: [],
+        },
+      },
+      changesTarget: { workspacePath: repoRoot, path: requestedPath },
+      refresh,
+      loadBranches: vi.fn().mockResolvedValue(undefined),
+      openDiff: vi.fn(),
+    });
+
+    act(() => root.render(<ChangesPanel workspacePath={repoRoot} repoPath={repoRoot} />));
+    await act(async () => { await Promise.resolve(); });
+
+    expect(refresh).toHaveBeenCalledWith(repoRoot, true);
+    expect(useGitStore.getState().openDiff).not.toHaveBeenCalled();
+  });
 });
 
 describe("ChangesPanel outside a Git repository", () => {

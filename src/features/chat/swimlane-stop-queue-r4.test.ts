@@ -178,6 +178,47 @@ describe("Item 3: rejected Stop keeps the queued message parked", () => {
     }
   });
 
+  it("keeps message 2 queued and replays one error when error lands while session Stop is pending", async () => {
+    const { tab, key, runId, started, finished, dispose } = await prepareRun("stop-after-error", "run-after-error");
+    try {
+      const ack = Promise.withResolvers<boolean>();
+      vi.mocked(ipc.interruptSession).mockReturnValue(ack.promise);
+      const stopping = useChatStore.getState().interrupt(tab);
+      await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledWith(runId));
+
+      handleEngineEvents([{
+        runId, sessionId: tab.sessionId, engine: tab.engine, seq: 1,
+        kind: "error", data: "provider failed",
+      }], engineDeps());
+      await Promise.resolve();
+
+      expect(interruptingRunTerminals.get(runId)).toHaveLength(1);
+      expect(finished).toEqual([]);
+      expect(useChatStore.getState().bySession[key].error).toBeNull();
+      expect(useChatStore.getState().bySession[key].streaming).toBe(true);
+      expect(useChatStore.getState().bySession[key].queue.map((item) => item.id)).toEqual(["q-2"]);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+
+      ack.resolve(false);
+      await expect(stopping).resolves.toBe(false);
+      await Promise.resolve();
+
+      expect(interruptingRunTerminals.has(runId)).toBe(false);
+      expect(useChatStore.getState().bySession[key].queue.map((item) => item.id)).toEqual(["q-2"]);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(useChatStore.getState().bySession[key].error).toBe("provider failed");
+      expect(ipc.rescanSessions).toHaveBeenCalledTimes(1);
+      expect(finished).toEqual([{ turnId: started[0], status: "failed" }]);
+      expect(finished).toHaveLength(1);
+      expect(useChatStore.getState().bySession[key].streaming).toBe(false);
+      expect(useChatStore.getState().streamingByKey[key]).toBeFalsy();
+      expect(runRouting.has(runId)).toBe(false);
+      expect(rejectedStopRuns.has(runId)).toBe(false);
+    } finally {
+      dispose();
+    }
+  });
+
   it("clears rejected-stop intent when a later turn reuses the run id", async () => {
     const { tab, key, runId, started, finished, dispose } = await prepareRun("reuse-run-id", "run-reuse");
     try {
@@ -203,6 +244,78 @@ describe("Item 3: rejected Stop keeps the queued message parked", () => {
       expect(useChatStore.getState().bySession[key].streaming).toBe(false);
       expect(runRouting.has(runId)).toBe(false);
       expect(rejectedStopRuns.has(runId)).toBe(false);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("keeps interrupted true and queue parked when a rejected Stop has no terminal yet", async () => {
+    const { tab, key, runId, dispose } = await prepareRun("stop-rejected-no-terminal", "run-no-term");
+    try {
+      vi.mocked(ipc.interruptSession).mockResolvedValue(false);
+      await expect(useChatStore.getState().interrupt(tab)).resolves.toBe(false);
+      expect(useChatStore.getState().bySession[key].interrupted).toBe(true);
+      expect(useChatStore.getState().bySession[key].streaming).toBe(true);
+      expect(rejectedStopRuns.has(runId)).toBe(true);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("does not replay a rejected Stop terminal onto a newer live send on the same key", async () => {
+    const { tab, key, runId, finished, dispose } = await prepareRun("stop-rejected-superseded", "run-old");
+    try {
+      const ack = Promise.withResolvers<boolean>();
+      vi.mocked(ipc.interruptSession).mockReturnValue(ack.promise);
+      const stopping = useChatStore.getState().interrupt(tab);
+      await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledWith(runId));
+
+      handleEngineEvents([{
+        runId, sessionId: tab.sessionId, engine: tab.engine, seq: 1,
+        kind: "error", data: "old run failed",
+      }], engineDeps());
+
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "run-new", sessionId: tab.sessionId });
+      await useChatStore.getState().send("replacement", []);
+
+      ack.resolve(false);
+      await expect(stopping).resolves.toBe(false);
+      await Promise.resolve();
+
+      expect(useChatStore.getState().bySession[key].streaming).toBe(true);
+      expect(useChatStore.getState().bySession[key].error).toBeNull();
+      expect(runRouting.has(runId)).toBe(false);
+      expect(runRouting.get("run-new")).toBe(key);
+      expect(finished).toHaveLength(1);
+      expect(finished[0].status).toBe("failed");
+    } finally {
+      dispose();
+    }
+  });
+
+  it("clears settled state when a later turn reuses a normally completed run id", async () => {
+    const { tab, key, runId, finished, dispose } = await prepareRun("reuse-after-done", "run-reuse-done");
+    try {
+      handleEngineEvents([{
+        runId, sessionId: tab.sessionId, engine: tab.engine, seq: 1,
+        kind: "done", data: { usage: null },
+      }], engineDeps());
+      await Promise.resolve();
+      expect(finished).toHaveLength(1);
+
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: tab.sessionId });
+      await useChatStore.getState().send("turn 2", []);
+
+      const drainQueue = vi.fn();
+      handleEngineEvents([{
+        runId, sessionId: tab.sessionId, engine: tab.engine, seq: 2,
+        kind: "done", data: { usage: null },
+      }], engineDeps(drainQueue));
+      await Promise.resolve();
+
+      expect(drainQueue).toHaveBeenCalledWith(key);
+      expect(finished).toHaveLength(2);
+      expect(useChatStore.getState().bySession[key].streaming).toBe(false);
     } finally {
       dispose();
     }

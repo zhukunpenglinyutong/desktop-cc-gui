@@ -88,6 +88,26 @@ describe("native Claude task reports", () => {
     expect(graph.activeCount).toBe(1);
   });
 
+  it("leaves a reused task id active when a run-id-less TaskStop is ambiguous", () => {
+    const rows = [
+      { ...tool(1, "Bash", { command: "first", run_in_background: true }), toolCallId: "call-a" },
+      claudeTask(2, { id: "task1", run_id: "runA", tool_use_id: "call-a", status: "running", is_backgrounded: true }),
+      claudeTask(3, { id: "task1", run_id: "runA", status: "failed", summary: "old failure" }),
+      { ...tool(4, "Bash", { command: "second", run_in_background: true }), toolCallId: "call-b" },
+      claudeTask(5, { id: "task1", run_id: "runB", tool_use_id: "call-b", status: "running", is_backgrounded: true }),
+      tool(6, "TaskStop", { task_id: "task1" }, "stopped"),
+    ];
+    expect(deriveSessionRunGraph(rows, [], true, "claude").backgroundTasks).toMatchObject([
+      { nativeTaskId: "task1", nativeTaskRunId: "runA", state: "failed" },
+      { nativeTaskId: "task1", nativeTaskRunId: "runB", state: "active" },
+    ]);
+    const targeted = [...rows.slice(0, 5), tool(6, "TaskStop", { task_id: "task1", run_id: "runB" }, "stopped")];
+    expect(deriveSessionRunGraph(targeted, [], true, "claude").backgroundTasks).toMatchObject([
+      { nativeTaskId: "task1", nativeTaskRunId: "runA", state: "failed" },
+      { nativeTaskId: "task1", nativeTaskRunId: "runB", state: "stopped" },
+    ]);
+  });
+
   it("replays serialized Claude history with stable failure and background completion", () => {
     const rows: Message[] = JSON.parse(JSON.stringify([
       { ...tool(1, "Bash", { command: "exit 2" }, { isError: true, aggregatedOutput: "Exit code 2" }), toolCallId: "failed-call" },

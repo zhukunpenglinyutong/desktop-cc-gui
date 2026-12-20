@@ -105,8 +105,8 @@ impl ClaudeEngine {
             .lock()
             .ok()
             .and_then(|running| running.get(task_id).cloned());
-        if let Some(Some(run_id)) = active {
-            return Some(run_id);
+        if let Some(active_run_id) = active {
+            return active_run_id;
         }
         self.latest_task_runs
             .lock()
@@ -621,12 +621,22 @@ impl ClaudeEngine {
                         if let Ok(mut running) = self.running_background_tasks.lock() {
                             for (task_id, active_run_id) in running.iter() {
                                 if !current.get(task_id).is_some_and(|run_id| run_id == active_run_id) {
+                                    if let Ok(mut statuses) = self.task_statuses.lock() {
+                                        statuses.insert((task_id.clone(), active_run_id.clone()), "stopped".into());
+                                    }
                                     let mut report = serde_json::json!({ "task_id": task_id });
                                     if let Some(run_id) = active_run_id { report["run_id"] = Value::String(run_id.clone()); }
                                     push_task_report(&report, "stopped", None, out);
                                 }
                             }
-                            *running = current;
+                            *running = current.clone();
+                        }
+                        if let Ok(mut latest) = self.latest_task_runs.lock() {
+                            for (task_id, run_id) in &current {
+                                if run_id.is_some() {
+                                    latest.insert(task_id.clone(), run_id.clone());
+                                }
+                            }
                         }
                         for task in tasks {
                             push_task_report(task, "running", Some(true), out);
@@ -3195,5 +3205,108 @@ mod tests {
             matches!(out.as_slice(), [EngineEvent::Delta(text)] if text == "main"),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn run_id_less_terminal_clears_ambiguous_none_owner() {
+        use crate::engine::activity;
+
+        let run = "claude-rt2-none-owner";
+        let engine = ClaudeEngine::new();
+        activity::begin(run, "claude", 1);
+        let feed = |engine: &ClaudeEngine, value: serde_json::Value| {
+            let mut out = Vec::new();
+            engine.parse_line(&value.to_string(), &mut out);
+            for ev in &out {
+                activity::observe(run, "claude", ev);
+            }
+            out
+        };
+
+        feed(&engine, serde_json::json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "task1",
+            "run_id": "runA",
+            "is_backgrounded": true,
+        }));
+        feed(&engine, serde_json::json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "task1" }],
+        }));
+        assert!(activity::owns_claude_task(run, "task1", None));
+
+        let out = feed(&engine, serde_json::json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "task1",
+            "status": "completed",
+        }));
+        let owns_none = activity::owns_claude_task(run, "task1", None);
+        let owns_a = activity::owns_claude_task(run, "task1", Some("runA"));
+        activity::end(run);
+
+        assert!(out.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::ClaudeTask { id, status, details }
+                if id == "task1" && status == "completed" && details.get("run_id").is_none()
+        )), "expected run_id-less terminal, got {out:?}");
+        assert!(!owns_none);
+        assert!(!owns_a);
+    }
+
+    #[test]
+    fn roster_run_switch_updates_latest_and_blocks_stale_progress() {
+        use crate::engine::activity;
+
+        let run = "claude-rt2-roster-switch";
+        let engine = ClaudeEngine::new();
+        activity::begin(run, "claude", 1);
+        let feed = |engine: &ClaudeEngine, value: serde_json::Value| {
+            let mut out = Vec::new();
+            engine.parse_line(&value.to_string(), &mut out);
+            for ev in &out {
+                activity::observe(run, "claude", ev);
+            }
+            out
+        };
+
+        feed(&engine, serde_json::json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "task1",
+            "run_id": "runA",
+            "is_backgrounded": true,
+        }));
+        feed(&engine, serde_json::json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "task1", "run_id": "runB" }],
+        }));
+        let late = feed(&engine, serde_json::json!({
+            "type": "system",
+            "subtype": "task_progress",
+            "task_id": "task1",
+            "run_id": "runA",
+            "is_backgrounded": true,
+        }));
+        assert!(late.is_empty(), "late runA progress should be dropped, got {late:?}");
+
+        let done = feed(&engine, serde_json::json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "task1",
+            "status": "completed",
+        }));
+        let owns_b = activity::owns_claude_task(run, "task1", Some("runB"));
+        activity::end(run);
+
+        assert!(done.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::ClaudeTask { id, status, details }
+                if id == "task1" && status == "completed" && details.get("run_id").and_then(Value::as_str) == Some("runB")
+        )), "expected terminal attributed to runB, got {done:?}");
+        assert!(!owns_b);
     }
 }
