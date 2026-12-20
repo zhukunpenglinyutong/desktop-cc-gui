@@ -2058,7 +2058,7 @@ mod tests {
         let before = macos_acl::text_for_path(&dir);
         assert!(
             before.contains(":everyone:")
-                && before.contains(":allow:")
+                && before.contains(":allow,")
                 && before.contains("read")
                 && before.contains("file_inherit")
                 && before.contains("directory_inherit"),
