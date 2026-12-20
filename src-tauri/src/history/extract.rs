@@ -34,32 +34,68 @@ pub fn parse_session_file(
     ))
 }
 
-/// Strict Claude parsing used by Markdown export. The history view keeps its
-/// line-level tolerance, while export must reject an incomplete transcript.
-pub(crate) fn parse_claude_session_for_export(
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXPORT_AFTER_FIRST_LINE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn export_engine_label(engine: &str) -> &str {
+    match engine {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        _ => engine,
+    }
+}
+
+/// Strict single-pass session parsing used by Markdown export for every engine.
+/// History browsing keeps its line-level tolerance, while export opens the file
+/// once and rejects any I/O error or malformed/truncated record so an incomplete
+/// transcript can never overwrite an existing export.
+pub(crate) fn parse_session_file_for_export(
+    engine: &str,
     path: &Path,
     accepted_internal_frames: &HashSet<String>,
 ) -> Result<ParsedSession, String> {
-    let reader = open_line_reader("claude", path)?;
-    let extract = extractor_for("claude", ImageMode::Collect);
+    if engine == "agy" {
+        return super::agy::parse_agy_session_for_export(path, accepted_internal_frames);
+    }
+    if engine == "opencode" {
+        return parse_opencode_session_strict(path, accepted_internal_frames);
+    }
+    let label = export_engine_label(engine);
+    let reader = open_line_reader(engine, path)?;
+    let extract = extractor_for(engine, ImageMode::Collect);
     let mut rows = Vec::new();
-    for (line, text) in reader.lines().enumerate() {
-        let text = text.map_err(|error| {
-            format!("read Claude transcript {} line {}: {error}", path.display(), line + 1)
-        })?;
-        if text.trim().is_empty() {
-            continue;
-        }
-        let value = serde_json::from_str::<Value>(text.trim()).map_err(|error| {
-            format!("incomplete Claude transcript {} line {}: {error}", path.display(), line + 1)
-        })?;
-        for row in extract(&value) {
+    let mut emit = |value: &Value| {
+        for row in extract(value) {
             if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
                 rows.push(row);
             }
         }
+    };
+    for (line, text) in reader.lines().enumerate() {
+        let text = text.map_err(|error| {
+            format!("incomplete {label} transcript {} line {}: {error}", path.display(), line + 1)
+        })?;
+        #[cfg(test)]
+        if line == 0 {
+            if let Some(hook) = EXPORT_AFTER_FIRST_LINE_HOOK.with(|h| h.borrow_mut().take()) {
+                hook();
+            }
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value = serde_json::from_str::<Value>(trimmed).map_err(|error| {
+            format!("incomplete {label} transcript {} line {}: {error}", path.display(), line + 1)
+        })?;
+        emit(&value);
     }
-    if rows.is_empty() {
+    // Flush any deferred extractor state (e.g. Codex's pending assistant row).
+    emit(&Value::Null);
+    if engine == "claude" && rows.is_empty() {
         return Err(format!("incomplete Claude transcript {}: no messages parsed", path.display()));
     }
     Ok(fold_rows(rows))
@@ -2695,6 +2731,13 @@ fn opencode_message_rows(
         out.push(row);
     }
     out
+}
+
+fn parse_opencode_session_strict(
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    parse_opencode_session(path, accepted_internal_frames)
 }
 
 fn parse_opencode_session(

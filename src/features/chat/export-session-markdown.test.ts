@@ -98,6 +98,14 @@ describe("exportSessionMarkdown", () => {
     expect(useChatStore.getState().actionError).toBe("Could not export Markdown. Read failed");
   });
 
+  it.each(["pi", "omp"])("does not call exportMarkdownFile when a %s export snapshot fails completeness checks", async (engine) => {
+    vi.mocked(ipc.loadMarkdownPage).mockRejectedValueOnce(new Error(`incomplete ${engine} transcript line 2`));
+    await exportSessionMarkdown({ ...session, engine });
+    expect(ipc.exportMarkdownFile).not.toHaveBeenCalled();
+    expect(ipc.discardMarkdownExport).toHaveBeenCalledExactlyOnceWith(token);
+    expect(useChatStore.getState().actionError).toContain(`incomplete ${engine} transcript`);
+  });
+
   it("fails when the history cursor stops making progress", async () => {
     vi.mocked(ipc.loadMarkdownPage).mockResolvedValue(latest);
     await exportSessionMarkdown(session);

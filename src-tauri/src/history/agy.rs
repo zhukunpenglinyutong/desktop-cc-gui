@@ -32,12 +32,34 @@ pub(super) fn parse_agy_session(
     accepted_internal_frames: &HashSet<String>,
 ) -> ParsedSession {
     let id = conversation_id(path);
-    let mut users = load_user_turns(id.as_deref());
+    let users = load_user_turns(id.as_deref());
+    let steps = load_steps(path);
+    build_agy_session(steps, users, accepted_internal_frames)
+}
+
+/// Strict Antigravity parsing used by Markdown export. Unlike browsing, any
+/// unreadable or malformed database/history record fails closed so an
+/// incomplete export never overwrites an existing file.
+pub(super) fn parse_agy_session_for_export(
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    let id = conversation_id(path);
+    let users = load_user_turns_strict(id.as_deref())?;
+    let steps = load_steps_strict(path)?;
+    Ok(build_agy_session(Some(steps), users, accepted_internal_frames))
+}
+
+fn build_agy_session(
+    steps: Option<Vec<(i64, Vec<u8>)>>,
+    mut users: Vec<UserTurn>,
+    accepted_internal_frames: &HashSet<String>,
+) -> ParsedSession {
     let mut user_iter = users.drain(..);
     let mut messages = Vec::new();
     let mut seq = 0i64;
 
-    if let Some(steps) = load_steps(path) {
+    if let Some(steps) = steps {
         for (step_type, payload) in steps {
             match step_type {
                 STEP_USER => {
@@ -204,6 +226,63 @@ fn summary_row(path: &Path) -> Option<(String, String, i64)> {
         },
     )
     .ok()
+}
+
+fn load_user_turns_strict(conversation_id: Option<&str>) -> Result<Vec<UserTurn>, String> {
+    let Some(id) = conversation_id else {
+        return Ok(Vec::new());
+    };
+    let path = crate::engine::agy::agy_home().join("history.jsonl");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("incomplete agy history {}: {error}", path.display())),
+    };
+    let mut out = Vec::new();
+    for (line, raw) in text.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row = serde_json::from_str::<HistoryLine>(trimmed).map_err(|error| {
+            format!("incomplete agy history {} line {}: {error}", path.display(), line + 1)
+        })?;
+        if row.conversation_id.as_deref() != Some(id) {
+            continue;
+        }
+        let Some(display) = row
+            .display
+            .as_deref()
+            .map(crate::history::normalize_text_line_endings)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        out.push(UserTurn {
+            text: display,
+            ts_ms: row.timestamp,
+        });
+    }
+    Ok(out)
+}
+
+fn load_steps_strict(path: &Path) -> Result<Vec<(i64, Vec<u8>)>, String> {
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("incomplete agy transcript {}: {error}", path.display()))?;
+    let mut stmt = conn
+        .prepare("SELECT step_type, step_payload FROM steps ORDER BY idx")
+        .map_err(|error| format!("incomplete agy transcript {}: {error}", path.display()))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+        .map_err(|error| format!("incomplete agy transcript {}: {error}", path.display()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(
+            row.map_err(|error| format!("incomplete agy transcript {}: {error}", path.display()))?,
+        );
+    }
+    Ok(out)
 }
 
 fn load_steps(path: &Path) -> Option<Vec<(i64, Vec<u8>)>> {

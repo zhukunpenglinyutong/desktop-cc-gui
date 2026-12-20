@@ -818,63 +818,24 @@ pub(super) fn load_session_page_blocking(
     Ok(page_from_cached(&cached, limit, before_seq))
 }
 
-/// Codex export snapshots fail closed on malformed or truncated JSONL records,
-/// while history browsing keeps skipping bad lines. A genuinely empty snapshot
-/// is complete and remains exportable.
-fn validate_codex_export_snapshot(path: &Path) -> Result<(), String> {
-    use std::io::BufRead;
-    let reader = super::extract::open_line_reader("codex", path)?;
-    for (line, text) in reader.lines().enumerate() {
-        let text = text.map_err(|error| {
-            format!(
-                "incomplete Codex transcript {} line {}: {error}",
-                path.display(),
-                line + 1
-            )
-        })?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        serde_json::from_str::<serde_json::Value>(trimmed).map_err(|error| {
-            format!(
-                "incomplete Codex transcript {} line {}: {error}",
-                path.display(),
-                line + 1
-            )
-        })?;
-    }
-    Ok(())
-}
-
 fn parse_export_snapshot(
     engine: &str,
     path: &Path,
     accepted_frames: &HashSet<String>,
 ) -> Result<ParsedSession, String> {
-    match engine {
-        "claude" => super::extract::parse_claude_session_for_export(path, accepted_frames),
-        "codex" => {
-            validate_codex_export_snapshot(path)?;
-            parse_session_file(engine, path, accepted_frames)
-        }
-        _ => parse_session_file(engine, path, accepted_frames),
-    }
+    super::extract::parse_session_file_for_export(engine, path, accepted_frames)
 }
 
-/// Force one fresh parse and retain it for every page of a local export.
+/// Force one fresh strict parse and retain it for every page of a local export.
 pub(super) fn local_markdown_snapshot(
     db: &crate::db::Db, engine: &str, session_id: &str,
 ) -> Result<Arc<CachedSession>, String> {
     let path = session_file_path(db, engine, session_id)?;
-    let (frames, signature) = db.accepted_internal_frames(engine, session_id)?;
-    if matches!(engine, "claude" | "codex") {
-        let mut parsed = parse_export_snapshot(engine, &path, &frames)?;
-        super::images::externalize_messages(&mut parsed.messages);
-        let fold = subagent_fold(&parsed.messages);
-        return Ok(Arc::new(CachedSession { parsed, fold, footprint: 0 }));
-    }
-    cached_session(engine, &path, &frames, &signature, true)
+    let (frames, _signature) = db.accepted_internal_frames(engine, session_id)?;
+    let mut parsed = parse_export_snapshot(engine, &path, &frames)?;
+    super::images::externalize_messages(&mut parsed.messages);
+    let fold = subagent_fold(&parsed.messages);
+    Ok(Arc::new(CachedSession { parsed, fold, footprint: 0 }))
 }
 
 /// Sync body of `load_remote_session_page`, once the remote transcript is
@@ -3119,6 +3080,80 @@ mod tests {
             assert!(error.contains("incomplete Codex transcript"), "{error}");
             let page = load_session_page_blocking(&db, "codex", &id, None, None, true).unwrap();
             assert_eq!(page.messages.len(), index);
+        }
+    }
+
+    #[test]
+    fn codex_export_snapshot_reads_one_file_across_replacement() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let id = "codex-swap-during-export";
+        let file = scratch.0.join(format!("{id}.jsonl"));
+        let replacement = scratch.0.join(format!("{id}-new.jsonl"));
+        let original = format!("{CODEX_USER_RECORD}\n{CODEX_COMPLETE_ASSISTANT_RECORD}\n");
+        let swapped = format!(
+            "{}\n{}",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"swapped question"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"half""#
+        );
+        std::fs::write(&file, &original).unwrap();
+        std::fs::write(&replacement, &swapped).unwrap();
+        register_history_source(&db, "codex", id, &file);
+
+        let target = file.clone();
+        super::extract::EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let _ = std::fs::rename(&replacement, &target);
+            }));
+        });
+
+        match local_markdown_snapshot(&db, "codex", id) {
+            Ok(snapshot) => {
+                let page = page_from_cached(&snapshot, None, None);
+                assert_eq!(page.messages.len(), 2);
+                assert_eq!(page.messages[0].text, "hello");
+                assert_eq!(page.messages[1].text, "complete");
+                assert!(page.messages.iter().all(|m| !m.text.contains("swapped")));
+            }
+            Err(error) => assert!(error.contains("incomplete Codex transcript"), "{error}"),
+        }
+    }
+
+    #[test]
+    fn pi_and_omp_export_snapshots_reject_corrupt_and_partial_transcripts() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let user = r#"{"type":"message","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}"#;
+        let partial_assistant = r#"{"type":"message","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"truncated"}]"#;
+        for engine in ["pi", "omp"] {
+            for (kind, content, expected_browse_rows) in [
+                ("whole", partial_assistant.to_string(), 0usize),
+                ("partial", format!("{user}\n{partial_assistant}"), 1usize),
+            ] {
+                let id = format!("{engine}-corrupt-{kind}");
+                let file = scratch.0.join(format!("{id}.jsonl"));
+                std::fs::write(&file, &content).unwrap();
+                register_history_source(&db, engine, &id, &file);
+                let error = local_markdown_snapshot(&db, engine, &id)
+                    .err()
+                    .expect("corrupt/partial transcript export must fail closed");
+                assert!(error.contains(&format!("incomplete {engine} transcript")), "{error}");
+                let remote_error = markdown_snapshot_from_bytes(
+                    &scratch.0,
+                    engine,
+                    &HashSet::new(),
+                    content.as_bytes(),
+                )
+                .err()
+                .expect("remote corrupt/partial transcript export must fail closed");
+                assert!(remote_error.contains(&format!("incomplete {engine} transcript")), "{remote_error}");
+                // History browsing stays tolerant.
+                let page = load_session_page_blocking(&db, engine, &id, None, None, true).unwrap();
+                assert_eq!(page.messages.len(), expected_browse_rows);
+            }
+            let empty = markdown_snapshot_from_bytes(&scratch.0, engine, &HashSet::new(), b"")
+                .expect("genuinely empty snapshot stays exportable");
+            assert!(page_from_cached(&empty, None, None).messages.is_empty());
         }
     }
 

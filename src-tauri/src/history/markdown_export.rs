@@ -440,6 +440,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pi_and_omp_corrupted_transcripts_preserve_destination_bytes() {
+        let user = r#"{"type":"message","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}"#;
+        let partial = r#"{"type":"message","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"truncated"}]"#;
+        for engine in ["pi", "omp"] {
+            for (kind, transcript) in [("whole", partial.to_string()), ("partial", format!("{user}\n{partial}"))] {
+                let scratch = crate::plugins::test_support::Scratch::new();
+                let target = scratch.path(&format!("{engine}-{kind}.md"));
+                let original = b"previous complete export\0\xfe";
+                fs::write(&target, original).unwrap();
+                let exports = MarkdownExports::default();
+                let token = exports.authorize(Some(target.clone()), None).unwrap().unwrap();
+                let export = exports.snapshot_export(&token).unwrap();
+                let result = export.snapshot_page(None, async {
+                    reader::markdown_snapshot_from_bytes(
+                        &scratch.0,
+                        engine,
+                        &Default::default(),
+                        transcript.as_bytes(),
+                    )
+                }).await;
+                assert!(result.is_err_and(|error| error.contains(&format!("incomplete {engine} transcript"))));
+                assert_eq!(fs::read(&target).unwrap(), original);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn partially_corrupted_claude_transcript_preserves_destination_bytes() {
         let scratch = crate::plugins::test_support::Scratch::new();
         let target = scratch.path("corrupt-partial.md");
