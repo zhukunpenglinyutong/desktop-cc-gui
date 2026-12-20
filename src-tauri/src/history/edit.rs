@@ -757,12 +757,6 @@ pub(crate) fn preserve_source_permissions(source: &File, staged: &File) -> Resul
         }
         #[cfg(target_os = "macos")]
         {
-            use std::os::fd::AsRawFd;
-            unsafe extern "C" {
-                fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
-                fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
-                fn acl_delete_fd_np(fd: libc::c_int, ty: libc::c_int) -> libc::c_int;
-            }
             // fcopyfile SECURITY copies ownership/mode and the native extended
             // ACL, never the data. No chmod follows and clears its ACL mask.
             if unsafe { libc::fcopyfile(source.as_raw_fd(), staged.as_raw_fd(), std::ptr::null_mut(), libc::COPYFILE_SECURITY) } != 0 {
@@ -782,19 +776,19 @@ pub(crate) fn preserve_source_permissions(source: &File, staged: &File) -> Resul
                     }
                 } else {
                     unsafe { acl_free(staged_acl); }
-                    if unsafe { acl_delete_fd_np(staged.as_raw_fd(), 0x0000_0100) } != 0 {
-                        return Err(format!("remove inherited native ACL: {}", std::io::Error::last_os_error()));
+                    let empty = unsafe { acl_init(0) };
+                    if empty.is_null() {
+                        return Err(format!("create empty native ACL: {}", std::io::Error::last_os_error()));
+                    }
+                    let result = unsafe { acl_set_fd(staged.as_raw_fd(), empty) };
+                    let error = std::io::Error::last_os_error();
+                    unsafe { acl_free(empty); }
+                    if result != 0 {
+                        return Err(format!("remove inherited native ACL: {error}"));
                     }
                 }
-                let check = unsafe { acl_get_fd(staged.as_raw_fd()) };
-                if !check.is_null() {
-                    unsafe { acl_free(check); }
-                    return Err("inherited native ACL remains on staged export".into());
-                }
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::ENOENT) {
-                    return Err(format!("verify staged native ACL removal: {err}"));
-                }
+                check_private_macos_acl(staged)
+                    .map_err(|e| format!("verify staged native ACL removal: {e}"))?;
             } else {
                 unsafe { acl_free(source_acl); }
             }
