@@ -25,9 +25,10 @@ use std::sync::Arc;
 use super::{parse_session_file, parse_ts_ms_str};
 
 /// v2 added Pi/OMP compaction rows. v3 also reclassifies Codex summaries
-/// and filters accepted internal frames from summaries. Old stamps stay
+/// and filters accepted internal frames from summaries. v4 corrects Codex
+/// summary/answer pairing across turn boundaries. Old stamps stay
 /// valid for unaffected sessions (see PENDING_FROM).
-const INDEX_VERSION: &str = "3";
+const INDEX_VERSION: &str = "4";
 
 /// Stamp written when a session's file cannot be parsed. Bound to
 /// INDEX_VERSION, so an index-format upgrade retries every failure once;
@@ -100,14 +101,15 @@ const PENDING_FROM: &str = "
     FROM sessions s
     LEFT JOIN fts_state f ON f.engine = s.engine AND f.session_id = s.session_id
     WHERE f.version IS NULL
-       OR (f.version NOT IN (?1, ?2) AND (
-              f.version NOT IN ('1', 'failed:1', '2', 'failed:2')
-              OR s.engine IN ('pi', 'omp', 'codex')
-              OR (s.engine='claude' AND EXISTS (
-                  SELECT 1 FROM accepted_internal_frames a
-                  WHERE a.engine=s.engine AND a.session_id=s.session_id
-              ))
-          ))
+       OR (f.version NOT IN (?1, ?2) AND CASE
+              WHEN f.version IN ('3', 'failed:3') THEN s.engine='codex'
+              WHEN f.version IN ('1', 'failed:1', '2', 'failed:2') THEN
+                  s.engine IN ('pi', 'omp', 'codex')
+                  OR (s.engine='claude' AND EXISTS (
+                      SELECT 1 FROM accepted_internal_frames a
+                      WHERE a.engine=s.engine AND a.session_id=s.session_id
+                  ))
+              ELSE 1 END)
        OR f.file_size != s.file_size
        OR f.file_mtime_ms != s.file_mtime_ms";
 
@@ -611,7 +613,7 @@ const VISIBLE_INDEXED_ROW: &str = "(
     OR EXISTS (
         SELECT 1 FROM fts_state f
         WHERE f.engine=m.engine AND f.session_id=m.session_id
-          AND (f.version=?1 OR (m.role='assistant' AND f.version IN ('1', '2')))
+          AND (f.version=?1 OR (f.version='3' AND m.engine!='codex') OR (m.role='assistant' AND f.version IN ('1', '2')))
     )
     OR instr(m.text, '<CCGUI_INTERNAL_')=0
 )";
@@ -1181,6 +1183,66 @@ mod tests {
             let page = search(&db, term, None, None).unwrap();
             assert_eq!(page.hits.len(), 1);
             assert_eq!(page.hits[0].role, "__compact_summary__");
+        }
+    }
+
+    /// #1631 review: a frame registered as hidden must not come back through the
+    /// compaction summary that only exists to draw the grey line. Codex writes the
+    /// same body into the summary turn and into `compacted.payload.message`, and
+    /// both have to lose it on the way to the index.
+    #[test]
+    fn codex_compacted_summary_drops_only_accepted_internal_frames() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let accepted = r#"<CCGUI_INTERNAL_a>{"note":"hiddenphrase保密"}</CCGUI_INTERNAL_a>"#;
+        let ordinary = r#"<CCGUI_INTERNAL_b>{"note":"visiblephrase"}</CCGUI_INTERNAL_b>"#;
+        let body = format!("summary {accepted} {ordinary}");
+        let lines = vec![
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}).to_string(),
+            serde_json::json!({"type":"response_item","payload":{
+                "type":"message","id":"m2","role":"assistant",
+                "content":[{"type":"output_text","text":body}],
+                "internal_chat_message_metadata_passthrough":{"turn_id":"b"}}}).to_string(),
+            serde_json::json!({"type":"token_usage_record","payload":{"turn_id":"b","response_id":"r2"}}).to_string(),
+            serde_json::json!({"type":"event_msg","payload":{"type":"token_count",
+                "info":{"last_token_usage":{"total_tokens":4200}}}}).to_string(),
+            serde_json::json!({"type":"compacted","payload":{
+                "compaction_response_id":"r2",
+                "message":format!("CLI prefix\n{body}"),
+                "latest_token_usage_record":{"turn_id":"b","response_id":"r2"}}}).to_string(),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"b"}}).to_string(),
+        ];
+        let path = write_session_file(&scratch, "codex-compacted.jsonl", &lines);
+        let (size, mtime) = super::super::stat_signature(&path).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, message_count)
+             VALUES('codex', 'compacted', '/ws', ?1, ?2, ?3, 1)",
+            rusqlite::params![path.to_string_lossy(), size, mtime],
+        ).unwrap();
+        // Nothing recorded yet: the summary is ordinary text and is searchable.
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert_eq!(search(&db, "hiddenphrase", None, None).unwrap().hits.len(), 1);
+        db.record_accepted_internal_frame_hash(
+            "codex",
+            "compacted",
+            &super::super::internal_frame_hash(accepted),
+            "/ws",
+        ).unwrap();
+        // Registration alone invalidates the index. Even before it is rebuilt,
+        // the old content must not be searchable through either search path.
+        for term in ["hiddenphrase", "保密"] {
+            assert!(search(&db, term, None, None).unwrap().hits.is_empty(), "{term}");
+        }
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        for term in ["hiddenphrase", "保密"] {
+            assert!(search(&db, term, None, None).unwrap().hits.is_empty(), "{term}");
+        }
+        // The unregistered frame and the summary that carries it stay
+        // searchable, so the filter drops the recorded frame only.
+        for term in ["summary", "visiblephrase"] {
+            let page = search(&db, term, None, None).unwrap();
+            assert_eq!(page.hits.len(), 1, "{term}");
+            assert_eq!(page.hits[0].role, "__compact_summary__", "{term}");
         }
     }
 

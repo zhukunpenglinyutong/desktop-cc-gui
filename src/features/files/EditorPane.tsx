@@ -558,6 +558,9 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
           <MarkdownPreview
             path={path}
             draft={draft}
+            // The source belongs to the body on screen, not to the path: the
+            // remote reader that served it may already be gone.
+            remote={content.readOnly === true}
             active={isActiveTab}
             searchOpen={previewSearchOpen}
             onSearchOpenChange={setPreviewSearchOpen}

@@ -1250,7 +1250,7 @@ describe("host compaction rows", () => {
 
     expect(curtains().length).toBe(1);
     const line = curtains()[0];
-    expect(line.textContent).toBe(hintText());
+    expect(line.textContent).toBe("< 已请求压缩上下文 >");
     expect(line.querySelector("span")?.className).toContain("text-text-tertiary");
     expect(line.className).toContain("justify-end");
   });
@@ -1297,6 +1297,61 @@ describe("host compaction rows", () => {
     expect(curtains().length).toBe(1);
     expect(curtains()[0].textContent).toBe(`< ${i18n.t("chat.compactedContext")} >`);
     expect(container.textContent).not.toContain(SUMMARY_TEXT);
+  });
+
+  it("folds a compaction command and its own summary into one finished line", async () => {
+    // The pre-#1623 shape: `/compact` went out as an ordinary message, so the
+    // transcript keeps the command row *and* the summary of that same
+    // compaction. The user row stays in the store — fork cuts count it — but
+    // the timeline draws one line, and it is past tense: the compaction is over.
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "继续", ts: null },
+      { seq: 2, role: "user", text: "/compact", ts: null },
+      { seq: 3, role: "__compact_summary__", compactCommandSeq: 2, text: SUMMARY_TEXT, ts: null },
+      { seq: 4, role: "assistant", text: "接着做。", ts: null },
+    ];
+    await renderCompacting(messages, null, false);
+
+    expect(curtains().length).toBe(1);
+    expect(curtains()[0].textContent).toBe(`< ${i18n.t("chat.compactedContext")} >`);
+    expect(container.textContent).not.toContain(SUMMARY_TEXT);
+    expect(container.textContent).not.toContain(i18n.t("chat.compactingContext"));
+    expect(container.textContent).toContain("接着做。");
+    expect(messages).toHaveLength(4);
+  });
+
+  it("distinguishes a live command, an unconfirmed request and its own completion", async () => {
+    const old: Message = { seq: 1, role: "user", text: "/compact", ts: null };
+    const current: Message = { ...old, seq: 2 };
+    const messages = [old, current];
+    const labels = () => Array.from(curtains(), line => line.textContent);
+    const requested = "< 已请求压缩上下文 >";
+    const finished = "< 已压缩上下文 >";
+    await renderCompacting(messages, { automatic: false, startedAt: 1 }, true);
+    expect(labels()).toEqual([requested, hintText()]);
+    await renderCompacting(messages, null, false);
+    expect(labels()).toEqual([requested, requested]);
+    const marker: Message = { seq: 3, role: COMPACT_SUMMARY_ROLE, text: SUMMARY_TEXT, ts: null };
+    await renderCompacting([...messages, marker], null, false);
+    expect(labels()).toEqual([requested, requested, finished]);
+    await renderCompacting([...messages, { ...marker, compactCommandSeq: 2 }], null, false);
+    expect(labels()).toEqual([requested, finished]);
+    await renderCompacting(messages, null, false);
+    expect(labels()).toEqual([requested, requested]);
+  });
+
+  it("keeps the later completion separate across a hidden resume request", async () => {
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "/compact", ts: null },
+      { seq: 2, role: "user", text: i18n.t("chat.autoCompactResume"), ts: null },
+      { seq: 3, role: COMPACT_SUMMARY_ROLE, text: SUMMARY_TEXT, ts: null },
+    ];
+    await renderCompacting(messages, null, false);
+    expect(Array.from(curtains(), line => line.textContent)).toEqual([
+      "< 已请求压缩上下文 >", "< 已压缩上下文 >",
+    ]);
+    expect(container.textContent).not.toContain(SUMMARY_TEXT);
+    expect(container.textContent).not.toContain(i18n.t("chat.autoCompactResume"));
   });
 
   // The role is the identity: a user message that merely quotes the header is

@@ -8,8 +8,18 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { Streamdown, type Components, type StreamdownTranslations } from "streamdown";
-import type { ImgHTMLAttributes, AnchorHTMLAttributes } from "react";
+import {
+  Streamdown,
+  defaultRehypePlugins,
+  defaultRemarkPlugins,
+  type Components,
+  type StreamdownTranslations,
+} from "streamdown";
+import type {
+  ImgHTMLAttributes,
+  AnchorHTMLAttributes,
+  ComponentProps,
+} from "react";
 import { code } from "@streamdown/code";
 import { math } from "@streamdown/math";
 import { mermaid } from "@streamdown/mermaid";
@@ -18,7 +28,13 @@ import "katex/dist/katex.min.css";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
 import { FindOnlyPanel } from "@/components/base/find-panel/find-only-panel";
 import { useFilesStore } from "@/features/files/store";
-import { fileUrl, openExternal } from "@/lib/platform";
+import { openExternal } from "@/lib/platform";
+import {
+  markdownImageRehypePlugin,
+  normalizePathSegments,
+  preserveMarkdownSharePaths,
+  schemeRelativeToHttps,
+} from "./markdown-image-src";
 import {
   clearMarkdownSearchHighlights,
   findMarkdownMatches,
@@ -29,66 +45,57 @@ import {
 // Plugins are stateless singletons; a module-level reference keeps the
 // Streamdown `plugins` prop stable across renders.
 const PLUGINS = { code, math, mermaid, cjk };
+const REMARK_PLUGINS = [...Object.values(defaultRemarkPlugins), preserveMarkdownSharePaths];
 // External links are handed to the OS browser by the `a` override below;
 // Streamdown's link-safety modal would be a second, redundant gate.
 const LINK_SAFETY = { enabled: false };
-
-const BROWSER_LOADABLE_SRC_RE = /^(?:https?:|data:|blob:|asset:)/i;
 
 /** 预览正文内的链接样式（index.css 的 .md-preview-link）：沿用聊天
  *  Markdown 的绿色点状下划线，深浅色随语义 token 翻转。Streamdown 只在
  *  自己的 link 组件上写类名，组件被替换后会丢——这里显式带上。 */
 const LINK_CLASS = "md-preview-link";
 
-function normalizePathSegments(path: string): string {
-  const isAbsolute = /^([a-zA-Z]:[\\/]|\/|\\\\)/.test(path);
-  const segments = path.split(/[\\/]+/);
-  const out: string[] = [];
-  for (const seg of segments) {
-    if (!seg || seg === ".") continue;
-    if (seg === "..") {
-      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
-      else if (!isAbsolute) out.push("..");
-      continue;
-    }
-    out.push(seg);
-  }
-  const joined = out.join("/");
-  if (isAbsolute) {
-    const prefix = /^[a-zA-Z]:/.test(path) ? "" : "/";
-    return prefix + joined;
-  }
-  return joined;
-}
+type StreamdownRehypePlugins = NonNullable<
+  ComponentProps<typeof Streamdown>["rehypePlugins"]
+>;
 
-/** Local relative image src → absolute path next to the markdown file. */
-function resolveMarkdownImageSrc(src: string, sourceFilePath: string): string {
-  let cleaned: string;
-  try {
-    cleaned = decodeURIComponent(src);
-  } catch {
-    cleaned = src;
-  }
-  if (BROWSER_LOADABLE_SRC_RE.test(cleaned)) return cleaned;
-  if (!/\.(?:apng|avif|bmp|gif|jpe?g|png|svg|webp)(?:[?#].*)?$/i.test(cleaned)) {
-    return cleaned;
-  }
-  const pathOnly = cleaned.replace(/[?#].*$/, "");
-  if (/^([a-zA-Z]:[\\/]|\/|\\\\)/.test(pathOnly)) {
-    return fileUrl(normalizePathSegments(pathOnly));
-  }
-  const sepIdx = Math.max(
-    sourceFilePath.lastIndexOf("/"),
-    sourceFilePath.lastIndexOf("\\"),
-  );
-  if (sepIdx <= 0) return cleaned;
-  try {
-    return fileUrl(
-      normalizePathSegments(`${sourceFilePath.slice(0, sepIdx)}/${pathOnly}`),
-    );
-  } catch {
-    return cleaned;
-  }
+/**
+ * 预览自己的 rehype 链：raw → 图片解析 → sanitize。
+ *
+ * 不能用 Streamdown 的默认链：它末尾的 `rehype-harden`（空 defaultOrigin +
+ * 通配前缀）会在 `img` 组件覆写之前把 `./pic.png` 归一成盘根 `/pic.png`、
+ * 把裸相对/绝对路径的 src 整个换成 "[Image blocked: …]" 文本，本地图片因此
+ * 永远不显示（#1502）。harden 的通配配置实质只做协议过滤和相对路径归一，
+ * 图片插件逐项过滤候选地址，再由 sanitize 限制属性和协议。
+ *
+ * 图片目录以插件**选项**传入（`[markdownImageRehypePlugin, { sourceFilePath }]`）：
+ * Streamdown 2.6 按「插件函数名 + 序列化选项」缓存解析器，闭包形式的工厂给
+ * 每份文档算出同一个 key，第二份文档于是用第一份的目录解析相对路径。
+ */
+function previewRehypePlugins(path: string, remote: boolean): StreamdownRehypePlugins {
+  const [sanitize, schema] = defaultRehypePlugins.sanitize as [
+    unknown,
+    { protocols?: Record<string, string[]>; attributes?: Record<string, unknown[]> },
+  ];
+  const protocols = schema.protocols ?? {};
+  const attributes = schema.attributes ?? {};
+  return [
+    defaultRehypePlugins.raw,
+    [markdownImageRehypePlugin, { sourceFilePath: remote ? null : path }],
+    [
+      sanitize,
+      {
+        ...schema,
+        protocols: { ...protocols, src: [...(protocols.src ?? []), "ccgui-asset"] },
+        // The image plugin validates each candidate before we retain srcSet.
+        attributes: {
+          ...attributes,
+          img: [...(attributes.img ?? []), "srcSet", "sizes"],
+          source: [...(attributes.source ?? []), "sizes", "type"],
+        },
+      },
+    ],
+  ] as StreamdownRehypePlugins;
 }
 
 /** Relative link target (`./docs/x.md`, `../a.png`) → absolute path next to
@@ -134,16 +141,20 @@ const MarkdownDocument = memo(function MarkdownDocument({
   draft,
   components,
   translations,
+  rehypePlugins,
 }: {
   draft: string;
   components: Components;
   translations: Partial<StreamdownTranslations>;
+  rehypePlugins: StreamdownRehypePlugins;
 }) {
   return (
     <Streamdown
       mode="static"
       plugins={PLUGINS}
+      remarkPlugins={REMARK_PLUGINS}
       components={components}
+      rehypePlugins={rehypePlugins}
       translations={translations}
       linkSafety={LINK_SAFETY}
     >
@@ -155,6 +166,7 @@ const MarkdownDocument = memo(function MarkdownDocument({
 export function MarkdownPreview({
   path,
   draft,
+  remote = false,
   active = true,
   searchOpen = false,
   onSearchOpenChange,
@@ -163,6 +175,12 @@ export function MarkdownPreview({
 }: {
   path: string;
   draft: string;
+  /** Whether *this body* came from the remote reader — not whether the path is
+   *  currently in some reader's set. The reader can be unregistered while its
+   *  content stays on screen, and a path it used to claim can come back from
+   *  the local disk; deriving it from the path got both directions wrong.
+   *  `EditorPane` passes the loaded content's own source (`readOnly`). */
+  remote?: boolean;
   /** Whether this preview is the visible surface. Kept so find highlights
    *  repaint when the tab comes back into view; standalone callers default
    *  to true. */
@@ -181,7 +199,10 @@ export function MarkdownPreview({
   const { t } = useTranslation();
   // Preview parses a deferred copy of the draft: re-parsing the whole
   // document per keystroke would jank typing.
-  const deferredDraft = useDeferredValue(draft);
+  const body = useMemo(() => ({ path, remote, draft }), [path, remote, draft]);
+  const deferred = useDeferredValue(body);
+  // Never resolve a previous body using the new document's path or origin.
+  const deferredDraft = deferred.path === path && deferred.remote === remote ? deferred.draft : draft;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const setScrollNode = useCallback((node: HTMLDivElement | null) => {
@@ -202,14 +223,9 @@ export function MarkdownPreview({
 
   const components = useMemo<Components>(
     () => ({
-      // Local relative image paths must resolve next to the markdown file;
-      // Streamdown's default <img> would pass the raw relative src through.
-      img: (props: ImgHTMLAttributes<HTMLImageElement>) => (
-        <img
-          {...props}
-          src={props.src ? resolveMarkdownImageSrc(String(props.src), path) : props.src}
-          className="max-w-full"
-        />
+      // Both src and srcSet have already been resolved and filtered.
+      img: ({ node: _node, ...props }: ImgHTMLAttributes<HTMLImageElement> & { node?: unknown }) => (
+        <img {...props} className="max-w-full" />
       ),
       a: ({
         node: _node,
@@ -218,7 +234,9 @@ export function MarkdownPreview({
         children,
         ...rest
       }: AnchorHTMLAttributes<HTMLAnchorElement> & { node?: unknown }) => {
-        const url = href ?? "";
+        // `//cdn.example/x.md` is a page address without its scheme, not a
+        // share: it opens in the browser like any other web link.
+        const url = schemeRelativeToHttps(href ?? "");
         if (/^https?:/i.test(url) || /^mailto:/i.test(url)) {
           return (
             <a
@@ -263,6 +281,9 @@ export function MarkdownPreview({
     }),
     [path],
   );
+  // Stable per file: Streamdown keys its parse cache on plugin identity, and a
+  // fresh resolver closure per render would throw that cache away.
+  const rehypePlugins = useMemo(() => previewRehypePlugins(path, remote), [path, remote]);
   const translations = useMemo<Partial<StreamdownTranslations>>(
     () => ({
       close: t("files.markdown.close"),
@@ -414,9 +435,12 @@ export function MarkdownPreview({
       >
         <div ref={contentRef}>
           <MarkdownDocument
+            // Streamdown memoizes equal text even when plugin options change.
+            key={`${remote ? "remote" : "local"}:${path}`}
             draft={deferredDraft}
             components={components}
             translations={translations}
+            rehypePlugins={rehypePlugins}
           />
         </div>
       </div>

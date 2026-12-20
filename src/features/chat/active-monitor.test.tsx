@@ -243,8 +243,13 @@ describe("sidebar active monitor", () => {
 
     const header = monitor()?.querySelector("button[aria-expanded]") as HTMLButtonElement;
     expect(header.textContent).toBe("Active (2)");
-    const workspacesLabel = [...container.querySelectorAll("span")].find((span) => span.textContent === "Workspaces")!;
-    expect(header.compareDocumentPosition(workspacesLabel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const tab = container.querySelector('[role="tab"][aria-selected="true"]')!;
+    expect(tab.textContent).toBe("Workspaces");
+    const panel = document.getElementById(tab.getAttribute("aria-controls")!)!;
+    expect(panel.contains(header)).toBe(true);
+    const firstWorkspace = panel.querySelector("[data-workspace-id]")!;
+    expect(firstWorkspace).not.toBeNull();
+    expect(header.compareDocumentPosition(firstWorkspace) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect([...monitor()!.querySelectorAll("li button")]).toEqual([row("Check API"), row("New chat")]);
     expect(row("Check API").textContent).toContain("Awaiting approval");
     expect(row("Check API").textContent).toContain("· api");
