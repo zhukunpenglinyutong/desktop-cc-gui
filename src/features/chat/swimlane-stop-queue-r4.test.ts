@@ -320,6 +320,48 @@ describe("Item 3: rejected Stop keeps the queued message parked", () => {
       dispose();
     }
   });
+
+  it("clears a late superseded rejected-Stop entry when a replacement send reuses the same run id", async () => {
+    const { tab, key, runId, finished, dispose } = await prepareRun("stop-rejected-reuse-race", "run-reuse-race");
+    try {
+      const stopAck = Promise.withResolvers<boolean>();
+      vi.mocked(ipc.interruptSession).mockReturnValue(stopAck.promise);
+      const stopping = useChatStore.getState().interrupt(tab);
+      await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledWith(runId));
+
+      handleEngineEvents([{
+        runId, sessionId: tab.sessionId, engine: tab.engine, seq: 1,
+        kind: "done", data: { usage: null },
+      }], engineDeps());
+
+      const sendAck = Promise.withResolvers<{ runId: string; sessionId: string }>();
+      vi.mocked(ipc.sendMessage).mockReturnValueOnce(sendAck.promise);
+      const resend = useChatStore.getState().send("replacement", []);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+
+      // Rejected Stop settles the old lifecycle *after* the replacement send snapshotted state.
+      stopAck.resolve(false);
+      await expect(stopping).resolves.toBe(false);
+      await Promise.resolve();
+
+      // Backend reuses the old run id for the replacement turn.
+      sendAck.resolve({ runId, sessionId: tab.sessionId });
+      await resend;
+
+      const drainQueue = vi.fn();
+      handleEngineEvents([{
+        runId, sessionId: tab.sessionId, engine: tab.engine, seq: 2,
+        kind: "done", data: { usage: null },
+      }], engineDeps(drainQueue));
+      await Promise.resolve();
+
+      expect(drainQueue).toHaveBeenCalledWith(key);
+      expect(finished).toHaveLength(2);
+      expect(useChatStore.getState().bySession[key].streaming).toBe(false);
+    } finally {
+      dispose();
+    }
+  });
 });
 
 describe("Item 6: OMP same-name/same-args retry store attribution", () => {

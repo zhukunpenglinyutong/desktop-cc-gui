@@ -111,6 +111,8 @@ import type {
  * returned alongside the actions — init wires them into engine-event handling.
  */
 
+const supersededSettledEntries = new WeakSet<object>();
+
 export interface MessagingDeps {
   set: StoreSet;
   get: StoreGet;
@@ -524,6 +526,7 @@ export function createMessagingActions(
       const currentSettledRef = settledRuns.get(result.runId);
       const reusedFromSettled =
         (staleSettledRef !== undefined && staleSettledRef === currentSettledRef) ||
+        (currentSettledRef !== undefined && supersededSettledEntries.has(currentSettledRef)) ||
         (currentSettledRef === undefined && [...staleSettledByKey.values()].some((ids) => ids.has(result.runId)));
       if (reusedFromSettled) {
         settledRuns.delete(result.runId);
@@ -1012,7 +1015,9 @@ export function createMessagingActions(
         rejectedStopRuns.delete(runId);
         untrackRun(runId);
         dropRunUsage(runId);
-        settledRuns.set(runId, { kind });
+        const settledEntry: { kind: "done" | "error" } = { kind };
+        supersededSettledEntries.add(settledEntry);
+        settledRuns.set(runId, settledEntry);
         finishRunLifecycle(
           runId,
           kind === "done" ? "completed" : "failed",
