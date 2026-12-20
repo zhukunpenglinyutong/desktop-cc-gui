@@ -3101,7 +3101,7 @@ mod tests {
         register_history_source(&db, "codex", id, &file);
 
         let target = file.clone();
-        super::extract::EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+        crate::history::extract::EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 let _ = std::fs::rename(&replacement, &target);
             }));

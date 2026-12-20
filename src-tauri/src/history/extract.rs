@@ -1222,7 +1222,7 @@ mod agent_provenance_tests {
         let visible = "- check items";
         let prompt = format!("{visible}{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
         let accepted = accepted_prompt(&prompt);
-        let recorded = crate::engine::events::safe_prompt_arg(&prompt);
+        let recorded = crate::engine::safe_prompt_arg(&prompt);
         assert_eq!(recorded, format!(" {prompt}"));
         let stripped = strip_recorded_agent_prompt(&recorded, &accepted);
         assert_eq!(stripped, visible);
@@ -2902,7 +2902,7 @@ mod tests {
         let address = super::super::opencode_db_session_path(&db, "ses_513");
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute(
-            "INSERT INTO session(id, title, time_created) VALUES ('ses_513', 'Large', 1)",
+            "INSERT INTO session(id) VALUES ('ses_513')",
             [],
         )
         .unwrap();

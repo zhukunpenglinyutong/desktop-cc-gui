@@ -152,6 +152,9 @@ impl PasteDirectory {
                 .write(true)
                 .create(!exclusive)
                 .create_new(exclusive)
+                // Match history::edit's staging access so secure_private_file
+                // can apply a protected owner-only DACL before writing bytes.
+                .access_mode(0x8000_0000 | 0x4000_0000 | 0x0002_0000 | 0x0004_0000)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .open(self.path.join(name))
         }
@@ -342,7 +345,7 @@ impl PasteDirectory {
             use std::io::{Read, Seek, SeekFrom};
             file.seek(SeekFrom::Start(0))?;
             let mut actual = Vec::with_capacity(original.len().min(MAX_BYTES));
-            file.by_ref()
+            std::io::Read::by_ref(&mut file)
                 .take(MAX_BYTES as u64 + 1)
                 .read_to_end(&mut actual)?;
             if actual != original.as_bytes() {
