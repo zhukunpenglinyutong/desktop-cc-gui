@@ -525,6 +525,7 @@ export function createMessagingActions(
       });
       if (userRow && result.forkText !== undefined) {
         const recovery = pasteRecovery.get(userRow);
+        const hadComputerUse = computerUseRows.has(userRow);
         const forkText = (hostAppendedBot ? stripAppendedAgentBlock(result.forkText) : result.forkText).trim();
         set((s) => {
           // Early session events may already have moved this row to a native key.
@@ -535,6 +536,10 @@ export function createMessagingActions(
           if (recovery) {
             pasteRecovery.delete(userRow);
             pasteRecovery.set(updated, recovery);
+          }
+          if (hadComputerUse) {
+            computerUseRows.delete(userRow);
+            computerUseRows.add(updated);
           }
           return { bySession: { ...s.bySession, [owner]: { ...current, messages: current.messages.map((row) => row === userRow ? updated : row) } } };
         });

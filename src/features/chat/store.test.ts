@@ -3367,6 +3367,22 @@ describe("Claude parked send ownership", () => {
       bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
   });
 
+  it.each([true, false])("resends only the original computer-use grant when send returns forkText (%s)", async original => {
+    const guard = vi.spyOn(await import("./computer-use"), "computerUseRefusalKey").mockReturnValue(null);
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+        handleEngineEvents([{ ...tab, runId: runId!, kind: "done", seq: 1, data: {} }], engineDeps());
+        return { runId: runId!, sessionId: tab.sessionId, forkText: "original" };
+      }).mockRejectedValueOnce(Error("CCGUI_FOLLOWUP_CHANGED"));
+      await get().send("original", [], { computerUse: original });
+      await get().send("withdrawn", [], { computerUse: !original });
+      await get().resendLastUser(key);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: "original", computerUse: original }));
+    } finally {
+      guard.mockRestore();
+    }
+  });
+
   it.each([true, false])("resends only the original computer-use grant (%s)", async original => {
     const guard = vi.spyOn(await import("./computer-use"), "computerUseRefusalKey").mockReturnValue(null);
     try {

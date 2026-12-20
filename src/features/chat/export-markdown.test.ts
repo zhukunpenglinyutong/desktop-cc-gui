@@ -37,6 +37,16 @@ describe("Markdown conversation", () => {
     expect(output).toContain(text);
   });
 
+  it.each(["\u2028", "\u2029"])("does not treat Unicode line separator %s as closing a fence", (separator) => {
+    const snippet = "~~~js\nx" + separator + "~~~";
+    const turns = [row("user", snippet), row("assistant", "Next reply")].map((message) => markdownTurn(message)!);
+    const markdown = formatConversationMarkdown(session, turns, labels);
+    const html = renderToStaticMarkup(createElement(ReactMarkdown, null, markdown));
+    expect(markdown).toContain(snippet);
+    expect(html).toContain('class="language-js"');
+    expect(html).toMatch(/<h2>Assistant<\/h2>\s*<p>Next reply<\/p>/);
+  });
+
   it.each([
     "- ~~~js\n  const x=1;\n  ~~~",
     "- ~~~js\n  > literal\n  ~~~",

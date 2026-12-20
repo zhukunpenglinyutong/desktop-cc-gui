@@ -295,3 +295,51 @@ it("carries the original paste from its draft through a queued send", async () =
     })));
   });
 });
+
+it("keeps recovered long-paste payload after ArrowUp recall and editing surrounding text", async () => {
+  const active: ActiveSession = { engine: "claude", sessionId: "tab-recall", workspacePath: "C:/ws" };
+  const draftKey = sessionKey(active.engine, active.sessionId, active.workspacePath);
+  vi.spyOn(ipc, "sendMessage").mockImplementation(async ({ runId }) => ({ runId: runId!, sessionId: active.sessionId }));
+  vi.spyOn(ipc, "loadSessionPage").mockResolvedValue({ messages: [], nextBefore: null, subagentHistory: [] });
+  useChatStore.setState({ active, openTabs: [active], bySession: { [draftKey]: EMPTY_SESSION } });
+
+  function QueuingComposer() {
+    const draft = useChatStore((s) => s.drafts[draftKey]);
+    const composerInputRef = useRef<ComposerInputHandle>(null);
+    const { submit, handleDraftChange } = useComposerActions({
+      active, sessionKey: draftKey, streaming: true, images: [], clearImages: () => {},
+      importImageFiles: () => {}, supportsImages: false, composerInputRef,
+    });
+    return <Composer
+      value={draft}
+      onValueChange={handleDraftChange}
+      onSubmit={submit}
+      pastedTextDraftKey={draftKey}
+    />;
+  }
+
+  await act(async () => root.render(<HashRouter><QueuingComposer /></HashRouter>));
+  editable = container.querySelector(".composer-editable")!;
+  await paste(original);
+  await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+  expect(useChatStore.getState().bySession[draftKey].queue).toHaveLength(1);
+
+  // Recall with ArrowUp, append " again", and submit into the queue.
+  await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true })));
+  expect(useChatStore.getState().drafts[draftKey]).toContain(mention);
+  expect(useChatStore.getState().composerAttachments[draftKey]?.pastedTexts?.[mention]?.original).toBe(original);
+
+  await act(async () => {
+    editable.append(" again");
+    editable.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  });
+  expect(useChatStore.getState().drafts[draftKey]).toContain("again");
+  expect(useChatStore.getState().composerAttachments[draftKey]?.pastedTexts?.[mention]?.original).toBe(original);
+
+  await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+  const sessionState = useChatStore.getState().bySession[draftKey];
+  expect(sessionState.error ?? null).toBeNull();
+  expect(sessionState.queue).toHaveLength(2);
+  expect(sessionState.queue[1].text).toContain("again");
+  expect(sessionState.queue[1].pastedTexts?.[mention]?.original).toBe(original);
+});

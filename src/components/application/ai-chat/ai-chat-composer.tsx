@@ -51,6 +51,8 @@ import {
 } from "@/components/application/ai-chat/file-tags";
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
+import { EMPTY_ATTACHMENTS } from "@/features/chat/store/attachments";
+import { getPromptPasteRecovery } from "@/features/chat/prompt-history";
 import { caretAfterPasteEdit, savePastedTextForDraft } from "@/features/chat/pasted-text-draft";
 import { hasPendingPastedText, plainPastedText } from "./pasted-text-mention";
 import { listenSettingsChanged } from "@/lib/events";
@@ -279,13 +281,38 @@ export function Composer({
     [replaceEditableText, emitChange, syncTags],
   );
 
-  // ArrowUp/ArrowDown recall of previously submitted prompts.
+  // ArrowUp/ArrowDown recall of previously submitted prompts. Bind any
+  // in-memory long-paste attachments directly onto the draft so subsequent
+  // edits around the chip keep the original text attached.
+  const recallEditableText = useCallback(
+    (text: string) => {
+      if (pastedTextDraftKey) {
+        const recovered = getPromptPasteRecovery(text);
+        if (recovered) {
+          useChatStore.setState((state) => {
+            const current = state.composerAttachments[pastedTextDraftKey] ?? EMPTY_ATTACHMENTS;
+            return {
+              composerAttachments: {
+                ...state.composerAttachments,
+                [pastedTextDraftKey]: {
+                  ...current,
+                  pastedTexts: { ...current.pastedTexts, ...recovered },
+                },
+              },
+            };
+          });
+        }
+      }
+      setEditableText(text);
+    },
+    [pastedTextDraftKey, setEditableText],
+  );
   const {
     handleKeyDown: handleHistoryKeyDown,
     resetNavigation: resetHistoryNavigation,
   } = usePromptHistoryNav({
     editableRef,
-    setText: setEditableText,
+    setText: recallEditableText,
   });
 
   // External value changes (draft restore on tab switch, clear on submit,

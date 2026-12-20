@@ -111,7 +111,8 @@ function containFence(text: string): string {
   let indent = 0;
   let quote = "";
   let listIndent = 0;
-  for (const line of text.split(/\r\n|[\r\n\u2028\u2029]/)) {
+  // Follow CommonMark line endings (CRLF / CR / LF): U+2028/U+2029 do not close a fence.
+  for (const line of text.split(/\r\n|\r|\n/)) {
     if (fence) {
       // Fence contents are opaque. A greater-than after list indentation is
       // code text, not a newly opened blockquote container.
