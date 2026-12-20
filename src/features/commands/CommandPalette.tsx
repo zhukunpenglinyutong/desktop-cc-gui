@@ -111,6 +111,10 @@ export function CommandPalette() {
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      // Keys that drive an IME composition (Enter/arrows to pick a candidate,
+      // Esc to cancel) must not navigate or run the palette. keyCode 229
+      // covers Safari, where the confirming Enter arrives after compositionend.
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         setOpen(false);

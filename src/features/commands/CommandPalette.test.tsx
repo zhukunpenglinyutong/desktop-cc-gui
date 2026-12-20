@@ -145,6 +145,26 @@ describe("CommandPalette", () => {
     expect(dialog()!.open).toBe(false);
   });
 
+  // 回归：输入法选字时 Enter / 方向键 / Esc 属于输入法，不能执行命令、移动高亮或关闭面板。
+  it("ignores keys that belong to an IME composition", () => {
+    const run = vi.fn();
+    register({ id: "test:ime", title: () => "Runnable", run });
+    openPalette();
+    typeQuery(document.querySelector("input")!, "runnable");
+
+    keydown({ key: "Enter", isComposing: true, keyCode: 229 });
+    keydown({ key: "ArrowDown", isComposing: true, keyCode: 229 });
+    keydown({ key: "Escape", isComposing: true, keyCode: 229 });
+    // Safari: the confirming Enter arrives after compositionend (isComposing false).
+    keydown({ key: "Enter", isComposing: false, keyCode: 229 });
+    expect(run).not.toHaveBeenCalled();
+    expect(dialog()!.open).toBe(true);
+
+    keydown({ key: "Enter" });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(dialog()!.open).toBe(false);
+  });
+
   it("arrow keys move the active row before Enter runs it", () => {
     const first = vi.fn();
     const second = vi.fn();

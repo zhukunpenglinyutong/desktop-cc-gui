@@ -172,6 +172,9 @@ export function ConversationPane() {
               disabled={generating}
               onChange={(event) => setInput(event.target.value)}
               onKeyDown={(event) => {
+                // Enter that confirms an IME candidate must not send the
+                // half-composed message; keyCode 229 covers Safari.
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
                   submit();
