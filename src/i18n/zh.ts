@@ -209,6 +209,7 @@ export const zh = {
     archiveSession: "归档会话",
     archiveRunning: "请先停止正在运行的会话，再归档。",
     renameSession: "重命名会话",
+    codexHistoryRecoveryFailed: "无法安全恢复 Codex 历史，已暂停本会话的发送。请先备份会话文件和 CC GUI 数据目录，关闭正在使用它的外部 CLI，检查磁盘空间后重试。",
     nativeSessionUpdateFailed: "Claude 原生会话操作失败。请查看详情，确认外部 CLI 已停止后重试。",
     sessionDeleteRefused: "无法确认会话的存储位置，已取消删除。会话和备份均已保留。",
     nativeSessionBusy: "请先停止正在运行的 Claude 会话，或等待该会话的保存操作完成，再重命名或删除。",

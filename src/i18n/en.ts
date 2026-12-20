@@ -213,6 +213,7 @@ export const en: Messages = {
     archiveSession: "Archive session",
     archiveRunning: "Stop the running session before archiving it.",
     renameSession: "Rename session",
+    codexHistoryRecoveryFailed: "CC GUI could not safely recover Codex history. Sending is paused for this session. Back up the transcript and CC GUI data directory, close any external CLI using it, check disk space, and retry.",
     nativeSessionUpdateFailed: "The Claude session could not be updated. Check the details, stop any external CLI using it, and retry.",
     sessionDeleteRefused: "The session location could not be verified. The session and its backups were kept.",
     nativeSessionBusy: "Stop the running Claude session, or wait for its save to finish, before renaming or deleting it.",

@@ -202,6 +202,7 @@ export const ko: Messages = {
     archiveSession: "세션 보관",
     archiveRunning: "실행 중인 세션을 중지한 뒤 보관하세요.",
     renameSession: "세션 이름 변경",
+    codexHistoryRecoveryFailed: "Codex 기록을 안전하게 복구할 수 없어 이 세션의 전송을 중단했습니다. 세션 파일과 CC GUI 데이터 폴더를 백업하고, 사용 중인 외부 CLI를 닫은 후 디스크 공간을 확인하고 다시 시도하세요.",
     nativeSessionUpdateFailed: "Claude 세션을 변경하지 못했습니다. 세부 정보를 확인하고 해당 세션의 외부 CLI를 중지한 후 다시 시도하세요.",
     sessionDeleteRefused: "세션 저장 위치를 확인할 수 없어 삭제를 취소했습니다. 세션과 백업은 유지됩니다.",
     nativeSessionBusy: "실행 중인 Claude 세션을 중지하거나 저장이 완료될 때까지 기다린 후 이름을 변경하거나 삭제하세요.",

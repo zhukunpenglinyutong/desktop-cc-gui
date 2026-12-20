@@ -123,14 +123,15 @@ interface EarlyEvents {
   incomplete: boolean;
 }
 const bufferedEarlyEvents = new Map<string, EarlyEvents>();
-const incompleteEarlyRuns = new Set<string>();
 const BUFFERED_EARLY_RUN_LIMIT = 64;
 const EARLY_BYTES_PER_RUN = 2 * 1024 * 1024;
 
 function scheduleIncompleteHistoryReload(key: string, deps: EngineEventDeps): void {
+  if (!deps.get().bySession[key]?.recoverEarlyHistory) return;
   queueMicrotask(() => {
     const state = deps.get();
-    if (state.streamingByKey[key] || !state.bySession[key]?.historyEvicted) return;
+    const session = state.bySession[key];
+    if (!session?.recoverEarlyHistory || session.streaming || state.streamingByKey[key]) return;
     const meta = state.sessions.find(s => sessionKey(s.engine, s.sessionId, s.workspacePath) === key);
     if (meta) void state.reloadSession(meta);
   });
@@ -323,17 +324,8 @@ export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps)
   if (!batch.incomplete) return;
   const key = runRouting.get(runId) ?? (native ? sessionKey(native.engine, native.sessionId, "") : originalKey);
   if (key && deps.get().bySession[key]) {
-    patchSession(deps.set, key, { historyEvicted: true });
-    if (deps.get().streamingByKey[key]) {
-      incompleteEarlyRuns.delete(runId);
-      incompleteEarlyRuns.add(runId);
-      if (incompleteEarlyRuns.size > BUFFERED_EARLY_RUN_LIMIT) {
-        const oldest = incompleteEarlyRuns.values().next().value;
-        if (oldest !== undefined) incompleteEarlyRuns.delete(oldest);
-      }
-    } else {
-      scheduleIncompleteHistoryReload(key, deps);
-    }
+    patchSession(deps.set, key, { historyEvicted: true, recoverEarlyHistory: true });
+    scheduleIncompleteHistoryReload(key, deps);
   }
 }
 
@@ -372,7 +364,6 @@ export function unregisterRunLifecycle(runId: string): void {
   captureBuffers.delete(runId);
   pendingRuns.delete(runId);
   bufferedEarlyEvents.delete(runId);
-  incompleteEarlyRuns.delete(runId);
 }
 
 function frameOpen(nonce: string): string {
@@ -1512,6 +1503,7 @@ function onError(
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked.
   if (!prev.interrupted && !continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+  scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);
 }
 
@@ -2139,12 +2131,11 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   });
   // The run is over: drop its routing entry so the map cannot grow forever.
   runRouting.delete(event.runId);
-  const reloadIncompleteEarly = incompleteEarlyRuns.delete(event.runId);
   const cancelled = prev.interrupted;
   dispatchNormalized(event, { status: cancelled ? "cancelled" : "completed" });
   finishRunLifecycle(event.runId, cancelled ? "cancelled" : "completed", undefined, event.sessionId);
   untrackRun(event.runId);
-  if (reloadIncompleteEarly) scheduleIncompleteHistoryReload(key, deps);
+  scheduleIncompleteHistoryReload(key, deps);
   // Native file changed; refresh list cache in background.
   void ipc.rescanSessions().catch(() => {});
   deps.markUnseenIfBackground(key);

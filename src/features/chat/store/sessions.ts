@@ -1320,6 +1320,7 @@ export function createSessionActions(
           messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
           historyReceipts: undefined,
           historyEvicted: false,
+          recoverEarlyHistory: undefined,
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
           loading: false,
@@ -1403,7 +1404,11 @@ export function createSessionActions(
       // A status append replaces `messages`, which would make every `unchanged`
       // check below fail and drop this refresh without any feedback.
       cancelStatusRefresh(key);
-      patchSession(set, key, { loading: true, error: null, historyReadId: undefined, historyReloadId: ++historyReloadId });
+      patchSession(set, key, {
+        loading: true, historyReadId: undefined, historyReloadId: ++historyReloadId,
+        // Recovering missing deltas must not dismiss the terminal error.
+        error: existing?.recoverEarlyHistory ? existing.error : null,
+      });
       set({ actionError: null });
       const snapshot = get().bySession[key];
       options?.onAccepted?.();
@@ -1456,7 +1461,7 @@ export function createSessionActions(
               ...s.bySession,
               [key]: {
                 ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null,
-                loading: false, historyEvicted: false, historyReceipts: undefined,
+                loading: false, historyEvicted: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
               },
             },
             pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(messages), cur.planReviewResume),
