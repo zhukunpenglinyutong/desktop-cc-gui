@@ -1118,11 +1118,11 @@ fn verified_agent_prompt_prefix(candidate: &str, accepted: &HashSet<String>) -> 
 }
 
 /// agy records `safe_prompt_arg` output verbatim: a single leading space is
-/// added only when the prompt starts with `@`. Strip that artifact only after
-/// the exact prompt hash authorizes the candidate.
+/// added only when the prompt starts with `-` or `@`. Strip that artifact only
+/// after the exact prompt hash authorizes the candidate.
 fn agy_safe_prompt_arg_unwrap(text: &str) -> Option<&str> {
     let rest = text.strip_prefix(' ')?;
-    rest.starts_with('@').then_some(rest)
+    (rest.starts_with('@') || rest.starts_with('-')).then_some(rest)
 }
 
 /// Grok wraps the submitted prompt as
@@ -1212,6 +1212,32 @@ mod agent_provenance_tests {
         let two_spaces = format!("  {prompt}");
         assert_eq!(strip_recorded_agent_prompt(&two_spaces, &accepted), two_spaces);
         let quoted = format!("Example:\n {prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&quoted, &accepted), quoted);
+    }
+
+    #[test]
+    fn agy_safe_prompt_arg_dash_prefix_is_unwrapped_without_leaking_bot_instructions() {
+        let id = "9c4f2a1b-3d5e-4f6a-8b7c-0d1e2f3a4b5c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: SecretBot\n\nPRIVATE-TEST-MARKER");
+        let visible = "- check items";
+        let prompt = format!("{visible}{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let accepted = accepted_prompt(&prompt);
+        let recorded = crate::engine::events::safe_prompt_arg(&prompt);
+        assert_eq!(recorded, format!(" {prompt}"));
+        let stripped = strip_recorded_agent_prompt(&recorded, &accepted);
+        assert_eq!(stripped, visible);
+        assert!(!stripped.contains("SecretBot"));
+        assert!(!stripped.contains("PRIVATE-TEST-MARKER"));
+
+        // Preserve user-typed leading space before `-`.
+        let user_spaced = format!(" - check items{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let user_spaced_accepted = accepted_prompt(&user_spaced);
+        assert_eq!(strip_recorded_agent_prompt(&user_spaced, &user_spaced_accepted), " - check items");
+
+        // Preserve double space and quoted templates verbatim.
+        let two_spaces = format!("  {prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&two_spaces, &accepted), two_spaces);
+        let quoted = format!("Template:\n{recorded}");
         assert_eq!(strip_recorded_agent_prompt(&quoted, &accepted), quoted);
     }
 }
