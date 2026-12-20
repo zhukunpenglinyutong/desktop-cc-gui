@@ -212,8 +212,9 @@ impl PasteDirectory {
 
     fn write_new(&self, name: &OsStr, text: &str) -> io::Result<File> {
         let mut file = self.open_file(name, true)?;
-        if let Err(error) = file
-            .write_all(text.as_bytes())
+        if let Err(error) = crate::history::edit::secure_private_file(&file)
+            .map_err(io::Error::other)
+            .and_then(|()| file.write_all(text.as_bytes()))
             .and_then(|()| self.verify_path())
         {
             drop(file);
@@ -327,16 +328,27 @@ impl PasteDirectory {
             return Err(io::Error::other("invalid pasted text path"));
         }
         validate_text(original)?;
-        let file = match self.open_existing(name, false) {
-            Ok(file) => file,
+        let (mut file, created) = match self.open_existing(name, false) {
+            Ok(file) => (file, false),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.prune(now)?;
-                self.write_new(name, original)?
+                (self.write_new(name, original)?, true)
             }
             Err(error) => return Err(error),
         };
         self.verify_path()?;
         fs2::FileExt::try_lock_shared(&file)?;
+        if !created {
+            use std::io::{Read, Seek, SeekFrom};
+            file.seek(SeekFrom::Start(0))?;
+            let mut actual = Vec::with_capacity(original.len().min(MAX_BYTES));
+            file.by_ref()
+                .take(MAX_BYTES as u64 + 1)
+                .read_to_end(&mut actual)?;
+            if actual != original.as_bytes() {
+                return Err(io::Error::other("pasted text file content changed"));
+            }
+        }
         Ok(file)
     }
 }
@@ -644,5 +656,89 @@ mod tests {
                 .len(),
             MAX_FILES
         );
+    }
+
+    #[test]
+    fn modified_pasted_file_inlines_original_and_preserves_external_bytes() {
+        let home = Scratch::new();
+        let now = SystemTime::now();
+        let original = "x".repeat(4001);
+        let modified = "y".repeat(4001);
+        let path = store_text(&home.0, &original, now).unwrap();
+        fs::write(&path, &modified).unwrap();
+
+        let mention = format!("@\"{}\"", dunce::simplified(&path).display());
+        let prompt = format!("Check {mention} end");
+        let pastes = PastedTexts::from([(
+            mention.clone(),
+            PastedText {
+                inserted: mention.clone(),
+                original: original.clone(),
+            },
+        )]);
+
+        let (prepared, leases) = prepare_prompt(&home.0, prompt, &pastes, true, now);
+        assert!(leases.is_empty(), "modified file must not be leased for send");
+        assert!(prepared.contains(&original), "prepared prompt must send original text");
+        assert!(!prepared.contains(&mention), "prepared prompt must not reference modified path");
+        assert!(!prepared.contains(&modified), "prepared prompt must not send overwritten bytes");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            modified,
+            "external modification on disk must be preserved untouched"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pasted_text_files_clear_inherited_macos_acl_on_create_and_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = Scratch::new();
+        let dir = home.0.join(DIRECTORY);
+        fs::create_dir(&dir).unwrap();
+        let status = std::process::Command::new("chmod")
+            .args(["+a", "everyone allow read,file_inherit,directory_inherit"])
+            .arg(&dir)
+            .status()
+            .expect("chmod +a");
+        assert!(status.success(), "chmod +a must apply inherited ACL to test dir");
+
+        let now = SystemTime::now();
+        let original = "sensitive pasted payload".repeat(20);
+        let created = store_text(&home.0, &original, now).unwrap();
+        let check_private = |file_path: &Path| {
+            assert_eq!(
+                fs::metadata(file_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let output = std::process::Command::new("ls")
+                .args(["-le"])
+                .arg(file_path)
+                .output()
+                .expect("ls -le");
+            assert!(output.status.success());
+            let listing = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                !listing.contains("inherited") && !listing.contains("everyone allow"),
+                "pasted-text file must not inherit ACL: {listing}"
+            );
+        };
+        check_private(&created);
+
+        // Recovery path (missing file recreated inside prepare_prompt).
+        fs::remove_file(&created).unwrap();
+        let mention = format!("@\"{}\"", dunce::simplified(&created).display());
+        let pastes = PastedTexts::from([(
+            mention.clone(),
+            PastedText {
+                inserted: mention.clone(),
+                original: original.clone(),
+            },
+        )]);
+        let (prepared, leases) = prepare_prompt(&home.0, format!("Use {mention}"), &pastes, true, now);
+        assert_eq!(leases.len(), 1);
+        assert!(prepared.contains(&mention));
+        assert_eq!(fs::read_to_string(&created).unwrap(), original);
+        check_private(&created);
     }
 }
