@@ -654,7 +654,55 @@ unsafe extern "C" {
     fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
     fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
     fn acl_get_entry(acl: *mut libc::c_void, entry_id: libc::c_int, entry: *mut *mut libc::c_void) -> libc::c_int;
+    fn acl_to_text(acl: *mut libc::c_void, len_p: *mut isize) -> *mut libc::c_char;
     fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+}
+
+/// Snapshot a file's macOS extended ACL for export conflict detection.
+/// Returns `Ok(None)` when the file has no extended ACL entries (`ENOENT` or
+/// Darwin's empty ACL `-1/EINVAL`).
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_acl_snapshot_fd(file: &File) -> std::io::Result<Option<String>> {
+    use std::os::fd::AsRawFd;
+    let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+    if acl.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    let mut entry = std::ptr::null_mut();
+    let result = unsafe { acl_get_entry(acl, 0, &mut entry) };
+    let entry_err = std::io::Error::last_os_error();
+    if result == -1 && entry_err.raw_os_error() == Some(libc::EINVAL) {
+        unsafe { acl_free(acl); }
+        return Ok(None);
+    }
+    if result != 0 {
+        unsafe { acl_free(acl); }
+        return Err(entry_err);
+    }
+    let text = unsafe { acl_to_text(acl, std::ptr::null_mut()) };
+    let text_err = std::io::Error::last_os_error();
+    if text.is_null() {
+        unsafe { acl_free(acl); }
+        return Err(text_err);
+    }
+    let value = unsafe { std::ffi::CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe {
+        acl_free(text.cast::<libc::c_void>());
+        acl_free(acl);
+    }
+    Ok(Some(value))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_acl_snapshot_path(path: &Path) -> std::io::Result<Option<String>> {
+    let file = File::open(path)?;
+    macos_acl_snapshot_fd(&file)
 }
 
 #[cfg(target_os = "macos")]
@@ -945,6 +993,18 @@ pub(crate) fn replace_existing_if_unchanged(
 pub(crate) fn replace_existing_if_unchanged(
     temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str, staged_hash: &str,
 ) -> Result<(), ReplaceExistingError> {
+    replace_existing_if_unchanged_macos(temp, path, expected, expected_hash, staged_hash, None)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn replace_existing_if_unchanged_macos(
+    temp: &Path,
+    path: &Path,
+    expected: &Metadata,
+    expected_hash: &str,
+    staged_hash: &str,
+    expected_acl: Option<Option<&str>>,
+) -> Result<(), ReplaceExistingError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let from = CString::new(temp.as_os_str().as_bytes()).map_err(|_| replacement_error(std::io::Error::other("NUL in staged path"), None))?;
@@ -952,7 +1012,16 @@ pub(crate) fn replace_existing_if_unchanged(
     if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 {
         return Err(replacement_error(std::io::Error::last_os_error(), None));
     }
-    let matched = destination_matches(temp, expected, expected_hash);
+    let matched = destination_matches(temp, expected, expected_hash).and_then(|ok| {
+        if !ok {
+            return Ok(false);
+        }
+        if let Some(expected_acl) = expected_acl {
+            let displaced_acl = macos_acl_snapshot_path(temp)?;
+            return Ok(displaced_acl.as_deref() == expected_acl);
+        }
+        Ok(true)
+    });
     finish_swapped_replacement(temp, path, matched, Some(staged_hash), || {
         if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     })

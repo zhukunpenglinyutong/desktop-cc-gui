@@ -695,10 +695,16 @@ pub(crate) fn atomic_export_checked(
     existing: Option<&std::fs::Metadata>,
     check: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    atomic_export_checked_with_replace(target, content, existing, check,
-        crate::history::edit::replace_existing_if_unchanged)
+    atomic_export_checked_inner(
+        target,
+        content,
+        existing,
+        check,
+        None::<fn(&std::path::Path, &std::path::Path, &std::fs::Metadata, &str, &str) -> Result<(), crate::history::edit::ReplaceExistingError>>,
+    )
 }
 
+#[cfg(test)]
 fn atomic_export_checked_with_replace(
     target: &std::path::Path,
     content: &str,
@@ -706,6 +712,17 @@ fn atomic_export_checked_with_replace(
     check: impl FnOnce() -> Result<(), String>,
     replace: impl FnOnce(&std::path::Path, &std::path::Path, &std::fs::Metadata, &str, &str)
         -> Result<(), crate::history::edit::ReplaceExistingError>,
+) -> Result<(), String> {
+    atomic_export_checked_inner(target, content, existing, check, Some(replace))
+}
+
+fn atomic_export_checked_inner(
+    target: &std::path::Path,
+    content: &str,
+    existing: Option<&std::fs::Metadata>,
+    check: impl FnOnce() -> Result<(), String>,
+    replace: Option<impl FnOnce(&std::path::Path, &std::path::Path, &std::fs::Metadata, &str, &str)
+        -> Result<(), crate::history::edit::ReplaceExistingError>>,
 ) -> Result<(), String> {
     let expected_hash = if existing.is_some() {
         Some(export_file_hash(target).map_err(|error| {
@@ -726,6 +743,12 @@ fn atomic_export_checked_with_replace(
     let mut staged_hash = None;
     let source = existing.map(|_| std::fs::File::open(target)
         .map_err(|e| format!("open export security metadata: {e}"))).transpose()?;
+    #[cfg(target_os = "macos")]
+    let expected_acl = source
+        .as_ref()
+        .map(crate::history::edit::macos_acl_snapshot_fd)
+        .transpose()
+        .map_err(|e| format!("read export security metadata ACL: {e}"))?;
     let mut result = write_export_staged(&tmp, content, source.as_ref()).and_then(|()| {
         let hash = export_file_hash(&tmp)
             .map_err(|e| format!("Read staged export {}: {e}", tmp.display()))?;
@@ -735,11 +758,36 @@ fn atomic_export_checked_with_replace(
             // Persist before the swap: recovery must not depend on another
             // successful write/rename after rollback has already failed.
             recovery_record = Some(create_export_recovery_record(target, &tmp)?);
-            replace(
-                &tmp, target, existing.expect("checked above"),
-                expected_hash.as_deref().expect("checked above"),
-                staged_hash.as_deref().expect("hashed above"),
-            ).map_err(|e| {
+            let expected_meta = existing.expect("checked above");
+            let expected_digest = expected_hash.as_deref().expect("checked above");
+            let staged_digest = staged_hash.as_deref().expect("hashed above");
+            let replaced = match replace {
+                Some(custom) => custom(&tmp, target, expected_meta, expected_digest, staged_digest),
+                None => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::history::edit::replace_existing_if_unchanged_macos(
+                            &tmp,
+                            target,
+                            expected_meta,
+                            expected_digest,
+                            staged_digest,
+                            Some(expected_acl.as_ref().and_then(Option::as_deref)),
+                        )
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        crate::history::edit::replace_existing_if_unchanged(
+                            &tmp,
+                            target,
+                            expected_meta,
+                            expected_digest,
+                            staged_digest,
+                        )
+                    }
+                }
+            };
+            replaced.map_err(|e| {
                 preserved_path = e.preserved_path.clone();
                 format!("Replace export: {e}{}", e.preserved_path.as_ref().map(|path| format!("; recoverable file preserved at {}", path.display())).unwrap_or_default())
             })
@@ -2016,6 +2064,29 @@ mod tests {
                 "new export must have no extended ACL entries (result={result}, err={err})"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn export_overwrite_rejects_acl_added_before_check_returns_and_preserves_it() {
+        let scratch = write_scratch();
+        let target = scratch.join("export.json");
+        std::fs::write(&target, "old").unwrap();
+        let original = std::fs::metadata(&target).unwrap();
+        let mut added_acl = String::new();
+        let err = atomic_export_checked(&target, "new sensitive export", Some(&original), || {
+            macos_acl::set_path(&target, macos_acl::ACL_EXTENDED_DENY, macos_acl::ACL_WRITE_DATA, &[]);
+            let file = std::fs::File::open(&target).unwrap();
+            added_acl = macos_acl::text_for_fd(&file);
+            assert!(added_acl.contains(":everyone:") && added_acl.contains(":deny:") && added_acl.contains("write"));
+            Ok(())
+        })
+        .expect_err("ACL added after selection/staging must abort as a conflict");
+        assert!(err.contains("changed after selection"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        let saved = std::fs::File::open(&target).unwrap();
+        assert_eq!(macos_acl::text_for_fd(&saved), added_acl);
+        let _ = std::fs::remove_dir_all(scratch);
     }
 
     #[cfg(target_os = "macos")]

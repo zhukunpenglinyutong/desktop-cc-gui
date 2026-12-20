@@ -20,6 +20,8 @@ struct SelectedTarget {
     hash: String,
     #[cfg(windows)]
     identity: (u32, u32, u32),
+    #[cfg(target_os = "macos")]
+    acl: Option<String>,
 }
 
 #[cfg(windows)]
@@ -151,6 +153,12 @@ impl PendingExport {
                             if target_identity(&self.target)? != selected.identity {
                                 return Err("The export target changed after selection; choose the destination again".into());
                             }
+                            #[cfg(target_os = "macos")]
+                            if super::edit::macos_acl_snapshot_path(&self.target)
+                                .map_err(|e| format!("Inspect export ACL: {e}"))? != selected.acl
+                            {
+                                return Err("The export target changed after selection; choose the destination again".into());
+                            }
                             Ok(())
                         },
                     _ => Err("The export target changed after selection; choose the destination again".into()),
@@ -179,6 +187,9 @@ impl MarkdownExports {
         let selected = existing.map(|metadata| -> Result<_, String> {
             #[cfg(windows)]
             let identity = target_identity(&target)?;
+            #[cfg(target_os = "macos")]
+            let acl = super::edit::macos_acl_snapshot_path(&target)
+                .map_err(|e| format!("Inspect export ACL: {e}"))?;
             let hash = target_hash(&target)?;
             let (_, current) = export_target(&target)?;
             if !current.as_ref().is_some_and(|current| same_target(&metadata, current)) {
@@ -188,7 +199,20 @@ impl MarkdownExports {
             if target_identity(&target)? != identity {
                 return Err("The export target changed during selection".into());
             }
-            Ok(SelectedTarget { metadata, hash, #[cfg(windows)] identity })
+            #[cfg(target_os = "macos")]
+            if super::edit::macos_acl_snapshot_path(&target)
+                .map_err(|e| format!("Inspect export ACL: {e}"))? != acl
+            {
+                return Err("The export target changed during selection".into());
+            }
+            Ok(SelectedTarget {
+                metadata,
+                hash,
+                #[cfg(windows)]
+                identity,
+                #[cfg(target_os = "macos")]
+                acl,
+            })
         }).transpose()?;
         let now = Instant::now();
         let mut pending = self.0.lock();
