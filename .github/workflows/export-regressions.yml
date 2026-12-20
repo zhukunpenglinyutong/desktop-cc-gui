@@ -50,6 +50,8 @@ jobs:
           cargo test --locked --lib settings::tests::export_
           cargo test --locked --lib settings::tests::new_export_
           cargo test --locked --lib settings::tests::successful_export
+          cargo check --locked --tests --keep-going
+          cargo test --locked --test send_path
           cargo test --locked --test ask_live --no-run
       - name: Repeat concurrent first-use twelve times
         working-directory: src-tauri

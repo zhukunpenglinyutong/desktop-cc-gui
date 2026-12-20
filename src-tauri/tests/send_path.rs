@@ -1196,6 +1196,7 @@ async fn parked_claude_rechecks_engine_and_directory_grants() {
             None,
             None,
             None,
+            None,
         )
     };
     let mut run = send(None).await.unwrap().run_id;
@@ -1263,6 +1264,7 @@ async fn default_settings_reuse_parked_claude_process() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1305,6 +1307,7 @@ async fn interject(
         Some("auto".into()),
         None,
         Some(id.into()),
+        None,
         None,
         None,
     )
@@ -2263,6 +2266,7 @@ done
             Some("omp-handoff".into()),
             "local test".into(),
             Vec::new(),
+            None,
             None,
             None,
             None,
