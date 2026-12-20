@@ -754,8 +754,17 @@ fn atomic_export_checked_with_replace(
         if let Some(expected) = staged_hash.as_deref() {
             match std::fs::symlink_metadata(&tmp) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    // A successful swap already consumed the staged file.
+                    // Only a successful swap consumes the stage; after a failed
+                    // replacement, a missing stage is unverified and must retain
+                    // the recovery record so the user can inspect the target.
                     remove_stage = false;
+                    if result.is_err() {
+                        keep_record = true;
+                        result = Err(format!(
+                            "{}; staged export {} missing after failed replacement (target {}); recovery record preserved",
+                            result.err().unwrap_or_else(|| "Export failed".into()), tmp.display(), target.display()
+                        ));
+                    }
                 }
                 Err(error) => {
                     remove_stage = false;

@@ -54,7 +54,7 @@ function truncatePromptEntry(text: string): string {
     const start = match.index;
     const end = start + match[0].length;
     if (start < limit && end > limit) {
-      limit = start;
+      limit = end;
       break;
     }
   }
@@ -67,12 +67,9 @@ function createPasteSnapshot(mention: string, attachment: unknown): PastedTextAt
 }
 
 function prunePasteRecovery(items: string[]): void {
-  const activeMentions = new Set<string>();
-  for (const item of items) {
-    for (const mention of extractPasteMentions(item)) activeMentions.add(mention);
-  }
-  for (const mention of pasteRecovery.keys()) {
-    if (!activeMentions.has(mention)) pasteRecovery.delete(mention);
+  const activeEntries = new Set(items);
+  for (const entry of pasteRecovery.keys()) {
+    if (!activeEntries.has(entry)) pasteRecovery.delete(entry);
   }
 }
 
@@ -95,15 +92,24 @@ export function recordPrompt(text: string, pastedTexts?: PastedTextAttachments):
   const existing = items.indexOf(entry);
   if (existing !== -1) items.splice(existing, 1);
   items.push(entry);
-  for (const mention of extractPasteMentions(entry)) {
-    const attachment =
-      pastedTexts && Object.prototype.hasOwnProperty.call(pastedTexts, mention)
-        ? pastedTexts[mention]
-        : undefined;
-    if (attachment === undefined) {
-      pasteRecovery.delete(mention);
-    } else if (!pasteRecovery.has(mention)) {
-      pasteRecovery.set(mention, createPasteSnapshot(mention, attachment));
+  const entryMentions = new Set(extractPasteMentions(entry));
+  if (entryMentions.size > 0) {
+    const recoveredForEntry = {} as PastedTextAttachments;
+    let hasAttachment = false;
+    for (const mention of entryMentions) {
+      const attachment =
+        pastedTexts && Object.prototype.hasOwnProperty.call(pastedTexts, mention)
+          ? pastedTexts[mention]
+          : undefined;
+      if (attachment !== undefined) {
+        Object.assign(recoveredForEntry, createPasteSnapshot(mention, attachment));
+        hasAttachment = true;
+      }
+    }
+    if (hasAttachment) {
+      pasteRecovery.set(entry, recoveredForEntry);
+    } else {
+      pasteRecovery.delete(entry);
     }
   }
   while (items.length > MAX_ITEMS) {
@@ -119,15 +125,9 @@ export function recordPrompt(text: string, pastedTexts?: PastedTextAttachments):
 
 /** Runtime-only recovery for a recalled long-paste prompt. */
 export function getPromptPasteRecovery(text: string): PastedTextAttachments | undefined {
-  const recovered = {} as PastedTextAttachments;
-  let hasRecovered = false;
-  for (const mention of new Set(extractPasteMentions(text))) {
-    const snapshot = pasteRecovery.get(mention);
-    if (!snapshot) continue;
-    Object.assign(recovered, structuredClone(snapshot));
-    hasRecovered = true;
-  }
-  return hasRecovered ? recovered : undefined;
+  const entry = truncatePromptEntry(text);
+  const snapshot = pasteRecovery.get(entry);
+  return snapshot ? structuredClone(snapshot) : undefined;
 }
 /** Remove one entry (and its usage count). */
 export function deletePrompt(text: string): void {

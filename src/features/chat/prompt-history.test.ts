@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { clearPromptHistory, deletePrompt, getPromptPasteRecovery, recordPrompt } from "./prompt-history";
+import { clearPromptHistory, deletePrompt, getPromptHistory, getPromptPasteRecovery, recordPrompt } from "./prompt-history";
 
 describe("prompt history paste recovery", () => {
   beforeEach(() => {
@@ -74,6 +74,32 @@ describe("prompt history paste recovery", () => {
     expect(getPromptPasteRecovery(prompt)).toEqual({
       [quoted]: { inserted: quoted, original: "quoted contents" },
       [unquoted]: { inserted: unquoted, original: "unquoted contents" },
+    });
+  });
+
+  it("keeps entry A recovery when distinct entry B shares the same mention without attachments", () => {
+    const mention = "@/tmp/pasted-texts/paste-shared.txt";
+    const entryA = `first prompt ${mention}`;
+    const entryB = `second prompt ${mention}`;
+    recordPrompt(entryA, { [mention]: { inserted: mention, original: "shared original" } });
+    recordPrompt(entryB);
+
+    expect(getPromptPasteRecovery(entryA)).toEqual({
+      [mention]: { inserted: mention, original: "shared original" },
+    });
+    expect(getPromptPasteRecovery(entryB)).toBeUndefined();
+  });
+
+  it("preserves a full paste mention that crosses the 300-character truncation boundary", () => {
+    const mention = "@/tmp/pasted-texts/paste-boundary-1234567890.txt";
+    const prefix = "a".repeat(290);
+    const submitted = `${prefix} ${mention} trailing text`;
+    recordPrompt(submitted, { [mention]: { inserted: mention, original: "boundary payload" } });
+
+    const recalled = getPromptHistory().at(-1)!;
+    expect(recalled).toContain(mention);
+    expect(getPromptPasteRecovery(recalled)).toEqual({
+      [mention]: { inserted: mention, original: "boundary payload" },
     });
   });
 });
