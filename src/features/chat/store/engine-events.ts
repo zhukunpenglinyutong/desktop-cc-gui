@@ -326,6 +326,7 @@ function awaitingOwner(event: ChatEngineEvent): boolean {
 function activeRunOwnsEvent(session: SessionState | undefined, runId: string): boolean {
   const activeRunId = session?.activeRunId;
   if (!activeRunId || activeRunId === runId) return true;
+  if (session?.resumedRunId === runId) return true;
   return runLifecycles.get(runId)?.turnId === activeRunId;
 }
 
@@ -1504,7 +1505,9 @@ function onError(
           streaming: continuing,
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           turnUsage: null,
-          activeRunId: ownsActiveRun ? undefined : cur.activeRunId,
+          activeRunId: ownsActiveRun || (!continuing && cur.resumedRunId === event.runId)
+            ? undefined
+            : cur.activeRunId,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
@@ -2161,7 +2164,9 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           usage: settledUsage,
           turnUsage: null,
-          activeRunId: ownsActiveRun ? undefined : cur.activeRunId,
+          activeRunId: ownsActiveRun || (!continuing && cur.resumedRunId === event.runId)
+            ? undefined
+            : cur.activeRunId,
           interrupted: false,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
@@ -2192,7 +2197,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     // have raised its own notice already; notifyTurnComplete skips the second.
     const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
     void notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
-    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key, event.runId);
+    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP
     // `usage_update` only carries total `used`/`size` without the per-bucket
@@ -2387,7 +2392,10 @@ export function handleEngineEvents(
     // A fast engine's events can land before the send returns its run id:
     // adopt the pre-registered lifecycle (and route the run) so no session,
     // runtime, or afterTurn event is dropped.
-    if (!settled && !isCardSettlement && bindUnboundRun(event)) {
+    const alreadySettledInSession = Object.values(deps.get().bySession).some(
+      (session) => session.settledRunIds?.includes(event.runId),
+    );
+    if (!settled && !isCardSettlement && !alreadySettledInSession && bindUnboundRun(event)) {
       const lifecycle = runLifecycles.get(event.runId);
       if (lifecycle) {
         void reapOrphanedRuns(

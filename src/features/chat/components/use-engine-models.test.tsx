@@ -4,7 +4,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSettings, CliConfig, EngineCatalog, EngineInfo, ProviderSection } from "@/lib/ipc";
 import { ipc } from "@/lib/ipc";
 import "@/lib/i18n";
-import i18n from "@/lib/i18n";
 import { notifyCliConfigChanged, PSEUDO_LOCAL } from "@/features/settings/providers";
 import { useDshHost } from "@/features/settings/useDshHost";
 import { useEngineModels, type EngineModelsState } from "./use-engine-models";
@@ -578,7 +577,7 @@ describe("useEngineModels pin effect", () => {
       pinModels,
       workspacePath: WS_REMOTE,
     });
-    expect(ipc.listEngineModels).toHaveBeenCalledWith("claude", WS_REMOTE);
+    expect(ipc.listEngineModels).toHaveBeenCalledWith("claude", WS_REMOTE, false);
     expect(latest.selectedModels.claude).toBe("remote-model");
     expect(latest.modelResets).toEqual({});
     expect(pinModels).not.toHaveBeenCalled();
@@ -1100,8 +1099,8 @@ describe("DSH 宿主切换", () => {
         await pin();
         if (pin.mock.calls.length < 8) setModels({ dsh: updates.dsh });
       };
-      panes[0] = useEngineModels(engines, models, save, {}, "/left");
-      panes[1] = useEngineModels(engines, models, save, {}, "/right");
+      panes[0] = useEngineModels(engines, models, save, "dsh", {}, "/left");
+      panes[1] = useEngineModels(engines, models, save, "dsh", {}, "/right");
       return null;
     }
     await act(async () => root.render(<Split />));

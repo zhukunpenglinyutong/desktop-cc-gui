@@ -781,6 +781,12 @@ export function createMessagingActions(
       const failedKey = runRouting.get(requestedRunId) ?? key;
       const failedSession = get().bySession[failedKey];
       if (!failedSession || failedSession.activeRunId !== requestedRunId) {
+        runRouting.delete(requestedRunId);
+        untrackRun(requestedRunId);
+        dropRunUsage(requestedRunId);
+        if (!String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN")) {
+          withdrawUnsent(failedKey);
+        }
         if (options?.onStarted) throw error;
         return;
       }

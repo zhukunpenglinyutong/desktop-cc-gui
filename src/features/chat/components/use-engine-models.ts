@@ -76,7 +76,12 @@ function catalogOptions(catalog: EngineCatalog | undefined): ModelOption[] {
  *  to a composite only when the provider is known or the name is unique. */
 function resolveCompositeId(id: string, catalogIds: string[], provider?: string): string {
   if (!id || id.includes("/")) return id;
-  const matches = catalogIds.filter((candidate) => candidate.endsWith(`/${id}`));
+  // Match only the complete model name after the provider: a bare `claude`
+  // must not collapse into `openrouter/anthropic/claude` (model `anthropic/claude`).
+  const matches = catalogIds.filter((candidate) => {
+    const slash = candidate.indexOf("/");
+    return slash > 0 && candidate.slice(slash + 1) === id;
+  });
   return matches.find((candidate) => candidate === `${provider}/${id}`)
     ?? (matches.length === 1 ? matches[0] : id);
 }
@@ -129,6 +134,16 @@ function modelPolicy({
   let pending = false;
   if (catalog?.remote) {
     options = catalogModels;
+  } else if (entry) {
+    // A channel's own model set wins over the host catalog; the catalog only
+    // supplies the composite spelling of bare ids.
+    const connection = providerModelConnection(engine, entry);
+    const completedProbe = probe && matchesConnection(probe, connection) ? probe : undefined;
+    const catalogIds = catalogModels.map((model) => model.id);
+    options = channelModelIds(engine, entry, completedProbe?.models ?? [], catalogIds).map(modelOption);
+    hasWhitelist = entry.models !== undefined;
+    pending = Boolean(connection.baseUrl) && !hasWhitelist && completedProbe === undefined;
+    canResetDefault = hasWhitelist;
   } else if (engine === "dsh" && catalog?.authoritative) {
     // DSH's full catalog is authoritative: only listed models are selectable
     // instead of appending stale historical choices.
@@ -146,14 +161,6 @@ function modelPolicy({
     // Claude lists CLI aliases. A concrete model id can be valid even if the
     // CLI does not offer it as a separate row in that catalog.
     canResetDefault = engine !== "claude" && officialReady && Boolean(catalog?.authoritative && catalogModels.length);
-  } else if (entry) {
-    const connection = providerModelConnection(engine, entry);
-    const completedProbe = probe && matchesConnection(probe, connection) ? probe : undefined;
-    const catalogIds = catalogModels.map((model) => model.id);
-    options = channelModelIds(engine, entry, completedProbe?.models ?? [], catalogIds).map(modelOption);
-    hasWhitelist = entry.models !== undefined;
-    pending = Boolean(connection.baseUrl) && !hasWhitelist && completedProbe === undefined;
-    canResetDefault = hasWhitelist;
   }
   return { options, hasWhitelist, catalogReady: catalog !== undefined, canResetDefault, pending, remote: catalog?.remote };
 }
@@ -645,7 +652,12 @@ export function useEngineModels(
         (!policy.remote || known || policy.options.length === 0);
       const selected = keepStored ? id : policy.options[0]?.id ?? "";
       selectedModels[engineId] = selected;
-      modelsByEngine[engineId] = policy.options;
+      // An incomplete DSH catalog cannot invalidate the saved selection, so
+      // keep the resolved pick in the menu instead of letting it vanish.
+      modelsByEngine[engineId] = engineId === "dsh" && !policy.hasWhitelist && !policy.remote &&
+        id && !policy.options.some((option) => option.id === id)
+        ? [...policy.options, modelOption(id)]
+        : policy.options;
       if (engine.enabled && invalid) modelResets[engineId] = selected;
 
       // The active tab can be on a different channel from new conversations.
@@ -674,6 +686,11 @@ export function useEngineModels(
       if (catalogs[engine.id]?.remote === true) continue;
 
       if (engine.id === "dsh") {
+        if (!cliConfig) continue;
+        const dshDefaultChannel = channelId(defaultProviders.dsh || cliConfig.dsh?.current);
+        const hasDshChannelWhitelist = context === "local" && providerEntries("dsh", cliConfig.dsh)
+          .some((entry) => entry.id === dshDefaultChannel && entry.models !== undefined);
+        if (hasDshChannelWhitelist) continue;
         const catalog = catalogs.dsh;
         if (!engine.enabled || !catalog?.authoritative || !catalog.models.length) continue;
         // 保留的上一份清单仅供展示，不能据此改写刷新中的用户选择。
