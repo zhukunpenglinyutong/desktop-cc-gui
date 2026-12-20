@@ -827,7 +827,7 @@ describe("compactContext and refreshSessionUsage", () => {
     expect(state.drafts[key]).toBe("hello\nnew draft");
     expect(state.composerAttachments[key].images).toEqual(["old.png", "new.png"]);
     expect(state.bySession[key].streaming).toBe(false);
-    expect(drainQueue).toHaveBeenCalledExactlyOnceWith(key);
+    expect(drainQueue).toHaveBeenCalledExactlyOnceWith(key, event.runId);
   });
 
   it("finishes a Claude insertion before its late IPC acknowledgement exactly once", async () => {

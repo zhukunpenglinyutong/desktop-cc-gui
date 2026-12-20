@@ -420,10 +420,12 @@ describe("binding a run that outran the send result", () => {
   }
 
   afterEach(() => {
+    settledRuns.clear();
     unregisterRunLifecycle("run-early");
     unregisterRunLifecycle("run-late");
     unregisterRunLifecycle("run-x");
     unregisterRunLifecycle("run-y");
+    unregisterRunLifecycle("run-z");
     unregisterRunLifecycle("placeholder-1");
     unregisterRunLifecycle("placeholder-2");
     unregisterRunLifecycle("placeholder-a");
@@ -694,7 +696,7 @@ describe("binding a run that outran the send result", () => {
       upsertSessionMeta: vi.fn(),
     };
     const snapshot = (seq: number, text: string) => ({
-      runId: "run-y",
+      runId: "run-z",
       sessionId: null,
       engine: "claude",
       seq,
@@ -708,18 +710,18 @@ describe("binding a run that outran the send result", () => {
     bindRunLifecycle("placeholder-b", "run-late");
     // The initiating send result supplies the identity; replay its buffered
     // prefix before accepting later events for that run.
-    bindRunLifecycle("placeholder-a", "run-y");
-    routeRun("run-y", key);
-    replayBufferedEngineEvents("run-y", deps as never);
+    bindRunLifecycle("placeholder-a", "run-z");
+    routeRun("run-z", key);
+    replayBufferedEngineEvents("run-z", deps as never);
     handleEngineEvents([snapshot(2, "second")], deps as never);
     // A terminal event settles the turn and cleans the run's lifecycle; the
     // buffered prefix must already be part of the transcript.
     handleEngineEvents(
-      [{ runId: "run-y", sessionId: null, engine: "claude", seq: 3, kind: "done", data: { usage: null } }],
+      [{ runId: "run-z", sessionId: null, engine: "claude", seq: 3, kind: "done", data: { usage: null } }],
       deps as never,
     );
     await Promise.resolve();
-    unregisterRunLifecycle("run-y");
+    unregisterRunLifecycle("run-z");
 
     expect(state.bySession[key].messages.map((row) => row.text)).toEqual(["first", "second"]);
   });

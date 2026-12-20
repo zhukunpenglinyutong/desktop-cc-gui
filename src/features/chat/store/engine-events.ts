@@ -2197,7 +2197,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     // have raised its own notice already; notifyTurnComplete skips the second.
     const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
     void notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
-    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key, event.runId);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP
     // `usage_update` only carries total `used`/`size` without the per-bucket
