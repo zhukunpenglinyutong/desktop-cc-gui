@@ -249,11 +249,11 @@ export function createTabActions(
         const cards = current.messages.filter((m) =>
           m.question?.status === "pending" || (m.grant?.status === "pending" && m.path),
         );
-        if (cards.length || current.queue.length) {
+        if (cards.length || current.queue.length || current.failedQueue?.length) {
           bySession[cached] = {
             ...EMPTY_SESSION, messages: cards, historyEvicted: true,
             settledRunIds: current.settledRunIds,
-            queue: current.queue, interrupted: current.interrupted,
+            queue: current.queue, failedQueue: current.failedQueue, interrupted: current.interrupted,
             requestedModel: current.requestedModel, reportedModel: current.reportedModel,
             activeModel: current.activeModel, activeEffort: current.activeEffort,
             activeProvider: current.activeProvider,
@@ -327,7 +327,14 @@ export function createTabActions(
     );
     if (idx < 0) return;
     const openTabs = s.openTabs.filter((_, i) => i !== idx);
-    set({ openTabs });
+    const key = sessionKey(engine, sessionId, workspacePath);
+    const current = s.bySession[key];
+    const queue = current?.queue.map(item =>
+      !item.source || item.source.workspacePath === workspacePath ? { ...item, manualOnly: true } : item,
+    );
+    set({ openTabs, ...(queue?.length && {
+      bySession: { ...s.bySession, [key]: { ...current, queue } },
+    }) });
     rememberClosedTab(sessionKey(engine, sessionId, workspacePath));
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       // activateTab 会为这个被关掉的会话触发一次 sessionEnded。
@@ -526,6 +533,24 @@ export function createTabActions(
         !before.bySession[
           sessionKey(beforeActive.engine, null, beforeActive.workspacePath)
         ]?.streaming;
+      if (retargets && beforeActive) {
+        const workspace = beforeActive.workspacePath;
+        const source = sessionKey(beforeActive.engine, null, workspace);
+        const target = sessionKey(engine, null, workspace);
+        const original = before.bySession[source];
+        if (original?.failedQueue?.length || before.bySession[target]?.failedQueue?.length ||
+            original?.queue.length || before.bySession[target]?.queue.length ||
+            before.bySession[target]?.streaming || before.drafts[target] ||
+            !isEmptyAttachments(before.composerAttachments[target])) {
+          if (original?.queue.length) {
+            set({ bySession: { ...before.bySession, [source]: {
+              ...original, interrupted: true, queue: original.queue.map(item => ({ ...item, manualOnly: true })),
+            } } });
+          }
+          before.startNewChat(workspace, engine);
+          return;
+        }
+      }
       set((s) => {
         const active = s.active;
         // A pending (never-sent) tab has no backend session yet, so it

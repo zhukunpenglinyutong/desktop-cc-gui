@@ -34,7 +34,7 @@ function preview(text: string): string {
 export interface MessageQueueProps {
   queue: QueuedMessage[];
   onRemove: (id: string) => void;
-  onEdit?: (id: string, text: string) => void;
+  onEdit?: (id: string, text: string, convert?: boolean) => void;
   onFinishEdit?: (id: string, save: boolean) => void;
   /** Send one row now instead of waiting the turn out; a running turn is
    *  stopped first, since an engine takes one prompt at a time. Row button
@@ -89,8 +89,18 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
             const valid = !!item.editText.trim() || item.images.length > 0;
             return (
               <div key={item.id} className="flex flex-col gap-2 rounded-xl bg-background-primary-default p-2">
+                {item.computerUse && (
+                  <label className="flex items-center gap-2 text-body-regular text-text-primary">
+                    <strong>{t("chat.queueComputerUse")}</strong>
+                    <input type="checkbox" checked={item.convertToText ?? false}
+                      onChange={event => onEdit(item.id, item.editText ?? "", event.target.checked)} />
+                    {t("chat.queueConvert")}
+                  </label>
+                )}
                 <textarea
                   autoFocus
+                  onCompositionStart={event => { event.currentTarget.dataset.composing = "true"; }}
+                  onCompositionEnd={event => { delete event.currentTarget.dataset.composing; }}
                   rows={3}
                   aria-label={t("chat.queueEdit")}
                   className="w-full resize-y rounded-lg border border-separator-border bg-transparent p-2 text-body-regular text-text-primary focus-visible:outline-border-focus-ring"
@@ -98,7 +108,8 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
                   onChange={event => onEdit(item.id, event.currentTarget.value)}
                   onKeyDown={event => {
                     event.stopPropagation();
-                    if (event.nativeEvent.isComposing) return;
+                    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+                        event.currentTarget.dataset.composing) return;
                     if (event.key === "Escape") onFinishEdit(item.id, false);
                     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
                       event.preventDefault();
@@ -138,6 +149,8 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
                 title={item.text}
                 aria-label={item.text}
               >
+                {item.manualOnly && <span className="mr-2 text-text-secondary">{t("chat.queuePaused")}</span>}
+                {item.computerUse && <strong className="mr-2">{t("chat.queueComputerUse")}</strong>}
                 {item.images.length > 0 && (
                   <span
                     className="mr-1.5 inline-flex items-center gap-0.5 rounded-md bg-background-tertiary-default px-1 py-px align-middle text-caption-1-medium text-text-secondary"

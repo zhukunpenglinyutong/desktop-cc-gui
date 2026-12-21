@@ -568,6 +568,8 @@ export function ConversationFooter({
   const editQueued = useChatStore(state => state.editQueued);
   const finishQueuedEdit = useChatStore(state => state.finishQueuedEdit);
   const queueKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  const failedQueue = useChatStore(state => state.bySession[queueKey]?.failedQueue);
+  const resolveFailure = useChatStore(state => state.resolveFailedQueueItem);
   const wideLayout = useChatStore((s) => s.wideLayout);
   // While the CLI waits on an AskUserQuestion the panel takes the composer's
   // place — it covers the input box instead of floating beside it.
@@ -605,9 +607,21 @@ export function ConversationFooter({
             </span>
           </div>
         )}
+        {failedQueue?.map(item => (
+          <div key={item.id} role="status" className={centerColumnClass(wideLayout)}>
+            <div className="flex items-center gap-2 text-caption-1-medium text-text-secondary">
+              <span>{t("chat.queueLaunchFailed")}</span>
+              {item.computerUse && <strong>{t("chat.queueComputerUse")}</strong>}
+              {item.images.length > 0 && <span>{t("chat.queueImages", { count: item.images.length })}</span>}
+              <span className="min-w-0 flex-1 truncate" title={item.text}>{item.text}</span>
+              <button type="button" onClick={() => resolveFailure(queueKey, item.id, true)}>{t("chat.queueRestore")}</button>
+              <button type="button" onClick={() => resolveFailure(queueKey, item.id, false)}>{t("chat.queueRemove")}</button>
+            </div>
+          </div>
+        ))}
         <MessageQueue
           queue={queue}
-          onEdit={(id, text) => editQueued(id, text, queueKey)}
+          onEdit={(id, text, convert) => editQueued(id, text, queueKey, convert)}
           onFinishEdit={(id, save) => finishQueuedEdit(id, save, queueKey)}
           onRemove={onRemoveQueued}
           onMove={onMoveQueued}

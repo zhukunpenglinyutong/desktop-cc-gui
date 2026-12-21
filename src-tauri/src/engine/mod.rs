@@ -2,6 +2,7 @@ mod activity;
 pub mod agy;
 pub mod claude;
 mod claude_channel;
+mod launch_signature;
 
 /// Claude 渠道下的实际模型名（opus/sonnet/haiku/fable 别名 → 渠道的槽位模型，
 /// `default` → 渠道默认）。后台复盘直接对渠道发 HTTP，需要和 spawn 用同一份
@@ -596,6 +597,7 @@ fn honors_native_compact(engine: &str) -> bool {
 
 /// Resolved launch parameters for one send: request, binary, built command.
 struct Launch {
+    claude_signature: Option<[u8; 32]>,
     comparison_model: Option<Option<String>>,
     req: SendRequest,
     bin: String,
@@ -608,7 +610,6 @@ enum LaunchPurpose<'a> {
     /// Already checked for a workspace mount before staging any files.
     OmpPrewarm,
 }
-
 fn prepare_launch(
     purpose: LaunchPurpose<'_>,
     engine: &str,
@@ -708,8 +709,6 @@ fn prepare_launch(
             _ => None,
         },
         permission: permission.filter(|p| !p.trim().is_empty()),
-        // Cap defensively: the list lands on a command line, and a
-        // hand-edited db should not produce an argv bomb.
         additional_dirs: additional_dirs
             .into_iter()
             .map(|d| d.trim().to_string())
@@ -821,7 +820,21 @@ fn prepare_launch(
             wsl,
         )
     });
+    let claude_signature = if engine == "claude" && req.computer_use != Some(true) {
+        let claude_home = engine_home(Some("CLAUDE_CONFIG_DIR"), ".claude");
+        let claude_user_json = crate::mcp::config::claude_user_config_path();
+        launch_signature::claude_digest(
+            &built.command,
+            &built.cleanup_files,
+            &req.workspace,
+            &claude_home,
+            &claude_user_json,
+        )
+    } else {
+        None
+    };
     Ok(Launch {
+        claude_signature,
         comparison_model,
         req,
         bin,
@@ -1078,40 +1091,6 @@ async fn send_message_inner_with_sink(
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
 ) -> Result<SendResult, String> {
-    // A claude process may still be alive for a background task's follow-up
-    // turn on this very session. A new process would stop that task, so the
-    // prompt goes into the live one instead and its events keep their run id.
-    // Chat sends only: plugin and mission turns report on their own event
-    // streams, and the idle process reports on the chat one. Computer-use
-    // sends must launch fresh — the driver is mounted via launch flags.
-    if engine == "claude" && Arc::ptr_eq(&sink, &state.sink) && computer_use != Some(true) {
-        let workspace = PathBuf::from(&workspace_path);
-        let images = image_paths.clone().unwrap_or_default();
-        let effective = effective_prompt(&prompt, prompt_contributions.clone());
-        let prefs = registry::FollowupPrefs {
-            model: model.clone(),
-            effort: effort.clone(),
-            permission: permission.clone(),
-            provider_id: provider_id.clone(),
-            memory_bot: memory_bot.clone(),
-            allowed_tools: allowed_tools.clone(),
-            // Only non-computer-use sends reach this branch.
-            computer_use: false,
-        };
-        if let Some(live_run) = deliver_to_idle_followup(
-            &state.processes,
-            session_id.as_deref(),
-            &prefs,
-            || images::claude_stdin_message(&effective, &images, &workspace),
-        )
-        .await?
-        {
-            return Ok(SendResult {
-                run_id: live_run,
-                session_id,
-            });
-        }
-    }
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
         || run_id.len() > 128
@@ -1126,10 +1105,23 @@ async fn send_message_inner_with_sink(
     } else {
         session_id
     };
-    let (killed, reader_abort) = reserve_chat_run(&state, &engine, session_id.as_deref(), &run_id)?;
+    let claude_chat = engine == "claude" && Arc::ptr_eq(&sink, &state.sink);
+    let parked = session_id
+        .as_deref()
+        .filter(|_| claude_chat)
+        .and_then(|id| state.processes.awaiting_followup(id));
+    let (killed, reader_abort) = reserve_chat_run(
+        &state.processes,
+        &engine,
+        session_id.as_deref(),
+        &run_id,
+        claude_chat && parked.is_none(),
+        parked.as_ref().map(|p| p.run_id.as_str()),
+    )?;
     let reserved = run_id.clone();
     let result = send_reserved(
         state,
+        parked,
         sink,
         engine,
         workspace_path,
@@ -1160,10 +1152,12 @@ async fn send_message_inner_with_sink(
 /// owns the run's killed/reader_abort handles so Stop landing during launch
 /// still settles the turn; every error path drops the reservation.
 fn reserve_chat_run(
-    state: &crate::AppState,
+    processes: &registry::ProcessRegistry,
     engine: &str,
     session_id: Option<&str>,
     run_id: &str,
+    require_idle: bool,
+    replacing: Option<&str>,
 ) -> Result<
     (
         Arc<std::sync::atomic::AtomicBool>,
@@ -1173,8 +1167,11 @@ fn reserve_chat_run(
 > {
     let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader_abort = Arc::new(std::sync::OnceLock::new());
-    let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
-    state.processes.ensure_session_not_editing(session_id)?;
+    let mut map = processes.0.lock().map_err(|e| e.to_string())?;
+    processes.ensure_session_not_editing(session_id)?;
+    if require_idle && session_id.is_some_and(|id| map.contains_key(id)) {
+        return Err("CCGUI_FOLLOWUP_CHANGED".into());
+    }
     // The session alias spans launch, shared ACP and isolated processes.
     // Do not let another send acquire the transcript during a handoff.
     if engine == "omp" && session_id.is_some_and(|sid| map.contains_key(sid)) {
@@ -1183,7 +1180,12 @@ fn reserve_chat_run(
     if map.contains_key(run_id) {
         return Err("run id already active".into());
     }
-    if registry::active_run_count(&map) >= MAX_CONCURRENT_RUNS {
+    // The replacement borrows exactly one live slot, including a fallback
+    // launch: switch_claude_turn retires the old process before spawning.
+    let shares_slot = session_id
+        .and_then(|id| map.get(id))
+        .is_some_and(|entry| Some(entry.run_id.as_str()) == replacing && entry.pid != 0);
+    if registry::active_run_count(&map) >= MAX_CONCURRENT_RUNS + usize::from(shares_slot) {
         return Err(format!(
             "too many concurrent runs ({MAX_CONCURRENT_RUNS}); wait for one to finish"
         ));
@@ -1295,40 +1297,42 @@ pub async fn close_omp_session(
     Ok(())
 }
 
-/// Write a new prompt into the process that settled its turn but stays alive
-/// for a background task's follow-up turn on `session_id`. Returns that run's
-/// id, or None when no such process exists, its launch settings no longer
-/// match this send (a live process cannot take new launch flags), or it can
-/// no longer take input — a mismatched or unwritable one is killed so the
-/// caller's normal `--resume` launch cannot race it on the same session.
+// 图片和启动配置已经校验。等待 stdin 期间读取器仍可处理自动续答，领取后
+// 交给同一个读取器裁决，不能由发送端直接向可能已经恢复的进程写入。
 async fn deliver_to_idle_followup(
     registry: &Arc<ProcessRegistry>,
-    session_id: Option<&str>,
-    prefs: &registry::FollowupPrefs,
-    message: impl FnOnce() -> Result<String, String>,
-) -> Result<Option<String>, String> {
-    let Some(awaiting) = session_id.and_then(|id| registry.take_awaiting_followup(id)) else {
-        return Ok(None);
+    parked: &Arc<registry::AwaitingFollowup>,
+    run_id: &str,
+    payload: Option<String>,
+) -> Result<bool, String> {
+    let stdin = match registry.get(&parked.run_id).and_then(|entry| entry.stdin) {
+        Some(stdin) if payload.is_some() => Some(stdin.lock_owned().await),
+        _ => None,
     };
-    let idle_run = awaiting.run_id;
-    let kill_idle = |registry: &Arc<ProcessRegistry>, run: &str| {
-        let registry = Arc::clone(registry);
-        let run = run.to_string();
-        async move {
-            let _ = tauri::async_runtime::spawn_blocking(move || registry.kill(&run)).await;
-        }
-    };
-    if &awaiting.prefs != prefs {
-        kill_idle(registry, &idle_run).await;
-        return Ok(None);
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sender = registry
+        .take_awaiting_followup(parked)
+        .ok_or("CCGUI_FOLLOWUP_CHANGED")?;
+    sender
+        .send(registry::FollowupRequest {
+            run_id: run_id.to_string(),
+            payload,
+            stdin,
+            committed: Arc::clone(&committed),
+            reply,
+        })
+        .map_err(|_| "CCGUI_FOLLOWUP_CHANGED")?;
+    let outcome = result
+        .await
+        .unwrap_or_else(|_| Err("CCGUI_FOLLOWUP_CHANGED".into()));
+    if !matches!(outcome, Ok(true)) && committed.load(std::sync::atomic::Ordering::Acquire) {
+        // Even an aborted reader cannot safely replay a committed frame.
+        return Err("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN".into());
     }
-    let line = message()?;
-    if registry.write_line(&idle_run, line).await.is_ok() {
-        return Ok(Some(idle_run));
-    }
-    kill_idle(registry, &idle_run).await;
-    Ok(None)
+    outcome
 }
+
 /// Body of [`send_message_inner`] once the run id is reserved: the caller id
 /// is used as-is (never regenerated — the frontend pre-routes events by it),
 /// and the placeholder's killed/reader_abort handles carry into the real
@@ -1336,6 +1340,7 @@ async fn deliver_to_idle_followup(
 #[allow(clippy::too_many_arguments)]
 async fn send_reserved(
     state: &crate::AppState,
+    parked: Option<Arc<registry::AwaitingFollowup>>,
     sink: Arc<event_sink::EventSink>,
     engine: String,
     workspace_path: String,
@@ -1363,15 +1368,15 @@ async fn send_reserved(
     let db = Arc::clone(&state.db);
     let engine_for_launch = engine.clone();
     let workspace_for_launch = workspace_path.clone();
+    let parked_claude = parked.is_some();
     let (wsl_tp, mut launch, child_search_path, slash_catalog) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
-            // Every user-granted directory rides along as a launch argument, so
-            // a grant approved mid-conversation takes effect on the next send
-            // (each send is a fresh process). Tool-less runs have no file tool
-            // to hand them to.
+            // 授权目录通过启动参数传递。无工具轮次不挂载目录。
             let additional_dirs = if no_tools {
                 Vec::new()
+            } else if parked_claude {
+                db.granted_roots()?
             } else {
                 db.granted_roots().unwrap_or_default()
             };
@@ -1408,6 +1413,35 @@ async fn send_reserved(
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
+    let followup =
+        (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| registry::FollowupPrefs {
+            workspace: launch.req.workspace.clone(),
+            bin: launch.bin.clone(),
+            signature: launch.claude_signature,
+            provider_id: launch.req.provider_id.clone(),
+        });
+    if let Some(waiting) = parked {
+        let compatible = followup
+            .as_ref()
+            .is_some_and(|prefs| waiting.prefs.can_reuse(prefs));
+        let payload = if compatible {
+            launch.built.stdin_payload.clone()
+        } else {
+            None
+        };
+        let sent = deliver_to_idle_followup(&state.processes, &waiting, &run_id, payload).await;
+        if !matches!(sent, Ok(false)) {
+            cleanup_staged_files(&launch.built.cleanup_files);
+            if let Some(restore) = &launch.built.mcp_restore {
+                restore.restore();
+            }
+            sent?;
+            return Ok(SendResult {
+                run_id,
+                session_id: launch.req.session_id,
+            });
+        }
+    }
     if wsl_tp.is_none() && matches!(engine.as_str(), "pi" | "omp") {
         // 只向登录 shell 查询当前引擎配置中的变量：PI 用 $VAR，OMP 用裸名字。
         // 只注入这次子进程；WSL 不带本机 env，跳过。
@@ -1486,7 +1520,10 @@ async fn send_reserved(
         if engine == "codex" && !codex_read_only::requested(&launch.req) {
             codex_provider_env::apply(&mut launch.built.command).await;
         }
-        limit_codex_rollout_if_needed(&engine, false, &launch.built.command, &launch.req).await;
+        if let Err(error) = limit_codex_rollout_if_needed(&engine, false, &launch.built.command, &launch.req).await {
+            cleanup_staged_files(&launch.built.cleanup_files);
+            return Err(error);
+        }
         return send_host_stream(
             state,
             sink,
@@ -1545,7 +1582,10 @@ async fn send_reserved(
         // "exit code: 1" banner. Fail fast with an actionable message.
         codex::check_exec_support(&launch.bin, launch.req.session_id.is_some()).await?;
         codex_provider_env::apply(&mut command).await;
-        limit_codex_rollout_if_needed(&engine, false, &command, &launch.req).await;
+        if let Err(error) = limit_codex_rollout_if_needed(&engine, false, &command, &launch.req).await {
+            cleanup_staged_files(&cleanup_files);
+            return Err(error);
+        }
     }
     command
         .stdin(
@@ -1621,6 +1661,13 @@ async fn send_reserved(
         }
     }
 
+    if parked_claude && killed.load(std::sync::atomic::Ordering::SeqCst) {
+        cleanup_staged_files(&cleanup_files);
+        if let Some(restore) = &launch.built.mcp_restore {
+            restore.restore();
+        }
+        return Err("send cancelled".into());
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1697,7 +1744,7 @@ async fn send_reserved(
         );
     }
 
-    let (stderr_buf, stderr_reset) = if signature.is_some() {
+    let (stderr_buf, stderr_reset) = if signature.is_some() || followup.is_some() {
         let (buffer, reset) = reader::spawn_reusable_stderr_capture(stderr);
         (buffer, Some(reset))
     } else {
@@ -1724,19 +1771,7 @@ async fn send_reserved(
             engine_id: engine.clone(),
             run_id: run_id.clone(),
             db: Some(Arc::clone(&state.db)),
-            // Only chat claude runs park for a background follow-up turn;
-            // snapshot the launch settings so a later send can detect drift.
-            followup: (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| {
-                registry::FollowupPrefs {
-                    model: launch.req.model.clone(),
-                    effort: launch.req.effort.clone(),
-                    permission: launch.req.permission.clone(),
-                    provider_id: launch.req.provider_id.clone(),
-                    memory_bot: launch.req.memory_bot.clone(),
-                    allowed_tools: launch.req.allowed_tools.clone(),
-                    computer_use: launch.req.computer_use == Some(true),
-                }
-            }),
+            followup,
         },
         engine_impl: launch.engine_impl,
         pid,
@@ -1788,16 +1823,16 @@ async fn limit_codex_rollout_if_needed(
     wsl: bool,
     command: &Command,
     req: &SendRequest,
-) {
+) -> Result<(), String> {
     let Some(session_id) = rollout_budget_session(engine, !wsl, req.session_id.as_deref()) else {
-        return;
+        return Ok(());
     };
     let home = codex_home_for_command(command);
     let reserved = crate::history::codex_image_budget::current_attachment_chars(
         &req.images,
         &req.workspace,
     );
-    crate::history::codex_image_budget::limit_rollout(&home, Some(session_id), reserved).await;
+    crate::history::codex_image_budget::limit_rollout(&home, Some(session_id), reserved).await
 }
 
 fn codex_home_for_command(command: &Command) -> PathBuf {
@@ -3624,13 +3659,10 @@ mod retry_lifecycle_tests {
 
     fn test_followup_prefs() -> registry::FollowupPrefs {
         registry::FollowupPrefs {
-            model: None,
-            effort: None,
-            permission: None,
+            workspace: Default::default(),
+            bin: "claude".into(),
+            signature: Some([0; 32]),
             provider_id: None,
-            memory_bot: None,
-            allowed_tools: None,
-            computer_use: false,
         }
     }
 
@@ -3677,14 +3709,29 @@ mod retry_lifecycle_tests {
         core.dispatch_event(&mut state, done());
         assert!(!state.saw_done, "the run must stay open for the follow-up turn");
         assert_eq!(
-            registry.take_awaiting_followup("s-1").map(|a| a.run_id).as_deref(),
+            registry
+                .awaiting_followup("s-1")
+                .as_ref()
+                .map(|a| a.run_id.as_str()),
             Some("bg-run")
         );
-        registry.set_awaiting_followup("s-1", "bg-run", test_followup_prefs());
 
+        let parked = registry.awaiting_followup("s-1").unwrap();
         core.dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 0 });
+        assert!(
+            registry.is_awaiting_followup("bg-run"),
+            "MCP still awaits the final answer"
+        );
+        assert!(registry.awaiting_followup("s-1").is_none());
+        assert!(registry.take_awaiting_followup(&parked).is_none());
         core.dispatch_event(&mut state, EngineEvent::Delta("later".to_string()));
-        assert!(registry.take_awaiting_followup("s-1").is_none(), "resumed run is no longer idle");
+        assert!(state.followup_deadline.is_none());
+        let send = deliver_to_idle_followup(&registry, &parked, "new", Some("late".into())).await;
+        assert_eq!(send.unwrap_err(), "CCGUI_FOLLOWUP_CHANGED");
+        assert!(
+            registry.awaiting_followup("s-1").is_none(),
+            "resumed run is no longer idle"
+        );
 
         core.dispatch_event(&mut state, done());
         assert!(state.saw_done);
@@ -3867,6 +3914,43 @@ mod retry_lifecycle_tests {
             .map(|id| serde_json::json!({"task_id":id,"task_type":"local_bash"}))
             .collect();
         serde_json::json!({"type":"system","subtype":"background_tasks_changed","tasks":tasks})
+    }
+
+    #[tokio::test]
+    async fn claude_background_subagent_does_not_resume_parent_turn() {
+        use serde_json::json;
+
+        let mut followup = claude_text_delta("parent reply");
+        followup["parent_tool_use_id"] = Value::Null;
+        let events = replay_engine_output(
+            "claude",
+            Box::new(claude::ClaudeEngine::new()),
+            &[
+                json!({"type":"system","subtype":"background_tasks_changed",
+                    "tasks":[{"task_id":"bg1","task_type":"local_agent"}]}),
+                claude_text_delta("parent started"),
+                claude_result(),
+                // CLI 2.1.346 sends child tool results as full user messages.
+                json!({"type":"assistant","parent_tool_use_id":"agent1",
+                    "message":{"model":"child-model","content":[{"type":"tool_use","id":"read1","name":"Read"}]}}),
+                json!({"type":"user","parent_tool_use_id":"agent1","message":{"content":[
+                    {"type":"tool_result","tool_use_id":"read1","content":"child output"}]}}),
+                json!({"type":"stream_event","parent_tool_use_id":"agent1","event":{
+                    "type":"content_block_delta","index":0,
+                    "delta":{"type":"text_delta","text":"child output"}}}),
+                json!({"type":"system","subtype":"task_notification","task_id":"bg1","status":"completed"}),
+                claude_tasks_changed(&[]),
+                followup,
+                claude_result(),
+            ],
+        )
+        .await;
+        let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["delta", "done", "turn_resumed", "delta", "done"]);
+        assert_eq!(events[0]["data"], "parent started");
+        assert_eq!(events[3]["data"], "parent reply");
+        let output = json!(events).to_string();
+        assert!(!output.contains("read1") && !output.contains("child output"));
     }
 
     /// Event order captured from the real CLI (`run_in_background` Bash):
@@ -4174,185 +4258,219 @@ mod retry_lifecycle_tests {
         assert_eq!(kinds.last(), Some(&"done"), "{events:?}");
     }
 
-    async fn idle_followup_child(
-        registry: &Arc<ProcessRegistry>,
-        run_id: &str,
-        session_id: &str,
-    ) -> tokio::process::Child {
-        idle_followup_child_with(registry, run_id, session_id, test_followup_prefs()).await
-    }
-
-    async fn idle_followup_child_with(
-        registry: &Arc<ProcessRegistry>,
-        run_id: &str,
-        session_id: &str,
-        prefs: registry::FollowupPrefs,
-    ) -> tokio::process::Child {
-        let mut command = if cfg!(windows) {
-            tokio::process::Command::new("sort")
-        } else {
-            tokio::process::Command::new("cat")
-        };
-        let mut child = command
+    async fn parked_claude() -> (RunContext, TurnState) {
+        let registry = Arc::new(ProcessRegistry::default());
+        let mut child = tokio::process::Command::new(if cfg!(windows) { "sort" } else { "cat" })
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
-        registry.insert(
-            run_id.to_string(),
-            ChildEntry {
-                child: None,
-                pid: child.id().unwrap(),
-                run_id: run_id.to_string(),
-                killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                reader_abort: Arc::new(std::sync::OnceLock::new()),
-                stdin: Some(stdin),
-                questions: Arc::new(Mutex::new(HashMap::new())),
-                plans: Arc::new(Mutex::new(HashMap::new())),
+        let pid = child.id().unwrap();
+        let mut entry = ChildEntry {
+            child: None,
+            pid,
+            run_id: "old".into(),
+            killed: Arc::default(),
+            reader_abort: Arc::default(),
+            stdin: Some(Arc::new(TokioMutex::new(child.stdin.take()))),
+            questions: Arc::default(),
+            plans: Arc::default(),
+        };
+        let killed = Arc::clone(&entry.killed);
+        registry.insert("old".into(), entry.clone());
+        registry.rekey("old", "session".into());
+        entry.run_id = "new".into();
+        entry.killed = Arc::default();
+        entry.pid = 0;
+        entry.stdin = None;
+        registry.insert("new".into(), entry);
+        let ctx = RunContext {
+            core: TurnCore {
+                sink: event_sink::EventSink::new(Arc::new(CollectingEmitter::default())),
+                registry,
+                engine_id: "claude".into(),
+                run_id: "old".into(),
+                db: None,
+                followup: Some(test_followup_prefs()),
+            },
+            engine_impl: Box::new(claude::ClaudeEngine::new()),
+            pid,
+            preassigned_session_id: Some("session".into()),
+            initial_model: None,
+            comparison_model: None,
+            initial_effort: None,
+            child: Arc::new(TokioMutex::new(child)),
+            killed,
+            cleanup_files: Vec::new(),
+            mcp_restore: None,
+            stderr_buf: Arc::default(),
+            stdout_plain_buf: Arc::default(),
+            #[cfg(windows)]
+            _tree_guard: None,
+        };
+        let mut state = TurnState::new(Some("session".into()));
+        ctx.core
+            .dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 1 });
+        ctx.core.dispatch_event(
+            &mut state,
+            EngineEvent::Done {
+                session_id: None,
+                usage: None,
             },
         );
-        registry.set_awaiting_followup(session_id, run_id, prefs);
-        child
+        (ctx, state)
     }
 
-    /// A send on a session whose process idles for a background follow-up goes
-    /// into that live process under its own run id, so the task keeps running.
+    async fn submit_parked(
+        ctx: &mut RunContext,
+        state: &mut TurnState,
+        payload: Option<String>,
+    ) -> Result<bool, String> {
+        let registry = Arc::clone(&ctx.core.registry);
+        let parked = registry.awaiting_followup("session").unwrap();
+        let send = deliver_to_idle_followup(&registry, &parked, "new", payload);
+        let accept = async {
+            let request = state.followup_rx.take().unwrap().await.unwrap();
+            let mut request = reader::stage_claude_frame(request).await;
+            let result = reader::accept_claude_turn(ctx, state, &mut request, false).await;
+            request.reply.send(result).unwrap();
+        };
+        tokio::join!(send, accept).0
+    }
+
     #[tokio::test]
     async fn send_during_idle_followup_is_written_to_the_live_process() {
         use tokio::io::AsyncReadExt;
-        let registry = Arc::new(ProcessRegistry::default());
-        let mut child = idle_followup_child(&registry, "idle-run", "s-1").await;
-
-        let delivered =
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), || {
-                Ok("{\"type\":\"user\"}".to_string())
-            })
+        let (mut ctx, mut state) = parked_claude().await;
+        let payload = r#"{"type":"user"}"#;
+        assert!(submit_parked(&mut ctx, &mut state, Some(payload.into()))
             .await
-            .unwrap();
-        assert_eq!(delivered.as_deref(), Some("idle-run"));
-
-        // EOF the process's stdin so it flushes what it received.
-        registry
-            .get("idle-run")
-            .and_then(|entry| entry.stdin)
-            .unwrap()
-            .lock()
-            .await
-            .take();
+            .unwrap());
+        assert_eq!(ctx.core.run_id, "new");
+        assert!(!ctx.core.registry.is_awaiting_followup("old"));
+        assert!(!ctx.core.registry.kill("old"));
+        assert_eq!(ctx.core.registry.get("session").unwrap().run_id, "new");
+        ctx.core.registry.close_stdin("new");
         let mut echoed = String::new();
-        let read = tokio::time::timeout(
+        let mut stdout = ctx.child.lock().await.stdout.take().unwrap();
+        tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            child.stdout.take().unwrap().read_to_string(&mut echoed),
+            stdout.read_to_string(&mut echoed),
         )
-        .await;
-        let _ = child.kill().await;
-        read.expect("process echoed its stdin before the timeout")
-            .unwrap();
-        assert_eq!(echoed.trim(), "{\"type\":\"user\"}");
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(echoed.trim(), payload);
     }
 
-    /// No idle process, or one that can no longer take input, falls back to
-    /// the normal launch; the unwritable one is left unregistered as idle.
-    #[tokio::test]
-    async fn send_without_a_writable_idle_process_falls_back_to_launch() {
-        let registry = Arc::new(ProcessRegistry::default());
-        let make = || Ok("{}".to_string());
-        assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), make)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            deliver_to_idle_followup(&registry, None, &test_followup_prefs(), make)
-                .await
-                .unwrap(),
-            None
-        );
-
-        let mut child = idle_followup_child(&registry, "idle-run", "s-2").await;
-        registry
-            .get("idle-run")
-            .and_then(|entry| entry.stdin)
-            .unwrap()
-            .lock()
-            .await
-            .take();
-        assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-2"), &test_followup_prefs(), make)
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(registry.take_awaiting_followup("s-2").is_none());
-        let _ = child.kill().await;
-    }
-
-    /// A live process cannot take new launch flags: a send whose model (or
-    /// any launch setting) drifted from the parked run's falls back to a
-    /// fresh process, and the idle one is killed so the resume cannot race
-    /// it on the same session. The message closure must not even run.
     #[tokio::test]
     async fn send_with_drifted_settings_kills_the_idle_process_and_falls_back() {
-        let registry = Arc::new(ProcessRegistry::default());
-        let mut child = idle_followup_child(&registry, "idle-run", "s-3").await;
-        let drifted = registry::FollowupPrefs {
-            model: Some("opus".to_string()),
-            ..test_followup_prefs()
-        };
-        let delivered = deliver_to_idle_followup(&registry, Some("s-3"), &drifted, || {
-            panic!("the prompt must not be built for a mismatched process")
-        })
-        .await
-        .unwrap();
-        assert_eq!(delivered, None);
-        assert!(registry.take_awaiting_followup("s-3").is_none());
-        // kill() goes through spawn_blocking; the run's killed flag is how a
-        // child-less entry records it (the real path start_kills the child).
-        let killed = registry.get("idle-run").unwrap().killed;
-        for _ in 0..100 {
-            if killed.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = child.kill().await;
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        panic!("idle run was not killed after settings drift");
+        let (mut ctx, mut state) = parked_claude().await;
+        let mut prefs = test_followup_prefs();
+        prefs.signature = Some([1; 32]);
+        assert!(!ctx.core.followup.as_ref().unwrap().can_reuse(&prefs));
+        assert!(!submit_parked(&mut ctx, &mut state, None).await.unwrap());
+        assert!(ctx.killed.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    /// A run launched for computer use has the driver mounted and
-    /// pre-approved. A later ordinary send (desktop or remote) must never be
-    /// written into it: computer use is opted into per send.
+    #[test]
+    fn different_resolved_claude_program_requires_restart() {
+        let original = test_followup_prefs();
+        let mut next = original.clone();
+        next.bin = "/opt/other/claude".into();
+        assert!(!original.can_reuse(&next));
+    }
+
+    #[test]
+    fn plain_send_never_reuses_a_parked_computer_use_process() {
+        let mut prefs = test_followup_prefs();
+        prefs.signature = None;
+        assert!(!prefs.can_reuse(&test_followup_prefs()));
+        assert!(!prefs.can_reuse(&prefs));
+    }
+
     #[tokio::test]
-    async fn plain_send_never_reuses_a_parked_computer_use_process() {
-        let registry = Arc::new(ProcessRegistry::default());
-        let mut child = idle_followup_child_with(
-            &registry,
-            "cu-run",
-            "s-cu",
-            registry::FollowupPrefs {
-                computer_use: true,
-                ..test_followup_prefs()
-            },
-        )
-        .await;
-        let delivered = deliver_to_idle_followup(&registry, Some("s-cu"), &test_followup_prefs(), || {
-            panic!("the prompt must not reach the computer-use process")
-        })
-        .await
-        .unwrap();
-        assert_eq!(delivered, None);
-        let killed = registry.get("cu-run").unwrap().killed;
-        for _ in 0..100 {
-            if killed.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = child.kill().await;
-                return;
+    async fn send_without_a_writable_idle_process_falls_back_to_launch() {
+        let (mut ctx, mut state) = parked_claude().await;
+        let registry = Arc::clone(&ctx.core.registry);
+        assert!(registry.awaiting_followup("missing").is_none());
+        registry
+            .get("old")
+            .unwrap()
+            .stdin
+            .unwrap()
+            .lock()
+            .await
+            .take();
+        assert!(!submit_parked(&mut ctx, &mut state, Some("{}".into()))
+            .await
+            .unwrap());
+        assert!(registry.awaiting_followup("session").is_none());
+        assert!(ctx.killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!registry
+            .get("new")
+            .unwrap()
+            .killed
+            .load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn delayed_stdin_does_not_write_after_automatic_resume_or_repark() {
+        for repark in [false, true] {
+            let (ctx, mut state) = parked_claude().await;
+            let registry = &ctx.core.registry;
+            let parked = registry.awaiting_followup("session").unwrap();
+            let lock = registry
+                .get("old")
+                .unwrap()
+                .stdin
+                .unwrap()
+                .lock_owned()
+                .await;
+            let send = deliver_to_idle_followup(registry, &parked, "new", Some("stale".into()));
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                result = &mut send => panic!("should wait for stdin: {result:?}"),
+                _ = tokio::task::yield_now() => {}
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            ctx.core
+                .dispatch_event(&mut state, EngineEvent::Delta("auto".into()));
+            if repark {
+                ctx.core.dispatch_event(
+                    &mut state,
+                    EngineEvent::Done {
+                        session_id: None,
+                        usage: None,
+                    },
+                );
+            }
+            drop(lock);
+            assert_eq!(send.await.unwrap_err(), "CCGUI_FOLLOWUP_CHANGED");
+            assert_eq!(registry.is_awaiting_followup("old"), repark);
+            assert_eq!(registry.get("session").unwrap().run_id, "old");
         }
-        panic!("parked computer-use run was not killed");
+    }
+
+    #[tokio::test]
+    async fn stopped_request_never_falls_back_after_a_broken_pipe() {
+        let (mut ctx, mut state) = parked_claude().await;
+        ctx.core
+            .registry
+            .get("old")
+            .unwrap()
+            .stdin
+            .unwrap()
+            .lock()
+            .await
+            .take();
+        assert!(ctx.core.registry.kill("new"));
+        assert!(
+            submit_parked(&mut ctx, &mut state, Some("cancelled".into()))
+                .await
+                .is_err()
+        );
     }
 
     /// The first turn settles at its own result even with a task pending, so
