@@ -28,6 +28,9 @@ export function errorText(err: unknown): string {
     if (text === "CCGUI_SESSION_DELETE_REFUSED") {
       return i18n.t("chat.sessionDeleteRefused") || text;
     }
+    if (text === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED") {
+      return i18n.t("chat.codexHistoryRecoveryFailed") || text;
+    }
     if (text === "CCGUI_SESSION_NOT_FOUND") {
       return i18n.t("chat.renameSessionMissing") || text;
     }

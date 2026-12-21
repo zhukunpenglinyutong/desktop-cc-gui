@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
-mod config;
+pub(crate) mod config;
 mod crud;
 pub mod launch;
 pub(crate) mod lazy;

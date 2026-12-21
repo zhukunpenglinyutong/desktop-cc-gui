@@ -472,6 +472,9 @@ where
     let had_last_good = last_good.is_some();
     let generation = (engine == "dsh").then(|| *DSH_GENERATION.lock().unwrap());
     let probed = probe(last_good).await;
+    if engine == "codex" && probed.is_err() {
+        LOCAL_CATALOG_CACHE.lock().unwrap().remove(engine);
+    }
     let _publish = if let Some(started) = generation {
         let current = DSH_GENERATION.lock().unwrap();
         if *current != started {
@@ -526,7 +529,11 @@ pub async fn list_engine_models(
                     return Ok(wsl::pi_family_catalog_remote(engine.as_str(), &transport).await);
                 }
                 "codex" => {
-                    return Ok(wsl::codex_catalog_remote(&transport).await);
+                    let catalog = wsl::codex_catalog_remote(&transport).await;
+                    if force.unwrap_or(false) && !catalog.authoritative {
+                        return Err("Codex model discovery failed in WSL".into());
+                    }
+                    return Ok(catalog);
                 }
                 "kimi" => {
                     return Ok(wsl::kimi_catalog_remote(&transport).await);
@@ -570,7 +577,7 @@ pub async fn list_engine_models(
     };
     resolve_local_catalog_with(engine_ref, &cache_key, force, |last_good| async move {
         Ok(match engine_ref {
-            "codex" => cached(codex_catalog().await),
+            "codex" => cached(codex_catalog(bin_ref, force).await?),
             "kimi" => cached(kimi_catalog().await),
             "grok" => cached((grok_catalog(), true)),
             "claude" => cached((claude_catalog(), true)),
@@ -789,11 +796,17 @@ fn flatten_llm_models(catalog: &serde_json::Value) -> Vec<EngineModel> {
     models
 }
 
-async fn codex_catalog() -> (EngineCatalog, bool) {
-    let settings = crate::settings::read_settings().unwrap_or_default();
-    let bin = super::engine_bin(&settings, "codex");
-    if let Ok(mut catalog) = codex::run_codex_debug_models(&bin).await {
-        if !catalog.models.is_empty() {
+async fn codex_catalog(bin: &str, force: bool) -> Result<(EngineCatalog, bool), String> {
+    let result = codex::run_codex_debug_models(bin).await;
+    resolve_codex_probe(result, force)
+}
+
+fn resolve_codex_probe(
+    result: Result<EngineCatalog, String>,
+    force: bool,
+) -> Result<(EngineCatalog, bool), String> {
+    match result {
+        Ok(mut catalog) if !catalog.models.is_empty() => {
             let configured = codex::codex_config_model();
             // The explicit CLI setting overrides its catalog default (e.g.
             // a configured 1M window). max_context_window alone is capability,
@@ -804,13 +817,18 @@ async fn codex_catalog() -> (EngineCatalog, bool) {
                 }
             }
             catalog.models = with_default_first(catalog.models, configured);
-            return (catalog, true);
+            Ok((catalog, true))
+        }
+        Err(error) if force => Err(error),
+        Ok(_) if force => Err("Codex returned no selectable models".into()),
+        _ => {
+            let mut fallback = EngineCatalog::authoritative(
+                codex::codex_config_model().into_iter().collect(),
+            );
+            fallback.authoritative = false;
+            Ok((fallback, false))
         }
     }
-    (
-        EngineCatalog::authoritative(codex::codex_config_model().into_iter().collect()),
-        false,
-    )
 }
 
 async fn kimi_catalog() -> (EngineCatalog, bool) {
@@ -1077,6 +1095,25 @@ pub(super) fn with_default_first(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_validation_requires_a_current_probe() {
+        let invalid = codex::parse_codex_models_json("invalid");
+        assert!(resolve_codex_probe(invalid, true).is_err());
+        assert!(resolve_codex_probe(Err("exit 1".into()), true).is_err());
+        let (fallback, cacheable) = resolve_codex_probe(Err("exit 1".into()), false).unwrap();
+        assert!(!fallback.authoritative && !cacheable);
+        for level in ["persistent", "high", "persistent"] {
+            let output = serde_json::json!({"models": [{
+                "slug": "test-model", "visibility": "list",
+                "supported_reasoning_levels": [{"effort": level}]
+            }]});
+            let probe = codex::parse_codex_models_json(&output.to_string());
+            let (catalog, cacheable) = resolve_codex_probe(probe, true).unwrap();
+            assert!(cacheable && catalog.authoritative);
+            assert_eq!(catalog.supported_reasoning_efforts["test-model"], [level]);
+        }
+    }
 
     #[test]
     fn dsh_catalog_never_invents_unlisted_models() {

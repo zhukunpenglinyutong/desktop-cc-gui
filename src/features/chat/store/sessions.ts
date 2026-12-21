@@ -1040,6 +1040,10 @@ export function createSessionActions(
 
     refreshSessions: async () => {
       const startedWith = get().bySession;
+      // A list read that overlaps a local write can still return the previous effort.
+      const pendingEfforts = new Set(Object.keys(startedWith).filter(key =>
+        key.startsWith("codex/") && ipc.isSessionEffortPending?.("codex", key.slice("codex/".length)),
+      ));
       const [sessions, external, archivedSessions] = await Promise.all([
         ipc.listSessions().catch(() => null),
         listExternalSessionMetas(),
@@ -1087,7 +1091,7 @@ export function createSessionActions(
           if (!current) continue;
           const initial = startedWith[key];
           const keepEffort = meta.engine === "codex" && (
-            current.streaming || initial?.streaming ||
+            pendingEfforts.has(key) || current.streaming || initial?.streaming ||
             initial?.activeEffort !== current.activeEffort || initial?.nextEffort !== current.nextEffort
           );
           bySession[key] = {
@@ -1104,7 +1108,10 @@ export function createSessionActions(
                 ? current.requestedModel
                 : meta.model ?? current.requestedModel,
             activeEffort: keepEffort ? current.activeEffort : meta.effort ?? current.activeEffort,
-            nextEffort: meta.engine === "codex" && !keepEffort && meta.effort ? undefined : current.nextEffort,
+            nextEffort: meta.engine !== "codex" || !meta.effort || pendingEfforts.has(key) ? current.nextEffort
+              : current.streaming && initial?.streaming && initial.nextEffort === current.nextEffort &&
+                initial.activeEffort === current.activeEffort
+                ? meta.effort : keepEffort ? current.nextEffort : undefined,
             activeProvider: meta.provider ?? current.activeProvider,
           };
         }
@@ -1318,6 +1325,7 @@ export function createSessionActions(
           messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
           historyReceipts: undefined,
           historyEvicted: false,
+          recoverEarlyHistory: undefined,
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
           loading: false,
@@ -1401,7 +1409,11 @@ export function createSessionActions(
       // A status append replaces `messages`, which would make every `unchanged`
       // check below fail and drop this refresh without any feedback.
       cancelStatusRefresh(key);
-      patchSession(set, key, { loading: true, error: null, historyReadId: undefined, historyReloadId: ++historyReloadId });
+      patchSession(set, key, {
+        loading: true, historyReadId: undefined, historyReloadId: ++historyReloadId,
+        // Recovering missing deltas must not dismiss the terminal error.
+        error: existing?.recoverEarlyHistory ? existing.error : null,
+      });
       set({ actionError: null });
       const snapshot = get().bySession[key];
       options?.onAccepted?.();
@@ -1454,7 +1466,7 @@ export function createSessionActions(
               ...s.bySession,
               [key]: {
                 ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null,
-                loading: false, historyEvicted: false, historyReceipts: undefined,
+                loading: false, historyEvicted: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
               },
             },
             pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(messages), cur.planReviewResume),

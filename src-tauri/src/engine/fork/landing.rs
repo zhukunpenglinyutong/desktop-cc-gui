@@ -373,6 +373,7 @@ pub(super) fn codex_copy_prefix(
     target_session_id: &str,
     keep_records: usize,
 ) -> Result<PathBuf, String> {
+    let _guard = crate::history::codex_image_budget::read_guard(source_path)?;
     let dest = codex_branch_path(source_path, target_session_id, chrono::Local::now())?;
     // 日期目录按需新建；回滚只删文件、**故意**留下可能空着的日期目录：Codex 自己也会
     // 建同样的目录，这里删它可能与 Codex 正要在其中写新 rollout 的那一刻撞上。

@@ -1,18 +1,43 @@
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/lib/i18n";
 import { ipc, type SessionMeta } from "@/lib/ipc";
-import { useChatStore } from "./store";
+import { useComposerActions } from "./components/use-composer-actions";
+import { setPluginSessionEffort, useChatStore } from "./store";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { OPEN_TABS_KEY, PERMISSION_PREF_KEY, persistTabs, readPersistedTabs, sessionKey } from "./store/persistence";
 import { tabPermission } from "./store/permissions";
-import { EMPTY_SESSION, resolveSessionModel, resolveSessionEffort, runRouting } from "./store/stream";
+import { EMPTY_SESSION, hasUnackedSend, resolveSessionModel, resolveSessionEffort, runRouting, settledRuns } from "./store/stream";
+
+// Deliver done through the same queue handler that owns the store's pending sends.
+const queueHandler = vi.hoisted(() => ({} as Pick<EngineEventDeps, "drainQueue">));
+vi.mock("./store/messaging", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./store/messaging")>();
+  return {
+    ...actual,
+    createMessagingActions(input: Parameters<typeof actual.createMessagingActions>[0]) {
+      const actions = actual.createMessagingActions(input);
+      queueHandler.drainQueue = actions.drainQueue;
+      return actions;
+    },
+  };
+});
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/platform")>(),
+  isWeb: false,
+}));
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
+    getCliConfig: vi.fn(async () => ({ codex: { providers: { A: {}, B: {}, "plugin-provider": {} } } })),
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
     listPlanReviews: vi.fn(async () => []),
     rememberSessionModel: vi.fn(async () => {}),
+    isSessionEffortPending: vi.fn(() => false),
     rememberSessionEffort: vi.fn(async () => {}),
+    rememberSessionProvider: vi.fn(async () => {}),
     listEngineModels: vi.fn(),
     getAppSettings: vi.fn(async () => ({})),
     updateAppSettings: vi.fn(async () => {}),
@@ -58,7 +83,7 @@ function deps(): EngineEventDeps {
   return {
     set: useChatStore.setState,
     get: useChatStore.getState,
-    drainQueue: () => {},
+    drainQueue: queueHandler.drainQueue,
     markUnseenIfBackground: () => {},
     upsertSessionMeta: () => {},
   };
@@ -69,11 +94,18 @@ describe("a session's provider and model memory", () => {
     localStorage.clear();
     vi.clearAllMocks();
     runRouting.clear();
+    settledRuns.clear();
+    vi.mocked(ipc.sendMessage).mockReset();
     useChatStore.setState({
       openTabs: [],
       active: null,
       unseen: {},
       sessions: [],
+      engines: [],
+      providers: {},
+      drafts: {},
+      composerAttachments: {},
+      nextChatModel: undefined,
       models: { omp: "千刀哥-cc/claude-opus-5" },
       bySession: {},
       streamingByKey: {},
@@ -255,6 +287,291 @@ describe("a session's provider and model memory", () => {
     expect(localStorage.getItem(PERMISSION_PREF_KEY)).toBeNull();
   });
 
+  describe("Codex turns in an existing session", () => {
+    const store = useChatStore.getState;
+    const key = sessionKey("codex", SID, WS);
+    const model = "gpt-6.3-astra";
+    const tab = { engine: "codex", sessionId: SID, workspacePath: WS, model, permission: "manual" as const };
+    const catalog = {
+      models: [{ id: model, provider: "codex" }], authoritative: true,
+      supportedReasoningEfforts: { [model]: ["persistent"] },
+    };
+
+    beforeEach(() => {
+      useChatStore.setState({
+        active: tab, activeEngine: "codex", openTabs: [tab], permission: "auto",
+        sessions: [{ ...meta(model, "high"), engine: "codex" }],
+        bySession: { [key]: { ...EMPTY_SESSION, activeEffort: "high" } },
+        efforts: { codex: "high" }, models: { codex: model },
+        engines: [{
+          id: "codex", available: true, enabled: true, supportsImages: true,
+          supportsComputerUse: true, permissions: ["auto", "manual", "bypass", "plan"],
+        }],
+      });
+      vi.mocked(ipc.listEngineModels).mockResolvedValue(catalog);
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "first-run", sessionId: SID });
+    });
+
+    function finishFirst() {
+      const event = { engine: "codex", sessionId: SID, runId: "first-run" };
+      handleEngineEvents([
+        { ...event, seq: 1, kind: "delta", data: "reply" },
+        { ...event, seq: 2, kind: "done", data: { usage: null } },
+      ], deps());
+    }
+
+    it("ignores a list read started while the next effort is still being saved", async () => {
+      await store().send("first", []);
+      await store().setEffort("codex", "persistent");
+      vi.mocked(ipc.isSessionEffortPending).mockReturnValueOnce(true);
+      vi.mocked(ipc.listSessions).mockResolvedValueOnce([{ ...meta(model, "high"), engine: "codex" }]);
+      await store().refreshSessions();
+      expect(store().bySession[key].nextEffort).toBe("persistent");
+      finishFirst();
+      await store().send("second", []);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ effort: "persistent" }));
+    });
+
+    it.each(["done", "send now", "resend"])("keeps the submitting workspace and permission on %s", async path => {
+      const other = { ...tab, workspacePath: "D:/other", permission: "bypass" as const };
+      useChatStore.setState({ openTabs: [other, tab] });
+      await store().send("first", []);
+      if (path === "done") store().queueMessage("second", []);
+      store().focusTab("codex", SID, other.workspacePath);
+      finishFirst();
+      if (path === "send now") {
+        store().queueMessage("second", [], undefined, tab);
+        await store().sendQueuedNow(store().bySession[key].queue[0].id, key);
+      }
+      if (path === "resend") await store().resendLastUser(key);
+
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+      const target = { sessionId: SID, workspacePath: WS, permission: "manual" };
+      expect(ipc.sendMessage).toHaveBeenNthCalledWith(1, expect.objectContaining({ ...target, prompt: "first" }));
+      expect(ipc.sendMessage).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        ...target, prompt: path === "resend" ? "first" : "second",
+      }));
+    });
+
+    it.each(["reopen", "bypass"])("pauses a read-only queue when the tab changes to %s", async change => {
+      await store().send("first", []);
+      store().queueMessage("second", ["two.png"]);
+      if (change === "reopen") {
+        store().closeTab("codex", SID, WS);
+        store().focusTab("codex", SID, WS);
+      } else {
+        store().setPermission("bypass");
+      }
+      expect(tabPermission("codex", store().active, store().permission)).toBe(change === "reopen" ? "auto" : "bypass");
+      finishFirst();
+      expect(store().bySession[key].streaming).toBe(false);
+      expect(store().bySession[key].queue).toMatchObject([{
+        text: "second", images: ["two.png"], manualOnly: true,
+        source: { engine: "codex", workspacePath: WS, permission: "manual" },
+      }]);
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        prompt: "first", workspacePath: WS, permission: "manual",
+      }));
+    });
+
+    it.each([false, true])("keeps stopped computer use at the queue head for manual recovery, waiting=%s", async waiting => {
+      await store().setEffort("codex", "persistent");
+      const pending = Promise.withResolvers<typeof catalog>();
+      vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+      const sending = store().send("A", ["a.png"], { computerUse: true });
+      await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalledWith("codex", WS, true));
+      if (waiting) store().queueMessage("B", ["b.png"]);
+      store().setDraft(key, "C");
+      store().setComposerAttachments(key, { images: ["c.png"], previews: {}, error: null });
+      await store().interrupt();
+      const expected = [{ text: "A", images: ["a.png"] }];
+      if (waiting) expected.push({ text: "B", images: ["b.png"] });
+      expect(store().bySession[key].queue).toMatchObject(expected);
+      const stopped = store().bySession[key].queue[0];
+      expect(stopped.manualOnly).toBe(true);
+      expect(store().drafts[key]).toBe("C");
+      expect(store().composerAttachments[key].images).toEqual(["c.png"]);
+      pending.resolve(catalog);
+      await sending;
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+
+      await store().setEffort("codex", "high");
+      store().setDraft(key, "");
+      store().setComposerAttachments(key, null);
+      await store().send("C", ["c.png"]);
+      finishFirst();
+      expect(store().bySession[key].streaming).toBe(false);
+      expect(store().bySession[key].queue).toMatchObject(expected);
+      expect(store().bySession[key].queue[0]).toMatchObject({ id: stopped.id, manualOnly: true });
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        prompt: "C", imagePaths: ["c.png"], computerUse: false, effort: "high",
+      }));
+    });
+
+    function expectValidationFailure(error: string) {
+      expect(ipc.listEngineModels).toHaveBeenCalledExactlyOnceWith("codex", WS, true);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(store().bySession[key]).toMatchObject({
+        error, streaming: false, compaction: null, messages: [], queue: [],
+      });
+      expect(store().streamingByKey[key]).toBeFalsy();
+      expect(hasUnackedSend(key)).toBe(false);
+      expect([...runRouting.values()]).not.toContain(key);
+    }
+
+    it("reports a missing submitted provider instead of sending through the newly selected one", async () => {
+      await store().setProvider("codex", "A");
+      await store().setEffort("codex", "persistent");
+      const pending = Promise.withResolvers<typeof catalog>();
+      vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+      const sending = store().send("keep", ["a.png"]);
+      await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalled());
+      await store().setProvider("codex", "B");
+      const currentConfig = await ipc.getCliConfig();
+      delete currentConfig.codex.providers.A;
+      vi.mocked(ipc.getCliConfig).mockResolvedValueOnce(currentConfig);
+      pending.resolve(catalog);
+      await sending;
+
+      expectValidationFailure(i18n.t("chat.queueProviderMissing"));
+      expect(store().bySession[key].activeProvider).toBe("B");
+      expect(store().drafts[key]).toBe("keep");
+      expect(store().composerAttachments[key].images).toEqual(["a.png"]);
+    });
+
+    it.each(["manual", "threshold"] as const)("clears a failed %s compaction and permits a retry", async trigger => {
+      await store().setEffort("codex", "persistent");
+      store().setDraft(key, "unfinished");
+      vi.mocked(ipc.listEngineModels).mockRejectedValueOnce(new Error("catalog offline"));
+      const failed = store().compactContext(key, { trigger });
+      expect(store().bySession[key].compaction).toMatchObject({ trigger, automatic: false });
+      const error = i18n.t("chat.effortCatalogFailed", { reason: "catalog offline" });
+      await expect(failed).rejects.toThrow(error);
+      expectValidationFailure(error);
+      expect(store().drafts[key]).toBe("unfinished");
+
+      const retry = store().compactContext(key, { trigger });
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        sessionId: SID, prompt: "/compact", nativeCompact: true, effort: "persistent",
+      })));
+      expect(ipc.listEngineModels).toHaveBeenNthCalledWith(2, "codex", WS, true);
+      expect(store().bySession[key].error).toBeNull();
+      finishFirst();
+      await retry;
+      expect(store().bySession[key]).toMatchObject({ streaming: false, compaction: null, error: null });
+      expect(store().streamingByKey[key]).toBeFalsy();
+    });
+
+    it("handles a rejected /compact command in the composer and retries it as native compaction", async () => {
+      await store().setEffort("codex", "persistent");
+      vi.mocked(ipc.listEngineModels).mockResolvedValueOnce({
+        ...catalog, supportedReasoningEfforts: { [model]: ["high"] },
+      });
+      let submit!: ReturnType<typeof useComposerActions>["submit"];
+      function Composer() {
+        submit = useComposerActions({
+          active: tab, sessionKey: key, streaming: false, images: [],
+          clearImages: vi.fn(), importImageFiles: vi.fn(), supportsImages: true,
+          composerInputRef: { current: null },
+        }).submit;
+        return null;
+      }
+
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      const root = createRoot(document.createElement("div"));
+      try {
+        await act(async () => root.render(createElement(Composer)));
+        store().setDraft(key, "/compact");
+        await act(async () => submit("/compact"));
+        expectValidationFailure(i18n.t("chat.effortPersistentUnavailable"));
+        expect(store().drafts[key]).toBeFalsy();
+
+        await act(async () => submit("/compact"));
+        await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          sessionId: SID, prompt: "/compact", nativeCompact: true, effort: "persistent",
+        })));
+        expect(store().bySession[key].error).toBeNull();
+        finishFirst();
+        await vi.waitFor(() => expect(ipc.loadSessionPage).toHaveBeenCalledWith("codex", SID, 100));
+        expect(store().bySession[key]).toMatchObject({ streaming: false, compaction: null, error: null });
+      } finally {
+        await act(async () => root.unmount());
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("uses the submitted provider, model and permission until the next turn", async () => {
+      await store().setProvider("codex", "A");
+      await store().setEffort("codex", "persistent");
+      const pending = Promise.withResolvers<typeof catalog>();
+      vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+      const sending = store().send("first", []);
+      await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalledWith("codex", WS, true));
+      await store().setProvider("codex", "B");
+      await store().setModel("codex", "next-model");
+      store().setPermission("plan");
+      pending.resolve(catalog);
+      await sending;
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        prompt: "first", providerId: "A", model, permission: "manual", workspacePath: WS,
+      }));
+      finishFirst();
+      await store().setEffort("codex", "high");
+      await store().send("second", []);
+      expect(ipc.sendMessage).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        prompt: "second", providerId: "B", model: "next-model", permission: "plan", workspacePath: WS,
+      }));
+      expect(ipc.rememberSessionProvider).toHaveBeenLastCalledWith("codex", SID, "B");
+    });
+
+    it("allows immediate reload and retry after stopping local validation", async () => {
+      await store().setEffort("codex", "persistent");
+      const pending = Promise.withResolvers<typeof catalog>();
+      vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+      const sending = store().send("first", []);
+      await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalledWith("codex", WS, true));
+      await store().interrupt();
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(hasUnackedSend(key)).toBe(false);
+      const accepted = vi.fn();
+      await store().reloadSession(store().sessions[0], { onAccepted: accepted });
+      expect(accepted).toHaveBeenCalledOnce();
+      expect(ipc.loadSessionPage).toHaveBeenCalled();
+
+      await store().setEffort("codex", "persistent");
+      store().setDraft(key, "");
+      await store().send("retry", []);
+      pending.reject(new Error("late response"));
+      await sending;
+      expect(ipc.listEngineModels).toHaveBeenCalledTimes(2);
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: "retry" }));
+      expect(store().bySession[key]).toMatchObject({ streaming: true, error: null, queue: [] });
+      expect(store().drafts[key]).toBeFalsy();
+      await store().interrupt();
+      expect(ipc.interruptSession).toHaveBeenCalledExactlyOnceWith("first-run");
+    });
+
+    it.each(["refresh", "plugin"])("applies the latest effort from %s when done drains the queue", async source => {
+      await store().send("first", []);
+      store().queueMessage("second", []);
+      if (source === "refresh") {
+        vi.mocked(ipc.listSessions).mockResolvedValueOnce([{ ...meta(model, "low"), engine: "codex" }]);
+        await store().refreshSessions();
+      } else {
+        await store().setEffort("codex", "persistent");
+        setPluginSessionEffort("codex", SID, WS, "low");
+      }
+      expect(store().bySession[key].activeEffort).toBe("high");
+      finishFirst();
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+      expect(ipc.sendMessage).toHaveBeenNthCalledWith(1, expect.objectContaining({ effort: "high" }));
+      expect(ipc.sendMessage).toHaveBeenNthCalledWith(2, expect.objectContaining({ prompt: "second", effort: "low" }));
+      expect(ipc.rememberSessionEffort).toHaveBeenLastCalledWith("codex", SID, "low");
+      expect(ipc.listEngineModels).not.toHaveBeenCalled();
+    });
+  });
+
   describe("Codex Persistent sends", () => {
     const store = useChatStore.getState;
     const model = "gpt-6.3-astra";
@@ -339,7 +656,9 @@ describe("a session's provider and model memory", () => {
       store().focusTab("codex", null, WS);
       expect(store().active?.permission).toBe("manual");
       store().setDraft(key, "");
-      await store().send("C", []);
+      expect(store().bySession[key].queue[0].manualOnly).toBe(true);
+      store().queueMessage("C", []);
+      await store().sendQueuedNow(store().bySession[key].queue[0].id, key);
       await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
         prompt: "A", permission: "manual", engine: "codex",
       })));
@@ -372,6 +691,62 @@ describe("a session's provider and model memory", () => {
       await store().send("second", []);
       expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ effort: "medium" }));
     });
+
+    it.each(["empty", "text", "image", "running"])("applies a cross-engine /new selection to an eligible draft (%s)", async state => {
+      const source = { engine: "claude", sessionId: SID, workspacePath: WS };
+      const draft = { engine: "codex", sessionId: null, workspacePath: WS };
+      const occupied = { ...draft, model, permission: "manual" as const, effort: "persistent" as const };
+      const existing = state === "empty" ? draft : occupied;
+      useChatStore.setState({
+        active: existing, openTabs: [existing, source], models: { codex: "default" },
+      });
+      if (state === "text") store().setDraft(key, "unfinished");
+      if (state === "image") store().setComposerAttachments(key, { images: ["a.png"], previews: {}, error: null });
+      if (state === "running") await store().send("in progress", []);
+
+      store().focusTab("claude", SID, WS);
+      await store().setModel("codex", "chosen");
+      store().setActiveEngine("codex");
+      store().startNewChat(WS);
+      expect(store().models.codex).toBe("default");
+      expect(store().openTabs).toHaveLength(2);
+      if (state === "empty") {
+        await store().send("new", []);
+        expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          engine: "codex", model: "chosen", workspacePath: WS, prompt: "new",
+        }));
+      } else {
+        expect(store().active).toMatchObject(occupied);
+        if (state === "text") expect(store().drafts[key]).toBe("unfinished");
+        if (state === "image") expect(store().composerAttachments[key].images).toEqual(["a.png"]);
+        if (state === "running") {
+          expect(store().bySession[key].streaming).toBe(true);
+          expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            prompt: "in progress", model, effort: "persistent", permission: "manual",
+          }));
+        }
+      }
+    });
+
+    it.each(["constructor", "toString", "__proto__", "unlisted", "inherited", "invalid"])(
+      "requires an own array of efforts before sending with custom model %s", async id => {
+        await store().setModel("codex", id);
+        await store().setEffort("codex", "persistent");
+        vi.mocked(ipc.listEngineModels).mockResolvedValueOnce({
+          models: [{ id: model, provider: "codex" }], authoritative: true,
+          supportedReasoningEfforts: Object.assign(Object.create({ inherited: ["persistent"] }), {
+            [model]: ["persistent"], invalid: "persistent",
+          }),
+        });
+        await store().send("keep", ["a.png"]);
+        expect(ipc.listEngineModels).toHaveBeenCalledExactlyOnceWith("codex", WS, true);
+        expect(ipc.sendMessage).not.toHaveBeenCalled();
+        expect(store().bySession[key].error).toBeTruthy();
+        expect(store().bySession[key].streaming).toBe(false);
+        expect(store().drafts[key]).toBe("keep");
+        expect(store().composerAttachments[key].images).toEqual(["a.png"]);
+      },
+    );
 
     it("keeps the explicitly chosen model for /new without changing the default", async () => {
       const source = { engine: "claude", sessionId: SID, workspacePath: WS };
@@ -552,6 +927,7 @@ describe("a session's provider and model memory", () => {
     });
 
     await useChatStore.getState().send("继续", []);
+    expect(ipc.listEngineModels).toHaveBeenCalledExactlyOnceWith("codex", WS, true);
     if (supported) {
       expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ model, effort: "persistent" }));
       expect(ipc.rememberSessionEffort).toHaveBeenCalledWith("codex", SID, "persistent");

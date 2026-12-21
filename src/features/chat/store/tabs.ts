@@ -327,7 +327,14 @@ export function createTabActions(
     );
     if (idx < 0) return;
     const openTabs = s.openTabs.filter((_, i) => i !== idx);
-    set({ openTabs });
+    const key = sessionKey(engine, sessionId, workspacePath);
+    const current = s.bySession[key];
+    const queue = current?.queue.map(item =>
+      !item.source || item.source.workspacePath === workspacePath ? { ...item, manualOnly: true } : item,
+    );
+    set({ openTabs, ...(queue?.length && {
+      bySession: { ...s.bySession, [key]: { ...current, queue } },
+    }) });
     rememberClosedTab(sessionKey(engine, sessionId, workspacePath));
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       // activateTab 会为这个被关掉的会话触发一次 sessionEnded。
@@ -406,13 +413,19 @@ export function createTabActions(
         const selectedModel = pickedForSource && source && selection?.engine === engine &&
           selection.sourceKey === sessionKey(source.engine, source.sessionId, source.workspacePath)
           ? selection.model : undefined;
-        const tab: ActiveSession = existing ?? {
+        const existingKey = sessionKey(engine, null, workspacePath);
+        const empty = existing && !s.drafts[existingKey] &&
+          isEmptyAttachments(s.composerAttachments[existingKey]) &&
+          !s.bySession[existingKey]?.streaming && !s.bySession[existingKey]?.queue.length &&
+          !s.bySession[existingKey]?.messages.length;
+        const tab: ActiveSession = existing ? (empty && selectedModel
+          ? { ...existing, model: selectedModel } : existing) : {
           engine,
           sessionId: null,
           workspacePath,
           ...(selectedModel ? { model: selectedModel } : {}),
         };
-        const openTabs = existing ? s.openTabs : [...s.openTabs, tab];
+        const openTabs = existing ? s.openTabs.map(item => item === existing ? tab : item) : [...s.openTabs, tab];
         const newKey = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
         const pendingRuntimeSwitch =
           !usesWorkspaceEngine &&
@@ -536,10 +549,15 @@ export function createTabActions(
         const workspace = beforeActive.workspacePath;
         const source = sessionKey(beforeActive.engine, null, workspace);
         const target = sessionKey(engine, null, workspace);
-        // Queues belong to the original CLI. Keep occupied drafts separate too.
-        if (before.bySession[source]?.queue.length || before.bySession[target]?.queue.length ||
+        const original = before.bySession[source];
+        if (original?.queue.length || before.bySession[target]?.queue.length ||
             before.bySession[target]?.streaming || before.drafts[target] ||
             !isEmptyAttachments(before.composerAttachments[target])) {
+          if (original?.queue.length) {
+            set({ bySession: { ...before.bySession, [source]: {
+              ...original, interrupted: true, queue: original.queue.map(item => ({ ...item, manualOnly: true })),
+            } } });
+          }
           before.startNewChat(workspace, engine);
           return;
         }

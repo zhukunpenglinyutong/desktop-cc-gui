@@ -262,7 +262,9 @@ export function setPluginSessionEffort(
   if (!state.bySession[key]) {
     throw new Error(`sessions.setEffort: unknown session ${key}`);
   }
-  patchSession(useChatStore.setState, key, { activeEffort: trimmed });
+  patchSession(useChatStore.setState, key, engine === "codex" && state.bySession[key].streaming
+    ? { nextEffort: trimmed }
+    : { activeEffort: trimmed, nextEffort: undefined });
   void ipc.rememberSessionEffort?.(engine, sessionId, trimmed)?.catch(() => {});
   const clearStamp = <T extends { engine: string; sessionId: string | null; workspacePath: string; effort?: string }>(
     t: T,

@@ -95,6 +95,8 @@ interface RunLifecycle {
   captures: RegisteredInternalMessageCapture[];
   acceptedFrames?: string[];
   launchSettled?: boolean;
+  /** A previous Claude turn settled while this send still owned the composer. */
+  priorTurnSettled?: boolean;
   deferredAfterTurn?: AfterTurnEvent;
 }
 
@@ -107,7 +109,7 @@ const runLifecycles = new Map<string, RunLifecycle>();
 const captureBuffers = new Map<string, CaptureBuffer>();
 /** Placeholder id -> lifecycle awaiting its real run id. A fast engine can
  * emit session/delta/done before the send resolves, so the lifecycle is
- * registered up front and rekeyed (or bound by the event) once the id exists. */
+ * registered under the requested id. Only the send result may change that id. */
 const pendingRuns = new Map<string, RunLifecycle>();
 /** Run ids already bound to a lifecycle (bounded, oldest first). Keeps a
  * trailing event from a settled run off another run's pending lifecycle. */
@@ -115,18 +117,53 @@ const knownRunIds = new Set<string>();
 const KNOWN_RUN_ID_LIMIT = 512;
 /** Events that outran an ambiguous set of same-engine pending sends. The
  * SendResult later identifies the owner and replays that run in order. */
-const bufferedEarlyEvents = new Map<string, ChatEngineEvent[]>();
+interface EarlyEvents {
+  events: ChatEngineEvent[];
+  bytes: number;
+  incomplete: boolean;
+}
+const bufferedEarlyEvents = new Map<string, EarlyEvents>();
 const BUFFERED_EARLY_RUN_LIMIT = 64;
-const BUFFERED_EARLY_EVENT_LIMIT = 256;
+const EARLY_BYTES_PER_RUN = 2 * 1024 * 1024;
+
+function scheduleIncompleteHistoryReload(key: string, deps: EngineEventDeps): void {
+  if (!deps.get().bySession[key]?.recoverEarlyHistory) return;
+  queueMicrotask(() => {
+    const state = deps.get();
+    const session = state.bySession[key];
+    if (!session?.recoverEarlyHistory || session.streaming || state.streamingByKey[key]) return;
+    const meta = state.sessions.find(s => sessionKey(s.engine, s.sessionId, s.workspacePath) === key);
+    if (meta) void state.reloadSession(meta);
+  });
+}
 
 function bufferEarlyEvent(event: ChatEngineEvent): void {
-  const buffered = bufferedEarlyEvents.get(event.runId) ?? [];
-  if (buffered.length < BUFFERED_EARLY_EVENT_LIMIT) buffered.push(event);
+  const batch = bufferedEarlyEvents.get(event.runId) ?? { events: [], bytes: 0, incomplete: false };
   bufferedEarlyEvents.delete(event.runId);
-  bufferedEarlyEvents.set(event.runId, buffered);
+  bufferedEarlyEvents.set(event.runId, batch);
   if (bufferedEarlyEvents.size > BUFFERED_EARLY_RUN_LIMIT) {
     const oldest = bufferedEarlyEvents.keys().next().value;
     if (oldest !== undefined) bufferedEarlyEvents.delete(oldest);
+  }
+  const buffered = batch.events;
+  // Bound memory rather than counting deltas. Never delete the unconfirmed
+  // prefix or lose the terminal receipt when a legacy send ACK is delayed.
+  const size = 192 + 2 * (typeof event.data === "string" ? event.data : JSON.stringify(event.data ?? null)).length;
+  if (batch.bytes + size > EARLY_BYTES_PER_RUN && event.kind !== "done" && event.kind !== "error") {
+    batch.incomplete = true;
+    // Leave a bounded reserve for routing and interactive cards.
+    const interactive = event.kind === "question" || event.kind === "plan_review" || event.kind === "session" ||
+      event.kind === "turn_resumed" || event.kind === "question_settled" || event.kind === "plan_review_settled";
+    if (!interactive || batch.bytes + size > 2 * EARLY_BYTES_PER_RUN) return;
+  }
+  batch.bytes += size;
+  const last = buffered.at(-1);
+  if (last?.kind === event.kind &&
+      (event.kind === "delta" || event.kind === "thinking") &&
+      typeof last.data === "string" && typeof event.data === "string" && last.data.length < 64 * 1024) {
+    buffered[buffered.length - 1] = { ...event, data: last.data + event.data };
+  } else {
+    buffered.push(event);
   }
 }
 
@@ -240,39 +277,56 @@ export function bindRunLifecycle(
   rememberRunId(runId);
 }
 
-/** An engine event may outrun the send result. Bind it to the one lifecycle
- * pre-registered for the same engine (and, when both sides know a native
- * session, the same session); ambiguous or absent candidates stay unbound and
- * are rekeyed by the store when the send resolves. */
-function bindUnboundRun(event: ChatEngineEvent): boolean {
-  if (runLifecycles.has(event.runId) || knownRunIds.has(event.runId)) return false;
-  let match: string | undefined;
-  for (const [placeholder, lifecycle] of pendingRuns) {
-    if (lifecycle.engine !== event.engine) continue;
-    if (
-      lifecycle.sessionId !== null &&
-      // Engine events broadcast to every attached client. A pending send that
-      // already knows its native session must only adopt events carrying that
-      // exact id: an identity-less event can belong to a foreign run (a phone
-      // driving the same engine), and binding it would rekey this turn's
-      // capture buffer and hooks onto the wrong run. Unbound events are
-      // buffered and replayed once the send resolves, so nothing is lost.
-      lifecycle.sessionId !== event.sessionId
-    ) continue;
-    if (match !== undefined) return false;
-    match = placeholder;
+// A same-session broadcast can be another client's launch. Only the ACK
+// can identify a legacy backend's replacement for our requested run id.
+function awaitingOwner(event: ChatEngineEvent): boolean {
+  if (!pendingRuns.size || runRouting.has(event.runId) ||
+      runLifecycles.has(event.runId) || knownRunIds.has(event.runId)) return false;
+  for (const pending of pendingRuns.values()) {
+    if (pending.engine === event.engine &&
+        (!pending.sessionId || pending.sessionId === event.sessionId)) return true;
   }
-  if (match === undefined) return false;
-  bindRunLifecycle(match, event.runId);
-  return true;
+  return false;
 }
-/** Replay events buffered while multiple pending sends made ownership
- * ambiguous. Call only after binding and routing the real run id. */
+
+export function replayUnclaimedEvents(deps: EngineEventDeps): void {
+  for (const [id, { events }] of [...bufferedEarlyEvents]) {
+    if (events.some(e => e.sessionId) && !events.some(awaitingOwner)) {
+      replayBufferedEngineEvents(id, deps);
+    }
+  }
+}
+
+/** Replay in arrival order once the ACK identifies the owner or rules out a local send. */
 export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps): void {
-  const events = bufferedEarlyEvents.get(runId);
-  if (!events) return;
+  const batch = bufferedEarlyEvents.get(runId);
+  if (!batch) return;
   bufferedEarlyEvents.delete(runId);
-  handleEngineEvents(events, deps);
+  const originalKey = runRouting.get(runId);
+  const native = batch.events.find(e => e.sessionId);
+  // A foreign launch can precede its session id. Resolve that prefix before
+  // replay so an unrelated pending send cannot buffer the same prefix again.
+  if (!originalKey && native) {
+    for (let i = 0; i < batch.events.length && !batch.events[i].sessionId; i++) {
+      batch.events[i] = { ...batch.events[i], sessionId: native.sessionId };
+    }
+  }
+  // A provisional done and a resumption may both be in this one replay.
+  // Let the last event decide whether the session is ready for more input.
+  const drains = new Set<string>();
+  handleEngineEvents(batch.events, { ...deps, drainQueue: key => { drains.add(key); } });
+  for (const key of drains) {
+    const session = deps.get().bySession[key];
+    if (session && !session.streaming && !session.interrupted && !session.deliveryUncertain) {
+      deps.drainQueue(key);
+    }
+  }
+  if (!batch.incomplete) return;
+  const key = runRouting.get(runId) ?? (native ? sessionKey(native.engine, native.sessionId, "") : originalKey);
+  if (key && deps.get().bySession[key]) {
+    patchSession(deps.set, key, { historyEvicted: true, recoverEarlyHistory: true });
+    scheduleIncompleteHistoryReload(key, deps);
+  }
 }
 
 export function finishRunLifecycle(
@@ -973,6 +1027,7 @@ function onSession(
   // active tab. A first message sent on a background tab must not adopt the
   // foreground tab's workspace (the session would be orphaned there).
   const state = deps.get();
+  const detached = key.startsWith("plugin:") || state.bySession[key]?.pluginLaunch;
   const owner = state.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
@@ -1005,14 +1060,14 @@ function onSession(
   // emitSessionSelectionChanged matches the retained payload on
   // engine+sessionId — so it needs a fresh activation emit below.
   const activeAdoptsPending =
-    state.active?.engine === event.engine &&
+    !detached && state.active?.engine === event.engine &&
     state.active.sessionId === null &&
     state.active.workspacePath === workspacePath;
   // The event can resolve straight to the native key when it beat the send
   // response (the run had no routing entry yet). The turn rows and streaming
   // flag still sit under the pending key then; migrate from there instead of
   // orphaning them on a key nothing renders.
-  const pendingKey = sessionKey(event.engine, null, workspacePath);
+  const pendingKey = detached ? key : sessionKey(event.engine, null, workspacePath);
   // The live turn sits under the pending key only while the run is still
   // routed there (the session event beat the send response). A stopped or
   // failed pending chat in the same workspace belongs to a different run:
@@ -1060,6 +1115,7 @@ function onSession(
   // native id exactly like the session state (the workspace resolved above is
   // the one sendPrompt remembered under), so later turns re-inject it.
   deps.set((s) => {
+    if (detached) return {};
     const next = migrateSessionContributions(
       s.sessionContributions,
       event.engine,
@@ -1117,7 +1173,7 @@ function onSession(
     const streamingByKey = moveSessionFlag(s.streamingByKey, fromKey, newKey);
     const retryingByKey = moveSessionFlag(s.retryingByKey, fromKey, newKey);
     const activeNext =
-      s.active &&
+      !detached && s.active &&
       s.active.engine === event.engine &&
       s.active.sessionId === null &&
       s.active.workspacePath === workspacePath
@@ -1139,6 +1195,7 @@ function onSession(
   // (identical React keys break the tab strip). Match by the resolved
   // workspace, so a background tab updates itself, not the foreground tab.
   deps.set((s) => {
+    if (detached) return {};
     let stamped = false;
     const openTabs = dedupeTabs(
       s.openTabs.map((t) => {
@@ -1185,10 +1242,10 @@ function onSession(
   }
   // The pinned agent followed the draft key; move it onto the native id so
   // the next send in this tab injects it again.
-  migrateSelectedBot(workspacePath, nativeId);
+  if (!detached) migrateSelectedBot(workspacePath, nativeId);
   // The auto-compaction threshold/toggle follows the draft too: a value set on
   // a brand-new chat must survive the adoption of the native session id.
-  migrateAutoCompactSettings(
+  if (!detached) migrateAutoCompactSettings(
     sessionKey(event.engine, null, workspacePath),
     newKey,
   );
@@ -1359,6 +1416,20 @@ function usageSnapshot(totals: ParsedUsage): Record<string, number> {
   };
 }
 
+// A resumed turn can end between a local send and its ACK (or just after
+// the ACK). Settle the old rows, but leave the composer and queue to the
+// registered send. Remember the overlap even after the old route is gone.
+function hasLocalSuccessor(event: ChatEngineEvent, key: string): boolean {
+  if (event.engine !== "claude") return false;
+  for (const [id, lifecycle] of runLifecycles) {
+    if (id !== event.runId && runRouting.get(id) === key && !stoppingRuns.has(id)) {
+      lifecycle.priorTurnSettled = true;
+      return true;
+    }
+  }
+  return false;
+}
+
 function onError(
   event: ChatEngineEvent,
   key: string,
@@ -1383,6 +1454,7 @@ function onError(
   // Fold unflushed chunks into rows and settle them: the turn stops here,
   // and the scheduled flush must not write them in after the fact.
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
+  const continuing = prev.resumedRunId === event.runId && hasLocalSuccessor(event, key);
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
@@ -1402,14 +1474,15 @@ function onError(
         [key]: {
           ...cur,
           messages,
-          error: errorMessage,
-          streaming: false,
-          turnStartedAt: null,
+          error: cur.deliveryUncertain ? cur.error : errorMessage,
+          resumedRunId: undefined,
+          streaming: continuing,
+          turnStartedAt: continuing ? cur.turnStartedAt : null,
           turnUsage: null,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, continuing),
       retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
@@ -1435,11 +1508,15 @@ function onError(
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked.
-  if (!prev.interrupted) deps.drainQueue(key);
+  if (!prev.interrupted && !continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+  scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);
 }
 
 function localizedEngineError(message: string): string {
+  if (message === "CCGUI_FOLLOWUP_TIMEOUT") return i18n.t("chat.followupTimeout");
+  if (message === "CCGUI_FOLLOWUP_REPLY_FAILED") return i18n.t("chat.followupReplyFailed");
+  if (message === "CCGUI_FOLLOWUP_CHANGED") return i18n.t("chat.followupChanged");
   const permissionFailure = "CCGUI_OPENCODE_PERMISSION_REPLY_FAILED: ";
   if (message.startsWith(permissionFailure)) {
     return i18n.t("chat.opencodePermissionReplyFailed", { detail: message.slice(permissionFailure.length) });
@@ -1895,7 +1972,8 @@ function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   // banner, but the turn is still alive — streaming state, unflushed chunks,
   // and run routing all stay untouched. Cleared by onDone when the turn
   // recovers, overwritten by onError if it ends up failing.
-  patchSession(deps.set, key, { error: event.data as string });
+  if (deps.get().bySession[key]?.deliveryUncertain) return;
+  patchSession(deps.set, key, { error: localizedEngineError(event.data as string) });
 }
 
 /**
@@ -1979,6 +2057,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   if (askLoops.get(key)?.runId === event.runId) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
+  const continuing = prev.resumedRunId === event.runId && hasLocalSuccessor(event, key);
   const data = event.data as { usage: unknown };
   const buffered = flushInternalFrameDelta(event.runId);
   if (buffered) {
@@ -2042,16 +2121,17 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
         [key]: {
           ...cur,
           messages,
-          error: null,
-          streaming: false,
-          turnStartedAt: null,
+          error: cur.deliveryUncertain ? cur.error : null,
+          resumedRunId: undefined,
+          streaming: continuing,
+          turnStartedAt: continuing ? cur.turnStartedAt : null,
           usage: settledUsage,
           turnUsage: null,
           interrupted: false,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, continuing),
       retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
@@ -2061,6 +2141,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   dispatchNormalized(event, { status: cancelled ? "cancelled" : "completed" });
   finishRunLifecycle(event.runId, cancelled ? "cancelled" : "completed", undefined, event.sessionId);
   untrackRun(event.runId);
+  scheduleIncompleteHistoryReload(key, deps);
   // Native file changed; refresh list cache in background.
   void ipc.rescanSessions().catch(() => {});
   deps.markUnseenIfBackground(key);
@@ -2075,7 +2156,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     // have raised its own notice already; notifyTurnComplete skips the second.
     const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
     void notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
-    deps.drainQueue(key);
+    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP
     // `usage_update` only carries total `used`/`size` without the per-bucket
@@ -2120,6 +2201,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
         [key]: {
           ...cur,
           ...(partial && { historyEvicted: true, loading: false, historyReadId: undefined, historyReceipts: undefined }),
+          resumedRunId: event.runId,
           settledRunIds: cur?.settledRunIds?.filter((id) => id !== event.runId),
         },
       },
@@ -2223,6 +2305,16 @@ export function handleEngineEvents(
       stopping.push(event);
       continue;
     }
+    // A resumption or card settlement must never overtake its buffered
+    // done/question. Replay removes the buffer before dispatching the batch.
+    const early = bufferedEarlyEvents.get(event.runId);
+    if (early) {
+      bufferEarlyEvent(event);
+      if (event.sessionId && !awaitingOwner(event) && !early.events.some(awaitingOwner)) {
+        replayBufferedEngineEvents(event.runId, deps);
+      }
+      continue;
+    }
     if (event.kind === "turn_resumed") {
       reopenSettledRun(event, deps);
       continue;
@@ -2246,29 +2338,12 @@ export function handleEngineEvents(
       )
     )
       continue;
-    // A fast engine's events can land before the send returns its run id:
-    // adopt the pre-registered lifecycle (and route the run) so no session,
-    // runtime, or afterTurn event is dropped.
-    if (!settled && !isCardSettlement && bindUnboundRun(event)) {
-      const lifecycle = runLifecycles.get(event.runId);
-      if (lifecycle) {
-        void reapOrphanedRuns(
-          deps.set,
-          routeRun(
-            event.runId,
-            sessionKey(
-              lifecycle.engine,
-              lifecycle.sessionId,
-              lifecycle.workspace.path,
-            ),
-          ),
-        );
-      }
-      // Events that arrived while this run's ownership was ambiguous are
-      // buffered, not queued behind the send result. Ownership is known now,
-      // so drain them first: otherwise this event leapfrogs its own prefix
-      // and a terminal event's lifecycle cleanup drops the prefix entirely.
-      replayBufferedEngineEvents(event.runId, deps);
+    if (!settled && !isCardSettlement && awaitingOwner(event) &&
+        !(event.sessionId && deps.get().bySession[
+          sessionKey(event.engine, event.sessionId, "")
+        ]?.settledRunIds?.includes(event.runId))) {
+      bufferEarlyEvent(event);
+      continue;
     }
     const state = deps.get();
     let key = runRouting.get(event.runId) ?? terminal?.evictedKey ?? Object.keys(state.bySession).find(
@@ -2289,6 +2364,9 @@ export function handleEngineEvents(
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
     if (!settled && (event.kind === "done" || event.kind === "error")) {
       recordTerminal(event.runId, event.kind);
+      const recorded = settledRuns.get(event.runId)!;
+      if (event.sessionId) recorded.sessionId = event.sessionId;
+      if (event.kind === "error" && typeof event.data === "string") recorded.error = event.data;
       if (runRouting.has(event.runId) && ownsComputerUse(state.bySession[key], event.runId)) {
         releaseComputerUseIfIdle(state, event.runId);
       }

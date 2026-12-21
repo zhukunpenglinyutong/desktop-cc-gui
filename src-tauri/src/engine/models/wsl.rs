@@ -27,7 +27,9 @@ pub(super) async fn pi_family_catalog_remote(
 /// 失败/为空时回退发行版 `$CODEX_HOME/config.toml` 的 model= 单条。
 pub(super) async fn codex_catalog_remote(transport: &WslTransport) -> EngineCatalog {
     let (Some(bin), Some(cwd)) = (bin_for(transport, "codex"), remote_cwd(transport)) else {
-        return EngineCatalog::authoritative_remote(Vec::new());
+        let mut empty = EngineCatalog::authoritative_remote(Vec::new());
+        empty.authoritative = false;
+        return empty;
     };
     let script = format!("cd {cwd} 2>/dev/null; {bin} debug models 2>/dev/null");
     if let Ok(stdout) = crate::engine::wsl_transport::run_script_output(transport, &script).await {
@@ -42,12 +44,14 @@ pub(super) async fn codex_catalog_remote(transport: &WslTransport) -> EngineCata
             }
         }
     }
-    EngineCatalog::authoritative_remote(
+    let mut fallback = EngineCatalog::authoritative_remote(
         codex_config_model_remote(transport)
             .await
             .into_iter()
             .collect(),
-    )
+    );
+    fallback.authoritative = false;
+    fallback
 }
 
 /// Kimi 远程目录:`<bin> provider list --json`(与本机同命令)。

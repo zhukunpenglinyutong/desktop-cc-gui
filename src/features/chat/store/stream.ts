@@ -8,6 +8,9 @@ import type { ResponseCheckState } from "../response-check";
  */
 
 export interface QueuedMessage {
+  source?: { engine: string; workspacePath: string; permission: string };
+  manualOnly?: boolean;
+  blocked?: boolean;
   id: string;
   text: string;
   images: string[];
@@ -36,6 +39,9 @@ export interface SessionState {
   historyReceipts?: ReadonlyMap<string, ToolMessageInput>;
   /** Reload history on reopen. Pending controls and unsent input can outlive it. */
   historyEvicted?: boolean;
+  /** An oversized pre-ACK batch lost deltas. Retry when the session is idle,
+   * even if a queued send took over before the recovery microtask ran. */
+  recoverEarlyHistory?: boolean;
   streaming: boolean;
   /** Local identity of an observed turn (no optimistic user row on this client). */
   observedTurn?: number;
@@ -58,14 +64,14 @@ export interface SessionState {
   activeEffort?: string | null;
   /** A choice made while the current turn was running, consumed by the next send. */
   nextEffort?: string;
+  pluginLaunch?: boolean;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
   /** Requested vs served model/effort for the run in flight: the `launch`
    *  event opens it, `served` events fill the response side. Null outside a
    *  checked turn (reset on send and by the next launch). */
   responseCheck?: ResponseCheckState | null;
-  /** Whether the turn currently running was sent with 电脑操控; read by
-   *  resendLastUser so a retry repeats the same kind of turn. */
+  /** Whether the current local turn was launched with 电脑操控. */
   activeComputerUse?: boolean;
   /** The local launch that owns Esc. A retry or observer can share its session. */
   computerUseRunId?: string;
@@ -76,7 +82,11 @@ export interface SessionState {
   turnUsage: unknown;
   /** Bounded terminal-run history; late events must not revive a finished turn. */
   settledRunIds?: string[];
+  /** Only this automatic continuation may finish during a local handoff. */
+  resumedRunId?: string;
   error: string | null;
+  /** Keep the warning and queued prompts through a late terminal event. */
+  deliveryUncertain?: boolean;
   /** Live provider-retry progress for the running turn ("重试中 2/5"). The
    * CLI is backing off and will re-issue the request, so this is progress,
    * not a failure: it clears on the next content event or when the turn
@@ -230,7 +240,7 @@ export const runRouting = new Map<string, string>();
 
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
-export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string }>();
+export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
 
 export function rememberSettledRun(session: SessionState | undefined, ...runIds: string[]): string[] {
   const recent = new Set(session?.settledRunIds);

@@ -2459,7 +2459,10 @@ pub(crate) async fn run_plan_decision(
         questions: Arc::new(Mutex::new(HashMap::new())),
         plans: Arc::new(Mutex::new(HashMap::new())),
     };
-    reserve_plan_decision(&state.processes, &thread_id, entry, &built.command, &req).await?;
+    if let Err(error) = reserve_plan_decision(&state.processes, &thread_id, entry, &built.command, &req).await {
+        super::cleanup_staged_files(&built.cleanup_files);
+        return Err(error);
+    }
 
     let core = TurnCore {
         sink: Arc::clone(&state.sink),
@@ -2538,7 +2541,7 @@ async fn reserve_plan_decision(
             ));
         }
         map.insert(entry.run_id.clone(), entry.clone());
-        map.entry(thread_id.to_string()).or_insert(entry);
+        map.entry(thread_id.to_string()).or_insert_with(|| entry.clone());
     }
 
     // The image rewrite is best-effort and must not run before the editing
@@ -2554,8 +2557,8 @@ async fn reserve_plan_decision(
         req.session_id.as_deref(),
         reserved,
     )
-    .await;
-    Ok(())
+    .await
+    .inspect_err(|_| processes.remove_run_if_pid(&entry.run_id, entry.pid))
 }
 
 /// Decision turn, phase A: everything up to and including the `turn/start`

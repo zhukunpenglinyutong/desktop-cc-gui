@@ -1,3 +1,4 @@
+import { supportsPersistent } from "../persistent";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import type { ModelOption } from "@/components/application/ai-chat/cli-menu";
@@ -387,7 +388,7 @@ export function useEngineModels(
           label: m.name || m.id,
           description: m.description ?? undefined,
           provider: m.provider,
-          supportsPersistent: modelEfforts?.[m.id]?.includes("persistent"),
+          supportsPersistent: supportsPersistent(modelEfforts, m.id),
         }));
         continue;
       }
@@ -410,7 +411,7 @@ export function useEngineModels(
         // runs that channel's mapped id (spawn injects its env), so the row
         // has to name it; without this the list kept showing the official
         // mapping after a channel switch.
-        const mapped = families[m];
+        const mapped = Object.hasOwn(families, m) ? families[m] : undefined;
         return {
           id: m,
           label: mapped ?? (entry?.name || m),
@@ -424,7 +425,7 @@ export function useEngineModels(
           // Channel/override ids keep the "provider/model" shape, so the
           // prefix stands in when the catalog doesn't name the provider.
           provider: entry?.provider ?? (m.includes("/") ? m.slice(0, m.indexOf("/")) : undefined),
-          supportsPersistent: modelEfforts?.[m]?.includes("persistent"),
+          supportsPersistent: supportsPersistent(modelEfforts, m),
         };
       });
     }
