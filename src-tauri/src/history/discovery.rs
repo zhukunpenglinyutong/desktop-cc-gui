@@ -69,7 +69,7 @@ fn try_peek_head_json_lines(
     Ok(lines
         .into_iter()
         .take(max_lines)
-        .filter_map(|line| serde_json::from_str(line.trim()).ok())
+        .filter_map(|line| serde_json::from_str(line.trim_start_matches('\u{feff}').trim()).ok())
         .collect())
 }
 
@@ -1568,7 +1568,7 @@ fn is_codex_subagent_head(head: &serde_json::Value) -> bool {
 }
 
 pub(super) fn is_codex_subagent_file(path: &Path) -> bool {
-    peek_head_json_lines(path, false, 8)
+    peek_head_json_lines(path, crate::engine::codex_usage::compressed_rollout(path), 8)
         .iter()
         .any(is_codex_subagent_head)
 }
@@ -1622,7 +1622,9 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     };
     // Scan the first few head lines: newer pi-family files prepend a
     // `title` line before the `session` line.
-    for head in peek_head_json_lines(path, engine == "dsh", 8) {
+    let compressed = engine == "dsh"
+        || (engine == "codex" && crate::engine::codex_usage::compressed_rollout(path));
+    for head in peek_head_json_lines(path, compressed, 8) {
         if head.get("type").and_then(|v| v.as_str()) != Some(expected) {
             continue;
         }
@@ -1647,14 +1649,18 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     None
 }
 
-/// Codex rollout files (readdir only, no content reads).
-pub(super) fn codex_candidates() -> Vec<PathBuf> {
+pub(super) fn codex_homes() -> Vec<PathBuf> {
     // Beyond the active home, every v0.9 managed provider home keeps its
     // own sessions tree.
     let mut homes = vec![crate::engine::codex_home()];
     homes.extend(legacy_provider_homes("codex-provider-homes"));
+    homes
+}
+
+/// Codex rollout files (readdir only, no content reads).
+pub(super) fn codex_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for home in homes {
+    for home in codex_homes() {
         for root in [home.join("sessions"), home.join("archived_sessions")] {
             let mut stack = vec![root];
             while let Some(dir) = stack.pop() {
@@ -1671,8 +1677,8 @@ pub(super) fn codex_candidates() -> Vec<PathBuf> {
                     } else if path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
-                        .unwrap_or(false)
+                        .and_then(crate::engine::codex_usage::rollout_stem)
+                        .is_some()
                     {
                         out.push(path);
                     }
@@ -1680,6 +1686,7 @@ pub(super) fn codex_candidates() -> Vec<PathBuf> {
             }
         }
     }
+    crate::engine::codex_usage::prefer_plain_rollouts(&mut out, |path| path);
     out
 }
 

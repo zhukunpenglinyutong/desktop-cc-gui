@@ -54,6 +54,7 @@ mod shell_env;
 pub mod wsl_transport;
 
 pub(crate) use resolve::command_for_binary;
+pub(crate) use codex_app::rename_codex_thread;
 
 // Event types and tool-call/todo payload helpers (events.rs).
 pub(crate) use events::{

@@ -128,6 +128,63 @@ fn shrunk_or_replaced_file_is_reread_without_double_counting() {
 }
 
 #[test]
+fn codex_zst_replays_changed_frames_without_counting_the_plain_log_twice() {
+    let scratch = Scratch::new("codex-zst");
+    let root = scratch.path("sessions");
+    let plain = root.join("rollout-a.jsonl");
+    let compressed = root.join("rollout-a.jsonl.zst");
+    let specs = [spec(Engine::Codex, &root)];
+    let mut conn = scratch.db();
+    write_lines(
+        &plain,
+        &[
+            codex_meta("abc", "/w", None),
+            codex_turn("gpt-5"),
+            codex_record("2026-10-27T10:00:05.000Z", "one", [100, 0, 10, 0]),
+        ],
+    );
+    let mut frames = zstd::encode_all(std::fs::File::open(&plain).unwrap(), 0).unwrap();
+    std::fs::write(&compressed, &frames).unwrap();
+    let (first, _) = run(&mut conn, &specs, ScanMode::Incremental);
+    assert_eq!((first.files_scanned, first.events_added), (1, 1));
+    assert!(store::cursors_for(&conn, "codex")
+        .unwrap()
+        .contains_key(plain.to_str().unwrap()));
+
+    std::fs::remove_file(plain).unwrap();
+    let (repacked, _) = run(&mut conn, &specs, ScanMode::Incremental);
+    assert_eq!((repacked.files_scanned, repacked.events_added), (1, 0));
+    let (unchanged, _) = run(&mut conn, &specs, ScanMode::Incremental);
+    assert_eq!(unchanged.files_scanned, 0);
+
+    let second = codex_record("2026-10-27T10:00:06.000Z", "two", [110, 0, 11, 0]);
+    frames.extend(zstd::encode_all(second.as_bytes(), 0).unwrap());
+    std::fs::write(&compressed, &frames[..frames.len() - 1]).unwrap();
+    let (truncated, _) = run(&mut conn, &specs, ScanMode::Incremental);
+    assert_eq!((truncated.files_scanned, store::event_count(&conn)), (0, 1));
+    std::fs::write(&compressed, &frames).unwrap();
+    let (changed, _) = run(&mut conn, &specs, ScanMode::Incremental);
+    assert_eq!((changed.events_added, store::event_count(&conn)), (1, 2));
+    let (rebuilt, _) = run(&mut conn, &specs, ScanMode::Full);
+    assert_eq!((rebuilt.files_scanned, store::event_count(&conn)), (1, 2));
+}
+
+#[test]
+fn codex_zst_fallback_id_matches_plain_when_session_meta_is_missing() {
+    let id = "01a191b1-7741-71b1-b55b-74b820b5210f";
+    let name = format!("rollout-2026-10-27T10-00-00-{id}.jsonl");
+    let lines = [codex_tc(
+        "2026-10-27T10:00:05.000Z",
+        [100, 0, 10, 0],
+        [100, 0, 10, 0],
+    )];
+    let plain = feed(Engine::Codex, &name, &lines);
+    let compressed = feed(Engine::Codex, &format!("{name}.zst"), &lines);
+    assert_eq!(compressed[0].session_id.as_deref(), Some(id));
+    assert_eq!(compressed[0].key, plain[0].key);
+}
+
+#[test]
 fn unterminated_tail_waits_until_the_line_is_complete() {
     let scratch = Scratch::new("scan-partial");
     let root = scratch.path("sessions");
