@@ -32,7 +32,9 @@ pub(super) const TITLE_VERSION: &str = "15";
 /// Compaction rows affect the sidebar count, timestamp and last real reply
 /// even when the title and source file have not changed. Migrate only engines
 /// with changed extraction, independently of the older title migrations.
-const COMPACTION_VERSION: &str = "1";
+/// v2 changes only Codex's turn matching. Earlier upgrades still need the
+/// original Pi/OMP/Claude migration, including installs without a stamp.
+const COMPACTION_VERSION: &str = "2";
 
 // ==================== Scan ====================
 
@@ -217,7 +219,7 @@ fn stat_all(
 struct Tier1 {
     signature: String,
     title_version: Option<String>,
-    refresh_compactions: bool,
+    compaction_version: Option<String>,
     codex_imports: HashSet<String>,
 }
 
@@ -256,18 +258,18 @@ fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option<Tier1>, St
     let row_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
         .unwrap_or(0);
-    let (title_version, refresh_compactions): (Option<String>, bool) = conn
+    let (title_version, compaction_version): (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT (SELECT value FROM meta WHERE key='title_version'),
-                    NOT EXISTS (SELECT 1 FROM meta WHERE key='compaction_version' AND value=?1)",
-            [COMPACTION_VERSION],
+                    (SELECT value FROM meta WHERE key='compaction_version')",
+            [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| e.to_string())?;
     if previous.as_deref() == Some(signature.as_str())
         && row_count > 0
         && title_version.as_deref() == Some(TITLE_VERSION)
-        && !refresh_compactions
+        && compaction_version.as_deref() == Some(COMPACTION_VERSION)
     {
         return Ok(None);
     }
@@ -279,7 +281,7 @@ fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option<Tier1>, St
     Ok(Some(Tier1 {
         signature,
         title_version,
-        refresh_compactions,
+        compaction_version,
         codex_imports,
     }))
 }
@@ -340,9 +342,12 @@ fn prefetch_stat_keys(
                     }
                     (previous, current) => previous != Some(current),
                 };
-                let stale_compaction = tier1.refresh_compactions
-                    && (matches!(indexed.engine.as_str(), "pi" | "omp" | "codex")
-                        || (indexed.engine == "claude" && !indexed.accepted_signature.is_empty()));
+                let stale_compaction = match tier1.compaction_version.as_deref() {
+                    Some(COMPACTION_VERSION) => false,
+                    Some("1") => indexed.engine == "codex",
+                    _ => matches!(indexed.engine.as_str(), "pi" | "omp" | "codex")
+                        || (indexed.engine == "claude" && !indexed.accepted_signature.is_empty()),
+                };
                 if needs_refresh || stale_compaction {
                     stale.insert(path.clone());
                 }
@@ -896,7 +901,7 @@ fn upsert_rows(
             [TITLE_VERSION],
         )
         .map_err(|e| e.to_string())?;
-        if tier1.refresh_compactions {
+        if tier1.compaction_version.as_deref() != Some(COMPACTION_VERSION) {
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES('compaction_version', ?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -2546,6 +2551,59 @@ pub(super) mod tests {
             + "\n";
         std::fs::write(&path, text).map_err(|e| e.to_string())?;
         Ok(path)
+    }
+
+    #[test]
+    fn codex_v130_compaction_upgrade_rebuilds_only_codex_once() -> Result<(), String> {
+        let home = scratch_dir("codex-v130-compaction");
+        let codex = home.join(".codex");
+        let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+        let path = write_codex_rollout(&codex, &workspace, "compact")?;
+        let header = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, header + r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"B"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"/compact"}]}}
+{"type":"response_item","payload":{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"keptanswer"}],"internal_chat_message_metadata_passthrough":{"turn_id":"B"}}}
+{"type":"token_usage_record","payload":{"turn_id":"B","response_id":"r2"}}
+{"type":"compacted","payload":{"turn_id":"other","message":"contextprefix\nkeptanswer","compaction_response_id":"r2","latest_token_usage_record":{"turn_id":"B","response_id":"r2"}}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"nextquestion"}]}}
+"#).unwrap();
+        let pi = home.join(".pi/agent/sessions/ws");
+        std::fs::create_dir_all(&pi).unwrap();
+        let pi_header = serde_json::json!({"type":"session","id":"pi","cwd":workspace});
+        let pi_summary = serde_json::json!({"type":"compaction","summary":"unaffectedsummary"});
+        std::fs::write(pi.join("pi.jsonl"), format!("{pi_header}\n{pi_summary}\n")).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 2);
+        assert_eq!(super::super::search::index_pending(&db)?, 2);
+        // Seed v1.3.0 state without touching either native file or stat stamp.
+        db.0.lock().execute_batch(
+            "UPDATE meta SET value='1' WHERE key='compaction_version';
+             UPDATE sessions SET message_count=3, preview='', custom_title='custom' WHERE engine='codex';
+             DELETE FROM session_messages WHERE engine='codex' AND seq=3;
+             UPDATE session_messages SET role='__compact_summary__' WHERE engine='codex' AND seq=2;
+             UPDATE session_messages SET seq=3 WHERE engine='codex' AND seq=4;
+             UPDATE fts_state SET version='3';"
+        ).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        assert_eq!(super::super::search::index_pending(&db)?, 1);
+        let meta = super::super::reader::session_meta_by_id(&db, "codex", "compact")?.unwrap();
+        assert_eq!((meta.message_count, meta.preview.as_str()), (4, "keptanswer"));
+        assert_eq!(meta.custom_title.as_deref(), Some("custom"));
+        // Search returns one best row per session. Check each role separately.
+        for (query, role) in [("keptanswer", "assistant"), ("contextprefix", "__compact_summary__")] {
+            let page = super::super::search::search(&db, query, None, None)?;
+            assert_eq!(page.hits.len(), 1);
+            assert_eq!(page.hits[0].role, role);
+        }
+        let seq: i64 = db.0.lock().query_row(
+            "SELECT seq FROM session_messages WHERE engine='codex' AND text='nextquestion'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(seq, 4);
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        assert_eq!(super::super::search::index_pending(&db)?, 0);
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+        Ok(())
     }
 
     #[test]

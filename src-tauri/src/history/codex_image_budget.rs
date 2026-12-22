@@ -17,10 +17,21 @@
 //! its original byte length, because Codex's paginated thread history indexes
 //! the rollout by byte offset and keeps the file open while a thread is loaded.
 //! Replaced originals are saved to a sidecar before the source is touched.
+//! A separate write-ahead journal protects each batch against torn writes.
 //! A leaf fork can instead use a private replay prefix (see `fork`), leaving
 //! the original pictures in the parent and redirecting just the child link.
 
 mod fork;
+mod journal;
+pub(crate) use journal::read_guard;
+
+/// Run only after single-instance admission. Unresolved logs are retained;
+/// reads and sends also check their own source and refuse unsafe recovery.
+pub(crate) fn recover_interrupted_writes() {
+    if let Err(error) = journal::recover_home(&crate::engine::codex_home(), None) {
+        eprintln!("[codex-image-budget] startup recovery failed: {error}");
+    }
+}
 
 use base64::Engine as _;
 use serde_json::Value;
@@ -113,31 +124,40 @@ const DEFAULT_BUDGET: ImageBudget = ImageBudget {
     quality: STALE_JPEG_QUALITY,
 };
 
-/// Shrink the rollout for one Codex thread when its inline tool images exceed
-/// the request budget. This is an optimization before a resume, never a
-/// prerequisite: a rollout we cannot rewrite must still be sent, because the
-/// provider may be fine with it and failing here would block the session.
-pub(crate) async fn limit_rollout(home: &Path, session_id: Option<&str>, reserved_chars: usize) {
+/// Compression is optional. Recovery is mandatory: never resume a rollout
+/// whose interrupted patch could cause the CLI to silently skip a message.
+pub(crate) async fn limit_rollout(
+    home: &Path,
+    session_id: Option<&str>,
+    reserved_chars: usize,
+) -> Result<(), String> {
     let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) else {
-        return;
+        return Ok(());
     };
     let home = home.to_path_buf();
     let session_id = session_id.to_string();
-    match tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         limit_rollout_blocking(&home, Some(&session_id), reserved_chars)
     })
     .await
-    {
-        Ok(()) => {}
-        Err(error) => eprintln!("[codex-image-budget] background task failed: {error}"),
-    }
+    .map_err(|error| {
+        eprintln!("[codex-image-budget] background task failed: {error}");
+        journal::RECOVERY_FAILED.to_string()
+    })?
 }
 
-/// Best-effort variant for callers already running inside a blocking worker.
-pub(crate) fn limit_rollout_blocking(home: &Path, session_id: Option<&str>, reserved_chars: usize) {
+fn limit_rollout_blocking(
+    home: &Path,
+    session_id: Option<&str>,
+    reserved_chars: usize,
+) -> Result<(), String> {
     if let Err(error) = try_limit_rollout(home, session_id, reserved_chars) {
+        if error == journal::RECOVERY_FAILED {
+            return Err(error);
+        }
         eprintln!("[codex-image-budget] skipped: {error}");
     }
+    Ok(())
 }
 
 fn try_limit_rollout(
@@ -149,8 +169,15 @@ fn try_limit_rollout(
         return Ok(());
     };
     let Some(path) = crate::engine::codex_usage::rollout_path_for_rewrite(home, session_id) else {
-        return Ok(());
+        // A busy or ambiguous native index must skip compression, but it
+        // must not bypass a pending rollback for this thread. Only a log
+        // tied to the exact file identity can authorize recovery.
+        return journal::recover_home(home, Some(session_id)).map_err(|error| {
+            eprintln!("[codex-image-budget] recovery check failed: {error}");
+            journal::RECOVERY_FAILED.to_string()
+        });
     };
+    drop(read_guard(&path)?);
     let before = std::fs::metadata(&path)
         .ok()
         .map(|metadata| scan_stamp(&metadata));
@@ -878,6 +905,7 @@ fn scan_replay_segments(
     let mut lines = Vec::new();
     let mut segment_meta = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
+        let _guard = read_guard(&segment.path)?;
         let file = File::open(&segment.path)
             .map_err(|error| format!("open Codex rollout {}: {error}", segment.path.display()))?;
         let file_len = file
@@ -1668,33 +1696,20 @@ fn read_image_url(file: &mut File, span: &ImageSpan) -> Result<String, String> {
     serde_json::from_slice::<String>(&raw).map_err(|error| format!("decode image URL: {error}"))
 }
 
-fn write_quoted_replacement(file: &mut File, span: &ImageSpan, url: &str) -> Result<(), String> {
-    let span_len = span
-        .end
-        .checked_sub(span.start)
-        .and_then(|len| usize::try_from(len).ok())
-        .ok_or_else(|| "invalid image URL span".to_string())?;
-    let replacement_len = url.len().saturating_add(2);
-    if replacement_len > span_len {
-        return Err("compressed image URL grew past its source span".to_string());
+fn stage_quoted_replacement(
+    patch: &mut journal::Patch<'_>,
+    span: &ImageSpan,
+    url: &str,
+) -> Result<(), String> {
+    let len = span.end.checked_sub(span.start).ok_or("invalid image URL span")?;
+    if url.len() as u64 + 2 > len {
+        return Err("compressed image URL grew past its source span".into());
     }
-    file.seek(SeekFrom::Start(span.start))
-        .map_err(|error| format!("seek image URL for write: {error}"))?;
-    file.write_all(b"\"")
-        .map_err(|error| format!("quote image URL: {error}"))?;
-    file.write_all(url.as_bytes())
-        .map_err(|error| format!("write image URL: {error}"))?;
-    file.write_all(b"\"")
-        .map_err(|error| format!("quote image URL: {error}"))?;
-    let mut padding = span_len - replacement_len;
-    let spaces = [b' '; 4096];
-    while padding > 0 {
-        let take = padding.min(spaces.len());
-        file.write_all(&spaces[..take])
-            .map_err(|error| format!("pad image URL: {error}"))?;
-        padding -= take;
-    }
-    Ok(())
+    let bytes = b"\"".as_slice()
+        .chain(url.as_bytes())
+        .chain(b"\"".as_slice())
+        .chain(std::io::repeat(b' '));
+    patch.replace(span.start, len, bytes).map_err(|e| e.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1751,33 +1766,26 @@ fn rewrite_large_line(
         return Ok(0);
     }
     writer.sync()?;
-    if hash_file_range(path, line_start, total_len)? != before_hash {
-        return Err("Codex rollout changed while preparing image rewrite".to_string());
-    }
-
-    let mut write_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|error| format!("open Codex rollout for in-place rewrite: {error}"))?;
-    let mut compressed = 0usize;
+    let compressed = selected.len();
     let mut actual_saved = 0usize;
-    for (span, original_len, cached) in selected {
-        let smaller = match cached {
-            Some(bytes) => bytes,
-            None => {
-                let url = read_image_url(&mut read_file, span)?;
-                compress_to_target(&url, budget, target_bytes)
-                    .ok_or("changed image during rewrite")?
-            }
-        };
-        write_quoted_replacement(&mut write_file, span, &smaller)?;
-        actual_saved += original_len.saturating_sub(smaller.len());
-        compressed += 1;
-    }
-    write_file
-        .sync_data()
-        .map_err(|error| format!("flush Codex rollout: {error}"))?;
+    journal::rewrite(path, |patch| {
+        for (span, original_len, cached) in selected {
+            let smaller = match cached {
+                Some(bytes) => bytes,
+                None => {
+                    let url = read_image_url(&mut read_file, span)?;
+                    compress_to_target(&url, budget, target_bytes)
+                        .ok_or("changed image during rewrite")?
+                }
+            };
+            stage_quoted_replacement(patch, span, &smaller)?;
+            actual_saved += original_len.saturating_sub(smaller.len());
+        }
+        if hash_file_range(path, line_start, total_len)? != before_hash {
+            return Err("Codex rollout changed while preparing image rewrite".into());
+        }
+        Ok(())
+    })?;
     *saved_chars = saved_chars.saturating_add(actual_saved);
     Ok(compressed)
 }
@@ -1814,36 +1822,12 @@ fn validate_rewrite_target(path: &Path) -> Result<(), String> {
 }
 
 fn apply_line_changes(path: &Path, changes: &[LineChange]) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|error| format!("open Codex rollout for in-place rewrite: {error}"))?;
-    // Validate every target line before writing any of them, so an unrelated
-    // edit or replacement cannot leave a half-applied rewrite.
-    for change in changes {
-        file.seek(SeekFrom::Start(change.offset))
-            .map_err(|error| format!("seek Codex rollout: {error}"))?;
-        let mut compared = 0usize;
-        let mut current = [0u8; 64 * 1024];
-        while compared < change.original.len() {
-            let take = (change.original.len() - compared).min(current.len());
-            file.read_exact(&mut current[..take])
-                .map_err(|error| format!("verify Codex rollout line: {error}"))?;
-            if current[..take] != change.original[compared..compared + take] {
-                return Err("Codex rollout changed while preparing image rewrite".to_string());
-            }
-            compared += take;
+    journal::rewrite(path, |patch| {
+        for change in changes {
+            patch.replace_checked(change.offset, &change.original, &change.replacement)?;
         }
-    }
-    for change in changes {
-        file.seek(SeekFrom::Start(change.offset))
-            .map_err(|error| format!("seek Codex rollout for write: {error}"))?;
-        file.write_all(&change.replacement)
-            .map_err(|error| format!("write Codex rollout line: {error}"))?;
-    }
-    file.sync_data()
-        .map_err(|error| format!("flush Codex rollout: {error}"))
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -2058,6 +2042,10 @@ pub(super) fn original_backup_files(source: &Path) -> Vec<PathBuf> {
         })
         .collect::<Vec<_>>();
     for (path, prefix) in &prefixes {
+        let pending = journal::pending_path(path);
+        if pending.is_file() {
+            found.insert(pending);
+        }
         if let Some(parent) = path.parent() {
             collect_original_backups(parent, prefix, &mut found);
         }
@@ -2121,7 +2109,7 @@ mod tests {
     use image::{Rgb, RgbImage};
     use std::path::{Path, PathBuf};
 
-    fn scratch(tag: &str) -> PathBuf {
+    pub(super) fn scratch(tag: &str) -> PathBuf {
         let temp = std::env::temp_dir()
             .canonicalize()
             .unwrap_or_else(|_| std::env::temp_dir());
@@ -2639,6 +2627,60 @@ mod tests {
         assert_eq!(line_ends(&rewritten), line_ends(&original));
         assert_eq!(rewritten.len(), original.len());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn interrupted_image_patch_recovers_before_read_or_resume_without_losing_tail() {
+        // Exit the child from inside the actual writer, without unwinding.
+        // The parent retains an append handle exactly like a loaded Codex CLI.
+        const CHILD: &str = "CCGUI_TEST_IMAGE_PATCH_CHILD";
+        let thread = "01a20d5d-210d-7ed1-a3b7-94e3fd25bb2b";
+        let relative = format!("sessions/2026/11/24/rollout-2026-11-24T13-21-15-{thread}.jsonl");
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let path = PathBuf::from(dir).join(&relative);
+            journal::exit_during_next_write();
+            shrink_file(&path, ImageBudget { max_chars: 100, ..ONE_RETAINED }).unwrap();
+            panic!("the child never wrote a patch");
+        }
+        for (edge, recovery) in [(96, "read"), (400, "resume"), (400, "startup"), (96, "busy")] {
+            let home = scratch(recovery);
+            let path = home.join(&relative);
+            let images = (0..4).map(|seed| noise_png(seed, edge, edge)).collect::<Vec<_>>();
+            let body = user_rollout(&images);
+            assert_eq!(body.len() > LARGE_LINE_THRESHOLD, edge == 400);
+            let original = format!("{}{}{body}", session_meta(thread), user_turn("before🙂"));
+            std::fs::write(&path, &original).unwrap();
+            let mut other = OpenOptions::new().append(true).open(&path).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, &home)
+                .status().unwrap();
+            assert_eq!(status.code(), Some(77));
+            assert_ne!(std::fs::read(&path).unwrap(), original.as_bytes());
+            let tail = user_turn("after");
+            other.write_all(tail.as_bytes()).unwrap();
+            drop(other);
+            match recovery {
+                "read" => {
+                    let parsed = super::super::parse_session_file("codex", &path, &HashSet::new()).unwrap();
+                    assert_eq!(parsed.messages.iter().map(|m| m.images.len()).sum::<usize>(), 4);
+                }
+                "startup" => journal::recover_home(&home, None).unwrap(),
+                "busy" => {
+                    select_rollout(&home, thread, &path);
+                    let db = rusqlite::Connection::open(home.join("state_7.sqlite")).unwrap();
+                    db.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+                    assert!(crate::engine::codex_usage::rollout_path_for_rewrite(&home, thread).is_none());
+                    limit_rollout_blocking(&home, Some(thread), 0).unwrap();
+                }
+                _ => limit_rollout_blocking(&home, Some(thread), 0).unwrap(),
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original + &tail);
+            // Recovery is idempotent and consumed the pending journal.
+            drop(read_guard(&path).unwrap());
+            assert!(!journal::pending_path(&path).exists());
+            std::fs::remove_dir_all(home).unwrap();
+        }
     }
 
     #[test]
@@ -3212,7 +3254,7 @@ mod tests {
         let reserved = DEFAULT_BUDGET
             .max_chars
             .saturating_sub(ONE_RETAINED.max_chars);
-        limit_rollout_blocking(&homes[0], Some(thread), reserved);
+        limit_rollout_blocking(&homes[0], Some(thread), reserved).unwrap();
         assert_ne!(
             std::fs::read_to_string(
                 homes[0]
@@ -3357,7 +3399,8 @@ mod tests {
             &home,
             Some(thread),
             MAX_REQUEST_IMAGE_CHARS - ONE_RETAINED.max_chars,
-        );
+        )
+        .unwrap();
         assert!(std::fs::read(&path).unwrap() == original.as_bytes());
         assert!(original_backup_files(&path).is_empty());
         current
@@ -3573,7 +3616,7 @@ mod tests {
             .max_chars
             .saturating_sub(ONE_RETAINED.max_chars);
 
-        limit_rollout_blocking(&home_b, Some(thread), reserved);
+        limit_rollout_blocking(&home_b, Some(thread), reserved).unwrap();
 
         assert_eq!(std::fs::read_to_string(&file_a).unwrap(), original_a);
         assert_ne!(std::fs::read_to_string(&file_b).unwrap(), original_b);
@@ -3595,7 +3638,7 @@ mod tests {
             .max_chars
             .saturating_sub(ONE_RETAINED.max_chars);
 
-        limit_rollout_blocking(&home, Some(thread), reserved);
+        limit_rollout_blocking(&home, Some(thread), reserved).unwrap();
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert!(original_backup_files(&path).is_empty());
@@ -3624,7 +3667,7 @@ mod tests {
                 .max_chars
                 .saturating_sub(ONE_RETAINED.max_chars);
 
-            limit_rollout_blocking(&home, Some(thread), reserved);
+            limit_rollout_blocking(&home, Some(thread), reserved).unwrap();
 
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "{tag}");
             assert!(original_backup_files(&path).is_empty(), "{tag}");
@@ -3679,7 +3722,7 @@ mod tests {
             .max_chars
             .saturating_sub(ONE_RETAINED.max_chars);
 
-        limit_rollout_blocking(&home_b, Some(thread), reserved);
+        limit_rollout_blocking(&home_b, Some(thread), reserved).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(day_a.join(&name)).unwrap(),
@@ -3712,10 +3755,10 @@ mod tests {
         );
         std::fs::write(&path, &original).unwrap();
 
-        limit_rollout_blocking(&home, Some(thread), 0);
+        limit_rollout_blocking(&home, Some(thread), 0).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 
-        limit_rollout_blocking(&home, Some(thread), 10 * 1024 * 1024);
+        limit_rollout_blocking(&home, Some(thread), 10 * 1024 * 1024).unwrap();
         assert_ne!(std::fs::read_to_string(&path).unwrap(), original);
         std::fs::remove_dir_all(home).ok();
     }
