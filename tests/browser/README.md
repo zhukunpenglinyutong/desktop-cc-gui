@@ -156,7 +156,7 @@ Open `/tests/browser/sidebar-loaded-sessions.html` for the session list's
 left-rail collapse control. Load another page of synthetic conversations,
 collapse them from the gutter button, confirm the workspace stays expanded
 and the list returns to its initial page, then load more again. The fixture
-checks `elementFromPoint` over the left edge of both pagination controls and
+checks `elementFromPoint` as soon as new rows appear, covering the left edge of both pagination controls and
 the rail itself, and confirms the arrow stays at the visible top while the
 outer sidebar scrolls. Both modes check that a long session title truncates
 within its row. Open `?grouped=true` to also check a named workspace group
@@ -382,15 +382,23 @@ drag with synthetic pointer gestures against the real AiChatSidebar:
 dropping a row onto another group's container reports
 `onDropWorkspaceToSection` with the group id, dropping onto 已归档 reports
 the archived sentinel, dropping onto the ungrouped block reports null, a
-single-member section still has a working grip, empty groups mount only
-mid-drag and accept a drop there, and a plain in-section drag still commits
-`onReorderWorkspaces` without also firing a section drop. Static props, no
-app, no backend.
+single-member section still has a working grip, empty groups stay visible
+and accept drops, and a plain in-section drag still commits
+`onReorderWorkspaces` without also firing a section drop. Dropping on blank
+panel padding and cancelling must discard the preview. Dragging to the
+empty Archived tab must archive once without reordering.
+
+Open `/tests/browser/sidebar-narrow-english.html` to check both tabs and
+the Filter and Add actions at 200px. Use `?lang=zh` or `?lang=ko` for
+localized labels and `?many` for a three-digit archive count.
+`/tests/browser/workspace-tab-roundtrip.html` checks that switching tabs
+preserves loaded sessions and scroll position. These fixtures use synthetic
+data without a native backend.
 
 Open `/tests/browser/sidebar-collapse.html` to check the sidebar's worktree
 disclosures frame by frame: collapsing the「WORKTREES · n」group, re-expanding
 it and expanding one worktree child row must each pass through intermediate
-region heights (a real grid-template-rows transition) instead of jumping
+region heights (a CSS height transition) instead of jumping
 between two values, and the rows must still be in the DOM while the region
 clips shut. The fixture drives the real AiChatSidebar and reports PASS with
 the sampled start/end heights and intermediate frame count; a broken version
@@ -484,6 +492,16 @@ typing `退款` shows a live `n/total` count, every match gets the yellow
 highlight and the current one the stronger orange, Enter / Shift+Enter walk
 the matches scrolling each into view, Esc closes and clears the highlights.
 No app, no backend, no saved state.
+
+Open `/tests/browser/markdown-scroll-restore.html` for per-file scroll memory
+(#1637). It mounts the real `EditorPane` for two synthetic Markdown files in
+the same keep-alive surface wrappers as the file tabs, scrolls both, switches
+between them through the files store, and prints `PASS`/`FAIL` with every
+recorded offset. Each tab must come back to its own offset instead of the
+top. It also resizes the viewport while A is hidden, scrolls up from the
+new bottom, and grows the document. The preview must stay where the reader
+scrolled. The fixture leaves A at its original position for screenshots.
+No app, no backend, no real file or saved state.
 
 Open `/tests/browser/plugin-detail-rail.html` to check the plugin detail page
 at a desktop width (1145x731 in the verification run, with the app's 40px tab

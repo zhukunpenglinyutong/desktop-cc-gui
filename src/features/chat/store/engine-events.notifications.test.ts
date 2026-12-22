@@ -201,6 +201,18 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, message);
   });
 
+  it.each(["", ": expected read-only and on-request"])("explains a failed Codex manual handshake%s", (detail) => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "codex", seq: 2, kind: "error",
+      data: "CCGUI_CODEX_MANUAL_UNAVAILABLE" + detail,
+    }], deps);
+    const message = i18n.t("chat.codexManualUnavailable");
+    expect(message).toContain("Codex");
+    expect(state.bySession[KEY]).toMatchObject({ streaming: false, error: message });
+    expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, message);
+  });
+
   it("localizes Qoder login and unsafe model errors before displaying them", () => {
     const { state, deps } = createDeps(false);
     const loginMessage = i18n.t("chat.qoderMcpLoginIncomplete");

@@ -263,6 +263,7 @@ pub(super) fn fork_keep_count_codex(
     // 它的可见口径就是解析器口径，与下面第 1 步的行号同源。
     let anchor_user_ordinal = anchor_turn(parsed, anchor)?;
 
+    let _guard = crate::history::codex_image_budget::read_guard(path).ok()?;
     let file = std::fs::File::open(path).ok()?;
     let user_lines =
         crate::history::codex_fork_lines(std::io::BufReader::new(file), accepted_frames);

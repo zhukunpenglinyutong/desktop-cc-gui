@@ -401,9 +401,10 @@ function useConversationMenus({
         value={effectivePermission(engines, activeEngine, permission)}
         onChange={setPermission}
         supported={engineInfo?.permissions}
+        manualDescription={activeEngine === "codex" ? t("chat.permissionManualCodexDesc") : undefined}
       />
     ),
-    [engines, activeEngine, permission, setPermission, engineInfo],
+    [engines, activeEngine, permission, setPermission, engineInfo, t],
   );
 
   return { addMenu, cliMenu, permissionMenu, noEnabledEngines };

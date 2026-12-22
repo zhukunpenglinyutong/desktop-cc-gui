@@ -169,13 +169,13 @@ function SortableRow<T extends { id?: string }>({
           if (!el) return null;
           const attr = el.getAttribute(WORKSPACE_DROP_TARGET_ATTR);
           const target = attr === "" ? null : attr;
-          return target === sectionId ? null : { el, target };
+          return { el, target };
         };
         const onPointerMove = onGroupDrop
           ? (moveEvent: PointerEvent) => {
               if (moveEvent.pointerId !== pointerId) return;
               const hit = resolveDropTarget(moveEvent.clientX, moveEvent.clientY);
-              const el = hit?.el ?? null;
+              const el = hit && hit.target !== sectionId ? hit.el : null;
               if (el === dropHoverElRef.current) return;
               clearDropHover();
               if (el) {
@@ -199,7 +199,14 @@ function SortableRow<T extends { id?: string }>({
           gestureCleanupRef.current = null;
           if (onGroupDrop) {
             const hit = resolveDropTarget(upEvent.clientX, upEvent.clientY);
-            groupDropRef.current = hit ? { target: hit.target } : null;
+            // Only a release inside the original section may commit its
+            // preview order. A miss must also ignore Motion's late onDragEnd.
+            if (!hit) {
+              dragEndedRef.current = true;
+              endDragRef.current(false);
+              return;
+            }
+            groupDropRef.current = hit.target === sectionId ? null : { target: hit.target };
           }
           // motion fires onDragEnd (post-render) when the drag actually
           // moved; fall back to a plain reset when the handle was pressed

@@ -115,6 +115,14 @@ describe("#1521 text reference acceptance", () => {
 
   afterEach(async () => {
     await act(async () => root.unmount());
+    // Resetting the visible history doesn't end a run. Finish each mock
+    // send so later refreshes don't see a live route from another case.
+    for (const [request] of transport.sendMessage.mock.calls) {
+      transport.deliver!([{
+        runId: request.runId, engine: request.engine, sessionId: request.sessionId,
+        seq: 10, kind: "done", data: { usage: null },
+      }]);
+    }
     container.remove();
     vi.restoreAllMocks();
   });

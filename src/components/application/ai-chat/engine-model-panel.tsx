@@ -309,25 +309,30 @@ function RefreshButton({ onRefresh }: { onRefresh: () => void | Promise<void> })
   const { t } = useTranslation();
   const refreshAction = useActionFeedback({ spin: true });
   const refreshing = refreshAction.feedback === "running";
+  const [failed, setFailed] = useState(false);
   return (
-    <button
-      type="button"
-      aria-label={t("common.refresh")}
-      title={t("common.refresh")}
-      disabled={refreshing}
-      onClick={() => {
-        if (refreshing) return;
-        void refreshAction.start(() => Promise.resolve(onRefresh()));
-      }}
-      className="flex size-7 items-center justify-center rounded-lg text-foreground-icon-secondary hover:bg-background-secondary-hover hover:text-foreground-icon-primary disabled:cursor-default"
-    >
-      <ActionFeedbackIcon
-        icon={RefreshCw}
-        feedback={refreshAction.feedback}
-        spin
-        iconClassName="size-3.5"
-      />
-    </button>
+    <>
+      {failed && <span role="alert" className="text-caption-1-medium text-text-error-primary">{t("chat.modelRefreshFailed")}</span>}
+      <button
+        type="button"
+        aria-label={t("common.refresh")}
+        title={t("common.refresh")}
+        disabled={refreshing}
+        onClick={() => {
+          if (refreshing) return;
+          setFailed(false);
+          void refreshAction.start(async () => onRefresh()).catch(() => setFailed(true));
+        }}
+        className="flex size-7 items-center justify-center rounded-lg text-foreground-icon-secondary hover:bg-background-secondary-hover hover:text-foreground-icon-primary disabled:cursor-default"
+      >
+        <ActionFeedbackIcon
+          icon={RefreshCw}
+          feedback={refreshAction.feedback}
+          spin
+          iconClassName="size-3.5"
+        />
+      </button>
+    </>
   );
 }
 

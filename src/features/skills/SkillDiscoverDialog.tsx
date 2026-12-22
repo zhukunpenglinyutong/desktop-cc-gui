@@ -50,7 +50,7 @@ function DiscoverContent({
   if (content) {
     return (
       <div className="text-body-2-regular">
-        <MarkdownPreview path={content.path} draft={content.markdown} />
+        <MarkdownPreview path={content.path} draft={content.markdown} remote />
         {content.truncated ? (
           <p className="mt-2 text-caption-1-regular text-text-tertiary">
             {t("skills.detail.contentTruncated")}
