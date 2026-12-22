@@ -1035,6 +1035,7 @@ export function createSessionActions(
           archivedWorkspaces: settings.archivedWorkspaces ?? [],
           sendShortcut: settings.composerSendShortcut ?? "enter",
           thinkingAutoCollapse: settings.thinkingAutoCollapse ?? true,
+          thinkingDefaultCollapsed: settings.thinkingDefaultCollapsed ?? false,
           alwaysShowReplyDetails: settings.alwaysShowReplyDetails ?? false,
           wideLayout: settings.chatWideLayout ?? false,
         });

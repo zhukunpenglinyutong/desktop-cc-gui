@@ -195,6 +195,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     archivedWorkspaces: [],
     sendShortcut: "enter",
     thinkingAutoCollapse: true,
+    thinkingDefaultCollapsed: false,
     alwaysShowReplyDetails: false,
     wideLayout: false,
     bySession: {},

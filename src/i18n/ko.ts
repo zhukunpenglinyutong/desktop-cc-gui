@@ -954,6 +954,8 @@ export const ko: Messages = {
     sendShortcutEnter: "Enter",
     sendShortcutCmdEnter: "Cmd+Enter",
     sendShortcutCmdEnterCtrl: "Ctrl+Enter",
+    thinkingDefaultCollapsed: "기본적으로 사고 내용 접기",
+    thinkingDefaultCollapsedDesc: "사고 내용을 처음부터 접고 도구 호출은 그대로 표시합니다. 직접 펼칠 수 있습니다",
     thinkingAutoCollapse: "생각이 끝나면 접기",
     thinkingAutoCollapseDesc: "끄면 생각이 끝난 뒤에도 사고 과정을 펼쳐 둡니다(레이아웃 변동 없음). 제목을 눌러 직접 접을 수 있습니다",
     alwaysShowReplyDetails: "응답 세부 정보 항상 표시",

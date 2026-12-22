@@ -38,6 +38,7 @@ export function createPreferenceActions(
   | "setThreadLimit"
   | "setSendShortcut"
   | "setThinkingAutoCollapse"
+  | "setThinkingDefaultCollapsed"
   | "setAlwaysShowReplyDetails"
   | "setWideLayout"
 > {
@@ -146,6 +147,9 @@ export function createPreferenceActions(
     },
     setThinkingAutoCollapse: (autoCollapse) => {
       set({ thinkingAutoCollapse: autoCollapse });
+    },
+    setThinkingDefaultCollapsed: (collapsed) => {
+      set({ thinkingDefaultCollapsed: collapsed });
     },
     setAlwaysShowReplyDetails: (alwaysShow) => {
       set({ alwaysShowReplyDetails: alwaysShow });

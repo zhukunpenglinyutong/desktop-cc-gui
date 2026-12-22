@@ -351,7 +351,7 @@ describe("General section rows", () => {
 
   beforeEach(async () => {
     platform.isWeb = false;
-    useChatStore.setState({ alwaysShowReplyDetails: false, thinkingAutoCollapse: true });
+    useChatStore.setState({ alwaysShowReplyDetails: false, thinkingAutoCollapse: true, thinkingDefaultCollapsed: false });
     localStorage.clear();
     registeredFaces.clear();
     document.documentElement.style.removeProperty("--font-inter");
@@ -703,6 +703,30 @@ describe("General section rows", () => {
     );
     expect(switchInput("alwaysShowReplyDetails").checked).toBe(true);
     expect(useChatStore.getState().alwaysShowReplyDetails).toBe(true);
+  });
+
+  it("thinking default collapse is off for existing settings and persists independently", async () => {
+    expect(switchInput("thinkingDefaultCollapsed").checked).toBe(false);
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(false);
+    await press(switchInput("thinkingDefaultCollapsed"));
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(true);
+    expect(switchInput("thinkingAutoCollapse").checked).toBe(true);
+    expect(updateAppSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ thinkingDefaultCollapsed: true, thinkingAutoCollapse: true }),
+    );
+    await press(switchInput("thinkingDefaultCollapsed"));
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(false);
+    expect(updateAppSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({ thinkingDefaultCollapsed: false, thinkingAutoCollapse: true }),
+    );
+  });
+
+  it("restores the saved thinking preference after a failed write", async () => {
+    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    await press(switchInput("thinkingDefaultCollapsed"));
+    expect(switchInput("thinkingDefaultCollapsed").checked).toBe(false);
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(false);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("write failed");
   });
 
   it("始终显示回复明细 switch updates the chat store and persists the app setting", async () => {

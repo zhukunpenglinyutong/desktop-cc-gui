@@ -1008,6 +1008,8 @@ export const en: Messages = {
     sendShortcutEnter: "Enter",
     sendShortcutCmdEnter: "Cmd+Enter",
     sendShortcutCmdEnterCtrl: "Ctrl+Enter",
+    thinkingDefaultCollapsed: "Collapse thinking by default",
+    thinkingDefaultCollapsedDesc: "Keep thinking collapsed from the start without hiding tool calls; click to expand manually",
     thinkingAutoCollapse: "Fold thinking when it finishes",
     thinkingAutoCollapseDesc:
       "Turn off to keep the thinking process expanded during the turn; click the header to fold it manually",

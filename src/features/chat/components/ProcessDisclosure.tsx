@@ -336,11 +336,11 @@ function useProcessExpansion(
     setOverridden(settled.overridden);
     setExpanded(settled.expanded);
   }
-  const toggleExpanded = () => {
+  const setManualExpanded = (value: boolean) => {
     setOverridden(true);
-    setExpanded((v) => !v);
+    setExpanded(value);
   };
-  return { expanded, toggleExpanded };
+  return { expanded, setManualExpanded };
 }
 
 /** Count the first `limit` tool calls the entrance animation has not played for
@@ -388,6 +388,9 @@ function ProcessDisclosureBody({
   seenTools,
   searchTarget,
   fileOpener,
+  thinkingDefaultCollapsed,
+  thinkingOverrides,
+  onThinkingToggle,
 }: {
   items: ProcessItem[];
   expanded: boolean;
@@ -397,6 +400,9 @@ function ProcessDisclosureBody({
   seenTools: Set<string>;
   searchTarget?: ProcessSearchTarget;
   fileOpener?: ChatFileOpener | null;
+  thinkingDefaultCollapsed: boolean;
+  thinkingOverrides: Record<number, boolean>;
+  onThinkingToggle: (index: number, expanded: boolean) => void;
 }) {
   const { t } = useTranslation();
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -446,7 +452,25 @@ function ProcessDisclosureBody({
       )}
       {sections.map((section) =>
         section.type === "thinking" ? (
-          <ThinkingSurface key={section.firstIndex} text={section.text} title={singleThinking ? undefined : t("chat.thinkingProcess")} live={section.live} itemIndex={section.firstIndex} />
+          thinkingDefaultCollapsed && !singleThinking ? (
+            <div key={section.firstIndex} data-process-item-index={section.firstIndex}>
+              <button
+                type="button"
+                aria-expanded={thinkingOverrides[section.firstIndex] ?? false}
+                className="flex cursor-pointer items-center gap-1.5 text-body-regular text-text-tertiary hover:text-text-primary"
+                onClick={() => onThinkingToggle(section.firstIndex, !(thinkingOverrides[section.firstIndex] ?? false))}
+              >
+                <Brain className="size-3.5" aria-hidden />
+                {t("chat.thinkingProcess")}
+                <ChevronRight className={cx("size-3.5 transition-transform duration-200", thinkingOverrides[section.firstIndex] && "rotate-90")} aria-hidden />
+              </button>
+              {thinkingOverrides[section.firstIndex] && (
+                <ThinkingSurface text={section.text} live={section.live} />
+              )}
+            </div>
+          ) : (
+            <ThinkingSurface key={section.firstIndex} text={section.text} title={singleThinking ? undefined : t("chat.thinkingProcess")} live={section.live} itemIndex={section.firstIndex} />
+          )
         ) : (
           <ul key={section.firstIndex} className="ml-2 flex flex-col">
             {section.calls.map((call, j) => {
@@ -497,6 +521,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   turnLive = false,
   answered = false,
   thinkingAutoCollapse = true,
+  thinkingDefaultCollapsed = false,
   processId,
   seenTools,
   searchTarget,
@@ -515,6 +540,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
    *  text follows it or the turn settles. False (设置 → 通用 → 行为): keep the
    *  run expanded; the user can still fold it by hand. */
   thinkingAutoCollapse?: boolean;
+  thinkingDefaultCollapsed?: boolean;
   processId: number;
   seenTools: Set<string>;
   searchTarget?: ProcessSearchTarget;
@@ -525,7 +551,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   const { t } = useTranslation();
   const fileOpener = useChatFileOpener(workspacePath);
   const hasLiveThinking = items.some((item) => item.type === "thinking" && item.live);
-  const { expanded, toggleExpanded } = useProcessExpansion(
+  const { expanded: groupExpanded, setManualExpanded } = useProcessExpansion(
     autoExpand,
     turnLive,
     hasLiveThinking,
@@ -550,6 +576,33 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   // A lone thinking block skips the "思考 1 次" summary: the header is the
   // "思考过程" title itself, and the expanded body drops the inner repeat.
   const singleThinking = items.length === 1 && items[0].type === "thinking";
+  // Keep individual choices at the run level: adding a tool changes a
+  // standalone thinking header into a nested disclosure without losing its
+  // choice, and a newly appended thinking section still starts folded.
+  const [thinkingOverrides, setThinkingOverrides] = useState<Record<number, boolean>>(() =>
+    searchTarget ? { [searchTarget.itemIndex]: true } : {},
+  );
+  const [lastSearch, setLastSearch] = useState(searchTarget?.requestKey);
+  if (lastSearch !== searchTarget?.requestKey) {
+    setLastSearch(searchTarget?.requestKey);
+    if (searchTarget) {
+      setThinkingOverrides((prev) => ({ ...prev, [searchTarget.itemIndex]: true }));
+    }
+  }
+  const setThinkingExpanded = (index: number, value: boolean) => {
+    setThinkingOverrides((prev) => ({ ...prev, [index]: value }));
+  };
+  const standaloneThinking = thinkingDefaultCollapsed && singleThinking;
+  const expanded = groupExpanded && (!standaloneThinking || thinkingOverrides[0] === true);
+  const toggleExpanded = () => {
+    if (standaloneThinking) {
+      setThinkingExpanded(0, !expanded);
+      // A collapsed thinking body must not suppress tools appended later.
+      if (!expanded) setManualExpanded(true);
+    } else {
+      setManualExpanded(!expanded);
+    }
+  };
   const label = processSummaryLabel(t, singleThinking, thinkingCount, toolCount);
   // A folded row does not keep live thinking mounted (or revealing) behind
   // the clipped grid: expanding is the user's explicit request, and a fresh
@@ -608,6 +661,9 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
               seenTools={seenTools}
               searchTarget={searchTarget}
               fileOpener={fileOpener}
+              thinkingDefaultCollapsed={thinkingDefaultCollapsed}
+              thinkingOverrides={thinkingOverrides}
+              onThinkingToggle={setThinkingExpanded}
             />
           ) : null}
         </div>

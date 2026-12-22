@@ -144,6 +144,7 @@ const TimelineRowView = memo(function TimelineRowView({
   autoExpand,
   answered,
   thinkingAutoCollapse,
+  thinkingDefaultCollapsed,
   alwaysShowReplyDetails,
   seenTools,
   searchTarget,
@@ -167,6 +168,7 @@ const TimelineRowView = memo(function TimelineRowView({
   answered: boolean;
   /** False keeps a settled thinking row expanded (设置 → 通用 → 行为). */
   thinkingAutoCollapse: boolean;
+  thinkingDefaultCollapsed: boolean;
   /** True keeps completed replies' metadata visible without hover (设置 → 通用 → 行为). */
   alwaysShowReplyDetails: boolean;
   seenTools: Set<string>;
@@ -206,6 +208,7 @@ const TimelineRowView = memo(function TimelineRowView({
         turnLive={turnLive}
         answered={answered}
         thinkingAutoCollapse={thinkingAutoCollapse}
+        thinkingDefaultCollapsed={thinkingDefaultCollapsed}
         processId={row.firstSeq}
         seenTools={seenTools}
         searchTarget={searchTarget}
@@ -979,6 +982,7 @@ export const MessageTimeline = memo(function MessageTimeline({
 }) {
   const { t } = useTranslation();
   const thinkingAutoCollapse = useChatStore((s) => s.thinkingAutoCollapse);
+  const thinkingDefaultCollapsed = useChatStore((s) => s.thinkingDefaultCollapsed);
   const alwaysShowReplyDetails = useChatStore((s) => s.alwaysShowReplyDetails);
   const wideLayout = useChatStore((s) => s.wideLayout);
   // 分叉入口的可用性在这里取一次再往下传（而不是每行各订阅一次）：会话目录
@@ -1349,6 +1353,7 @@ export const MessageTimeline = memo(function MessageTimeline({
                       }
                       answered={processAnswered[item.index]}
                       thinkingAutoCollapse={thinkingAutoCollapse}
+                      thinkingDefaultCollapsed={thinkingDefaultCollapsed}
                       alwaysShowReplyDetails={alwaysShowReplyDetails}
                       seenTools={seenTools}
                       searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
