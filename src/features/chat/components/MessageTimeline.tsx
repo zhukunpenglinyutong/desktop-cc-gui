@@ -1,3 +1,5 @@
+import type { ComponentProps } from "react";
+import { isWeb } from "@/lib/platform";
 import { parseTextReferenceLocation } from "@/features/files/text-reference";
 import { joinPath, useFilesStore } from "@/features/files/store";
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from "react";
@@ -255,11 +257,8 @@ export function CompactionCurtain({ state = "active" }: { state?: "active" | "do
 const LazyMarkdown = lazy(() => import("./Markdown"));
 
 /** Markdown body; the react-markdown/highlight stack loads in a lazy chunk. */
-function Markdown({ text, workspacePath, streaming }: {
-  text: string;
-  workspacePath: string;
-  streaming?: boolean;
-}) {
+function Markdown(props: ComponentProps<typeof LazyMarkdown>) {
+  const { text } = props;
   return (
     <Suspense
       fallback={
@@ -268,7 +267,7 @@ function Markdown({ text, workspacePath, streaming }: {
         </div>
       }
     >
-      <LazyMarkdown text={text} workspacePath={workspacePath} streaming={streaming} />
+      <LazyMarkdown {...props} />
     </Suspense>
   );
 }
@@ -635,6 +634,12 @@ export const MessageRow = memo(function MessageRow({
   // Hooks must run before any early return below, or the hook count changes
   // between a card row and a chat row.
   const scoped = useScopedSession();
+  const localFileSession = useMemo(() =>
+    !isWeb && !sessionRemote && typeof navigator !== "undefined"
+      && /^Win/.test(navigator.platform) && scoped?.sessionId && scoped.workspacePath === workspacePath
+      ? { engine: scoped.engine, sessionId: scoped.sessionId, workspacePath }
+      : undefined,
+  [scoped?.engine, scoped?.sessionId, scoped?.workspacePath, sessionRemote, workspacePath]);
   const forkSession = useChatStore((s) => s.forkSession);
   const requestFork = useCallback(
     (anchorText: string, seqHint: number, tailOccurrence: number) => {
@@ -696,7 +701,7 @@ export const MessageRow = memo(function MessageRow({
   }
   return (
     <div className="group flex flex-col text-left">
-      <Markdown text={message.text} workspacePath={workspacePath} streaming={message.live} />
+      <Markdown text={message.text} workspacePath={workspacePath} streaming={message.live} localFileSession={localFileSession} />
       {/* 复制常驻、分叉悬停显形，元信息默认悬停（可切常驻）（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">

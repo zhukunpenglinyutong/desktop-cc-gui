@@ -1958,6 +1958,8 @@ export const ipc = {
     withGrantRetry(() =>
       invoke<DirEntry[]>("list_dir", { path, gitIgnoreRoot: opts?.gitIgnoreRoot }),
     ),
+  readChatFileLink: (engine: string, sessionId: string, workspacePath: string, uri: string) =>
+    invoke<{ path: string; content: FileContent }>("read_chat_file_link", { engine, sessionId, workspacePath, uri }),
   readFile: (path: string, encoding?: "utf-8" | "gbk") =>
     withGrantRetry(() => invoke<FileContent>("read_file", { path, encoding: encoding ?? null })),
   writeFile: (

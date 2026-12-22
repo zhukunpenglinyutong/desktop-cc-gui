@@ -499,6 +499,7 @@ export const zh = {
     effortXhigh: "xhigh",
     effortMax: "max",
     effortUltra: "ultra",
+    scopedFileUnavailable: "当前会话的本地工作区无法打开此文件。",
     effortFaster: "更快",
     effortSmarter: "更深入",
     proxyOn: "网络代理：已开启，点击关闭",

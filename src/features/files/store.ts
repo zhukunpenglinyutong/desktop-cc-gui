@@ -137,6 +137,13 @@ export interface TreeClipboard {
   osChangeCount?: number | null;
 }
 
+export interface ScopedChatFileLink {
+  uri: string;
+  engine: string;
+  sessionId: string;
+  workspacePath: string;
+}
+
 export interface OpenFileState {
   path: string;
   /** null while the first read is in flight. */
@@ -145,6 +152,8 @@ export interface OpenFileState {
   error: string | null;
   /** Bumped on every successful (re)load so the editor resets its draft. */
   loadNonce: number;
+  /** Recheck the native conversation scope on every reload of this read-only tab. */
+  chatFileLink?: ScopedChatFileLink;
   /** Native session tabs are keyed by identity, not a shared database path. */
   session?: Pick<SessionMeta, "engine" | "sessionId" | "workspacePath" | "remote" | "remotePath">;
   sourcePath?: string;
@@ -233,6 +242,7 @@ interface FilesStore {
   selectPath: (path: string | null, isDir?: boolean) => void;
   /** Open a file as a center tab (or focus its existing tab). */
   openFile: (path: string, range?: FileLineRange) => Promise<void>;
+  openScopedChatFile: (source: ScopedChatFileLink) => Promise<void>;
   /** Open the CLI's complete native transcript in the existing editor. */
   openSessionFile: (session: SessionMeta) => Promise<void>;
   /** Ask the host's default text editor to open a stopped, local transcript. */
@@ -600,6 +610,29 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
     await get().reloadFile(path);
   },
 
+  openScopedChatFile: async (source) => {
+    // Validation and the first read happen together natively. Never perform
+    // a normal file IPC on an input URI, and never ask for a grant here.
+    const { path, content } = await ipc.readChatFileLink(
+      source.engine, source.sessionId, source.workspacePath, source.uri,
+    );
+    dismissNonFileSurfaces();
+    set((s) => {
+      const existing = s.fileStates[path];
+      return {
+        openFiles: existing ? s.openFiles : [...s.openFiles, path],
+        fileStates: existing ? s.fileStates : {
+          ...s.fileStates,
+          [path]: {
+            path, chatFileLink: source, content: { ...content, readOnly: true },
+            loading: false, error: null, loadNonce: 0,
+          },
+        },
+        activeFilePath: path, selectedPath: path, selectedIsDir: false, lineLocation: null,
+      };
+    });
+  },
+
   openSessionFile: async (session) => {
     if (session.engine === "agy") return;
     const key = `session:${session.engine}/${session.sessionId}`;
@@ -744,11 +777,18 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
       const document = target
         ? await ipc.readSessionFile(target.engine, target.sessionId, target.remote ? target.workspacePath : undefined, target.remote ? target.remotePath : undefined)
         : null;
+      const scoped = entry.chatFileLink;
+      const chatFile = scoped
+        ? await ipc.readChatFileLink(scoped.engine, scoped.sessionId, scoped.workspacePath, scoped.uri)
+        : null;
+      if (chatFile && chatFile.path !== path) throw new Error(i18n.t("chat.scopedFileUnavailable"));
       const content: FileContent = document
         ? { kind: "text", text: document.text, dataUrl: null, truncated: false }
-        : await readRemoteAware(path, (p) =>
-            encoding !== undefined ? ipc.readFile(p, encoding) : ipc.readFile(p),
-          );
+        : chatFile
+          ? { ...chatFile.content, readOnly: true }
+          : await readRemoteAware(path, (p) =>
+              encoding !== undefined ? ipc.readFile(p, encoding) : ipc.readFile(p),
+            );
       set((s) => {
         const st = s.fileStates[path];
         if (!st || (target ? st !== pending : st.session !== target)) return s;
