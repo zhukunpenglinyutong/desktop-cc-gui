@@ -1,6 +1,7 @@
 import { ipc } from "@/lib/ipc";
 import { runRouting, type BySessionSlice, type SessionState } from "./stream";
 
+/** An observed turn must never inherit the local send's shortcut. */
 export function ownsComputerUse(session: SessionState | undefined, runId: string): boolean {
   return !!session?.activeComputerUse && session.streaming && session.observedTurn == null &&
     (!session.computerUseRunId || session.computerUseRunId === runId);

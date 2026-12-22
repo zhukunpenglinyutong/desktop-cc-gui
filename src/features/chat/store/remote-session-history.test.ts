@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ipc, type Message, type SessionMeta, type SessionPage } from "@/lib/ipc";
 import { sessionKey, useChatStore } from "../store";
+import { parseUsage } from "../usage";
 import {
   handleEngineEvents,
   settledRuns,
@@ -225,6 +226,26 @@ it.each([0, 2])("displays a completed native reply once when %i remote frames ar
   await opening;
   apply(...frames.slice(earlyFrames));
   expect(shown(t)).toEqual([...oldText, ["user", latest.text], ["assistant", "Live reply"]]);
+});
+
+it("attributes usage to a remote reply already present in history without duplicating it", async () => {
+  const t = thread("remote-snapshot-usage");
+  const { opening, page } = startLoading(t);
+  page.resolve(historyPage([
+    ...olderRows(),
+    nativeRow(3, "user", latest.text, hostTime + 25),
+    nativeRow(4, "assistant", "Complete reply", hostTime + 500),
+  ]));
+  await opening;
+  const event = remoteTurn(t, t.sessionId);
+  apply(
+    event(1, "session", t.sessionId, latest),
+    event(2, "message", { role: "assistant", text: "Complete reply" }),
+    event(3, "done", { usage: { last_token_usage: { input_tokens: 40, output_tokens: 8 } } }),
+  );
+  expect(shown(t)).toEqual([...oldText, ["user", latest.text], ["assistant", "Complete reply"]]);
+  expect(parseUsage(messages(t)[3].usage)).toMatchObject({ input: 40, output: 8 });
+  expect(messages(t)[1].usage).toBeUndefined();
 });
 
 it.each(["Live ", "Live re"])("continues the native assistant row ending in %j as the remaining deltas arrive", async (prefix) => {

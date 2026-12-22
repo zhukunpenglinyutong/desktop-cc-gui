@@ -25,9 +25,10 @@ use std::sync::Arc;
 use super::{parse_session_file, parse_ts_ms_str};
 
 /// v2 added Pi/OMP compaction rows. v3 also reclassifies Codex summaries
-/// and filters accepted internal frames from summaries. Old stamps stay
+/// and filters accepted internal frames from summaries. v4 corrects Codex
+/// summary/answer pairing across turn boundaries. Old stamps stay
 /// valid for unaffected sessions (see PENDING_FROM).
-const INDEX_VERSION: &str = "3";
+const INDEX_VERSION: &str = "4";
 
 /// Stamp written when a session's file cannot be parsed. Bound to
 /// INDEX_VERSION, so an index-format upgrade retries every failure once;
@@ -100,14 +101,15 @@ const PENDING_FROM: &str = "
     FROM sessions s
     LEFT JOIN fts_state f ON f.engine = s.engine AND f.session_id = s.session_id
     WHERE f.version IS NULL
-       OR (f.version NOT IN (?1, ?2) AND (
-              f.version NOT IN ('1', 'failed:1', '2', 'failed:2')
-              OR s.engine IN ('pi', 'omp', 'codex')
-              OR (s.engine='claude' AND EXISTS (
-                  SELECT 1 FROM accepted_internal_frames a
-                  WHERE a.engine=s.engine AND a.session_id=s.session_id
-              ))
-          ))
+       OR (f.version NOT IN (?1, ?2) AND CASE
+              WHEN f.version IN ('3', 'failed:3') THEN s.engine='codex'
+              WHEN f.version IN ('1', 'failed:1', '2', 'failed:2') THEN
+                  s.engine IN ('pi', 'omp', 'codex')
+                  OR (s.engine='claude' AND EXISTS (
+                      SELECT 1 FROM accepted_internal_frames a
+                      WHERE a.engine=s.engine AND a.session_id=s.session_id
+                  ))
+              ELSE 1 END)
        OR f.file_size != s.file_size
        OR f.file_mtime_ms != s.file_mtime_ms";
 
@@ -611,7 +613,7 @@ const VISIBLE_INDEXED_ROW: &str = "(
     OR EXISTS (
         SELECT 1 FROM fts_state f
         WHERE f.engine=m.engine AND f.session_id=m.session_id
-          AND (f.version=?1 OR (m.role='assistant' AND f.version IN ('1', '2')))
+          AND (f.version=?1 OR (f.version='3' AND m.engine!='codex') OR (m.role='assistant' AND f.version IN ('1', '2')))
     )
     OR instr(m.text, '<CCGUI_INTERNAL_')=0
 )";

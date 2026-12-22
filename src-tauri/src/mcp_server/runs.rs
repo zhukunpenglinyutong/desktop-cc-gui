@@ -44,8 +44,18 @@ struct Run {
     stopped: bool,
 }
 
+impl Run {
+    fn stop_if_active(&mut self, is_parked: impl FnOnce() -> bool) {
+        if self.outcome.is_none() || (matches!(self.outcome, Some(Outcome::Parked)) && is_parked())
+        {
+            self.stopped = true;
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Outcome {
+    Parked,
     Done,
     Error(String),
 }
@@ -181,26 +191,30 @@ impl Runs {
     }
 
     /// MCP asked to stop the run, so its `done` reads as stopped.
-    pub(super) fn request_stop(&self, run_id: &str) -> Result<(), String> {
+    pub(super) fn request_stop(
+        &self,
+        run_id: &str,
+        is_parked: impl FnOnce() -> bool,
+    ) -> Result<(), String> {
         let mut inner = self.inner.lock();
         match inner.runs.get_mut(run_id) {
             Some(run) if run.adopted => {
-                if run.outcome.is_none() {
-                    run.stopped = true;
-                }
+                run.stop_if_active(is_parked);
                 Ok(())
             }
             _ => Err(unknown_run(run_id)),
         }
     }
 
-    /// The user stopped a run in CC GUI; `key` is a run id or a session id.
-    pub(super) fn note_interrupted(&self, key: &str) {
+    /// A session can have several past provisional answers. Only the one
+    /// still registered for a follow-up belongs to this stop.
+    pub(super) fn note_interrupted(&self, key: &str, is_parked: impl Fn(&str) -> bool) {
         let mut inner = self.inner.lock();
         for (run_id, run) in inner.runs.iter_mut() {
-            if run.outcome.is_none() && (run_id == key || run.session_id.as_deref() == Some(key)) {
-                run.stopped = true;
+            if run_id != key && run.session_id.as_deref() != Some(key) {
+                continue;
             }
+            run.stop_if_active(|| is_parked(run_id));
         }
     }
 
@@ -221,12 +235,14 @@ impl Runs {
         let mut settled = self.settled.subscribe();
         loop {
             let parked = is_parked();
-            if let Some(report) = self.report(run_id, false).filter(|_| !parked) {
-                return Ok(report);
+            if !parked {
+                if let Some(report) = self.report(run_id, false) {
+                    return Ok(report);
+                }
             }
             if !parked && !is_live() {
                 tokio::time::sleep(FLUSH_GRACE).await;
-                if is_parked() {
+                if is_parked() || is_live() {
                     continue;
                 }
                 return Ok(self
@@ -245,8 +261,16 @@ impl Runs {
     /// The run's final report once it settled; `gone` also reports a run
     /// whose process vanished without a terminal event.
     fn report(&self, run_id: &str, gone: bool) -> Option<Value> {
-        let inner = self.inner.lock();
-        let run = inner.runs.get(run_id)?;
+        let mut inner = self.inner.lock();
+        let run = inner.runs.get_mut(run_id)?;
+        // A provisional answer can still be followed by turn_resumed. Only
+        // freeze it after the reader has left and its last batch has arrived.
+        if matches!(run.outcome, Some(Outcome::Parked)) {
+            if !gone {
+                return None;
+            }
+            run.outcome = Some(Outcome::Done);
+        }
         let status = match (&run.outcome, run.stopped) {
             (Some(Outcome::Error(error)), false) => {
                 return Some(json!({
@@ -257,7 +281,7 @@ impl Runs {
                 }));
             }
             (Some(_), true) => "stopped",
-            (Some(Outcome::Done), false) => "done",
+            (Some(Outcome::Done | Outcome::Parked), false) => "done",
             (None, _) if gone => "stopped",
             (None, _) => return None,
         };
@@ -321,11 +345,19 @@ fn apply(run: &mut Run, kind: &str, data: Option<&RawValue>) -> bool {
             run.outcome = None;
             run.segment.clear();
         }
-        "done" if run.outcome.is_none() => {
-            run.outcome = Some(Outcome::Done);
+        "done" if matches!(run.outcome, None | Some(Outcome::Parked)) => {
+            run.outcome = Some(
+                if serde_json::from_str::<Value>(data)
+                    .is_ok_and(|data| data["awaitingFollowup"] == true)
+                {
+                    Outcome::Parked
+                } else {
+                    Outcome::Done
+                },
+            );
             return true;
         }
-        "error" if run.outcome.is_none() => {
+        "error" if matches!(run.outcome, None | Some(Outcome::Parked)) => {
             let message = serde_json::from_str::<String>(data).unwrap_or_else(|_| data.to_string());
             run.outcome = Some(Outcome::Error(message));
             return true;
@@ -374,6 +406,42 @@ mod tests {
         runs.wait(run, Duration::from_secs(1), || true, || false)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn interjections_on_one_session_keep_answers_and_stop_ownership_separate() {
+        for (first, second) in [("mcp", "desktop"), ("desktop", "mcp")] {
+            let runs = Runs::new();
+            record(
+                &runs,
+                &[
+                    event(first, "delta", json!("first")),
+                    event(first, "done", json!({})),
+                ],
+            );
+            runs.adopt("mcp");
+            if second == "mcp" {
+                let status = runs
+                    .wait(second, Duration::ZERO, || true, || false)
+                    .await
+                    .unwrap();
+                assert_eq!(status["status"], "running");
+                assert!(status.get("answer").is_none());
+            }
+            assert!(runs.request_stop("desktop", || false).is_err());
+            record(
+                &runs,
+                &[
+                    event(second, "delta", json!("second")),
+                    event(second, "done", json!({})),
+                ],
+            );
+            let result = wait_settled(&runs, "mcp").await;
+            assert_eq!(
+                result["answer"],
+                if first == "mcp" { "first" } else { "second" }
+            );
+        }
     }
 
     #[tokio::test]
@@ -441,7 +509,7 @@ mod tests {
             .wait("theirs", Duration::from_secs(1), || true, || false)
             .await
             .is_err());
-        assert!(runs.request_stop("theirs").is_err());
+        assert!(runs.request_stop("theirs", || false).is_err());
     }
 
     #[tokio::test]
@@ -458,7 +526,7 @@ mod tests {
     async fn reports_a_run_stopped_over_mcp_as_stopped() {
         let runs = Runs::new();
         runs.adopt("r");
-        runs.request_stop("r").unwrap();
+        runs.request_stop("r", || false).unwrap();
         record(&runs, &[event("r", "done", json!({}))]);
         assert_eq!(wait_settled(&runs, "r").await["status"], "stopped");
     }
@@ -468,9 +536,42 @@ mod tests {
         let runs = Runs::new();
         runs.adopt("r");
         record(&runs, &[event("r", "delta", json!("half"))]);
-        runs.note_interrupted("s1");
+        runs.note_interrupted("s1", |_| false);
         record(&runs, &[event("r", "done", json!({}))]);
         assert_eq!(wait_settled(&runs, "r").await["status"], "stopped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_a_later_turn_cannot_rewrite_a_completed_handoff() {
+        let runs = Runs::new();
+        runs.adopt("old");
+        runs.adopt("unread");
+        runs.adopt("new");
+        record(
+            &runs,
+            &[
+                event("unread", "done", json!({"awaitingFollowup": true})),
+                event("old", "delta", json!("prior answer")),
+                event("old", "done", json!({"awaitingFollowup": true})),
+                event("new", "launch", json!({})),
+            ],
+        );
+        let before = runs
+            .wait("old", Duration::ZERO, || false, || false)
+            .await
+            .unwrap();
+        assert_eq!(before["status"], "done");
+        runs.note_interrupted("s1", |_| false);
+        runs.request_stop("old", || true).unwrap();
+        runs.request_stop("unread", || false).unwrap();
+        record(&runs, &[event("new", "done", json!({}))]);
+        assert_eq!(wait_settled(&runs, "old").await, before);
+        let unread = runs
+            .wait("unread", Duration::ZERO, || false, || false)
+            .await
+            .unwrap();
+        assert_eq!(unread["status"], "done");
+        assert_eq!(wait_settled(&runs, "new").await["status"], "stopped");
     }
 
     #[tokio::test]
@@ -478,7 +579,7 @@ mod tests {
         let runs = Runs::new();
         runs.adopt("r");
         record(&runs, &[event("r", "done", json!({}))]);
-        runs.request_stop("r").unwrap();
+        runs.request_stop("r", || false).unwrap();
         assert_eq!(wait_settled(&runs, "r").await["status"], "done");
     }
 
@@ -514,6 +615,29 @@ mod tests {
             .unwrap();
         assert_eq!(report["status"], "done");
         assert_eq!(report["answer"], "All green.");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn followup_timeout_supersedes_only_provisional_done() {
+        for (parked, expected) in [(true, "error"), (false, "done")] {
+            let runs = Runs::new();
+            runs.adopt("r");
+            record(
+                &runs,
+                &[
+                    event("r", "done", json!({"awaitingFollowup": parked})),
+                    event("r", "error", json!("CCGUI_FOLLOWUP_TIMEOUT")),
+                ],
+            );
+            let report = runs
+                .wait("r", Duration::from_secs(1), || false, || false)
+                .await
+                .unwrap();
+            assert_eq!(report["status"], expected);
+            if parked {
+                assert_eq!(report["error"], "CCGUI_FOLLOWUP_TIMEOUT");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -581,5 +705,30 @@ mod tests {
         append_capped(&mut text, &"字".repeat(MAX_ANSWER_BYTES));
         assert!(text.len() <= MAX_ANSWER_BYTES);
         assert!(text.ends_with('字'));
+    }
+
+    #[tokio::test]
+    async fn reports_parked_run_stopped_by_mcp_or_ui_as_stopped() {
+        for via_mcp in [true, false] {
+            let runs = Runs::new();
+            runs.adopt("r");
+            record(
+                &runs,
+                &[
+                    event("r", "delta", json!("first")),
+                    event("r", "done", json!({ "awaitingFollowup": true })),
+                ],
+            );
+            if via_mcp {
+                runs.request_stop("r", || true).unwrap();
+            } else {
+                runs.note_interrupted("r", |id| id == "r");
+            }
+            let report = runs
+                .wait("r", Duration::from_secs(1), || false, || false)
+                .await
+                .unwrap();
+            assert_eq!(report["status"], "stopped");
+        }
     }
 }

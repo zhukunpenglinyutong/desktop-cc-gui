@@ -26,6 +26,7 @@ pub fn parse_session_file(
     if engine == "opencode" {
         return Ok(parse_opencode_session(path, accepted_internal_frames));
     }
+    let _guard = (engine == "codex").then(|| super::codex_image_budget::read_guard(path)).transpose()?;
     let reader = open_line_reader(engine, path)?;
     Ok(collect_session(
         reader,
@@ -61,6 +62,7 @@ pub fn scan_summary_file(
     if engine == "opencode" {
         return Ok(scan_opencode_summary(path, accepted_internal_frames));
     }
+    let _guard = (engine == "codex").then(|| super::codex_image_budget::read_guard(path)).transpose()?;
     let reader = open_line_reader(engine, path)?;
     let mut acc = ScanAcc::default();
     let native_title = std::cell::RefCell::new(None);
