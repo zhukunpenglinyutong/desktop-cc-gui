@@ -23,6 +23,7 @@ vi.mock("@/lib/ipc", () => ({
     updateAppSettings: vi.fn(async () => {}),
     answerQuestion: vi.fn(async () => {}),
     interruptSession: vi.fn(async () => true),
+    rescanSessions: vi.fn(async () => {}),
   },
 }));
 vi.mock("@/lib/events", () => ({
@@ -416,6 +417,87 @@ describe("QuestionCard free-form Other", () => {
     expect(cardRows().at(-1)?.question?.status).toBe("cancelled");
     expect(cardRows().at(-1)?.question?.permission).toEqual({ toolName: "Bash" });
     expect(container.textContent).not.toContain("pwd");
+  });
+
+  it.each([
+    ["commandExecution", { command: "gh api user", cwd: "/ws", reason: "Check login" }, "仅允许本次", "allow"],
+    ["fileChange", { changes: [{ path: "/ws/a", kind: { type: "add" }, diff: "+a" }] }, "拒绝", "deny"],
+    ["permissions", { permissions: { network: { enabled: true } } }, "仅允许本轮", "allow"],
+  ] as const)("routes a Codex %s approval by request, even after history renumbers the row", async (toolName, input, label, decision) => {
+    const sessionId = "codex-session";
+    const active = { engine: "codex", sessionId: toolName === "commandExecution" ? null : sessionId, workspacePath: "/ws" };
+    const initialKey = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    const key = sessionKey(active.engine, sessionId, active.workspacePath);
+    const runId = "codex-run-" + toolName;
+    const requestId = "codex-approval-" + toolName;
+    const event = {
+      ...questionEvent(), engine: active.engine, sessionId, runId,
+      data: { requestId, permission: { toolName, input } },
+    };
+    const rows = () => useChatStore.getState().bySession[key].messages;
+    useChatStore.setState({ active, openTabs: [active], bySession: { [initialKey]: { ...EMPTY_SESSION } } });
+    runRouting.set(runId, initialKey);
+    try {
+      handleEngineEvents([
+        { ...event, sessionId: active.sessionId, kind: "session", data: sessionId },
+        event, event,
+      ], deps());
+      expect(rows()).toHaveLength(1);
+      const approval = rows()[0];
+      act(() => root.render(<QuestionDock />));
+      expect(container.textContent).toContain(toolName);
+      expect(JSON.parse(container.querySelector("pre")!.textContent!)).toEqual(input);
+      // A stale ordinary question must never submit a matching answer map to an approval.
+      await useChatStore.getState().respondToQuestion(key, approval.seq, { decision: "allow" });
+      expect(ipc.answerQuestion).not.toHaveBeenCalled();
+      act(() => useChatStore.setState({ bySession: {
+        [key]: { ...EMPTY_SESSION, messages: [
+          { ...cardMessage(), seq: approval.seq },
+          { ...approval, seq: 42, actionSeq: approval.seq },
+        ] },
+      } }));
+      await act(async () => buttonByText(label)!.click());
+      expect(ipc.answerQuestion).toHaveBeenCalledExactlyOnceWith(
+        runId, requestId, decision === "allow" ? { decision } : null,
+      );
+      expect(rows()[1].question?.status).toBe("pending");
+      act(() => handleEngineEvents([{
+        ...settledEvent(), engine: active.engine, sessionId, runId, data: { requestId, decision },
+      }, event], deps()));
+      expect(rows()).toHaveLength(2);
+      expect(rows()[0].question?.status).toBe("pending");
+      expect(rows()[1].question?.status).toBe(decision === "allow" ? "answered" : "dismissed");
+      expect(rows()[1].question?.permission?.input).toBeUndefined();
+      expect(container.querySelector("pre")).toBeNull();
+      if (toolName === "permissions") {
+        act(() => root.render(<QuestionRecord message={rows()[1]} />));
+        expect(container.textContent).toContain("本轮");
+      }
+    } finally {
+      runRouting.delete(runId);
+    }
+  });
+
+  it("ignores unknown Codex approval types and clears an interrupted request before late replies", () => {
+    const active = { engine: "codex", sessionId: "interrupted", workspacePath: "/ws" };
+    const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    const runId = "codex-interrupted";
+    const requestId = "codex-approval-stopped";
+    const event = { ...questionEvent(), ...active, runId };
+    const input = { command: "git ls-remote origin" };
+    useChatStore.setState({ active, bySession: { [key]: { ...EMPTY_SESSION } } });
+    handleEngineEvents([
+      { ...event, data: { requestId: "unknown", permission: { toolName: "Bash", input } } },
+      { ...event, data: { requestId, permission: { toolName: "commandExecution", input } } },
+      { ...event, seq: 3, kind: "question_settled", data: { requestId } },
+      { ...event, seq: 4, kind: "done", data: {} },
+      { ...event, seq: 5, kind: "question_settled", data: { requestId, decision: "allow" } },
+    ], deps());
+    const rows = useChatStore.getState().bySession[key].messages;
+    expect(rows).toHaveLength(1);
+    expect(rows[0].question?.status).toBe("cancelled");
+    expect(rows[0].question?.permission).toEqual({ toolName: "commandExecution" });
+    expect(ipc.answerQuestion).not.toHaveBeenCalled();
   });
 
   it("renders directional controls literally in approval parameters", () => {

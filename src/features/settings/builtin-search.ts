@@ -142,6 +142,28 @@ const generalEntries: SettingsSearchEntry[] = [
   },
   {
     page: "general",
+    anchor: "alwaysShowReplyDetails",
+    labelKey: "settings.alwaysShowReplyDetails",
+    sectionKey: "settings.behavior",
+    keywords: [
+      "reply details",
+      "meta",
+      "metadata",
+      "token",
+      "usage",
+      "duration",
+      "model",
+      "effort",
+      "回复明细",
+      "元信息",
+      "耗时",
+      "用量",
+      "模型",
+      "推理档位",
+    ],
+  },
+  {
+    page: "general",
     anchor: "promptHistory",
     labelKey: "settings.promptHistory",
     sectionKey: "settings.behavior",
@@ -318,6 +340,9 @@ function cliPageEntries(engine: EngineId): SettingsSearchEntry[] {
     rows.push({ anchor: "cliBinPath", labelKey: "settings.cliCustomPath" });
   }
   rows.push({ anchor: "cliCustomModels", labelKey: "settings.cliCustomModels" });
+  if (engine === "omp" && !isWeb) {
+    rows.push({ anchor: "cliWorkspaceExtensions", labelKey: "settings.cliWorkspaceExtensions" });
+  }
   if (engine === "dsh") {
     rows.push({ anchor: "dshHost", labelKey: "settings.dshLocalHost" });
     rows.push({

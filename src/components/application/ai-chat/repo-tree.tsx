@@ -503,7 +503,7 @@ function WorktreeChildRow({
     <div
       onContextMenu={onContextMenu}
       className={cx(
-        "group flex w-full cursor-pointer items-center gap-1 rounded-2lg py-[5px] pr-2 pl-4 transition-colors duration-150 ease",
+        "group flex w-full cursor-pointer items-center gap-1 rounded-2lg pr-2 pl-4 transition-colors duration-150 ease",
         active ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
       )}
     >
@@ -513,12 +513,12 @@ function WorktreeChildRow({
         aria-label={repo.worktree?.branch}
         title={repo.originalLabel}
         onClick={onToggleOpen}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-lg py-[5px] text-left outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
       >
         <ChevronRight
           aria-hidden
           className={cx(
-            "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-150",
+            "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
             expanded && "rotate-90",
           )}
         />
@@ -637,17 +637,17 @@ function WorktreeGroup({
   if (children.length === 0 && pending.length === 0) return null;
   return (
     <div className="flex w-full flex-col gap-0.5 pt-0.5">
-      <div className="group flex w-full items-center gap-1 rounded-2lg py-[5px] pr-2 pl-2">
+      <div className="group flex w-full items-center gap-1 rounded-2lg px-2">
         <button
           type="button"
           aria-expanded={!collapsed}
           onClick={() => parentId && toggleGroupCollapsed(parentId)}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 self-stretch rounded-lg py-[5px] text-left outline-none transition-colors hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
         >
           <ChevronRight
             aria-hidden
             className={cx(
-              "size-3 shrink-0 text-foreground-icon-secondary transition-transform duration-150",
+              "size-3 shrink-0 text-foreground-icon-secondary transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
               !collapsed && "rotate-90",
             )}
           />
@@ -661,7 +661,7 @@ function WorktreeGroup({
             aria-label={t("worktree.newWorktree")}
             title={t("worktree.newWorktree")}
             onClick={() => onNewWorktree(parentId)}
-            className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
+            className="my-[5px] flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
           >
             <Plus aria-hidden className="size-3.5" />
           </button>
@@ -719,8 +719,8 @@ function prefersReducedMotion(): boolean {
 }
 
 /** Height disclosure shared by the sidebar's expandable regions (repo thread
- *  lists, the WORKTREES group, workspace groups): the grid track goes
- *  1fr ⇄ 0fr so the region's real box grows and shrinks and the rows below
+ *  lists, the WORKTREES group, workspace groups): measured height transitions
+ *  grow and shrink the region's real box so the rows below
  *  are pushed smoothly. Content stays mounted until the close animation ends
  *  (instant unmount pops; unmount + opacity fade leaves a compositor ghost),
  *  then drops out of the DOM and the a11y tree. Reduced motion cuts straight
@@ -742,34 +742,82 @@ export function SidebarDisclosure({
   children: ReactNode;
 }) {
   const [mounted, setMounted] = useState(expanded);
+  const regionRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const previousExpanded = useRef(expanded);
+  const transition = useRef<{ start: number; duration: number } | null>(null);
+  const reducedMotion = prefersReducedMotion();
+
   useLayoutEffect(() => {
-    if (expanded) {
-      setMounted(true);
+    const region = regionRef.current!;
+    const changed = previousExpanded.current !== expanded;
+    previousExpanded.current = expanded;
+
+    // Fully open lists must resize in the same layout as pagination, including
+    // nested engine groups. Only pin a pixel height while toggling.
+    const settle = () => {
+      transition.current = null;
+      region.style.transitionDuration = "0ms";
+      region.style.height = expanded ? "auto" : "0px";
+    };
+    if (expanded) setMounted(true);
+    if (!changed || reducedMotion) {
+      settle();
+      if (!expanded && !keepMounted) setMounted(false);
       return;
     }
-    // keepMounted only protects rows that have already been shown; it never
-    // force-mounts a group the user has not expanded yet.
-    if (keepMounted) return;
-    if (prefersReducedMotion()) {
-      setMounted(false);
-      return;
-    }
-    const timeout = window.setTimeout(() => setMounted(false), SIDEBAR_COLLAPSE_MS);
-    return () => window.clearTimeout(timeout);
-  }, [expanded, keepMounted]);
+
+    const from = region.getBoundingClientRect().height;
+    const to = expanded ? contentRef.current!.scrollHeight : 0;
+    const previous = transition.current;
+    const now = performance.now();
+    const remaining = previous
+      ? Math.max(0, 1 - (now - previous.start) / previous.duration)
+      : 0;
+    const distance = Math.abs(to - from) / Math.max(from, to, 1);
+    const duration = previous
+      ? Math.round(160 + 120 * distance * remaining)
+      : expanded ? 240 : 160;
+    transition.current = { start: now, duration };
+
+    // Freeze the live height before starting or reversing a CSS transition.
+    // Flushing once also establishes the 0px start for lazily mounted rows.
+    region.style.transitionDuration = "0ms";
+    region.style.height = from + "px";
+    void region.offsetHeight;
+    region.style.transitionDuration = duration + "ms";
+    region.style.height = to + "px";
+
+    const onEnd = (event: TransitionEvent) => {
+      if (event.target === region && event.propertyName === "height") settle();
+    };
+    region.addEventListener("transitionend", onEnd);
+    // A zero-distance or interrupted transition may never emit transitionend.
+    // Retain closing rows for the full reversal window before recycling them.
+    const timer = window.setTimeout(() => {
+      settle();
+      if (!expanded && !keepMounted) setMounted(false);
+    }, SIDEBAR_COLLAPSE_MS);
+    return () => {
+      region.removeEventListener("transitionend", onEnd);
+      window.clearTimeout(timer);
+    };
+  }, [expanded, keepMounted, reducedMotion]);
 
   return (
     <div
+      ref={regionRef}
       aria-hidden={!expanded}
       {...(!expanded ? { inert: "" } : {})}
       className={cx(
-        "grid transition-[grid-template-rows] duration-300 ease-in-out motion-reduce:transition-none",
-        expanded ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
+        "min-h-0 w-full overflow-clip motion-reduce:transition-none",
+        "transition-[height]",
+        "ease-[cubic-bezier(0.22,1,0.36,1)]",
       )}
     >
-      {/* Keep the sticky arrow tied to the sidebar scroller. With overflow-clip,
-          the grid item also needs min-w-0 so long titles can't widen the group. */}
-      <div className="min-h-0 min-w-0 overflow-clip">{mounted ? children : null}</div>
+      <div ref={contentRef} className="min-h-0 min-w-0">
+        {expanded || mounted ? children : null}
+      </div>
     </div>
   );
 }
@@ -972,7 +1020,7 @@ function PagedThreadList({
   // The full-height collapse rail owns the left 28px. Pagination and engine
   // headers start after it, so their padded edges remain independently clickable.
   const pageButtonClasses =
-    "ml-7 flex w-[calc(100%-1.75rem)] cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
+    "ml-8 flex w-[calc(100%-2rem)] cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
   const renderThread = (thread: AiChatThread, inGroup = false) => (
     <ThreadItem
       key={thread.id ?? thread.label}
