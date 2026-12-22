@@ -1794,6 +1794,9 @@ struct SpawnedCodex {
     child: Child,
     server: AppServer,
     stderr_buf: Arc<Mutex<String>>,
+    /// Startup-only files (read-only home, staged protocol catalog) must stay
+    /// alive until the app-server process has exited and been reaped.
+    _staging_guard: Option<codex_read_only::StagedHomeGuard>,
     /// Kill-on-close job guard (Windows): drops after teardown, sweeping any
     /// grandchild the CLI orphaned before `taskkill /T` could see a tree.
     #[cfg(windows)]
@@ -1833,6 +1836,7 @@ fn spawn_app_server(command: &mut Command, workspace: &Path) -> Result<SpawnedCo
         child,
         server: AppServer::new(Arc::new(TokioMutex::new(Some(stdin))), stdout),
         stderr_buf: spawn_stderr_capture(stderr),
+        _staging_guard: None,
         #[cfg(windows)]
         _tree_guard: tree_guard,
     })
@@ -2511,14 +2515,9 @@ pub(crate) async fn run_plan_decision(
         no_tools: false,
         workspace_extensions: false,
     };
-    let mut built = super::codex::CodexEngine.host_command(&req, &bin)?;
-    built.command.current_dir(&req.workspace);
-    for (key, value) in &channel_env {
-        built.command.env(key, value);
-    }
-    if let Some(provider) = provider.as_ref() {
-        super::codex::apply_channel(&mut built.command, provider, &channel_env, &req)?;
-    }
+    let mut built = plan_decision_host_command(&req, &bin, provider.as_ref(), &channel_env)?;
+    let staging_guard =
+        codex_read_only::StagedHomeGuard(std::mem::take(&mut built.cleanup_files));
     super::codex_provider_env::apply(&mut built.command).await;
 
     // Register like send_host_stream does: the entry routes interrupts and
@@ -2567,6 +2566,7 @@ pub(crate) async fn run_plan_decision(
         &mut view,
         &req,
         built,
+        staging_guard,
         &killed,
         pid,
         &check,
@@ -2641,6 +2641,65 @@ async fn reserve_plan_decision(
     .inspect_err(|_| processes.remove_run_if_pid(&entry.run_id, entry.pid))
 }
 
+fn plan_decision_host_command(
+    req: &SendRequest,
+    bin: &str,
+    provider: Option<&serde_json::Value>,
+    channel_env: &HashMap<String, String>,
+) -> Result<BuiltCommand, String> {
+    let mut built = plan_decision_host_command_base(req, bin, provider, channel_env)?;
+    if let Some(provider) = provider {
+        let native_home = super::codex_home_for_command(&built.command);
+        super::codex::apply_custom_provider_collaboration_compat_with_home(
+            &mut built,
+            bin,
+            provider,
+            channel_env,
+            req,
+            &native_home,
+        )?;
+    }
+    Ok(built)
+}
+
+fn plan_decision_host_command_with_home(
+    req: &SendRequest,
+    bin: &str,
+    provider: Option<&serde_json::Value>,
+    channel_env: &HashMap<String, String>,
+    native_home: &Path,
+) -> Result<BuiltCommand, String> {
+    let mut built = plan_decision_host_command_base(req, bin, provider, channel_env)?;
+    if let Some(provider) = provider {
+        super::codex::apply_custom_provider_collaboration_compat_with_home(
+            &mut built,
+            bin,
+            provider,
+            channel_env,
+            req,
+            native_home,
+        )?;
+    }
+    Ok(built)
+}
+
+fn plan_decision_host_command_base(
+    req: &SendRequest,
+    bin: &str,
+    provider: Option<&serde_json::Value>,
+    channel_env: &HashMap<String, String>,
+) -> Result<BuiltCommand, String> {
+    let mut built = super::codex::CodexEngine.host_command(req, bin)?;
+    built.command.current_dir(&req.workspace);
+    for (key, value) in channel_env {
+        built.command.env(key, value);
+    }
+    if let Some(provider) = provider {
+        super::codex::apply_channel(&mut built.command, provider, channel_env, req)?;
+    }
+    Ok(built)
+}
+
 /// Decision turn, phase A: everything up to and including the `turn/start`
 /// acknowledgement. On error the process tree is torn down, the run is
 /// settled (so its events end honestly) and the registry keys are gone.
@@ -2651,16 +2710,12 @@ async fn start_decision_turn(
     view: &mut TurnView,
     req: &SendRequest,
     built: BuiltCommand,
+    staging_guard: codex_read_only::StagedHomeGuard,
     killed: &Arc<AtomicBool>,
     virtual_pid: u32,
     check: &DecisionCheck,
 ) -> Result<(SpawnedCodex, Option<TurnStarted>), String> {
-    let BuiltCommand {
-        mut command,
-        cleanup_files,
-        ..
-    } = built;
-    let _staging_guard = codex_read_only::StagedHomeGuard(cleanup_files);
+    let BuiltCommand { mut command, .. } = built;
     let mut spawned = match spawn_app_server(&mut command, &req.workspace) {
         Ok(spawned) => spawned,
         Err(error) => {
@@ -2673,6 +2728,7 @@ async fn start_decision_turn(
             return Err(error);
         }
     };
+    spawned._staging_guard = Some(staging_guard);
     view.exit_unconfirmed = true;
     core.registry
         .set_stdin(&core.run_id, Arc::clone(&spawned.server.stdin));
@@ -2821,6 +2877,37 @@ mod tests {
             followup: None,
         };
         (core, registry, emitter)
+    }
+
+    fn merge_overrides(base: &mut toml::Table, overlay: toml::Table) {
+        for (key, value) in overlay {
+            match (base.get_mut(&key), value) {
+                (Some(toml::Value::Table(base)), toml::Value::Table(overlay)) => {
+                    merge_overrides(base, overlay);
+                }
+                (_, value) => {
+                    base.insert(key, value);
+                }
+            }
+        }
+    }
+
+    fn command_overrides(command: &tokio::process::Command) -> toml::Table {
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        let mut result = toml::Table::new();
+        for pair in args.windows(2) {
+            if pair[0] == "-c" {
+                merge_overrides(
+                    &mut result,
+                    toml::from_str::<toml::Table>(&pair[1]).unwrap(),
+                );
+            }
+        }
+        result
     }
 
     /// Flush the sink and return `(kind, data)` for every event emitted.
@@ -4614,6 +4701,155 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         assert_eq!(spec.mode, "plan");
         assert_eq!(spec.prompt, "收紧范围");
         assert_eq!(spec.permission, "plan");
+    }
+
+    #[test]
+    fn plan_approval_and_revision_keep_custom_channels_on_plaintext_collaboration() {
+        let fixture = std::env::temp_dir().join(format!(
+            "ccgui-codex-plan-decision-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&fixture).unwrap();
+        let catalog = fixture.join("models.json");
+        std::fs::write(
+            &catalog,
+            r#"{"models":[{"slug":"gpt-6-astra","multi_agent_version":"v2"}]}"#,
+        )
+        .unwrap();
+        let catalog_path = catalog.to_string_lossy().replace('\\', "/");
+        let provider = json!({"settingsConfig": {"config": format!(
+            "model_provider = \"relay\"\nmodel_catalog_json = \"{catalog_path}\"\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n"
+        )}});
+        let review = next_turn_review();
+
+        for (decision, feedback) in [
+            (PlanDecision::Approve, None),
+            (PlanDecision::RequestChanges, Some("收紧范围")),
+        ] {
+            let spec = decision_spec(&review, decision, feedback).unwrap();
+            let req = SendRequest {
+                session_id: Some(review.session_id.clone()),
+                workspace: PathBuf::from(&review.workspace_path),
+                prompt: spec.prompt,
+                prompt_contributions: Vec::new(),
+                native_compact: false,
+                images: Vec::new(),
+                model: None,
+                effort: None,
+                service_tier: None,
+                permission: Some(spec.permission),
+                additional_dirs: Vec::new(),
+                provider_id: Some("custom".into()),
+                computer_use: None,
+                memory_bot: None,
+                allowed_tools: None,
+                no_tools: false,
+            };
+            let built = plan_decision_host_command_with_home(
+                &req,
+                "fake-bin",
+                Some(&provider),
+                &HashMap::new(),
+                &fixture,
+            )
+            .unwrap();
+
+            let config = command_overrides(&built.command);
+            assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(false));
+            assert_eq!(config["features"]["multi_agent"].as_bool(), Some(true));
+            super::super::cleanup_staged_files(&built.cleanup_files);
+        }
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn plan_decisions_use_command_codex_home_and_respect_disabled_multi_agent() {
+        let fixture = std::env::temp_dir().join(format!(
+            "ccgui-codex-plan-disabled-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&fixture).unwrap();
+        std::fs::write(
+            fixture.join("config.toml"),
+            "[features]\nmulti_agent = false\nmulti_agent_v2 = false\n",
+        )
+        .unwrap();
+        let source = fixture.join("models.json");
+        let source_text = r#"{"models":[{"slug":"gpt-6-astra","multi_agent_version":"v2"}]}"#;
+        std::fs::write(&source, source_text).unwrap();
+        let provider = json!({"settingsConfig": {"config":
+            "model_provider = \"relay\"\nmodel_catalog_json = \"models.json\"\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n"
+        }});
+        let review = next_turn_review();
+        let mut channel_env = HashMap::new();
+        channel_env.insert("CODEX_HOME".into(), fixture.to_string_lossy().into_owned());
+
+        for (decision, feedback) in [
+            (PlanDecision::Approve, None),
+            (PlanDecision::RequestChanges, Some("收紧范围")),
+        ] {
+            let spec = decision_spec(&review, decision, feedback).unwrap();
+            let req = SendRequest {
+                session_id: Some(review.session_id.clone()),
+                workspace: PathBuf::from(&review.workspace_path),
+                prompt: spec.prompt,
+                prompt_contributions: Vec::new(),
+                native_compact: false,
+                images: Vec::new(),
+                model: None,
+                effort: None,
+                service_tier: None,
+                permission: Some(spec.permission),
+                additional_dirs: Vec::new(),
+                provider_id: Some("custom".into()),
+                computer_use: None,
+                memory_bot: None,
+                allowed_tools: None,
+                no_tools: false,
+            };
+            let built = plan_decision_host_command(&req, "fake-bin", Some(&provider), &channel_env)
+                .unwrap();
+
+            let config = command_overrides(&built.command);
+            assert_eq!(config["features"]["multi_agent"].as_bool(), Some(false));
+            assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(false));
+            let staged = std::path::PathBuf::from(
+                config["model_catalog_json"]
+                    .as_str()
+                    .expect("disabled catalog must be staged"),
+            );
+            let catalog: Value = serde_json::from_slice(&std::fs::read(&staged).unwrap()).unwrap();
+            assert_eq!(catalog["models"][0]["multi_agent_version"], "disabled");
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), source_text);
+            super::super::cleanup_staged_files(&built.cleanup_files);
+        }
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawned_codex_holds_staging_guard_until_it_is_dropped() {
+        let fixture =
+            std::env::temp_dir().join(format!("ccgui-codex-staging-{}", uuid::Uuid::new_v4()));
+        let staged = fixture.join("staged");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("models.json"), "{}").unwrap();
+        #[cfg(windows)]
+        let mut command = Command::new("cmd");
+        #[cfg(windows)]
+        command.args(["/C", "pause"]);
+        #[cfg(unix)]
+        let mut command = Command::new("sleep");
+        #[cfg(unix)]
+        command.arg("10");
+
+        let mut spawned = spawn_app_server(&mut command, &fixture).unwrap();
+        spawned._staging_guard = Some(codex_read_only::StagedHomeGuard(vec![staged.clone()]));
+        assert!(staged.exists());
+
+        drop(spawned);
+
+        assert!(!staged.exists(), "staged catalog outlived the app-server");
+        std::fs::remove_dir_all(fixture).ok();
     }
 
     #[test]
