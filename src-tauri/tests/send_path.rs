@@ -24,7 +24,7 @@ fn temp_home(tag: &str) -> std::path::PathBuf {
 fn write_fake_claude(dir: &std::path::Path) {
     let script = r#"#!/bin/sh
 read -r line
-echo '{"type":"system","subtype":"init","session_id":"fake-session-123"}'
+echo '{"type":"system","subtype":"init","session_id":"fake-session-123","slash_commands":["test-plugin:loop"]}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"from fake"}}}'
 echo '{"type":"result","subtype":"success","session_id":"fake-session-123","usage":{"input_tokens":10,"output_tokens":5}}'
@@ -104,6 +104,12 @@ async fn send_message_streams_events_end_to_end() {
     let (app, events) = build_app(&home);
     let state = app.state::<AppState>();
 
+    app.manage(Arc::clone(&state.db));
+    state.db.0.lock().execute(
+        "INSERT INTO workspaces(id,path,name) VALUES('send-test',?1,'test')",
+        [workspace.to_str().unwrap()],
+    ).unwrap();
+
     let result = engine::send_message(
         state,
         "claude".to_string(),
@@ -143,6 +149,17 @@ async fn send_message_streams_events_end_to_end() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+
+    let commands = ccgui_next_lib::slash_commands::list_slash_commands(
+        app.state::<Arc<Db>>(),
+        workspace.to_string_lossy().into_owned(),
+    )
+    .await
+    .unwrap();
+    assert!(commands.iter().any(|entry| {
+        entry.kind == ccgui_next_lib::slash_commands::SlashEntryKind::Cli
+            && entry.name == "test-plugin:loop"
+    }));
 
     let collected = events.lock().unwrap();
     let kinds: Vec<&str> = collected
@@ -1034,16 +1051,13 @@ const APPROVAL_PLAN_EXIT: &str = r#"echo '{"type":"control_request","request_id"
 const APPROVAL_RECORD_REPLY: &str =
     "read -r reply\nprintf '%s\\n' \"$reply\" > reply.json\nsleep 30\n";
 
-/// Fake `claude` that runs `body` after reading the prompt line.
 #[cfg(unix)]
-async fn start_approval_run(
+fn fake_claude_app(
     tag: &str,
     body: &str,
-    permission: &str,
 ) -> (
     tauri::App<tauri::test::MockRuntime>,
     Arc<Mutex<Vec<Value>>>,
-    String,
     std::path::PathBuf,
 ) {
     use std::os::unix::fs::PermissionsExt;
@@ -1058,6 +1072,22 @@ async fn start_approval_run(
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
     let (app, events) = build_app(&home);
+    (app, events, workspace)
+}
+
+/// Fake `claude` that runs `body` after reading the prompt line.
+#[cfg(unix)]
+async fn start_approval_run(
+    tag: &str,
+    body: &str,
+    permission: &str,
+) -> (
+    tauri::App<tauri::test::MockRuntime>,
+    Arc<Mutex<Vec<Value>>>,
+    String,
+    std::path::PathBuf,
+) {
+    let (app, events, workspace) = fake_claude_app(tag, body);
     let run = engine::send_message(
         app.state(),
         "claude".into(),
@@ -1120,6 +1150,413 @@ fn assert_unshown_deny(reply: &Value) {
             .is_some_and(|m| m.contains("could not be shown to the user")),
         "{response}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_rechecks_engine_and_directory_grants() {
+    use ccgui_next_lib::config::{set_engine_enabled, LOCAL_PROVIDER_ID};
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        "printf '%s\\n' \"$@\" > launch-args\n",
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        "read -r next\n",
+    ]
+    .concat();
+    let (app, events, workspace) = fake_claude_app("parked-grants", &body);
+    let home = workspace.parent().unwrap();
+    assert_eq!(ccgui_next_lib::paths::app_home(), home.join(".ccgui-next"));
+    std::fs::create_dir_all(home.join(".ccgui-next")).unwrap();
+    let state = app.state::<AppState>();
+    let send = |session| {
+        engine::send_message(
+            app.state(),
+            "claude".into(),
+            workspace.to_string_lossy().into(),
+            session,
+            "go".into(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            Some("auto".into()),
+            Some(LOCAL_PROVIDER_ID.into()),
+            None,
+            None,
+            None,
+        )
+    };
+    let mut run = send(None).await.unwrap().run_id;
+    eventually(|| position(&events, "done"))
+        .await
+        .expect("done");
+    set_engine_enabled(app.state(), "claude".into(), false).unwrap();
+    let disabled = send(Some("bg-1".into())).await;
+    set_engine_enabled(app.state(), "claude".into(), true).unwrap();
+    assert!(matches!(disabled, Err(e) if e.contains("disabled")));
+    assert!(state.processes.is_awaiting_followup(&run));
+
+    let extra = home.join("extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    let path = extra.to_str().unwrap();
+    for granted in [true, false] {
+        if granted {
+            state.db.add_granted_root(path).unwrap();
+        } else {
+            state.db.remove_granted_root(path).unwrap();
+        }
+        let next = send(Some("bg-1".into())).await.unwrap().run_id;
+        assert_ne!(next, run);
+        eventually(|| state.processes.is_awaiting_followup(&next).then_some(()))
+            .await
+            .expect("replacement parked");
+        let args = std::fs::read_to_string(workspace.join("launch-args")).unwrap();
+        assert_eq!(args.lines().any(|arg| arg == path), granted);
+        run = next;
+    }
+    let _ = engine::interrupt_run(app.state(), run).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn default_settings_reuse_parked_claude_process() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        "read -r next\nprintf '%s\\n' \"$next\" > reply.json\n",
+        "echo '{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[]}'\n",
+        APPROVAL_RESULT,
+    ]
+    .concat();
+    let (app, events, run, workspace) = start_approval_run("default-followup", &body, "auto").await;
+    eventually(|| position(&events, "done"))
+        .await
+        .expect("done");
+    let next = engine::send_message(
+        app.state(),
+        "claude".into(),
+        workspace.to_string_lossy().into(),
+        Some("bg-1".into()),
+        "continue".into(),
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+        Some("auto".into()),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ne!(next.run_id, run);
+    assert!(!engine::interrupt_run(app.state(), run).await.unwrap());
+    let line = eventually(|| recorded_reply(&workspace)).await.unwrap();
+    assert!(line["message"]["content"].to_string().contains("continue"));
+    eventually(|| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["runId"] == next.run_id && e["kind"] == "done")
+            .then_some(())
+    })
+    .await
+    .expect("empty reply must settle the new turn");
+}
+
+#[cfg(unix)]
+async fn interject(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    ws: &std::path::Path,
+    id: &str,
+    text: &str,
+    effort: Option<&str>,
+    images: Option<Vec<String>>,
+) -> Result<String, String> {
+    engine::send_message(
+        app.state(),
+        "claude".into(),
+        ws.to_string_lossy().into(),
+        Some("bg-1".into()),
+        text.into(),
+        vec![],
+        None,
+        images,
+        None,
+        effort.map(str::to_owned),
+        Some("auto".into()),
+        None,
+        Some(id.into()),
+        None,
+        None,
+    )
+    .await
+    .map(|result| result.run_id)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_routes_to_current_channel_and_workspace() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        "printf '%s %s %s\\n' \"$$\" \"$ANTHROPIC_BASE_URL\" \"$prompt\" >> received\n",
+        APPROVAL_INIT, APPROVAL_BACKGROUND_TASK, APPROVAL_RESULT,
+        "read -r next && printf '%s %s %s\\n' \"$$\" \"$ANTHROPIC_BASE_URL\" \"$next\" >> received\n",
+    ].concat();
+    let (app, _, ws) = fake_claude_app("channel-change", &body);
+    let home = ws.parent().unwrap();
+    let config = home.join(".ccgui-next/config.json");
+    assert_eq!(ccgui_next_lib::paths::config_path(), config);
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let other = home.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut previous = String::new();
+    for (id, channel, host, dir) in [
+        ("first", "a", "first.example", &ws),
+        ("edited", "a", "edited.example", &ws),
+        ("switched", "b", "other.example", &ws),
+        ("moved", "b", "other.example", &other),
+    ] {
+        let settings = serde_json::json!({"claude":{"current":channel,"providers":{
+            (channel):{"baseUrl":format!("https://{host}"),"model":"same"}
+        }}});
+        std::fs::write(&config, settings.to_string()).unwrap();
+        interject(&app, dir, id, id, None, None).await.unwrap();
+        eventually(|| {
+            app.state::<AppState>()
+                .processes
+                .is_awaiting_followup(id)
+                .then_some(())
+        })
+        .await
+        .expect("process parked");
+        let data = std::fs::read_to_string(dir.join("received")).unwrap();
+        let line = data.lines().last().unwrap();
+        assert!(line.contains(host) && line.contains(id), "{line}");
+        let pid = line.split_whitespace().next().unwrap();
+        assert_ne!(pid, previous);
+        previous = pid.to_owned();
+    }
+    engine::interrupt_run(app.state(), "moved".into())
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_validates_images_before_replacement() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        "echo $$ >> launches\n",
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        "read -r next && echo \"$next\" > reply.json\n",
+        APPROVAL_RESULT,
+        "read -r more\n",
+    ]
+    .concat();
+    let (app, events, old, ws) = start_approval_run("parked-images", &body, "auto").await;
+    eventually(|| position(&events, "done")).await.unwrap();
+    for effort in [None, Some("low")] {
+        assert!(interject(
+            &app,
+            &ws,
+            "bad",
+            "invalid",
+            effort,
+            Some(vec!["missing.png".into()])
+        )
+        .await
+        .is_err());
+        assert!(app.state::<AppState>().processes.is_awaiting_followup(&old));
+    }
+    let image = || Some(vec!["data:image/png;base64,iVBORw0KGgo=".into()]);
+    interject(&app, &ws, "retry", "valid", Some("medium"), image())
+        .await
+        .unwrap();
+    eventually(|| {
+        app.state::<AppState>()
+            .processes
+            .is_awaiting_followup("retry")
+            .then_some(())
+    })
+    .await
+    .unwrap();
+    assert!(recorded_reply(&ws).unwrap().to_string().contains("valid"));
+    assert_eq!(
+        std::fs::read_to_string(ws.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    interject(&app, &ws, "low", "changed", Some("low"), image())
+        .await
+        .unwrap();
+    eventually(|| {
+        app.state::<AppState>()
+            .processes
+            .is_awaiting_followup("low")
+            .then_some(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(ws.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    engine::interrupt_run(app.state(), "low".into())
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_settles_before_first_token_and_rejects_parallel_send() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (tag, ending) in [
+        (
+            "early-error",
+            r#"echo '{"type":"result","subtype":"error","is_error":true,"result":"failed"}'"#,
+        ),
+        ("early-eof", "exit 7"),
+    ] {
+        let body = [
+            "echo $$ >> launches\n",
+            APPROVAL_INIT,
+            APPROVAL_BACKGROUND_TASK,
+            APPROVAL_RESULT,
+            "read -r next\ntouch received\nwhile [ ! -e release ]; do sleep 0.02; done\n",
+            ending,
+        ]
+        .concat();
+        let (app, events, old, ws) = start_approval_run(tag, &body, "auto").await;
+        eventually(|| position(&events, "done")).await.unwrap();
+        assert_eq!(
+            interject(&app, &ws, "turn-a", "hello", None, None)
+                .await
+                .unwrap(),
+            "turn-a"
+        );
+        eventually(|| ws.join("received").exists().then_some(()))
+            .await
+            .unwrap();
+        assert!(!engine::interrupt_run(app.state(), old).await.unwrap());
+        assert_eq!(
+            interject(&app, &ws, "turn-b", "other", None, None)
+                .await
+                .unwrap_err(),
+            "CCGUI_FOLLOWUP_CHANGED"
+        );
+        std::fs::write(ws.join("release"), "").unwrap();
+        eventually(|| {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["runId"] == "turn-a" && e["kind"] == "error")
+                .then_some(())
+        })
+        .await
+        .expect(tag);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("launches"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_stop_during_blocked_write_never_resends() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        "echo $$ >> launches\n",
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        "dd bs=1 count=1 > started 2>/dev/null\nexec sleep 30\n",
+    ]
+    .concat();
+    let (app, events, old, ws) = start_approval_run("parked-stop", &body, "auto").await;
+    eventually(|| position(&events, "done")).await.unwrap();
+    let prompt = "x".repeat(512 * 1024);
+    let send = interject(&app, &ws, "blocked", &prompt, None, None);
+    let stop = async {
+        eventually(|| (std::fs::metadata(ws.join("started")).ok()?.len() == 1).then_some(()))
+            .await
+            .expect("the CLI must have started reading the interjection");
+        assert!(app.state::<AppState>().processes.is_awaiting_followup(&old));
+        assert!(engine::interrupt_run(app.state(), "bg-1".into())
+            .await
+            .unwrap());
+        let _ = engine::interrupt_run(app.state(), "blocked".into()).await;
+    };
+    let (sent, _) = tokio::join!(send, stop);
+    assert!(sent.is_err());
+    assert_eq!(
+        std::fs::read_to_string(ws.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_broken_pipe_restarts_once_without_cancellation() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        "printf '%s\\n' \"$prompt\" >> received\n",
+        "exec 0<&-\n",
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        "exec sleep 30\n",
+    ]
+    .concat();
+    let (app, events, _, ws) = start_approval_run("parked-broken", &body, "auto").await;
+    eventually(|| position(&events, "done")).await.unwrap();
+    interject(&app, &ws, "fallback", "fresh", None, None)
+        .await
+        .unwrap();
+    eventually(|| {
+        app.state::<AppState>()
+            .processes
+            .is_awaiting_followup("fallback")
+            .then_some(())
+    })
+    .await
+    .unwrap();
+    let lines = std::fs::read_to_string(ws.join("received")).unwrap();
+    assert_eq!(lines.lines().count(), 2);
+    assert_eq!(lines.matches("fresh").count(), 1);
+    engine::interrupt_run(app.state(), "fallback".into())
+        .await
+        .unwrap();
 }
 
 #[cfg(unix)]
@@ -1325,4 +1762,676 @@ async fn approval_failed_parked_deny_settles_and_ends_the_run() {
     })
     .await
     .expect("failed parked run no longer registered");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_drains_auto_reply_during_partial_write() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let delta = |s: &str| {
+        format!("echo '{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{s}\"}}}}}}'\n")
+    };
+    let body = [
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        "dd bs=1 count=1 >/dev/null 2>/dev/null\n",
+        "echo '{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[]}'\n",
+        &delta("OLD-AUTO"),
+        APPROVAL_RESULT,
+        "read -r rest\n",
+        &delta("NEW-ANSWER"),
+        APPROVAL_RESULT,
+    ]
+    .concat();
+    let (app, events, old, ws) = start_approval_run("partial-auto", &body, "auto").await;
+    eventually(|| position(&events, "done")).await.unwrap();
+    interject(&app, &ws, "new", &"x".repeat(512 * 1024), None, None)
+        .await
+        .unwrap();
+    eventually(|| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["runId"] == "new" && e["kind"] == "done")
+            .then_some(())
+    })
+    .await
+    .unwrap();
+    let replies: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "delta")
+        .map(|e| (e["runId"].clone(), e["data"].clone()))
+        .collect();
+    assert_eq!(
+        replies,
+        vec![
+            (Value::from(old), Value::from("OLD-AUTO")),
+            (Value::from("new"), Value::from("NEW-ANSWER"))
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_declines_questions_that_have_no_visible_owner() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (tag, close) in [("parked-ask", false), ("parked-ask-closed", true)] {
+        let body = [
+            APPROVAL_INIT,
+            APPROVAL_BACKGROUND_TASK,
+            APPROVAL_RESULT,
+            if close { "exec 0<&-\n" } else { "" },
+            r#"echo '{"type":"control_request","parent_tool_use_id":"p","request_id":"ask","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"which?"}]}}}'
+"#,
+            if close { "exec sleep 30\n" } else { APPROVAL_RECORD_REPLY },
+        ].concat();
+        let (app, events, old, ws) = start_approval_run(tag, &body, "auto").await;
+        if close {
+            let idx = eventually(|| position(&events, "error"))
+                .await
+                .expect("failed decline");
+            assert_eq!(
+                events.lock().unwrap()[idx]["data"],
+                "CCGUI_FOLLOWUP_REPLY_FAILED"
+            );
+            assert!(!app.state::<AppState>().processes.is_awaiting_followup(&old));
+        } else {
+            let reply = eventually(|| recorded_reply(&ws)).await;
+            let _ = engine::interrupt_run(app.state(), old).await;
+            let reply = reply.expect("a parked question must not block the CLI");
+            assert_eq!(reply["response"]["request_id"], "ask");
+            assert_eq!(reply["response"]["response"]["behavior"], "deny");
+        }
+        assert!(position(&events, "question").is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn committed_interjection_is_not_reported_as_unsent_on_old_turn_failure() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (tag, end) in [
+        (
+            "queued-error",
+            r#"echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"old failed","session_id":"bg-1"}'"#,
+        ),
+        ("queued-eof", "exit 0"),
+    ] {
+        let body = [
+            APPROVAL_INIT, APPROVAL_BACKGROUND_TASK, APPROVAL_RESULT,
+            r#"dd bs=1 count=1 > user.json 2>/dev/null
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"prior"}}}'
+echo '{"type":"control_request","request_id":"bg","request":{"subtype":"elicitation"}}'
+read -r rest || exit 1
+printf '%s' "$rest" >> user.json
+read -r control || exit 1
+echo "$control" > reply.json
+"#,
+            end,
+        ].concat();
+        let (app, events, _, ws) = start_approval_run(tag, &body, "auto").await;
+        eventually(|| position(&events, "done")).await.unwrap();
+        let text = "x".repeat(512 * 1024);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            interject(&app, &ws, "new", &text, None, None),
+        )
+        .await
+        .unwrap();
+        let received: Value =
+            serde_json::from_slice(&std::fs::read(ws.join("user.json")).unwrap()).unwrap();
+        assert_eq!(
+            received["message"]["content"][0]["text"].as_str(),
+            Some(text.as_str())
+        );
+        assert_eq!(recorded_reply(&ws).unwrap()["response"]["request_id"], "bg");
+        assert_eq!(result.unwrap_err(), "CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn control_reply_unblocks_auto_turn_before_interjection_ack() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        r#"dd bs=1 count=1 >/dev/null 2>/dev/null
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"prior"}}}'
+echo '{"type":"control_request","request_id":"bg","request":{"subtype":"elicitation"}}'
+read -r rest
+read -r control
+echo "$control" > reply.json
+"#,
+        APPROVAL_RESULT,
+        r#"echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"next"}}}'
+"#,
+        APPROVAL_RESULT,
+    ].concat();
+    let (app, events, old, ws) = start_approval_run("auto-control", &body, "auto").await;
+    eventually(|| position(&events, "done")).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        interject(&app, &ws, "new", &"x".repeat(512 * 1024), None, None),
+    )
+    .await
+    .expect("old turn blocked by the new frame")
+    .unwrap();
+    assert_eq!(
+        recorded_reply(&ws).unwrap()["response"]["response"]["action"],
+        "decline"
+    );
+    eventually(|| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["runId"] == "new" && e["kind"] == "done")
+            .then_some(())
+    })
+    .await
+    .unwrap();
+    let replies: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "delta")
+        .map(|e| (e["runId"].clone(), e["data"].clone()))
+        .collect();
+    assert_eq!(
+        replies,
+        vec![
+            (Value::from(old), Value::from("prior")),
+            (Value::from("new"), Value::from("next"))
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_late_exit_preserves_new_question() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        APPROVAL_INIT,
+        "if [ -f second ]; then\n",
+        APPROVAL_ASK,
+        "read -r reply\nelse\n",
+        APPROVAL_RESULT,
+        "while [ ! -f release ]; do sleep 0.02; done\nfi\n",
+    ]
+    .concat();
+    let (app, events, old, ws) = start_approval_run("late-exit", &body, "auto").await;
+    eventually(|| position(&events, "done")).await.unwrap();
+    std::fs::write(ws.join("second"), "").unwrap();
+    interject(&app, &ws, "new", "next", None, None)
+        .await
+        .unwrap();
+    eventually(|| position(&events, "question")).await.unwrap();
+    let plans = app.state::<AppState>().processes.0.lock().unwrap()["new"]
+        .plans
+        .clone();
+    plans
+        .lock()
+        .unwrap()
+        .insert("new-plan".into(), serde_json::json!({"revision":1}));
+    std::fs::write(ws.join("release"), "").unwrap();
+    eventually(|| {
+        app.state::<AppState>()
+            .processes
+            .live_run_ids(std::slice::from_ref(&old))
+            .is_empty()
+            .then_some(())
+    })
+    .await
+    .unwrap();
+    assert!(plans.lock().unwrap().contains_key("new-plan"));
+    engine::answer_question(app.state(), "new".into(), "bg".into(), None)
+        .await
+        .unwrap();
+    assert!(!events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e["runId"] == old && e["kind"] == "question_settled"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_does_not_inherit_stderr() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        "echo OLD_MARKER >&2\n",
+        APPROVAL_RESULT,
+        "read -r next\nexit 7\n",
+    ]
+    .concat();
+    let (app, events, _, ws) = start_approval_run("stderr-reset", &body, "auto").await;
+    eventually(|| position(&events, "done")).await.unwrap();
+    interject(&app, &ws, "new", "next", None, None)
+        .await
+        .unwrap();
+    let idx = eventually(|| position(&events, "error")).await.unwrap();
+    let events = events.lock().unwrap();
+    assert_eq!(events[idx]["runId"], "new");
+    let error = events[idx]["data"].as_str().unwrap();
+    assert!(
+        error.contains('7') && !error.contains("OLD_MARKER"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_silent_followup_expires_without_resending() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        APPROVAL_INIT,
+        "echo \"$prompt\" >> received\nif [ -e second ]; then\n",
+        APPROVAL_RESULT,
+        "exit 0\nfi\n",
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        r#"echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+echo '{"type":"assistant","message":{"model":"waiting"}}'
+read -r unwanted && echo "$unwanted" >> received
+"#,
+    ]
+    .concat();
+    let (app, events, old, ws) = start_approval_run("silent-followup", &body, "auto").await;
+    eventually(|| position(&events, "model")).await.unwrap();
+    assert!(app.state::<AppState>().processes.is_awaiting_followup(&old));
+    for id in ["blocked-a", "blocked-b"] {
+        assert_eq!(
+            interject(&app, &ws, id, "blocked", None, None)
+                .await
+                .unwrap_err(),
+            "CCGUI_FOLLOWUP_CHANGED"
+        );
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(121)).await;
+    tokio::time::resume();
+    eventually(|| position(&events, "error"))
+        .await
+        .expect("silent CLI must release the session");
+    assert!(!app.state::<AppState>().processes.is_awaiting_followup(&old));
+    std::fs::write(ws.join("second"), "").unwrap();
+    interject(&app, &ws, "fresh", "retry-now", None, None)
+        .await
+        .unwrap();
+    eventually(|| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["runId"] == "fresh" && e["kind"] == "done")
+            .then_some(())
+    })
+    .await
+    .unwrap();
+    let received = std::fs::read_to_string(ws.join("received")).unwrap();
+    assert_eq!(received.lines().count(), 2);
+    assert!(!received.contains("blocked"));
+    assert_eq!(received.matches("retry-now").count(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_progress_extends_wait_and_new_tasks_reopen_input() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [APPROVAL_INIT, APPROVAL_BACKGROUND_TASK, APPROVAL_RESULT,
+        r#"echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+echo '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":8,"retry_delay_ms":180000}'
+while [ ! -f reopen ]; do sleep 0.02; done
+"#,APPROVAL_BACKGROUND_TASK,
+        "echo '{\"type\":\"assistant\",\"message\":{\"model\":\"ready\"}}'\nread -r next\necho \"$next\" > reply.json\n",
+        APPROVAL_RESULT].concat();
+    let (app, events, old, ws) = start_approval_run("retry-reopen", &body, "auto").await;
+    eventually(|| position(&events, "retry")).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(181)).await;
+    tokio::time::resume();
+    std::fs::write(ws.join("reopen"), "").unwrap();
+    eventually(|| position(&events, "model"))
+        .await
+        .expect("backoff must not kill the CLI");
+    assert!(app.state::<AppState>().processes.is_awaiting_followup(&old));
+    interject(&app, &ws, "new", "after-reopen", None, None)
+        .await
+        .unwrap();
+    assert!(eventually(|| recorded_reply(&ws))
+        .await
+        .unwrap()
+        .to_string()
+        .contains("after-reopen"));
+    assert!(position(&events, "error").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_control_during_write_uses_a_separate_frame() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let elicit = r#"echo '{"type":"control_request","request_id":"bg","request":{"subtype":"elicitation"}}'
+"#;
+    for ask in [APPROVAL_ASK, elicit] {
+        let body = [
+            APPROVAL_INIT,
+            APPROVAL_BACKGROUND_TASK,
+            APPROVAL_RESULT,
+            "dd bs=1 count=1 > user.json 2>/dev/null\n",
+            ask,
+            "read -r rest\nprintf '%s' \"$rest\" >> user.json\n",
+            APPROVAL_RECORD_REPLY,
+            APPROVAL_RESULT,
+        ]
+        .concat();
+        let (app, events, _, ws) = start_approval_run("control-in-frame", &body, "auto").await;
+        eventually(|| position(&events, "done")).await.unwrap();
+        interject(&app, &ws, "next", &"x".repeat(524288), None, None)
+            .await
+            .unwrap();
+        let reply = eventually(|| recorded_reply(&ws)).await.unwrap();
+        let user: Value =
+            serde_json::from_slice(&std::fs::read(ws.join("user.json")).unwrap()).unwrap();
+        assert_eq!(user["type"], "user");
+        assert_eq!(reply["response"]["request_id"], "bg");
+        let response = &reply["response"]["response"];
+        if ask == APPROVAL_ASK {
+            assert_eq!(response["behavior"], "deny");
+        } else {
+            assert_eq!(response["action"], "decline");
+        }
+        assert!(position(&events, "error").is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_restarts_on_workspace_mcp_config_change() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = [
+        "echo $$ >> launches\n",
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        "read -r next\nprintf '%s\\n' \"$next\" > reply.json\n",
+        "echo '{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[]}'\n",
+        APPROVAL_RESULT,
+    ]
+    .concat();
+    let (app, events, _, ws) = start_approval_run("mcp-drift", &body, "auto").await;
+    eventually(|| position(&events, "done")).await.unwrap();
+    // Mutating workspace .mcp.json must invalidate reuse and spawn a fresh process.
+    std::fs::write(
+        ws.join(".mcp.json"),
+        r#"{"mcpServers":{"qa":{"command":"node","args":["server.js"]}}}"#,
+    )
+    .unwrap();
+    interject(&app, &ws, "after-mcp", "continue", None, None)
+        .await
+        .unwrap();
+    eventually(|| {
+        let count = std::fs::read_to_string(ws.join("launches"))
+            .ok()?
+            .lines()
+            .count();
+        (count == 2).then_some(count)
+    })
+    .await
+    .expect("workspace .mcp.json change should restart parked Claude");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn omp_stop_then_mount_waits_for_release() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = temp_home("omp-stop");
+    let ws = home.join("ws");
+    std::fs::create_dir_all(ws.join(".pi/extensions")).unwrap();
+    let script = home.join("omp");
+    let log = home.join("calls");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/calls"
+case "$*" in *rpc-ui*) exit 0;; esac
+while IFS= read -r line; do
+  prefix=${line%%\"params\":*}
+  id=$(printf '%s\n' "$prefix" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  method=$(printf '%s\n' "$prefix" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  printf '%s\n' "$method" >> "$HOME/calls"
+  case "$method" in
+    initialize) result='{"protocolVersion":1}' ;;
+    session/prompt) pending=$id; continue ;;
+    session/cancel)
+      # Confirm only after the test has started the isolated resume.
+      attempts=0
+      while [ ! -f "$HOME/finish" ]; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -le 300 ] || exit 1
+        sleep 0.05
+      done
+      echo cancel-confirmed >> "$HOME/calls"
+      id=$pending
+      result='{"stopReason":"cancelled"}' ;;
+    *) result='{"configOptions":[]}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (app, _events) = build_app(&home);
+    assert!(ccgui_next_lib::paths::app_home().starts_with(&home));
+    std::fs::create_dir_all(home.join(".ccgui-next")).unwrap();
+    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
+    let send = || {
+        engine::send_message(
+            app.state(),
+            "omp".into(),
+            ws.to_string_lossy().into(),
+            Some("omp-handoff".into()),
+            "local test".into(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    let first = send().await.unwrap();
+    eventually(|| {
+        std::fs::read_to_string(&log)
+            .ok()
+            .filter(|s| s.contains("session/prompt"))
+    })
+    .await
+    .unwrap();
+    assert!(engine::interrupt_run(app.state(), first.run_id)
+        .await
+        .unwrap());
+    app.state::<AppState>()
+        .db
+        .0
+        .lock()
+        .execute(
+            "INSERT INTO meta(key,value) VALUES('omp_workspace_extensions','1')",
+            [],
+        )
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+        while !app
+            .state::<AppState>()
+            .processes
+            .0
+            .lock()
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = send();
+    tokio::pin!(second);
+    let waiting = tokio::time::timeout(std::time::Duration::from_millis(250), &mut second).await;
+    std::fs::write(home.join("finish"), []).unwrap();
+    assert!(waiting.is_err(), "isolated resume must wait for cancellation");
+    assert!(send().await.is_err(), "concurrent attempts must not steal a reservation");
+    second.await.unwrap();
+    let trace = eventually(|| std::fs::read_to_string(&log).ok().filter(|s| s.contains("rpc-ui")))
+        .await.expect("isolated OMP session never launched");
+    app.state::<AppState>().omp_daemon.kill_spawned();
+    let _ = std::fs::remove_dir_all(home);
+    let confirmed = trace.find("cancel-confirmed").unwrap();
+    let closed = trace.find("session/close").unwrap();
+    assert!(confirmed < closed && closed < trace.find("rpc-ui").unwrap(), "{trace}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn omp_workspace_extension_prewarm_leaves_mcp_file_untouched() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = temp_home("omp-prewarm");
+    let ws = home.join("ws");
+    let (app, _) = build_app(&home);
+    assert!(ccgui_next_lib::paths::app_home().starts_with(&home));
+    std::fs::create_dir_all(home.join(".ccgui-next")).unwrap();
+    std::fs::create_dir_all(ws.join(".pi/extensions")).unwrap();
+    std::fs::create_dir_all(ws.join(".omp")).unwrap();
+    std::fs::create_dir_all(home.join(".omp/agent")).unwrap();
+    std::fs::write(
+        home.join(".omp/agent/mcp.json"),
+        r#"{"mcpServers":{"fixture":{"command":"test-only-no-launch","args":[]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".ccgui-next/settings.json"),
+        r#"{"mcpLaunchModes":{"omp_user:fixture":"onDemand"}}"#,
+    )
+    .unwrap();
+    app.state::<AppState>()
+        .db
+        .0
+        .lock()
+        .execute(
+            "INSERT INTO meta(key,value) VALUES('omp_workspace_extensions','1')",
+            [],
+        )
+        .unwrap();
+    let file = ws.join(".omp/mcp.json");
+    let original = "{\"mcpServers\":{}}\n";
+    std::fs::write(&file, original).unwrap();
+    engine::prewarm_omp_session(
+        app.state(),
+        ws.to_string_lossy().into(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let final_doc = std::fs::read_to_string(file).unwrap();
+    let _ = std::fs::remove_dir_all(home);
+    assert_eq!(final_doc, original);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn codex_manual_approval_uses_native_rpc_id_and_expires_without_consent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _env_guard = ENV_LOCK.lock().unwrap();
+    let home = temp_home("codex-manual");
+    let bin_dir = home.join("bin");
+    let workspace = home.join("ws");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let bin = bin_dir.join("codex");
+    std::fs::write(&bin, r#"#!/bin/sh
+read -r init
+echo '{"id":1,"result":{}}'
+read -r thread
+echo '{"id":2,"result":{"thread":{"id":"fake-codex"},"sandbox":{"type":"readOnly"},"approvalPolicy":"on-request","approvalsReviewer":"user"}}'
+read -r turn
+echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
+echo '{"id":0,"method":"item/commandExecution/requestApproval","params":{"threadId":"fake-codex","turnId":"turn","itemId":"one","command":"echo check","cwd":"/tmp"}}'
+read -r reply
+printf '%s\n' "$reply" > reply.json
+echo '{"id":"timeout","method":"item/commandExecution/requestApproval","params":{"threadId":"fake-codex","turnId":"turn","itemId":"two","command":"echo timeout","cwd":"/tmp"}}'
+read -r expired
+printf '%s\n' "$expired" > expired.json
+echo '{"method":"turn/completed","params":{"threadId":"fake-codex","turn":{"id":"turn","status":"completed"}}}'
+"#).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
+    let (app, events) = build_app(&home);
+    let result = engine::send_message(
+        app.state(), "codex".into(), workspace.to_string_lossy().into(),
+        None, "check".into(), Vec::new(), None, None, None, None,
+        Some("manual".into()), None, None, None, None,
+    ).await.unwrap();
+    let request = |item: &str| {
+        events.lock().unwrap().iter()
+            .find(|e| e["kind"] == "question" && e["data"]["toolUseId"] == item)
+            .and_then(|e| e["data"]["requestId"].as_str().map(str::to_owned))
+    };
+    let id = eventually(|| request("one")).await.expect("command approval");
+    assert!(id.starts_with("codex-approval-"));
+    engine::answer_question(
+        app.state(), result.run_id.clone(), id, Some(serde_json::json!({"decision":"allow"})),
+    ).await.unwrap();
+    let expired = eventually(|| request("two")).await.expect("second approval");
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(301)).await;
+    tokio::time::resume();
+    eventually(|| position(&events, "done")).await.expect("completion after timeout");
+    let first = recorded_reply(&workspace).unwrap();
+    assert_eq!(first["id"], 0);
+    assert_eq!(first["result"], serde_json::json!({"decision":"accept"}));
+    let second: Value = serde_json::from_str(
+        &std::fs::read_to_string(workspace.join("expired.json")).unwrap(),
+    ).unwrap();
+    assert_eq!(second["id"], "timeout");
+    assert_eq!(second["result"], serde_json::json!({"decision":"decline"}));
+    assert!(events.lock().unwrap().iter().any(|e| e["kind"] == "question_settled"
+        && e["data"] == serde_json::json!({"requestId":expired})));
+    assert!(engine::answer_question(
+        app.state(), result.run_id, expired, Some(serde_json::json!({"decision":"allow"})),
+    ).await.is_err());
+    drop(app);
+    let _ = std::fs::remove_dir_all(home);
 }

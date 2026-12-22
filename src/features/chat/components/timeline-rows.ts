@@ -15,7 +15,7 @@ export type ProcessItem = {
 
 export type TimelineRow =
   | { kind: "msg"; message: Message; turnFinal: boolean }
-  | { kind: "process"; items: ProcessItem[]; firstSeq: number }
+  | { kind: "process"; items: ProcessItem[]; firstSeq: number; lastSeq: number }
   /** Host-sent compaction (/compact): renders as one grey line in place of the
    *  bubble and stays there, so the compaction is still traceable later.
    *  `done` switches the line to the past-tense text a reloaded transcript's
@@ -38,7 +38,10 @@ function isPlaceholderMessage(message: Message): boolean {
  * WeakMaps keep no message alive beyond the session state that holds it. */
 type MsgRow = Extract<TimelineRow, { kind: "msg" }>;
 const msgRowCache = new WeakMap<Message, { final?: MsgRow; plain?: MsgRow }>();
-const curtainRowCache = new WeakMap<Message, Extract<TimelineRow, { kind: "curtain" }>>();
+const curtainRowCache = new WeakMap<
+  Message,
+  Partial<Record<"live" | "done", Extract<TimelineRow, { kind: "curtain" }>>>
+>();
 const processItemCache = new WeakMap<Message, ProcessItem>();
 const processRowCache = new WeakMap<
   Message,
@@ -63,11 +66,22 @@ function getCurtainRow(
   message: Message,
   done = false,
 ): Extract<TimelineRow, { kind: "curtain" }> {
-  let row = curtainRowCache.get(message);
-  if (!row) {
-    row = { kind: "curtain", seq: message.seq, ...(done ? { done: true } : {}) };
-    curtainRowCache.set(message, row);
+  let slots = curtainRowCache.get(message);
+  if (!slots) {
+    slots = {};
+    curtainRowCache.set(message, slots);
   }
+  // `done` is part of the identity: the same `/compact` row turns from
+  // in-progress to past tense once its summary arrives.
+  const key = done ? "done" : "live";
+  const cached = slots[key];
+  if (cached) return cached;
+  const row: Extract<TimelineRow, { kind: "curtain" }> = {
+    kind: "curtain",
+    seq: message.seq,
+    ...(done ? { done: true } : {}),
+  };
+  slots[key] = row;
   return row;
 }
 
@@ -87,7 +101,7 @@ function getProcessItem(message: Message): ProcessItem {
   return item;
 }
 
-function getProcessRow(first: Message, items: ProcessItem[]): TimelineRow {
+function getProcessRow(first: Message, lastSeq: number, items: ProcessItem[]): TimelineRow {
   const cached = processRowCache.get(first);
   // Items only ever append (or swap identity wholesale on settle), so an
   // element-wise reference check is a cheap, exact staleness test.
@@ -98,9 +112,18 @@ function getProcessRow(first: Message, items: ProcessItem[]): TimelineRow {
   ) {
     return cached.row;
   }
-  const row: TimelineRow = { kind: "process", items, firstSeq: first.seq };
+  const row: TimelineRow = { kind: "process", items, firstSeq: first.seq, lastSeq };
   processRowCache.set(first, { items, row });
   return row;
+}
+
+/** Rows the timeline swallows inside a run of process rows. */
+function isHiddenRow(message: Message): boolean {
+  return (
+    message.role === AGENT_STATUS_ROLE ||
+    isPlaceholderMessage(message) ||
+    isResumeNudgeRow(message)
+  );
 }
 
 /** Fold runs of consecutive tool / thinking messages into single process
@@ -113,14 +136,17 @@ export function buildRows(messages: Message[]): TimelineRow[] {
   let i = 0;
   while (i < messages.length) {
     const message = messages[i];
-    if (message.role === AGENT_STATUS_ROLE || isPlaceholderMessage(message) || isResumeNudgeRow(message)) {
+    if (isHiddenRow(message)) {
       i++;
       continue;
     }
-    // The compaction command keeps its place as a grey line in the transcript.
+    // Even adjacent rows can belong to separate requests. Require the parser's
+    // link and raw adjacency, including prompts hidden by the timeline.
     if (isCompactCommandRow(message)) {
-      rows.push(getCurtainRow(message));
-      i++;
+      const next = messages[i + 1];
+      const merged = next?.compactCommandSeq === message.seq && isCompactSummaryRow(next);
+      rows.push(getCurtainRow(message, merged));
+      i += merged ? 2 : 1;
       continue;
     }
     // A reloaded transcript's compaction summary is the same grey line, in
@@ -132,49 +158,39 @@ export function buildRows(messages: Message[]): TimelineRow[] {
     }
     if (message.role === "tool" || message.role === "thinking") {
       const first = message;
+      let lastSeq = first.seq;
       const items: ProcessItem[] = [];
       while (i < messages.length) {
         const step = messages[i];
         if (step.role === "tool" || step.role === "thinking") {
           items.push(getProcessItem(step));
-        } else if (
-          step.role !== AGENT_STATUS_ROLE &&
-          !isPlaceholderMessage(step) &&
-          !isResumeNudgeRow(step)
-        ) {
+          lastSeq = step.seq;
+        } else if (!isHiddenRow(step)) {
           break;
         }
         i++;
       }
-      rows.push(getProcessRow(first, items));
+      rows.push(getProcessRow(first, lastSeq, items));
     } else {
       rows.push(getMsgRow(message, false));
       i++;
     }
   }
-  // Footer (copy + meta) renders only on a reply's final assistant segment:
-  // walk backwards, resetting at each user message. Cards (grant / question /
-  // plan review) render their own chrome and must not consume the slot — a
-  // denied tool used to leave the last assistant reply footerless. turnFinal
-  // variants are cached too — a flip swaps in the other cached wrapper, no
-  // mutation.
-  let seenAssistant = false;
-  for (let j = rows.length - 1; j >= 0; j--) {
+  // Footer (copy + meta) renders only on a reply's final assistant segment.
+  // Turn boundaries come from the raw message list, not from the built rows:
+  // the host's hidden resume nudge is filtered out of the rows but is still the
+  // user request that reopens a turn after a compaction, and a compaction
+  // summary between a reply and that nudge is a record, not a boundary — the
+  // two bugs cancelled each other out until both were keyed on messages
+  // (#1618 review). Cards (grant / question / plan review) render their own
+  // chrome and are neither a boundary nor a reply. turnFinal variants are
+  // cached too — a flip swaps in the other cached wrapper, no mutation.
+  const finalSeqs = turnFinalSeqs(messages);
+  for (let j = 0; j < rows.length; j++) {
     const row = rows[j];
-    // A curtain row is a turn boundary like the user row it replaces: the
-    // reply before it is final, the one after it starts a fresh turn.
-    if (row.kind === "curtain") {
-      seenAssistant = false;
-      continue;
-    }
-    if (row.kind !== "msg") continue;
-    if (row.message.role === "user") {
-      seenAssistant = false;
-    } else if (row.message.role === "assistant") {
-      const turnFinal = !seenAssistant;
-      seenAssistant = true;
-      if (row.turnFinal !== turnFinal) rows[j] = getMsgRow(row.message, turnFinal);
-    }
+    if (row.kind !== "msg" || row.message.role !== "assistant") continue;
+    const turnFinal = finalSeqs.has(row.message.seq);
+    if (row.turnFinal !== turnFinal) rows[j] = getMsgRow(row.message, turnFinal);
   }
   return rows;
 }
@@ -190,7 +206,7 @@ function updateStreamRow(
 ): TimelineRow | null {
   // These fields also feed row keys and the tail indicator's model fallback.
   if (
-    before.role !== after.role || before.seq !== after.seq ||
+    before.role !== after.role || before.seq !== after.seq || before.observedTurn !== after.observedTurn ||
     before.model !== after.model || before.effort !== after.effort
   ) return null;
 
@@ -244,6 +260,51 @@ export function createTimelineRowsBuilder() {
     }
     return { layout, rows: previous.rows };
   };
+}
+
+/** The last real assistant message before a user row or a new observed turn.
+ *  A compaction summary is a record inside a turn and never
+ *  splits it; a `user` row opens a request even when it never renders (the
+ *  hidden resume nudge), because that is the row the fork anchors key on. */
+function turnFinalSeqs(messages: readonly Message[]): Set<number> {
+  const finalSeqs = new Set<number>();
+  let lastReply: Message | undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === "user") {
+      lastReply = undefined;
+    } else if (
+      message.role === "assistant" &&
+      !isPlaceholderMessage(message) &&
+      (!lastReply || lastReply.observedTurn !== message.observedTurn)
+    ) {
+      finalSeqs.add(message.seq);
+      lastReply = message;
+    }
+  }
+  return finalSeqs;
+}
+
+/** Tool and thinking steps followed by an answer in their own request.
+ *  A hidden resume nudge starts a request, a compaction marker does not.
+ *  A single visual group can span requests, so check its last actual step. */
+export function answeredRunSeqs(messages: readonly Message[]): Set<number> {
+  const answered = new Set<number>();
+  let reply: Message | undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === "user") {
+      reply = undefined;
+    } else if (message.role === "assistant") {
+      if (!isPlaceholderMessage(message)) reply = message;
+    } else if (
+      (message.role === "tool" || message.role === "thinking") &&
+      reply && reply.observedTurn === message.observedTurn
+    ) {
+      answered.add(message.seq);
+    }
+  }
+  return answered;
 }
 
 export function rowKey(row: TimelineRow): string | number {

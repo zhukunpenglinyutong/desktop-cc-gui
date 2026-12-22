@@ -106,14 +106,19 @@ fn stage(
     }
     // Empty values mask native routing/auth settings, while unrelated native
     // hooks, permissions and managed settings retain the CLI's own precedence.
-    let mut overlay: Map<String, Value> = ROUTING_KEYS
+    // Sort keys deterministically because serde_json's preserve_order makes
+    // Map follow insertion order, which would destabilize launch_signature.
+    let mut sorted_env: std::collections::BTreeMap<&str, &str> = ROUTING_KEYS
         .iter()
-        .map(|key| (key.to_string(), Value::String(String::new())))
+        .map(|&key| (key, ""))
         .collect();
-    overlay.extend(
-        env.iter()
-            .map(|(key, value)| (key.clone(), Value::String(value.clone()))),
-    );
+    for (key, value) in env {
+        sorted_env.insert(key.as_str(), value.as_str());
+    }
+    let overlay: Map<String, Value> = sorted_env
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), Value::String(value.to_string())))
+        .collect();
     settings.insert("env".into(), Value::Object(overlay));
     // An explicit model rides the overlay; without one, "default" (the CLI's
     // own alias) masks any native settings.json model so the isolated channel
@@ -293,5 +298,46 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&native).unwrap(), original);
         std::fs::remove_file(native).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn staged_channel_settings_have_deterministic_signature_with_multiple_custom_envs() {
+        let directory = std::env::temp_dir().join(format!("claude-sig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let provider = serde_json::json!({"settingsConfig": {"alwaysThinkingEnabled": true}});
+        let mut expected_bytes = None;
+        let mut expected_digest = None;
+        for _ in 0..20 {
+            let mut env = HashMap::new();
+            env.insert("ANTHROPIC_API_KEY".into(), "k".into());
+            env.insert("NO_PROXY".into(), "localhost,127.0.0.1".into());
+            env.insert("CUSTOM_QA_1".into(), "v1".into());
+            env.insert("CUSTOM_QA_2".into(), "v2".into());
+            env.insert("CUSTOM_QA_3".into(), "v3".into());
+            env.insert("CUSTOM_QA_4".into(), "v4".into());
+            let mut command = built();
+            stage(&mut command, &provider, &env, Some("sonnet"), &directory).unwrap();
+            let bytes = std::fs::read(&command.cleanup_files[0]).unwrap();
+            let digest = super::super::launch_signature::digest(
+                &command.command,
+                &command.cleanup_files,
+                &directory,
+                "--resume",
+                [],
+            )
+            .unwrap();
+            if let Some(ref prev) = expected_bytes {
+                assert_eq!(&bytes, prev);
+            } else {
+                expected_bytes = Some(bytes);
+            }
+            if let Some(prev) = expected_digest {
+                assert_eq!(digest, prev);
+            } else {
+                expected_digest = Some(digest);
+            }
+            super::super::cleanup_staged_files(&command.cleanup_files);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

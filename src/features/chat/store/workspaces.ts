@@ -304,22 +304,22 @@ export function createWorkspaceActions(
         return { workspaceAliases: next };
       });
     },
-    setWorkspaceArchived: async (workspaceId, archived) => {
-      const current = get().archivedWorkspaces;
-      const archivedWorkspaces = archived
-        ? current.includes(workspaceId)
-          ? current
-          : [...current, workspaceId]
-        : current.filter((id) => id !== workspaceId);
-      if (archivedWorkspaces === current) return;
-      set({ archivedWorkspaces });
-      await persistSettings((settings) => {
-        const next = (settings.archivedWorkspaces ?? []).filter(
-          (id) => id !== workspaceId,
-        );
-        if (archived) next.push(workspaceId);
-        return { archivedWorkspaces: next };
+    setWorkspaceArchived: async (workspaceIds, archived) => {
+      const ids = typeof workspaceIds === "string" ? [workspaceIds] : workspaceIds;
+      const result = await persistSettings((settings) => {
+        const next = new Set(settings.archivedWorkspaces);
+        const previousSize = next.size;
+        for (const id of ids) {
+          if (archived) next.add(id);
+          else next.delete(id);
+        }
+        return next.size === previousSize ? null : { archivedWorkspaces: [...next] };
       });
+      if (result.ok) {
+        set({ archivedWorkspaces: result.settings.archivedWorkspaces ?? [], actionError: null });
+      } else {
+        set({ actionError: i18n.t("chat.archiveWorkspaceFailed", { message: errorText(result.error) }) });
+      }
     },
   };
 }

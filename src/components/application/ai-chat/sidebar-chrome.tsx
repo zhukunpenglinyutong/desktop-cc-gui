@@ -231,7 +231,7 @@ export function SidebarPrimaryNav({
   // 注册表增减或折叠时终止在途拖拽，不能提交已经失效的预览顺序。
   const listKey = JSON.stringify([expanded, entries.map((entry) => entry.id).sort()]);
   const pluginList = (
-      <div id={listId}>
+      <div id={listId} className="max-h-16 min-h-0 overflow-y-auto overscroll-contain scrollbar-none">
         <SidebarDisclosure expanded={expanded} keepMounted>
           <WorkspaceSortableList
             key={listKey}

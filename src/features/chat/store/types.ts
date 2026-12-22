@@ -84,6 +84,10 @@ export interface ChatStore {
    *  (default), false = stay expanded until the user folds it. Persisted in
    *  app settings. */
   thinkingAutoCollapse: boolean;
+  /** 始终显示回复明细 (设置 → 通用 → 行为): false = reveal on hover
+   *  (default), true = keep completed replies' metadata visible. Persisted in
+   *  app settings. */
+  alwaysShowReplyDetails: boolean;
   /** 宽幕布: true = the chat content column fills its pane instead of the
    *  centered track (750px / 48rem by default). Persisted in app settings. */
   wideLayout: boolean;
@@ -159,8 +163,10 @@ export interface ChatStore {
     sessionId: string,
     workspacePath: string,
   ) => Promise<void>;
-  /** Re-read one native transcript without changing the active tab or composer. */
-  reloadSession: (session: SessionMeta) => Promise<void>;
+  /** Re-read one native transcript without changing the active tab or composer.
+   *  `onAccepted` runs once the refresh is accepted: never when the session
+   *  still runs, the check fails or Stop, archive or deletion supersedes it. */
+  reloadSession: (session: SessionMeta, options?: { onAccepted?: () => void }) => Promise<void>;
   /** 会话分叉：以某条历史消息为分叉点，开一个继承上下文的新会话 tab。
    *  后端**点击即落盘**（写好继承的前缀转录本并登记新会话），返回的新 tab
    *  可以直接读历史。`anchor` 省略即从来源会话末尾（完整轮次边界）分叉。 */
@@ -226,13 +232,15 @@ export interface ChatStore {
     workspaceId: string,
     alias: string | null,
   ) => Promise<void>;
-  /** Move a workspace into / out of the sidebar's archived section. */
+  /** Save one workspace or a confirmed parent/worktree group in one write. */
   setWorkspaceArchived: (
-    workspaceId: string,
+    workspaceIds: string | readonly string[],
     archived: boolean,
   ) => Promise<void>;
   setSendShortcut: (shortcut: string) => void;
   setThinkingAutoCollapse: (autoCollapse: boolean) => void;
+  /** 始终显示回复明细 (设置 → 通用 → 行为), persisted in app settings. */
+  setAlwaysShowReplyDetails: (alwaysShow: boolean) => void;
   /** 宽幕布 (设置 → 通用 → 外观), persisted in app settings. */
   setWideLayout: (wide: boolean) => void;
   setDraft: (key: string, text: string) => void;
@@ -265,6 +273,10 @@ export interface ChatStore {
   /** Answer a permission-denial grant card: persist the directory grant
    * (accept) or mark the card declined. */
   respondToGrant: (key: string, seq: number, accept: boolean) => Promise<void>;
+  /** Native tool approvals are bound to the displayed request, never a row number. */
+  respondToToolPermission: (
+    key: string, runId: string, requestId: string, allow: boolean,
+  ) => Promise<void>;
   /** Answer a pending AskUserQuestion card: send the picked labels (null =
    * skipped) to the parked CLI process via the control protocol. */
   respondToQuestion: (
