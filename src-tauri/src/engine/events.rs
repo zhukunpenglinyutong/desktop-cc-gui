@@ -1,14 +1,70 @@
 //! Engine event types and tool-call/todo payload parsing shared by every
 //! engine adapter (claude, kimi, codex, omp, ...).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use super::plan_review::PlanReview;
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexMemoryCitation {
+    entries: Vec<CodexCitationEntry>,
+    #[serde(alias = "thread_ids", alias = "rollout_ids", alias = "rolloutIds", default)]
+    thread_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexCitationEntry {
+    path: String,
+    #[serde(alias = "line_start")]
+    line_start: u32,
+    #[serde(alias = "line_end")]
+    line_end: u32,
+    note: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAssistantMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_citation: Option<CodexMemoryCitation>,
+}
+
+impl CodexAssistantMetadata {
+    pub fn from_item(item: &Value) -> Self {
+        Self {
+            phase: item.get("phase")
+                .and_then(Value::as_str)
+                .filter(|phase| !phase.is_empty())
+                .map(str::to_owned),
+            memory_citation: item.get("memoryCitation")
+                .or_else(|| item.get("memory_citation"))
+                .and_then(|citation| serde_json::from_value(citation.clone()).ok()),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum EngineEvent {
     /// Streaming text delta (append).
     Delta(String),
+    /// Codex assistant text with its native item identity and optional phase.
+    CodexDelta {
+        text: String,
+        item_id: String,
+        phase: Option<String>,
+    },
+    /// A complete Codex assistant item that did not stream deltas.
+    CodexMessage {
+        text: String,
+        item_id: Option<String>,
+        metadata: CodexAssistantMetadata,
+    },
+    /// Completion metadata for an assistant item whose text was already delivered.
+    CodexItemMetadata { item_id: String, metadata: CodexAssistantMetadata },
     /// Reasoning/thinking delta (append).
     Thinking(String),
     /// A completed message block (role, text). `path` carries the target

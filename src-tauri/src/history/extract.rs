@@ -409,17 +409,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         if row.role == "__usage__" {
             if let Some((_, index)) = usage_target.filter(|(scope, _)| *scope == row.request_scope) {
                 let last = &mut messages[index];
-                let mut new_usage = row.usage;
-                if let (Some(prev), Some(next)) = (last.usage.as_ref(), new_usage.as_mut()) {
-                    if let (Some(mcw), Some(obj)) =
-                        (prev.get("model_context_window"), next.as_object_mut())
-                    {
-                        if !obj.contains_key("model_context_window") {
-                            obj.insert("model_context_window".to_string(), mcw.clone());
-                        }
-                    }
-                }
-                last.usage = new_usage;
+                replace_usage(&mut last.usage, row.usage);
             }
             continue;
         }
@@ -473,7 +463,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             None
         });
         seq += 1;
-        if matches!(row.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE) {
+        if matches!(row.role.as_str(), "assistant" | "context_summary" | COMPACT_SUMMARY_ROLE) {
             usage_target = Some((row.request_scope, messages.len()));
         }
         // Keep both records for forks and pagination. Only the immediately
@@ -495,6 +485,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             role: row.role,
             text: row.text,
             ts: row.ts,
+            assistant_phase: row.assistant_phase,
             path: row.path,
             tool_call_id: call_id,
             args: row.args,
@@ -733,6 +724,17 @@ fn pi_blob_base64(engine: &str, hash: &str, mime: &str) -> Option<String> {
     Some(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
+fn replace_usage(previous: &mut Option<Value>, mut next: Option<Value>) {
+    if let (Some(window), Some(obj)) = (
+        previous.as_ref().and_then(|v| v.get("model_context_window")),
+        next.as_mut().and_then(Value::as_object_mut),
+    ) {
+        obj.entry("model_context_window")
+            .or_insert_with(|| window.clone());
+    }
+    *previous = next;
+}
+
 /// Codex token_count `info` → occupancy + the window the CLI actually used.
 /// last_token_usage is this request; total_token_usage is session-billed
 /// cumulative and must not fill the context bar.
@@ -786,6 +788,7 @@ struct LineRow {
     request_scope: usize,
     /// The native turn identity agrees with this command or compaction marker.
     confirmed_compact: bool,
+    assistant_phase: Option<String>,
     text: String,
     ts: Option<String>,
     path: Option<String>,
@@ -812,6 +815,7 @@ impl LineRow {
             role: role.to_string(),
             request_scope: 0,
             confirmed_compact: false,
+            assistant_phase: None,
             text,
             ts,
             path: None,
@@ -950,7 +954,7 @@ fn normalize_extracted_row(
     mut row: LineRow,
     accepted_internal_frames: &HashSet<String>,
 ) -> Option<LineRow> {
-    if row.role == COMPACT_SUMMARY_ROLE {
+    if matches!(row.role.as_str(), COMPACT_SUMMARY_ROLE | "context_summary") {
         // An exact copy of an accepted frame stays hidden even in a hook
         // summary. An empty marker still records where compaction happened.
         row.text = strip_recorded_internal_frames(row.text, accepted_internal_frames);
@@ -1189,7 +1193,17 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
             if !user_row_is_visible(&text, !collected.is_empty()) {
                 Vec::new()
             } else {
-                vec![collected.into_row(&role, text, ts)]
+                vec![LineRow {
+                    assistant_phase: if role == "assistant" {
+                        payload
+                            .get("phase")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    },
+                    ..collected.into_row(&role, text, ts)
+                }]
             }
         }
         "event_msg" => {
@@ -3610,6 +3624,40 @@ mod tests {
             claude_user("你好", false),
         ];
         assert_eq!(claude_texts(&lines), ["你好"]);
+    }
+
+    #[test]
+    fn codex_assistant_phase_survives_history_serialization() {
+        let items = [
+            serde_json::json!({ "role": "user", "phase": "commentary", "text": "Request" }),
+            serde_json::json!({ "role": "assistant", "phase": "commentary", "text": "Checking" }),
+            serde_json::json!({ "role": "assistant", "phase": "final_answer", "text": "Answer" }),
+            serde_json::json!({ "role": "assistant", "text": "Legacy answer" }),
+        ];
+        let rows = items
+            .into_iter()
+            .flat_map(|item| {
+                let line = serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": item["role"],
+                        "phase": item.get("phase"),
+                        "content": [{ "type": "output_text", "text": item["text"] }]
+                    }
+                });
+                extract_codex_line(&line, ImageMode::Collect)
+            })
+            .collect();
+        let session = fold_rows(rows);
+        let serialized = serde_json::to_value(&session.messages).unwrap();
+
+        assert_eq!(serialized.as_array().unwrap().len(), 4);
+        assert!(serialized[0].get("assistantPhase").is_none());
+        assert_eq!(serialized[1]["assistantPhase"], "commentary");
+        assert_eq!(serialized[2]["assistantPhase"], "final_answer");
+        assert!(serialized[3].get("assistantPhase").is_none());
+        assert_eq!(serialized[3]["text"], "Legacy answer");
     }
 
     #[test]

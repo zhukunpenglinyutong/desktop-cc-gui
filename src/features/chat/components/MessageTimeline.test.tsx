@@ -10,6 +10,7 @@ import { useBotStore } from "@/features/bots/bot-store";
 import type { BotConfig, Message } from "@/lib/ipc";
 import { EMPTY_SESSION, runRouting, untrackRun, type SessionState } from "../store/stream";
 import { handleEngineEvents, settledRuns } from "../store/engine-events";
+import { SessionScope } from "../split/session-scope";
 import { sha256Hex } from "@/lib/sha256";
 import i18n from "@/lib/i18n";
 import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
@@ -42,7 +43,7 @@ vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: (options: { count: number; getItemKey: (index: number) => string | number }) => {
     searchHarness.itemKey = options.getItemKey;
     return {
-      getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ index, key: index, start: index * 72 })),
+      getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ index, key: options.getItemKey(index), start: index * 72 })),
       getTotalSize: () => options.count * 72,
       measureElement: () => {},
       scrollToIndex: searchHarness.scrollToIndex,
@@ -1436,6 +1437,740 @@ describe("chat column width (宽幕布)", () => {
     // Live toggle: the mounted timeline follows the store slice.
     await act(async () => useChatStore.setState({ wideLayout: false }));
     expect(inner.className).toContain(NARROW);
+  });
+});
+
+describe("Codex process disclosure", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(async () => {
+    await i18n.changeLanguage("zh");
+    useChatStore.setState({ thinkingAutoCollapse: true });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    useChatStore.setState({ thinkingAutoCollapse: true });
+  });
+
+  async function renderTimeline(messages: Message[], streaming: boolean, engine = "codex") {
+    await act(async () => {
+      root.render(
+        <SessionScope session={{ engine, sessionId: "process-session", workspacePath: "/ws" }}>
+          <MessageTimeline
+            session={{ ...EMPTY_SESSION, messages, streaming }}
+            streaming={streaming}
+            onLoadEarlier={() => {}}
+            workspacePath="/ws"
+          />
+        </SessionScope>,
+      );
+    });
+  }
+
+  function visibleText() {
+    const copy = container.cloneNode(true) as HTMLDivElement;
+    copy.querySelectorAll('[aria-hidden="true"]').forEach((element) => element.remove());
+    return copy.textContent ?? "";
+  }
+
+  const citation = [
+    "<oai-mem-citation>",
+    "<citation_entries>",
+    "MEMORY.md:302-302|note=[installer binary verification]",
+    "</citation_entries>",
+    "<rollout_ids>",
+    "4fea259a-1b05-4aea-9f78-bbf659fa6e9e",
+    "</rollout_ids>",
+    "</oai-mem-citation>",
+  ].join("\n");
+
+  it("opens the original Codex summary and sources from one paired compaction line", async () => {
+    await renderTimeline([
+      { seq: 1, role: "user", text: "/compact", ts: null },
+      { seq: 2, role: COMPACT_SUMMARY_ROLE, compactCommandSeq: 1, text: `已整理报表。\n\n${citation}`, ts: null },
+    ], false);
+    const lines = container.querySelectorAll('[data-testid="compaction-curtain"]');
+    expect(lines).toHaveLength(1);
+    expect(lines[0].textContent).toContain("已压缩上下文");
+    expect(visibleText()).not.toContain("已整理报表。");
+    const button = lines[0].closest("button")!;
+    await act(async () => button.click());
+    expect(visibleText()).toContain("已整理报表。");
+    expect(visibleText()).not.toContain("oai-mem-citation");
+    const sources = [...container.querySelectorAll("button")].find(element => element.textContent?.includes("记忆引用"))!;
+    await act(async () => sources.click());
+    expect(visibleText()).toContain("MEMORY.md");
+    await act(async () => button.click());
+    expect(visibleText()).not.toContain("已整理报表。");
+  });
+
+  it("keeps Codex memory references collapsed until the user expands them", async () => {
+    const text = `已完成修复。\n\n${citation}`;
+    await renderTimeline([
+      { seq: 1, role: "user", text: "请修复", ts: null },
+      { seq: 2, role: "assistant", text, ts: null, assistantPhase: "final_answer" },
+    ], false);
+
+    const button = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+      .find((element) => element.textContent?.includes("记忆引用"));
+    expect(button).toBeDefined();
+    expect(button?.getAttribute("aria-expanded")).toBe("false");
+    expect(visibleText()).toContain("已完成修复。");
+    expect(visibleText()).not.toContain("MEMORY.md:302-302");
+    expect(visibleText()).not.toContain("oai-mem-citation");
+
+    await act(async () => button!.click());
+    expect(button?.getAttribute("aria-expanded")).toBe("true");
+    expect(visibleText()).toContain("MEMORY.md");
+    expect(visibleText()).toContain("302");
+    expect(visibleText()).toContain("installer binary verification");
+    expect(visibleText()).toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
+    expect(visibleText()).not.toContain("<oai-mem-citation>");
+    expect(text).toBe(`已完成修复。\n\n${citation}`);
+  });
+
+  it("keeps historical Codex memory references available during a later turn", async () => {
+    await renderTimeline([
+      { seq: 1, role: "user", text: "上一轮", ts: null },
+      { seq: 2, role: "assistant", text: `此前的答复。\n\n${citation}`, ts: null, assistantPhase: "final_answer" },
+      { seq: 3, role: "user", text: "继续提问", ts: null },
+      { seq: 4, role: "assistant", text: "正在处理。", ts: null, live: true },
+    ], true);
+
+    const button = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+      .find((element) => element.textContent?.includes("记忆引用"));
+    expect(button?.getAttribute("aria-expanded")).toBe("false");
+    expect(visibleText()).toContain("此前的答复。");
+    expect(visibleText()).not.toContain("MEMORY.md:302-302");
+    await act(async () => button!.click());
+    expect(visibleText()).toContain("MEMORY.md");
+    expect(visibleText()).toContain("installer binary verification");
+    expect(visibleText()).toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
+  });
+
+  it("reveals every citation entry and rollout ID in a multi-source reference", async () => {
+    const multiCitation = [
+      "<oai-mem-citation>",
+      "<citation_entries>",
+      "MEMORY.md:120-120|note=[history refresh]",
+      "rollout_summaries/example.md:4-5|note=[earlier result]",
+      "</citation_entries>",
+      "<rollout_ids>",
+      "4fea259a-1b05-4aea-9f78-bbf659fa6e9e",
+      "01a23141-1cc2-7e90-bec6-2a4873320c17",
+      "</rollout_ids>",
+      "</oai-mem-citation>",
+    ].join("\n");
+    await renderTimeline([
+      { seq: 1, role: "user", text: "请检查", ts: null },
+      { seq: 2, role: "assistant", text: `已检查。\n\n${multiCitation}`, ts: null, assistantPhase: "final_answer" },
+    ], false);
+
+    const button = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+      .find((element) => element.textContent?.includes("记忆引用"));
+    expect(button?.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => button!.click());
+    expect(visibleText()).toContain("MEMORY.md");
+    expect(visibleText()).toContain("120");
+    expect(visibleText()).toContain("history refresh");
+    expect(visibleText()).toContain("rollout_summaries/example.md");
+    expect(visibleText()).toContain("earlier result");
+    expect(visibleText()).toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
+    expect(visibleText()).toContain("01a23141-1cc2-7e90-bec6-2a4873320c17");
+    expect(visibleText()).not.toContain("<citation_entries>");
+  });
+
+  it("makes a separate citation-only Codex message inspectable without an empty answer", async () => {
+    await renderTimeline([
+      { seq: 1, role: "user", text: "请修复", ts: null },
+      { seq: 2, role: "assistant", text: "最终答复。", ts: null, assistantPhase: "final_answer" },
+      { seq: 3, role: "assistant", text: citation, ts: null, assistantPhase: "final_answer" },
+    ], false);
+
+    const button = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+      .find((element) => element.textContent?.includes("记忆引用"));
+    expect(button?.getAttribute("aria-expanded")).toBe("false");
+    expect(visibleText()).toContain("最终答复。");
+    expect(container.querySelectorAll(".message-copy-btn")).toHaveLength(2);
+    await act(async () => button!.click());
+    expect(visibleText()).toContain("MEMORY.md");
+    expect(visibleText()).toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
+  });
+
+  it("displays the historical citation row's turn totals on its visible answer", async () => {
+    await renderTimeline([
+      { seq: 1, role: "user", text: "上一个问题", ts: null },
+      { seq: 2, role: "assistant", text: "上一次答复", ts: null, usage: { output_tokens: 29 } },
+      { seq: 3, role: "user", text: "当前问题", ts: null },
+      { seq: 4, role: "assistant", text: "本次答复", ts: null, assistantPhase: "final_answer", durationMs: 1100 },
+      { seq: 5, role: "assistant", text: citation, ts: null, usage: { output_tokens: 456 }, durationMs: 12400 },
+    ], false);
+
+    const previous = container.querySelector('[data-index="1"]');
+    const current = container.querySelector('[data-index="3"]');
+    const citationRow = container.querySelector('[data-index="4"]');
+    expect(previous?.textContent).toContain("上一次答复");
+    expect(previous?.textContent).toContain("↓29");
+    expect(previous?.textContent).not.toContain("↓456");
+    expect(current?.textContent).toContain("本次答复");
+    expect(current?.textContent).toContain("↓456");
+    expect(current?.textContent).toContain("耗时 12.4s");
+    expect(citationRow?.textContent).not.toContain("↓456");
+    const button = citationRow?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(button?.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => button!.click());
+    expect(visibleText()).toContain("MEMORY.md:302-302");
+  });
+
+  it("keeps a citation-only turn's totals out of the previous answer", async () => {
+    await renderTimeline([
+      { seq: 1, role: "user", text: "回答问题", ts: null },
+      { seq: 2, role: "assistant", text: "上一轮唯一的答复", ts: null, usage: { output_tokens: 29 } },
+      { seq: 3, role: "user", text: "下一轮", ts: null },
+      { seq: 4, role: "assistant", text: citation, ts: null, usage: { output_tokens: 456 }, durationMs: 12400 },
+    ], false);
+
+    const previous = container.querySelector('[data-index="1"]');
+    expect(previous?.textContent).toContain("上一轮唯一的答复");
+    expect(previous?.textContent).toContain("↓29");
+    expect(previous?.textContent).not.toContain("↓456");
+    expect(previous?.textContent).not.toContain("耗时 12.4s");
+  });
+
+  it("does not add a memory reference control to user or quoted code examples", async () => {
+    const quoted = `示例：\n\n\`\`\`xml\n${citation}\n\`\`\``;
+    await renderTimeline([
+      { seq: 1, role: "user", text: `请解释：\n\n${citation}`, ts: null },
+      { seq: 2, role: "assistant", text: quoted, ts: null, assistantPhase: "final_answer" },
+    ], false);
+
+    expect(container.querySelector("pre code")?.textContent).toContain("<oai-mem-citation>");
+    expect(visibleText()).toContain("MEMORY.md:302-302");
+    expect([...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+      .some((element) => element.textContent?.includes("记忆引用"))).toBe(false);
+  });
+
+  it("makes memory references in a folded commentary available after opening the process", async () => {
+    await renderTimeline([
+      { seq: 1, role: "user", text: "请检查", ts: null },
+      { seq: 2, role: "assistant", text: `先检查。\n\n${citation}`, ts: null, assistantPhase: "commentary" },
+      { seq: 3, role: "tool", text: "Read", ts: null },
+      { seq: 4, role: "assistant", text: "检查完成。", ts: null, assistantPhase: "final_answer" },
+    ], false);
+
+    const process = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+      .find((element) => !element.textContent?.includes("记忆引用"));
+    expect(process?.getAttribute("aria-expanded")).toBe("false");
+    expect(visibleText()).toContain("检查完成。");
+    await act(async () => process!.click());
+
+    const button = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+      .find((element) => element.textContent?.includes("记忆引用"));
+    expect(button?.getAttribute("aria-expanded")).toBe("false");
+    expect(visibleText()).toContain("先检查。");
+    expect(visibleText()).not.toContain("MEMORY.md:302-302");
+    await act(async () => button!.click());
+    expect(visibleText()).toContain("MEMORY.md");
+    expect(visibleText()).toContain("installer binary verification");
+  });
+
+  it("shows a Codex context summary and its sources inside the process and copies the final answer", async () => {
+    const body = "The tables now contain the final figures.";
+    const finalAnswer = "Here is the summary of the report.";
+    await renderTimeline([
+      { seq: 1, role: "user", text: "Prepare a report", ts: null },
+      { seq: 2, role: "context_summary", text: `${body}\n\n${citation}`, ts: null },
+      { seq: 3, role: "thinking", text: "Checking the figures", ts: null },
+      { seq: 4, role: "assistant", assistantPhase: "final_answer", text: finalAnswer, ts: null },
+    ], false);
+
+    expect(visibleText()).toContain(finalAnswer);
+    expect(visibleText()).not.toContain(body);
+    expect(visibleText()).not.toContain("记忆引用");
+    const copies = [...container.querySelectorAll<HTMLButtonElement>(".message-copy-btn")];
+    expect(copies).toHaveLength(2);
+    const previousClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      await act(async () => copies[1].click());
+      expect(writeText).toHaveBeenCalledWith(finalAnswer);
+    } finally {
+      if (previousClipboard) Object.defineProperty(navigator, "clipboard", previousClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+
+    const process = container.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(process?.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => process!.click());
+    expect(visibleText()).toContain("上下文摘要");
+    expect(visibleText()).toContain(body);
+    const sources = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+      .find((button) => button.textContent?.includes("记忆引用"));
+    expect(sources?.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => sources!.click());
+    expect(visibleText()).toContain("MEMORY.md:302-302");
+    expect(visibleText()).toContain("installer binary verification");
+    expect(visibleText()).toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
+  });
+
+  it("does not show Codex memory citation metadata after the final answer", async () => {
+    const text = `已完成修复。\n\n${citation}`;
+    await renderTimeline([
+      { seq: 1, role: "user", text: "请修复", ts: null },
+      { seq: 2, role: "assistant", text, ts: null, assistantPhase: "final_answer" },
+    ], false);
+
+    expect(visibleText()).toContain("已完成修复。");
+    expect(visibleText()).not.toContain("oai-mem-citation");
+    expect(visibleText()).not.toContain("MEMORY.md:302-302");
+    expect(visibleText()).not.toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
+  });
+
+  it("does not show Codex memory citation metadata in historical messages", async () => {
+    const historical = `此前的答复。\n\n${citation}`;
+    const historicalMessage: Message = { seq: 2, role: "assistant", text: historical, ts: null };
+    await renderTimeline([
+      { seq: 1, role: "user", text: "上一轮问题", ts: null },
+      historicalMessage,
+      { seq: 3, role: "user", text: "继续提问", ts: null },
+      { seq: 4, role: "assistant", text: "正在处理。", ts: null, live: true },
+    ], true);
+
+    expect(visibleText()).toContain("此前的答复。");
+    expect(visibleText()).not.toContain("oai-mem-citation");
+    expect(visibleText()).not.toContain("MEMORY.md:302-302");
+    expect(historicalMessage.text).toBe(historical);
+  });
+
+  it("does not show a single-line Codex memory citation with an empty rollout list", async () => {
+    const compact = "<oai-mem-citation> <citation_entries> MEMORY.md:302-302|note=[installer binary verification] </citation_entries> <rollout_ids> </rollout_ids> </oai-mem-citation>";
+    await renderTimeline([
+      { seq: 1, role: "user", text: "请修复", ts: null },
+      { seq: 2, role: "assistant", text: `已完成。\n\n${compact}`, ts: null, assistantPhase: "final_answer" },
+    ], false);
+
+    expect(visibleText()).toContain("已完成。");
+    expect(visibleText()).not.toContain("oai-mem-citation");
+    expect(visibleText()).not.toContain("MEMORY.md:302-302");
+  });
+
+  it("does not expose split Codex memory citation metadata during streaming", async () => {
+    const chunks = ["<oa", "i-mem-cit", "ation>\n<citation_entries>\n", "MEMORY.md:302-302|note=[installer binary verification]\n</citation_entries>\n", "<rollout_ids>\n4fea259a-1b05-4aea-9f78-bbf659fa6e9e\n</rollout_ids>\n</oai-mem-citation>"];
+    let text = "答复。\n\n";
+    for (const chunk of chunks) {
+      text += chunk;
+      await renderTimeline([
+        { seq: 1, role: "user", text: "请修复", ts: null },
+        { seq: 2, role: "assistant", text, ts: null, live: true },
+      ], true);
+      expect(visibleText()).not.toContain("<oa");
+      expect(visibleText()).not.toContain("MEMORY.md:302-302");
+      expect(visibleText()).not.toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
+    }
+
+    await renderTimeline([
+      { seq: 1, role: "user", text: "请修复", ts: null },
+      { seq: 2, role: "assistant", text, ts: null, assistantPhase: "final_answer" },
+    ], false);
+    expect(visibleText()).toContain("答复。");
+    expect(visibleText()).not.toContain("oai-mem-citation");
+  });
+
+  it.each([
+    {
+      source: "legacy text",
+      message: { text: `已完成修复。\n\n${citation}` },
+      body: "已完成修复。\n\n",
+      location: "MEMORY.md:302-302",
+      note: "installer binary verification",
+    },
+    {
+      source: "structured item metadata",
+      message: {
+        text: "已完成修复。",
+        memoryCitation: {
+          entries: [{ path: "MEMORY.md", lineStart: 2, lineEnd: 4, note: "structured source" }],
+          threadIds: ["4fea259a-1b05-4aea-9f78-bbf659fa6e9e"],
+        },
+      },
+      body: "已完成修复。",
+      location: "MEMORY.md:2-4",
+      note: "structured source",
+    },
+  ])("opens a citation from $source and copies only the Codex answer", async ({ message, body, location, note }) => {
+    const previousClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      await renderTimeline([
+        { seq: 1, role: "user", text: "请修复", ts: null },
+        { seq: 2, role: "assistant", ts: null, assistantPhase: "final_answer", ...message },
+      ], false);
+      const citationButton = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+        .find((button) => button.textContent?.includes("记忆引用"));
+      expect(citationButton?.getAttribute("aria-expanded")).toBe("false");
+      expect(visibleText()).not.toContain(location);
+      await act(async () => citationButton!.click());
+      expect(visibleText()).toContain(location);
+      expect(visibleText()).toContain(note);
+      expect(visibleText()).toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
+      const buttons = [...container.querySelectorAll<HTMLButtonElement>(".message-copy-btn")];
+      expect(buttons).toHaveLength(2);
+      await act(async () => buttons[1].click());
+      expect(writeText).toHaveBeenCalledWith(body);
+    } finally {
+      if (previousClipboard) Object.defineProperty(navigator, "clipboard", previousClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("keeps citation-only metadata inspectable without an empty assistant bubble", async () => {
+    await renderTimeline([
+      { seq: 1, role: "user", text: "请修复", ts: null },
+      { seq: 2, role: "assistant", text: citation, ts: null, assistantPhase: "final_answer" },
+    ], false);
+
+    expect(visibleText()).toContain("请修复");
+    expect(visibleText()).not.toContain("oai-mem-citation");
+    const button = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+      .find((element) => element.textContent?.includes("记忆引用"));
+    expect(button?.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelectorAll(".message-copy-btn")).toHaveLength(1);
+    await act(async () => button!.click());
+    expect(visibleText()).toContain("MEMORY.md");
+    expect(visibleText()).toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
+  });
+
+  it("shows a memory citation example inside a Markdown code fence unchanged", async () => {
+    const text = `示例：\n\n\`\`\`xml\n${citation}\n\`\`\``;
+    await renderTimeline([
+      { seq: 1, role: "user", text: "展示示例", ts: null },
+      { seq: 2, role: "assistant", text, ts: null, assistantPhase: "final_answer" },
+    ], false);
+
+    const code = container.querySelector("pre code");
+    expect(code?.textContent).toContain("<oai-mem-citation>");
+    expect(code?.textContent).toContain("MEMORY.md:302-302");
+    expect(code?.textContent).toContain("4fea259a-1b05-4aea-9f78-bbf659fa6e9e");
+  });
+
+  it("keeps incomplete memory citation text visible after the turn ends", async () => {
+    const text = "示例标签：\n\n<oai-mem-citation>\n这不是完整的引用数据";
+    await renderTimeline([
+      { seq: 1, role: "user", text: "展示示例", ts: null },
+      { seq: 2, role: "assistant", text, ts: null, assistantPhase: "final_answer" },
+    ], false);
+
+    expect(visibleText()).toContain("<oai-mem-citation>");
+    expect(visibleText()).toContain("这不是完整的引用数据");
+  });
+
+  it("keeps user messages and other engines' memory citation text unchanged", async () => {
+    const user = `请解释：\n\n${citation}`;
+    await renderTimeline([{ seq: 1, role: "user", text: user, ts: null }], false);
+    expect(visibleText()).toContain("<oai-mem-citation>");
+    expect(visibleText()).toContain("MEMORY.md:302-302");
+
+    await renderTimeline([
+      { seq: 1, role: "user", text: "请解释", ts: null },
+      { seq: 2, role: "assistant", text: `其他引擎的答复。\n\n${citation}`, ts: null },
+    ], false, "claude");
+    expect(visibleText()).toContain("其他引擎的答复。");
+    expect(visibleText()).toContain("<oai-mem-citation>");
+    expect(visibleText()).toContain("MEMORY.md:302-302");
+  });
+
+  it("folds completed commentary, thinking, and tools while keeping the final answer visible", async () => {
+    const markdown = "先核查 **工作区**\n\n- `配置文件`";
+    const commentary: Message & { assistantPhase: "commentary" } = {
+      seq: 2, role: "assistant", text: markdown, ts: null, assistantPhase: "commentary",
+    };
+    const laterCommentary: Message & { assistantPhase: "commentary" } = {
+      seq: 5, role: "assistant", text: "已核查第二项", ts: null, assistantPhase: "commentary", live: true,
+    };
+    const activeMessages: Message[] = [
+      { seq: 1, role: "user", text: "检查项目", ts: null },
+      commentary,
+      { seq: 3, role: "thinking", text: "分析执行步骤", ts: null },
+      { seq: 4, role: "tool", text: "Read", ts: null },
+      laterCommentary,
+    ];
+
+    await renderTimeline(activeMessages, true);
+    expect(visibleText()).toContain("先核查");
+    expect(visibleText()).toContain("分析执行步骤");
+    expect(visibleText()).toContain("Read");
+
+    const finalAnswer: Message & { assistantPhase: "final_answer" } = {
+      seq: 6, role: "assistant", text: "最终答复：检查完成", ts: null, assistantPhase: "final_answer",
+    };
+    const completedMessages = [...activeMessages.map((message) => ({ ...message, live: false })), finalAnswer];
+    await renderTimeline(completedMessages, false);
+
+    const headers = container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]");
+    expect(headers).toHaveLength(1);
+    const header = headers[0];
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(header.nextElementSibling?.getAttribute("aria-hidden")).toBe("true");
+    expect(visibleText()).toContain("最终答复：检查完成");
+    expect(visibleText()).not.toContain("先核查");
+    expect(visibleText()).not.toContain("分析执行步骤");
+    expect(visibleText()).not.toContain("Read");
+    expect(visibleText()).not.toContain("已核查第二项");
+
+    await act(async () => header.click());
+    expect(header.getAttribute("aria-expanded")).toBe("true");
+    const processBody = header.nextElementSibling;
+    const processText = processBody?.textContent;
+    expect(processBody?.querySelector("strong")?.textContent).toBe("工作区");
+    expect(processBody?.querySelector("code")?.textContent).toBe("配置文件");
+    expect(completedMessages[1].text).toBe(markdown);
+    expect(commentary.text).toBe(markdown);
+    expect(processText).toContain("分析执行步骤");
+    expect(processText).toContain("Read");
+    expect(processText).toContain("已核查第二项");
+    expect(visibleText()).toContain("最终答复：检查完成");
+  });
+
+  it("preserves a manually expanded process when earlier commentary joins it at turn end", async () => {
+    const commentary: Message & { assistantPhase: "commentary" } = {
+      seq: 2, role: "assistant", text: "先检查文件", ts: null, assistantPhase: "commentary",
+    };
+    const activeMessages: Message[] = [
+      { seq: 1, role: "user", text: "检查项目", ts: null },
+      commentary,
+      { seq: 3, role: "thinking", text: "分析依赖", ts: null },
+      { seq: 4, role: "tool", text: "Read", ts: null },
+    ];
+    await renderTimeline(activeMessages, true);
+
+    const liveHeader = container.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(liveHeader?.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => liveHeader!.click());
+    expect(liveHeader?.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => liveHeader!.click());
+    expect(liveHeader?.getAttribute("aria-expanded")).toBe("true");
+
+    const finalAnswer: Message & { assistantPhase: "final_answer" } = {
+      seq: 5, role: "assistant", text: "检查完成", ts: null, assistantPhase: "final_answer",
+    };
+    await renderTimeline([...activeMessages, finalAnswer], false);
+
+    const headers = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")];
+    expect(headers).toHaveLength(1);
+    expect(headers[0].getAttribute("aria-expanded")).toBe("true");
+    expect(headers[0].nextElementSibling?.getAttribute("aria-hidden")).toBe("false");
+    expect(visibleText()).toContain("先检查文件");
+    expect(visibleText()).toContain("分析依赖");
+    expect(visibleText()).toContain("Read");
+    expect(visibleText()).toContain("检查完成");
+  });
+
+  const separateToolGroups: Message[] = [
+    { seq: 1, role: "user", text: "检查项目", ts: null },
+    { seq: 2, role: "tool", text: "Read", ts: null },
+    { seq: 3, role: "assistant", text: "继续搜索", ts: null, assistantPhase: "commentary" },
+    { seq: 4, role: "tool", text: "Search", ts: null, result: "搜索命中配置文件" },
+  ];
+  const finalAnswer: Message = { seq: 5, role: "assistant", text: "检查完成", ts: null, assistantPhase: "final_answer" };
+
+  it("automatically folds a group after the user closes tool details during a live update", async () => {
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "检查项目", ts: null },
+      { seq: 2, role: "tool", text: "Read", ts: null, result: "已读取配置文件" },
+    ];
+    await renderTimeline(messages, true);
+    const detailsButton = (label: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+    await act(async () => detailsButton(i18n.t("chat.toolCallExpand")).click());
+    expect(visibleText()).toContain("已读取配置文件");
+
+    const updated: Message[] = [...messages, { seq: 3, role: "tool", text: "Search", ts: null }];
+    await renderTimeline(updated, true);
+    expect(visibleText()).toContain("Search");
+    await act(async () => detailsButton(i18n.t("chat.toolCallCollapse")).click());
+    expect(visibleText()).not.toContain("已读取配置文件");
+
+    await renderTimeline([...updated, finalAnswer], false);
+    expect(container.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false");
+    expect(visibleText()).toContain("检查完成");
+  });
+
+  it("keeps an explicitly opened second tool group and its result visible after the groups merge", async () => {
+    await renderTimeline(separateToolGroups, true);
+    const searchRow = container.querySelector('[data-index="3"]')!;
+    const group = searchRow.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(group.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => group.click());
+    expect(group.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => group.click());
+    expect(group.getAttribute("aria-expanded")).toBe("true");
+    const details = searchRow.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("chat.toolCallExpand")}"]`)!;
+    await act(async () => details.click());
+    expect(visibleText()).toContain("搜索命中配置文件");
+
+    await renderTimeline([...separateToolGroups, finalAnswer], false);
+    const merged = container.querySelector('[data-index="1"]')!;
+    expect(merged.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("true");
+    expect(visibleText()).toContain("Read");
+    expect(visibleText()).toContain("Search");
+    expect(visibleText()).toContain("搜索命中配置文件");
+    expect(visibleText()).toContain("检查完成");
+  });
+
+  it("automatically folds merged groups when neither group was manually expanded", async () => {
+    await renderTimeline(separateToolGroups, true);
+    expect(visibleText()).toContain("Search");
+    await renderTimeline([...separateToolGroups, finalAnswer], false);
+    const merged = container.querySelector('[data-index="1"]')!;
+    expect(merged.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false");
+    expect(visibleText()).not.toContain("Search");
+    expect(visibleText()).toContain("检查完成");
+  });
+
+  it.each([
+    { action: "keeps the second tool details open", collapseGroup: false, expectedExpanded: "true", resultVisible: true },
+    { action: "honors a later click to collapse the second group", collapseGroup: true, expectedExpanded: "false", resultVisible: false },
+  ])("$action when the tool groups merge", async ({ collapseGroup, expectedExpanded, resultVisible }) => {
+    await renderTimeline(separateToolGroups, true);
+    const searchRow = container.querySelector('[data-index="3"]')!;
+    const details = searchRow.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("chat.toolCallExpand")}"]`)!;
+    await act(async () => details.click());
+    expect(visibleText()).toContain("搜索命中配置文件");
+    if (collapseGroup) {
+      const group = searchRow.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+      await act(async () => group.click());
+      expect(group.getAttribute("aria-expanded")).toBe("false");
+    }
+
+    await renderTimeline([...separateToolGroups, finalAnswer], false);
+    const merged = container.querySelector('[data-index="1"]')!;
+    expect(merged.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe(expectedExpanded);
+    expect(visibleText().includes("搜索命中配置文件")).toBe(resultVisible);
+    expect(visibleText()).toContain("检查完成");
+  });
+
+  it("keeps an interrupted history process folded while a new turn starts", async () => {
+    const commentary: Message & { assistantPhase: "commentary" } = {
+      seq: 2, role: "assistant", text: "上一轮的过程", ts: null, assistantPhase: "commentary",
+    };
+    const lastCommentary: Message & { assistantPhase: "commentary" } = {
+      seq: 5, role: "assistant", text: "上一轮最后的说明", ts: null, assistantPhase: "commentary",
+    };
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "上一轮请求", ts: null },
+      commentary,
+      { seq: 3, role: "thinking", text: "上一轮思考", ts: null },
+      { seq: 4, role: "tool", text: "Read", ts: null },
+      lastCommentary,
+      { seq: 6, role: "user", text: "新的请求", ts: null },
+    ];
+
+    await renderTimeline(messages, true);
+    const oldHeader = container.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(oldHeader?.getAttribute("aria-expanded")).toBe("false");
+    expect(visibleText()).not.toContain("上一轮的过程");
+    expect(visibleText()).toContain("上一轮最后的说明");
+    expect(visibleText()).not.toContain("上一轮思考");
+    expect(visibleText()).not.toContain("Read");
+
+    await renderTimeline([
+      ...messages,
+      { seq: 7, role: "thinking", text: "新一轮思考", ts: null, live: true },
+    ], true);
+    const headers = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")];
+    expect(headers.map((header) => header.getAttribute("aria-expanded"))).toEqual(["false", "true"]);
+    expect(visibleText()).toContain("上一轮最后的说明");
+    expect(visibleText()).not.toContain("上一轮思考");
+    expect(visibleText()).not.toContain("Read");
+    expect(visibleText()).toContain("新一轮思考");
+  });
+
+  it("keeps every process expanded after a multi-stage turn when auto-collapse is off", async () => {
+    useChatStore.setState({ thinkingAutoCollapse: false });
+    const firstCommentary: Message & { assistantPhase: "commentary" } = {
+      seq: 3, role: "assistant", text: "已读取文件", ts: null, assistantPhase: "commentary",
+    };
+    const partialAnswer: Message & { assistantPhase: "partial_answer" } = {
+      seq: 4, role: "assistant", text: "阶段性答复", ts: null, assistantPhase: "partial_answer",
+    };
+    const secondCommentary: Message & { assistantPhase: "commentary" } = {
+      seq: 6, role: "assistant", text: "继续检查结果", ts: null, assistantPhase: "commentary",
+    };
+    const activeMessages: Message[] = [
+      { seq: 1, role: "user", text: "检查项目", ts: null },
+      { seq: 2, role: "tool", text: "Read", ts: null },
+      firstCommentary,
+      partialAnswer,
+      { seq: 5, role: "tool", text: "Search", ts: null },
+      secondCommentary,
+    ];
+
+    await renderTimeline(activeMessages, true);
+    const expandedStates = () => [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+      .map((header) => header.getAttribute("aria-expanded"));
+    expect(expandedStates()).toEqual(["true", "true"]);
+    expect(visibleText()).toContain("阶段性答复");
+
+    const finalAnswer: Message & { assistantPhase: "final_answer" } = {
+      seq: 7, role: "assistant", text: "最终答复", ts: null, assistantPhase: "final_answer",
+    };
+    await renderTimeline([...activeMessages, finalAnswer], false);
+    expect(expandedStates()).toEqual(["true", "true"]);
+    expect(visibleText()).toContain("Read");
+    expect(visibleText()).toContain("Search");
+    expect(visibleText()).toContain("已读取文件");
+    expect(visibleText()).toContain("继续检查结果");
+    expect(visibleText()).toContain("阶段性答复");
+    expect(visibleText()).toContain("最终答复");
+  });
+
+  it("keeps the active process open across a hidden auto-compaction resume prompt", async () => {
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "检查项目", ts: null },
+      { seq: 2, role: "tool", text: "Read", ts: null },
+    ];
+    await renderTimeline(messages, true);
+    expect(container.querySelector<HTMLButtonElement>("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("true");
+    expect(visibleText()).toContain("Read");
+
+    const resumeText = i18n.t("chat.autoCompactResume");
+    await renderTimeline([
+      ...messages,
+      { seq: 3, role: "user", text: resumeText, ts: null },
+      { seq: 4, role: "thinking", text: "继续检查结果", ts: null, live: true },
+    ], true);
+
+    const headers = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")];
+    expect(headers).toHaveLength(1);
+    expect(headers[0].getAttribute("aria-expanded")).toBe("true");
+    expect(visibleText()).toContain("Read");
+    expect(visibleText()).toContain("继续检查结果");
+    expect(visibleText()).not.toContain(resumeText);
+  });
+
+  it("keeps another engine's assistant message visible outside its folded process", async () => {
+    const assistant: Message & { assistantPhase: "commentary" } = {
+      seq: 2, role: "assistant", text: "其他引擎的独立说明", ts: null, assistantPhase: "commentary",
+    };
+    await renderTimeline([
+      { seq: 1, role: "user", text: "检查项目", ts: null },
+      assistant,
+      { seq: 3, role: "thinking", text: "其他引擎的思考", ts: null },
+      { seq: 4, role: "tool", text: "Read", ts: null },
+      { seq: 5, role: "assistant", text: "其他引擎的最终答复", ts: null },
+    ], false, "claude");
+
+    expect(container.querySelector<HTMLButtonElement>("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false");
+    expect(visibleText()).toContain("其他引擎的独立说明");
+    expect(visibleText()).toContain("其他引擎的最终答复");
+    expect(visibleText()).not.toContain("其他引擎的思考");
   });
 });
 

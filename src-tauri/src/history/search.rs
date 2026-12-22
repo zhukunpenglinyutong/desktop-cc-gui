@@ -26,9 +26,10 @@ use super::{parse_session_file, parse_ts_ms_str};
 
 /// v2 added Pi/OMP compaction rows. v3 also reclassifies Codex summaries
 /// and filters accepted internal frames from summaries. v4 corrects Codex
-/// summary/answer pairing across turn boundaries. Old stamps stay
-/// valid for unaffected sessions (see PENDING_FROM).
-const INDEX_VERSION: &str = "4";
+/// summary/answer pairing across turn boundaries. v5 rebuilds Codex rows
+/// for the collapsed process/context summary and memory-citation history.
+/// Old stamps stay valid for unaffected sessions (see PENDING_FROM).
+const INDEX_VERSION: &str = "5";
 
 /// Stamp written when a session's file cannot be parsed. Bound to
 /// INDEX_VERSION, so an index-format upgrade retries every failure once;
@@ -102,9 +103,10 @@ const PENDING_FROM: &str = "
     LEFT JOIN fts_state f ON f.engine = s.engine AND f.session_id = s.session_id
     WHERE f.version IS NULL
        OR (f.version NOT IN (?1, ?2) AND CASE
-              WHEN f.version IN ('3', 'failed:3') THEN s.engine='codex'
+              WHEN s.engine='codex' THEN 1
+              WHEN f.version IN ('3', 'failed:3', '4', 'failed:4') THEN 0
               WHEN f.version IN ('1', 'failed:1', '2', 'failed:2') THEN
-                  s.engine IN ('pi', 'omp', 'codex')
+                  s.engine IN ('pi', 'omp')
                   OR (s.engine='claude' AND EXISTS (
                       SELECT 1 FROM accepted_internal_frames a
                       WHERE a.engine=s.engine AND a.session_id=s.session_id
@@ -605,7 +607,7 @@ struct RawHit {
 /// ranking or creating snippets. Only the parser can verify the exact hashes.
 /// Successful v1/v2 stamps already filtered assistant text, but not summaries.
 const VISIBLE_INDEXED_ROW: &str = "(
-    m.role NOT IN ('__compact_summary__', 'assistant')
+    m.role NOT IN ('__compact_summary__', 'context_summary', 'assistant')
     OR NOT EXISTS (
         SELECT 1 FROM accepted_internal_frames a
         WHERE a.engine=m.engine AND a.session_id=m.session_id
@@ -613,7 +615,7 @@ const VISIBLE_INDEXED_ROW: &str = "(
     OR EXISTS (
         SELECT 1 FROM fts_state f
         WHERE f.engine=m.engine AND f.session_id=m.session_id
-          AND (f.version=?1 OR (f.version='3' AND m.engine!='codex') OR (m.role='assistant' AND f.version IN ('1', '2')))
+          AND (f.version=?1 OR (f.version IN ('3', '4') AND m.engine!='codex') OR (m.role='assistant' AND f.version IN ('1', '2')))
     )
     OR instr(m.text, '<CCGUI_INTERNAL_')=0
 )";
@@ -1244,6 +1246,41 @@ mod tests {
             assert_eq!(page.hits.len(), 1, "{term}");
             assert_eq!(page.hits[0].role, "__compact_summary__", "{term}");
         }
+    }
+
+    #[test]
+    fn legacy_codex_summary_replaces_duplicate_search_rows_on_upgrade() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let lines = [
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":"旧会话摘要"}]}}).to_string(),
+            serde_json::json!({"type":"token_usage_record","payload":{"response_id":"response-a"}}).to_string(),
+            serde_json::json!({"type":"compacted","payload":{"compaction_response_id":"response-a",
+                "message":"恢复提示\n旧会话摘要"}}).to_string(),
+        ];
+        let path = write_session_file(&scratch, "legacy-codex.jsonl", &lines);
+        let (size, mtime) = super::super::stat_signature(&path).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, message_count)
+             VALUES('codex', 'legacy', '/ws', ?1, ?2, ?3, 2)",
+            rusqlite::params![path.to_string_lossy(), size, mtime],
+        ).unwrap();
+        let other = write_session_file(&scratch, "claude.jsonl", &[]);
+        register_file_session(&db, "other", &other);
+        assert_eq!(index_pending(&db).unwrap(), 2);
+        db.0.lock().execute_batch(
+            "UPDATE fts_state SET version='3';
+             UPDATE session_messages SET role='assistant' WHERE engine='codex';
+             INSERT INTO session_messages(engine, session_id, seq, role, text)
+                 VALUES('codex','legacy',2,'__compact_summary__','旧会话摘要');"
+        ).unwrap();
+        assert_eq!(pending_count(&db).unwrap(), 1);
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        let page = search(&db, "旧会话摘要", None, None).unwrap();
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].role, "context_summary");
+        assert_eq!(pending_count(&db).unwrap(), 0);
     }
 
     #[test]
