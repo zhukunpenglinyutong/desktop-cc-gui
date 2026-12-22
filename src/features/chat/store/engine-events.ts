@@ -1508,6 +1508,7 @@ function onError(
 }
 
 function localizedEngineError(message: string): string {
+  if (message.startsWith("CCGUI_CODEX_MANUAL_UNAVAILABLE")) return i18n.t("chat.codexManualUnavailable");
   if (message === "CCGUI_FOLLOWUP_TIMEOUT") return i18n.t("chat.followupTimeout");
   if (message === "CCGUI_FOLLOWUP_REPLY_FAILED") return i18n.t("chat.followupReplyFailed");
   if (message === "CCGUI_FOLLOWUP_CHANGED") return i18n.t("chat.followupChanged");
@@ -1700,28 +1701,35 @@ function onToolPermission(
   permission: NonNullable<NonNullable<Message["question"]>["permission"]>,
   toolUseId?: string | null,
 ) {
-  if (event.engine !== "claude" || !permission.toolName || !permission.input) return;
+  const { toolName, input } = permission;
+  if (!toolName || !input || typeof input !== "object" || Array.isArray(input)) return;
+  if (event.engine === "codex") {
+    if (!["commandExecution", "fileChange", "permissions"].includes(toolName)) return;
+  } else if (event.engine !== "claude") return;
+  // Codex grants an additional permissions profile for the turn. Its command
+  // and file decisions, like Claude tool approvals, cover a single request.
+  const turnGrant = event.engine === "codex" && toolName === "permissions";
   let added = false;
   updateLiveMessages(deps, key, event, (messages) => {
-    if (messages.some((m) => m.question?.permission &&
-      m.question.runId === event.runId && m.question.requestId === requestId)) return null;
+    if (messages.some((m) => m.question?.runId === event.runId &&
+      m.question.requestId === requestId)) return null;
     added = true;
     return [...messages, {
       seq: (messages.at(-1)?.seq ?? 0) + 1,
       role: "question",
-      text: permission.toolName,
+      text: toolName,
       ts: new Date().toISOString(),
       question: {
         runId: event.runId,
         requestId,
         toolUseId,
-        permission,
+        permission: turnGrant ? { toolName, input, scope: "turn" } : { toolName, input },
         questions: [],
         status: "pending",
       },
     }];
   });
-  if (added) void notifyQuestion(key, permission.toolName);
+  if (added) void notifyQuestion(key, toolName);
 }
 
 function onQuestion(
@@ -1944,11 +1952,12 @@ function onQuestionSettled(
   patchQuestionByRequestId(deps.set, key, event.runId, requestId, (question) => {
     if (question.status !== "pending") return question;
     if (question.permission) {
+      const { toolName, scope } = question.permission;
       return {
         ...question,
         status: data?.decision === "allow" ? "answered" :
           data?.decision === "deny" ? "dismissed" : "cancelled",
-        permission: { toolName: question.permission.toolName },
+        permission: scope ? { toolName, scope } : { toolName },
       };
     }
     if (event.engine === "omp" && (data?.status === "answered" || data?.status === "dismissed")) {
