@@ -1032,6 +1032,17 @@ pub(super) async fn dispatch(
             )
             .await)
         }
+        "load_all_session_messages" => {
+            let a: SessionFileArgs = parse_args(&raw)?;
+            ser(crate::history::reader::load_all_session_messages(
+                app.state(),
+                a.engine,
+                a.session_id,
+                a.workspace_path,
+                a.remote_path,
+            )
+            .await)
+        }
         "read_session_file" => {
             let a: SessionFileArgs = parse_args(&raw)?;
             ser(crate::history::edit::read_session_file(app.state(), a.engine, a.session_id, a.workspace_path, a.remote_path).await)
@@ -1711,5 +1722,16 @@ mod tests {
     fn remote_sends_never_mount_the_computer_use_driver() {
         assert_eq!(remote_computer_use(Some(true)), None);
         assert_eq!(remote_computer_use(None), None);
+    }
+
+    #[test]
+    fn save_markdown_export_is_never_routed_to_web_bridge() {
+        // Desktop-only OS save dialog + host filesystem write must stay off the
+        // remote web command router.
+        let source = include_str!("dispatch.rs");
+        assert!(
+            !source.contains("\"save_markdown_export\" =>"),
+            "save_markdown_export must stay desktop-only and never be dispatched from web"
+        );
     }
 }

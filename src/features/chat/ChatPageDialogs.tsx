@@ -1,4 +1,5 @@
 import { WorkspaceEngineDialog } from "./WorkspaceEngineDialog";
+import { ExportSessionDialog } from "./ExportSessionDialog";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import { ConfirmDialog, ConfirmPopover, PromptDialog } from "@/components/dialogs";
@@ -12,6 +13,7 @@ import { useChatStore } from "./store";
 /** Modal dialogs owned by the chat page. */
 export type ChatPageDialog =
   | { kind: "rename"; session: SessionMeta }
+  | { kind: "exportMarkdown"; session: SessionMeta }
   // anchor: pointer position of the delete click — the confirmation opens
   // next to the cursor (ConfirmPopover) instead of screen center; absent
   // (keyboard/no recent pointer) falls back to the centered ConfirmDialog.
@@ -70,6 +72,9 @@ export function ChatPageDialogs({
       )}
       {dialog?.kind === "delete" && (
         <DeleteSessionConfirm dialog={dialog} onClose={onClose} />
+      )}
+      {dialog?.kind === "exportMarkdown" && (
+        <ExportSessionDialog session={dialog.session} onClose={onClose} />
       )}
       {dialog?.kind === "closeFile" && (
         <ConfirmDialog

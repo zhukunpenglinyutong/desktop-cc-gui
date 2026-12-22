@@ -79,6 +79,7 @@ export function useChatShortcutHandlers(
 export function useLayoutCommands(
   handleTogglePanel: () => void,
   toggleSidebarCollapsed: () => void,
+  onExportCurrentSession?: () => void,
 ) {
   const { t } = useTranslation();
   useEffect(() => {
@@ -96,6 +97,16 @@ export function useLayoutCommands(
         run: toggleSidebarCollapsed,
       }),
     ];
+    if (onExportCurrentSession) {
+      disposers.push(
+        commandRegistry.register({
+          id: "builtin:exportSessionMarkdown",
+          title: () => t("commands.exportSessionMarkdown"),
+          keywords: keywords("commands.exportSessionMarkdownKeywords"),
+          run: onExportCurrentSession,
+        }),
+      );
+    }
     return () => disposers.forEach((d) => d());
-  }, [t, handleTogglePanel, toggleSidebarCollapsed]);
+  }, [t, handleTogglePanel, toggleSidebarCollapsed, onExportCurrentSession]);
 }

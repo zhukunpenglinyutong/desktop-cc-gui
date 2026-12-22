@@ -3,6 +3,7 @@ import type { TFunction } from "i18next";
 import Archive from "lucide-react/dist/esm/icons/archive";
 import Columns2 from "lucide-react/dist/esm/icons/columns-2";
 import Copy from "lucide-react/dist/esm/icons/copy";
+import Download from "lucide-react/dist/esm/icons/download";
 import FilePenLine from "lucide-react/dist/esm/icons/file-pen-line";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import Link2 from "lucide-react/dist/esm/icons/link-2";
@@ -116,6 +117,12 @@ function buildHostSections({
         onSelect: () => onThreadAction(threadId, "edit"),
       });
     }
+    actions.push({
+      id: "export-markdown",
+      label: t("chat.exportSessionMarkdown"),
+      icon: <Download className="size-4" aria-hidden />,
+      onSelect: () => onThreadAction(threadId, "exportMarkdown"),
+    });
     actions.push({
       id: "refresh-rendering",
       label: t("chat.refreshSessionRendering"),

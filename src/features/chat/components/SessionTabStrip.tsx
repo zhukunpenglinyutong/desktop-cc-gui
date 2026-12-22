@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ReactNode } from "react";
 import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
+import type { SessionMeta } from "@/lib/ipc";
 import { IS_MAC } from "@/lib/platform";
 import { WindowControls } from "@/components/application/window-controls";
 import { ContextMenu } from "@/components/context-menu";
@@ -100,6 +101,8 @@ interface SessionTabStripProps {
   onCloseLeft?: (targetKey: string) => void;
   /** Tab right-click menu entry: close all tabs to the right of the target tab. */
   onCloseRight?: (targetKey: string) => void;
+  /** Tab right-click menu entry: export a session tab to Markdown. */
+  onExportSession?: (session: SessionMeta) => void;
   closeLabel: string;
   /** Drag-reorder: dragged tab key dropped before/after a target tab key. */
   onReorder?: (draggedKey: string, targetKey: string, before: boolean) => void;
@@ -135,6 +138,7 @@ export function SessionTabStrip({
   onCloseInactive,
   onCloseLeft,
   onCloseRight,
+  onExportSession,
   closeLabel,
   onReorder,
   actions,
@@ -262,6 +266,7 @@ export function SessionTabStrip({
         onCloseInactive={onCloseInactive}
         onCloseLeft={onCloseLeft}
         onCloseRight={onCloseRight}
+        onExportSession={onExportSession}
         onDismiss={() => setMenu(null)}
       />
       {newMenu && onNewBrowser && onNew && (

@@ -346,6 +346,8 @@ export function useChatSidebar({
             return;
           }
           void useFilesStore.getState().openSessionFile(session);
+        } else if (action === "exportMarkdown") {
+          setDialog({ kind: "exportMarkdown", session });
         } else if (action === "refresh") {
           // reloadSession refuses a session the host still runs, and settles
           // one whose run is already gone before it re-reads the history.

@@ -75,7 +75,7 @@ function PluginCenterTab({ tabId, active }: { tabId: string; active: boolean }) 
  * native tabs race only when handlers set both flags in one commit — the
  * priority order below keeps the previous last-resort tie-breaker (mission
  * workbench wins over the plugin hub) and never stacks surfaces. */
-function centerSurfaces(input: {
+export function centerSurfaces(input: {
   activeFilePath: string | null;
   activeBrowserId: string | null;
   activePluginTabId: string | null;

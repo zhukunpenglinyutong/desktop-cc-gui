@@ -6,6 +6,7 @@ import ArrowLeftToLine from "lucide-react/dist/esm/icons/arrow-left-to-line";
 import ArrowRightToLine from "lucide-react/dist/esm/icons/arrow-right-to-line";
 import Link2 from "lucide-react/dist/esm/icons/link-2";
 import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
+import Download from "lucide-react/dist/esm/icons/download";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import { useTranslation } from "react-i18next";
@@ -13,7 +14,7 @@ import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import { useSplitStore, openSessionBeside } from "../split/store";
 import { useChatStore } from "../store";
 import { copyText } from "@/lib/clipboard";
-import { ipc } from "@/lib/ipc";
+import { ipc, type SessionMeta } from "@/lib/ipc";
 import type { SessionTabItem } from "./SessionTab";
 
 /**
@@ -30,6 +31,7 @@ export function TabStripContextMenu({
   onCloseInactive,
   onCloseLeft,
   onCloseRight,
+  onExportSession,
   onDismiss,
 }: {
   /** Anchor position and target tab; null when the menu is closed. */
@@ -39,6 +41,7 @@ export function TabStripContextMenu({
   onCloseInactive?: (targetKey?: string) => void;
   onCloseLeft?: (targetKey: string) => void;
   onCloseRight?: (targetKey: string) => void;
+  onExportSession?: (session: SessionMeta) => void;
   onDismiss: () => void;
 }) {
   const { t } = useTranslation();
@@ -110,6 +113,14 @@ export function TabStripContextMenu({
         .sessions.find((meta) => meta.engine === target.engine && meta.sessionId === target.sessionId)
     : undefined;
   if (targetMeta) {
+    if (onExportSession) {
+      sessionEntries.push({
+        id: "export-markdown",
+        label: t("chat.exportSessionMarkdown"),
+        icon: <Download className="size-4" aria-hidden />,
+        onSelect: () => onExportSession(targetMeta),
+      });
+    }
     sessionEntries.push({
       id: "refresh-rendering",
       label: t("chat.refreshSessionRendering"),

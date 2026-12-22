@@ -565,6 +565,7 @@ pub fn run() {
             history::reader::load_session_page,
             history::reader::load_session_image,
             history::reader::load_remote_session_page,
+            history::reader::load_all_session_messages,
             history::edit::read_session_file,
             history::edit::write_session_file,
             history::edit::open_session_file_in_default_editor,
@@ -591,6 +592,7 @@ pub fn run() {
             // HTML preview roots (desktop only; same boundary as read_file)
             preview_protocol::preview_open,
             files::write_file,
+            files::save_markdown_export,
             files::create_dir,
             files::rename_item,
             files::trash_item,

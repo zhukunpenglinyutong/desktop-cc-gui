@@ -1,4 +1,5 @@
 import { useTranslation } from "react-i18next";
+import Download from "lucide-react/dist/esm/icons/download";
 import PanelRightClose from "lucide-react/dist/esm/icons/panel-right-close";
 import PanelRightOpen from "lucide-react/dist/esm/icons/panel-right-open";
 import { PillTab, PillTabList } from "@/components/base/tabs/pill-tab";
@@ -20,6 +21,9 @@ export function ChatPanelHeader({
   panelWidth,
   panelHeaderRef,
   dragging,
+  showExportSession = false,
+  canExportSession = false,
+  onExportSession,
 }: {
   workspacePath: string;
   panelTab: string;
@@ -29,6 +33,9 @@ export function ChatPanelHeader({
   panelWidth: number;
   panelHeaderRef: React.RefObject<HTMLDivElement>;
   dragging: "sidebar" | "panel" | null;
+  showExportSession?: boolean;
+  canExportSession?: boolean;
+  onExportSession?: () => void;
 }) {
   const { t } = useTranslation();
   // Builtin tabs (files/changes) register at module scope in ./panel-tabs;
@@ -41,8 +48,25 @@ export function ChatPanelHeader({
   const toggleLabel = t(
     panelCollapsed ? "openApp.expandPanel" : "openApp.collapsePanel",
   );
+  const exportLabel = t("chat.exportSessionMarkdown");
+  const exportTitle = canExportSession ? exportLabel : t("chat.exportMarkdown.noSessionHint");
   return (
     <div className="flex h-full items-center">
+      {showExportSession && onExportSession && (
+        <button
+          type="button"
+          title={exportTitle}
+          aria-label={exportLabel}
+          disabled={!canExportSession}
+          onClick={onExportSession}
+          className={cx(
+            PANEL_TOGGLE_CLASSES,
+            "mr-1 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-foreground-icon-secondary",
+          )}
+        >
+          <Download className="size-4" aria-hidden />
+        </button>
+      )}
       <LaunchScriptActions key={workspacePath} workspacePath={workspacePath} />
       <HeaderOpenActions workspacePath={workspacePath} />
       {

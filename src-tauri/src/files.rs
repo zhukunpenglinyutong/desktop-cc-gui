@@ -768,6 +768,51 @@ pub async fn write_file(
     .map_err(|e| e.to_string())?
 }
 
+/// Desktop-only Markdown export: opens the native save dialog and writes
+/// directly to the user-selected destination so exports can target Desktop,
+/// Downloads, or any other folder without widening `write_file`'s workspace
+/// allowlist. Intentionally omitted from `web/dispatch.rs`.
+#[tauri::command]
+pub async fn save_markdown_export(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    title: String,
+    default_filename: String,
+    content: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::{DialogExt as _, FilePath};
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .set_title(&title)
+        .set_file_name(&default_filename)
+        .add_filter("Markdown", &["md"])
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let picked = rx.await.map_err(|_| "save dialog closed".to_string())?;
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = match file_path {
+        FilePath::Path(path) => path,
+        FilePath::Url(url) => url
+            .to_file_path()
+            .map_err(|_| format!("unsupported save destination: {url}"))?,
+    };
+    let display = path.to_string_lossy().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::write(&path, content.as_bytes())
+            .map_err(|e| format!("write {}: {e}", path.display()))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(Some(display))
+}
+
 #[tauri::command]
 pub async fn create_dir(
     db: tauri::State<'_, Arc<crate::db::Db>>,

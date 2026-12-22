@@ -900,31 +900,25 @@ pub(crate) fn is_plausible_remote_session_path(engine: &str, path: &str) -> bool
 /// 远程转录本拉取上限(base64 前)。
 const MAX_REMOTE_SESSION_BYTES: u64 = 64 * 1024 * 1024;
 
-/// 远程工作区会话的历史回放:插件会话源把远端 jsonl 绝对路径随 `remotePath`
-/// 上报;这里经引擎 spawn 同一套远程通道 `base64` 拉回转录本,落到本机缓存
-/// 文件后复用既有解析/分页/子代理折叠。缓存文件仅在内容有变化时重写(stat
-/// 签名不变 → 翻页命中解析缓存;显式强制刷新不依赖缓存文件的 stat)。
-#[tauri::command]
-pub async fn load_remote_session_page(
-    state: tauri::State<'_, crate::AppState>,
-    workspace_path: String,
-    engine: String,
-    session_id: String,
-    remote_path: String,
-    limit: Option<usize>,
-    before_seq: Option<i64>,
-    force_reload: Option<bool>,
-) -> Result<SessionPage, String> {
+/// Fetch a remote session transcript over the workspace's WSL transport into the
+/// local cache directory, rewriting the cache file only when bytes changed so
+/// subsequent cached parses hit the stat signature.
+async fn fetch_remote_session_cache(
+    db: &crate::db::Db,
+    workspace_path: &str,
+    engine: &str,
+    session_id: &str,
+    remote_path: &str,
+) -> Result<PathBuf, String> {
     use sha2::Digest as _;
-    if !is_plausible_remote_session_path(&engine, &remote_path) {
+    if !is_plausible_remote_session_path(engine, remote_path) {
         return Err(format!("远程会话路径不合法: {remote_path}"));
     }
-    let transport =
-        crate::engine::wsl_transport::transport_for_workspace(&state.db, &workspace_path)
-            .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
+    let transport = crate::engine::wsl_transport::transport_for_workspace(db, workspace_path)
+        .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
     // 先远端 stat 卡住字节上限再 base64,超限/不可读直接非零退出,
     // 避免超大转录本经 1.33× 膨胀后全量进内存。
-    let quoted = crate::engine::wsl_transport::sh_quote(&remote_path);
+    let quoted = crate::engine::wsl_transport::sh_quote(remote_path);
     let script = format!(
         "sz=$(stat -c %s -- {quoted} 2>/dev/null) || {{ echo '远程会话文件不可读' >&2; exit 3; }}; \
          [ \"$sz\" -le {MAX_REMOTE_SESSION_BYTES} ] || {{ echo \"远程会话文件过大(${{sz}}B,上限 {MAX_REMOTE_SESSION_BYTES}B)\" >&2; exit 4; }}; \
@@ -951,6 +945,32 @@ pub async fn load_remote_session_page(
         std::fs::write(&tmp, &bytes).map_err(|e| format!("写缓存失败: {e}"))?;
         std::fs::rename(&tmp, &cache_path).map_err(|e| format!("缓存落位失败: {e}"))?;
     }
+    Ok(cache_path)
+}
+
+/// 远程工作区会话的历史回放:插件会话源把远端 jsonl 绝对路径随 `remotePath`
+/// 上报;这里经引擎 spawn 同一套远程通道 `base64` 拉回转录本,落到本机缓存
+/// 文件后复用既有解析/分页/子代理折叠。缓存文件仅在内容有变化时重写(stat
+/// 签名不变 → 翻页命中解析缓存;显式强制刷新不依赖缓存文件的 stat)。
+#[tauri::command]
+pub async fn load_remote_session_page(
+    state: tauri::State<'_, crate::AppState>,
+    workspace_path: String,
+    engine: String,
+    session_id: String,
+    remote_path: String,
+    limit: Option<usize>,
+    before_seq: Option<i64>,
+    force_reload: Option<bool>,
+) -> Result<SessionPage, String> {
+    let cache_path = fetch_remote_session_cache(
+        &state.db,
+        &workspace_path,
+        &engine,
+        &session_id,
+        &remote_path,
+    )
+    .await?;
 
     let engine_for_parse = engine.clone();
     let db = Arc::clone(&state.db);
@@ -964,6 +984,77 @@ pub async fn load_remote_session_page(
             before_seq,
             force_reload.unwrap_or(false),
         )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Sync body of `load_all_session_messages` for a local transcript.
+pub(super) fn load_all_session_messages_blocking(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+) -> Result<Vec<Message>, String> {
+    let path = session_file_path(db, engine, session_id)?;
+    let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
+    let cached = cached_session(engine, &path, &accepted_frames, &accepted_signature, false)?;
+    Ok(cached.parsed.messages.clone())
+}
+
+fn load_all_remote_session_messages_blocking(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    cache_path: &Path,
+) -> Result<Vec<Message>, String> {
+    let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
+    let cached = cached_session(engine, cache_path, &accepted_frames, &accepted_signature, false)?;
+    Ok(cached.parsed.messages.clone())
+}
+
+/// Read the complete parsed message list of a local or remote session for
+/// full-transcript export, bypassing the timeline's per-page count and byte
+/// budget while preserving `accepted_internal_frames` filtering. Remote
+/// sessions pull the transcript once instead of once per page.
+#[tauri::command]
+pub async fn load_all_session_messages(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    workspace_path: Option<String>,
+    remote_path: Option<String>,
+) -> Result<Vec<Message>, String> {
+    let remote = remote_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(remote_path) = remote {
+        let workspace_path = workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "远程会话缺少工作区路径".to_string())?
+            .to_string();
+        let cache_path = fetch_remote_session_cache(
+            &state.db,
+            &workspace_path,
+            &engine,
+            &session_id,
+            &remote_path,
+        )
+        .await?;
+        let db = Arc::clone(&state.db);
+        return tauri::async_runtime::spawn_blocking(move || {
+            load_all_remote_session_messages_blocking(&db, &engine, &session_id, &cache_path)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        load_all_session_messages_blocking(&db, &engine, &session_id)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -4781,5 +4872,103 @@ mod tests {
 
         assert!(db_path.exists());
         assert!(refused_backup.exists(), "SQLite refusal removed its backup");
+    }
+
+    #[test]
+    fn load_all_session_messages_returns_full_transcript_across_pages() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("full-export.jsonl");
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+
+        let mut lines = Vec::new();
+        for i in 0..8 {
+            lines.push(json!({
+                "type": "message",
+                "message": { "role": "user", "content": format!("question {i}") }
+            }));
+            lines.push(json!({
+                "type": "message",
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("answer {i}") }] }
+            }));
+        }
+        let body = lines
+            .into_iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        register_history_source(&db, "omp", "full-export", &path);
+
+        // Timeline paging cuts at limit=4...
+        let page = load_session_page_blocking(&db, "omp", "full-export", Some(4), None, false).unwrap();
+        assert_eq!(page.messages.len(), 4);
+        assert!(page.next_before.is_some());
+
+        // ...while full export returns every message in order without truncation.
+        let all = load_all_session_messages_blocking(&db, "omp", "full-export").unwrap();
+        assert_eq!(all.len(), 16);
+        assert_eq!(all[0].text, "question 0");
+        assert_eq!(all[15].text, "answer 7");
+    }
+
+    #[test]
+    fn load_all_session_messages_hides_recorded_internal_frames() {
+        let home = scratch_dir("full-export-frames");
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let path = home.join("session.jsonl");
+        let recorded = "<CCGUI_INTERNAL_12345678>{\"pluginId\":\"bridge\"}</CCGUI_INTERNAL_12345678>";
+        let unrecorded = "<CCGUI_INTERNAL_87654321>{\"pluginId\":\"other\"}</CCGUI_INTERNAL_87654321>";
+        write_session(&path, &workspace, &format!("before {recorded} after {unrecorded}"));
+
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        register_history_source(&db, "omp", "sid-full", &path);
+        db.record_accepted_internal_frame_hash(
+            "omp",
+            "sid-full",
+            &super::super::internal_frame_hash(recorded),
+            &workspace.to_string_lossy(),
+        )
+        .unwrap();
+
+        let all = load_all_session_messages_blocking(&db, "omp", "sid-full").unwrap();
+        let assistant = all
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant row");
+        assert_eq!(assistant.text, format!("before  after {unrecorded}"));
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn load_all_remote_session_messages_rejects_invalid_remote_path() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+
+        let traversal = rt.block_on(fetch_remote_session_cache(
+            &db,
+            "/remote/ws",
+            "claude",
+            "sid-1",
+            "/home/dev/.claude/projects/../secrets.jsonl",
+        ));
+        assert!(traversal.is_err());
+        assert!(traversal.unwrap_err().contains("远程会话路径不合法"));
+
+        let outside = rt.block_on(fetch_remote_session_cache(
+            &db,
+            "/remote/ws",
+            "claude",
+            "sid-1",
+            "/etc/passwd.jsonl",
+        ));
+        assert!(outside.is_err());
+        assert!(outside.unwrap_err().contains("远程会话路径不合法"));
     }
 }
