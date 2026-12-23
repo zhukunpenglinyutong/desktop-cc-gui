@@ -1324,6 +1324,51 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     customTitle: null,
   });
 
+  it.each(["init", "refreshSessions", "refreshEngines"] as const)(
+    "keeps the synchronized Codex name when an older %s snapshot arrives last",
+    async (action) => {
+      const original = { ...meta("thread", "旧名"), engine: "codex" };
+      const pending = Promise.withResolvers<SessionMeta[]>();
+      vi.mocked(ipc.listSessions)
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce([{ ...original, title: "新标题😀" }]);
+      const older = useChatStore.getState()[action]();
+      await useChatStore.getState().refreshSessions();
+      pending.resolve([original]);
+      await older;
+      expect(useChatStore.getState().sessions.map((s) => s.title)).toEqual(["新标题😀"]);
+    },
+  );
+
+  it.each(["init", "refreshEngines"] as const)(
+    "a late %s cannot hide newly enabled Codex sessions",
+    async (action) => {
+      const codex = { id: "codex", available: true, enabled: true, supportsImages: true, permissions: [] };
+      const pending = Promise.withResolvers<SessionMeta[]>();
+      vi.mocked(ipc.listSessions)
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce([{ ...meta("thread", "新标题"), engine: "codex" }]);
+      vi.mocked(ipc.listEngines)
+        .mockResolvedValueOnce([{ ...codex, enabled: false }])
+        .mockResolvedValueOnce([codex]);
+      const older = useChatStore.getState()[action]();
+      await useChatStore.getState().refreshEngines();
+      pending.resolve([]);
+      await older;
+      expect(useChatStore.getState().engines).toEqual([codex]);
+      expect(useChatStore.getState().sessions.map((s) => s.title)).toEqual(["新标题"]);
+    },
+  );
+
+  it("preserves the current session list on a partial engine refresh", async () => {
+    const current = { ...meta("thread", "current"), engine: "codex" };
+    useChatStore.setState({ sessions: [current] });
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([{ ...current, title: "partial" }]);
+    vi.mocked(ipc.listArchivedSessions).mockRejectedValueOnce(new Error("unavailable"));
+    await useChatStore.getState().refreshEngines();
+    expect(useChatStore.getState().sessions).toEqual([current]);
+  });
+
   it.each(["none", "end", "empty", "double", "middle", "new-request"])(
     "merges a Pi reply exactly once when the first history page arrives late (%s)",
     async (mode) => {

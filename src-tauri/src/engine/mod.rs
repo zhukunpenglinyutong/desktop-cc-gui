@@ -17,6 +17,7 @@ pub(crate) fn resolve_claude_channel_model(
 pub mod codex;
 pub mod codebuddy;
 mod codex_app;
+mod codex_approval;
 mod codex_provider_env;
 mod codex_read_only;
 pub(crate) mod codex_usage;
@@ -53,6 +54,7 @@ mod shell_env;
 pub mod wsl_transport;
 
 pub(crate) use resolve::command_for_binary;
+pub(crate) use codex_app::rename_codex_thread;
 
 // Event types and tool-call/todo payload helpers (events.rs).
 pub(crate) use events::{
@@ -2060,7 +2062,7 @@ pub async fn answer_question(
             context, &entry.run_id, request_id, frame, answers.is_some(),
         ).await;
     }
-    if input.get("claudePermission").is_some() {
+    if input.get("claudePermission").is_some() || input.get("codexPermission").is_some() {
         return state.processes
             .answer_tool_permission(&entry.run_id, request_id, answers.as_ref())
             .await;

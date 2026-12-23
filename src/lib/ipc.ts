@@ -175,7 +175,8 @@ export interface Message {
     questions: QuestionSpec[];
     /** Approval choices presented through the regular question controls. */
     kind?: "permission";
-    permission?: { toolName: string; input?: Record<string, unknown> };
+    /** A native approval. A turn-scoped grant applies until the current turn ends. */
+    permission?: { toolName: string; input?: Record<string, unknown>; scope?: "turn" };
     status: "pending" | "answered" | "dismissed" | "cancelled";
     answers?: Record<string, string | string[]>;
   };
