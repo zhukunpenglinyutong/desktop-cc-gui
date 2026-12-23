@@ -28,6 +28,7 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
+import { forgetCodexPermissions, restoreCodexPermission } from "./permissions";
 import {
   applyHistoryReceipts, applyPendingStream, drainPending, EMPTY_SESSION,
   patchSession, rememberReplyOverlap, sameToolValue,
@@ -553,6 +554,7 @@ export interface SessionDeps {
   loadHistoryPage: LoadHistoryPage;
   /** Module-scope unlisteners (store.ts) init pushes into; HMR dispose runs them. */
   eventTeardowns: Array<() => void>;
+  cancelPreparing: (matches: (tab: ActiveSession) => boolean) => void;
   activateTab: (tab: ActiveSession | null) => void;
   removeTab: (
     engine: string,
@@ -983,7 +985,7 @@ export function createSessionActions(
       changedPlans = null;
       ensureUsableEngine(engines);
       // Restore persisted tabs; drop ones whose workspace/session is gone.
-      const savedTabs = readPersistedTabs();
+      const savedTabs = readPersistedTabs().map(restoreCodexPermission);
       const syncedTabs = savedTabs.map((tab) => syncWindowsAgyTab(tab, sessions));
       const restoredTabs = dedupeTabs(syncedTabs).filter(
         (t) =>
@@ -1246,7 +1248,7 @@ export function createSessionActions(
           ? stripLegacy
             ? { ...stored, effort: undefined, provider: undefined }
             : stored
-          : { engine, sessionId, workspacePath };
+          : restoreCodexPermission({ engine, sessionId, workspacePath });
         const openTabs = !stored
           ? [...s.openTabs, tab]
           : stripLegacy
@@ -1670,9 +1672,12 @@ export function createSessionActions(
       set({ actionError: null });
       const key = sessionKey(engine, sessionId, "");
       cancelRefreshCheck(key);
-      const tab = get().openTabs.find(
-        (t) => t.engine === engine && t.sessionId === sessionId,
-      );
+      deps.cancelPreparing(t => t.engine === engine && t.sessionId === sessionId);
+      const { openTabs, active } = get();
+      const tab = active?.engine === engine && active.sessionId === sessionId
+        ? active
+        : openTabs.find(t => t.engine === engine && t.sessionId === sessionId);
+      if (engine === "codex") forgetCodexPermissions({ sessionId });
       // The session is gone: its remembered contributions go with it.
       clearScopedContributions(set, engine, sessionId, "");
       set((s) => {
@@ -1689,6 +1694,9 @@ export function createSessionActions(
         delete streamingByKey[key];
         delete retryingByKey[key];
         return {
+          // Remove the other views before selecting a neighbor for the deleted tab.
+          openTabs: s.openTabs.filter(t => t.engine !== engine || t.sessionId !== sessionId ||
+            t.workspacePath === tab?.workspacePath),
           sessions: s.sessions.filter(
             (x) => !(x.engine === engine && x.sessionId === sessionId),
           ),

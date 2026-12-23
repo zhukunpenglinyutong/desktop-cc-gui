@@ -5,6 +5,7 @@ import { newId } from "@/lib/id";
 import { pruneMentionIndex } from "@/components/application/ai-chat/mention-files";
 import { pruneSlashCommands } from "@/components/application/ai-chat/slash-commands";
 import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./persistence";
+import { forgetCodexPermissions } from "./permissions";
 import { persistSettings } from "./settings-persist";
 import { dropComposerState } from "./attachments";
 import { withoutPendingPlanReviews } from "./plan-review";
@@ -20,6 +21,7 @@ export interface WorkspaceDeps {
   set: StoreSet;
   get: StoreGet;
   activateTab: (tab: ActiveSession | null) => void;
+  cancelPreparing: (matches: (tab: ActiveSession) => boolean) => void;
   forgetClosedTabs: (keys: Set<string>) => void;
 }
 
@@ -114,9 +116,10 @@ export function createWorkspaceActions(
       try {
         const removedPath = get().workspaces.find((w) => w.id === id)?.path;
         await ipc.removeWorkspace(id);
-        await get().refreshWorkspaces();
         set({ actionError: null });
-        if (!removedPath) return;
+        if (!removedPath) return await get().refreshWorkspaces();
+        deps.cancelPreparing(tab => tab.workspacePath === removedPath);
+        forgetCodexPermissions({ workspacePath: removedPath });
         // The composer's per-root picker caches die with the workspace.
         pruneMentionIndex(removedPath);
         pruneSlashCommands(removedPath);
@@ -183,10 +186,13 @@ export function createWorkspaceActions(
         set({ openTabs });
         const active = get().active;
         if (active && active.workspacePath === removedPath) {
-          activateTab(openTabs[0] ?? null);
+          const next = openTabs[0] ?? null;
+          persistTabs(openTabs, next);
+          activateTab(next);
         } else {
           persistTabs(openTabs, active);
         }
+        await get().refreshWorkspaces();
       } catch (error) {
         set({ actionError: errorText(error) });
       }

@@ -1,4 +1,5 @@
 import type { Message, TodosPayload } from "@/lib/ipc";
+import type { ActiveSession } from "./persistence";
 import type { ResponseCheckState } from "../response-check";
 
 /**
@@ -65,6 +66,8 @@ export interface SessionState {
   /** A choice made while the current turn was running, consumed by the next send. */
   nextEffort?: string;
   pluginLaunch?: boolean;
+  /** Keep the selections with a pending first turn or its restored composer. */
+  closedDraft?: Pick<ActiveSession, "permission" | "model" | "effort" | "provider">;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
   /** Requested vs served model/effort for the run in flight: the `launch`

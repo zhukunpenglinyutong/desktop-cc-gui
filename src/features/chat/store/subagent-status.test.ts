@@ -60,6 +60,7 @@ function setup(messages: Message[] = [dispatch()], subagentHistory: Message[] = 
     get: store.getState,
     loadHistoryPage,
     eventTeardowns: [],
+    cancelPreparing: vi.fn(),
     activateTab: tabs.activateTab,
     removeTab: tabs.removeTab,
     forgetClosedTab: tabs.forgetClosedTab,

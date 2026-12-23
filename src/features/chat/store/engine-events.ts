@@ -13,6 +13,7 @@ import { computerUseRuns, ownsComputerUse, setComputerUseShortcut, releaseComput
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { pendingWorkspaceOfKey, dedupeTabs, persistTabs, sessionKey } from "./persistence";
+import { rememberCodexPermission } from "./permissions";
 import {
   notifyTurnComplete,
   notifyInterrupted,
@@ -1128,6 +1129,11 @@ function onSession(
   deps.set((s) => {
     const prev = s.bySession[fromKey];
     if (!prev) return {};
+    if (!detached && fromKey === pendingKey && event.engine === "codex") {
+      const draft = s.openTabs.find(t => t.engine === event.engine && !t.sessionId && t.workspacePath === workspacePath);
+      const permission = draft?.permission ?? prev.closedDraft?.permission;
+      if (permission) rememberCodexPermission({ engine: event.engine, workspacePath, sessionId: nativeId, permission });
+    }
     const cur = s.bySession[newKey];
     const messages =
       cur && cur !== prev && cur.messages.length > 0
@@ -1144,6 +1150,7 @@ function onSession(
       [newKey]: {
         ...cur,
         ...prev,
+        closedDraft: undefined,
         messages,
         usage: cur?.usage ?? prev.usage,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,

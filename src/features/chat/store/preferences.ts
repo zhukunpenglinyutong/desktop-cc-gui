@@ -93,10 +93,10 @@ export function createPreferenceActions(
         defaultEfforts: { ...settings.defaultEfforts, [engine]: effort },
       }));
     },
-    setModel: async (engine, model, active = get().active ?? undefined) => {
+    setModel: async (engine, model, active = get().active ?? undefined, supportsPersistent) => {
       if (active?.sessionId && engine !== active.engine) {
         const sourceKey = sessionKey(active.engine, active.sessionId, active.workspacePath);
-        set({ nextChatModel: model ? { sourceKey, engine, model } : undefined });
+        set({ nextChatModel: model ? { sourceKey, workspacePath: active.workspacePath, engine, model, supportsPersistent } : undefined });
         return;
       }
       // Model choice is a property of the CONVERSATION: picking one inside a

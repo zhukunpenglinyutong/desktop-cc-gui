@@ -35,7 +35,7 @@ import {
   untrackRun,
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
-import { EMPTY_ATTACHMENTS, mergeAttachments, moveComposerState } from "./attachments";
+import { EMPTY_ATTACHMENTS, mergeAttachments, moveComposerState, resolveAttachmentKey } from "./attachments";
 import {
   bindRunLifecycle,
   finishRunLifecycle,
@@ -62,7 +62,7 @@ import { ownsComputerUse, releaseComputerUseIfIdle, setComputerUseShortcut } fro
 import { computerUseRefusalKey } from "../computer-use";
 import type { SendOptions } from "./types";
 import { movePendingPlanReviews, patchPlanReview, planReviewsIn, updatePendingPlanReviews } from "./plan-review";
-import { effectivePermission, tabPermission } from "./permissions";
+import { effectivePermission, rememberCodexPermission, restoreCodexPermission, tabPermission } from "./permissions";
 import {
   buildBotBlock,
   hasAgentBlock,
@@ -166,6 +166,9 @@ export function createMessagingActions(
 > & {
   /** After a turn ends, send the oldest queued message for that session. */
   drainQueue: (key: string) => void;
+  cancelPreparing: (matches: (tab: ActiveSession) => boolean) => void;
+  onQueueSelection: (state: ChatStore, previous: ChatStore) => void;
+  onPermissionTransition: (tab: ActiveSession, permission: string) => void;
   /** Flag a finished background session for the sidebar's unseen dot. */
   markUnseenIfBackground: (key: string) => void;
 } {
@@ -174,16 +177,54 @@ export function createMessagingActions(
   // Keep cancellation attached to the send waiting on hooks or its ACK.
   type PendingSend = { cancelled: boolean; runId: string; restoreUnsent?: () => void; release?: () => void };
   const pendingSends = new Map<string, PendingSend>();
+  type Launch = { target: ActiveSession; discarded: boolean; revoked?: boolean; cancel?: () => void };
+  const launches = new Set<Launch>();
   // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
   const computerUseRows = new WeakSet<object>();
   const origins = new WeakMap<object, NonNullable<QueuedMessage["source"]>>();
   const preparing = new Map<string, QueuedMessage>();
-  const stopping = new Map<string, symbol>();
+  type QueueSource = NonNullable<QueuedMessage["source"]>;
+  type StopRequest = { currentKey: () => string | null; source?: QueueSource; valid: boolean };
+  const stops = new Set<StopRequest>();
+  const checkingQueue = new Map<string, { source: QueueSource; valid: boolean }>();
+
+  function pendingStop(key: string) {
+    for (const stop of stops) if (stop.currentKey() === key) return stop;
+  }
+
+  function pauseQueue(key: string, changed: (source: QueueSource) => boolean) {
+    const stop = pendingStop(key);
+    if (stop?.source && changed(stop.source)) stop.valid = false;
+    const checking = checkingQueue.get(key);
+    if (checking && changed(checking.source)) checking.valid = false;
+    const current = get().bySession[key]?.queue;
+    if (!current?.length) return;
+    let paused = false;
+    const queue = current.map(item => {
+      if (item.manualOnly || !item.source || !changed(item.source)) return item;
+      paused = true;
+      return { ...item, manualOnly: true };
+    });
+    if (paused) patchSession(set, key, { queue });
+  }
+
+  function sourcePermissions(tab: ActiveSession) {
+    const { permission } = get();
+    const visible = tabPermission(tab.engine, tab, permission);
+    // A deleted permission record cannot authorize full access from an old tab.
+    const fallback = tab.engine === "codex" && tab.sessionId && visible === "bypass"
+      ? { ...tab, permission: "auto" as const } : tab;
+    const saved = tabPermission(tab.engine, restoreCodexPermission(fallback), permission);
+    return { visible, saved };
+  }
 
   function origin(tab: ActiveSession) {
     const { engine, workspacePath } = tab;
     const state = get();
-    const selected = tabPermission(engine, tab, state.permission);
+    // Until the other window's change is visible, honor read-only in either
+    // window and require both selections to agree on full access.
+    const { visible, saved } = sourcePermissions(tab);
+    const selected = visible === "manual" || saved === "bypass" ? visible : saved;
     return { engine, workspacePath, permission: effectivePermission(state.engines, engine, selected) };
   }
 
@@ -193,7 +234,10 @@ export function createMessagingActions(
     const tab = source
       ? candidates.find(t => t.engine === source.engine && t.workspacePath === source.workspacePath)
       : candidates.length === 1 ? candidates[0] : undefined;
-    return tab && (!source || origin(tab).permission === source.permission) ? tab : undefined;
+    if (!tab || !source) return tab;
+    const { visible, saved } = sourcePermissions(tab);
+    return saved === visible && effectivePermission(state.engines, tab.engine, saved) === source.permission
+      ? tab : undefined;
   }
   const replayDeps: EngineEventDeps = {
     set, get, drainQueue, markUnseenIfBackground,
@@ -212,8 +256,26 @@ export function createMessagingActions(
     prompt: string,
     images: string[],
     options?: SendOptions,
-    queued?: QueuedMessage,
+    queueLaunch?: { item: QueuedMessage; valid: boolean },
   ) {
+    const launch: Launch = { target, discarded: false };
+    launches.add(launch);
+    try {
+      await preparePrompt(launch, prompt, images, options, queueLaunch);
+    } finally {
+      launches.delete(launch);
+    }
+  }
+
+  async function preparePrompt(
+    launch: Launch,
+    prompt: string,
+    images: string[],
+    options?: SendOptions,
+    queueLaunch?: { item: QueuedMessage; valid: boolean },
+  ) {
+    const { target } = launch;
+    const queued = queueLaunch?.item;
     if (!prompt.trim() && images.length === 0) return;
     const composerText = prompt;
     const state = get();
@@ -226,6 +288,13 @@ export function createMessagingActions(
     const key = pluginNew ? "plugin:" + newId() : draftKey;
     const permission = pluginNew ? "auto" : origin(tab).permission;
     const submitted = { engine, workspacePath: tab.workspacePath, permission };
+    function fullAccessRevoked() {
+      if (queueLaunch || engine !== "codex" || !tab.sessionId || permission !== "bypass") return false;
+      if (launch.revoked) return true;
+      // Storage may be newer than the tab while another window's event is pending.
+      const local = get().openTabs.find(candidate => sameTab(candidate, engine, tab.sessionId, tab.workspacePath));
+      return (local ?? tab).permission === "bypass" && origin(tab).permission !== "bypass";
+    }
     const initial = pluginNew ? undefined : state.bySession[key];
     const model = resolveLaunchModel(tab, initial, state.models[engine]) || null;
     const effort = resolveSessionEffort(tab, initial, state.efforts[engine]) ?? null;
@@ -299,13 +368,23 @@ export function createMessagingActions(
         }
       }
     }
+    if (launch.discarded) {
+      if (preparing.get(key) === queued) preparing.delete(key);
+      if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
+      return;
+    }
     if (queued) {
       const current = get().bySession[key];
       if (preparing.get(key) !== queued) return;
       preparing.delete(key);
-      if (!current || current.streaming || current.interrupted || current.queue[0] !== queued ||
-          !sourceTab(key, queued.source)) {
+      if (!current || current.streaming || current.interrupted || current.queue[0] !== queued) {
         if (current && !current.streaming && !current.interrupted && current.queue[0] !== queued) drainQueue(key);
+        return;
+      }
+      if (!queueLaunch.valid || !sourceTab(key, queued.source)) {
+        patchSession(set, key, {
+          queue: [{ ...queued, manualOnly: true }, ...current.queue.slice(1)], error: i18n.t("chat.queuePaused"),
+        });
         return;
       }
     }
@@ -340,6 +419,44 @@ export function createMessagingActions(
     const pendingSend: PendingSend = { cancelled: false, runId: hookRunId };
     pendingSends.set(key, pendingSend);
     const releaseUnacked = trackUnackedSend(key, hookRunId);
+    launch.cancel = () => {
+      if (pendingSends.get(key) !== pendingSend) return;
+      pendingSend.cancelled = true;
+      pendingSends.delete(key);
+      releaseUnacked();
+      if (get().bySession[key]) {
+        set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, key, false) }));
+        patchSession(set, key, { streaming: false, compaction: null, activeComputerUse: false, computerUseRunId: undefined });
+      }
+    };
+    // A removed tab may already have reopened with the same id and permission.
+    // Once the original selection is lost, only a manual send can resume it.
+    function pauseInvalidQueue(optimisticRow?: object) {
+      if (!queueLaunch || pendingSend.cancelled || pendingSends.get(key) !== pendingSend ||
+          (queueLaunch.valid && sourceTab(key, submitted))) return false;
+      pendingSends.delete(key);
+      releaseUnacked();
+      set(s => {
+        const current = s.bySession[key];
+        if (!current) return {};
+        const head = { ...queueLaunch.item, source: submitted, manualOnly: true };
+        return {
+          streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+          bySession: {
+            ...s.bySession,
+            [key]: {
+              ...current, streaming: false, turnStartedAt: null, error: i18n.t("chat.queuePaused"),
+              queue: [head, ...current.queue],
+              ...(optimisticRow && {
+                messages: current.messages.filter(row => row !== optimisticRow),
+                activeComputerUse: false, computerUseRunId: undefined,
+              }),
+            },
+          },
+        };
+      });
+      return true;
+    }
     if (engine === "codex" && effort === "persistent") {
       // Until validation succeeds the prompt has neither a transcript row nor a run.
       pendingSend.release = releaseUnacked;
@@ -352,7 +469,8 @@ export function createMessagingActions(
             id: newId(), text: composerText, source: submitted, images, queuedAt: Date.now(),
             computerUse: options?.computerUse === true,
           };
-          const restored = pendingSend.cancelled ? { ...head, source: submitted, manualOnly: true } : head;
+          const restored = pendingSend.cancelled || !sourceTab(key, submitted)
+            ? { ...head, source: submitted, manualOnly: true } : head;
           patchSession(set, key, { queue: [restored, ...queue] });
         } else {
           current.setDraft(key, options?.computerUse ? "/ccgui-cua " + composerText : composerText);
@@ -381,6 +499,9 @@ export function createMessagingActions(
       } catch (error) {
         failure = i18n.t("chat.effortCatalogFailed", { reason: errorText(error) });
       }
+      if (launch.discarded && options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
+      if (pauseInvalidQueue()) return;
+      if (fullAccessRevoked()) failure = i18n.t("chat.fullAccessRevoked");
       if (pendingSend.cancelled || failure) {
         releaseUnacked();
         if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
@@ -452,6 +573,7 @@ export function createMessagingActions(
     set((s) => ({
       streamingByKey: setSessionFlag(s.streamingByKey, key, true),
     }));
+    const timeline = get().bySession[key];
     appendCommittedRows(
       set,
       key,
@@ -467,6 +589,7 @@ export function createMessagingActions(
         streaming: true,
         observedTurn: undefined,
         pluginLaunch: pluginNew,
+        closedDraft: timeline?.streaming ? timeline.closedDraft : undefined,
         error: null,
         deliveryUncertain: false,
         interrupted: false,
@@ -512,7 +635,15 @@ export function createMessagingActions(
     }
 
     function abandonedDuringPreparation() {
-      if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
+      if (pauseInvalidQueue(optimisticRow)) return true;
+      if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) {
+        if (!fullAccessRevoked()) return false;
+        pendingSends.delete(key);
+        set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, key, false) }));
+        patchSession(set, key, {
+          streaming: false, turnStartedAt: null, compaction: null, error: i18n.t("chat.fullAccessRevoked"),
+        });
+      }
       releaseUnacked();
       withdrawUnsent(key);
       if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
@@ -550,6 +681,8 @@ export function createMessagingActions(
       occurredAt: new Date().toISOString(),
     });
     if (abandonedDuringPreparation()) return;
+    // Once dispatch begins, only the engine can confirm cancellation.
+    launches.delete(launch);
     // Retire old owners and withdraw their native-history instructions once.
     const prepared = prepareSessionContributions(
       get().sessionContributions,
@@ -663,7 +796,9 @@ export function createMessagingActions(
       // forever and no one clears its streaming flag. If onSession already
       // migrated the state, bySession[key] is gone and this stays a no-op.
       const stillPending = evictedPending || (get().bySession[key] !== undefined && (!knownKey || knownKey === key));
-      if (result.sessionId && !tab.sessionId
+      // A session event may have adopted this run while a new draft already owns the old key.
+      const adopted = result.sessionId && knownKey === sessionKey(engine, result.sessionId, tab.workspacePath);
+      if (result.sessionId && !tab.sessionId && !adopted
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
         // Preassigned native id (grok): adopt immediately.
         if (!pluginNew) migrateSelectedBot(tab.workspacePath, result.sessionId);
@@ -701,7 +836,13 @@ export function createMessagingActions(
         set((s) => {
           const bySession = { ...s.bySession };
           if (bySession[key]) {
-            bySession[newKey] = bySession[key];
+            const pending = bySession[key];
+            if (!pluginNew && engine === "codex") {
+              const draft = s.openTabs.find(t => sameTab(t, engine, null, tab.workspacePath));
+              const permission = draft?.permission ?? pending.closedDraft?.permission;
+              if (permission) rememberCodexPermission({ ...tab, sessionId: result.sessionId, permission });
+            }
+            bySession[newKey] = { ...pending, closedDraft: undefined };
             if (newKey !== key) delete bySession[key];
           }
           // Stamp only the tab that owns this run; blanketing every pending
@@ -814,15 +955,23 @@ export function createMessagingActions(
         result.sessionId && !tab.sessionId
           ? sessionKey(engine, result.sessionId, tab.workspacePath)
           : key);
-      if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
-        finishRunLifecycle(result.runId, "cancelled");
-        patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
-        runRouting.delete(result.runId);
-        untrackRun(result.runId);
-        dropRunUsage(result.runId);
-        // A replacement may already own the same native session. Only the
-        // immutable run id belongs to this late acknowledgement.
-        await ipc.interruptSession(result.runId).catch(() => false);
+      const live = get().bySession[liveKey];
+      if (pendingSend.cancelled || live?.interrupted) {
+        // Keep the route until the in-flight Stop confirms this run ended.
+        if (interruptingRunTerminals.has(result.runId)) return;
+        if (live?.interrupted && live.streaming && runRouting.get(result.runId) === liveKey) {
+          try {
+            await interruptOwnedRun(result.runId);
+          } catch {
+            if (runRouting.get(result.runId) === liveKey && get().bySession[liveKey]?.interrupted) {
+              patchSession(set, liveKey, { error: i18n.t("chat.queueStopFailed") });
+            }
+          }
+        } else {
+          // A replacement may already own the session. Only stop the acknowledged run.
+          settleInterruptedRun(liveKey, result.runId);
+          await ipc.interruptSession(result.runId).catch(() => false);
+        }
       }
     } catch (error) {
       if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
@@ -845,6 +994,12 @@ export function createMessagingActions(
       }
       untrackRun(requestedRunId);
       dropRunUsage(requestedRunId);
+      const failed = get().bySession[failedKey];
+      if (pendingSend.cancelled && failed?.interrupted && failed.streaming &&
+          !pendingSends.has(failedKey) && !routedRunsFor(failedKey).length) {
+        settleInterruptedSession(failedKey);
+        if (options?.computerUse) releaseComputerUseIfIdle(get());
+      }
       if (ownsSend) {
         if (options?.computerUse) releaseComputerUseIfIdle(get());
         if (!resumed) {
@@ -881,21 +1036,25 @@ export function createMessagingActions(
   }
 
   /** After a turn ends, send the oldest queued message for that session. */
-  function drainQueue(key: string) {
+  function drainQueue(key: string, confirmedItem?: QueuedMessage) {
     const s = get();
     const session = s.bySession[key];
     if (!session || session.streaming || session.interrupted || !session.queue.length || preparing.has(key)) return;
     const [head, ...rest] = session.queue;
-    if (head.manualOnly || head.blocked) return;
+    if ((head.manualOnly && head !== confirmedItem) || head.blocked) return;
     const tab = sourceTab(key, head.source);
     if (!tab) {
       patchSession(set, key, { queue: [{ ...head, manualOnly: true }, ...rest], error: i18n.t("chat.queuePaused") });
       return;
     }
     preparing.set(key, head);
+    const launch = { item: head, valid: true, source: head.source ?? origin(tab) };
+    checkingQueue.set(key, launch);
     void sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
-    }, head);
+    }, launch).finally(() => {
+      if (checkingQueue.get(key) === launch) checkingQueue.delete(key);
+    });
   }
 
   function settleInterruptedSession(key: string) {
@@ -915,6 +1074,7 @@ export function createMessagingActions(
             messages: cancelPendingQuestions(messages),
             streaming: false,
             interrupted: true,
+            compaction: null,
             turnStartedAt: null,
             retry: null,
           },
@@ -926,6 +1086,7 @@ export function createMessagingActions(
   }
 
   function settleInterruptedRun(key: string, runId: string) {
+    if (askLoops.get(key)?.runId === runId) askLoops.delete(key);
     finishRunLifecycle(runId, "cancelled");
     const session = get().bySession[key];
     if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
@@ -996,6 +1157,7 @@ export function createMessagingActions(
   async function interruptByKey(key: string, replacing = false) {
     cancelRefreshCheck(key);
     preparing.delete(key);
+    checkingQueue.delete(key);
     // An in-flight send is awaiting plugin beforeTurn hooks: mark it cancelled
     // so its late launch does not start a run the user already stopped.
     const pendingSend = pendingSends.get(key);
@@ -1012,10 +1174,18 @@ export function createMessagingActions(
     }
     // 停止范围在等待 IPC 前固定，后发轮次不在这次请求内。
     const deadRunIds: string[] = [];
+    const terminals = new Map<string, ChatEngineEvent[]>();
     for (const [runId, routed] of runRouting) {
       if (routed !== key || stoppingRuns.has(runId)) continue;
       deadRunIds.push(runId);
       if (!replacing) stoppingRuns.add(runId);
+      else if (!interruptingRunTerminals.has(runId)) {
+        // An old done may arrive before the stop reply. It confirms that run
+        // ended, but must not settle a newer turn sharing the same session.
+        const events: ChatEngineEvent[] = [];
+        terminals.set(runId, events);
+        interruptingRunTerminals.set(runId, events);
+      }
     }
     const computerUse = deadRunIds.some(id => ownsComputerUse(get().bySession[key], id));
     if (replacing) patchSession(set, key, { interrupted: true });
@@ -1028,31 +1198,93 @@ export function createMessagingActions(
     const results = await Promise.all(
       deadRunIds.map((runId) => ipc.interruptSession(runId).catch(() => false)),
     );
-    const confirmed = deadRunIds.length ? results.every((ok, index) =>
-      ok || !runRouting.has(deadRunIds[index])) : Boolean(bySession || pendingSend);
-    if (replacing) {
-      if (!confirmed) return false;
-      if (get().bySession[key]?.interrupted && get().bySession[key]?.streaming) settleInterruptedSession(key);
-    }
-    // The runs are dead: drop their routing and usage entries so the maps
-    // cannot grow forever. (A late done event would also remove them.)
-    for (const runId of deadRunIds) {
-      // Plugins observing this turn must receive its cancelled terminal state;
-      // without it a registered lifecycle never settles.
-      if (!replacing) stoppingRuns.delete(runId);
-      if (runRouting.get(runId) === key) settleInterruptedRun(key, runId);
+    for (const id of terminals.keys()) interruptingRunTerminals.delete(id);
+    const ended = (index: number) => results[index] || terminals.get(deadRunIds[index])?.length ||
+      !runRouting.has(deadRunIds[index]) || (bySession && deadRunIds.length === 1);
+    const confirmed = deadRunIds.length ? deadRunIds.every((_, index) => ended(index)) : Boolean(bySession || pendingSend);
+    // A first turn can acquire a native session id while the stop is in flight.
+    // Only settle the runs captured above, even if a newer turn shares their key.
+    const completed = new Set<string>();
+    deadRunIds.forEach((id, index) => {
+      if (!replacing) stoppingRuns.delete(id);
+      if (replacing && !ended(index)) return;
+      const owner = runRouting.get(id);
+      if (owner) {
+        completed.add(owner);
+        settleInterruptedRun(owner, id);
+      }
+    });
+    if (confirmed && !completed.size) completed.add(key);
+    for (const owner of completed) {
+      const current = get().bySession[owner];
+      if (replacing && current?.interrupted && current.streaming && !routedRunsFor(owner).length) {
+        settleInterruptedSession(owner);
+      }
+      if (current && !get().bySession[owner]?.streaming) void get().refreshSessionUsage(owner);
     }
     if (computerUse) releaseComputerUseIfIdle(get());
-    // Refresh without holding Stop: the read can take three loads with
-    // backoff, and Stop must complete immediately (every other caller
-    // fires and forgets).
-    void get().refreshSessionUsage(key);
     return confirmed;
+  }
+
+  async function stopTurn(key: string, confirm: boolean, source?: QueueSource) {
+    const since = get().composerAttachmentMoves?.seq ?? 0;
+    const request: StopRequest = {
+      currentKey: () => resolveAttachmentKey(get().composerAttachmentMoves, key, since),
+      source, valid: true,
+    };
+    stops.add(request);
+    try {
+      const stopped = await interruptByKey(key, confirm);
+      const owner = request.currentKey();
+      if (!owner) return null;
+      const current = get().bySession[owner];
+      if (confirm && !stopped && current?.interrupted && current.streaming) {
+        patchSession(set, owner, { error: i18n.t("chat.queueStopFailed") });
+      }
+      return stopped && request.valid ? owner : null;
+    } finally {
+      stops.delete(request);
+    }
   }
 
   return {
     drainQueue,
     markUnseenIfBackground,
+    cancelPreparing(matches) {
+      for (const launch of launches) {
+        if (!matches(launch.target)) continue;
+        launch.discarded = true;
+        const key = keyOfTarget(launch.target, null);
+        checkingQueue.delete(key);
+        preparing.delete(key);
+        launch.cancel?.();
+        launches.delete(launch);
+      }
+    },
+    onPermissionTransition(tab, permission) {
+      const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+      if (permission !== "bypass" && tab.permission === "bypass") {
+        for (const launch of launches) {
+          if (sameTab(launch.target, tab.engine, tab.sessionId, tab.workspacePath)) launch.revoked = true;
+        }
+      }
+      pauseQueue(key, source => source.workspacePath === tab.workspacePath && source.permission !== permission);
+    },
+    onQueueSelection(state, previous) {
+      if (state.permission === previous.permission && state.openTabs === previous.openTabs &&
+          state.engines === previous.engines) return;
+      // Changing back must not re-authorize a waiting or edited message.
+      const keys = new Set(checkingQueue.keys());
+      for (const stop of stops) {
+        const key = stop.currentKey();
+        if (key && stop.source) keys.add(key);
+      }
+      for (const tab of state.openTabs) {
+        const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+        if (state.bySession[key]?.queue.length) keys.add(key);
+      }
+      for (const key of keys) pauseQueue(key, source => !sourceTab(key, source));
+    },
 
     send: async (prompt, images, options, target) => {
       const session = target === undefined ? get().active : target;
@@ -1260,7 +1492,7 @@ export function createMessagingActions(
         queue: session.queue.filter(item => item.id !== id),
         ...(head?.id === id && head.blocked ? { error: null } : {}),
       });
-      if (head?.id === id && (head.blocked) && !session.interrupted) drainQueue(target);
+      if (head?.id === id && (head.blocked || head.manualOnly) && !session.interrupted) drainQueue(target);
     },
     /** Reorder one queued message a single step. The card paints newest
      *  first, so "up" walks the row toward the end of the send order (sent
@@ -1307,8 +1539,8 @@ export function createMessagingActions(
      *  instead of waiting the turn out. The rows behind it follow on the next
      *  settle. */
     sendQueuedNow: async (id, key) => {
-      const targetKey = resolveKey(key, get().active);
-      if (!targetKey || stopping.has(targetKey)) return;
+      let targetKey = resolveKey(key, get().active);
+      if (!targetKey || pendingStop(targetKey)) return;
       const session = get().bySession[targetKey];
       const selected = session?.queue.find(entry => entry.id === id);
       if (!selected || !session) return;
@@ -1318,23 +1550,19 @@ export function createMessagingActions(
         return;
       }
       preparing.delete(targetKey);
-      const request = Symbol();
-      stopping.set(targetKey, request);
-      const confirmed = !session.streaming || await interruptByKey(targetKey, true);
-      if (stopping.get(targetKey) !== request) return;
-      stopping.delete(targetKey);
+      if (session.streaming) {
+        const owner = await stopTurn(targetKey, true, selected.source ?? origin(tab));
+        if (!owner) return;
+        targetKey = owner;
+      }
       const current = get().bySession[targetKey];
       if (!current || !sourceTab(targetKey, selected.source)) return;
-      if (!confirmed) {
-        patchSession(set, targetKey, { error: i18n.t("chat.queueStopFailed") });
-        return;
-      }
       if (current.streaming || current.queue.find(entry => entry.id === id) !== selected) return;
       // Local validation may have restored a cancelled prompt ahead of the original queue.
       const offset = current.queue.indexOf(session.queue[0]);
       if (offset < 0 || current.queue.slice(0, offset).some(item => !item.manualOnly) ||
           session.queue.some((item, index) => current.queue[index + offset] !== item)) return;
-      const { manualOnly, blocked, ...item } = selected;
+      const { blocked, ...item } = selected;
       set((s) => {
         const prev = s.bySession[targetKey] ?? EMPTY_SESSION;
         return {
@@ -1348,15 +1576,22 @@ export function createMessagingActions(
           },
         };
       });
-      drainQueue(targetKey);
+      drainQueue(targetKey, item);
     },
 
     interrupt: async (target, runId) => {
       if (runId !== undefined) return interruptOwnedRun(runId);
       const key = keyOfTarget(target === undefined ? get().active : target, null);
       if (!key) return;
-      stopping.delete(key);
-      await interruptByKey(key);
+      const pending = pendingStop(key);
+      if (pending) {
+        // A second Stop cancels the replacement requested by Send Now.
+        pending.valid = false;
+        return;
+      }
+      const session = get().bySession[key];
+      const confirm = !!session?.streaming && (routedRunsFor(key).length > 0 || !pendingSends.has(key));
+      await stopTurn(key, confirm);
     },
 
     compactContext: async (key?: string, options?: { trigger?: "manual" | "threshold" }) => {

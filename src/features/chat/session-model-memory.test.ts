@@ -7,7 +7,7 @@ import { useComposerActions } from "./components/use-composer-actions";
 import { setPluginSessionEffort, useChatStore } from "./store";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { OPEN_TABS_KEY, PERMISSION_PREF_KEY, persistTabs, readPersistedTabs, sessionKey } from "./store/persistence";
-import { tabPermission } from "./store/permissions";
+import { restoreCodexPermission, tabPermission } from "./store/permissions";
 import { EMPTY_SESSION, hasUnackedSend, resolveSessionModel, resolveSessionEffort, runRouting, settledRuns } from "./store/stream";
 
 // Deliver done through the same queue handler that owns the store's pending sends.
@@ -43,6 +43,10 @@ vi.mock("@/lib/ipc", () => ({
     updateAppSettings: vi.fn(async () => {}),
     interruptSession: vi.fn(async () => true),
     listSessions: vi.fn(async () => []),
+    deleteSession: vi.fn(async () => {}),
+    listWorkspaces: vi.fn(),
+    addWorkspace: vi.fn(),
+    removeWorkspace: vi.fn(async () => {}),
     listArchivedSessions: vi.fn(async () => []),
     rescanSessions: vi.fn(async () => {}),
   },
@@ -98,6 +102,7 @@ describe("a session's provider and model memory", () => {
     vi.mocked(ipc.sendMessage).mockReset();
     useChatStore.setState({
       openTabs: [],
+      workspaces: [],
       active: null,
       unseen: {},
       sessions: [],
@@ -287,10 +292,307 @@ describe("a session's provider and model memory", () => {
     expect(localStorage.getItem(PERMISSION_PREF_KEY)).toBeNull();
   });
 
+  describe("Codex permissions when reopening sessions from history", () => {
+    const store = useChatStore.getState;
+    const modes = ["manual", "plan", "bypass", "auto"] as const;
+    const history = { ...meta("gpt-6.3-astra"), engine: "codex" };
+    const other = "D:/other";
+
+    beforeEach(() => {
+      useChatStore.setState({
+        activeEngine: "codex", permission: "auto", sessions: [history],
+        models: { codex: "gpt-6.3-astra" }, efforts: { codex: "high" },
+        engines: [{
+          id: "codex", available: true, enabled: true, supportsImages: true,
+          supportsComputerUse: true, permissions: [...modes],
+        }],
+      });
+    });
+
+    function displayedPermission() {
+      return tabPermission("codex", store().active, store().permission);
+    }
+
+    async function reopenFromHistory() {
+      store().closeTab("codex", SID, WS);
+      expect(store().openTabs).toHaveLength(0);
+      await store().selectSession("codex", SID, WS);
+    }
+
+    async function expectPermissionAndSend(
+      permission: typeof modes[number], workspacePath = WS, sessionId: string | null = SID,
+    ) {
+      const target = { engine: "codex", sessionId, workspacePath };
+      expect(store().active).toMatchObject(target);
+      expect.soft(displayedPermission()).toBe(permission);
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "continue-run", sessionId });
+      await store().send("continue", []);
+      expect(vi.mocked(ipc.sendMessage).mock.lastCall?.[0]).toMatchObject({
+        ...target, prompt: "continue", permission,
+      });
+    }
+
+    it.each(modes)("keeps explicit %s when reopening a session restored only from openTabs", async permission => {
+      const tab = { engine: "codex", sessionId: SID, workspacePath: WS, permission };
+      localStorage.setItem(OPEN_TABS_KEY, JSON.stringify([tab]));
+      const openTabs = readPersistedTabs().map(restoreCodexPermission);
+      useChatStore.setState({ openTabs });
+      await store().selectSession("codex", SID, WS);
+      expect(store().active).toMatchObject(tab);
+
+      await reopenFromHistory();
+      expect(store().active?.permission).toBe(permission);
+      await expectPermissionAndSend(permission);
+    });
+
+    it.each(modes)("displays and sends %s after closing and reopening", async permission => {
+      await store().selectSession("codex", SID, WS);
+      store().setPermission(permission);
+      await reopenFromHistory();
+      await expectPermissionAndSend(permission);
+    });
+
+    it.each([
+      [WS, "manual"], [other, "bypass"],
+    ] as const)("isolates the same session id in %s", async (workspacePath, permission) => {
+      await store().selectSession("codex", SID, WS);
+      store().setPermission("manual");
+      store().closeTab("codex", SID, WS);
+      await store().selectSession("codex", SID, other);
+      expect(displayedPermission()).toBe("auto");
+      store().setPermission("bypass");
+      store().closeTab("codex", SID, other);
+      await store().selectSession("codex", SID, workspacePath);
+      await expectPermissionAndSend(permission, workspacePath);
+    });
+
+    it("remembers switching back to auto after reopening a bypass session", async () => {
+      await store().selectSession("codex", SID, WS);
+      store().setPermission("bypass");
+      await reopenFromHistory();
+      expect.soft(displayedPermission()).toBe("bypass");
+      store().setPermission("auto");
+      await reopenFromHistory();
+      await expectPermissionAndSend("auto");
+    });
+
+    it.each(["session", "draft"])("starts a fresh draft without the closed %s's permission", async source => {
+      if (source === "session") await store().selectSession("codex", SID, WS);
+      else store().startNewChat(WS, "codex");
+      store().setPermission("bypass");
+      expect(displayedPermission()).toBe("bypass");
+      store().closeTab("codex", source === "session" ? SID : null, WS);
+      store().startNewChat(WS, "codex");
+      await expectPermissionAndSend("auto", WS, null);
+    });
+
+    it.each(["ack", "event"])("restores a draft's plan after acquiring its native id by %s", async path => {
+      useChatStore.setState({ sessions: [] });
+      store().startNewChat(WS, "codex");
+      store().setPermission("plan");
+      const runId = "draft-run";
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: path === "ack" ? SID : null });
+      await store().send("draft", []);
+      if (path === "event") {
+        handleEngineEvents([{ runId, engine: "codex", sessionId: null, seq: 1, kind: "session", data: SID }], deps());
+      }
+      expect(store().active).toMatchObject({ sessionId: SID, permission: "plan" });
+      handleEngineEvents([{ runId, engine: "codex", sessionId: SID, seq: 2, kind: "done", data: { usage: null } }], deps());
+      await reopenFromHistory();
+      await expectPermissionAndSend("plan");
+    });
+
+    it.each(["manual", "auto"] as const)("applies another window's %s and never overwrites it on close", async mode => {
+      await store().selectSession("codex", SID, WS);
+      store().setPermission("bypass");
+      const key = "ccgui-next.codexPermission:v1:" + JSON.stringify([WS, SID]);
+      localStorage.setItem(key, mode);
+      window.dispatchEvent(new StorageEvent("storage", { key, oldValue: "bypass", newValue: mode }));
+      expect(displayedPermission()).toBe(mode);
+      expect(store().openTabs[0].permission).toBe(mode);
+      await reopenFromHistory();
+      await expectPermissionAndSend(mode);
+    });
+
+    it("closing a stale view before the storage event cannot restore full access", async () => {
+      await store().selectSession("codex", SID, WS);
+      store().setPermission("bypass");
+      const key = "ccgui-next.codexPermission:v1:" + JSON.stringify([WS, SID]);
+      localStorage.setItem(key, "manual");
+      await reopenFromHistory();
+      await expectPermissionAndSend("manual");
+    });
+
+    it("cannot recreate a removed workspace's permission during a slow list refresh", async () => {
+      const workspace = { id: "demo", path: WS, name: "demo", lastOpenedAt: null, sortOrder: null, groupId: null };
+      useChatStore.setState({ workspaces: [workspace] });
+      await store().selectSession("codex", SID, WS);
+      store().setPermission("bypass");
+      const list = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listWorkspaces>>>();
+      vi.mocked(ipc.listWorkspaces).mockReturnValueOnce(list.promise);
+      const removing = store().removeWorkspace(workspace.id);
+      await vi.waitFor(() => expect(ipc.listWorkspaces).toHaveBeenCalled());
+      store().closeTab("codex", SID, WS);
+      list.resolve([]);
+      await removing;
+      useChatStore.setState({ workspaces: [workspace] });
+      await store().selectSession("codex", SID, WS);
+      await expectPermissionAndSend("auto");
+    });
+
+    it("opens history without a saved permission in auto mode", async () => {
+      localStorage.setItem(PERMISSION_PREF_KEY, "manual");
+      useChatStore.setState({ permission: "manual" });
+      await store().selectSession("codex", SID, WS);
+      await expectPermissionAndSend("auto");
+    });
+
+    it("remembers the last permission when a draft closes during Persistent validation", async () => {
+      useChatStore.setState({ sessions: [] });
+      store().startNewChat(WS, "codex");
+      store().setPermission("bypass");
+      await store().setEffort("codex", "persistent");
+      const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listEngineModels>>>();
+      vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "early-close", sessionId: SID });
+      const sending = store().send("first", []);
+      await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalled());
+      store().setPermission("manual");
+      store().closeTab("codex", null, WS);
+      pending.resolve({
+        models: [{ id: "gpt-6.3-astra", provider: "codex" }], authoritative: true,
+        supportedReasoningEfforts: { "gpt-6.3-astra": ["persistent"] },
+      });
+      await sending;
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      useChatStore.setState({ sessions: [history] });
+      await store().selectSession("codex", SID, WS);
+      expect(displayedPermission()).toBe("manual");
+    });
+
+    it.each([
+      { close: "before ACK", idFrom: "ACK" },
+      { close: "before ACK", idFrom: "session event" },
+      { close: "after ACK", idFrom: "session event" },
+    ])("restores read-only from history after closing $close (id from $idFrom)", async ({ close, idFrom }) => {
+      useChatStore.setState({ sessions: [] });
+      store().startNewChat(WS, "codex");
+      store().setPermission("manual");
+      const launch = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
+      vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
+      const sending = store().send("first", []);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+        prompt: "first", sessionId: null, workspacePath: WS, permission: "manual",
+      })));
+      const runId = "closed-draft";
+      if (close === "before ACK") store().closeTab("codex", null, WS);
+      launch.resolve({ runId, sessionId: idFrom === "ACK" ? SID : null });
+      await sending;
+      if (close === "after ACK") store().closeTab("codex", null, WS);
+      if (idFrom === "session event") {
+        handleEngineEvents([{ runId, engine: "codex", sessionId: null, seq: 1, kind: "session", data: SID }], deps());
+      }
+      handleEngineEvents([{ runId, engine: "codex", sessionId: SID, seq: 2, kind: "done", data: { usage: null } }], deps());
+      expect(store().openTabs).toHaveLength(0);
+      useChatStore.setState({ sessions: [history] });
+      await store().selectSession("codex", SID, WS);
+      await expectPermissionAndSend("manual");
+    });
+
+    it.each([WS, other])("removes both tabs on deletion and reopens the reused id in %s with auto", async path => {
+      await store().selectSession("codex", SID, WS);
+      store().setPermission("manual");
+      await store().selectSession("codex", SID, other);
+      store().setPermission("bypass");
+      expect(store().openTabs.map(tab => tab.workspacePath)).toEqual([WS, other]);
+
+      await store().deleteSession("codex", SID);
+      expect(ipc.deleteSession).toHaveBeenCalledExactlyOnceWith("codex", SID);
+      expect.soft(store().openTabs).toHaveLength(0);
+      expect.soft(store().active).toBeNull();
+      expect.soft(readPersistedTabs()).toHaveLength(0);
+      useChatStore.setState({ sessions: [{ ...history, workspacePath: path }] });
+      await store().selectSession("codex", SID, path);
+      await expectPermissionAndSend("auto", path);
+    });
+
+    it("persists the remaining session tab when removing and re-adding the active workspace", async () => {
+      const workspace = { id: "demo", path: WS, name: "demo", lastOpenedAt: null, sortOrder: null, groupId: null };
+      const retained = { ...workspace, id: "other", name: "other", path: other };
+      const remaining = { engine: "codex", sessionId: "other-session", workspacePath: other };
+      useChatStore.setState({ workspaces: [workspace, retained], sessions: [history, { ...history, ...remaining }] });
+      await store().selectSession("codex", remaining.sessionId, other);
+      store().setPermission("manual");
+      await store().selectSession("codex", SID, WS);
+      store().setPermission("bypass");
+      expect(readPersistedTabs()).toHaveLength(2);
+
+      vi.mocked(ipc.listWorkspaces).mockResolvedValueOnce([retained]);
+      await store().removeWorkspace(workspace.id);
+      expect(store().active).toMatchObject(remaining);
+      expect(store().openTabs).toMatchObject([{ ...remaining, permission: "manual" }]);
+      expect.soft(readPersistedTabs()).toMatchObject([{ ...remaining, permission: "manual" }]);
+
+      vi.mocked(ipc.addWorkspace).mockResolvedValueOnce(workspace);
+      vi.mocked(ipc.listWorkspaces).mockResolvedValueOnce([retained, workspace]);
+      expect(await store().addWorkspaces([WS, WS])).toEqual([WS]);
+      expect(ipc.addWorkspace).toHaveBeenCalledExactlyOnceWith(WS);
+      await store().selectSession("codex", SID, WS);
+      await store().selectSession("codex", SID, WS);
+      expect(store().openTabs).toHaveLength(2);
+      expect(readPersistedTabs()).toMatchObject([
+        { ...remaining, permission: "manual" },
+        { workspacePath: WS, sessionId: SID, permission: "auto" },
+      ]);
+      await expectPermissionAndSend("auto");
+    });
+
+    it("forgets a deleted session's permission when its id is reused", async () => {
+      await store().selectSession("codex", SID, WS);
+      store().setPermission("bypass");
+      store().closeTab("codex", SID, WS);
+      await store().deleteSession("codex", SID);
+      expect(ipc.deleteSession).toHaveBeenCalledWith("codex", SID);
+      expect(store().sessions).toHaveLength(0);
+      useChatStore.setState({ sessions: [history] });
+      await store().selectSession("codex", SID, WS);
+      await expectPermissionAndSend("auto");
+    });
+
+    it.each([
+      ["focusTab", "manual"], ["focusTab", "plan"],
+      ["startNewChat", "manual"], ["startNewChat", "plan"],
+    ] as const)("reopens a read-only draft via %s and adopts the session with %s", async (reopen, permission) => {
+      useChatStore.setState({ sessions: [] });
+      store().startNewChat(WS, "codex");
+      store().setPermission("manual");
+      const runId = "reopened-draft";
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: null });
+      await store().send("first", []);
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        prompt: "first", sessionId: null, workspacePath: WS, permission: "manual",
+      }));
+      store().closeTab("codex", null, WS);
+      expect(store().openTabs).toHaveLength(0);
+
+      if (reopen === "focusTab") store().focusTab("codex", null, WS);
+      else store().startNewChat(WS, "codex");
+      expect(store().active).toMatchObject({ engine: "codex", workspacePath: WS, sessionId: null });
+      expect.soft(displayedPermission()).toBe("manual");
+      if (permission === "plan") store().setPermission("plan");
+      handleEngineEvents([{ runId, engine: "codex", sessionId: null, seq: 1, kind: "session", data: SID }], deps());
+      expect(store().openTabs).toMatchObject([{ sessionId: SID, workspacePath: WS, permission }]);
+      expect(displayedPermission()).toBe(permission);
+      handleEngineEvents([{ runId, engine: "codex", sessionId: SID, seq: 2, kind: "done", data: { usage: null } }], deps());
+      await expectPermissionAndSend(permission);
+    });
+  });
+
   describe("Codex turns in an existing session", () => {
     const store = useChatStore.getState;
     const key = sessionKey("codex", SID, WS);
     const model = "gpt-6.3-astra";
+    const permissionKey = "ccgui-next.codexPermission:v1:" + JSON.stringify([WS, SID]);
     const tab = { engine: "codex", sessionId: SID, workspacePath: WS, model, permission: "manual" as const };
     const catalog = {
       models: [{ id: model, provider: "codex" }], authoritative: true,
@@ -353,6 +655,116 @@ describe("a session's provider and model memory", () => {
       }));
     });
 
+    it.each(["notified", "delayed", "removed"])("cancels a pending full-access launch after revocation in another window (%s)", async change => {
+      store().setPermission("bypass");
+      await store().setEffort("codex", "persistent");
+      const pending = Promise.withResolvers<typeof catalog>();
+      vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+      const sending = store().send("first", ["a.png"]);
+      await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalledWith("codex", WS, true));
+      if (change === "removed") localStorage.removeItem(permissionKey);
+      else localStorage.setItem(permissionKey, "manual");
+      if (change === "notified") window.dispatchEvent(new StorageEvent("storage", {
+        key: permissionKey, oldValue: "bypass", newValue: "manual",
+      }));
+      pending.resolve(catalog);
+      await sending;
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(store().drafts[key]).toBe("first");
+      expect(store().composerAttachments[key]?.images).toEqual(["a.png"]);
+      expect(store().bySession[key].streaming).toBe(false);
+      expect(store().streamingByKey[key]).toBeUndefined();
+    });
+
+    it("withdraws an unsent full-access message if another window revokes access during preparation", async () => {
+      const { registerTurnHooks } = await import("@/features/plugins/runtime/hooks");
+      const pending = Promise.withResolvers<void>();
+      const prepare = vi.fn(() => pending.promise);
+      const dispose = registerTurnHooks("test.permission-change", { beforeTurn: prepare });
+      store().setPermission("bypass");
+      const sending = store().send("pending message", ["a.png"]);
+      try {
+        await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
+        localStorage.setItem(permissionKey, "manual");
+        window.dispatchEvent(new StorageEvent("storage", {
+          key: permissionKey, oldValue: "bypass", newValue: "manual",
+        }));
+        pending.resolve();
+        await sending;
+        expect(ipc.sendMessage).not.toHaveBeenCalled();
+        expect(store().drafts[key]).toBe("pending message");
+        expect(store().composerAttachments[key]?.images).toEqual(["a.png"]);
+        expect(store().bySession[key]).toMatchObject({ streaming: false, messages: [] });
+        expect(hasUnackedSend(key)).toBe(false);
+      } finally {
+        pending.resolve();
+        dispose();
+      }
+    });
+
+    it.each(["auto", "bypass"])("keeps a visible read-only selection until the %s notification arrives", async saved => {
+      localStorage.setItem(permissionKey, saved);
+      await store().send("first", []);
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ permission: "manual" }));
+      store().queueMessage("second", ["image.png"]);
+      const [queued] = store().bySession[key].queue;
+      expect(queued.source?.permission).toBe("manual");
+      window.dispatchEvent(new StorageEvent("storage", { key: permissionKey, oldValue: "manual", newValue: saved }));
+      finishFirst();
+      expect(store().bySession[key].queue).toMatchObject([{ id: queued.id, manualOnly: true }]);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["auto", "plan"] as const)("does not promote a visible %s selection to full access on send", async mode => {
+      store().setPermission(mode);
+      localStorage.setItem(permissionKey, "bypass");
+      await store().send("first", []);
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ permission: mode }));
+    });
+
+    it("sends with manual permission before the other window's storage event arrives", async () => {
+      store().setPermission("bypass");
+      localStorage.setItem(permissionKey, "manual");
+      expect(store().active?.permission).toBe("bypass");
+
+      await store().send("first", []);
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        engine: "codex", sessionId: SID, workspacePath: WS, prompt: "first", permission: "manual",
+      }));
+    });
+
+    it.each([
+      { timing: "before the manual storage event arrives", reverted: false },
+      { timing: "when manual and bypass events arrive after both writes", reverted: true },
+    ])("pauses a message queued with bypass $timing", async ({ reverted }) => {
+      store().setPermission("bypass");
+      await store().send("first", []);
+      store().queueMessage("second", ["two.png"]);
+      const [queued] = store().bySession[key].queue;
+      expect(queued.source?.permission).toBe("bypass");
+      expect(queued.manualOnly).toBeFalsy();
+
+      localStorage.setItem(permissionKey, "manual");
+      if (reverted) {
+        localStorage.setItem(permissionKey, "bypass");
+        window.dispatchEvent(new StorageEvent("storage", {
+          key: permissionKey, oldValue: "bypass", newValue: "manual",
+        }));
+        window.dispatchEvent(new StorageEvent("storage", {
+          key: permissionKey, oldValue: "manual", newValue: "bypass",
+        }));
+      }
+      expect(store().active?.permission).toBe("bypass");
+      finishFirst();
+      expect(store().bySession[key].streaming).toBe(false);
+      expect(store().bySession[key].queue).toMatchObject([{
+        id: queued.id, text: "second", images: ["two.png"], manualOnly: true, source: { permission: "bypass" },
+      }]);
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        prompt: "first", permission: "bypass",
+      }));
+    });
+
     it.each(["reopen", "bypass"])("pauses a read-only queue when the tab changes to %s", async change => {
       await store().send("first", []);
       store().queueMessage("second", ["two.png"]);
@@ -362,7 +774,7 @@ describe("a session's provider and model memory", () => {
       } else {
         store().setPermission("bypass");
       }
-      expect(tabPermission("codex", store().active, store().permission)).toBe(change === "reopen" ? "auto" : "bypass");
+      expect.soft(tabPermission("codex", store().active, store().permission)).toBe(change === "reopen" ? "manual" : "bypass");
       finishFirst();
       expect(store().bySession[key].streaming).toBe(false);
       expect(store().bySession[key].queue).toMatchObject([{
@@ -373,6 +785,57 @@ describe("a session's provider and model memory", () => {
         prompt: "first", workspacePath: WS, permission: "manual",
       }));
     });
+
+    it.each(["close", "close and reopen", "switch to read-only", "switch back"])(
+      "pauses the queued Persistent turn on %s while loading the model catalog",
+      async change => {
+        store().setPermission("bypass");
+        await store().send("first", []);
+        await store().setEffort("codex", "persistent");
+        store().queueMessage("second", ["two.png"]);
+        store().queueMessage("third", ["three.png"]);
+        const second = {
+          text: "second", images: ["two.png"],
+          source: { engine: "codex", workspacePath: WS, permission: "bypass" },
+        };
+        expect(store().bySession[key].queue[0]).toMatchObject(second);
+        const pending = Promise.withResolvers<typeof catalog>();
+        vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+        vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "second-run", sessionId: SID });
+        finishFirst();
+        await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalledExactlyOnceWith("codex", WS, true));
+        if (change === "switch to read-only" || change === "switch back") {
+          store().setPermission("manual");
+          if (change === "switch back") store().setPermission("bypass");
+        } else {
+          store().closeTab("codex", SID, WS);
+          if (change === "close and reopen") await store().selectSession("codex", SID, WS);
+        }
+        pending.resolve(catalog);
+        await vi.waitFor(() => expect(hasUnackedSend(key)).toBe(false));
+        expect.soft(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          prompt: "first", workspacePath: WS, permission: "bypass",
+        }));
+        expect.soft(store().bySession[key].streaming).toBe(false);
+        expect(store().bySession[key].queue).toMatchObject([
+          { ...second, manualOnly: true },
+          { text: "third", images: ["three.png"] },
+        ]);
+        const paused = store().bySession[key].queue[0];
+        if (change === "close") await store().selectSession("codex", SID, WS);
+        if (change === "switch to read-only") {
+          await store().sendQueuedNow(paused.id, key);
+          expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+          store().setPermission("bypass");
+        }
+        await store().sendQueuedNow(paused.id, key);
+        await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+        expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+          prompt: "second", workspacePath: WS, permission: "bypass", imagePaths: ["two.png"],
+        }));
+        expect(store().bySession[key].queue.map(item => item.text)).toEqual(["third"]);
+      },
+    );
 
     it.each([false, true])("keeps stopped computer use at the queue head for manual recovery, waiting=%s", async waiting => {
       await store().setEffort("codex", "persistent");
@@ -570,6 +1033,90 @@ describe("a session's provider and model memory", () => {
       expect(ipc.rememberSessionEffort).toHaveBeenLastCalledWith("codex", SID, "low");
       expect(ipc.listEngineModels).not.toHaveBeenCalled();
     });
+
+    it.each([
+      ["deleteSession", "success"], ["deleteSession", "failure"],
+      ["removeWorkspace", "success"], ["removeWorkspace", "failure"],
+    ])("discards a pending Persistent send after %s on catalog %s", async (remove, outcome) => {
+      const workspace = { id: "demo", path: WS, name: "demo", lastOpenedAt: null, sortOrder: null, groupId: null };
+      useChatStore.setState({ workspaces: [workspace] });
+      await store().setEffort("codex", "persistent");
+      const pending = Promise.withResolvers<typeof catalog>();
+      vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+      const sending = store().send("first", ["a.png"]);
+      await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalledExactlyOnceWith("codex", WS, true));
+      expect(hasUnackedSend(key)).toBe(true);
+
+      if (remove === "deleteSession") {
+        await store().deleteSession("codex", SID);
+        expect(ipc.deleteSession).toHaveBeenCalledExactlyOnceWith("codex", SID);
+      } else {
+        vi.mocked(ipc.listWorkspaces).mockResolvedValueOnce([]);
+        await store().removeWorkspace(workspace.id);
+        expect(ipc.removeWorkspace).toHaveBeenCalledExactlyOnceWith(workspace.id);
+      }
+      expect(store().actionError).toBeNull();
+      expect(store().bySession[key]).toBeUndefined();
+      if (outcome === "success") pending.resolve(catalog);
+      else pending.reject(new Error("catalog offline"));
+      await sending;
+
+      expect.soft(ipc.sendMessage).not.toHaveBeenCalled();
+      expect.soft(hasUnackedSend(key)).toBe(false);
+      expect.soft(store().openTabs).toHaveLength(0);
+      expect.soft(store().bySession[key]).toBeUndefined();
+      expect.soft(store().streamingByKey[key]).toBeFalsy();
+      expect.soft(store().drafts[key]).toBeUndefined();
+      expect.soft(store().composerAttachments[key]).toBeUndefined();
+    });
+
+    it("keeps a stopped Persistent message manual after Send Now fails and sends the new prompt", async () => {
+      await store().setEffort("codex", "persistent");
+      const pending = Promise.withResolvers<typeof catalog>();
+      vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+      const sending = store().send("first", ["a.png"]);
+      await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalledWith("codex", WS, true));
+      store().setDraft(key, "second");
+      await store().interrupt();
+      pending.resolve(catalog);
+      await sending;
+      expect(store().bySession[key].queue).toMatchObject([{ text: "first", images: ["a.png"], manualOnly: true }]);
+      const stopped = store().bySession[key].queue[0];
+
+      vi.mocked(ipc.listEngineModels).mockRejectedValueOnce(new Error("catalog offline"));
+      await store().sendQueuedNow(stopped.id, key);
+      await vi.waitFor(() => expect(store().bySession[key].error).toContain("catalog offline"));
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect.soft(store().bySession[key].queue).toMatchObject([{ id: stopped.id, manualOnly: true }]);
+      expect(store().drafts[key]).toBe("second");
+      store().setDraft(key, "");
+      await store().send("second", ["b.png"]);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      expect.soft(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        prompt: "second", imagePaths: ["b.png"], effort: "persistent",
+      }));
+      finishFirst();
+      expect(store().bySession[key].queue).toMatchObject([{
+        id: stopped.id, text: "first", images: ["a.png"], manualOnly: true,
+      }]);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it("requires Send Now after changing a queued message's permission and switching back", async () => {
+      await store().send("first", []);
+      store().queueMessage("second", ["two.png"]);
+      const { id } = store().bySession[key].queue[0];
+      store().setPermission("plan");
+      store().setPermission("manual");
+      finishFirst();
+      expect(store().bySession[key].queue).toMatchObject([{ id, text: "second", manualOnly: true }]);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      await store().sendQueuedNow(id, key);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        prompt: "second", imagePaths: ["two.png"], permission: "manual",
+      })));
+      expect(store().bySession[key].queue).toEqual([]);
+    });
   });
 
   describe("Codex Persistent sends", () => {
@@ -588,6 +1135,26 @@ describe("a session's provider and model memory", () => {
       });
       store().startNewChat(WS, "codex");
       await store().setEffort("codex", "persistent");
+    });
+
+    it("keeps the next draft separate when the session event precedes the first acknowledgement", async () => {
+      const launch = Promise.withResolvers<Awaited<ReturnType<typeof ipc.sendMessage>>>();
+      vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
+      store().setPermission("manual");
+      const sending = store().send("first", []);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+      handleEngineEvents([{ runId, engine: "codex", sessionId: null, seq: 1, kind: "session", data: SID }], deps());
+      expect(store().active?.sessionId).toBe(SID);
+      store().startNewChat(WS, "codex");
+      store().setPermission("bypass");
+      store().setDraft(key, "next draft");
+      launch.resolve({ runId, sessionId: SID });
+      await sending;
+      expect(store().active).toMatchObject({ sessionId: null, permission: "bypass" });
+      expect(store().drafts[key]).toBe("next draft");
+      expect(store().drafts[nativeKey]).toBeUndefined();
+      expect(store().openTabs.find(tab => tab.sessionId === SID)?.permission).toBe("manual");
     });
 
     it("keeps the chosen model when another draft changes the default", async () => {
@@ -622,6 +1189,87 @@ describe("a session's provider and model memory", () => {
       }));
       expect(ipc.listEngineModels).toHaveBeenCalledTimes(1);
       expect(store().bySession[nativeKey].nextEffort).toBeUndefined();
+    });
+
+    it.each(["before session adoption", "after session adoption", "after stop confirmation"])(
+      "stops a first turn that acquires its session id during interrupt when done arrives %s",
+      async timing => {
+        const runId = "stopping-first-run";
+        vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: null });
+        await store().send("first", []);
+        expect(runRouting.get(runId)).toBe(key);
+        expect(store().bySession[key].streaming).toBe(true);
+
+        const confirmation = Promise.withResolvers<boolean>();
+        vi.mocked(ipc.interruptSession).mockReturnValueOnce(confirmation.promise);
+        const stopping = store().interrupt();
+        await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledExactlyOnceWith(runId));
+        const done = () => handleEngineEvents([
+          { runId, engine: "codex", sessionId: SID, seq: 2, kind: "done", data: { usage: null } },
+        ], deps());
+        if (timing === "before session adoption") done();
+        handleEngineEvents([{ runId, engine: "codex", sessionId: null, seq: 1, kind: "session", data: SID }], deps());
+        if (timing === "after session adoption") done();
+        confirmation.resolve(true);
+        await stopping;
+
+        function expectStopped() {
+          expect(store().active?.sessionId).toBe(SID);
+          expect(store().bySession[nativeKey].streaming).toBe(false);
+          expect(store().bySession[key]?.streaming).toBeFalsy();
+          expect(store().streamingByKey).toEqual({});
+          expect(runRouting.size).toBe(0);
+        }
+        expectStopped();
+        if (timing === "after stop confirmation") {
+          done();
+          expectStopped();
+        }
+      },
+    );
+
+    it.each([
+      ["focusTab", "manual"], ["focusTab", "plan"],
+      ["startNewChat", "manual"], ["startNewChat", "plan"],
+    ] as const)("restores a closed draft via %s with %s after Persistent validation fails", async (reopen, permission) => {
+      store().setPermission(permission);
+      const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listEngineModels>>>();
+      vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+      const sending = store().send("keep", ["a.png"]);
+      await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalledExactlyOnceWith("codex", WS, true));
+      store().closeTab("codex", null, WS);
+      expect(store().openTabs).toHaveLength(0);
+      pending.reject(new Error("catalog offline"));
+      await sending;
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+
+      if (reopen === "focusTab") store().focusTab("codex", null, WS);
+      else store().startNewChat(WS, "codex");
+      expect(store().active).toMatchObject({
+        engine: "codex", sessionId: null, workspacePath: WS, permission, effort: "persistent",
+      });
+      expect(store().drafts[key]).toBe("keep");
+      expect(store().composerAttachments[key].images).toEqual(["a.png"]);
+      expect(store().bySession[key].streaming).toBe(false);
+    });
+
+    it("restores a closed draft selection when validation returns the first prompt to its queue", async () => {
+      store().setPermission("manual");
+      const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listEngineModels>>>();
+      vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+      const sending = store().send("first", ["a.png"]);
+      await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalled());
+      store().queueMessage("second", []);
+      store().closeTab("codex", null, WS);
+      pending.reject(new Error("offline"));
+      await sending;
+      store().startNewChat(WS, "codex");
+      expect(store().active).toMatchObject({ permission: "manual", effort: "persistent", model });
+      expect(store().bySession[key].queue).toMatchObject([
+        { text: "first", images: ["a.png"], manualOnly: true },
+        { text: "second", manualOnly: true },
+      ]);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
     });
 
     it("recovers a cancelled request before the catalog returns", async () => {
@@ -690,6 +1338,23 @@ describe("a session's provider and model memory", () => {
       await store().refreshSessions();
       await store().send("second", []);
       expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ effort: "medium" }));
+    });
+
+    it("uses medium when /new from Claude reuses an empty draft with a model that lacks Persistent", async () => {
+      expect(store().active).toMatchObject({ engine: "codex", sessionId: null, effort: "persistent" });
+      await store().selectSession("claude", SID, WS);
+      await store().setModel("codex", "standard", undefined, false);
+      store().setActiveEngine("codex");
+      store().startNewChat(WS);
+
+      expect(store().openTabs).toHaveLength(2);
+      expect(store().active).toMatchObject({
+        engine: "codex", sessionId: null, workspacePath: WS, model: "standard", effort: "medium",
+      });
+      await store().send("new", []);
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        engine: "codex", sessionId: null, model: "standard", effort: "medium", prompt: "new",
+      }));
     });
 
     it.each(["empty", "text", "image", "running"])("applies a cross-engine /new selection to an eligible draft (%s)", async state => {

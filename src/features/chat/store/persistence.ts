@@ -17,7 +17,7 @@ export interface ActiveSession {
   model?: string;
   /** Per-tab effort override; undefined => follow the engine's global default. */
   effort?: EffortLevel;
-  /** Codex sandbox and plan selection, retained with this open tab only. */
+  /** Codex sandbox and plan selection, scoped to this workspace and conversation. */
   permission?: ComposerPermission;
   /** Per-tab channel override; undefined => follow the engine's `current`.
    *  Only a pending (sessionId === null) tab may carry this; native sessions

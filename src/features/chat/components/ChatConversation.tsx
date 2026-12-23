@@ -22,6 +22,7 @@ import {
 } from "../store";
 import type { SessionState } from "../store/stream";
 import { tabPermission } from "../store/permissions";
+import { supportsPersistent } from "../persistent";
 
 import { MessageTimeline } from "./MessageTimeline";
 import { useTimelineVisible } from "./timeline-visibility";
@@ -296,7 +297,7 @@ function useConversationMenus({
   permission: ComposerPermission;
   setActiveEngine: (engine: string) => void;
   setPermission: (permission: ComposerPermission) => void;
-  setModel: (engine: string, model: string) => Promise<void>;
+  setModel: (engine: string, model: string, supportsPersistent: boolean) => Promise<void>;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
   setProvider: (engine: string, providerId: string) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
@@ -323,13 +324,13 @@ function useConversationMenus({
   const noEnabledEngines = engines.length > 0 && cliOptions.length === 0;
   const handleModelChange = useCallback(
     (engine: string, model: string) => {
-      if (
-        displayEfforts[engine] === "persistent" &&
-        !modelsByEngine[engine]?.some((option) => option.id === model && option.supportsPersistent)
-      ) {
+      const supportsPersistent = !!modelsByEngine[engine]?.some(
+        option => option.id === model && option.supportsPersistent,
+      );
+      if (displayEfforts[engine] === "persistent" && !supportsPersistent) {
         void setEffort(engine, "medium");
       }
-      void setModel(engine, model);
+      void setModel(engine, model, supportsPersistent);
     },
     [displayEfforts, modelsByEngine, setEffort, setModel],
   );
@@ -525,7 +526,8 @@ export const ChatConversation = memo(function ChatConversation({
     [active, updateEffort],
   );
   const setModel = useCallback(
-    (engine: string, model: string) => updateModel(engine, model, active ?? undefined),
+    (engine: string, model: string, supportsPersistent: boolean) =>
+      updateModel(engine, model, active ?? undefined, supportsPersistent),
     [active, updateModel],
   );
 
@@ -560,6 +562,16 @@ export const ChatConversation = memo(function ChatConversation({
     refresh: refreshModels,
     pendingEngines,
   } = useEngineModels(engines, models, pinModels, displayProviders, active?.workspacePath);
+  const codexCatalog = catalogs.codex;
+  useEffect(() => {
+    if (!active?.sessionId || active.engine === "codex" || !codexCatalog) return;
+    const pending = useChatStore.getState().nextChatModel;
+    if (pending?.engine !== "codex" || !pending.supportsPersistent ||
+        pending.sourceKey !== key || pending.workspacePath !== active.workspacePath) return;
+    if (!codexCatalog.authoritative || !supportsPersistent(codexCatalog.supportedReasoningEfforts, pending.model)) {
+      void updateModel("codex", pending.model, active, false);
+    }
+  }, [active, key, codexCatalog, updateModel]);
   const loadingEngines = useMemo(
     () => Object.keys(pendingEngines),
     [pendingEngines],

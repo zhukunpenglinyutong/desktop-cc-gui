@@ -502,6 +502,7 @@ export const zh = {
     effortPersistentCatalogHint: "当前 Codex 模型目录未提供持久模式。请使用支持该模式的渠道和模型目录，再刷新模型列表。",
     cancelNextEngine: "取消为新会话选择的引擎",
     queueProviderMissing: "原渠道已不可用，请重新选择渠道后发送。",
+    fullAccessRevoked: "另一个窗口已撤销完全访问权限。消息未发送，请确认权限后重试。",
     effortCatalogFailed: "无法获取模型列表，请重试。{{reason}}",
     effortPersistentUnavailable: "当前模型未声明支持持久模式。请在模型菜单中关闭持久模式，或选择支持的模型。",
     effortFaster: "更快",

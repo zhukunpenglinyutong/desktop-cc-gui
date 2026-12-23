@@ -523,6 +523,7 @@ export const en: Messages = {
     effortPersistentCatalogHint: "Persistent mode is missing from the current Codex catalog. Use a compatible channel and catalog, then refresh the model list.",
     cancelNextEngine: "Clear the engine selection for the next chat",
     queueProviderMissing: "The selected provider is unavailable. Choose a provider and retry.",
+    fullAccessRevoked: "Full access was revoked in another window. The message was not sent. Check permissions and try again.",
     effortCatalogFailed: "Could not load the model list. Please retry. {{reason}}",
     effortPersistentUnavailable: "The current model does not advertise Persistent mode. Turn it off in the model menu or select a supported model.",
     effortFaster: "Faster",

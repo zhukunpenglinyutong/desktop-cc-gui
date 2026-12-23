@@ -52,7 +52,7 @@ export interface ChatStore {
   /** Open conversation tabs, in display order. Persisted in localStorage. */
   openTabs: ActiveSession[];
   activeEngine: string;
-  nextChatModel?: { sourceKey: string; engine: string; model: string };
+  nextChatModel?: { sourceKey: string; workspacePath: string; engine: string; model: string; supportsPersistent?: boolean };
   /** Shared preference for engines other than Codex. */
   permission: ComposerPermission;
   /** Per-engine reasoning effort ("low" | … | "ultra"), persisted in app settings. */
@@ -203,7 +203,7 @@ export interface ChatStore {
   setEffort: (engine: string, effort: EffortLevel, target?: ActiveSession) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
-  setModel: (engine: string, model: string, target?: ActiveSession) => Promise<void>;
+  setModel: (engine: string, model: string, target?: ActiveSession, supportsPersistent?: boolean) => Promise<void>;
   /** Session-scoped channel. An existing conversation keeps the pick; only a
    *  pending new-chat tab also updates the engine default for the next chat. */
   setProvider: (engine: string, providerId: string) => Promise<void>;

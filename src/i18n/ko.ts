@@ -485,6 +485,7 @@ export const ko: Messages = {
     effortPersistentCatalogHint: "현재 Codex 모델 목록에 지속 모드가 없습니다. 이 모드를 지원하는 채널과 모델 목록을 사용한 후 목록을 새로 고치세요.",
     cancelNextEngine: "새 대화의 엔진 선택 취소",
     queueProviderMissing: "선택한 제공업체를 사용할 수 없습니다. 다시 선택한 후 전송하세요.",
+    fullAccessRevoked: "다른 창에서 전체 액세스 권한이 취소되어 메시지를 보내지 않았습니다. 권한을 확인한 후 다시 시도하세요.",
     effortCatalogFailed: "모델 목록을 불러올 수 없습니다. 다시 시도하세요. {{reason}}",
     effortPersistentUnavailable: "현재 모델은 지속 모드를 지원한다고 표시하지 않습니다. 모델 메뉴에서 지속 모드를 끄거나 지원되는 모델을 선택하세요.",
     effortFaster: "더 빠르게",
