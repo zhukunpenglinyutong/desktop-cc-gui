@@ -26,12 +26,13 @@ pub fn parse_session_file(
     if engine == "opencode" {
         return Ok(parse_opencode_session(path, accepted_internal_frames));
     }
+    let _guard = (engine == "codex").then(|| super::codex_image_budget::read_guard(path)).transpose()?;
     let reader = open_line_reader(engine, path)?;
-    Ok(collect_session(
+    try_collect_session(
         reader,
         &extractor_for(engine, ImageMode::Collect),
         accepted_internal_frames,
-    ))
+    ).map_err(|e| format!("read {}: {e}", path.display()))
 }
 
 /// Everything the sidebar needs from a scan: title/preview/timestamps/count.
@@ -61,6 +62,7 @@ pub fn scan_summary_file(
     if engine == "opencode" {
         return Ok(scan_opencode_summary(path, accepted_internal_frames));
     }
+    let _guard = (engine == "codex").then(|| super::codex_image_budget::read_guard(path)).transpose()?;
     let reader = open_line_reader(engine, path)?;
     let mut acc = ScanAcc::default();
     let native_title = std::cell::RefCell::new(None);
@@ -73,7 +75,8 @@ pub fn scan_summary_file(
         }
         extract(value)
     });
-    walk_lines(reader, &observing, accepted_internal_frames, |_, row| acc.accept(row));
+    walk_lines(reader, &observing, accepted_internal_frames, |_, row| acc.accept(row))
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
     drop(observing);
     let mut summary = acc.finish();
     if engine == "claude" {
@@ -89,7 +92,7 @@ pub fn scan_summary_file(
     Ok(summary)
 }
 
-/// dsh session files are zstd-compressed NDJSON; everything else is plain.
+/// DSH always uses zstd. Codex compresses older rollouts in place.
 ///
 /// dsh 的压缩不是可选项：`Decoder` 默认**跨帧拼接到 EOF**（`single_frame()` 才是
 /// 只读第一帧），而真实转录本的第 1 帧通常只有 header 一行（实测：7.4 MB / 3 887
@@ -97,8 +100,8 @@ pub fn scan_summary_file(
 /// 可见性暴露出去——两处各包一层 zstd 解码必然漂移。
 pub(crate) fn open_line_reader(engine: &str, path: &Path) -> Result<Box<dyn BufRead>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    if engine == "dsh" {
-        let decoder = zstd::stream::read::Decoder::new(std::io::BufReader::new(file))
+    if engine == "dsh" || (engine == "codex" && crate::engine::codex_usage::compressed_rollout(path)) {
+        let decoder = zstd::stream::read::Decoder::new(file)
             .map_err(|e| format!("zstd {}: {e}", path.display()))?;
         Ok(Box::new(std::io::BufReader::new(decoder)))
     } else {
@@ -290,7 +293,7 @@ fn walk_lines(
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
     mut consume: impl FnMut(usize, LineRow),
-) {
+) -> std::io::Result<()> {
     let mut emit = |line, value: &Value| {
         for row in extract(value) {
             if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
@@ -298,9 +301,12 @@ fn walk_lines(
             }
         }
     };
-    for (line, text) in reader.lines().enumerate() {
-        let Ok(text) = text else { continue };
-        let trimmed = text.trim();
+    // Malformed JSON or non-UTF8 is a bad record. A stream error (including
+    // truncated zstd) must stop the scan before a partial title is cached.
+    for (line, bytes) in reader.split(b'\n').enumerate() {
+        let bytes = bytes?;
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+        let trimmed = text.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() || !trimmed.contains("\"type\"") {
             continue;
         }
@@ -313,6 +319,7 @@ fn walk_lines(
     // the Codex extractor's one pending assistant message, including when
     // reading a still-open rollout. Fork anchors are never deferred.
     emit(usize::MAX, &Value::Null);
+    Ok(())
 }
 
 /// 分叉切点用的**用户消息源行号**，按出现顺序排列；最后一个元素是 `usize::MAX`
@@ -354,7 +361,7 @@ fn fork_lines(
     include_followups: bool,
 ) -> Vec<usize> {
     let mut lines = Vec::new();
-    walk_lines(
+    if walk_lines(
         reader,
         &extractor_for(engine, ImageMode::Collect),
         accepted_internal_frames,
@@ -370,22 +377,34 @@ fn fork_lines(
                 }
             }
         },
-    );
+    ).is_err() {
+        // An unreadable transcript cannot establish a safe fork boundary.
+        return Vec::new();
+    }
     // 末尾哨兵：锚点轮是最后一轮时，切点取它（= 整份文件），分支仍**包含**该轮。
     lines.push(usize::MAX);
     lines
 }
 
+fn try_collect_session(
+    reader: impl BufRead,
+    extract: &LineExtractor<'_>,
+    accepted_internal_frames: &HashSet<String>,
+) -> std::io::Result<ParsedSession> {
+    let mut rows = Vec::new();
+    walk_lines(reader, extract, accepted_internal_frames, |_, row| {
+        rows.push(row)
+    })?;
+    Ok(fold_rows(rows))
+}
+
+#[cfg(test)]
 fn collect_session(
     reader: impl BufRead,
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
 ) -> ParsedSession {
-    let mut rows = Vec::new();
-    walk_lines(reader, extract, accepted_internal_frames, |_, row| {
-        rows.push(row)
-    });
-    fold_rows(rows)
+    try_collect_session(reader, extract, accepted_internal_frames).unwrap()
 }
 
 /// Shared fold over extracted rows (usage markers, tool-result pairing,
@@ -515,7 +534,6 @@ struct ScanAcc {
     first_ts: Option<String>,
     last_ts: Option<String>,
     title: Option<String>,
-    first_user_text: Option<String>,
     last_assistant_text: Option<String>,
 }
 
@@ -533,17 +551,12 @@ impl ScanAcc {
         self.count += 1;
         self.last_ts = row.ts.clone();
         match row.role.as_str() {
-            "user" => {
-                // Mirrors strip_title_noise: first non-noise user body wins, the
-                // first user row (even noise) is the fallback.
-                if self.title.is_none() {
-                    let body = super::strip_title_noise(&row.text);
-                    if !body.is_empty() {
-                        self.title = Some(super::truncate_chars(&body, 80));
-                    }
-                }
-                if self.first_user_text.is_none() && !row.text.trim().is_empty() {
-                    self.first_user_text = Some(row.text);
+            "user" if self.title.is_none() && !row.text.is_empty() => {
+                // Never restore the raw text of an attachment or injected
+                // context when there is no actual question in the rollout.
+                let body = super::strip_title_noise(&row.text);
+                if !body.is_empty() {
+                    self.title = Some(super::truncate_chars(&body, 80));
                 }
             }
             "assistant" if !row.text.trim().is_empty() => self.last_assistant_text = Some(row.text),
@@ -552,14 +565,10 @@ impl ScanAcc {
     }
 
     fn finish(self) -> ScanSummary {
-        let title = self
-            .title
-            .or_else(|| self.first_user_text.map(|t| super::truncate_chars(&t, 80)))
-            .unwrap_or_default();
         ScanSummary {
             native_title: None,
             native_title_error: None,
-            title,
+            title: self.title.unwrap_or_default(),
             preview: self
                 .last_assistant_text
                 .map(|t| super::truncate_chars(&t, 120))
@@ -3487,7 +3496,7 @@ mod tests {
             &extractor_for("claude", ImageMode::SkipDataUrls),
             &HashSet::new(),
             |_, row| acc.accept(row),
-        );
+        ).unwrap();
         assert_eq!(acc.finish().title, "review下本地代码");
     }
 

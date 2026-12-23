@@ -36,6 +36,9 @@ export interface SessionState {
   historyReceipts?: ReadonlyMap<string, ToolMessageInput>;
   /** Reload history on reopen. Pending controls and unsent input can outlive it. */
   historyEvicted?: boolean;
+  /** An oversized pre-ACK batch lost deltas. Retry when the session is idle,
+   * even if a queued send took over before the recovery microtask ran. */
+  recoverEarlyHistory?: boolean;
   streaming: boolean;
   /** Local identity of an observed turn (no optimistic user row on this client). */
   observedTurn?: number;

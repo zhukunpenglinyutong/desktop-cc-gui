@@ -601,6 +601,11 @@ export function createSessionActions(
     turnSettled,
   } = deps;
   let historyReloadId = 0;
+  // A scan or native rename can finish while startup or a plugin source is
+  // still loading. Only successful reads supersede older snapshots.
+  let listRequest = 0;
+  let appliedList = 0;
+  let appliedEngines = 0;
 
   const ownsRead = (key: string, id: number) =>
     get().bySession[key]?.historyReadId === id && !get().archivedSessionKeys[key];
@@ -966,7 +971,8 @@ export function createSessionActions(
       eventTeardowns.push(() =>
         window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, onCliConfigChanged),
       );
-      const [workspaces, sessions, archivedSessions, engines, settings, pendingPlans] = await Promise.all([
+      const request = ++listRequest;
+      const [workspaces, initialSessions, archivedSessions, initialEngines, settings, pendingPlans] = await Promise.all([
         ipc.listWorkspaces().catch(() => [] as Workspace[]),
         ipc.listSessions().catch(() => [] as SessionMeta[]),
         ipc.listArchivedSessions().catch(() => [] as SessionMeta[]),
@@ -979,7 +985,11 @@ export function createSessionActions(
       // 此会话”被清掉。
       setSessionSourcesChangedCallback(() => void get().refreshSessions());
       const external = await listExternalSessionMetas();
-      const archivedSessionKeys = archivedKeyMap(archivedSessions);
+      const stale = request < appliedList;
+      const engines = request < appliedEngines ? get().engines : initialEngines;
+      const sessions = stale ? get().sessions : initialSessions;
+      const archivedSessionKeys = stale ? get().archivedSessionKeys : archivedKeyMap(archivedSessions);
+      if (!stale) appliedList = request;
       const allSessions = withoutArchived(
         mergeExternalSessions(sessions, external, workspaces.map((w) => w.path)),
         archivedSessionKeys,
@@ -1064,19 +1074,21 @@ export function createSessionActions(
       }
       await Promise.resolve(ipc.getCliConfig?.())
         .then((config) => {
-          if (config) set({ providers: engineCurrents(config) });
+          if (config && request >= appliedEngines) set({ providers: engineCurrents(config) });
         })
         .catch(() => {});
       if (activeTab) activateTab(activeTab);
     },
 
     refreshSessions: async () => {
+      const request = ++listRequest;
       const [sessions, external, archivedSessions] = await Promise.all([
         ipc.listSessions().catch(() => null),
         listExternalSessionMetas(),
         ipc.listArchivedSessions().catch(() => null),
       ]);
-      if (!sessions || !archivedSessions) return;
+      if (!sessions || !archivedSessions || request < appliedList) return;
+      appliedList = request;
       const archivedSessionKeys = archivedKeyMap(archivedSessions);
       const merged = withoutArchived(
         mergeExternalSessions(sessions, external, get().workspaces.map((w) => w.path)),
@@ -1167,6 +1179,7 @@ export function createSessionActions(
     },
 
     refreshEngines: async () => {
+      const request = ++listRequest;
       const [engines, sessions, external, archivedSessions, config] = await Promise.all([
         ipc.listEngines().catch(() => null),
         ipc.listSessions().catch(() => null),
@@ -1174,9 +1187,13 @@ export function createSessionActions(
         ipc.listArchivedSessions().catch(() => null),
         ipc.getCliConfig?.().catch(() => null) ?? Promise.resolve(null),
       ]);
-      if (!engines) return;
+      if (!engines || request < appliedEngines) return;
+      appliedEngines = request;
+      const useList = request >= appliedList && sessions && archivedSessions;
+      const previousEngines = get().engines;
+      if (useList) appliedList = request;
       set((s) => {
-        const keys = archivedSessions
+        const keys = useList
           ? archivedKeyMap(archivedSessions)
           : s.archivedSessionKeys;
         return {
@@ -1184,7 +1201,7 @@ export function createSessionActions(
           archivedSessionKeys: keys,
           ...dropArchivedAttachments(s, keys),
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(keys)),
-          ...(sessions
+          ...(useList
             ? {
                 sessions: visibleSessions(
                   withoutArchived(
@@ -1207,6 +1224,11 @@ export function createSessionActions(
         };
       });
       ensureUsableEngine(engines);
+      // A newer list may have been filtered using the previous engine set.
+      if (!useList && (previousEngines.length !== engines.length ||
+        engines.some((e) => !previousEngines.some((old) => old.id === e.id && old.enabled === e.enabled)))) {
+        await get().refreshSessions();
+      }
     },
 
     selectSession: async (engine, sessionId, requestedWorkspace) => {
@@ -1343,6 +1365,7 @@ export function createSessionActions(
           messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
           historyReceipts: undefined,
           historyEvicted: false,
+          recoverEarlyHistory: undefined,
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
           loading: false,
@@ -1426,7 +1449,11 @@ export function createSessionActions(
       // A status append replaces `messages`, which would make every `unchanged`
       // check below fail and drop this refresh without any feedback.
       cancelStatusRefresh(key);
-      patchSession(set, key, { loading: true, error: null, historyReadId: undefined, historyReloadId: ++historyReloadId });
+      patchSession(set, key, {
+        loading: true, historyReadId: undefined, historyReloadId: ++historyReloadId,
+        // Recovering missing deltas must not dismiss the terminal error.
+        error: existing?.recoverEarlyHistory ? existing.error : null,
+      });
       set({ actionError: null });
       const snapshot = get().bySession[key];
       options?.onAccepted?.();
@@ -1479,7 +1506,7 @@ export function createSessionActions(
               ...s.bySession,
               [key]: {
                 ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null,
-                loading: false, historyEvicted: false, historyReceipts: undefined,
+                loading: false, historyEvicted: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
               },
             },
             pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(messages), cur.planReviewResume),

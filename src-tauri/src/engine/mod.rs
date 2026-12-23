@@ -17,6 +17,7 @@ pub(crate) fn resolve_claude_channel_model(
 pub mod codex;
 pub mod codebuddy;
 mod codex_app;
+mod codex_approval;
 mod codex_provider_env;
 mod codex_read_only;
 pub(crate) mod codex_usage;
@@ -54,6 +55,7 @@ mod shell_env;
 pub mod wsl_transport;
 
 pub(crate) use resolve::command_for_binary;
+pub(crate) use codex_app::rename_codex_thread;
 
 // Event types and tool-call/todo payload helpers (events.rs).
 pub(crate) use events::{
@@ -1561,7 +1563,10 @@ async fn send_reserved(
         if engine == "codex" && !codex_read_only::requested(&launch.req) {
             codex_provider_env::apply(&mut launch.built.command).await;
         }
-        limit_codex_rollout_if_needed(&engine, false, &launch.built.command, &launch.req).await;
+        if let Err(error) = limit_codex_rollout_if_needed(&engine, false, &launch.built.command, &launch.req).await {
+            cleanup_staged_files(&launch.built.cleanup_files);
+            return Err(error);
+        }
         return send_host_stream(
             state,
             sink,
@@ -1621,7 +1626,10 @@ async fn send_reserved(
         // "exit code: 1" banner. Fail fast with an actionable message.
         codex::check_exec_support(&launch.bin, launch.req.session_id.is_some()).await?;
         codex_provider_env::apply(&mut command).await;
-        limit_codex_rollout_if_needed(&engine, false, &command, &launch.req).await;
+        if let Err(error) = limit_codex_rollout_if_needed(&engine, false, &command, &launch.req).await {
+            cleanup_staged_files(&cleanup_files);
+            return Err(error);
+        }
     }
     command
         .stdin(
@@ -1863,16 +1871,16 @@ async fn limit_codex_rollout_if_needed(
     wsl: bool,
     command: &Command,
     req: &SendRequest,
-) {
+) -> Result<(), String> {
     let Some(session_id) = rollout_budget_session(engine, !wsl, req.session_id.as_deref()) else {
-        return;
+        return Ok(());
     };
     let home = codex_home_for_command(command);
     let reserved = crate::history::codex_image_budget::current_attachment_chars(
         &req.images,
         &req.workspace,
     );
-    crate::history::codex_image_budget::limit_rollout(&home, Some(session_id), reserved).await;
+    crate::history::codex_image_budget::limit_rollout(&home, Some(session_id), reserved).await
 }
 
 fn codex_home_for_command(command: &Command) -> PathBuf {
@@ -2105,7 +2113,7 @@ pub async fn answer_question(
             context, &entry.run_id, request_id, frame, answers.is_some(),
         ).await;
     }
-    if input.get("claudePermission").is_some() {
+    if input.get("claudePermission").is_some() || input.get("codexPermission").is_some() {
         return state.processes
             .answer_tool_permission(&entry.run_id, request_id, answers.as_ref())
             .await;

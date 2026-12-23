@@ -153,6 +153,7 @@ export function createMessagingActions(
   ChatStore,
   | "send"
   | "respondToGrant"
+  | "respondToToolPermission"
   | "respondToPlanReview"
   | "resumePlanReview"
   | "respondToQuestion"
@@ -730,11 +731,12 @@ export function createMessagingActions(
       runRouting.delete(requestedRunId);
       const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
       const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
+      const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
       const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
-        : conflict ? i18n.t("chat.followupChanged") : String(error);
+        : conflict ? i18n.t("chat.followupChanged") : recoveryFailed ? errorText(error) : String(error);
       const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
       const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
-      if (!uncertain && (!ownsSend || conflict || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+      if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
         withdrawUnsent(failedKey);
       }
       untrackRun(requestedRunId);
@@ -748,7 +750,7 @@ export function createMessagingActions(
           });
           // A failed launch has no terminal event to drain its queue.
           void get().refreshSessionUsage(failedKey);
-          if (!uncertain && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
+          if (!uncertain && !recoveryFailed && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
             drainQueue(failedKey);
           }
         } else if (uncertain || !options?.onStarted) {
@@ -1026,6 +1028,21 @@ export function createMessagingActions(
       });
     },
 
+    respondToToolPermission: async (key, runId, requestId, allow) => {
+      const pending = () => get().bySession[key]?.messages.some(({ question }) =>
+        question?.permission && question.runId === runId &&
+        question.requestId === requestId && question.status === "pending",
+      );
+      if (!pending()) return;
+      // Only the host's settlement confirms a decision, including replies
+      // from another window and timeouts while this client was submitting.
+      try {
+        await ipc.answerQuestion(runId, requestId, allow === true ? { decision: "allow" } : null);
+      } catch (error) {
+        if (pending()) patchSession(set, key, { error: errorText(error) });
+      }
+    },
+
     respondToQuestion: async (key, seq, answers) => {
       const message = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq);
       const question = message?.question;
@@ -1033,17 +1050,9 @@ export function createMessagingActions(
         !message ||
         message.role !== "question" ||
         !question ||
+        question.permission ||
         question.status !== "pending"
       ) {
-        return;
-      }
-      if (question.permission) {
-        try {
-          await ipc.answerQuestion(question.runId, question.requestId, answers);
-        } catch (error) {
-          const current = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq)?.question;
-          if (current?.status === "pending") patchSession(set, key, { error: errorText(error) });
-        }
         return;
       }
       // A multi-select round is answered through the CLI's free-form row, whose
