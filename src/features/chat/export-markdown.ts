@@ -2,6 +2,7 @@ import { engineDisplayName } from "@/components/application/ai-chat/session-engi
 import { AGENT_STATUS_ROLE, ipc, type Message, type SessionMeta } from "@/lib/ipc";
 import { isWeb } from "@/lib/platform";
 import { sessionTitle } from "@/lib/session-title";
+import { readStoredJson, writeStored } from "@/lib/storage";
 import { stripUserEnvelopes } from "./components/conversation-toc";
 import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "./internal-rows";
 import { sessionKey, useChatStore } from "./store";
@@ -55,34 +56,26 @@ const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const IGNORED_ROLES = new Set([AGENT_STATUS_ROLE, "grant", "question", "plan_review"]);
 
 export function readExportMarkdownPrefs(): ExportMarkdownOptions {
-  try {
-    const raw = window.localStorage.getItem(EXPORT_MARKDOWN_PREFS_KEY);
-    if (!raw) return { ...DEFAULT_EXPORT_MARKDOWN_OPTIONS };
-    const parsed = JSON.parse(raw) as Partial<ExportMarkdownOptions> | null;
-    if (!parsed || typeof parsed !== "object") {
-      return { ...DEFAULT_EXPORT_MARKDOWN_OPTIONS };
-    }
-    return {
-      includeThinking: parsed.includeThinking === true,
-      includeTools: parsed.includeTools === true,
-    };
-  } catch {
-    return { ...DEFAULT_EXPORT_MARKDOWN_OPTIONS };
-  }
+  return (
+    readStoredJson<ExportMarkdownOptions>(EXPORT_MARKDOWN_PREFS_KEY, (value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+      const record = value as Partial<ExportMarkdownOptions>;
+      return {
+        includeThinking: record.includeThinking === true,
+        includeTools: record.includeTools === true,
+      };
+    }) ?? { ...DEFAULT_EXPORT_MARKDOWN_OPTIONS }
+  );
 }
 
 export function writeExportMarkdownPrefs(options: ExportMarkdownOptions): void {
-  try {
-    window.localStorage.setItem(
-      EXPORT_MARKDOWN_PREFS_KEY,
-      JSON.stringify({
-        includeThinking: Boolean(options.includeThinking),
-        includeTools: Boolean(options.includeTools),
-      }),
-    );
-  } catch {
-    // Storage quota or private mode: ignore persistence failures silently.
-  }
+  writeStored(
+    EXPORT_MARKDOWN_PREFS_KEY,
+    JSON.stringify({
+      includeThinking: Boolean(options.includeThinking),
+      includeTools: Boolean(options.includeTools),
+    }),
+  );
 }
 
 /** Extract only the final directory name so sharing a transcript does not leak

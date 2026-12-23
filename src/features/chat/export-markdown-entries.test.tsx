@@ -1,10 +1,11 @@
 import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { commandRegistry } from "@ccgui/plugin-sdk";
+import { commandRegistry, conversationModeRegistry } from "@ccgui/plugin-sdk";
 import "@/lib/i18n";
 import type { SessionMeta } from "@/lib/ipc";
 import { ThreadContextMenu } from "@/components/application/ai-chat/thread-context-menu";
+import { useConversationMode } from "@/features/plugins/conversation/use-conversation-mode";
 import { TabStripContextMenu } from "./components/TabStripContextMenu";
 import { ChatPanelHeader } from "./ChatPanelHeader";
 import { useLayoutCommands } from "./use-chat-page-effects";
@@ -279,5 +280,61 @@ describe("Markdown export entry points", () => {
       kind: "exportMarkdown",
       session: SAMPLE_SESSION,
     });
+  });
+
+  it("syncs useConversationMode across sibling components when entering and exiting a plugin mode", () => {
+    const activeSession = {
+      engine: "claude",
+      sessionId: "sess-entry-1",
+      workspacePath: "/Users/alice/repo",
+    };
+    useChatStore.setState({
+      active: activeSession,
+      openTabs: [activeSession],
+    });
+    const dispose = conversationModeRegistry.register({
+      id: "plugin:test:relay",
+      label: () => "Relay",
+      component: () => null,
+    });
+
+    let controller: ReturnType<typeof useConversationMode> | undefined;
+    let observerModeId: string | undefined;
+
+    function ControllerPane() {
+      controller = useConversationMode(activeSession);
+      return null;
+    }
+    function HeaderObserver() {
+      const observed = useConversationMode(activeSession);
+      observerModeId = observed.mode?.id;
+      return null;
+    }
+
+    try {
+      act(() => {
+        root.render(
+          <>
+            <ControllerPane />
+            <HeaderObserver />
+          </>,
+        );
+      });
+      expect(observerModeId).toBeUndefined();
+
+      act(() => {
+        controller?.onSelect("plugin:test:relay");
+      });
+      expect(observerModeId).toBe("plugin:test:relay");
+
+      act(() => {
+        controller?.onExit();
+      });
+      expect(observerModeId).toBeUndefined();
+    } finally {
+      act(() => {
+        dispose();
+      });
+    }
   });
 });

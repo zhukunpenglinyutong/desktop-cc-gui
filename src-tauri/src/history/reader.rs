@@ -940,17 +940,24 @@ fn cache_remote_transcript(
     Ok(cache_path)
 }
 
-/// Fetch a remote session transcript over the workspace's WSL transport into
-/// the local cache directory (preserving `.jsonl.zst` and validating expanded
-/// size via `cache_remote_transcript`), rewriting the cache file only when
-/// bytes changed so subsequent cached parses hit the stat signature.
-async fn fetch_remote_session_cache(
+#[derive(Debug)]
+struct FetchedRemoteTranscript {
+    dir: PathBuf,
+    name: String,
+    compressed_codex: bool,
+    bytes: Vec<u8>,
+}
+
+/// Validate `remote_path` and pull the raw transcript bytes over the
+/// workspace's WSL transport. Blocking disk cache writes and parsing stay
+/// together in the caller's single `spawn_blocking` task.
+async fn fetch_remote_session_bytes(
     db: &crate::db::Db,
     workspace_path: &str,
     engine: &str,
     session_id: &str,
     remote_path: &str,
-) -> Result<PathBuf, String> {
+) -> Result<FetchedRemoteTranscript, String> {
     use sha2::Digest as _;
     if !is_plausible_remote_session_path(engine, remote_path) {
         return Err(format!("远程会话路径不合法: {remote_path}"));
@@ -972,17 +979,17 @@ async fn fetch_remote_session_cache(
         .map_err(|e| format!("远程转录本解码失败: {e}"))?;
 
     let dir = crate::paths::app_home().join("remote-sessions");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
     let digest = sha2::Sha256::digest(format!(
         "{workspace_path}|{engine}|{session_id}|{remote_path}"
     ));
     let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     let compressed_codex = engine == "codex" && remote_path.ends_with(".jsonl.zst");
-    tauri::async_runtime::spawn_blocking(move || {
-        cache_remote_transcript(&dir, &name, compressed_codex, &bytes)
+    Ok(FetchedRemoteTranscript {
+        dir,
+        name,
+        compressed_codex,
+        bytes,
     })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 /// 远程工作区会话的历史回放:插件会话源把远端 jsonl 绝对路径随 `remotePath`
@@ -1000,7 +1007,7 @@ pub async fn load_remote_session_page(
     before_seq: Option<i64>,
     force_reload: Option<bool>,
 ) -> Result<SessionPage, String> {
-    let cache_path = fetch_remote_session_cache(
+    let fetched = fetch_remote_session_bytes(
         &state.db,
         &workspace_path,
         &engine,
@@ -1011,6 +1018,13 @@ pub async fn load_remote_session_page(
 
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&fetched.dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+        let cache_path = cache_remote_transcript(
+            &fetched.dir,
+            &fetched.name,
+            fetched.compressed_codex,
+            &fetched.bytes,
+        )?;
         remote_session_page_blocking(
             &db,
             &engine,
@@ -1072,7 +1086,7 @@ pub async fn load_all_session_messages(
             .filter(|value| !value.is_empty())
             .ok_or_else(|| "远程会话缺少工作区路径".to_string())?
             .to_string();
-        let cache_path = fetch_remote_session_cache(
+        let fetched = fetch_remote_session_bytes(
             &state.db,
             &workspace_path,
             &engine,
@@ -1082,6 +1096,13 @@ pub async fn load_all_session_messages(
         .await?;
         let db = Arc::clone(&state.db);
         return tauri::async_runtime::spawn_blocking(move || {
+            std::fs::create_dir_all(&fetched.dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+            let cache_path = cache_remote_transcript(
+                &fetched.dir,
+                &fetched.name,
+                fetched.compressed_codex,
+                &fetched.bytes,
+            )?;
             load_all_remote_session_messages_blocking(&db, &engine, &session_id, &cache_path)
         })
         .await
@@ -5272,7 +5293,7 @@ mod tests {
         let scratch = Scratch::new();
         let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
 
-        let traversal = rt.block_on(fetch_remote_session_cache(
+        let traversal = rt.block_on(fetch_remote_session_bytes(
             &db,
             "/remote/ws",
             "claude",
@@ -5282,7 +5303,7 @@ mod tests {
         assert!(traversal.is_err());
         assert!(traversal.unwrap_err().contains("远程会话路径不合法"));
 
-        let outside = rt.block_on(fetch_remote_session_cache(
+        let outside = rt.block_on(fetch_remote_session_bytes(
             &db,
             "/remote/ws",
             "claude",
@@ -5291,5 +5312,29 @@ mod tests {
         ));
         assert!(outside.is_err());
         assert!(outside.unwrap_err().contains("远程会话路径不合法"));
+    }
+
+    #[test]
+    fn load_all_remote_codex_zst_session_returns_full_transcript() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let raw = [
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first question"}]}}).to_string(),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first answer"}]}}).to_string(),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second question"}]}}).to_string(),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second answer"}]}}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let compressed = zstd::encode_all(raw.as_bytes(), 0).unwrap();
+        let cache_path = cache_remote_transcript(&scratch.0, "codex-zst", true, &compressed).unwrap();
+        assert!(cache_path.to_string_lossy().ends_with(".jsonl.zst"));
+
+        let all = load_all_remote_session_messages_blocking(&db, "codex", "sid-zst", &cache_path).unwrap();
+        let texts: Vec<&str> = all.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["first question", "first answer", "second question", "second answer"]
+        );
     }
 }
