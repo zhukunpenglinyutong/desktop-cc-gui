@@ -2,7 +2,8 @@ import { WorkspaceEngineDialog } from "./WorkspaceEngineDialog";
 import { ExportSessionDialog } from "./ExportSessionDialog";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
-import { ConfirmDialog, ConfirmPopover, PromptDialog } from "@/components/dialogs";
+import { Button } from "@/components/base/buttons/button";
+import { ConfirmDialog, ConfirmPopover, ModalShell, PromptDialog } from "@/components/dialogs";
 import { fileName, useFilesStore } from "@/features/files/store";
 import { WorktreeCreateDialog } from "@/features/worktree/WorktreeCreateDialog";
 import { DeleteWorktreeDialog } from "@/features/worktree/DeleteWorktreeDialog";
@@ -28,6 +29,44 @@ export type ChatPageDialog =
   | { kind: "archiveWorkspace"; workspaceId: string }
   | { kind: "closeFile"; path: string };
 
+function RenameSessionDialog({ session, onClose }: { session: SessionMeta; onClose: () => void }) {
+  const { t } = useTranslation();
+  const renameSession = useChatStore((s) => s.renameSession);
+  // The local rename IPC only takes a thread ID, which may also exist on
+  // the host. A remote thread must never reach it.
+  if (session.engine === "codex" && session.remote) {
+    return (
+      <ModalShell label={t("chat.renameSession")} onClose={onClose}>
+        <p className="text-body-medium text-text-primary">{t("chat.renameRemoteCodexSession")}</p>
+        <div className="mt-4 flex justify-end">
+          <Button autoFocus variant="primary" size="small" onClick={onClose}>{t("common.close")}</Button>
+        </div>
+      </ModalShell>
+    );
+  }
+  const localClaude = session.engine === "claude" && !session.remote;
+  // Codex requires a name. Only a local override can be cleared.
+  const canClearOverride = session.engine === "codex" && Boolean(session.customTitle?.trim());
+  let hint: string | undefined;
+  if (localClaude) hint = t("chat.renameClaudeSessionHint");
+  else if (session.engine === "codex") {
+    hint = t(canClearOverride ? "chat.renameCodexSessionOverrideHint" : "chat.renameCodexSessionHint");
+  }
+  return (
+    <PromptDialog
+      title={t("chat.renameSession")}
+      initial={session.customTitle || session.title}
+      allowEmpty={localClaude || canClearOverride}
+      hint={hint}
+      onSubmit={(title) => {
+        onClose();
+        void renameSession(session.engine, session.sessionId, title);
+      }}
+      onCancel={onClose}
+    />
+  );
+}
+
 /** Session rename/delete, dirty-file close, and workspace removal
  * confirmations, rendered above the chat page. */
 export function ChatPageDialogs({
@@ -38,9 +77,8 @@ export function ChatPageDialogs({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
-  const { renameSession, removeWorkspace, setWorkspaceAlias, setWorkspaceArchived } = useChatStore(
+  const { removeWorkspace, setWorkspaceAlias, setWorkspaceArchived } = useChatStore(
     useShallow((s) => ({
-      renameSession: s.renameSession,
       removeWorkspace: s.removeWorkspace,
       setWorkspaceAlias: s.setWorkspaceAlias,
       setWorkspaceArchived: s.setWorkspaceArchived,
@@ -58,17 +96,7 @@ export function ChatPageDialogs({
     <>
       {unavailable && <WorkspaceEngineDialog key={unavailable.workspacePath} unavailable={unavailable} onClose={dismissUnavailable} />}
       {dialog?.kind === "rename" && (
-        <PromptDialog
-          title={t("chat.renameSession")}
-          initial={dialog.session.customTitle || dialog.session.title}
-          allowEmpty={dialog.session.engine === "claude" && !dialog.session.remote}
-          hint={dialog.session.engine === "claude" && !dialog.session.remote ? t("chat.renameClaudeSessionHint") : undefined}
-          onSubmit={(title) => {
-            onClose();
-            void renameSession(dialog.session.engine, dialog.session.sessionId, title);
-          }}
-          onCancel={onClose}
-        />
+        <RenameSessionDialog session={dialog.session} onClose={onClose} />
       )}
       {dialog?.kind === "delete" && (
         <DeleteSessionConfirm dialog={dialog} onClose={onClose} />

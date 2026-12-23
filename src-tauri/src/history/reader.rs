@@ -876,13 +876,16 @@ pub async fn load_session_image(
 /// 用「绝对 .jsonl + 落在该引擎已知会话目录形态」收口,挡住借 IPC 读
 /// 发行版内任意 .jsonl 文件。
 pub(crate) fn is_plausible_remote_session_path(engine: &str, path: &str) -> bool {
-    // dsh 转录本是 zstd 压缩的 session*.jsonl.zstd;其余引擎均为 .jsonl。
-    let suffix_ok = path.ends_with(".jsonl") || (engine == "dsh" && path.ends_with(".jsonl.zstd"));
-    if !suffix_ok || !path.starts_with('/') {
+    // 拒绝 `..` 段与 NUL:防止借拼路径逃出会话树。
+    if !path.starts_with('/') || path.contains('\0') || path.split('/').any(|seg| seg == "..") {
         return false;
     }
-    // 拒绝 `..` 段与 NUL:防止借拼路径逃出会话树。
-    if path.contains('\0') || path.split('/').any(|seg| seg == "..") {
+    if engine == "codex" && (path.ends_with(".jsonl.zst") || path.contains("/archived_sessions/")) {
+        let name = path.rsplit('/').next().unwrap_or_default();
+        return (path.contains("/sessions/") || path.contains("/archived_sessions/"))
+            && crate::engine::codex_usage::rollout_stem(name).is_some();
+    }
+    if !(path.ends_with(".jsonl") || (engine == "dsh" && path.ends_with(".jsonl.zstd"))) {
         return false;
     }
     let markers: &[&str] = match engine {
@@ -900,9 +903,47 @@ pub(crate) fn is_plausible_remote_session_path(engine: &str, path: &str) -> bool
 /// 远程转录本拉取上限(base64 前)。
 const MAX_REMOTE_SESSION_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Fetch a remote session transcript over the workspace's WSL transport into the
-/// local cache directory, rewriting the cache file only when bytes changed so
-/// subsequent cached parses hit the stat signature.
+/// Preserve the compression suffix so the local reader can stream the cached
+/// bytes. Validate the expanded size once on arrival, before publishing it.
+fn cache_remote_transcript(
+    dir: &Path,
+    name: &str,
+    compressed_codex: bool,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    use std::io::Read;
+    if bytes.len() as u64 > MAX_REMOTE_SESSION_BYTES {
+        return Err(format!("远程会话文件超过上限 {MAX_REMOTE_SESSION_BYTES}B"));
+    }
+    let suffix = if compressed_codex { "jsonl.zst" } else { "jsonl" };
+    let cache_path = dir.join(format!("{name}.{suffix}"));
+    if std::fs::read(&cache_path).is_ok_and(|old| old == bytes) {
+        return Ok(cache_path);
+    }
+    if compressed_codex {
+        let decoder = zstd::stream::read::Decoder::new(bytes).map_err(|e| format!("zstd: {e}"))?;
+        let expanded = std::io::copy(
+            &mut decoder.take(MAX_REMOTE_SESSION_BYTES + 1),
+            &mut std::io::sink(),
+        )
+        .map_err(|e| format!("zstd: {e}"))?;
+        if expanded > MAX_REMOTE_SESSION_BYTES {
+            return Err(format!("远程会话解压后超过上限 {MAX_REMOTE_SESSION_BYTES}B"));
+        }
+    }
+    // Concurrent page requests must not truncate one another's staged file.
+    let tmp = dir.join(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(error) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &cache_path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写缓存失败: {error}"));
+    }
+    Ok(cache_path)
+}
+
+/// Fetch a remote session transcript over the workspace's WSL transport into
+/// the local cache directory (preserving `.jsonl.zst` and validating expanded
+/// size via `cache_remote_transcript`), rewriting the cache file only when
+/// bytes changed so subsequent cached parses hit the stat signature.
 async fn fetch_remote_session_cache(
     db: &crate::db::Db,
     workspace_path: &str,
@@ -936,16 +977,12 @@ async fn fetch_remote_session_cache(
         "{workspace_path}|{engine}|{session_id}|{remote_path}"
     ));
     let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    let cache_path = dir.join(format!("{name}.jsonl"));
-    let stale = std::fs::read(&cache_path)
-        .map(|old| old != bytes)
-        .unwrap_or(true);
-    if stale {
-        let tmp = dir.join(format!("{name}.jsonl.tmp"));
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("写缓存失败: {e}"))?;
-        std::fs::rename(&tmp, &cache_path).map_err(|e| format!("缓存落位失败: {e}"))?;
-    }
-    Ok(cache_path)
+    let compressed_codex = engine == "codex" && remote_path.ends_with(".jsonl.zst");
+    tauri::async_runtime::spawn_blocking(move || {
+        cache_remote_transcript(&dir, &name, compressed_codex, &bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 远程工作区会话的历史回放:插件会话源把远端 jsonl 绝对路径随 `remotePath`
@@ -972,12 +1009,11 @@ pub async fn load_remote_session_page(
     )
     .await?;
 
-    let engine_for_parse = engine.clone();
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
         remote_session_page_blocking(
             &db,
-            &engine_for_parse,
+            &engine,
             &session_id,
             &cache_path,
             limit,
@@ -1359,10 +1395,41 @@ fn remove_session_backup_files(backups: &[std::path::PathBuf]) -> Result<(), Str
 
 /// Resolve every backup this session owns before deleting the source: a
 /// reverted rollout's `history_base` is only readable while the file exists.
-fn delete_session_with_backups(engine: &str, path: &Path) -> Result<(), String> {
-    let backups = super::edit::session_backup_files(engine, path);
+fn delete_session_with_backups(engine: &str, session_id: &str, path: &Path) -> Result<(), String> {
+    let alternate = super::scanner::alternate_rollout(engine, path);
+    // Codex may be packing or resuming a rollout independently of SCAN_LOCK.
+    // Never report success while another form can bring the session back.
+    let check_sibling = || -> Result<(), String> {
+        if let Some(other) = &alternate {
+            if !matches!(other.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                return Err("CCGUI_SESSION_DELETE_REFUSED".into());
+            }
+        }
+        Ok(())
+    };
+    check_sibling()?;
+    let backups = match alternate.as_deref() {
+        Some(plain) if crate::engine::codex_usage::compressed_rollout(path) => {
+            // The image trimmer only handles plain files. Never feed its
+            // byte-offset readers compressed data. Only claim the previous
+            // sidecars when the remaining rollout identifies this row.
+            let mut backups = vec![super::edit::backup_path(path, super::edit::BackupName::Beside)?];
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_file() && super::discovery::identify_head("codex", path)
+                    .is_some_and(|(id, _)| id == session_id) => {
+                    backups.extend(super::edit::session_backup_files(engine, plain));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err("CCGUI_SESSION_DELETE_REFUSED".into()),
+            }
+            backups
+        }
+        _ => super::edit::session_backup_files(engine, path),
+    };
+    check_sibling()?;
     match delete_session_disk(engine, path)? {
         DeleteOutcome::Deleted | DeleteOutcome::AlreadyAbsent => {
+            check_sibling()?;
             remove_session_backup_files(&backups)
         }
         DeleteOutcome::Refused => Err("CCGUI_SESSION_DELETE_REFUSED".into()),
@@ -1389,7 +1456,7 @@ pub(super) fn delete_session_blocking(
     }
     if let Some(path) = path {
         check_claude_path_identity(engine, session_id, &path)?;
-        delete_session_with_backups(engine, &path)?;
+        delete_session_with_backups(engine, session_id, &path)?;
     }
     // No indexed transcript after the scan is a valid empty/failed session.
     // Model and effort can already exist even when no transcript was created.
@@ -1450,6 +1517,31 @@ fn remote_session_delete_script(engine: &str, remote_path: &str) -> Result<Strin
     // run_script_output checks the final status, without enabling set -e.
     // Only empty-directory cleanup may mask a failure, never transcript rm.
     // The editor's previous-version backup (`<source>.ccgui-backup`) goes with it.
+    if engine == "codex" {
+        let plain = remote_path.strip_suffix(".zst");
+        let sibling = match plain {
+            Some(path) => crate::engine::wsl_transport::sh_quote(path),
+            None => format!("{quoted}.zst"),
+        };
+        let guard = format!(
+            "if [ -e {sibling} ] || [ -L {sibling} ]; then echo CCGUI_SESSION_DELETE_REFUSED >&2; exit 3; fi"
+        );
+        // Only the editor creates remote backups. Do not glob neighbouring
+        // filenames or delete a replacement rollout on a stale request.
+        let mut script = format!("{guard}\n");
+        if plain.is_some() {
+            script.push_str(&format!(
+                "[ -f {quoted} ] && [ ! -L {quoted} ] || {{ echo CCGUI_SESSION_DELETE_REFUSED >&2; exit 3; }}\n"
+            ));
+        }
+        script.push_str(&format!(
+            "rm -f -- {quoted} || exit $?\n{guard}\nrm -f -- {quoted}.ccgui-backup"
+        ));
+        if plain.is_some() {
+            script.push_str(&format!(" {sibling}.ccgui-backup"));
+        }
+        return Ok(script);
+    }
     let mut script = format!("rm -f -- {quoted} || exit $?\nrm -f -- {quoted}.ccgui-backup || exit $?");
     if engine == "dsh" {
         // 世代日志同目录共存(session.jsonl.zstd / session.vN.jsonl.zstd),
@@ -1574,6 +1666,11 @@ fn rename_session_in(
     session_id: &str,
     title: &str,
 ) -> Result<(), String> {
+    if engine == "codex" && !title.trim().is_empty() {
+        return rename_codex_in(db, session_id, title.trim(), |home, id, name| {
+            tauri::async_runtime::block_on(crate::engine::rename_codex_thread(home, id, name))
+        });
+    }
     let _scan_guard = (engine == "claude").then(|| super::scanner::SCAN_LOCK.lock());
     if engine == "claude" {
         let path = find_session_file_path(db, engine, session_id)?
@@ -1596,6 +1693,40 @@ fn rename_session_in(
     if changed == 0 {
         return Err(if engine == "claude" { "CCGUI_SESSION_TITLE_INDEX_FAILED: session vanished after native rename".into() } else { "CCGUI_SESSION_NOT_FOUND".into() });
     }
+    Ok(())
+}
+
+/// Serialize user-initiated renames, but never hold the scan or DB lock while
+/// waiting for an app-server. Codex rejects an empty name, so clearing a
+/// legacy GUI override above only reveals the latest synchronized title.
+fn rename_codex_in(
+    db: &crate::db::Db,
+    session_id: &str,
+    title: &str,
+    write_name: impl FnOnce(&Path, &str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    static RENAMING: Mutex<()> = Mutex::new(());
+    let _rename = RENAMING.lock();
+    let path = find_session_file_path(db, "codex", session_id)?.ok_or("CCGUI_SESSION_NOT_FOUND")?;
+    let home = super::discovery::codex_homes()
+        .into_iter()
+        .find(|home| super::codex_titles::owns_rollout(home, &path))
+        .ok_or("CCGUI_CODEX_RENAME_FAILED: unknown Codex home")?;
+    write_name(&home, session_id, title)
+        .map_err(|e| format!("CCGUI_CODEX_RENAME_FAILED: {e}"))?;
+
+    // A legacy custom_title would permanently mask subsequent CLI renames.
+    // Only retire it after Codex has acknowledged the user's replacement.
+    let _guard = super::scanner::SCAN_LOCK.lock();
+    let changed = db.0.lock().execute(
+        "UPDATE sessions SET title=?1, native_title=?1, custom_title=NULL
+         WHERE engine='codex' AND session_id=?2 AND file_path=?3",
+        rusqlite::params![title, session_id, path.to_string_lossy()],
+    ).map_err(|e| format!("CCGUI_CODEX_TITLE_INDEX_FAILED: {e}"))?;
+    if changed == 0 {
+        return Err("CCGUI_CODEX_TITLE_INDEX_FAILED: session moved during rename".into());
+    }
+    super::codex_titles::request_sync();
     Ok(())
 }
 
@@ -2181,6 +2312,49 @@ mod tests {
             assert_eq!(list_sessions_from(&db).unwrap()[0].custom_title, None);
         }
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn codex_rename_only_retires_a_local_override_after_native_success() {
+        let scratch = Scratch::new();
+        let _guard = crate::history::scanner::tests::HomeGuard::set(&scratch.0);
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let home = scratch.0.join(".codex");
+        let path = home.join("sessions/rollout-id.jsonl.zst");
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,title,custom_title)
+             VALUES('codex','id','/ws',?1,8,10,'old','local')",
+            [path.to_string_lossy()],
+        ).unwrap();
+        assert_eq!(rename_codex_in(&db, "missing", "abc", |_, _, _| unreachable!()).unwrap_err(),
+            "CCGUI_SESSION_NOT_FOUND");
+        let rejected = rename_codex_in(&db, "id", "new", |_, _, _| Err("unsupported".into()));
+        assert!(rejected.unwrap_err().starts_with("CCGUI_CODEX_RENAME_FAILED:"));
+        let current = || session_meta_by_id(&db, "codex", "id").unwrap().unwrap();
+        assert_eq!(current().custom_title.as_deref(), Some("local"));
+        assert_eq!(current().title, "old");
+        rename_codex_in(&db, "id", "new😀", |root, id, name| {
+            assert_eq!((root, id, name), (home.as_path(), "id", "new😀"));
+            assert_eq!(current().title, "old");
+            Ok(())
+        }).unwrap();
+        assert_eq!(current().custom_title, None);
+        assert_eq!(current().title, "new😀");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("session_index.jsonl"), r#"{"id":"id","thread_name":"next"}"#).unwrap();
+        assert!(super::super::codex_titles::sync(&db).unwrap());
+        assert_eq!(current().title, "next");
+        db.0.lock().execute("UPDATE sessions SET custom_title='legacy'", []).unwrap();
+        rename_session_in(&db, "codex", "id", " ").unwrap();
+        assert_eq!(current().custom_title, None);
+        assert_eq!(current().title, "next");
+        let moved = rename_codex_in(&db, "id", "later", |_, _, _| {
+            db.0.lock().execute("UPDATE sessions SET file_path='other'", []).unwrap();
+            Ok(())
+        });
+        assert!(moved.unwrap_err().starts_with("CCGUI_CODEX_TITLE_INDEX_FAILED:"));
+        assert_eq!(current().title, "next");
+        assert!(rename_codex_in(&db, "id", "different home", |_, _, _| unreachable!()).is_err());
     }
 
     #[test]
@@ -3650,6 +3824,88 @@ mod tests {
     }
 
     #[test]
+    fn codex_zst_rollout_scans_and_opens_after_in_place_compression() {
+        use crate::history::scanner::{
+            scan_with,
+            tests::{write_zstd_jsonl, HomeGuard},
+        };
+        let scratch = Scratch::new();
+        let _guard = HomeGuard::set(&scratch.0);
+        let workspace = scratch.0.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id,path,name) VALUES('w',?1,'ws')",
+                [workspace.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        let dir = scratch.0.join(".codex/sessions/2026/12/22");
+        let plain = dir.join("rollout-abc.jsonl");
+        let compressed = dir.join("rollout-abc.jsonl.zst");
+        let meta = json!({"type":"session_meta","payload":{"id":"abc","cwd":workspace}});
+        let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"查一下历史 🔎"}]}}"#;
+        write_zstd_jsonl(&compressed, &[&format!("\u{feff}{meta}"), prompt]);
+        std::fs::write(&plain, format!("{meta}\n{prompt}\n")).unwrap();
+        let subagent = dir.join("rollout-sub.jsonl.zst");
+        let child = json!({"type":"session_meta","payload":{
+            "id":"sub","cwd":workspace,"source":{"subagent":true}
+        }});
+        write_zstd_jsonl(&subagent, &[&child.to_string(), prompt]);
+        assert_eq!(scan_with(&db, || {}).unwrap().reparsed, 1);
+        assert_eq!(session_file_path(&db, "codex", "abc").unwrap(), plain);
+        std::fs::remove_file(plain).unwrap();
+        assert_eq!(scan_with(&db, || {}).unwrap().reparsed, 1);
+        assert!(super::super::discovery::is_codex_subagent_file(&subagent));
+        let meta = session_meta_by_id(&db, "codex", "abc").unwrap().unwrap();
+        assert_eq!(Path::new(&meta.file_path), compressed);
+        assert_eq!(meta.title, "查一下历史 🔎");
+        let page = load_session_page_blocking(&db, "codex", "abc", None, None, false).unwrap();
+        assert_eq!(page.messages[0].text, meta.title);
+        assert_eq!(scan_with(&db, || {}).unwrap().reparsed, 0);
+    }
+
+    #[test]
+    fn codex_zst_remote_cache_round_trips_and_rejects_incomplete_or_oversized_frames() {
+        use std::io::Read;
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let body = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"remote"}]}}"#;
+        let bytes = zstd::encode_all(body.as_bytes(), 0).unwrap();
+        let cache = cache_remote_transcript(&scratch.0, "digest", true, &bytes).unwrap();
+        let page = remote_session_page_blocking(&db, "codex", "abc", &cache, None, None, false).unwrap();
+        assert_eq!(page.messages[0].text, "remote");
+        let incomplete = &bytes[..bytes.len() - 1];
+        assert!(cache_remote_transcript(&scratch.0, "digest", true, incomplete).is_err());
+        let large = zstd::encode_all(std::io::repeat(0).take(MAX_REMOTE_SESSION_BYTES + 1), 0).unwrap();
+        assert!(cache_remote_transcript(&scratch.0, "digest", true, &large).is_err());
+        assert_eq!(std::fs::read(&cache).unwrap(), bytes);
+
+        // Local reads must not turn a failed decoder into a partial success.
+        std::fs::write(&cache, incomplete).unwrap();
+        assert!(parse_session_file("codex", &cache, &HashSet::new()).is_err());
+        assert!(super::super::scan_summary_file("codex", &cache, &HashSet::new()).is_err());
+    }
+
+    #[test]
+    fn codex_zst_remote_paths_restrict_engine_directory_and_filename() {
+        for root in ["sessions", "archived_sessions"] {
+            let path = format!("/home/dev/.codex/{root}/rollout-abc.jsonl.zst");
+            assert!(is_plausible_remote_session_path("codex", &path));
+            assert!(!is_plausible_remote_session_path("dsh", &path));
+            assert!(!is_plausible_remote_session_path("omp", &path));
+        }
+        for invalid in [
+            "/tmp/rollout-abc.jsonl.zst",
+            "/tmp/sessions/../rollout-abc.jsonl.zst",
+            "/tmp/sessions/other.jsonl.zst",
+            "/tmp/sessions/rollout-abc.jsonl.zstd",
+        ] {
+            assert!(!is_plausible_remote_session_path("codex", invalid));
+        }
+    }
+
+    #[test]
     fn remote_session_path_shape_is_per_engine() {
         // 合法形态:绝对 .jsonl 且落在该引擎已知会话目录下
         assert!(is_plausible_remote_session_path(
@@ -4585,6 +4841,49 @@ mod tests {
     }
 
     #[test]
+    fn codex_zst_delete_refuses_transitions_then_cleans_original_backups() {
+        use crate::history::scanner::tests::write_zstd_jsonl;
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let dir = scratch.0.join("sessions");
+        let plain = dir.join("rollout-abc.jsonl");
+        let packed = dir.join("rollout-abc.jsonl.zst");
+        let backup = dir.join("rollout-abc.jsonl.ccgui-backup");
+        let images = dir.join("rollout-abc.jsonl.ccgui-originals-test");
+        let unrelated = dir.join("rollout-other.jsonl.ccgui-originals-test");
+        let meta = r#"{"type":"session_meta","payload":{"id":"abc","cwd":"/ws"}}"#;
+        write_zstd_jsonl(&packed, &[meta]);
+        std::fs::write(&plain, meta).unwrap();
+        for path in [&backup, &images, &unrelated] {
+            std::fs::write(path, "private backup").unwrap();
+        }
+        register_history_source(&db, "codex", "abc", &plain);
+        let refuse = || {
+            assert_eq!(
+                delete_session_blocking(&db, "codex", "abc").unwrap_err(),
+                "CCGUI_SESSION_DELETE_REFUSED"
+            );
+            assert!(session_meta_by_id(&db, "codex", "abc").unwrap().is_some());
+            assert!(backup.exists() && images.exists() && unrelated.exists());
+        };
+        refuse();
+        assert!(plain.exists() && packed.exists());
+        std::fs::remove_file(&plain).unwrap();
+        refuse();
+        assert!(packed.exists());
+        db.0.lock().execute("UPDATE sessions SET file_path=?1", [packed.to_string_lossy()]).unwrap();
+        std::fs::write(&plain, meta).unwrap();
+        refuse();
+        std::fs::remove_file(&plain).unwrap();
+        write_zstd_jsonl(&packed, &[&meta.replace("abc", "other")]);
+        refuse();
+        write_zstd_jsonl(&packed, &[meta]);
+        delete_session_blocking(&db, "codex", "abc").unwrap();
+        assert!(!packed.exists() && !backup.exists() && !images.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
     fn deleting_a_reverted_codex_session_removes_only_its_own_backups() {
         let scratch = Scratch::new();
         let home = scratch.0.join("codex-home");
@@ -4623,7 +4922,7 @@ mod tests {
         std::fs::write(&parent_backup, "parent original").unwrap();
         std::fs::write(&child_backup, "child original").unwrap();
 
-        delete_session_with_backups("codex", &child).unwrap();
+        delete_session_with_backups("codex", child_id, &child).unwrap();
 
         assert!(!child.exists());
         assert!(!child_backup.exists());
@@ -4651,6 +4950,28 @@ mod tests {
             .args(["-c", &script])
             .output()
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_zst_remote_delete_refuses_ambiguous_siblings() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("remote user's data/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("rollout-abc.jsonl");
+        let packed = dir.join("rollout-abc.jsonl.zst");
+        let backup = dir.join("rollout-abc.jsonl.ccgui-backup");
+        for path in [&plain, &packed, &backup] {
+            std::fs::write(path, "private").unwrap();
+        }
+        for path in [&plain, &packed] {
+            assert!(!run_remote_delete_script("codex", path).status.success());
+            assert!(plain.exists() && packed.exists() && backup.exists());
+        }
+        std::fs::remove_file(&plain).unwrap();
+        assert!(!run_remote_delete_script("codex", &plain).status.success());
+        assert!(run_remote_delete_script("codex", &packed).status.success());
+        assert!(!packed.exists() && !backup.exists());
     }
 
     #[cfg(unix)]

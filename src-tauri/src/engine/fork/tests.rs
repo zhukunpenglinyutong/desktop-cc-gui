@@ -1318,6 +1318,22 @@ fn fork_source_fixture(
     (dir, db, source_path)
 }
 
+#[test]
+fn codex_zst_fork_limit_is_applied_to_expanded_bytes() {
+    use std::io::Read;
+    let (dir, db, source) = fork_source_fixture("codex", "sid", "/ws", "");
+    let packed = source.with_extension("jsonl.zst");
+    db.0.lock().execute("UPDATE sessions SET file_path=?1", [packed.to_string_lossy()]).unwrap();
+    for size in [MAX_FORK_SOURCE_BYTES, MAX_FORK_SOURCE_BYTES + 1] {
+        let bytes = zstd::encode_all(std::io::repeat(0).take(size), 0).unwrap();
+        std::fs::write(&packed, bytes).unwrap();
+        let result = ensure_fork_source_within_limit(&db, "codex", "sid");
+        assert_eq!(result.is_ok(), size <= MAX_FORK_SOURCE_BYTES);
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn session_row_count(db: &crate::db::Db, engine: &str, session_id: &str) -> i64 {
     db.0.lock()
         .query_row(

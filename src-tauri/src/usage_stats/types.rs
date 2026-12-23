@@ -168,7 +168,7 @@ impl Engine {
     /// Whether a file name under this engine's roots is a session log.
     pub fn accepts_file(self, name: &str) -> bool {
         match self {
-            Engine::Codex => name.starts_with("rollout-") && name.ends_with(".jsonl"),
+            Engine::Codex => crate::engine::codex_usage::rollout_stem(name).is_some(),
             Engine::Claude | Engine::Pi | Engine::Omp => name.ends_with(".jsonl"),
         }
     }
