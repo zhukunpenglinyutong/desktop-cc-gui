@@ -1,3 +1,4 @@
+import { supportsPersistent } from "../persistent";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import type { ModelOption } from "@/components/application/ai-chat/cli-menu";
@@ -85,6 +86,19 @@ function resolveCompositeId(
   if (!id || id.includes("/")) return id;
   const matches = catalog.filter((entry) => entry.id.endsWith(`/${id}`));
   return matches.length === 1 ? matches[0].id : id;
+}
+
+// Each split pane has a picker. A Codex refresh applies to all panes using
+// the same local catalog or the same remote workspace.
+let codexSequence = 0;
+const codexListeners = new Set<(scope: string, request: number, list?: EngineCatalog) => void>();
+
+function withoutCodexSupport(catalogs: Record<string, EngineCatalog>) {
+  if (!catalogs.codex) return catalogs;
+  return {
+    ...catalogs,
+    codex: { ...catalogs.codex, authoritative: false, supportedReasoningEfforts: undefined },
+  };
 }
 
 // 分屏各自挂载 hook，但只有一个本地宿主和一份 defaultModels。
@@ -273,6 +287,24 @@ export function useEngineModels(
   // empty and fall back to provider-config models below). The CLI menu's
   // per-engine model flyouts all read from this map.
   const dshRequests = useRef(new Map<string, number>());
+  const codexRequests = useRef(new Map<string, number>());
+  const appliedCodex = useRef(new Map<string, number>());
+  useEffect(() => {
+    const receive = (scope: string, request: number, list?: EngineCatalog) => {
+      if (scope && !probedByWs.current[scope]) return;
+      if ((appliedCodex.current.get(scope) ?? 0) >= request) return;
+      appliedCodex.current.set(scope, request);
+      if (list) applyCatalog("codex", scope, list);
+      else if (scope) {
+        setRemoteCatalogsByWs(prev => prev[scope]
+          ? { ...prev, [scope]: withoutCodexSupport(prev[scope]) } : prev);
+      } else setLocalCatalogs(withoutCodexSupport);
+    };
+    codexListeners.add(receive);
+    return () => {
+      codexListeners.delete(receive);
+    };
+  }, [applyCatalog]);
   useEffect(() => () => {
     for (const ws of dshRequests.current.keys()) {
       probedByWs.current[ws]?.delete("dsh:0");
@@ -282,6 +314,29 @@ export function useEngineModels(
   }, []);
   const probeCatalog = useCallback(
     (engineId: string, ws = wsKey, force = false, manualConfig?: Promise<void>) => {
+      if (engineId === "codex") {
+        const request = ++codexSequence;
+        codexRequests.current.set(ws, request);
+        markPending(ws, engineId, true);
+        return ipc.listEngineModels(engineId, ws || undefined, force)
+          .then(list => {
+            if (codexRequests.current.get(ws) !== request) return;
+            const scope = list.remote ? ws : "";
+            if (ws && !scope) setContextByWs(prev => prev[ws] === "local" ? prev : { ...prev, [ws]: "local" });
+            const failed = force && !list.authoritative && list.models.length === 0;
+            codexListeners.forEach(notify => notify(scope, request, failed ? undefined : list));
+          })
+          .catch(() => {
+            if (codexRequests.current.get(ws) !== request) return;
+            const scope = ws && contextByWs[ws] !== "local" ? ws : "";
+            codexListeners.forEach(notify => notify(scope, request));
+          })
+          .finally(() => {
+            if (codexRequests.current.get(ws) !== request) return;
+            codexRequests.current.delete(ws);
+            markPending(ws, engineId, false);
+          });
+      }
       const shared = engineId === "dsh"
         ? requestDsh(contextByWs[ws] === "local" ? "" : ws, ws, force, manualConfig)
         : undefined;
@@ -365,6 +420,8 @@ export function useEngineModels(
     const result: Record<string, ModelOption[]> = {};
     for (const engine of engines) {
       const catalog = catalogs[engine.id]?.models ?? [];
+      const modelEfforts = catalogs[engine.id]?.authoritative
+        ? catalogs[engine.id].supportedReasoningEfforts : undefined;
       const configured = resolveCompositeId(
         configuredModel(engine.id, cliConfig, providers[engine.id]),
         catalog,
@@ -386,6 +443,7 @@ export function useEngineModels(
           label: m.name || m.id,
           description: m.description ?? undefined,
           provider: m.provider,
+          supportsPersistent: supportsPersistent(modelEfforts, m.id),
         }));
         continue;
       }
@@ -408,7 +466,7 @@ export function useEngineModels(
         // runs that channel's mapped id (spawn injects its env), so the row
         // has to name it; without this the list kept showing the official
         // mapping after a channel switch.
-        const mapped = families[m];
+        const mapped = Object.hasOwn(families, m) ? families[m] : undefined;
         return {
           id: m,
           label: mapped ?? (entry?.name || m),
@@ -422,6 +480,7 @@ export function useEngineModels(
           // Channel/override ids keep the "provider/model" shape, so the
           // prefix stands in when the catalog doesn't name the provider.
           provider: entry?.provider ?? (m.includes("/") ? m.slice(0, m.indexOf("/")) : undefined),
+          supportsPersistent: supportsPersistent(modelEfforts, m),
         };
       });
     }
@@ -536,14 +595,14 @@ export function useEngineModels(
       context === "remote" ? "" : wsKey,
       ...Object.keys(contextByWs).filter((ws) => contextByWs[ws] === "remote"),
     ];
-    // DSH 在发起时就要拦住旧响应；其他引擎维持读完配置再并行探测的顺序。
+    // 在手动刷新时立即更新请求编号，防止旧目录覆盖新的能力声明。
     const probes: Promise<void>[] = [config];
     for (const ws of targets) {
       // 停用 engines stay out of the refresh too — same reason as the probe
       // effect: the request spawns the CLI, and disabled engines are hidden
       // from everything the flyout shows.
       for (const engine of engines.filter((e) => e.enabled)) {
-        probes.push(engine.id === "dsh"
+        probes.push(engine.id === "dsh" || engine.id === "codex"
           ? probeCatalog(engine.id, ws, true, config)
           : config.then(() => probeCatalog(engine.id, ws, true)));
       }

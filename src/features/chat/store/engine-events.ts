@@ -13,6 +13,7 @@ import { computerUseRuns, ownsComputerUse, setComputerUseShortcut, releaseComput
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { pendingWorkspaceOfKey, dedupeTabs, persistTabs, sessionKey } from "./persistence";
+import { rememberCodexPermission } from "./permissions";
 import {
   notifyTurnComplete,
   notifyInterrupted,
@@ -670,7 +671,9 @@ function stampedEffort(
   const tab = s.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
-  return resolveSessionEffort(tab, s.bySession[key], s.efforts[engine]) || null;
+  const session = s.bySession[key];
+  if (session?.streaming && session.nextEffort) return session.activeEffort ?? null;
+  return resolveSessionEffort(tab, session, s.efforts[engine]) || null;
 }
 
 /** Apply an engine-reported model to the display (activeModel + live row). */
@@ -1025,6 +1028,7 @@ function onSession(
   // active tab. A first message sent on a background tab must not adopt the
   // foreground tab's workspace (the session would be orphaned there).
   const state = deps.get();
+  const detached = key.startsWith("plugin:") || state.bySession[key]?.pluginLaunch;
   const owner = state.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
@@ -1057,14 +1061,14 @@ function onSession(
   // emitSessionSelectionChanged matches the retained payload on
   // engine+sessionId — so it needs a fresh activation emit below.
   const activeAdoptsPending =
-    state.active?.engine === event.engine &&
+    !detached && state.active?.engine === event.engine &&
     state.active.sessionId === null &&
     state.active.workspacePath === workspacePath;
   // The event can resolve straight to the native key when it beat the send
   // response (the run had no routing entry yet). The turn rows and streaming
   // flag still sit under the pending key then; migrate from there instead of
   // orphaning them on a key nothing renders.
-  const pendingKey = sessionKey(event.engine, null, workspacePath);
+  const pendingKey = detached ? key : sessionKey(event.engine, null, workspacePath);
   // The live turn sits under the pending key only while the run is still
   // routed there (the session event beat the send response). A stopped or
   // failed pending chat in the same workspace belongs to a different run:
@@ -1085,6 +1089,7 @@ function onSession(
       ?.catch(() => {});
   }
   const sentEffort =
+    (fromKey === pendingKey ? state.bySession[fromKey]?.nextEffort : undefined) ??
     pendingSessionEfforts.get(fromKey) ?? pendingSessionEfforts.get(key);
   if (sentEffort) {
     pendingSessionEfforts.delete(fromKey);
@@ -1111,6 +1116,7 @@ function onSession(
   // native id exactly like the session state (the workspace resolved above is
   // the one sendPrompt remembered under), so later turns re-inject it.
   deps.set((s) => {
+    if (detached) return {};
     const next = migrateSessionContributions(
       s.sessionContributions,
       event.engine,
@@ -1123,6 +1129,11 @@ function onSession(
   deps.set((s) => {
     const prev = s.bySession[fromKey];
     if (!prev) return {};
+    if (!detached && fromKey === pendingKey && event.engine === "codex") {
+      const draft = s.openTabs.find(t => t.engine === event.engine && !t.sessionId && t.workspacePath === workspacePath);
+      const permission = draft?.permission ?? prev.closedDraft?.permission;
+      if (permission) rememberCodexPermission({ engine: event.engine, workspacePath, sessionId: nativeId, permission });
+    }
     const cur = s.bySession[newKey];
     const messages =
       cur && cur !== prev && cur.messages.length > 0
@@ -1139,6 +1150,7 @@ function onSession(
       [newKey]: {
         ...cur,
         ...prev,
+        closedDraft: undefined,
         messages,
         usage: cur?.usage ?? prev.usage,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
@@ -1168,7 +1180,7 @@ function onSession(
     const streamingByKey = moveSessionFlag(s.streamingByKey, fromKey, newKey);
     const retryingByKey = moveSessionFlag(s.retryingByKey, fromKey, newKey);
     const activeNext =
-      s.active &&
+      !detached && s.active &&
       s.active.engine === event.engine &&
       s.active.sessionId === null &&
       s.active.workspacePath === workspacePath
@@ -1190,6 +1202,7 @@ function onSession(
   // (identical React keys break the tab strip). Match by the resolved
   // workspace, so a background tab updates itself, not the foreground tab.
   deps.set((s) => {
+    if (detached) return {};
     let stamped = false;
     const openTabs = dedupeTabs(
       s.openTabs.map((t) => {
@@ -1236,10 +1249,10 @@ function onSession(
   }
   // The pinned agent followed the draft key; move it onto the native id so
   // the next send in this tab injects it again.
-  migrateSelectedBot(workspacePath, nativeId);
+  if (!detached) migrateSelectedBot(workspacePath, nativeId);
   // The auto-compaction threshold/toggle follows the draft too: a value set on
   // a brand-new chat must survive the adoption of the native session id.
-  migrateAutoCompactSettings(
+  if (!detached) migrateAutoCompactSettings(
     sessionKey(event.engine, null, workspacePath),
     newKey,
   );

@@ -1,4 +1,4 @@
-use super::{run_probe, EngineModel};
+use super::{run_probe, EngineCatalog, EngineModel};
 
 /// Codex's active model from its own config: `$CODEX_HOME/config.toml`
 /// (default ~/.codex). Channel overrides remain scoped to their child process.
@@ -29,18 +29,18 @@ fn parse_codex_config_model(content: &str) -> Option<EngineModel> {
 /// `codex debug models` → {"models":[{slug,display_name,visibility,
 /// context_window,…}]}; `visibility: "list"` marks exactly the entries the
 /// interactive picker offers ("hide" = internal/deprecated).
-pub(super) async fn run_codex_debug_models(bin: &str) -> Result<Vec<EngineModel>, String> {
+pub(super) async fn run_codex_debug_models(bin: &str) -> Result<EngineCatalog, String> {
     parse_codex_models_json(&run_probe(bin, &["debug", "models"], "debug models").await?)
 }
 
-pub fn parse_codex_models_json(stdout: &str) -> Result<Vec<EngineModel>, String> {
+pub(super) fn parse_codex_models_json(stdout: &str) -> Result<EngineCatalog, String> {
     let value: serde_json::Value =
         serde_json::from_str(stdout).map_err(|e| format!("invalid codex models json: {e}"))?;
     let rows = value
         .get("models")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "codex models json has no models array".to_string())?;
-    let mut models = Vec::new();
+    let mut catalog = EngineCatalog::authoritative(Vec::new());
     let mut seen = std::collections::HashSet::new();
     for row in rows {
         if row.get("visibility").and_then(serde_json::Value::as_str) != Some("list") {
@@ -52,7 +52,19 @@ pub fn parse_codex_models_json(stdout: &str) -> Result<Vec<EngineModel>, String>
         if slug.is_empty() || !seen.insert(slug.to_string()) {
             continue;
         }
-        models.push(EngineModel {
+        let efforts: Vec<_> = row["supported_reasoning_levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|level| level["effort"].as_str())
+            .map(str::to_string)
+            .collect();
+        if !efforts.is_empty() {
+            catalog
+                .supported_reasoning_efforts
+                .insert(slug.to_string(), efforts);
+        }
+        catalog.models.push(EngineModel {
             id: slug.to_string(),
             name: row
                 .get("display_name")
@@ -65,7 +77,7 @@ pub fn parse_codex_models_json(stdout: &str) -> Result<Vec<EngineModel>, String>
                 .and_then(serde_json::Value::as_u64),
         });
     }
-    Ok(models)
+    Ok(catalog)
 }
 
 #[cfg(test)]
@@ -88,16 +100,24 @@ mod tests {
     #[test]
     fn codex_catalog_keeps_only_picker_visible_entries() {
         let stdout = r#"{"models":[
-          {"slug":"gpt-5.6-sol","display_name":"GPT-5.6-Sol","visibility":"list","context_window":272000},
-          {"slug":"gpt-daybreak-blue-latest","display_name":"Daybreak Blue","visibility":"hide","context_window":272000},
+          {"slug":"gpt-5.6-sol","display_name":"GPT-5.6-Sol","visibility":"list","context_window":272000,
+           "supported_reasoning_levels":[{"effort":"high"},{"effort":"persistent"}]},
+          {"slug":"gpt-daybreak-blue-latest","display_name":"Daybreak Blue","visibility":"hide","context_window":272000,
+           "supported_reasoning_levels":[{"effort":"persistent"}]},
           {"slug":"gpt-5.5","display_name":"GPT-5.5","visibility":"list","context_window":272000},
           {"slug":"gpt-5.5","display_name":"GPT-5.5","visibility":"list","context_window":272000}
         ]}"#;
-        let models = parse_codex_models_json(stdout).unwrap();
+        let catalog = parse_codex_models_json(stdout).unwrap();
+        let models = catalog.models;
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gpt-5.6-sol");
         assert_eq!(models[0].name.as_deref(), Some("GPT-5.6-Sol"));
         assert_eq!(models[0].context_window, Some(272_000));
         assert_eq!(models[1].id, "gpt-5.5");
+        assert_eq!(catalog.supported_reasoning_efforts.len(), 1);
+        assert_eq!(
+            catalog.supported_reasoning_efforts["gpt-5.6-sol"],
+            ["high", "persistent"]
+        );
     }
 }

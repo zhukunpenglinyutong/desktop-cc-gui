@@ -94,6 +94,8 @@ export function MessageQueue({ queue, onRemove, onMove, onSendNow, onClear, clas
                 title={item.text}
                 aria-label={item.text}
               >
+                {item.manualOnly && <span className="mr-2 text-text-secondary">{t("chat.queuePaused")}</span>}
+                {item.computerUse && <strong className="mr-2">{t("chat.queueComputerUse")}</strong>}
                 {item.images.length > 0 && (
                   <span
                     className="mr-1.5 inline-flex items-center gap-0.5 rounded-md bg-background-tertiary-default px-1 py-px align-middle text-caption-1-medium text-text-secondary"

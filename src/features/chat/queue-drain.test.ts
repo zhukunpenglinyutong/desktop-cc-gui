@@ -2,11 +2,16 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
 import { sessionKey, useChatStore } from "./store";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, runRouting } from "./store/stream";
 
 /** Captured by the mocked listener so a test can settle a turn the way the
  *  backend does: through the store's real wiring, queue drain included. */
 let deliver: ((events: EngineEventPayload[]) => void) | null = null;
+
+vi.mock("@/lib/transport", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/transport")>(),
+  isWeb: false,
+}));
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -76,6 +81,7 @@ describe("queued messages after a turn settles", () => {
   });
 
   beforeEach(() => {
+    runRouting.clear();
     runId = `queue-run-${++runCounter}`;
     vi.clearAllMocks();
     localStorage.clear();
@@ -150,6 +156,26 @@ describe("queued messages after a turn settles", () => {
     expect(queueOf().map((item) => item.text)).toEqual(["继续"]);
   });
 
+  it("requires a confirmed stop on every attempt to replace a running turn", async () => {
+    runRouting.set(runId, KEY);
+    const interrupt = vi.mocked(ipc.interruptSession);
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        interrupt.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("stop failed"));
+        await useChatStore.getState().sendQueuedNow("q-1", KEY);
+        expect(ipc.sendMessage).not.toHaveBeenCalled();
+        expect(queueOf()[0].id).toBe("q-1");
+        expect(useChatStore.getState().bySession[KEY].streaming).toBe(true);
+        expect(useChatStore.getState().bySession[KEY].error).toBeTruthy();
+        expect(runRouting.get(runId)).toBe(KEY);
+      }
+      await useChatStore.getState().sendQueuedNow("q-1", KEY);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+    } finally {
+      runRouting.delete(runId);
+    }
+  });
+
   it("sends without stopping when no turn is running", async () => {
     useChatStore.setState((s) => ({
       bySession: { ...s.bySession, [KEY]: { ...s.bySession[KEY], streaming: false } },
@@ -187,6 +213,184 @@ describe("queued messages after a turn settles", () => {
       expect.objectContaining({ prompt: "再看一遍" }),
     );
     expect(queueOf()).toHaveLength(0);
+  });
+
+  it("settles a rejected launch after Stop was not confirmed and keeps its queue paused", async () => {
+    const store = useChatStore.getState;
+    const draft = { engine: "codex", sessionId: null, workspacePath: WS };
+    const key = sessionKey("codex", null, WS);
+    useChatStore.setState({
+      active: draft, openTabs: [draft], activeEngine: "codex", streamingByKey: {}, bySession: {},
+    });
+    const launch = Promise.withResolvers<Awaited<ReturnType<typeof ipc.sendMessage>>>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
+    const sending = store().send("开始", []);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+    store().queueMessage("继续", []);
+    vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false);
+    await store().interrupt();
+    launch.reject(new Error("failed to start"));
+    await sending;
+    expect(store().bySession[key]).toMatchObject({ streaming: false, interrupted: true });
+    expect(store().streamingByKey[key]).toBeUndefined();
+    expect(queueOf(key)).toMatchObject([{ text: "继续" }]);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])("keeps the first turn's route until Stop replies after the send ACK (%s)", async confirmed => {
+    const store = useChatStore.getState;
+    const draft = { engine: "codex", sessionId: null, workspacePath: WS };
+    const nativeKey = sessionKey("codex", "first-session", WS);
+    useChatStore.setState({
+      active: draft, openTabs: [draft], activeEngine: "codex", streamingByKey: {}, bySession: {},
+    });
+    const launch = Promise.withResolvers<Awaited<ReturnType<typeof ipc.sendMessage>>>();
+    const stop = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
+    const sending = store().send("开始", []);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+    const requestId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    store().queueMessage("继续", []);
+    vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
+    const stopping = store().interrupt();
+    launch.resolve({ runId: requestId, sessionId: "first-session" });
+    await sending;
+    expect(runRouting.get(requestId)).toBe(nativeKey);
+    stop.resolve(confirmed);
+    await stopping;
+    expect(ipc.interruptSession).toHaveBeenCalledExactlyOnceWith(requestId);
+    expect(store().bySession[nativeKey].streaming).toBe(!confirmed);
+    expect(runRouting.has(requestId)).toBe(!confirmed);
+    expect(queueOf(nativeKey)).toMatchObject([{ text: "继续" }]);
+    if (!confirmed) await store().interrupt();
+    expect(store().streamingByKey[nativeKey]).toBeUndefined();
+    expect(runRouting.has(requestId)).toBe(false);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  describe("native Codex queue", () => {
+    const tab = { ...TAB, engine: "codex" };
+    const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    const store = useChatStore.getState;
+    const session = () => store().bySession[key];
+    const permission = () => store().active?.permission;
+    const send = vi.mocked(ipc.sendMessage);
+    const nextTask = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+
+    beforeEach(async () => {
+      useChatStore.setState({
+        active: tab,
+        activeEngine: tab.engine,
+        openTabs: [tab],
+        permission: "auto",
+        streamingByKey: {},
+        bySession: { [key]: EMPTY_SESSION },
+      });
+      send.mockImplementation(async request => ({ runId: request.runId!, sessionId: request.sessionId }));
+      await store().send("开始", []);
+      runId = send.mock.calls[0][0].runId!;
+      expect(runRouting.get(runId)).toBe(key);
+      expect(store().streamingByKey[key]).toBe(true);
+      send.mockClear();
+      store().queueMessage("继续", ["one.png"]);
+      return () => { send.mockReset(); };
+    });
+
+    function finishTurn(id = runId) {
+      deliver!([{ ...tab, runId: id, seq: 2, kind: "done", data: { usage: null } }]);
+    }
+
+    async function expectSent(prompt: string, imagePaths: string[] | null) {
+      await vi.waitFor(() => expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        ...tab, prompt, imagePaths, permission: "auto",
+      })));
+      expect(queueOf(key)).toHaveLength(0);
+      finishTurn(send.mock.calls[0][0].runId);
+    }
+
+    function changePermissionAndBack() {
+      store().setPermission("plan");
+      expect(permission()).toBe("plan");
+      store().setPermission("auto");
+      expect(permission()).toBe("auto");
+    }
+
+    function pauseHead() {
+      changePermissionAndBack();
+      const [head] = queueOf(key);
+      expect(head).toMatchObject({ manualOnly: true, source: { permission: "auto" } });
+      return head;
+    }
+
+    it.each(["before", "after"])("clears automatic compaction when done arrives %s the Stop reply", async timing => {
+      const [head] = queueOf(key);
+      deliver!([{ ...tab, runId, seq: 1, kind: "compaction", data: { active: true, reason: null } }]);
+      expect(session().compaction?.automatic).toBe(true);
+
+      vi.mocked(ipc.interruptSession).mockImplementationOnce(async () => {
+        if (timing === "before") finishTurn();
+        return true;
+      });
+      await store().interrupt(tab);
+      expect(ipc.interruptSession).toHaveBeenCalledWith(runId);
+      if (timing === "after") finishTurn();
+      await nextTask();
+
+      expect(session()).toMatchObject({
+        compaction: null, streaming: false, turnStartedAt: null, interrupted: true,
+      });
+      expect(store().streamingByKey[key]).toBeUndefined();
+      expect(runRouting.has(runId)).toBe(false);
+      expect(queueOf(key)).toMatchObject([head]);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("cancels Send Now for a manual-only row if permissions change and revert during Stop", async () => {
+      const head = pauseHead();
+      const reply = Promise.withResolvers<boolean>();
+      vi.mocked(ipc.interruptSession).mockReturnValueOnce(reply.promise);
+      const pending = store().sendQueuedNow(head.id, key);
+      try {
+        await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledWith(runId));
+        changePermissionAndBack();
+        expect(send).not.toHaveBeenCalled();
+      } finally {
+        reply.resolve(true);
+        await pending;
+      }
+      await nextTask();
+
+      expect(send).not.toHaveBeenCalled();
+      expect(queueOf(key)).toMatchObject([head]);
+      expect(session().streaming).toBe(false);
+
+      await store().sendQueuedNow(head.id, key);
+      await expectSent(head.text, head.images);
+    });
+
+    it.each([false, true])("removes a manual-only head and respects Stop (stopped: %s)", async stopped => {
+      const head = pauseHead();
+      store().queueMessage("下一条", []);
+      const next = queueOf(key)[1];
+      expect(next.manualOnly).toBeFalsy();
+      if (stopped) {
+        await store().interrupt(tab);
+        expect(ipc.interruptSession).toHaveBeenCalledWith(runId);
+      }
+      finishTurn();
+      expect(session().streaming).toBe(false);
+      expect(queueOf(key)).toMatchObject([head, next]);
+      expect(send).not.toHaveBeenCalled();
+
+      store().removeQueued(head.id, key);
+      if (stopped) {
+        await nextTask();
+        expect(send).not.toHaveBeenCalled();
+        expect(queueOf(key)).toMatchObject([next]);
+        return;
+      }
+      await expectSent(next.text, null);
+    });
   });
 });
 

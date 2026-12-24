@@ -17,7 +17,7 @@ import {
   resolveSessionProvider,
   settledRuns,
 } from "./stream";
-import { effectivePermission } from "./permissions";
+import { effectivePermission, rememberCodexPermission, tabPermission } from "./permissions";
 import { getSelectedBot } from "@/features/bots/selected-bot";
 import { botById } from "@/features/bots/bot-store";
 import { engineSupportsMemory } from "@/features/bots/memory";
@@ -52,8 +52,7 @@ export interface TabHelpers {
   onClosedTabChange: (state: ChatStore, prev: ChatStore) => void;
   /** Activate a tab: existing sessions lazy-load via selectSession, pending chats just set. */
   activateTab: (tab: ActiveSession | null) => void;
-  /** Stamp a per-tab composer override (model/effort) onto the active tab. */
-  stampActiveTab: (patch: Partial<ActiveSession>) => void;
+  stampActiveTab: (patch: Partial<ActiveSession>, target?: ActiveSession) => void;
   /** Remove a tab; when it was active, fall back to its nearest neighbor. */
   removeTab: (
     engine: string,
@@ -105,6 +104,17 @@ export function createTabActions(
       ?.catch(() => {});
   }
 
+  function pendingSelection(engine: string, workspacePath: string) {
+    if (engine !== "codex") return;
+    const state = get();
+    const key = sessionKey(engine, null, workspacePath);
+    const pending = state.bySession[key];
+    if (pending?.streaming || pending?.queue.length ||
+        state.drafts[key] || !isEmptyAttachments(state.composerAttachments[key])) {
+      return pending?.closedDraft;
+    }
+  }
+
   /** Activate a tab: existing sessions lazy-load via selectSession, pending chats just set. */
   function activateTab(tab: ActiveSession | null) {
     // 切走一个已建立的会话 = 会话结束：后台复盘若还有没整理的轮次就补一次。
@@ -147,19 +157,20 @@ export function createTabActions(
     }
   }
 
-  /** Stamp a per-tab composer override (model/effort) onto the active tab, so
-   * the picker follows each session across tab switches. Persists with the
-   * tab list; no-op without an active tab. */
-  function stampActiveTab(patch: Partial<ActiveSession>) {
+  /** Split panes may update a tab without first moving keyboard focus. */
+  function stampActiveTab(patch: Partial<ActiveSession>, target?: ActiveSession) {
     set((s) => {
-      const current = s.active;
+      const current = target ?? s.active;
       if (!current) return {};
-      const active: ActiveSession = { ...current, ...patch };
-      const openTabs = s.openTabs.map((t) =>
-        sameTab(t, current.engine, current.sessionId, current.workspacePath)
-          ? active
-          : t,
-      );
+      const matches = (tab: ActiveSession) =>
+        sameTab(tab, current.engine, current.sessionId, current.workspacePath);
+      const focused = s.active && matches(s.active);
+      const stored = focused ? s.active : s.openTabs.find(matches);
+      if (!stored) return {};
+      const updated = { ...stored, ...patch };
+      if (patch.permission !== undefined) rememberCodexPermission(updated);
+      const active = focused ? updated : s.active;
+      const openTabs = s.openTabs.map((tab) => matches(tab) ? updated : tab);
       persistTabs(openTabs, active);
       return { openTabs, active };
     });
@@ -249,13 +260,17 @@ export function createTabActions(
         const cards = current.messages.filter((m) =>
           m.question?.status === "pending" || (m.grant?.status === "pending" && m.path),
         );
-        if (cards.length || current.queue.length) {
+        const closedDraft = current.queue.length ||
+          s.drafts[cached] || !isEmptyAttachments(s.composerAttachments[cached])
+          ? current.closedDraft : undefined;
+        if (cards.length || current.queue.length || closedDraft) {
           bySession[cached] = {
-            ...EMPTY_SESSION, messages: cards, historyEvicted: true,
+            ...EMPTY_SESSION, messages: cards, historyEvicted: true, closedDraft,
             settledRunIds: current.settledRunIds,
             queue: current.queue, interrupted: current.interrupted,
             requestedModel: current.requestedModel, reportedModel: current.reportedModel,
             activeModel: current.activeModel, activeEffort: current.activeEffort,
+            nextEffort: current.nextEffort,
             activeProvider: current.activeProvider,
           };
         } else delete bySession[cached];
@@ -274,6 +289,14 @@ export function createTabActions(
     // Also covers external archive and workspace removal, which can filter
     // the tab list without going through removeTab.
     if (tabsChanged) {
+      // Migrate explicit choices from older tab snapshots. Closing a stale view must
+      // never overwrite a selection saved by another window.
+      for (const tab of state.openTabs) {
+        if (tab.engine === "codex" && tab.sessionId && tab.permission &&
+            !prev.openTabs.some(old => sameTab(old, tab.engine, tab.sessionId, tab.workspacePath))) {
+          rememberCodexPermission(tab, true);
+        }
+      }
       for (const tab of prev.openTabs) {
         const key = tabKey(tab);
         if (!open?.has(key)) state.cancelSubagentStatusRefresh?.(key);
@@ -327,11 +350,27 @@ export function createTabActions(
     );
     if (idx < 0) return;
     const openTabs = s.openTabs.filter((_, i) => i !== idx);
-    set({ openTabs });
+    const key = sessionKey(engine, sessionId, workspacePath);
+    const current = s.bySession[key];
+    const queue = current?.queue.map(item =>
+      !item.source || item.source.workspacePath === workspacePath ? { ...item, manualOnly: true } : item,
+    );
+    const closed = s.openTabs[idx];
+    const closedDraft = engine === "codex" && !sessionId && current &&
+      (current.streaming || current.queue.length ||
+        s.drafts[key] || !isEmptyAttachments(s.composerAttachments[key]))
+      ? { permission: tabPermission(engine, closed, s.permission), model: closed.model,
+          effort: closed.effort, provider: closed.provider }
+      : undefined;
+    set({ openTabs, ...(current && (queue?.length || closedDraft || current.closedDraft) && {
+      bySession: { ...s.bySession, [key]: { ...current, queue: queue ?? current.queue, closedDraft } },
+    }) });
     rememberClosedTab(sessionKey(engine, sessionId, workspacePath));
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       // activateTab 会为这个被关掉的会话触发一次 sessionEnded。
-      activateTab(openTabs[Math.min(idx, openTabs.length - 1)] ?? null);
+      const next = openTabs[Math.min(idx, openTabs.length - 1)] ?? null;
+      if (next?.sessionId) persistTabs(openTabs, next);
+      activateTab(next);
     } else {
       if (sessionId) deps.sessionEnded?.(engine, sessionId, workspacePath);
       persistTabs(openTabs, s.active);
@@ -401,14 +440,32 @@ export function createTabActions(
             t.engine === engine &&
             t.workspacePath === workspacePath,
         );
-        const tab: ActiveSession = existing ?? {
+        const source = s.active;
+        const selection = s.nextChatModel;
+        const selectedModel = pickedForSource && source && selection?.engine === engine &&
+          selection.workspacePath === workspacePath && selection.sourceKey === sessionKey(source.engine, source.sessionId, source.workspacePath)
+          ? selection.model : undefined;
+        const existingKey = sessionKey(engine, null, workspacePath);
+        const empty = existing && !s.drafts[existingKey] &&
+          isEmptyAttachments(s.composerAttachments[existingKey]) &&
+          !s.bySession[existingKey]?.streaming && !s.bySession[existingKey]?.queue.length &&
+          !s.bySession[existingKey]?.messages.length;
+        const tab: ActiveSession = existing ? (empty && selectedModel
+          ? {
+              ...existing, model: selectedModel,
+              ...(engine === "codex" && !selection?.supportsPersistent &&
+                resolveSessionEffort(existing, s.bySession[existingKey], s.efforts[engine]) === "persistent"
+                ? { effort: "medium" as const } : {}),
+            }
+          : existing) : {
           engine,
           sessionId: null,
           workspacePath,
+          ...pendingSelection(engine, workspacePath),
+          ...(selectedModel ? { model: selectedModel } : {}),
         };
-        const openTabs = existing ? s.openTabs : [...s.openTabs, tab];
+        const openTabs = existing ? s.openTabs.map(item => item === existing ? tab : item) : [...s.openTabs, tab];
         const newKey = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
-        const source = s.active;
         const pendingRuntimeSwitch =
           !usesWorkspaceEngine &&
           source &&
@@ -447,11 +504,11 @@ export function createTabActions(
         // 整个 drafts 对象的订阅者无谓重渲染。
         const unbound = s.drafts[UNBOUND_DRAFT_KEY];
         if (!unbound || s.drafts[newKey] !== undefined) {
-          return { openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, ...attachments };
+          return { openTabs, active: tab, activeEngine: engine, nextChatModel: undefined, unavailableNewChat: null, pendingRuntimeSwitch, ...attachments };
         }
         const drafts = { ...s.drafts, [newKey]: unbound };
         delete drafts[UNBOUND_DRAFT_KEY];
-        return { openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, drafts, ...attachments };
+        return { openTabs, active: tab, activeEngine: engine, nextChatModel: undefined, unavailableNewChat: null, pendingRuntimeSwitch, drafts, ...attachments };
       });
       // New-chat entry points (sidebar, ⌘N, workspace plus) skip activateTab,
       // so announce the switch here — otherwise plugins keep the previous
@@ -491,7 +548,9 @@ export function createTabActions(
       const stored = get().openTabs.find((t) =>
         sameTab(t, engine, sessionId, workspacePath),
       );
-      activateTab(stored ?? { engine, sessionId, workspacePath });
+      activateTab(stored ?? { engine, sessionId, workspacePath,
+        ...(!sessionId && pendingSelection(engine, workspacePath)),
+      });
     },
     moveTab: (engine, sessionId, workspacePath, toIndex) => {
       const s = get();
@@ -519,6 +578,7 @@ export function createTabActions(
       // is exactly what gets announced.
       const before = get();
       const beforeActive = before.active;
+      if (before.nextChatModel && before.nextChatModel.engine !== engine) set({ nextChatModel: undefined });
       const retargets =
         !!beforeActive &&
         beforeActive.sessionId === null &&
@@ -526,6 +586,23 @@ export function createTabActions(
         !before.bySession[
           sessionKey(beforeActive.engine, null, beforeActive.workspacePath)
         ]?.streaming;
+      if (retargets && beforeActive) {
+        const workspace = beforeActive.workspacePath;
+        const source = sessionKey(beforeActive.engine, null, workspace);
+        const target = sessionKey(engine, null, workspace);
+        const original = before.bySession[source];
+        if (original?.queue.length || before.bySession[target]?.queue.length ||
+            before.bySession[target]?.streaming || before.drafts[target] ||
+            !isEmptyAttachments(before.composerAttachments[target])) {
+          if (original?.queue.length) {
+            set({ bySession: { ...before.bySession, [source]: {
+              ...original, interrupted: true, queue: original.queue.map(item => ({ ...item, manualOnly: true })),
+            } } });
+          }
+          before.startNewChat(workspace, engine);
+          return;
+        }
+      }
       set((s) => {
         const active = s.active;
         // A pending (never-sent) tab has no backend session yet, so it
@@ -555,8 +632,17 @@ export function createTabActions(
         // Carry unsent drafts / session state over to the new key.
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
-        if (bySession[oldKey] && !bySession[newKey])
-          bySession[newKey] = bySession[oldKey];
+        if (bySession[oldKey] && !bySession[newKey]) {
+          const previous = bySession[oldKey];
+          bySession[newKey] = active.engine === "codex" || engine === "codex"
+            ? {
+                ...previous,
+                error: null,
+                activeModel: null, requestedModel: null, reportedModel: null,
+                activeEffort: null, nextEffort: undefined, activeProvider: null, closedDraft: undefined,
+              }
+            : previous;
+        }
         delete bySession[oldKey];
         // The text the user is looking at belongs to the tab the picker is
         // retargeting, so it wins over an empty destination draft. A
@@ -592,6 +678,7 @@ export function createTabActions(
             engine,
             model: undefined,
             effort: undefined,
+            permission: undefined,
             provider: undefined,
           };
           openTabs = s.openTabs.map((t) =>

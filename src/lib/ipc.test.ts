@@ -130,6 +130,19 @@ describe("ordered persistence commands", () => {
     ]);
   });
 
+  it("tracks pending effort writes until the last choice is persisted for this session", async () => {
+    const finish = Promise.withResolvers<void>();
+    invoke.mockImplementationOnce(() => finish.promise);
+    const first = ipc.rememberSessionEffort("codex", "s1", "high");
+    const last = ipc.rememberSessionEffort("codex", "s1", "low");
+    expect(ipc.isSessionEffortPending("codex", "s1")).toBe(true);
+    expect(ipc.isSessionEffortPending("codex", "s2")).toBe(false);
+    finish.resolve();
+    await Promise.all([first, last]);
+    await Promise.resolve();
+    expect(ipc.isSessionEffortPending("codex", "s1")).toBe(false);
+  });
+
   it("persists consecutive effort choices in selection order", async () => {
     await expectCommittedInCallOrder([
       { invoke: () => ipc.rememberSessionEffort("omp", "s1", "low"), command: "remember_session_effort" },

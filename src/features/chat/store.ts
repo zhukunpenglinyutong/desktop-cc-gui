@@ -15,7 +15,7 @@ import {
   sessionKey,
 } from "./store/persistence";
 import { patchSession, resolveLaunchModel } from "./store/stream";
-import { readPermissionPref } from "./store/permissions";
+import { readPermissionPref, watchCodexPermissions } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
 import { createMessagingActions } from "./store/messaging";
 import { createSessionActions } from "./store/sessions";
@@ -140,18 +140,21 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     ...tabActions
   } = createTabActions({ set, get, sessionEnded });
   eventTeardowns.push(api.subscribe(onClosedTabChange));
-  const { drainQueue, markUnseenIfBackground, ...messagingActions } =
+  const { drainQueue, markUnseenIfBackground, onQueueSelection, onPermissionTransition, cancelPreparing, ...messagingActions } =
     createMessagingActions({
       set,
       get,
       loadHistoryPage,
       subscribe: (listener) => useChatStore.subscribe(listener),
     });
+  eventTeardowns.push(api.subscribe(onQueueSelection));
+  eventTeardowns.push(watchCodexPermissions(set, onPermissionTransition));
   const sessionActions = createSessionActions({
     set,
     get,
     loadHistoryPage,
     eventTeardowns,
+    cancelPreparing,
     activateTab,
     removeTab,
     forgetClosedTab,
@@ -163,6 +166,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     set,
     get,
     activateTab,
+    cancelPreparing,
     forgetClosedTabs,
   });
   const preferenceActions = createPreferenceActions({
@@ -262,7 +266,9 @@ export function setPluginSessionEffort(
   if (!state.bySession[key]) {
     throw new Error(`sessions.setEffort: unknown session ${key}`);
   }
-  patchSession(useChatStore.setState, key, { activeEffort: trimmed });
+  patchSession(useChatStore.setState, key, engine === "codex" && state.bySession[key].streaming
+    ? { nextEffort: trimmed }
+    : { activeEffort: trimmed, nextEffort: undefined });
   void ipc.rememberSessionEffort?.(engine, sessionId, trimmed)?.catch(() => {});
   const clearStamp = <T extends { engine: string; sessionId: string | null; workspacePath: string; effort?: string }>(
     t: T,

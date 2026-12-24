@@ -1,4 +1,5 @@
 import type { Message, TodosPayload } from "@/lib/ipc";
+import type { ActiveSession } from "./persistence";
 import type { ResponseCheckState } from "../response-check";
 
 /**
@@ -8,6 +9,9 @@ import type { ResponseCheckState } from "../response-check";
  */
 
 export interface QueuedMessage {
+  source?: { engine: string; workspacePath: string; permission: string };
+  manualOnly?: boolean;
+  blocked?: boolean;
   id: string;
   text: string;
   images: string[];
@@ -59,6 +63,11 @@ export interface SessionState {
    *  (see resolveLaunchModel, #1554). */
   reportedModel?: string | null;
   activeEffort?: string | null;
+  /** A choice made while the current turn was running, consumed by the next send. */
+  nextEffort?: string;
+  pluginLaunch?: boolean;
+  /** Keep the selections with a pending first turn or its restored composer. */
+  closedDraft?: Pick<ActiveSession, "permission" | "model" | "effort" | "provider">;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
   /** Requested vs served model/effort for the run in flight: the `launch`
@@ -188,11 +197,12 @@ export function resolveLaunchModel(
  * level recorded by another client. */
 export function resolveSessionEffort(
   tab: { engine: string; sessionId?: string | null; effort?: string | null } | null | undefined,
-  session: Pick<SessionState, "activeEffort" | "messages"> | undefined,
+  session: Pick<SessionState, "activeEffort" | "nextEffort" | "messages"> | undefined,
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
   if (tab.sessionId === null && tab.effort) return tab.effort;
+  if (session?.nextEffort) return session.nextEffort;
   if (session?.activeEffort) return session.activeEffort;
   const messages = session?.messages;
   if (messages) {

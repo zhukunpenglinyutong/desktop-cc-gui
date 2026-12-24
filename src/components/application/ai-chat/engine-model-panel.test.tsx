@@ -297,6 +297,72 @@ describe("EngineModelPanel model sections", () => {
   });
 });
 
+describe("Codex 持久模式", () => {
+  it("按所选模型显示开关，并在开启时禁用普通档位", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onEffortChange = vi.fn();
+    const label = i18n.t("chat.effortPersistent");
+    const toggle = () => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+    const render = (selectedModelId: string, effort: "high" | "persistent", isCurrentEngine = true) => act(() => root.render(
+      <EngineModelPanel
+        option={{ id: "codex", label: "Codex" }}
+        isCurrentEngine={isCurrentEngine}
+        models={[
+          { id: "astra", label: "Astra", supportsPersistent: true },
+          { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", supportsPersistent: false },
+          { id: "sol", label: "Sol" },
+        ]}
+        selectedModelId={selectedModelId}
+        query=""
+        onQueryChange={() => {}}
+        effort={effort}
+        onPickModel={() => {}}
+        onEffortChange={onEffortChange}
+        ompServiceTier={null}
+        onOmpServiceTierChange={async () => {}}
+        codexServiceTier={null}
+        onCodexServiceTierChange={async () => {}}
+      />,
+    ));
+    try {
+      render("sol", "high");
+      expect(toggle()).toBeNull();
+      render("gpt-6.3-astra", "high");
+      expect(toggle()).toBeTruthy();
+      expect(toggle()?.disabled).toBe(true);
+      const hint = document.getElementById(toggle()!.getAttribute("aria-describedby")!);
+      expect(hint?.textContent).toBe(i18n.t("chat.effortPersistentCatalogHint"));
+      expect(container.querySelector<HTMLInputElement>('input[type="range"]')?.disabled).toBe(false);
+      act(() => toggle()?.click());
+      expect(onEffortChange).not.toHaveBeenCalled();
+      render("gpt-6.3-astra", "persistent");
+      expect(toggle()?.disabled).toBe(false);
+      act(() => toggle()?.click());
+      expect(onEffortChange).toHaveBeenLastCalledWith("codex", "medium");
+      render("gpt-6.3-astra", "high", false);
+      expect(toggle()).toBeNull();
+      render("astra", "high", false);
+      expect(toggle()).toBeNull();
+      render("astra", "high");
+      expect(toggle()?.getAttribute("aria-pressed")).toBe("false");
+      expect(toggle()?.disabled).toBe(false);
+      expect(container.textContent).not.toContain(i18n.t("chat.effortPersistentCatalogHint"));
+      act(() => toggle()?.click());
+      expect(onEffortChange).toHaveBeenLastCalledWith("codex", "persistent");
+      render("astra", "persistent");
+      expect(toggle()?.getAttribute("aria-pressed")).toBe("true");
+      expect(container.querySelector<HTMLInputElement>('input[type="range"]')?.disabled).toBe(true);
+      act(() => toggle()?.click());
+      expect(onEffortChange).toHaveBeenLastCalledWith("codex", "medium");
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+});
+
 describe("长模型名称", () => {
   const flyoutProps = {
     option: { id: "pi", label: "PI" },

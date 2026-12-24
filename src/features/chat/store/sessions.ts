@@ -28,6 +28,7 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
+import { forgetCodexPermissions, restoreCodexPermission } from "./permissions";
 import {
   applyHistoryReceipts, applyPendingStream, drainPending, EMPTY_SESSION,
   patchSession, rememberReplyOverlap, sameToolValue,
@@ -553,6 +554,7 @@ export interface SessionDeps {
   loadHistoryPage: LoadHistoryPage;
   /** Module-scope unlisteners (store.ts) init pushes into; HMR dispose runs them. */
   eventTeardowns: Array<() => void>;
+  cancelPreparing: (matches: (tab: ActiveSession) => boolean) => void;
   activateTab: (tab: ActiveSession | null) => void;
   removeTab: (
     engine: string,
@@ -993,7 +995,7 @@ export function createSessionActions(
       changedPlans = null;
       ensureUsableEngine(engines);
       // Restore persisted tabs; drop ones whose workspace/session is gone.
-      const savedTabs = readPersistedTabs();
+      const savedTabs = readPersistedTabs().map(restoreCodexPermission);
       const syncedTabs = savedTabs.map((tab) => syncWindowsAgyTab(tab, sessions));
       const restoredTabs = dedupeTabs(syncedTabs).filter(
         (t) =>
@@ -1006,18 +1008,9 @@ export function createSessionActions(
       set({ openTabs: restoredTabs });
       const savedActive = readPersistedActive();
       const persistedActive = savedActive && syncWindowsAgyTab(savedActive, sessions);
-      const activeTab =
-        persistedActive &&
-        restoredTabs.some((t) =>
-          sameTab(
-            t,
-            persistedActive.engine,
-            persistedActive.sessionId,
-            persistedActive.workspacePath,
-          ),
-        )
-          ? persistedActive
-          : (restoredTabs[0] ?? null);
+      const activeTab = (persistedActive && restoredTabs.find((tab) =>
+        sameTab(tab, persistedActive.engine, persistedActive.sessionId, persistedActive.workspacePath),
+      )) ?? restoredTabs[0] ?? null;
       if (syncedTabs.some((tab, index) => tab !== savedTabs[index])) {
         persistTabs(restoredTabs, activeTab);
       }
@@ -1059,6 +1052,11 @@ export function createSessionActions(
 
     refreshSessions: async () => {
       const request = ++listRequest;
+      const startedWith = get().bySession;
+      // A list read that overlaps a local write can still return the previous effort.
+      const pendingEfforts = new Set(Object.keys(startedWith).filter(key =>
+        key.startsWith("codex/") && ipc.isSessionEffortPending?.("codex", key.slice("codex/".length)),
+      ));
       const [sessions, external, archivedSessions] = await Promise.all([
         ipc.listSessions().catch(() => null),
         listExternalSessionMetas(),
@@ -1105,6 +1103,11 @@ export function createSessionActions(
           const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
           const current = bySession[key];
           if (!current) continue;
+          const initial = startedWith[key];
+          const keepEffort = meta.engine === "codex" && (
+            pendingEfforts.has(key) || current.streaming || initial?.streaming ||
+            initial?.activeEffort !== current.activeEffort || initial?.nextEffort !== current.nextEffort
+          );
           bySession[key] = {
             ...current,
             // Saved selectors drive the next send, not the model already running.
@@ -1118,7 +1121,11 @@ export function createSessionActions(
               current.streaming && current.requestedModel
                 ? current.requestedModel
                 : meta.model ?? current.requestedModel,
-            activeEffort: meta.effort ?? current.activeEffort,
+            activeEffort: keepEffort ? current.activeEffort : meta.effort ?? current.activeEffort,
+            nextEffort: meta.engine !== "codex" || !meta.effort || pendingEfforts.has(key) ? current.nextEffort
+              : current.streaming && initial?.streaming && initial.nextEffort === current.nextEffort &&
+                initial.activeEffort === current.activeEffort
+                ? meta.effort : keepEffort ? current.nextEffort : undefined,
             activeProvider: meta.provider ?? current.activeProvider,
           };
         }
@@ -1263,7 +1270,7 @@ export function createSessionActions(
           ? stripLegacy
             ? { ...stored, effort: undefined, provider: undefined }
             : stored
-          : { engine, sessionId, workspacePath };
+          : restoreCodexPermission({ engine, sessionId, workspacePath });
         const openTabs = !stored
           ? [...s.openTabs, tab]
           : stripLegacy
@@ -1687,9 +1694,12 @@ export function createSessionActions(
       set({ actionError: null });
       const key = sessionKey(engine, sessionId, "");
       cancelRefreshCheck(key);
-      const tab = get().openTabs.find(
-        (t) => t.engine === engine && t.sessionId === sessionId,
-      );
+      deps.cancelPreparing(t => t.engine === engine && t.sessionId === sessionId);
+      const { openTabs, active } = get();
+      const tab = active?.engine === engine && active.sessionId === sessionId
+        ? active
+        : openTabs.find(t => t.engine === engine && t.sessionId === sessionId);
+      if (engine === "codex") forgetCodexPermissions({ sessionId });
       // The session is gone: its remembered contributions go with it.
       clearScopedContributions(set, engine, sessionId, "");
       set((s) => {
@@ -1706,6 +1716,9 @@ export function createSessionActions(
         delete streamingByKey[key];
         delete retryingByKey[key];
         return {
+          // Remove the other views before selecting a neighbor for the deleted tab.
+          openTabs: s.openTabs.filter(t => t.engine !== engine || t.sessionId !== sessionId ||
+            t.workspacePath === tab?.workspacePath),
           sessions: s.sessions.filter(
             (x) => !(x.engine === engine && x.sessionId === sessionId),
           ),

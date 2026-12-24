@@ -443,6 +443,7 @@ export interface EngineModel {
 /** An engine's model catalog plus how much trust the list deserves. */
 export interface EngineCatalog {
   models: EngineModel[];
+  supportedReasoningEfforts?: Record<string, string[]>;
   /**
    * True when `models` is exactly what the CLI's model flag resolves
    * (config/registry/binary-derived): a stored pick outside it cannot
@@ -1907,6 +1908,8 @@ export const ipc = {
     invoke<void>("remember_session_model", { engine, sessionId, model }),
   /** Remember the reasoning level a session ran, so reopening it — here, in
    *  another window, or on the phone — keeps that level. */
+  isSessionEffortPending: (engine: string, sessionId: string) =>
+    persistenceTails.has(`session-effort:${engine}\0${sessionId}`),
   rememberSessionEffort: (engine: string, sessionId: string, effort: string) =>
     invokePersisted<void>(`session-effort:${engine}\0${sessionId}`, "remember_session_effort", {
       engine,

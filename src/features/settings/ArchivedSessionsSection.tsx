@@ -16,6 +16,7 @@ import { listenSessionsChanged } from "@/lib/events";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { sessionTitle } from "@/lib/session-title";
 import { useChatStore } from "@/features/chat/store";
+import { forgetCodexPermissions } from "@/features/chat/store/permissions";
 
 const ALL_WORKSPACES = "*";
 
@@ -112,12 +113,14 @@ export function ArchivedSessionsSection() {
           session.sessionId,
           session.remotePath,
         );
+        if (session.engine === "codex") forgetCodexPermissions({ sessionId: session.sessionId });
         // Remote rows have no local sessions-table record, so their archive
         // marker is cleared explicitly after the original remote delete path.
         await ipc.restoreSession(session.engine, session.sessionId);
       } else {
         // Local deletion also removes the archive marker in the same DB tx.
         await ipc.deleteSession(session.engine, session.sessionId);
+        if (session.engine === "codex") forgetCodexPermissions({ sessionId: session.sessionId });
       }
     });
 

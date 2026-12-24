@@ -112,7 +112,7 @@ export function useComposerActions({
       clearImages();
       // App commands are handled locally; catalog commands take precedence.
       if (appCommand?.command === "compact" && active.sessionId && !streaming) {
-        void compactContext(sessionKey);
+        void compactContext(sessionKey).catch(() => {});
         return;
       }
       if (appCommand?.command === "mcp") {

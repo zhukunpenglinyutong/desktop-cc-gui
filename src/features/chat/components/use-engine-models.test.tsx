@@ -1,4 +1,4 @@
-import { act, useState } from "react";
+import { act, StrictMode, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliConfig, EngineCatalog, EngineInfo, ProviderSection } from "@/lib/ipc";
@@ -394,7 +394,163 @@ describe("useEngineModels probe dispatch", () => {
   });
 });
 
+describe("Codex catalog in split panes", () => {
+  const id = "gpt-6.3-astra";
+  const active: EngineCatalog = {
+    models: [{ id, provider: "codex" }],
+    authoritative: true,
+    supportedReasoningEfforts: { [id]: ["persistent"] },
+  };
+
+  beforeEach(() => {
+    engines = [engineInfo("codex", true)];
+    vi.mocked(ipc.listEngineModels).mockResolvedValue(active);
+  });
+
+  it("resolves the initial catalog when StrictMode subscribes again", async () => {
+    await act(async () => root.render(
+      <StrictMode><Harness models={{}} pinModels={noopPin} workspacePath="/left" /></StrictMode>,
+    ));
+    expect(latest.modelsByEngine.codex[0]?.supportsPersistent).toBe(true);
+    expect(latest.pendingEngines.codex).toBeUndefined();
+  });
+
+  it("updates the remaining pane if the pane that requested the refresh closes", async () => {
+    const left = <Harness models={{}} pinModels={noopPin} workspacePath="/left" />;
+    await act(async () => root.render(<>{left}<Harness models={{}} pinModels={noopPin} workspacePath="/right" /></>));
+    const pending = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+    let refresh: Promise<void>;
+    await act(async () => { refresh = latest.refresh(); });
+    await act(async () => root.render(<>{left}</>));
+    await act(async () => {
+      pending.resolve({ ...active, supportedReasoningEfforts: { [id]: ["medium"] } });
+      await refresh;
+    });
+    expect(latest.modelsByEngine.codex[0]?.supportsPersistent).toBe(false);
+  });
+
+  it("preserves the list but disables Persistent only in the affected panes on refresh failure", async () => {
+    const list = vi.mocked(ipc.listEngineModels)
+      .mockImplementation(async (_, ws) => ({ ...active, remote: ws === WS_REMOTE }));
+    const panes: EngineModelsState[] = [];
+    function Split() {
+      panes[0] = useEngineModels(engines, {}, noopPin, {}, "/left");
+      panes[1] = useEngineModels(engines, {}, noopPin, {}, "/right");
+      panes[2] = useEngineModels(engines, {}, noopPin, {}, WS_REMOTE);
+      return null;
+    }
+    await act(async () => root.render(<Split />));
+    const status = () => panes.map(pane => pane.modelsByEngine.codex[0]?.supportsPersistent);
+    expect(status()).toEqual([true, true, true]);
+    list.mockRejectedValueOnce(new Error("offline"));
+    await act(async () => panes[0].refresh());
+    expect(status()).toEqual([false, false, true]);
+    await act(async () => panes[1].refresh());
+    expect(status()).toEqual([true, true, true]);
+    list.mockImplementation(async (_, ws) => ws === WS_REMOTE
+      ? { models: [], authoritative: false, remote: true } : active);
+    await act(async () => panes[2].refresh());
+    expect(status()).toEqual([true, true, false]);
+    expect(panes[2].modelsByEngine.codex[0].id).toBe(id);
+  });
+});
+
 describe("useEngineModels refresh scope", () => {
+  it("自定义模型仅在能力表自身列出有效数组时支持持久模式", async () => {
+    const custom = ["constructor", "toString", "__proto__", "unlisted", "inherited", "invalid"];
+    vi.mocked(ipc.getAppSettings).mockResolvedValueOnce({
+      customModels: { codex: custom },
+    } as unknown as Awaited<ReturnType<typeof ipc.getAppSettings>>);
+    const levels = Object.assign(Object.create({ inherited: ["persistent"] }), {
+      listed: ["persistent"], invalid: "persistent",
+    });
+    vi.mocked(ipc.listEngineModels).mockResolvedValueOnce({
+      models: [{ id: "listed", provider: "codex" }],
+      authoritative: true,
+      supportedReasoningEfforts: levels,
+    });
+    engines = [engineInfo("codex", true)];
+    await render({ models: { codex: "listed" }, pinModels: noopPin });
+
+    const options = new Map(latest.modelsByEngine.codex.map(option => [option.id, option]));
+    expect(options.get("listed")?.supportsPersistent).toBe(true);
+    for (const id of custom) {
+      expect(options.get(id)?.label).toBe(id);
+      expect(options.get(id)?.supportsPersistent).toBeFalsy();
+    }
+  });
+
+  it("刷新 Codex 模型目录后立即更新同一模型的持久模式支持状态", async () => {
+    const id = "gpt-6.3-astra";
+    const efforts = ["low", "medium", "high", "xhigh", "max", "ultra"];
+    const catalog = (levels: string[]): EngineCatalog => ({
+      models: [{ id, provider: "codex" }],
+      authoritative: true,
+      supportedReasoningEfforts: { [id]: levels },
+    });
+    vi.mocked(ipc.listEngineModels)
+      .mockResolvedValueOnce(catalog(efforts))
+      .mockResolvedValueOnce(catalog([...efforts, "persistent"]))
+      .mockResolvedValueOnce(catalog(efforts));
+
+    await show([engineInfo("codex", true)]);
+    expect(latest.modelsByEngine.codex[0]).toMatchObject({ id, supportsPersistent: false });
+    await act(async () => {
+      await latest.refresh();
+    });
+    expect(latest.modelsByEngine.codex[0]).toMatchObject({ id, supportsPersistent: true });
+    await act(async () => latest.refresh());
+    expect(ipc.listEngineModels).toHaveBeenLastCalledWith("codex", undefined, true);
+    expect(latest.modelsByEngine.codex[0]).toMatchObject({ id, supportsPersistent: false });
+  });
+
+  it("手动刷新 Codex 模型目录失败后仍显示原模型，但不能再开启持久模式", async () => {
+    const id = "gpt-6.3-astra";
+    engines = [engineInfo("codex", true)];
+    const list = vi.mocked(ipc.listEngineModels)
+      .mockResolvedValueOnce({
+        models: [{ id, provider: "codex" }],
+        authoritative: true,
+        supportedReasoningEfforts: { [id]: ["medium", "persistent"] },
+      })
+      .mockRejectedValueOnce(new Error("offline"));
+
+    await render({ models: {}, pinModels: noopPin });
+    expect(latest.modelsByEngine.codex[0]).toMatchObject({ id, supportsPersistent: true });
+
+    await act(async () => latest.refresh());
+    expect(list).toHaveBeenLastCalledWith("codex", undefined, true);
+    expect(latest.modelsByEngine.codex[0]).toMatchObject({ id, supportsPersistent: false });
+  });
+
+  it("手动刷新 Codex 模型目录后，迟到的首次响应不能恢复持久模式支持", async () => {
+    const id = "gpt-6.3-astra";
+    const initial = Promise.withResolvers<EngineCatalog>();
+    const refreshed: EngineCatalog = {
+      models: [{ id, provider: "codex" }],
+      authoritative: true,
+      supportedReasoningEfforts: { [id]: ["medium"] },
+    };
+    engines = [engineInfo("codex", true)];
+    const list = vi.mocked(ipc.listEngineModels)
+      .mockReturnValueOnce(initial.promise)
+      .mockResolvedValueOnce(refreshed);
+
+    await render({ models: {}, pinModels: noopPin });
+    expect(list).toHaveBeenCalledExactlyOnceWith("codex", undefined, false);
+
+    await act(async () => latest.refresh());
+    expect(list).toHaveBeenLastCalledWith("codex", undefined, true);
+    expect(latest.modelsByEngine.codex[0]).toMatchObject({ id, supportsPersistent: false });
+
+    await act(async () => initial.resolve({
+      ...refreshed,
+      supportedReasoningEfforts: { [id]: ["medium", "persistent"] },
+    }));
+    expect(latest.modelsByEngine.codex[0]).toMatchObject({ id, supportsPersistent: false });
+  });
+
   it("刷新模型全局生效:本地工作区共用一份目录,刷新后切到别的工作区也是新目录", async () => {
     vi.mocked(ipc.listEngineModels).mockResolvedValue({
       models: [{ id: "stale-m", provider: "pi" }],
