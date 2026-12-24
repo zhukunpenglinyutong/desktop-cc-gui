@@ -2,7 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
 import { sessionKey, useChatStore } from "./store";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, runRouting } from "./store/stream";
 
 /** Captured by the mocked listener so a test can settle a turn the way the
  *  backend does: through the store's real wiring, queue drain included. */
@@ -150,6 +150,26 @@ describe("queued messages after a turn settles", () => {
     expect(queueOf().map((item) => item.text)).toEqual(["继续"]);
   });
 
+  it("requires a confirmed stop on every attempt to replace a running turn", async () => {
+    runRouting.set(runId, KEY);
+    const interrupt = vi.mocked(ipc.interruptSession);
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        interrupt.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("stop failed"));
+        await useChatStore.getState().sendQueuedNow("q-1", KEY);
+        expect(ipc.sendMessage).not.toHaveBeenCalled();
+        expect(queueOf()[0].id).toBe("q-1");
+        expect(useChatStore.getState().bySession[KEY].streaming).toBe(true);
+        expect(useChatStore.getState().bySession[KEY].error).toBeTruthy();
+        expect(runRouting.get(runId)).toBe(KEY);
+      }
+      await useChatStore.getState().sendQueuedNow("q-1", KEY);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+    } finally {
+      runRouting.delete(runId);
+    }
+  });
+
   it("sends without stopping when no turn is running", async () => {
     useChatStore.setState((s) => ({
       bySession: { ...s.bySession, [KEY]: { ...s.bySession[KEY], streaming: false } },
@@ -187,6 +207,12 @@ describe("queued messages after a turn settles", () => {
       expect.objectContaining({ prompt: "再看一遍" }),
     );
     expect(queueOf()).toHaveLength(0);
+    const state = useChatStore.getState();
+    expect(state.bySession[KEY].failedQueue).toMatchObject([{ id: "q-1", text: "继续" }]);
+    state.resolveFailedQueueItem(KEY, "q-1", true);
+    expect(queueOf()).toMatchObject([{ id: "q-1", text: "继续", manualOnly: true }]);
+    expect(useChatStore.getState().bySession[KEY].failedQueue).toHaveLength(0);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
   });
 });
 

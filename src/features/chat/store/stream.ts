@@ -8,8 +8,15 @@ import type { ResponseCheckState } from "../response-check";
  */
 
 export interface QueuedMessage {
+  source?: { engine: string; workspacePath: string; permission: string };
+  manualOnly?: boolean;
+  blocked?: boolean;
   id: string;
   text: string;
+  /** Kept on the row so an edit follows the session when its native ID arrives. */
+  editText?: string;
+  convertToText?: boolean;
+  waitingForEdit?: boolean;
   images: string[];
   queuedAt: number;
   /** Computer-use send: the flag rides the queue so the drained turn still
@@ -97,6 +104,7 @@ export interface SessionState {
     | null;
   /** Messages typed while a turn streams; sent FIFO when the turn ends. */
   queue: QueuedMessage[];
+  failedQueue?: QueuedMessage[];
   /** Set by interrupt(): the next "done" settles the turn but must not
    * auto-drain the queue — pressing stop is not "go on to the next". */
   interrupted: boolean;
