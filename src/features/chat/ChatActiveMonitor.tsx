@@ -3,8 +3,10 @@ import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import { cx } from "@/utils/cx";
 import { SidebarMonitorSection } from "./SidebarMonitorSection";
-import { deriveActiveMonitorItems, selectActiveMonitorStatuses } from "./active-monitor";
+import { deriveActiveMonitorItems, selectActiveMonitorStatuses, type StatusByKey } from "./active-monitor";
 import { useChatStore } from "./store";
+
+const EMPTY_STATUSES: StatusByKey = {};
 
 const statusLabel = {
   permission: "chat.activeMonitorPermission",
@@ -16,12 +18,17 @@ const statusLabel = {
 export function ChatActiveMonitor({
   activeThreadId,
   onThreadSelect,
+  statuses: sharedStatuses,
 }: {
   activeThreadId?: string;
-  onThreadSelect: (id: string) => void;
+  onThreadSelect: (id: string, workspacePath?: string) => void;
+  statuses?: StatusByKey;
 }) {
   const { t } = useTranslation();
-  const statuses = useChatStore(useShallow(selectActiveMonitorStatuses));
+  const ownStatuses = useChatStore(
+    useShallow((s) => (sharedStatuses ? EMPTY_STATUSES : selectActiveMonitorStatuses(s))),
+  );
+  const statuses = sharedStatuses ?? ownStatuses;
   const metadata = useChatStore(useShallow((s) => ({
     sessions: s.sessions,
     openTabs: s.openTabs,

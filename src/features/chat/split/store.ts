@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { readStoredJson, writeStored } from "@/lib/storage";
+import { isChatSurfaceInView } from "../center-surfaces";
 import { useChatStore } from "../store";
 import { parseDraftSessionKey, sessionKey, type ActiveSession } from "../store/persistence";
 import {
@@ -68,13 +69,16 @@ function paneHolding(root: LayoutNode | null, session: ActiveSession | null): st
 }
 
 function clearSessionUnseen(session: ActiveSession | null | undefined): void {
+  if (!isChatSurfaceInView()) return;
   const key = keyOf(session);
   if (!key) return;
-  const { unseen } = useChatStore.getState();
-  if (!unseen[key]) return;
-  const next = { ...unseen };
-  delete next[key];
-  useChatStore.setState({ unseen: next });
+  const { unseen, unseenErrors } = useChatStore.getState();
+  if (!unseen[key] && !unseenErrors[key]) return;
+  const nextUnseen = { ...unseen };
+  delete nextUnseen[key];
+  const nextErrors = { ...unseenErrors };
+  delete nextErrors[key];
+  useChatStore.setState({ unseen: nextUnseen, unseenErrors: nextErrors });
 }
 
 /** 激活一个会话：分屏里点格子、拖入会话、聚焦切换都走这里，页签条随之跟上。 */

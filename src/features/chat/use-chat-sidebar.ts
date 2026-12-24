@@ -294,18 +294,36 @@ export function useChatSidebar({
   const navigation = useRef(0);
   useEffect(() => () => { navigation.current++; }, []);
   const handleThreadSelect = useCallback(
-    (id: string) => {
+    (id: string, workspacePath?: string) => {
       navigation.current++;
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces();
-      const session = sessionById.get(id) ?? sessionFromThreadId(id) ??
-        useChatStore.getState().pendingPlanReviewsByKey[id]?.[0];
+      const state = useChatStore.getState();
+      const matched =
+        workspacePath !== undefined
+          ? state.sessions.find(
+              (s) =>
+                sessionKey(s.engine, s.sessionId, s.workspacePath) === id &&
+                s.workspacePath === workspacePath,
+            ) ??
+            state.openTabs.find(
+              (t) =>
+                sessionKey(t.engine, t.sessionId, t.workspacePath) === id &&
+                t.workspacePath === workspacePath,
+            )
+          : undefined;
+      const session =
+        matched ??
+        sessionById.get(id) ??
+        sessionFromThreadId(id) ??
+        state.pendingPlanReviewsByKey[id]?.[0];
       if (!session) return;
+      const targetWorkspace = workspacePath ?? session.workspacePath;
       if (session.sessionId === null) {
-        focusTab(session.engine, null, session.workspacePath);
+        focusTab(session.engine, null, targetWorkspace);
       } else {
-        void selectSession(session.engine, session.sessionId, session.workspacePath);
+        void selectSession(session.engine, session.sessionId, targetWorkspace);
       }
       collapseSidebarOnMobile();
     },

@@ -69,4 +69,18 @@ describe("ErrorBanner", () => {
     await act(async () => vi.advanceTimersByTime(1));
     expect(onDismiss).toHaveBeenCalledOnce();
   });
+
+  it("shows a retry button and stays visible while onRetry is provided", async () => {
+    const onRetry = vi.fn();
+    await act(async () => {
+      root.render(<ErrorBanner message="Load failed" onDismiss={onDismiss} onRetry={onRetry} />);
+    });
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(onDismiss).not.toHaveBeenCalled();
+    const buttons = Array.from(container.querySelectorAll("button"));
+    const retry = buttons.find((b) => b.textContent === "重试");
+    expect(retry).toBeTruthy();
+    await act(async () => retry!.click());
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
 });

@@ -264,6 +264,7 @@
   --color-status-streaming: #2f80ed;
   --color-status-awaiting:  var(--color-amber-500);
   --color-status-unseen:    var(--color-green-500);
+  --color-status-error:     var(--color-red-500);
 
   /* Border */
   --color-border-button-default:   var(--color-neutral-200);
@@ -404,6 +405,7 @@
   --color-status-streaming: var(--color-blue-400);
   --color-status-awaiting:  var(--color-amber-400);
   --color-status-unseen:    var(--color-green-400);
+  --color-status-error:     var(--color-red-400);
 
   /* Foreground */
   --color-foreground-full:            var(--color-neutral-700);

@@ -24,6 +24,7 @@ import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
 import { isChatSurfaceInView } from "./center-surfaces";
 import { paneIdForSession, useSplitStore } from "./split/store";
+import { listPanes } from "./split/tree";
 import { parseDraftSessionKey } from "./store/persistence";
 import { NO_ATTACHMENT_MOVES, NO_COMPOSER_ATTACHMENTS } from "./store/attachments";
 import { watchSessionSelection } from "./store/selection";
@@ -157,6 +158,33 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     if (slash <= 0) return false;
     return paneIdForSession({ engine: key.slice(0, slash), sessionId: key.slice(slash + 1), workspacePath: "" }) !== null;
   };
+  const clearVisibleUnseen = () => {
+    if (!isChatSurfaceInView()) return;
+    const state = get();
+    if (Object.keys(state.unseen).length === 0 && Object.keys(state.unseenErrors).length === 0) return;
+    const visibleKeys: string[] = [];
+    const root = useSplitStore.getState().root;
+    if (root) {
+      for (const pane of listPanes(root)) {
+        if (pane.session) {
+          visibleKeys.push(sessionKey(pane.session.engine, pane.session.sessionId, pane.session.workspacePath));
+        }
+      }
+    } else if (state.active) {
+      visibleKeys.push(sessionKey(state.active.engine, state.active.sessionId, state.active.workspacePath));
+    }
+    const toClear = visibleKeys.filter((k) => state.unseen[k] || state.unseenErrors[k]);
+    if (toClear.length === 0) return;
+    set((s) => {
+      const unseen = { ...s.unseen };
+      const unseenErrors = { ...s.unseenErrors };
+      for (const k of toClear) {
+        delete unseen[k];
+        delete unseenErrors[k];
+      }
+      return { unseen, unseenErrors };
+    });
+  };
   const { drainQueue, markUnseenIfBackground, ...messagingActions } =
     createMessagingActions({
       set,
@@ -175,6 +203,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     forgetClosedTab,
     drainQueue,
     markUnseenIfBackground,
+    clearVisibleUnseen,
     turnSettled,
   });
   const workspaceActions = createWorkspaceActions({
@@ -221,6 +250,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     retryingByKey: {},
     forkingByKey: {},
     unseen: {},
+    unseenErrors: {},
     drafts: {},
     composerAttachments: NO_COMPOSER_ATTACHMENTS,
     composerAttachmentMoves: NO_ATTACHMENT_MOVES,

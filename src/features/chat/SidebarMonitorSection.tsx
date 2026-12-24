@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import { SidebarDisclosure } from "@/components/application/ai-chat/repo-tree";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
@@ -23,11 +23,33 @@ export function SidebarMonitorSection({
   title: string;
   rows: SidebarMonitorRow[];
   activeThreadId?: string;
-  onThreadSelect: (id: string) => void;
+  onThreadSelect: (id: string, workspacePath?: string) => void;
 }) {
   const [expanded, setExpanded] = useState(true);
   const headerId = useId();
   const listId = useId();
+  const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pendingFocusRef = useRef<{ key: string; index: number; aside: HTMLElement | null } | null>(null);
+
+  useLayoutEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    if (rows.some((row) => row.key === pending.key)) {
+      pendingFocusRef.current = null;
+      return;
+    }
+    pendingFocusRef.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    if (rows.length > 0) {
+      rowRefs.current[Math.min(pending.index, rows.length - 1)]?.focus();
+      return;
+    }
+    const fallback = pending.aside?.querySelector<HTMLElement>(
+      'button[aria-current="page"], [role="tab"][aria-selected="true"], button:not([disabled])',
+    );
+    fallback?.focus();
+  }, [rows]);
+
   if (rows.length === 0) return null;
 
   return (
@@ -52,14 +74,26 @@ export function SidebarMonitorSection({
       <div id={listId}>
         <SidebarDisclosure expanded={expanded}>
           <ul className="flex flex-col gap-0.5">
-            {rows.map((row) => {
+            {rows.map((row, index) => {
               const selected = row.key === activeThreadId;
               return (
                 <li key={row.key}>
                   <button
+                    ref={(node) => {
+                      rowRefs.current[index] = node;
+                    }}
                     type="button"
                     aria-current={selected ? "page" : undefined}
-                    onClick={() => onThreadSelect(row.key)}
+                    onClick={(event) => {
+                      if (document.activeElement === event.currentTarget) {
+                        pendingFocusRef.current = {
+                          key: row.key,
+                          index,
+                          aside: event.currentTarget.closest("aside"),
+                        };
+                      }
+                      onThreadSelect(row.key, row.workspacePath);
+                    }}
                     className={cx(
                       "flex w-full cursor-pointer items-center gap-2 rounded-2lg px-2 py-1.5 text-left outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring",
                       selected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",

@@ -106,9 +106,11 @@ export interface ChatStore {
    *  看起来一样的会话。入口据此置灰成"进行中"。只管本窗口；跨客户端的并发由
    *  后端串行化（`fork_session_blocking`）。 */
   forkingByKey: Record<string, true>;
-  /** Sessions with activity the user has not opened yet (sidebar green dot),
+  /** Sessions with activity the user has not opened yet (sidebar unread dot),
    * keyed `${engine}/${sessionId}` like the sidebar thread id. In-memory only. */
   unseen: Record<string, boolean>;
+  /** Subset of `unseen` whose latest background turn ended with an error. */
+  unseenErrors: Record<string, boolean>;
   drafts: Record<string, string>;
   /** Pending image attachments per session key. Keyed like `drafts` because a
    * single ChatConversation instance serves every session the tab strip and

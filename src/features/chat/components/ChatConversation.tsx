@@ -206,6 +206,7 @@ function ConversationBody({
   sessionError,
   sessionKey: key,
   onDismissError,
+  onRetryLoad,
   onLoadEarlier,
 }: {
   active: ActiveSession | null;
@@ -213,6 +214,7 @@ function ConversationBody({
   sessionError: string | null;
   sessionKey: string;
   onDismissError: () => void;
+  onRetryLoad?: () => void;
   onLoadEarlier: (sessionKey: string) => void;
 }) {
   const { t } = useTranslation();
@@ -226,7 +228,12 @@ function ConversationBody({
   return (
     <>
       {showTimeline && sessionError && (
-        <ErrorBanner className="mx-4 mt-3" message={sessionError} onDismiss={onDismissError} />
+        <ErrorBanner
+          className="mx-4 mt-3"
+          message={sessionError}
+          onDismiss={onDismissError}
+          onRetry={onRetryLoad}
+        />
       )}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {!showTimeline && (
@@ -445,7 +452,11 @@ export const ChatConversation = memo(function ChatConversation({
   const sessionError = useChatStore((s) =>
     key ? (s.bySession[key]?.error ?? null) : null,
   );
+  const historyLoadFailed = useChatStore((s) =>
+    key ? (s.bySession[key]?.historyLoadFailed ?? false) : false,
+  );
   const dismissSessionError = useChatStore((s) => s.dismissSessionError);
+  const selectSession = useChatStore((s) => s.selectSession);
   const queue = useChatStore((s) =>
     key ? (s.bySession[key]?.queue ?? EMPTY_QUEUE) : EMPTY_QUEUE,
   );
@@ -668,6 +679,11 @@ export const ChatConversation = memo(function ChatConversation({
         sessionError={sessionError}
         sessionKey={key}
         onDismissError={handleDismissSessionError}
+        onRetryLoad={
+          historyLoadFailed && active?.sessionId
+            ? () => void selectSession(active.engine, active.sessionId!, active.workspacePath)
+            : undefined
+        }
         onLoadEarlier={handleLoadEarlier}
       />
 

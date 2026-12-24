@@ -203,7 +203,10 @@ export function useChatTabs({
 
   const sessionById = useMemo(() => {
     const map = new Map<string, SessionMeta>();
-    for (const s of sessions) map.set(`${s.engine}/${s.sessionId}`, s);
+    for (const s of sessions) {
+      const key = `${s.engine}/${s.sessionId}`;
+      if (!map.has(key)) map.set(key, s);
+    }
     return map;
   }, [sessions]);
   const sessionTabItems = useMemo(

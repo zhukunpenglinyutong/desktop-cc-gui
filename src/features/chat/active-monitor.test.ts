@@ -215,8 +215,8 @@ describe("completed monitor rows", () => {
       "Untitled",
     );
     expect(items).toEqual([
-      { key: "codex/newer", engine: "codex", title: "Custom newer", workspacePath: "/work/beta", workspaceName: "beta" },
-      { key: "codex/older", engine: "codex", title: "Older", workspacePath: "D:\\work\\alpha", workspaceName: "alpha" },
+      { key: "codex/newer", engine: "codex", title: "Custom newer", workspacePath: "/work/beta", workspaceName: "beta", failed: false },
+      { key: "codex/older", engine: "codex", title: "Older", workspacePath: "D:\\work\\alpha", workspaceName: "alpha", failed: false },
     ]);
   });
 
@@ -247,5 +247,33 @@ describe("completed monitor rows", () => {
     });
     expect(items.map((item) => item.key)).toEqual(["claude/same", "codex/same"]);
     expect(items[1]?.title).toBe("Same");
+  });
+
+  it("surfaces failed unseen sessions, unindexed formal tabs, and excludes removed workspaces", () => {
+    const failed = { ...session("fail", "Failed run", "/work/a"), updatedAt: 200 };
+    const removed = { ...session("gone", "Gone run", "/work/removed"), updatedAt: 300 };
+    const items = deriveCompletedMonitorItems({
+      sessions: [failed, removed],
+      openTabs: [
+        { engine: "claude", sessionId: "unindexed", workspacePath: "/work/a" },
+        { engine: "claude", sessionId: null, workspacePath: "/work/a" },
+      ],
+      unseen: {
+        "codex/fail": true,
+        "codex/gone": true,
+        "claude/unindexed": true,
+        "new:claude:/work/a": true,
+      },
+      unseenErrors: { "codex/fail": true },
+      workspaces: [
+        { id: "w-a", path: "/work/a", name: "a", lastOpenedAt: null, sortOrder: 0, groupId: null },
+      ],
+      initialized: true,
+    }, {}, "Untitled");
+
+    expect(items).toEqual([
+      { key: "codex/fail", engine: "codex", title: "Failed run", workspacePath: "/work/a", workspaceName: "a", failed: true },
+      { key: "claude/unindexed", engine: "claude", title: "Untitled", workspacePath: "/work/a", workspaceName: "a", failed: false },
+    ]);
   });
 });

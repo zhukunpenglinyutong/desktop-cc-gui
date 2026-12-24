@@ -79,6 +79,8 @@ export interface SessionState {
   /** Only this automatic continuation may finish during a local handoff. */
   resumedRunId?: string;
   error: string | null;
+  /** First-page history load failed; keeps a retry entry in the error banner. */
+  historyLoadFailed?: boolean;
   /** Keep the warning and queued prompts through a late terminal event. */
   deliveryUncertain?: boolean;
   /** Live provider-retry progress for the running turn ("重试中 2/5"). The
@@ -233,7 +235,7 @@ export const runRouting = new Map<string, string>();
 
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
-export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
+export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string; pendingUnseen?: { failed: boolean } }>();
 
 export function rememberSettledRun(session: SessionState | undefined, ...runIds: string[]): string[] {
   const recent = new Set(session?.settledRunIds);

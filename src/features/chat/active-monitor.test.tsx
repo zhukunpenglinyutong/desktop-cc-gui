@@ -2,8 +2,12 @@ import { act, useMemo, useRef, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { centerTabRegistry } from "@ccgui/plugin-sdk";
 import { useBrowserStore } from "@/features/browser/store";
+import { useFilesStore } from "@/features/files/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
+import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
+import { useBetaFeaturesStore } from "@/features/settings/beta-features";
 import { useReleaseNotesTabStore } from "@/features/update/notes-tab";
 import * as events from "@/lib/events";
 import i18n from "@/lib/i18n";
@@ -11,12 +15,12 @@ import { ipc, type Message, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { ChatSidebarFrame } from "./ChatSidebarFrame";
 import * as centerSurfaces from "./center-surfaces";
 import { QuestionDock } from "./components/QuestionDock";
-import { installSplitSync, paneIdForSession, useSplitStore } from "./split/store";
+import { installSplitSync, openSessionBeside, paneIdForSession, useSplitStore } from "./split/store";
 import { findPane, makeBranch, makePane } from "./split/tree";
 import { sessionKey, useChatStore } from "./store";
 import { handleEngineEvents } from "./store/engine-events";
 import type { ActiveSession } from "./store/persistence";
-import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./store/stream";
+import { EMPTY_SESSION, routeRun, runRouting, settledRuns, untrackRun } from "./store/stream";
 import { useChatSidebar } from "./use-chat-sidebar";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -101,6 +105,8 @@ describe("sidebar active monitor", () => {
       bySession: {},
       pendingPlanReviewsByKey: {},
       unseen: {},
+      unseenErrors: {},
+      archivedWorkspaces: [],
     });
     container = document.createElement("div");
     document.body.append(container);
@@ -111,9 +117,13 @@ describe("sidebar active monitor", () => {
     await act(async () => root.unmount());
     container.remove();
     useBrowserStore.setState({ tabs: [], activeId: null });
+    useFilesStore.setState({ openFiles: [], fileStates: {}, activeFilePath: null, lineLocation: null, dirtyPaths: {} });
     usePluginHubStore.setState({ open: false, active: false });
+    usePluginTabsStore.setState({ tabs: [], activeId: null });
+    useBetaFeaturesStore.setState({ features: {} });
     useReleaseNotesTabStore.getState().close();
     useSplitStore.getState().resetLayout();
+    settledRuns.clear();
     vi.restoreAllMocks();
   });
 
@@ -328,7 +338,7 @@ describe("sidebar active monitor", () => {
 
   function completedMonitor() {
     return Array.from(container.querySelectorAll("aside section[aria-labelledby]")).find(
-      (section) => section.querySelector("button[aria-expanded]")?.textContent?.startsWith("Completed"),
+      (section) => section.querySelector("button[aria-expanded]")?.textContent?.startsWith("Unread updates"),
     ) ?? null;
   }
 
@@ -351,7 +361,7 @@ describe("sidebar active monitor", () => {
     await render();
 
     const header = completedMonitor()?.querySelector("button[aria-expanded]") as HTMLButtonElement;
-    expect(header.textContent).toBe("Completed (1)");
+    expect(header.textContent).toBe("Unread updates (1)");
     expect(completedRow("Check API").textContent).toContain("Unread update");
     expect(completedRow("Check API").textContent).toContain("· api");
     expect(completedRow("Check API").querySelector(".sidebar-thread-status-unseen")).not.toBeNull();
@@ -386,9 +396,292 @@ describe("sidebar active monitor", () => {
 
     expect(useChatStore.getState().active).toMatchObject({ sessionId: "review", workspacePath: review.workspacePath });
     expect(useChatStore.getState().unseen["codex/review"]).toBeUndefined();
-    expect(completedHeader.textContent).toBe("Completed (1)");
+    expect(completedHeader.textContent).toBe("Unread updates (1)");
     expect(completedMonitor()?.querySelectorAll("li")).toHaveLength(1);
     expect(completedRow("Other done")).toBeTruthy();
+  });
+
+  it("preserves unread reminder when queued follow-up launch fails, respects read/cancel/late receipts", async () => {
+    let emitEvents: ((batch: events.EngineEventPayload[]) => void) | undefined;
+    vi.spyOn(events, "listenEngineEvents").mockImplementation(async (handler) => {
+      emitEvents = handler;
+      return () => {};
+    });
+    vi.spyOn(events, "listenSessionsChanged").mockResolvedValue(() => {});
+    vi.spyOn(events, "listenComputerUseEscape").mockResolvedValue(() => {});
+    vi.spyOn(ipc, "rescanSessions").mockResolvedValue(undefined as never);
+    vi.spyOn(ipc, "loadSessionPage").mockResolvedValue({ messages: [], nextBefore: null, subagentHistory: [] });
+    vi.spyOn(ipc, "interruptSession").mockResolvedValue(true as never);
+
+    const sendDeferreds: Array<PromiseWithResolvers<{ runId: string; sessionId: string | null }>> = [];
+    vi.spyOn(ipc, "sendMessage").mockImplementation(() => {
+      const d = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
+      sendDeferreds.push(d);
+      return d.promise;
+    });
+
+    useChatStore.setState({ initialized: false });
+    await useChatStore.getState().init();
+
+    const reviewTab: ActiveSession = { engine: "codex", sessionId: "review", workspacePath: review.workspacePath };
+    useChatStore.setState({
+      workspaces,
+      sessions: [review],
+      openTabs: [foreground, reviewTab],
+      active: foreground,
+      bySession: {
+        "codex/review": {
+          ...EMPTY_SESSION,
+          streaming: true,
+          queue: [{ id: "q1", text: "next queued", images: [] }],
+        },
+      },
+      streamingByKey: { "codex/review": true },
+      unseen: {},
+      unseenErrors: {},
+    });
+    await render();
+
+    // 1) Turn 1 finishes in background -> drainQueue launches queued turn 2.
+    await act(async () => emitEvents!([
+      { engine: "codex", sessionId: "review", runId: "r-turn1", seq: 1, kind: "done", data: { usage: null } },
+    ]));
+    expect(sendDeferreds).toHaveLength(1);
+    // While turn 2 is launching, Active monitor shows it and Unread updates hides it.
+    expect(monitor()?.textContent).toContain("Check API");
+    expect(completedMonitor()).toBeNull();
+
+    // Turn 2 launch rejects with no trailing terminal event -> turn 1 unread reminder returns.
+    await act(async () => {
+      sendDeferreds[0].reject(new Error("spawn failed"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useChatStore.getState().unseen["codex/review"]).toBe(true);
+    expect(completedRow("Check API")).toBeTruthy();
+
+    // 2) User reads session while a new send is launching -> failed launch must NOT resurrect unread.
+    let launchPromise!: Promise<void>;
+    await act(async () => {
+      launchPromise = useChatStore.getState().send("retry", [], undefined, reviewTab);
+      await Promise.resolve();
+    });
+    expect(sendDeferreds).toHaveLength(2);
+    await act(async () => {
+      await useChatStore.getState().selectSession("codex", "review", review.workspacePath);
+    });
+    expect(useChatStore.getState().unseen["codex/review"]).toBeUndefined();
+    await act(async () => {
+      sendDeferreds[1].reject(new Error("still failing"));
+      await launchPromise;
+    });
+    expect(useChatStore.getState().unseen["codex/review"]).toBeUndefined();
+    expect(completedMonitor()).toBeNull();
+
+    // 3) Cancelled or superseded send resolving late must NOT clear a newer turn's unread reply.
+    await act(async () => {
+      useChatStore.setState({ active: foreground, unseen: { "codex/review": true } });
+    });
+    let cancelledSend!: Promise<void>;
+    await act(async () => {
+      cancelledSend = useChatStore.getState().send("stale send", [], undefined, reviewTab);
+      await Promise.resolve();
+    });
+    expect(sendDeferreds).toHaveLength(3);
+    await act(async () => {
+      await useChatStore.getState().interrupt(reviewTab);
+    });
+    // A newer turn completes in background and marks unread before stale receipt arrives.
+    await act(async () => {
+      useChatStore.setState({ unseen: { "codex/review": true } });
+      sendDeferreds[2].resolve({ runId: "stale-run", sessionId: "review" });
+      await cancelledSend;
+    });
+    expect(useChatStore.getState().unseen["codex/review"]).toBe(true);
+    runRouting.delete("stale-run");
+    untrackRun("stale-run");
+  });
+
+  it("marks split panes unseen when document is hidden or covered, preserves unread on background split, clears on return", async () => {
+    let emitEvents: ((batch: events.EngineEventPayload[]) => void) | undefined;
+    vi.spyOn(events, "listenEngineEvents").mockImplementation(async (handler) => {
+      emitEvents = handler;
+      return () => {};
+    });
+    vi.spyOn(events, "listenSessionsChanged").mockResolvedValue(() => {});
+    vi.spyOn(events, "listenComputerUseEscape").mockResolvedValue(() => {});
+    vi.spyOn(ipc, "rescanSessions").mockResolvedValue(undefined as never);
+    vi.spyOn(ipc, "loadSessionPage").mockResolvedValue({ messages: [], nextBefore: null, subagentHistory: [] });
+
+    useChatStore.setState({ initialized: false });
+    await useChatStore.getState().init();
+
+    const reviewTab: ActiveSession = { engine: "codex", sessionId: "review", workspacePath: review.workspacePath };
+    const fgMeta: SessionMeta = { ...review, sessionId: "foreground", workspacePath: foreground.workspacePath, customTitle: "Foreground chat" };
+    const left = makePane(reviewTab);
+    const right = makePane(foreground);
+    useSplitStore.setState({ root: makeBranch("row", left, right), focusedPaneId: right.id });
+    useChatStore.setState({
+      workspaces,
+      sessions: [review, fgMeta],
+      openTabs: [reviewTab, foreground],
+      active: foreground,
+      unseen: {},
+      unseenErrors: {},
+    });
+    await render();
+
+    // 1) document.hidden === true -> non-focused left pane finishes -> marked unseen.
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    await act(async () => emitEvents!([
+      { engine: "codex", sessionId: "review", runId: "r-hidden", seq: 1, kind: "done", data: { usage: null } },
+    ]));
+    expect(useChatStore.getState().unseen["codex/review"]).toBe(true);
+    expect(completedRow("Check API")).toBeTruthy();
+
+    // Returning page to visible clears visible split panes' unseen flags.
+    hiddenSpy.mockReturnValue(false);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(useChatStore.getState().unseen["codex/review"]).toBeUndefined();
+    hiddenSpy.mockRestore();
+
+    // 2) File editor covers both split panes -> BOTH focused and unfocused panes get unseen.
+    await act(async () => {
+      useFilesStore.setState({ openFiles: ["/a.ts"], activeFilePath: "/a.ts" });
+    });
+    await act(async () => emitEvents!([
+      { engine: "codex", sessionId: "review", runId: "r-cov-1", seq: 1, kind: "done", data: { usage: null } },
+      { engine: "codex", sessionId: "foreground", runId: "r-cov-2", seq: 1, kind: "done", data: { usage: null } },
+    ]));
+    expect(useChatStore.getState().unseen["codex/review"]).toBe(true);
+    expect(useChatStore.getState().unseen["codex/foreground"]).toBe(true);
+
+    // Returning from file editor clears both visible split panes.
+    await act(async () => {
+      useFilesStore.setState({ activeFilePath: null });
+    });
+    expect(useChatStore.getState().unseen["codex/review"]).toBeUndefined();
+    expect(useChatStore.getState().unseen["codex/foreground"]).toBeUndefined();
+
+    // 3) PluginHub active + right-click split right -> chat still covered, unseen NOT cleared until return.
+    await act(async () => {
+      usePluginHubStore.setState({ open: true, active: true });
+      useChatStore.setState({ unseen: { "codex/review": true } });
+    });
+    await act(async () => openSessionBeside(reviewTab, "right"));
+    expect(useChatStore.getState().unseen["codex/review"]).toBe(true);
+    await act(async () => usePluginHubStore.getState().deactivate());
+    expect(useChatStore.getState().unseen["codex/review"]).toBeUndefined();
+
+    // 4) Disabled beta browser and uninstalled plugin tab do NOT count as covering chat.
+    await act(async () => {
+      useBetaFeaturesStore.setState({ features: { newBrowser: false } });
+      useBrowserStore.setState({ tabs: [{ id: "b1", url: "https://a", title: "B" }], activeId: "b1" });
+      usePluginTabsStore.setState({ tabs: ["gone-plugin"], activeId: "gone-plugin" });
+    });
+    expect(centerSurfaces.isChatSurfaceInView()).toBe(true);
+    const disposePlugin = centerTabRegistry.register({ id: "live-plugin", title: () => "Live", render: () => null });
+    await act(async () => {
+      usePluginTabsStore.setState({ tabs: ["live-plugin"], activeId: "live-plugin" });
+    });
+    expect(centerSurfaces.isChatSurfaceInView()).toBe(false);
+    disposePlugin();
+  });
+
+  it("opens exact workspace on colliding engine/sessionId click, distinguishes failures, handles draft adoption & removed workspace", async () => {
+    let emitEvents: ((batch: events.EngineEventPayload[]) => void) | undefined;
+    vi.spyOn(events, "listenEngineEvents").mockImplementation(async (handler) => {
+      emitEvents = handler;
+      return () => {};
+    });
+    vi.spyOn(events, "listenSessionsChanged").mockResolvedValue(() => {});
+    vi.spyOn(events, "listenComputerUseEscape").mockResolvedValue(() => {});
+    vi.spyOn(ipc, "rescanSessions").mockResolvedValue(undefined as never);
+    vi.spyOn(ipc, "loadSessionPage").mockResolvedValue({ messages: [], nextBefore: null, subagentHistory: [] });
+
+    let sentRunId = "";
+    const sendDeferred = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
+    vi.spyOn(ipc, "sendMessage").mockImplementation((params) => {
+      sentRunId = params.runId!;
+      // Emit first-turn done BEFORE sendMessage returns native sessionId.
+      queueMicrotask(() => {
+        emitEvents!([
+          { engine: "claude", sessionId: null, runId: params.runId!, seq: 1, kind: "done", data: { usage: null } },
+        ]);
+      });
+      return sendDeferred.promise;
+    });
+
+    useChatStore.setState({ initialized: false });
+    await useChatStore.getState().init();
+
+    // 1) Colliding engine/sessionId across /work/api (active) and /work/ui (archived, later in list).
+    const apiDup: SessionMeta = { ...review, sessionId: "dup", workspacePath: "/work/api", customTitle: "API dup" };
+    const uiDup: SessionMeta = { ...review, sessionId: "dup", workspacePath: "/work/ui", customTitle: "UI dup" };
+    const errMeta: SessionMeta = { ...review, sessionId: "err-1", workspacePath: "/work/api", customTitle: "Failed task" };
+    useChatStore.setState({
+      workspaces,
+      archivedWorkspaces: ["0"], // /work/ui is archived
+      sessions: [apiDup, uiDup, errMeta],
+      openTabs: [foreground, pending],
+      active: foreground,
+      unseen: { "codex/dup": true },
+      unseenErrors: {},
+    });
+    await render();
+
+    // Background error event shows red dot + Execution failed.
+    await act(async () => emitEvents!([
+      { engine: "codex", sessionId: "err-1", runId: "r-err", seq: 1, kind: "error", data: "crashed" },
+    ]));
+    expect(completedRow("Failed task").textContent).toContain("Execution failed");
+    expect(completedRow("Failed task").querySelector(".sidebar-thread-status-error")).not.toBeNull();
+
+    // Clicking colliding row opens /work/api (the displayed workspace), not archived /work/ui.
+    const dupBtn = completedRow("API dup");
+    dupBtn.focus();
+    await act(async () => dupBtn.click());
+    expect(useChatStore.getState().active).toMatchObject({ engine: "codex", sessionId: "dup", workspacePath: "/work/api" });
+
+    // Keyboard-focused final row removal moves focus off document.body.
+    const errBtn = completedRow("Failed task");
+    errBtn.focus();
+    await act(async () => errBtn.click());
+    expect(completedMonitor()).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // 2) First-turn done arrives before sendMessage resolves with native sessionId.
+    let firstSend!: Promise<void>;
+    await act(async () => {
+      useChatStore.setState({ active: foreground, openTabs: [foreground, pending] });
+      firstSend = useChatStore.getState().send("hello", [], undefined, pending);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Never writes a draft key into unseen.
+    expect(Object.keys(useChatStore.getState().unseen).some((k) => k.startsWith("new:"))).toBe(false);
+    await act(async () => {
+      sendDeferred.resolve({ runId: sentRunId, sessionId: "adopted-1" });
+      await firstSend;
+    });
+    expect(useChatStore.getState().unseen["claude/adopted-1"]).toBe(true);
+    expect(completedMonitor()?.textContent).toContain("hello");
+
+    // 3) Late done for a removed workspace does not reappear in Unread updates.
+    await act(async () => {
+      useChatStore.setState({
+        workspaces: [workspaces[0]], // remove /work/api and D:\work\tools
+        archivedWorkspaces: [],
+        unseen: {},
+        unseenErrors: {},
+      });
+      emitEvents!([
+        { engine: "codex", sessionId: "err-1", runId: "r-late-removed", seq: 1, kind: "done", data: { usage: null } },
+      ]);
+    });
+    expect(completedMonitor()).toBeNull();
   });
 
   it("skips unseen for visible split panes and draft keys, clears unseen on split focus or new send", async () => {
