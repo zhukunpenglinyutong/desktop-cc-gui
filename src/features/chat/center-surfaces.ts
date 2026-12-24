@@ -27,6 +27,19 @@ export function dismissCenterSurfaces(): void {
   useReleaseNotesTabStore.getState().deactivate();
 }
 
+/** 对话中心面当前是否在视（无其他中心面覆盖）。 */
+export function isChatSurfaceInView(): boolean {
+  return (
+    useGitStore.getState().diffView === null &&
+    useFilesStore.getState().activeFilePath === null &&
+    useBrowserStore.getState().activeId === null &&
+    usePluginTabsStore.getState().activeId === null &&
+    !usePluginHubStore.getState().active &&
+    !useMissionStore.getState().active &&
+    !useReleaseNotesTabStore.getState().active
+  );
+}
+
 /** A delayed sidebar action may only dismiss the surface the user was on
  * when they requested it. Changes within that surface need not cancel it. */
 export function captureCenterSelection(): () => boolean {

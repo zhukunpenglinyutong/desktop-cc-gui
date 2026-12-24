@@ -544,6 +544,7 @@ export const zh = {
     collapseLoadedSessions: "收起已加载的会话，恢复初始列表",
     sessionRunning: "进行中",
     activeMonitorTitle: "进行中 ({{count}})",
+    completedMonitorTitle: "已完成 ({{count}})",
     activeMonitorPermission: "等待审批",
     activeMonitorQuestion: "等待回答",
     activeMonitorPlan: "确认计划",

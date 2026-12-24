@@ -315,6 +315,7 @@ export const ko: Messages = {
     backToBottom: "맨 아래로",
     sessionRunning: "실행 중",
     activeMonitorTitle: "진행 중 ({{count}})",
+    completedMonitorTitle: "완료 ({{count}})",
     activeMonitorPermission: "승인 대기",
     activeMonitorQuestion: "답변 대기",
     activeMonitorPlan: "계획 확인",

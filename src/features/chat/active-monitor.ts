@@ -16,6 +16,14 @@ interface ActiveMonitorItem {
   retrying: boolean;
 }
 
+export interface CompletedMonitorItem {
+  key: string;
+  engine: string;
+  title: string;
+  workspacePath: string;
+  workspaceName: string;
+}
+
 /** The status values stay shallow-equal while only message text is streaming. */
 export function selectActiveMonitorStatuses({
   bySession,
@@ -81,4 +89,46 @@ export function deriveActiveMonitorItems(
     a.title.localeCompare(b.title) ||
     a.key.localeCompare(b.key),
   );
+}
+
+/** Unread completed sessions carry the sidebar's `unseen` green dot; sessions back in an active state stay in ActiveMonitor. */
+export function deriveCompletedMonitorItems(
+  {
+    sessions,
+    unseen,
+    workspaces = [],
+    archivedWorkspaces = [],
+  }: Pick<ChatStore, "sessions" | "unseen"> &
+    Partial<Pick<ChatStore, "workspaces" | "archivedWorkspaces">>,
+  statuses: StatusByKey = {},
+  untitled = "",
+): CompletedMonitorItem[] {
+  const archivedPaths = new Set<string>();
+  if (archivedWorkspaces.length > 0 && workspaces.length > 0) {
+    const archivedIds = new Set(archivedWorkspaces);
+    for (const w of workspaces) {
+      if (archivedIds.has(w.id)) archivedPaths.add(w.path);
+    }
+  }
+  const byKey = new Map<string, CompletedMonitorItem & { updatedAt: number }>();
+  for (const s of sessions) {
+    const key = sessionKey(s.engine, s.sessionId, s.workspacePath);
+    if (!unseen[key] || statuses[key] || archivedPaths.has(s.workspacePath)) continue;
+    if (byKey.has(key)) continue;
+    byKey.set(key, {
+      key,
+      engine: s.engine,
+      title: sessionTitle(s, untitled),
+      workspacePath: s.workspacePath,
+      workspaceName: s.workspacePath.split(/[\\/]/).filter(Boolean).at(-1) ?? s.workspacePath,
+      updatedAt: s.updatedAt ?? 0,
+    });
+  }
+  return [...byKey.values()]
+    .sort((a, b) =>
+      b.updatedAt - a.updatedAt ||
+      a.title.localeCompare(b.title) ||
+      a.key.localeCompare(b.key),
+    )
+    .map(({ updatedAt: _updatedAt, ...item }) => item);
 }

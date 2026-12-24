@@ -22,6 +22,9 @@ import { createSessionActions } from "./store/sessions";
 import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
+import { isChatSurfaceInView } from "./center-surfaces";
+import { paneIdForSession, useSplitStore } from "./split/store";
+import { parseDraftSessionKey } from "./store/persistence";
 import { NO_ATTACHMENT_MOVES, NO_COMPOSER_ATTACHMENTS } from "./store/attachments";
 import { watchSessionSelection } from "./store/selection";
 import type { ChatStore } from "./store/types";
@@ -140,12 +143,27 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     ...tabActions
   } = createTabActions({ set, get, sessionEnded });
   eventTeardowns.push(api.subscribe(onClosedTabChange));
+  const isSessionInView = (key: string): boolean => {
+    if (!isChatSurfaceInView()) return false;
+    if (!useSplitStore.getState().root) {
+      const active = get().active;
+      return Boolean(active && sessionKey(active.engine, active.sessionId, active.workspacePath) === key);
+    }
+    const draft = parseDraftSessionKey(key);
+    if (draft) {
+      return paneIdForSession({ engine: draft.engine, sessionId: null, workspacePath: draft.workspacePath }) !== null;
+    }
+    const slash = key.indexOf("/");
+    if (slash <= 0) return false;
+    return paneIdForSession({ engine: key.slice(0, slash), sessionId: key.slice(slash + 1), workspacePath: "" }) !== null;
+  };
   const { drainQueue, markUnseenIfBackground, ...messagingActions } =
     createMessagingActions({
       set,
       get,
       loadHistoryPage,
       subscribe: (listener) => useChatStore.subscribe(listener),
+      isSessionInView,
     });
   const sessionActions = createSessionActions({
     set,

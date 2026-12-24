@@ -10,6 +10,7 @@ import {
 import { cx } from "@/utils/cx";
 import { sessionKey, type ActiveSession } from "./store";
 import { ChatActiveMonitor } from "./ChatActiveMonitor";
+import { ChatCompletedMonitor } from "./ChatCompletedMonitor";
 
 /** Left edge: the session sidebar, its full-height resize strip, and the
  * mobile drawer backdrop. Below the md breakpoint the sidebar floats over
@@ -106,7 +107,12 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
         repos={repos}
         sections={sections}
         activeThreadId={activeThreadId}
-        workspaceMonitor={<ChatActiveMonitor activeThreadId={activeThreadId} onThreadSelect={onThreadSelect} />}
+        workspaceMonitor={
+          <>
+            <ChatActiveMonitor activeThreadId={activeThreadId} onThreadSelect={onThreadSelect} />
+            <ChatCompletedMonitor activeThreadId={activeThreadId} onThreadSelect={onThreadSelect} />
+          </>
+        }
         onThreadSelect={onThreadSelect}
         onThreadAction={onThreadAction}
         onCopyThreadId={onCopyThreadId}

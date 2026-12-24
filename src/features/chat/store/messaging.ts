@@ -4,6 +4,7 @@ import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
 import {
   dedupeTabs,
+  parseDraftSessionKey,
   persistTabs,
   sessionKey,
   type ActiveSession,
@@ -115,6 +116,8 @@ export interface MessagingDeps {
   get: StoreGet;
   loadHistoryPage: LoadHistoryPage;
   subscribe: StoreSubscribe;
+  /** Returns true when `key` is currently rendered on screen (e.g. an open split pane). */
+  isSessionInView?: (key: string) => boolean;
 }
 
 /** 会话 key：调用方给了目标就用它，否则回退到当前激活会话。
@@ -328,9 +331,13 @@ export function createMessagingActions(
     const releaseUnacked = trackUnackedSend(key, hookRunId);
     // Optimistic user message, right away: the hooks below can take up to
     // their timeout, and the turn must be visible (and stoppable) meanwhile.
-    set((s) => ({
-      streamingByKey: setSessionFlag(s.streamingByKey, key, true),
-    }));
+    set((s) => {
+      const streamingByKey = setSessionFlag(s.streamingByKey, key, true);
+      if (!s.unseen[key]) return { streamingByKey };
+      const unseen = { ...s.unseen };
+      delete unseen[key];
+      return { streamingByKey, unseen };
+    });
     appendCommittedRows(
       set,
       key,
@@ -749,8 +756,11 @@ export function createMessagingActions(
   }
 
   /** Flag a finished background session as unseen so the sidebar shows the
-   * green dot until the user opens it; the watched active tab never flags. */
+   * green dot until the user opens it; watched active/split panes and unindexed
+   * `new:` draft keys never flag. */
   function markUnseenIfBackground(key: string) {
+    if (parseDraftSessionKey(key)) return;
+    if (deps.isSessionInView?.(key)) return;
     const active = get().active;
     const activeKey = active
       ? sessionKey(active.engine, active.sessionId, active.workspacePath)

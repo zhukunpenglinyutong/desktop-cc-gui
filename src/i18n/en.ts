@@ -350,6 +350,7 @@ export const en: Messages = {
     backToBottom: "Back to bottom",
     sessionRunning: "Running",
     activeMonitorTitle: "Active ({{count}})",
+    completedMonitorTitle: "Completed ({{count}})",
     activeMonitorPermission: "Awaiting approval",
     activeMonitorQuestion: "Awaiting answer",
     activeMonitorPlan: "Review plan",

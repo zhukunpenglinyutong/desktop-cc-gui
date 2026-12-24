@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useBrowserStore } from "@/features/browser/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { useReleaseNotesTabStore } from "@/features/update/notes-tab";
+import * as events from "@/lib/events";
 import i18n from "@/lib/i18n";
-import type { Message, SessionMeta, Workspace } from "@/lib/ipc";
+import { ipc, type Message, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { ChatSidebarFrame } from "./ChatSidebarFrame";
 import * as centerSurfaces from "./center-surfaces";
 import { QuestionDock } from "./components/QuestionDock";
@@ -15,7 +16,7 @@ import { findPane, makeBranch, makePane } from "./split/tree";
 import { sessionKey, useChatStore } from "./store";
 import { handleEngineEvents } from "./store/engine-events";
 import type { ActiveSession } from "./store/persistence";
-import { EMPTY_SESSION, runRouting } from "./store/stream";
+import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./store/stream";
 import { useChatSidebar } from "./use-chat-sidebar";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -99,6 +100,7 @@ describe("sidebar active monitor", () => {
       retryingByKey: {},
       bySession: {},
       pendingPlanReviewsByKey: {},
+      unseen: {},
     });
     container = document.createElement("div");
     document.body.append(container);
@@ -322,5 +324,147 @@ describe("sidebar active monitor", () => {
     expect(useChatStore.getState().openTabs).toEqual([foreground, pending]);
     expect(useChatStore.getState().active).toEqual(pending);
     expect(useChatStore.getState().bySession[pendingKey]).toBe(live);
+  });
+
+  function completedMonitor() {
+    return Array.from(container.querySelectorAll("aside section[aria-labelledby]")).find(
+      (section) => section.querySelector("button[aria-expanded]")?.textContent?.startsWith("Completed"),
+    ) ?? null;
+  }
+
+  function completedRow(title: string) {
+    const match = Array.from(completedMonitor()?.querySelectorAll("li button") ?? []).find(
+      (button) => button.querySelector("[title]")?.getAttribute("title") === title,
+    );
+    if (!(match instanceof HTMLButtonElement)) throw new Error(`No completed row for ${title}`);
+    return match;
+  }
+
+  it("lists only green-dot unseen sessions with a collapsible header and hides when all are read", async () => {
+    const other = { ...review, sessionId: "other", customTitle: "Other done" };
+    useChatStore.setState({
+      sessions: [review, other],
+      openTabs: [foreground],
+      active: foreground,
+      unseen: { "codex/review": true },
+    });
+    await render();
+
+    const header = completedMonitor()?.querySelector("button[aria-expanded]") as HTMLButtonElement;
+    expect(header.textContent).toBe("Completed (1)");
+    expect(completedRow("Check API").textContent).toContain("Unread update");
+    expect(completedRow("Check API").textContent).toContain("· api");
+    expect(completedRow("Check API").querySelector(".sidebar-thread-status-unseen")).not.toBeNull();
+    expect(completedMonitor()?.querySelectorAll("li")).toHaveLength(1);
+    expect(completedMonitor()?.textContent).not.toContain("Other done");
+
+    await act(async () => header.click());
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+
+    await act(async () => useChatStore.setState({ unseen: {} }));
+    expect(completedMonitor()).toBeNull();
+  });
+
+  it("renders below Active, opens a clicked session, clears its unseen flag and drops it from the list", async () => {
+    const other = { ...review, sessionId: "other", customTitle: "Other done" };
+    useChatStore.setState({
+      sessions: [review, other],
+      openTabs: [foreground],
+      active: foreground,
+      unseen: { "codex/review": true, "codex/other": true },
+      streamingByKey: { [pendingKey]: true },
+    });
+    await render();
+
+    const activeHeader = monitor()?.querySelector("button[aria-expanded]")!;
+    const completedHeader = completedMonitor()?.querySelector("button[aria-expanded]")!;
+    const firstWorkspace = container.querySelector("[data-workspace-id]")!;
+    expect(activeHeader.compareDocumentPosition(completedHeader) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(completedHeader.compareDocumentPosition(firstWorkspace) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await act(async () => completedRow("Check API").click());
+
+    expect(useChatStore.getState().active).toMatchObject({ sessionId: "review", workspacePath: review.workspacePath });
+    expect(useChatStore.getState().unseen["codex/review"]).toBeUndefined();
+    expect(completedHeader.textContent).toBe("Completed (1)");
+    expect(completedMonitor()?.querySelectorAll("li")).toHaveLength(1);
+    expect(completedRow("Other done")).toBeTruthy();
+  });
+
+  it("skips unseen for visible split panes and draft keys, clears unseen on split focus or new send", async () => {
+    let emitEvents: ((batch: events.EngineEventPayload[]) => void) | undefined;
+    vi.spyOn(events, "listenEngineEvents").mockImplementation(async (handler) => {
+      emitEvents = handler;
+      return () => {};
+    });
+    vi.spyOn(events, "listenSessionsChanged").mockResolvedValue(() => {});
+    vi.spyOn(events, "listenComputerUseEscape").mockResolvedValue(() => {});
+    vi.spyOn(ipc, "sendMessage").mockResolvedValue({ runId: "send-run", sessionId: "other" });
+    vi.spyOn(ipc, "rescanSessions").mockResolvedValue(undefined as never);
+    vi.spyOn(ipc, "loadSessionPage").mockResolvedValue({ messages: [], nextBefore: null, subagentHistory: [] });
+
+    useChatStore.setState({ initialized: false });
+    await useChatStore.getState().init();
+
+    const reviewTab: ActiveSession = { engine: "codex", sessionId: "review", workspacePath: review.workspacePath };
+    const otherMeta: SessionMeta = { ...review, sessionId: "other", customTitle: "Other done" };
+    const otherTab: ActiveSession = { engine: "codex", sessionId: "other", workspacePath: review.workspacePath };
+    const left = makePane(reviewTab);
+    const right = makePane(foreground);
+    useSplitStore.setState({ root: makeBranch("row", left, right), focusedPaneId: right.id });
+    useChatStore.setState({
+      workspaces,
+      sessions: [review, otherMeta],
+      openTabs: [reviewTab, foreground, otherTab, pending],
+      active: foreground,
+      archivedWorkspaces: [],
+      unseen: {},
+    });
+    await render();
+
+    // 1) Non-focused split pane (`codex/review`) finishes while chat surface is in view -> NOT marked unseen.
+    await act(async () => emitEvents!([
+      { engine: "codex", sessionId: "review", runId: "r-split", seq: 1, kind: "done", data: { usage: null } },
+    ]));
+    expect(useChatStore.getState().unseen["codex/review"]).toBeUndefined();
+    expect(completedMonitor()).toBeNull();
+
+    // 2) Draft failure before native sessionId (`new:claude:...`) -> NOT marked unseen (no sticky orphan key).
+    routeRun("r-draft", pendingKey);
+    try {
+      await act(async () => {
+        useChatStore.setState({ bySession: { [pendingKey]: { ...EMPTY_SESSION, streaming: true } } });
+        emitEvents!([
+          { engine: "claude", sessionId: null, runId: "r-draft", seq: 1, kind: "error", data: "boom" },
+        ]);
+      });
+      expect(Object.keys(useChatStore.getState().unseen).some((k) => k.startsWith("new:"))).toBe(false);
+    } finally {
+      runRouting.delete("r-draft");
+      untrackRun("r-draft");
+    }
+
+    // 3) Off-screen background tab (`codex/other`) finishes -> marked unseen & shown in Completed.
+    await act(async () => emitEvents!([
+      { engine: "codex", sessionId: "other", runId: "r-bg", seq: 1, kind: "done", data: { usage: null } },
+    ]));
+    expect(useChatStore.getState().unseen["codex/other"]).toBe(true);
+    expect(completedRow("Other done")).toBeTruthy();
+
+    // 4) Split pane holding an unseen session clears unseen on focusPane even if active already matches.
+    await act(async () => {
+      useChatStore.setState({ active: reviewTab, unseen: { "codex/review": true, "codex/other": true } });
+    });
+    expect(useChatStore.getState().unseen["codex/review"]).toBe(true);
+    await act(async () => useSplitStore.getState().focusPane(left.id));
+    expect(useChatStore.getState().unseen["codex/review"]).toBeUndefined();
+
+    // 5) Starting a new send on an unseen session clears its stale unseen flag immediately.
+    await act(async () => {
+      await useChatStore.getState().send("follow up", [], undefined, otherTab);
+    });
+    expect(useChatStore.getState().unseen["codex/other"]).toBeUndefined();
+    runRouting.delete("send-run");
+    untrackRun("send-run");
   });
 });
