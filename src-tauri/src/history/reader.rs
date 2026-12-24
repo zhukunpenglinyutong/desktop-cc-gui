@@ -1838,7 +1838,7 @@ pub struct Workspace {
     pub meta: Option<serde_json::Value>,
 }
 
-fn list_workspaces_from(db: &crate::db::Db) -> Result<Vec<Workspace>, String> {
+pub(crate) fn list_workspaces_from(db: &crate::db::Db) -> Result<Vec<Workspace>, String> {
     query_rows(
         db,
         "SELECT id, path, name, last_opened_at, sort_order, group_id, kind, parent_id, meta, pinned FROM workspaces
@@ -1939,6 +1939,20 @@ pub(crate) fn add_workspace_inner(
     kind: Option<String>,
     parent_id: Option<String>,
 ) -> Result<Workspace, String> {
+    let workspace = upsert_workspace(db, path, meta, kind, parent_id)?;
+    super::scanner::spawn_scan(Arc::clone(db), Arc::clone(sink));
+    Ok(workspace)
+}
+
+/// Persist the row before notifying the sidebar. Callers schedule history
+/// discovery separately so a worktree can be registered without a live UI.
+pub(crate) fn upsert_workspace(
+    db: &crate::db::Db,
+    path: &str,
+    meta: Option<serde_json::Value>,
+    kind: Option<String>,
+    parent_id: Option<String>,
+) -> Result<Workspace, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("empty path".to_string());
@@ -1986,7 +2000,6 @@ pub(crate) fn add_workspace_inner(
         )
         .map_err(|e| e.to_string())?;
     }
-    super::scanner::spawn_scan(Arc::clone(db), Arc::clone(sink));
     Ok(Workspace {
         id,
         path: trimmed.to_string(),

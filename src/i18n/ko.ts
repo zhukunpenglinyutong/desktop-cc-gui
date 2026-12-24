@@ -1039,7 +1039,7 @@ export const ko: Messages = {
     douyinQrAlt: "Douyin QR 코드",
     douyinId: "Douyin ID: nengyongai",
     mcpServer: "MCP 서버",
-    mcpServerIntro: "다른 AI 앱이 MCP로 CC GUI를 다루게 합니다: PR에서 worktree 만들기, 세션 시작, 이어서 메시지 보내기, 결과 읽기. 세션은 사이드바에 나타나서 언제든 보고, 이어서 대화하고, 멈출 수 있습니다.",
+    mcpServerIntro: "다른 AI 앱이 MCP로 브랜치나 PR에서 worktree를 만들고 세션을 시작하거나 메시지를 이어 보내고 결과를 읽을 수 있습니다. 세션은 사이드바에 나타나서 언제든 보고, 이어서 대화하고, 멈출 수 있습니다.",
     mcpServerEnable: "MCP 서버 켜기",
     mcpServerEnableDesc: "이 컴퓨터에서만 사용 가능(127.0.0.1:14300), CC GUI가 열려 있을 때만 연결됩니다",
     mcpServerUrl: "주소",
@@ -1055,6 +1055,7 @@ export const ko: Messages = {
     mcpServerTools: "제공하는 도구",
     mcpServerTool: {
       open_pr_worktree: "GitHub PR에서 worktree를 만들거나, 이미 만든 것을 돌려줍니다",
+      create_worktree: "새 브랜치나 기존 로컬 브랜치로 worktree를 만들어 사이드바에 추가합니다. 새 브랜치에는 base_ref가 필요합니다.",
       start_session: "워크스페이스나 worktree에서 엔진, 모델, 추론 강도를 골라 세션을 시작합니다",
       send_message: "같은 세션에서 이어서 메시지를 보냅니다",
       wait_session: "이번 턴이 끝나길 기다려 마지막 답을 받습니다",

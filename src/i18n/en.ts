@@ -1099,7 +1099,7 @@ export const en: Messages = {
     douyinQrAlt: "Douyin QR code",
     douyinId: "Douyin ID: nengyongai",
     mcpServer: "MCP server",
-    mcpServerIntro: "Let other AI apps drive CC GUI over MCP: create a worktree from a PR, start sessions, follow up and read the results. The sessions show in the sidebar, where you can watch, continue or stop them.",
+    mcpServerIntro: "Other AI apps can use MCP to create worktrees from branches or PRs, start sessions, follow up and read the results. The sessions show in the sidebar, where you can watch, continue or stop them.",
     mcpServerEnable: "Turn on MCP server",
     mcpServerEnableDesc: "Only on this computer (127.0.0.1:14300), while CC GUI is open",
     mcpServerUrl: "Address",
@@ -1115,6 +1115,7 @@ export const en: Messages = {
     mcpServerTools: "Tools offered",
     mcpServerTool: {
       open_pr_worktree: "Create a worktree from a GitHub PR, or return the one already made",
+      create_worktree: "Create a worktree for a new or existing local branch and add it to the sidebar. New branches require base_ref.",
       start_session: "Start a session in a workspace or worktree, with an engine, model and effort",
       send_message: "Follow up in the same session",
       wait_session: "Wait for the turn to finish and get the last answer",

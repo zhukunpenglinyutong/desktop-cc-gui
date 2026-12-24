@@ -227,6 +227,8 @@ export interface Workspace {
 export interface WorktreeMeta {
   branch: string;
   baseRef?: string;
+  /** 创建时实际检出的提交。旧记录和 PR 工作区没有此字段。 */
+  baseCommit?: string;
   prNumber?: number;
   prTitle?: string;
   prUrl?: string;

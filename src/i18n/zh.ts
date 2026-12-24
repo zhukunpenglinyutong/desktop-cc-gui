@@ -1062,7 +1062,7 @@ export const zh = {
     douyinQrAlt: "抖音二维码",
     douyinId: "抖音号：nengyongai",
     mcpServer: "MCP 服务",
-    mcpServerIntro: "让别的 AI 应用通过 MCP 操作 CC GUI：从 PR 建 worktree、开会话、接着发消息、读结果。开出来的会话就在侧栏里，你随时能看、能接着聊、能停下。",
+    mcpServerIntro: "其他 AI 应用可以通过 MCP 从分支或 PR 建 worktree、开会话、接着发消息和读取结果。会话会出现在侧栏里，你随时能看、能接着聊、能停下。",
     mcpServerEnable: "开启 MCP 服务",
     mcpServerEnableDesc: "只在这台电脑上可用（127.0.0.1:14300），CC GUI 开着时才连得上",
     mcpServerUrl: "地址",
@@ -1078,6 +1078,7 @@ export const zh = {
     mcpServerTools: "开放的工具",
     mcpServerTool: {
       open_pr_worktree: "从 GitHub 的 PR 建 worktree，已经建过的直接给出来",
+      create_worktree: "用新分支或已有本地分支建 worktree 并添加到侧栏。新分支必须用 base_ref 指定起点",
       start_session: "在工作区或 worktree 里开会话：选引擎、模型和思考强度",
       send_message: "在同一个会话里接着发消息",
       wait_session: "等这一轮做完，拿回最后的回答",
