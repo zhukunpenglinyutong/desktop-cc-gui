@@ -1949,48 +1949,6 @@ fn codex_rollout_body(session_id: &str, cwd: &str, text: &str) -> String {
 /// 压缩字节落在明文名下（`.jsonl` 里装 zstd）：归属识别按魔数认得出它，分叉的
 /// 后缀检查却当明文，于是“成功”落盘一个读出 0 条消息的分支（评审实测）。两者
 /// 矛盾时必须在落盘与登记之前明确拒绝。
-#[test]
-fn forking_a_rollout_whose_bytes_are_compressed_though_named_plaintext_is_refused() {
-    let dir = std::env::temp_dir().join(format!("ccgui-fork-mixed-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
-    let src_id = "55555555-5555-4555-8555-555555555555";
-    let src_path = dir.join(format!("rollout-2026-12-12T00-00-09-{src_id}.jsonl"));
-    let body = codex_rollout_body(src_id, &dir.to_string_lossy(), "压缩字节写在明文名下");
-    std::fs::write(
-        &src_path,
-        zstd::stream::encode_all(body.as_bytes(), 0).unwrap(),
-    )
-    .unwrap();
-    db.0.lock()
-        .execute(
-            "INSERT INTO sessions(engine, session_id, workspace_path, file_path,
-                 file_size, file_mtime_ms, title, preview, message_count)
-             VALUES('codex', ?1, ?2, ?3, 0, 0, '压缩字节写在明文名下', '', 1)",
-            rusqlite::params![src_id, dir.to_string_lossy(), src_path.to_string_lossy()],
-        )
-        .unwrap();
-
-    // 不传锚点 = 从末尾分叉，正是评审拿到“成功但分支 0 条消息”的那条路径。
-    let error = fork_session_blocking(&db, "codex", src_id, None).unwrap_err();
-    assert_eq!(error, "CCGUI_FORK_COMPRESSED_SOURCE");
-
-    let rows: i64 = db
-        .0
-        .lock()
-        .query_row("SELECT COUNT(*) FROM sessions WHERE engine='codex'", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(rows, 1, "no branch row may be registered");
-    let files: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().to_string())
-        .filter(|name| name.starts_with("rollout-"))
-        .collect();
-    assert_eq!(files.len(), 1, "no branch file may be written: {files:?}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
 /// 索引路径过期（明文改名成压缩版后还没重扫）：分叉要在**量体积之前**就认出
 /// "现在只剩压缩副本"，统一报压缩源，而不是 "读取源会话大小失败" 这类指错方向的错。

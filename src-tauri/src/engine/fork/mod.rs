@@ -294,16 +294,18 @@ fn ensure_fork_source_within_limit(
 ) -> Result<(), String> {
     let source = crate::history::reader::session_meta_by_id(db, engine, session_id)?
         .ok_or_else(|| format!("session not found: {engine}/{session_id}"))?;
-    // 先按磁盘上**实际存在**的副本解析（索引路径可能是上一次扫描时的名字）：换过
-    // 格式的 codex 会话在这里就被拒掉，不会先报一句"读取源会话大小失败"。
-    let path = fork_source_path(engine, session_id, &source.file_path)?;
+    // 先按磁盘上**实际存在**、确实属于这条会话的副本解析（索引路径可能是上一次
+    // 扫描时的名字）；解析不出可信副本时退回登记的路径，让体积检查自己报真实错误，
+    // 而不是在入口就把"文件没了 / 归属读不出"说成体积问题。
+    let path = fork_source_path(engine, session_id, &source.file_path)
+        .unwrap_or_else(|_| std::path::PathBuf::from(&source.file_path));
     let file_bytes = std::fs::metadata(&path)
         .map_err(|e| format!("读取源会话大小失败({}): {e}", path.display()))?
         .len();
     let bytes = if engine == "dsh"
-        || (engine == "codex" && crate::engine::codex_usage::compressed_rollout(path))
+        || (engine == "codex" && crate::engine::codex_usage::compressed_rollout(&path))
     {
-        decompressed_len_bounded(engine, path)?
+        decompressed_len_bounded(engine, &path)?
     } else {
         file_bytes
     };

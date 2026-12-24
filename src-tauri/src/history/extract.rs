@@ -428,7 +428,7 @@ fn fork_lines(
     include_followups: bool,
 ) -> Result<Vec<usize>, String> {
     let mut lines = Vec::new();
-    if walk_lines(
+    walk_lines(
         reader,
         &extractor_for(engine, ImageMode::Collect),
         accepted_internal_frames,
@@ -470,7 +470,6 @@ fn collect_session(
     accepted_internal_frames: &HashSet<String>,
 ) -> Result<ParsedSession, String> {
     try_collect_session(reader, extract, accepted_internal_frames).map_err(|e| e.to_string())
-}
 }
 
 /// Shared fold over extracted rows (usage markers, tool-result pairing,

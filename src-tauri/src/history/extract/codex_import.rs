@@ -548,7 +548,7 @@ mod tests {
         assert_eq!(summary.title, "修复标题🙂");
         assert_eq!(summary.message_count, 2);
         assert_eq!(
-            user_row_lines("codex", input.as_bytes(), &HashSet::new()),
+            user_row_lines("codex", input.as_bytes(), &HashSet::new()).unwrap(),
             [2, 3, usize::MAX]
         );
     }

@@ -161,6 +161,14 @@ pub(crate) fn split_opencode_db_path(path: &Path) -> Option<(PathBuf, String)> {
     Some((PathBuf::from(db), session_id.to_string()))
 }
 
+/// codex rollout 的可用身份（`session_meta.payload.id` + 非空 `cwd`）。
+///
+/// 图像原始字节附属文件（`.ccgui-originals-*`）没有 `session_meta`：它们的归属跟着
+/// 名字上挂的那个 rollout 走，所以这里要在写附属文件时把会话 id 记进名字里。
+pub(crate) fn codex_rollout_identity(path: &Path) -> Option<(String, String)> {
+    discovery::identify_head("codex", path)
+}
+
 /// 这条会话文件是否 zstd 压缩。dsh 的转录本一律压缩;codex 只在开启压缩
 /// rollout 的版本里写 `rollout-*.jsonl.zst`(其余仍是明文 `.jsonl`,见 issue
 /// #1611)。发现、头探测、正文读取共用这一份判据——各自按扩展名猜必然漂移。

@@ -1771,6 +1771,9 @@ fn rollout_peek(path: &Path, budget: u64) -> std::io::Result<RolloutPeek> {
         if lines.peek().is_none() && !complete {
             break;
         }
+        // BOM：Codex 早期版本会把 BOM 写在第一行前，按 JSON 解析前先剥掉，否则
+        // 归属读不出来、打开会被判成“无法确认文件归属”。
+        let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
             continue;
         };
@@ -2225,6 +2228,7 @@ pub(super) fn codex_candidates() -> Vec<PathBuf> {
                         .and_then(|n| n.to_str())
                         .and_then(crate::engine::codex_usage::rollout_stem)
                         .is_some()
+                        && !codex_copy_shadowed_by_sibling(&path)
                     {
                         out.push(path);
                     }
@@ -2232,8 +2236,67 @@ pub(super) fn codex_candidates() -> Vec<PathBuf> {
             }
         }
     }
-    crate::engine::codex_usage::prefer_plain_rollouts(&mut out, |path| path);
     out
+}
+
+/// 同一 stem 的两份副本（明文 / 压缩）里，这一份要不要进候选。
+///
+/// 两份都收会让**同一段对话**在列表里翻新旧内容：压缩副本是压缩功能留下的旧快照，
+/// 只新增别的会话触发重扫时，这条会话的标题/首句会在「旧 → 新 → 旧」之间来回跳
+/// （issue #1611 的后续报告）。Codex 0.174 自己的读取规则是“同一条 rollout 两份都在
+/// 时以明文为准”（`codex-rs/rollout/src/compression.rs`）。
+///
+/// “同名”不等于“同一条”，“能确认归属”也不等于“有可读正文”：评审实测过同名空
+/// 明文、同名属于 B 的明文，以及**只写了一行 `session_meta`** 的明文。前两种让压缩
+/// 副本让位会丢掉 A；第三种让明文抢到正文位置，打开变成 0 条、建索引 0 条（评审
+/// 实测）。所以按“这一份能不能读到正文”排序：
+///
+/// - 两份都能读 → 明文（Codex 自己的偏好）
+/// - 只有一份能读 → 那一份；另一份没有可展示的内容，不该抢位置
+/// - 都读不出 / 归属不同 → 各自照旧进候选，交给扫描按空文件、坏文件、两条会话处理
+fn codex_copy_shadowed_by_sibling(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_suffix(".jsonl"))
+    else {
+        return false;
+    };
+    if !stem.starts_with("rollout-") {
+        return false;
+    }
+    let plain = path.with_file_name(format!("{stem}.jsonl"));
+    let packed = path.with_file_name(format!("{stem}.jsonl.zst"));
+    // 只有两份都在才谈得上“谁让位”：绝大多数文件只有一种格式，这里不读任何内容
+    // （评审实测：旧实现在只有一种格式时也读文件内容，未变化重扫的候选发现从
+    // 0.154 ms 涨到 27.647 ms）。读不动的目录就当没有那一份，候选照旧保留。
+    if std::fs::symlink_metadata(&plain).is_err() || std::fs::symlink_metadata(&packed).is_err() {
+        return false;
+    }
+    // “能读”= 读得出身份，而且文件头里确实有可展示的正文（正式消息解析，见
+    // `CodexRolloutHead`）。判不出来（读错误）不算“能读”：让位给能读的那份。
+    let plain_source = codex_rollout_head(&plain).ok().and_then(|head| {
+        let (id, _) = head.identity?;
+        (head.body == RolloutBody::Body).then_some(id)
+    });
+    let packed_source = codex_rollout_head(&packed).ok().and_then(|head| {
+        if head.body == RolloutBody::Body {
+            head.owner
+        } else {
+            None
+        }
+    });
+    let plain_is_path = path == plain.as_path();
+    match (plain_source, packed_source) {
+        (Some(plain_id), Some(packed_id)) if plain_id == packed_id => !plain_is_path,
+        // 同名但属于两条会话：各走各的，不拿别人的副本顶替。
+        (Some(_), Some(_)) => false,
+        (Some(_), None) => !plain_is_path,
+        (None, Some(_)) => plain_is_path,
+        (None, None) => false,
+    }
 }
 
 pub(super) fn pi_family_candidates(home_dir_name: &str) -> Vec<PathBuf> {

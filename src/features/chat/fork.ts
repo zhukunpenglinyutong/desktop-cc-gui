@@ -17,12 +17,7 @@
 
 /** 分叉入口不可用的原因；`null` = 可用。可见性另算（见 MessageTimeline 的
  *  `ForkButton`）：能当锚点就有入口，不可用只置灰，不隐藏。 */
-export type ForkUnavailable =
-  | "remote"
-  | "engine"
-  | "image-only"
-  | "live"
-  | "busy";
+export type ForkUnavailable = "remote" | "engine" | "image-only" | "live" | "busy";
 
 export const FORK_ENGINES: readonly string[] = ["claude", "codex", "dsh"];
 
