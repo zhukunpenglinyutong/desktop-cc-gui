@@ -259,40 +259,34 @@ impl TurnState {
 
     fn push(
         &mut self,
-        sink: &Arc<event_sink::EventSink>,
-        run_id: &str,
-        engine_id: &str,
+        core: &TurnCore,
         kind: &str,
         data: Value,
     ) {
-        self.push_meta(sink, run_id, engine_id, kind, data, None)
+        self.push_meta(core, kind, data, None)
     }
 
     /// Push a usage/done report carrying the measured generation window.
     fn push_with_gen_ms(
         &mut self,
-        sink: &Arc<event_sink::EventSink>,
-        run_id: &str,
-        engine_id: &str,
+        core: &TurnCore,
         kind: &str,
         data: Value,
         gen_ms: Option<u64>,
     ) {
-        self.push_meta(sink, run_id, engine_id, kind, data, gen_ms)
+        self.push_meta(core, kind, data, gen_ms)
     }
 
     fn push_meta(
         &mut self,
-        sink: &Arc<event_sink::EventSink>,
-        run_id: &str,
-        engine_id: &str,
+        core: &TurnCore,
         kind: &str,
         data: Value,
         gen_ms: Option<u64>,
     ) {
         if !self.exit_confirmed
-            && run_id.starts_with("pa-")
-            && matches!(engine_id, "pi" | "codex")
+            && core.run_id.starts_with("pa-")
+            && matches!(core.engine_id.as_str(), "pi" | "codex")
             && matches!(kind, "done" | "error")
         {
             self.pending_terminal = Some((kind.to_string(), data));
@@ -300,9 +294,9 @@ impl TurnState {
         }
         self.seq += 1;
         let mut payload = serde_json::json!({
-            "runId": run_id,
+            "runId": core.run_id,
             "sessionId": self.native_session_id,
-            "engine": engine_id,
+            "engine": core.engine_id,
             "seq": self.seq,
             "kind": kind,
             "data": data,
@@ -320,7 +314,8 @@ impl TurnState {
             // consecutive-report timing in that case.
             payload["genMs"] = Value::from(gen_ms);
         }
-        sink.push(payload);
+        core.registry.project_remote_turn(&core.run_id, kind, &mut payload);
+        core.sink.push(payload);
     }
 
     /// Mark the model as generating: opens the window when none is open.
@@ -353,7 +348,7 @@ impl TurnState {
     pub(crate) fn confirm_exit(&mut self, core: &TurnCore) {
         self.exit_confirmed = true;
         if let Some((kind, data)) = self.pending_terminal.take() {
-            self.push(&core.sink, &core.run_id, &core.engine_id, &kind, data);
+            self.push(core, &kind, data);
         }
     }
 }
@@ -420,9 +415,7 @@ impl TurnCore {
         }
         if announce {
             state.push(
-                &self.sink,
-                &self.run_id,
-                &self.engine_id,
+                self,
                 "session",
                 Value::String(id.to_string()),
             );
@@ -450,9 +443,7 @@ impl TurnCore {
             request_id,
         );
         state.push(
-            &self.sink,
-            &self.run_id,
-            &self.engine_id,
+            self,
             "question",
             serde_json::json!({
                 "requestId": request_id,
@@ -531,9 +522,7 @@ impl TurnCore {
                 },
             );
             state.push(
-                &self.sink,
-                &self.run_id,
-                &self.engine_id,
+                self,
                 "question_settled",
                 serde_json::json!({
                     "requestId": request_id,
@@ -558,7 +547,7 @@ impl TurnCore {
         }
         super::activity::observe(&self.run_id, &self.engine_id,
             &EngineEvent::QuestionSettled { request_id: request_id.to_owned() });
-        state.push(&self.sink, &self.run_id, &self.engine_id, "question_settled",
+        state.push(self, "question_settled",
             serde_json::json!({
                 "requestId": request_id,
                 "status": if answered { "answered" } else { "dismissed" },
@@ -633,9 +622,7 @@ impl TurnCore {
             state.followup_rx = None;
             self.registry.close_followup_input(&self.run_id);
             state.push(
-                &self.sink,
-                &self.run_id,
-                &self.engine_id,
+                self,
                 "turn_resumed",
                 Value::Null,
             );
@@ -646,9 +633,7 @@ impl TurnCore {
             EngineEvent::Delta(text) => {
                 state.gen_begin(false);
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "delta",
                     Value::String(text),
                 )
@@ -656,9 +641,7 @@ impl TurnCore {
             EngineEvent::Thinking(text) => {
                 state.gen_begin(false);
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "thinking",
                     Value::String(text),
                 )
@@ -731,9 +714,7 @@ impl TurnCore {
                     payload["patch"] = Value::Bool(true);
                 }
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "message",
                     payload,
                 )
@@ -743,9 +724,7 @@ impl TurnCore {
             EngineEvent::Usage(usage) => {
                 let gen_ms = state.take_gen_ms();
                 state.push_with_gen_ms(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "usage",
                     usage,
                     gen_ms,
@@ -756,9 +735,7 @@ impl TurnCore {
                 state.saw_error = true;
                 crate::mcp::mark_run_ended(&self.run_id);
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "error",
                     Value::String(error),
                 );
@@ -794,9 +771,7 @@ impl TurnCore {
                 // event (or turn settle) clears it.
                 state.gen_end();
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "compaction",
                     serde_json::json!({ "active": active, "reason": reason }),
                 );
@@ -806,9 +781,7 @@ impl TurnCore {
                 // turn's fate if the CLI gives up after this notice.
                 state.gen_end();
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "warn",
                     Value::String(error),
                 );
@@ -824,9 +797,7 @@ impl TurnCore {
                 // the next content event.
                 state.gen_end();
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "retry",
                     serde_json::json!({ "attempt": attempt, "max": max, "message": message }),
                 );
@@ -847,9 +818,7 @@ impl TurnCore {
                 // the turn continues — the UI offers the grant alongside.
                 state.gen_end();
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "permission_denied",
                     serde_json::json!({
                         "tool": tool,
@@ -883,9 +852,7 @@ impl TurnCore {
                     }
                 }
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "question",
                     serde_json::json!({
                         "requestId": request_id,
@@ -901,9 +868,7 @@ impl TurnCore {
             } => {
                 // 草稿只是预览:不落盘为可审批版本,UI 不得据此激活批准。
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "plan_draft",
                     serde_json::json!({
                         "planId": plan_id,
@@ -961,7 +926,7 @@ impl TurnCore {
                 }
                 let payload = serde_json::to_value(&record)
                     .unwrap_or_else(|_| serde_json::json!({ "planId": record.plan_id }));
-                state.push(&self.sink, &self.run_id, &self.engine_id, "plan_review", payload);
+                state.push(self, "plan_review", payload);
             }
             EngineEvent::PlanReviewSettled {
                 plan_id,
@@ -974,9 +939,7 @@ impl TurnCore {
                     }
                 }
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "plan_review_settled",
                     serde_json::json!({
                         "planId": plan_id,
@@ -1006,9 +969,7 @@ impl TurnCore {
                     }
                 }
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "question_settled",
                     serde_json::json!({ "requestId": request_id }),
                 );
@@ -1094,18 +1055,14 @@ impl TurnCore {
             }
             EngineEvent::Model(model) => {
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "model",
                     Value::String(model),
                 );
             }
             EngineEvent::Effort(effort) => {
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "effort",
                     Value::String(effort),
                 );
@@ -1123,13 +1080,11 @@ impl TurnCore {
                 if reports_served {
                     payload["reportsServed"] = Value::Bool(true);
                 }
-                state.push(&self.sink, &self.run_id, &self.engine_id, "launch", payload);
+                state.push(self, "launch", payload);
             }
             EngineEvent::Served { model, effort } => {
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "served",
                     selection_payload(model, effort),
                 );
@@ -1203,9 +1158,7 @@ impl TurnCore {
                     }
                 }
                 state.push_with_gen_ms(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "done",
                     if state.awaiting_followup {
                         serde_json::json!({ "usage": usage, "awaitingFollowup":true })
@@ -2156,9 +2109,7 @@ pub(crate) async fn run_process_reader(
     let failed = status.map(|s| !s.success()).unwrap_or(true);
     if failed && !state.saw_error && !stderr_tail.is_empty() {
         state.push(
-            &ctx.core.sink,
-            &ctx.core.run_id,
-            &ctx.core.engine_id,
+            &ctx.core,
             "warn",
             Value::String(format!("engine stderr: {stderr_tail}")),
         );
@@ -2170,9 +2121,7 @@ pub(crate) async fn run_process_reader(
             // User-initiated stop: commit whatever streamed so far as a
             // normal turn end — a SIGKILL'd child is not a failure.
             state.push(
-                &ctx.core.sink,
-                &ctx.core.run_id,
-                &ctx.core.engine_id,
+                &ctx.core,
                 "done",
                 serde_json::json!({ "usage": null }),
             );
@@ -2202,18 +2151,14 @@ pub(crate) async fn run_process_reader(
                 }
             }
             state.push(
-                &ctx.core.sink,
-                &ctx.core.run_id,
-                &ctx.core.engine_id,
+                &ctx.core,
                 "error",
                 Value::String(message),
             );
         } else {
             // Clean EOF without an explicit done line (kimi).
             state.push(
-                &ctx.core.sink,
-                &ctx.core.run_id,
-                &ctx.core.engine_id,
+                &ctx.core,
                 "done",
                 serde_json::json!({ "usage": null }),
             );
@@ -2609,6 +2554,205 @@ mod terminal_event_tests {
                 .unwrap()
                 .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
         }
+    }
+
+    #[test]
+    fn remote_turn_shares_desktop_text_without_local_paths_or_private_inputs() {
+        use super::super::ChatInput;
+        let images = [String::from("D:/private/image.png")];
+        let input = |source: ChatInput| source.observed_turn("request", "work", Some("thread"), "question", Some(&images));
+        assert!(input(ChatInput::Private).is_none());
+        let registry = ProcessRegistry::default();
+        registry.track_remote_turn("run", input(ChatInput::Desktop).unwrap());
+        let mut first = serde_json::json!({});
+        registry.project_remote_turn("run", "launch", &mut first);
+        assert_eq!(first["remotePrompt"]["text"], "question");
+        assert!(first["remotePrompt"]["images"].is_null());
+        let mut last = serde_json::json!({});
+        registry.project_remote_turn("run", "done", &mut last);
+        assert_eq!(last["remoteTurnStartedAt"], first["remotePrompt"]["ts"]);
+        assert_eq!(last["remoteRequestId"], "request");
+        assert!(last.get("remotePrompt").is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_turn_projects_plain_input_once_when_codex_session_is_known() {
+        for resume in [None, Some("native-thread")] {
+            let collector = Arc::new(Collector::default());
+            let core = TurnCore {
+                sink: event_sink::EventSink::new(collector.clone()),
+                registry: Arc::new(ProcessRegistry::default()),
+                engine_id: "codex".into(),
+                run_id: "mobile-run".into(),
+                db: None,
+                followup: None,
+            };
+            core.registry.track_remote_turn(
+                &core.run_id,
+                super::super::registry::RemoteTurnInput::new(
+                    &core.run_id, "shared-workspace", resume, "手机输入 🌱", None,
+                ),
+            );
+            let mut state = TurnState::new(resume.map(str::to_string));
+            core.dispatch_event(&mut state, EngineEvent::Model("codex-model".into()));
+            core.dispatch_event(&mut state, EngineEvent::SessionId("native-thread".into()));
+            core.dispatch_event(&mut state, EngineEvent::Delta("streaming".into()));
+            core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+            core.sink.flush();
+
+            let events = collector.0.lock().unwrap();
+            let prompts: Vec<_> = events.iter().filter(|event| event.get("remotePrompt").is_some()).collect();
+            assert_eq!(prompts.len(), 1);
+            let prompt = prompts[0];
+            assert_eq!(prompt["sessionId"], "native-thread");
+            assert_eq!(prompt["remoteRequestId"], "mobile-run");
+            assert_eq!(prompt["workspacePath"], "shared-workspace");
+            assert_eq!(prompt["remotePrompt"]["text"], "手机输入 🌱");
+            assert_eq!(prompt["kind"], if resume.is_some() { "model" } else { "session" });
+            assert_eq!(events[events.len() - 2]["kind"], "delta");
+            assert_eq!(events.last().unwrap()["remoteRequestId"], "mobile-run");
+            assert!(core.registry.take_remote_turn(&core.run_id).is_none());
+        }
+    }
+
+    fn assert_prompt_after_late_id(terminal: EngineEvent, kind: &str) {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "codex".into(),
+            run_id: format!("remote-late-session-{kind}"),
+            db: None,
+            followup: None,
+        };
+        let images = vec!["D:/shared/screenshot.png".to_string()];
+        core.registry.track_remote_turn(
+            &core.run_id,
+            super::super::registry::RemoteTurnInput::new(
+                &core.run_id,
+                "D:/shared",
+                None,
+                "Describe this screenshot",
+                Some(&images),
+            ),
+        );
+        let mut state = TurnState::new(None);
+        core.dispatch_event(&mut state, EngineEvent::Delta("answer".into()));
+        core.dispatch_event(&mut state, terminal);
+        core.dispatch_event(&mut state, EngineEvent::SessionId("native-thread".into()));
+        core.sink.flush();
+
+        let events = collector.0.lock().unwrap();
+        let prompts: Vec<_> = events
+            .iter()
+            .filter(|event| event.get("remotePrompt").is_some())
+            .collect();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0]["sessionId"], "native-thread");
+        assert_eq!(prompts[0]["remoteRequestId"], core.run_id);
+        assert_eq!(prompts[0]["workspacePath"], "D:/shared");
+        assert_eq!(
+            prompts[0]["remotePrompt"]["text"],
+            "Describe this screenshot"
+        );
+        assert_eq!(
+            prompts[0]["remotePrompt"]["images"],
+            serde_json::json!(images)
+        );
+        assert_eq!(
+            events.iter().filter(|event| event["kind"] == kind).count(),
+            1
+        );
+        assert!(core.registry.take_remote_turn(&core.run_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_turn_publishes_input_when_the_first_session_id_follows_done() {
+        assert_prompt_after_late_id(
+            EngineEvent::Done {
+                session_id: None,
+                usage: None,
+            },
+            "done",
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_turn_publishes_input_when_the_first_session_id_follows_error() {
+        assert_prompt_after_late_id(EngineEvent::Error("turn failed".into()), "error");
+    }
+
+    #[test]
+    fn remote_turn_waiting_for_a_session_id_is_removed_only_by_its_pid() {
+        use super::super::registry::{ChildEntry, RemoteTurnInput};
+        for remove in [
+            ProcessRegistry::remove_if_pid,
+            ProcessRegistry::remove_run_if_pid,
+        ] {
+            let registry = ProcessRegistry::default();
+            let run = "remote-no-session-id";
+            let pid = super::super::registry::next_virtual_pid();
+            registry.insert(
+                run.into(),
+                ChildEntry {
+                    child: None,
+                    pid,
+                    run_id: run.into(),
+                    killed: Default::default(),
+                    reader_abort: Default::default(),
+                    stdin: None,
+                    questions: Default::default(),
+                    plans: Default::default(),
+                },
+            );
+            registry.track_remote_turn(
+                run,
+                RemoteTurnInput::new(run, "D:/shared", None, "Input", None),
+            );
+            let mut terminal = serde_json::json!({ "sessionId": null });
+            registry.project_remote_turn(run, "done", &mut terminal);
+
+            remove(&registry, run, pid - 1);
+            let mut pending = serde_json::json!({ "sessionId": null });
+            registry.project_remote_turn(run, "model", &mut pending);
+            assert_eq!(pending["remoteRequestId"], run);
+            assert!(registry.get(run).is_some());
+
+            remove(&registry, run, pid);
+            assert!(registry.get(run).is_none());
+            assert!(registry.take_remote_turn(run).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_turn_on_parked_claude_run_waits_for_turn_resumed() {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".into(),
+            run_id: "parked-run".into(),
+            db: None,
+            followup: None,
+        };
+        let mut input = super::super::registry::RemoteTurnInput::new(
+            "new-request", "shared-workspace", Some("native-thread"), "Follow up", None,
+        );
+        input.wait_for_resume = true;
+        core.registry.track_remote_turn(&core.run_id, input);
+        let mut state = TurnState::new(Some("native-thread".into()));
+        state.awaiting_followup = true;
+        core.dispatch_event(&mut state, EngineEvent::Model("claude-model".into()));
+        core.dispatch_event(&mut state, EngineEvent::Delta("reply".into()));
+        core.sink.flush();
+
+        let events = collector.0.lock().unwrap();
+        assert!(events[0].get("remotePrompt").is_none());
+        assert_eq!(events[1]["kind"], "turn_resumed");
+        assert_eq!(events[1]["runId"], "parked-run");
+        assert_eq!(events[1]["remoteRequestId"], "new-request");
+        assert_eq!(events[1]["remotePrompt"]["text"], "Follow up");
+        assert!(events[2].get("remotePrompt").is_none());
     }
 
     #[tokio::test]

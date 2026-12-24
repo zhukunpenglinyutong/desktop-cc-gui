@@ -28,6 +28,8 @@ export interface SessionState {
   subagentHistory: Message[];
   nextBefore: number | null;
   loading: boolean;
+  /** False while an observer only has live rows for a previously unopened session. */
+  historyLoaded?: boolean;
   /** Ownership of an explicit history reload; live updates retain it until completion. */
   historyReloadId?: number;
   /** First-page/pagination read still owned by this particular cached entry. */
@@ -42,6 +44,7 @@ export interface SessionState {
   streaming: boolean;
   /** Local identity of an observed turn (no optimistic user row on this client). */
   observedTurn?: number;
+  resumedTurn?: { runId: string; seq: number; request?: string };
   /** Epoch ms when the current streaming turn began; drives the tail
    * indicator's elapsed timer so it survives the indicator's unmount/remount
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */

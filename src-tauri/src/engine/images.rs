@@ -1,5 +1,6 @@
 use base64::Engine as _;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 /// Pasted clipboard images arrive as bytes with no path; every engine consumes
 /// real files (codex `-i`, kimi path injection, pi/omp `@file`), so persist
@@ -33,7 +34,8 @@ fn normalize_base64(payload: &str) -> Option<String> {
     Some(clean)
 }
 
-/// Persist validated image bytes under pasted-images with a UUID name.
+/// The digest identifies this attachment in native transcripts; the UUID
+/// keeps two clipboard imports independent on disk.
 fn store_image_bytes(bytes: &[u8], ext: &str) -> Result<String, String> {
     if bytes.is_empty() {
         return Err("empty image payload".to_string());
@@ -43,7 +45,7 @@ fn store_image_bytes(bytes: &[u8], ext: &str) -> Result<String, String> {
     }
     let dir = pasted_images_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("create pasted image dir: {e}"))?;
-    let path = dir.join(format!("paste-{}.{}", uuid::Uuid::new_v4(), ext));
+    let path = dir.join(format!("paste-{:x}-{}.{}", Sha256::digest(bytes), uuid::Uuid::new_v4(), ext));
     std::fs::write(&path, bytes).map_err(|e| format!("write pasted image: {e}"))?;
     Ok(path.to_string_lossy().to_string())
 }
@@ -131,6 +133,8 @@ mod tests {
                 .unwrap()
         );
         assert!(path.contains("pasted-images"));
+        let file_name = Path::new(&path).file_name().unwrap().to_str().unwrap();
+        assert!(file_name.starts_with(&format!("paste-{:x}-", Sha256::digest(&written))));
         assert!(path.ends_with(".png"));
         let _ = std::fs::remove_file(path);
     }

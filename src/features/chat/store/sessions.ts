@@ -28,6 +28,7 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
+import { markTranscriptRows, mergeInitialHistory, pendingControl, resequenceAfter, transcriptRows } from "./remote-history";
 import {
   applyHistoryReceipts, applyPendingStream, drainPending, EMPTY_SESSION,
   patchSession, rememberReplyOverlap, sameToolValue,
@@ -164,30 +165,15 @@ type StatusRowSource = {
 };
 // Appending rows changes their local seq, not their transcript identity/order.
 const statusRowSources = new WeakMap<Message, StatusRowSource>();
-// Rows parsed from a transcript carry the engine host's clock; rows appended
-// from the live event stream carry this machine's. The two clocks are not
-// comparable (a WSL / remote host can run minutes behind after a suspend), so
-// supersede checks only trust timestamps from transcript rows.
-const transcriptRows = new WeakSet<Message>();
-
-function markTranscriptRows(rows: Message[]): void {
-  for (const row of rows) transcriptRows.add(row);
-}
-
-function pendingControl(row: Message): boolean {
-  return row.question?.status === "pending" || (row.grant?.status === "pending" && !!row.path);
-}
 
 /** Keep the original callback identity even when history occupies its seq. */
 function appendAfterHistory(history: Message[], rows: Message[]): Message[] {
   if (!rows.length) return history;
   let seq = history.at(-1)?.seq ?? 0;
   return [...history, ...rows.map((row) => {
-    seq = Math.max(seq + 1, row.seq);
-    if (seq === row.seq) return row;
-    return pendingControl(row)
-      ? { ...row, seq, actionSeq: row.actionSeq ?? row.seq }
-      : { ...row, seq };
+    const next = resequenceAfter(row, seq);
+    seq = next.seq;
+    return next;
   })];
 }
 
@@ -208,10 +194,19 @@ function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
 /** The transcript may already include the beginning of a turn observed while
  * its first page was in flight. Compare only a contiguous suffix/prefix, never
  * unrelated equal rows elsewhere in history. Local seq and host clocks differ. */
-function mergeFirstPage(history: Message[], live: Message[], priorCount: number): Message[] {
+function mergeFirstPage(history: Message[], live: Message[], priorCount: number, streaming: boolean, hasEarlier: boolean): Message[] {
   // An evicted window can still contain the tail of a completed run. Only
   // controls and plans survive from that window; preserve all new arrivals.
   const tail = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
+  const firstTracked = tail.findIndex(row => row.role === "user" && row.remoteRequestId);
+  if (firstTracked !== -1) {
+    const prefix = mergeUnidentifiedHistory(history, tail.slice(0, firstTracked));
+    return mergeInitialHistory(prefix, tail.slice(firstTracked), streaming, hasEarlier);
+  }
+  return mergeUnidentifiedHistory(history, tail);
+}
+
+function mergeUnidentifiedHistory(history: Message[], tail: Message[]): Message[] {
   const incoming = tail.filter(m => !m.planReview && !m.question && !m.grant);
   if (!incoming.length) return appendAfterHistory(history, tail);
   // A compaction marker exists only on disk. Compare the surrounding messages
@@ -1313,7 +1308,7 @@ export function createSessionActions(
       // Defer the missing page until the next idle selection, so a disk
       // snapshot cannot overwrite live chunks.
       if (existing?.loading || (existing?.historyEvicted && existing.streaming)) return;
-      if (existing && !existing.historyEvicted && existing.messages.length > 0) {
+      if (existing?.messages.length && !existing.historyEvicted && existing.historyLoaded !== false) {
         void refreshSubagentStatus(key);
         return;
       }
@@ -1339,12 +1334,19 @@ export function createSessionActions(
         const pending = drainPending(key);
         const liveMessages = applyPendingStream(current, pending);
         patchSession(set, key, {
-          messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
+          messages: mergeFirstPage(
+            history,
+            liveMessages,
+            existing?.historyLoaded === false ? 0 : (existing?.messages.length ?? 0),
+            current.streaming,
+            page.nextBefore != null,
+          ),
           historyReceipts: undefined,
           historyEvicted: false,
           recoverEarlyHistory: undefined,
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
+          historyLoaded: true,
           loading: false,
           // A late snapshot must not replace a newer live error or usage report.
           usage: current.usage !== (existing?.usage ?? null)
@@ -1483,7 +1485,7 @@ export function createSessionActions(
               ...s.bySession,
               [key]: {
                 ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null,
-                loading: false, historyEvicted: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
+                loading: false, historyLoaded: true, historyEvicted: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
               },
             },
             pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(messages), cur.planReviewResume),

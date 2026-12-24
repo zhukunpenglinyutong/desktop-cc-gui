@@ -926,6 +926,7 @@ pub(crate) async fn plugin_agent_send(
         None,
         allowed_tools,
         false,
+        ChatInput::Private,
     )
     .await
 }
@@ -989,6 +990,7 @@ pub(crate) async fn mission_agent_send(
         None,
         allowed_tools,
         false,
+        ChatInput::Private,
     )
     .await
 }
@@ -1027,6 +1029,7 @@ pub(crate) async fn translate_text_send(
         None,
         None,
         true,
+        ChatInput::Private,
     )
     .await
 }
@@ -1068,8 +1071,75 @@ pub async fn send_message_inner(
         memory_bot,
         None,
         false,
+        ChatInput::Desktop,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_remote_message(
+    state: &crate::AppState,
+    engine: String,
+    workspace_path: String,
+    session_id: Option<String>,
+    prompt: String,
+    prompt_contributions: Vec<PromptContribution>,
+    native_compact: Option<bool>,
+    image_paths: Option<Vec<String>>,
+    model: Option<String>,
+    effort: Option<String>,
+    permission: Option<String>,
+    provider_id: Option<String>,
+    run_id: Option<String>,
+    computer_use: Option<bool>,
+    memory_bot: Option<String>,
+) -> Result<SendResult, String> {
+    send_message_inner_with_sink(
+        state,
+        Arc::clone(&state.sink),
+        engine,
+        workspace_path,
+        session_id,
+        prompt,
+        prompt_contributions,
+        native_compact,
+        image_paths,
+        model,
+        effort,
+        permission,
+        provider_id,
+        run_id,
+        computer_use,
+        memory_bot,
+        None,
+        false,
+        ChatInput::Remote,
+    )
+    .await
+}
+
+enum ChatInput {
+    Private,
+    Desktop,
+    Remote,
+}
+
+impl ChatInput {
+    fn observed_turn(
+        self,
+        run_id: &str,
+        workspace: &str,
+        session_id: Option<&str>,
+        prompt: &str,
+        images: Option<&[String]>,
+    ) -> Option<registry::RemoteTurnInput> {
+        let shared_images = match self {
+            Self::Private => return None,
+            Self::Desktop => None,
+            Self::Remote => images,
+        };
+        Some(registry::RemoteTurnInput::new(run_id, workspace, session_id, prompt, shared_images))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1092,6 +1162,7 @@ async fn send_message_inner_with_sink(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    input: ChatInput,
 ) -> Result<SendResult, String> {
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
@@ -1102,6 +1173,9 @@ async fn send_message_inner_with_sink(
     {
         return Err("invalid run id".into());
     }
+    let remote_input = input.observed_turn(
+        &run_id, &workspace_path, session_id.as_deref(), &prompt, image_paths.as_deref(),
+    );
     let session_id = if engine == "omp" {
         session_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
     } else {
@@ -1120,6 +1194,9 @@ async fn send_message_inner_with_sink(
         claude_chat && parked.is_none(),
         parked.as_ref().map(|p| p.run_id.as_str()),
     )?;
+    if let Some(input) = remote_input.clone() {
+        state.processes.track_remote_turn(&run_id, input);
+    }
     let reserved = run_id.clone();
     let result = send_reserved(
         state,
@@ -1143,9 +1220,11 @@ async fn send_message_inner_with_sink(
         memory_bot,
         allowed_tools,
         no_tools,
+        remote_input,
     )
     .await;
     if result.is_err() {
+        state.processes.take_remote_turn(&reserved);
         state.processes.remove_reservation(&reserved);
     }
     result
@@ -1362,6 +1441,7 @@ async fn send_reserved(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    remote_input: Option<registry::RemoteTurnInput>,
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
     // 工作区探测、路径解析、配置读取与临时文件落盘都是同步 I/O(Windows 上
@@ -1438,6 +1518,13 @@ async fn send_reserved(
                 restore.restore();
             }
             sent?;
+            if let Some(input) = remote_input {
+                // The CLI re-opens this turn by itself, so the observing client
+                // gets the prompt with turn_resumed, not with the launch echo.
+                let mut input = input.clone();
+                input.wait_for_resume = true;
+                state.processes.track_remote_turn(&run_id, input);
+            }
             return Ok(SendResult {
                 run_id,
                 session_id: launch.req.session_id,

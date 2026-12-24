@@ -1,6 +1,7 @@
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
+import { isWeb } from "@/lib/transport";
 import i18n from "@/lib/i18n";
 import {
   dedupeTabs,
@@ -331,6 +332,8 @@ export function createMessagingActions(
     set((s) => ({
       streamingByKey: setSessionFlag(s.streamingByKey, key, true),
     }));
+    const timeline = get().bySession[key];
+    const sentAt = Date.now();
     appendCommittedRows(
       set,
       key,
@@ -338,13 +341,19 @@ export function createMessagingActions(
         {
           role: "user",
           text: prompt,
-          ts: new Date().toISOString(),
+          ...(options?.computerUse === true && { computerUse: true }),
+          ts: new Date(sentAt).toISOString(),
+          ...(timeline?.loading || timeline?.historyLoaded === false ? {
+            remoteRequestId: hookRunId,
+            remoteAcceptedAt: isWeb ? undefined : sentAt,
+          } : {}),
           images: images.length ? [...images] : undefined,
         },
       ],
       {
         streaming: true,
         observedTurn: undefined,
+        resumedTurn: undefined,
         error: null,
         deliveryUncertain: false,
         interrupted: false,
@@ -1077,7 +1086,9 @@ export function createMessagingActions(
         ) ?? s.active;
       if (tab)
         await sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
-          computerUse: computerUseRows.has(lastUser),
+          // A remote ordinary message must never inherit the previous turn's
+          // 电脑操控; the row's own flag (or the live-turn registry) decides.
+          computerUse: lastUser.computerUse === true || computerUseRows.has(lastUser),
         });
     },
 

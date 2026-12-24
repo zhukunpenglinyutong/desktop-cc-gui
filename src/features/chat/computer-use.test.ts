@@ -29,6 +29,8 @@ vi.mock("@/lib/ipc", () => ({
     getAppSettings: vi.fn(async () => ({})),
     updateAppSettings: vi.fn(async () => {}),
     rescanSessions: vi.fn(async () => {}),
+    grantScope: vi.fn(async () => "/data"),
+    grantRoot: vi.fn(async () => {}),
     refreshSessionUsage: vi.fn(async () => null),
   },
 }));
@@ -109,6 +111,33 @@ describe("computer-use sends", () => {
       expect.objectContaining({ computerUse: false }),
     );
     expect(vi.mocked(ipc.computerUseSetActive)).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("resends using only the last message's computer-use choice (remote: %s)", async remote => {
+    const { handleEngineEvents } = await import("./store/engine-events");
+    const session = { engine: "claude", sessionId: `grant-${remote}`, workspacePath: WS };
+    const key = sessionKey(session.engine, session.sessionId, WS);
+    useChatStore.setState({ engines: [engine("claude", true)], active: session, openTabs: [session], activeEngine: "claude" });
+    const deps = { get: useChatStore.getState, set: useChatStore.setState, drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn() };
+    const runId = `local-${remote}`;
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: session.sessionId });
+    await useChatStore.getState().send("Desktop", [], { computerUse: true });
+    handleEngineEvents([{ ...session, runId, kind: "done", seq: 1, data: { usage: null } }], deps);
+    if (remote) {
+      const request = { ...session, runId: "phone-grant", remoteRequestId: "phone-grant" };
+      handleEngineEvents([
+        { ...request, kind: "session", seq: 1, data: session.sessionId, remotePrompt: { text: "Phone", ts: Date.now() } },
+        { ...request, kind: "permission_denied", seq: 2, data: { tool: "Read", path: "/data/file" } },
+        { ...request, kind: "done", seq: 3, data: { usage: null } },
+      ], deps);
+      const grant = useChatStore.getState().bySession[key].messages.find(row => row.grant)!;
+      await useChatStore.getState().respondToGrant(key, grant.seq, true);
+      expect(ipc.grantRoot).toHaveBeenCalled();
+    }
+    await useChatStore.getState().resendLastUser(key);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: remote ? "Phone" : "Desktop", computerUse: !remote }));
   });
 
   it("refuses an engine that cannot mount the driver", async () => {

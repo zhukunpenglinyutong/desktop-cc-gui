@@ -7,6 +7,10 @@ export interface EngineEventPayload {
   sessionId: string | null;
   engine: string;
   seq: number;
+  workspacePath?: string;
+  remoteRequestId?: string;
+  remoteTurnStartedAt?: number;
+  remotePrompt?: { text: string; ts: number; images?: string[] | null };
   kind:
     | "delta"
     | "thinking"
