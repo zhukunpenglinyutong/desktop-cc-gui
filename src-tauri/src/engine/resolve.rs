@@ -21,11 +21,15 @@
 //!   the child env — otherwise `/usr/bin/env` cannot see `node` even though
 //!   `find_cli_binary("npx")` returned an absolute path.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::process::Command;
+
+#[cfg(any(windows, test))]
+mod fnm;
 
 /// `npm config get prefix` probing is a blocking spawn; a process-level cache
 /// (30s TTL) keeps repeated detection rounds from re-probing. Worst-case
@@ -35,24 +39,37 @@ const NPM_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const NPM_REAP_TIMEOUT: Duration = Duration::from_millis(250);
 const NPM_PREFIX_MAX_BYTES: u64 = 16 * 1024;
 
-static EXTRA_SEARCH_PATHS_CACHE: StdMutex<Option<(Vec<PathBuf>, Instant)>> = StdMutex::new(None);
+type SearchPathsCache = StdMutex<Option<(Vec<PathBuf>, Instant)>>;
+static EXTRA_SEARCH_PATHS_CACHE: SearchPathsCache = StdMutex::new(None);
 
-fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
-    if !paths.iter().any(|existing| paths_equal(existing, &path)) {
-        paths.push(path);
+/// Insertion-ordered paths without duplicates (case-insensitive on Windows).
+#[derive(Default)]
+struct UniquePaths {
+    seen: HashSet<std::ffi::OsString>,
+    paths: Vec<PathBuf>,
+}
+
+impl UniquePaths {
+    fn push(&mut self, path: PathBuf) {
+        // Rebuilding from components ignores trailing and doubled separators.
+        let key = path.components().collect::<PathBuf>().into_os_string();
+        #[cfg(windows)]
+        let key = key.to_ascii_lowercase();
+        if self.seen.insert(key) {
+            self.paths.push(path);
+        }
+    }
+
+    fn into_vec(self) -> Vec<PathBuf> {
+        self.paths
     }
 }
 
-/// Compare paths (case-insensitive on Windows).
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
+impl Extend<PathBuf> for UniquePaths {
+    fn extend<T: IntoIterator<Item = PathBuf>>(&mut self, paths: T) {
+        for path in paths {
+            self.push(path);
+        }
     }
 }
 
@@ -202,6 +219,7 @@ fn build_windows_extra_search_paths(
     local_app_data: Option<&Path>,
     program_files: Option<&Path>,
     program_files_x86: Option<&Path>,
+    fnm_dirs: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
 
@@ -245,16 +263,9 @@ fn build_windows_extra_search_paths(
         paths.push(user_profile.join("scoop\\apps\\nodejs-lts\\current"));
         paths.push(user_profile.join("scoop\\persist\\nodejs"));
         paths.push(user_profile.join("scoop\\persist\\nodejs\\bin"));
-        // fnm (Fast Node Manager).
-        let fnm_root = user_profile.join("AppData\\Local\\fnm\\node-versions");
-        if let Ok(entries) = std::fs::read_dir(&fnm_root) {
-            for entry in entries.flatten() {
-                let bin_path = entry.path().join("installation");
-                if bin_path.is_dir() {
-                    paths.push(bin_path);
-                }
-            }
-        }
+    }
+    paths.extend_from_slice(fnm_dirs);
+    if let Some(user_profile) = user_profile {
         // nvm-windows.
         let nvm_root = user_profile.join("AppData\\Roaming\\nvm");
         if let Ok(entries) = std::fs::read_dir(&nvm_root) {
@@ -280,15 +291,6 @@ fn build_windows_extra_search_paths(
         paths.push(local_app_data.join("Volta\\bin"));
         paths.push(local_app_data.join("pnpm"));
         paths.push(local_app_data.join("mise\\shims"));
-        let fnm_multishells = local_app_data.join("fnm_multishells");
-        if let Ok(entries) = std::fs::read_dir(&fnm_multishells) {
-            for entry in entries.flatten() {
-                let candidate = entry.path();
-                if candidate.is_dir() {
-                    paths.push(candidate);
-                }
-            }
-        }
         // User-scoped Node.js installs (common when not installed to Program Files).
         let programs_root = local_app_data.join("Programs");
         if programs_root.is_dir() {
@@ -410,7 +412,7 @@ fn registry_environment_paths() -> Vec<PathBuf> {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use winreg::RegKey;
 
-    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut paths = UniquePaths::default();
     for (root, subkey) in [
         (HKEY_CURRENT_USER, "Environment"),
         (
@@ -420,17 +422,36 @@ fn registry_environment_paths() -> Vec<PathBuf> {
     ] {
         if let Ok(key) = RegKey::predef(root).open_subkey(subkey) {
             if let Ok(value) = key.get_value::<String, _>("Path") {
-                for path in parse_registry_path_value(&value) {
-                    push_unique_path(&mut paths, path);
-                }
+                paths.extend(parse_registry_path_value(&value));
             }
         }
     }
-    paths
+    paths.into_vec()
+}
+
+/// Node installs managed by fnm. Its root is `FNM_DIR` or `%APPDATA%\fnm`;
+/// the other two are locations older versions used.
+#[cfg(windows)]
+fn fnm_installation_dirs() -> Vec<PathBuf> {
+    let dir = |key: &str| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let roots: Vec<PathBuf> = [
+        dir("FNM_DIR"),
+        dir("APPDATA").map(|dir| dir.join("fnm")),
+        dir("LOCALAPPDATA").map(|dir| dir.join("fnm")),
+        dir("USERPROFILE").map(|dir| dir.join(".fnm")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    fnm::installation_dirs(dir("FNM_MULTISHELL_PATH").as_deref(), &roots)
 }
 
 fn get_extra_search_paths() -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut paths = UniquePaths::default();
 
     #[cfg(windows)]
     {
@@ -445,6 +466,7 @@ fn get_extra_search_paths() -> Vec<PathBuf> {
             local_app_data.as_deref().map(Path::new),
             program_files.as_deref().map(Path::new),
             program_files_x86.as_deref().map(Path::new),
+            &fnm_installation_dirs(),
         ));
         // Live User/Machine PATH: it reflects installs made while the
         // app was running, which the inherited process PATH snapshot misses.
@@ -457,7 +479,7 @@ fn get_extra_search_paths() -> Vec<PathBuf> {
 
     if let Ok(codex_home) = std::env::var("CODEX_HOME") {
         if !codex_home.trim().is_empty() {
-            push_unique_path(&mut paths, PathBuf::from(codex_home.trim()).join("bin"));
+            paths.push(PathBuf::from(codex_home.trim()).join("bin"));
         }
     }
 
@@ -466,66 +488,151 @@ fn get_extra_search_paths() -> Vec<PathBuf> {
             .and_then(|value| value.into_string().ok())
             .and_then(|value| resolve_npm_global_bin_dir_from_prefix(&value))
         {
-            push_unique_path(&mut paths, env_prefix);
+            paths.push(env_prefix);
         }
     }
 
-    let seed_paths = build_seed_search_paths(None, &paths);
+    let seed_paths = build_seed_search_paths(None, &paths.paths);
     if let Some(npm_global_bin) = discover_npm_global_bin_dir(&seed_paths) {
-        push_unique_path(&mut paths, npm_global_bin);
+        paths.push(npm_global_bin);
     }
 
-    paths
+    paths.into_vec()
 }
 
 pub fn clear_search_paths_cache() {
-    if let Ok(mut guard) = EXTRA_SEARCH_PATHS_CACHE.lock() {
-        *guard = None;
+    *EXTRA_SEARCH_PATHS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    #[cfg(windows)]
+    {
+        *MULTISHELL_SCANNER.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
-fn cached_extra_search_paths() -> Vec<PathBuf> {
-    if let Ok(guard) = EXTRA_SEARCH_PATHS_CACHE.try_lock() {
-        if let Some((paths, cached_at)) = guard.as_ref() {
-            if cached_at.elapsed() <= RESOLUTION_CACHE_TTL {
-                return paths.clone();
-            }
+/// The cached paths, or the result of `compute`. The lock is held meanwhile so
+/// concurrent callers wait for one computation instead of repeating it.
+fn cached_or_compute(
+    cache: &SearchPathsCache,
+    compute: impl FnOnce() -> Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((paths, cached_at)) = guard.as_ref() {
+        if cached_at.elapsed() <= RESOLUTION_CACHE_TTL {
+            return paths.clone();
         }
     }
-    let paths = get_extra_search_paths();
-    if let Ok(mut guard) = EXTRA_SEARCH_PATHS_CACHE.lock() {
-        *guard = Some((paths.clone(), Instant::now()));
-    }
+    let paths = compute();
+    *guard = Some((paths.clone(), Instant::now()));
     paths
 }
 
+fn cached_extra_search_paths() -> Vec<PathBuf> {
+    cached_or_compute(&EXTRA_SEARCH_PATHS_CACHE, get_extra_search_paths)
+}
+
+// ── fnm multishell links ────────────────────────────────────────────────────
+
+/// How long a finished multishell scan serves callers that already found what
+/// they need. A failed lookup asks for a scan within [`RESOLUTION_CACHE_TTL`].
+#[cfg(windows)]
+const MULTISHELL_RESCAN_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+#[cfg(windows)]
+static MULTISHELL_SCANNER: StdMutex<Option<std::sync::Arc<fnm::MultishellScanner>>> =
+    StdMutex::new(None);
+
+static ON_SEARCH_PATHS_CHANGED: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Register the callback for "a background scan found dirs that earlier
+/// lookups did not search", so views that listed CLIs can list them again.
+pub(crate) fn on_search_paths_changed(callback: impl Fn() + Send + Sync + 'static) {
+    let _ = ON_SEARCH_PATHS_CHANGED.set(Box::new(callback));
+}
+
+#[cfg(windows)]
+fn announce_new_dirs(dirs: &[PathBuf]) {
+    let Some(callback) = ON_SEARCH_PATHS_CHANGED.get() else {
+        return;
+    };
+    let mut searched = UniquePaths::default();
+    searched.extend(cached_extra_search_paths());
+    let before = searched.paths.len();
+    searched.extend(dirs.iter().cloned());
+    if searched.paths.len() > before {
+        callback();
+    }
+}
+
+#[cfg(windows)]
+fn multishell_scanner() -> Option<std::sync::Arc<fnm::MultishellScanner>> {
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?)
+        .join("fnm_multishells");
+    let mut slot = MULTISHELL_SCANNER.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_none_or(|scanner| scanner.root() != root) {
+        *slot = Some(fnm::MultishellScanner::new(root, announce_new_dirs));
+    }
+    slot.clone()
+}
+
+/// Dirs behind fnm's per-shell links that are known right now. Never waits.
+fn known_multishell_dirs() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    if let Some(scanner) = multishell_scanner() {
+        return scanner.known_dirs(MULTISHELL_RESCAN_INTERVAL);
+    }
+    Vec::new()
+}
+
+/// Dirs behind *all* of fnm's per-shell links. With a very large link dir the
+/// first call can take minutes, so ask only after a lookup came up empty.
+fn all_multishell_dirs() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    if let Some(scanner) = multishell_scanner() {
+        return run_blocking(|| scanner.complete_dirs(RESOLUTION_CACHE_TTL));
+    }
+    Vec::new()
+}
+
+/// Run a long wait without taking an async worker away from other sessions:
+/// several async commands resolve binaries inline.
+#[cfg(any(windows, test))]
+fn run_blocking<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(wait)
+        }
+        _ => wait(),
+    }
+}
+
+// ── search path assembly ────────────────────────────────────────────────────
+
 fn build_seed_search_paths(custom_bin: Option<&str>, extra_paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut all_paths: Vec<PathBuf> = Vec::new();
+    let mut all_paths = UniquePaths::default();
 
     if let Some(bin_path) = custom_bin.filter(|v| !v.trim().is_empty()) {
         if let Some(parent) = Path::new(bin_path)
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            push_unique_path(&mut all_paths, parent.to_path_buf());
+            all_paths.push(parent.to_path_buf());
         }
     }
-    if let Ok(system_path) = std::env::var("PATH") {
-        for p in std::env::split_paths(&system_path) {
-            push_unique_path(&mut all_paths, p);
-        }
+    if let Some(system_path) = std::env::var_os("PATH") {
+        all_paths.extend(std::env::split_paths(&system_path));
     }
-    for extra in extra_paths {
-        if extra.is_dir() {
-            push_unique_path(&mut all_paths, extra.clone());
-        }
-    }
-    all_paths
+    all_paths.extend(extra_paths.iter().filter(|extra| extra.is_dir()).cloned());
+    all_paths.into_vec()
 }
 
-fn build_search_paths(custom_bin: Option<&str>) -> std::ffi::OsString {
-    let all_paths = build_seed_search_paths(custom_bin, &cached_extra_search_paths());
-    std::env::join_paths(all_paths).unwrap_or_default()
+/// Well-known install dirs followed by `multishells`.
+fn extra_search_paths(multishells: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut paths = UniquePaths::default();
+    paths.extend(cached_extra_search_paths());
+    paths.extend(multishells);
+    paths.into_vec()
 }
 
 /// PATH for child processes that may run shebang shims (`#!/usr/bin/env …`).
@@ -533,23 +640,26 @@ fn build_search_paths(custom_bin: Option<&str>) -> std::ffi::OsString {
 /// locations. Plugin exec must set this on the child — resolving an absolute
 /// shim path is not enough for `/usr/bin/env` to find the interpreter.
 pub(crate) fn cli_search_path() -> std::ffi::OsString {
-    build_search_paths(None)
+    let mut paths = build_seed_search_paths(None, &extra_search_paths(known_multishell_dirs()));
+    // An npm shim needs `node`; if no known dir has it, a link may.
+    #[cfg(windows)]
+    if !paths.iter().any(|dir| dir.join("node.exe").is_file()) {
+        paths = build_seed_search_paths(None, &extra_search_paths(all_multishell_dirs()));
+    }
+    std::env::join_paths(paths).unwrap_or_default()
 }
+
 /// [`cli_search_path`] merged after a caller-supplied PATH: caller entries
 /// keep priority (its intent wins on conflicts), the CLI search dirs are
 /// appended so shebang shims still find their interpreter. Order-preserving,
 /// deduped.
 pub(crate) fn merge_cli_search_path(base: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
-    let mut all_paths: Vec<PathBuf> = Vec::new();
+    let mut all_paths = UniquePaths::default();
     if let Some(base) = base {
-        for p in std::env::split_paths(base) {
-            push_unique_path(&mut all_paths, p);
-        }
+        all_paths.extend(std::env::split_paths(base));
     }
-    for p in std::env::split_paths(&cli_search_path()) {
-        push_unique_path(&mut all_paths, p);
-    }
-    std::env::join_paths(&all_paths).unwrap_or_default()
+    all_paths.extend(std::env::split_paths(&cli_search_path()));
+    std::env::join_paths(all_paths.into_vec()).unwrap_or_default()
 }
 
 // ── shim upgrade + batch wrapper ────────────────────────────────────────────
@@ -652,7 +762,30 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 /// install dirs. On Windows the known dirs are checked for `<name>.<ext>`
 /// directly first (more reliable than PATH/PATHEXT), and any extensionless
 /// shim result is upgraded to its executable variant.
+///
+/// `None` is only returned after fnm's per-shell links were scanned
+/// completely; use [`find_known_cli_binary`] where waiting is not acceptable.
 pub(crate) fn find_cli_binary(name: &str, custom_bin: Option<&str>) -> Option<PathBuf> {
+    let known = known_multishell_dirs();
+    find_in_search_paths(name, custom_bin, known.clone()).or_else(|| {
+        let all = all_multishell_dirs();
+        (all != known)
+            .then(|| find_in_search_paths(name, custom_bin, all))
+            .flatten()
+    })
+}
+
+/// [`find_cli_binary`] over the dirs known right now. A running link scan may
+/// still add dirs; [`on_search_paths_changed`] reports when it does.
+pub(crate) fn find_known_cli_binary(name: &str) -> Option<PathBuf> {
+    find_in_search_paths(name, None, known_multishell_dirs())
+}
+
+fn find_in_search_paths(
+    name: &str,
+    custom_bin: Option<&str>,
+    multishells: Vec<PathBuf>,
+) -> Option<PathBuf> {
     if let Some(bin) = custom_bin.filter(|v| !v.trim().is_empty()) {
         let bin_path = Path::new(bin.trim());
         if bin_path.exists() {
@@ -662,9 +795,11 @@ pub(crate) fn find_cli_binary(name: &str, custom_bin: Option<&str>) -> Option<Pa
         }
     }
 
+    let extra_paths = extra_search_paths(multishells);
+
     #[cfg(windows)]
     {
-        for search_path in cached_extra_search_paths() {
+        for search_path in &extra_paths {
             for ext in ["cmd", "exe", "bat", "com", "ps1"] {
                 let candidate = search_path.join(format!("{name}.{ext}"));
                 if candidate.exists() {
@@ -674,14 +809,14 @@ pub(crate) fn find_cli_binary(name: &str, custom_bin: Option<&str>) -> Option<Pa
         }
     }
 
-    let search_paths = build_search_paths(custom_bin);
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Ok(found) = which::which_in(name, Some(&search_paths), &cwd) {
-            return Some(upgrade_executable_variant(found));
-        }
+    let search_paths = std::env::join_paths(build_seed_search_paths(custom_bin, &extra_paths));
+    match (search_paths, std::env::current_dir()) {
+        // These paths start with the process PATH, so a miss is final.
+        (Ok(search_paths), Ok(cwd)) => which::which_in(name, Some(&search_paths), &cwd),
+        _ => which::which(name),
     }
-
-    which::which(name).ok().map(upgrade_executable_variant)
+    .ok()
+    .map(upgrade_executable_variant)
 }
 
 /// Resolve a CLI name or path to something CreateProcess can actually launch:
@@ -856,11 +991,10 @@ mod tests {
             String::from_utf8_lossy(&bare.stderr)
         );
 
-        let mut dirs = vec![root.clone()];
-        for part in std::env::split_paths(&cli_search_path()) {
-            push_unique_path(&mut dirs, part);
-        }
-        let enriched = std::env::join_paths(&dirs).unwrap();
+        let mut dirs = UniquePaths::default();
+        dirs.push(root.clone());
+        dirs.extend(std::env::split_paths(&cli_search_path()));
+        let enriched = std::env::join_paths(dirs.into_vec()).unwrap();
         let fixed = Command::new(&shim)
             .env("PATH", &enriched)
             .output()
@@ -1055,6 +1189,7 @@ mod tests {
             Some(local_app_data),
             None,
             None,
+            &[],
         );
         let normalized: Vec<String> = paths
             .iter()
@@ -1085,6 +1220,61 @@ mod tests {
     }
 
     #[test]
+    fn unique_paths_keep_first_occurrence_and_order() {
+        let mut paths = UniquePaths::default();
+        paths.extend(["b", "a", "b", "c/", "c", "B"].map(PathBuf::from));
+        let expected: &[&str] = if cfg!(windows) {
+            &["b", "a", "c/"]
+        } else {
+            &["b", "a", "c/", "B"]
+        };
+        let actual = paths.into_vec();
+        assert_eq!(
+            actual.iter().map(|p| p.as_os_str()).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn concurrent_lookups_compute_search_paths_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache: SearchPathsCache = StdMutex::new(None);
+        let computed = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let paths = cached_or_compute(&cache, || {
+                        computed.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        vec![PathBuf::from("bin")]
+                    });
+                    assert_eq!(paths, vec![PathBuf::from("bin")]);
+                });
+            }
+        });
+        assert_eq!(computed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn long_waits_leave_the_async_worker_free() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waiting = runtime.spawn(async move {
+            // Runs on the only worker, right behind the wait below.
+            tokio::spawn(async move { sender.send(()).unwrap() });
+            run_blocking(|| receiver.recv_timeout(Duration::from_secs(5)).is_ok())
+        });
+        assert!(runtime.block_on(waiting).unwrap());
+        assert_eq!(run_blocking(|| 1), 1);
+    }
+
+    #[test]
     fn windows_extra_search_paths_cover_openai_codex_installer() {
         // The Programs dir must exist for the installer path to be pushed;
         // emulate %LOCALAPPDATA% with a temp dir.
@@ -1092,7 +1282,7 @@ mod tests {
         let programs = temp.join("Programs");
         std::fs::create_dir_all(&programs).expect("create Programs dir");
 
-        let paths = build_windows_extra_search_paths(None, None, Some(&temp), None, None);
+        let paths = build_windows_extra_search_paths(None, None, Some(&temp), None, None, &[]);
         let expected = programs.join("OpenAI\\Codex\\bin");
         assert!(
             paths.iter().any(|p| p == &expected),
@@ -1117,7 +1307,7 @@ mod tests {
         // An unrelated package under the same scope must not be picked up.
         std::fs::create_dir_all(scope_dir.join("sdk")).expect("create unrelated dir");
 
-        let paths = build_windows_extra_search_paths(None, Some(&temp), None, None, None);
+        let paths = build_windows_extra_search_paths(None, Some(&temp), None, None, None, &[]);
         assert!(
             paths.iter().any(|p| p == &sdk_dir),
             "missing {} in {paths:?}",

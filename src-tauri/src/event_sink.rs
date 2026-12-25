@@ -22,6 +22,8 @@ pub const SESSIONS_CHANGED_EVENT: &str = "sessions://changed";
 pub const SCAN_PROGRESS_EVENT: &str = "scan://progress";
 pub const INSTALL_PROGRESS_EVENT: &str = "plugin://install-progress";
 pub const CLI_UPDATE_PROGRESS_EVENT: &str = "cli://update-progress";
+/// A background scan found CLI dirs that earlier lookups did not search.
+pub const SEARCH_PATHS_CHANGED_EVENT: &str = "engine://search-paths-changed";
 
 /// History-scan progress for the status bar; `finished` marks the last event
 /// of a scan run.

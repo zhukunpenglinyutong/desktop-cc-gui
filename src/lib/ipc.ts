@@ -1337,6 +1337,14 @@ void listen<boolean>("dsh-host://changed", (event) => {
     );
   }
 });
+// The backend lists engines without waiting for a long CLI search. When that
+// search finds more dirs, reuse the config-change refresh (CLI_CONFIG_CHANGED_EVENT)
+// so engines and their models are listed again.
+void listen("engine://search-paths-changed", () => {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("ccgui:cli-config-changed"));
+  }
+});
 
 function fetchAppSettings(): Promise<AppSettings> {
   return (settingsPromise ??= invoke<AppSettings>("get_app_settings").catch((e) => {

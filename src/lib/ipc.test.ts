@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /** The transport is the only backend edge this module has. */
-const { invoke, platform } = vi.hoisted(() => ({ invoke: vi.fn(), platform: { isWeb: false } }));
+const { invoke, listen, platform } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  listen: vi.fn(async (..._args: unknown[]) => () => {}),
+  platform: { isWeb: false },
+}));
 vi.mock("./transport", () => ({
   invoke: (...args: unknown[]) => invoke(...args),
-  listen: vi.fn(async () => () => {}),
+  listen: (...args: unknown[]) => listen(...args),
   get isWeb() { return platform.isWeb; },
   webToken: null,
   serverVersion: async () => null,
@@ -21,6 +25,21 @@ beforeEach(async () => {
   platform.isWeb = false;
   vi.resetModules();
   ({ ipc } = await import("./ipc"));
+});
+
+it("lists engines again when the backend finds more CLI dirs", async () => {
+  const { CLI_CONFIG_CHANGED_EVENT } = await import("@/features/settings/providers");
+  const target = new EventTarget();
+  vi.stubGlobal("window", target);
+  try {
+    const refreshed = vi.fn();
+    target.addEventListener(CLI_CONFIG_CHANGED_EVENT, refreshed);
+    const call = listen.mock.calls.findLast(([name]) => name === "engine://search-paths-changed");
+    (call?.[1] as () => void)();
+    expect(refreshed).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("app settings cache", () => {
