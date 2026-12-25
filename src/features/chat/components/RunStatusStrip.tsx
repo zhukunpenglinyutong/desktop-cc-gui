@@ -1,4 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { createContext, useContext, type ReactNode, memo, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { cx } from "@/utils/cx";
@@ -26,7 +27,7 @@ const STRIP_REFRESH_MS = 250;
  * Run-status strip above the composer, ported from the reference app's
  * Composer run-status interaction contract:
  *
- * - Data surfaces as dashed pills (子代理 / 已编辑) on a toolbar row, not
+ * - Data surfaces as compact buttons (子代理 / 已编辑) on a toolbar row, not
  *   stacked cards; the right edge holds a chrome toggle that hides the whole
  *   pill row (persisted in localStorage).
  * - Clicking a pill floats its panel ABOVE the strip (absolute, never pushes
@@ -234,10 +235,10 @@ function Pill({
       title={title}
       onClick={onClick}
       className={cx(
-        "flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[5px] border border-dashed px-2 text-caption-1-medium transition-colors duration-150",
+        "flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-caption-1-medium transition-colors duration-150",
         selected
           ? "border-foreground-icon-secondary bg-background-tertiary-default/60 text-text-primary"
-          : "border-border-button-default text-text-secondary hover:bg-background-tertiary-default/60",
+          : "border-transparent text-text-secondary hover:bg-background-secondary-hover",
       )}
     >
       {running && <BreathingDot active={true} className="mr-0.5" />}
@@ -382,7 +383,7 @@ function TodoDetail({
         </button>
         <div className="flex min-w-0 items-center gap-1.5">
           {item.phase && (
-            <span className="shrink-0 rounded border border-border-button-default bg-background-tertiary-default px-1.5 py-0.5 text-[11px] font-medium text-text-secondary">
+            <span className="max-w-[40%] truncate text-caption-1-medium text-text-tertiary">
               {item.phase}
             </span>
           )}
@@ -512,7 +513,7 @@ function SubagentDetail({ step, onBack }: { step: AgentTaskStep; onBack: () => v
         </button>
         <div className="flex min-w-0 items-center gap-1.5">
           {step.subagentType && (
-            <span className="shrink-0 rounded border border-border-button-default bg-background-tertiary-default px-1.5 py-0.5 text-[11px] font-medium text-text-secondary">
+            <span className="max-w-[40%] truncate text-caption-1-medium text-text-tertiary">
               {step.subagentType}
             </span>
           )}
@@ -527,6 +528,16 @@ function SubagentDetail({ step, onBack }: { step: AgentTaskStep; onBack: () => v
           {complete ? t("chat.agentStatusDone") : t("chat.agentStatusRunning")}
         </span>
       </div>
+      {step.actions?.length ? (
+        <div className="px-2 py-2 text-caption-1-medium text-text-secondary">
+          <div className="mb-2 text-text-tertiary">{t("chat.agentRecentActions")}</div>
+          <ol className="space-y-2 border-l border-separator-border pl-3">
+            {step.actions.slice().reverse().map((action, index) => (
+              <li key={index} className="break-all first:text-text-primary">{action}</li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
       <pre className="max-h-52 overflow-y-auto rounded bg-background-secondary-default px-2 py-1.5 text-caption-1-medium break-words whitespace-pre-wrap text-text-secondary">
         {step.detail ?? step.label}
       </pre>
@@ -540,6 +551,7 @@ function SubagentRows({ steps }: { steps: AgentTaskStep[] }) {
   // component, so reopening always starts on the list.
   const [openKey, setOpenKey] = useState<string | null>(null);
   // Hand focus back to the row that opened the detail once the list returns.
+  const listRef = useRef<HTMLDivElement>(null);
   const restoreKey = useRef<string | null>(null);
   useEffect(() => {
     if (openKey !== null) {
@@ -550,7 +562,7 @@ function SubagentRows({ steps }: { steps: AgentTaskStep[] }) {
     if (key === null) return;
     restoreKey.current = null;
     // No CSS.escape in every webview/jsdom: match by dataset instead.
-    for (const button of document.querySelectorAll<HTMLButtonElement>("[data-agent-step-key]")) {
+    for (const button of listRef.current?.querySelectorAll<HTMLButtonElement>("[data-agent-step-key]") ?? []) {
       if (button.dataset.agentStepKey === key) {
         button.focus();
         break;
@@ -564,7 +576,7 @@ function SubagentRows({ steps }: { steps: AgentTaskStep[] }) {
     </div>
   );
   return (
-    <div data-testid="run-status-subagents">
+    <div ref={listRef} data-testid="run-status-subagents">
       <ul className="flex flex-col gap-0.5 p-1">
         {steps.map((step) => {
           const complete = step.state === "complete";
@@ -580,20 +592,27 @@ function SubagentRows({ steps }: { steps: AgentTaskStep[] }) {
                 <div className="flex items-center justify-center">
                   <BreathingDot active={!complete} />
                 </div>
-                <div className="flex min-w-0 items-center gap-1.5">
-                  {step.subagentType && (
-                    <span className="shrink-0 rounded border border-border-button-default bg-background-tertiary-default px-1.5 py-0.5 text-[11px] font-medium text-text-secondary">
-                      {step.subagentType}
-                    </span>
-                  )}
-                  <span
-                    className={cx(
-                      "truncate text-caption-1-medium",
-                      complete ? "text-text-secondary" : "text-text-primary",
+                <div className="min-w-0">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {step.subagentType && (
+                      <span className="max-w-[40%] truncate text-caption-1-medium text-text-tertiary">
+                        {step.subagentType}
+                      </span>
                     )}
-                  >
-                    {step.label}
-                  </span>
+                    <span
+                      className={cx(
+                        "truncate text-caption-1-medium",
+                        complete ? "text-text-secondary" : "text-text-primary",
+                      )}
+                    >
+                      {step.label}
+                    </span>
+                  </div>
+                  {(step.actions?.length || step.detail) ? (
+                    <div className="mt-1 truncate text-caption-1-regular text-text-tertiary">
+                      {step.actions?.at(-1) ?? step.detail}
+                    </div>
+                  ) : null}
                 </div>
                 <span
                   className={cx(
@@ -684,7 +703,7 @@ function RunStatusPanel({
       <div className="min-h-0 overflow-hidden">
         <div
           role="tabpanel"
-          className="mb-1.5 max-h-[min(40vh,280px)] overflow-y-auto rounded-md border border-dashed border-border-button-default bg-background-primary-default shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
+          className="mb-1.5 max-h-[min(40vh,280px)] overflow-y-auto rounded-xl border border-separator-border bg-background-primary-default shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
         >
           {section === "subagent" && <SubagentRows steps={steps} />}
           {section === "todo" && <TodoRows items={todos} live={live} />}
@@ -767,10 +786,70 @@ function ChromeToggle({ open, onToggle }: { open: boolean; onToggle: () => void 
       onClick={onToggle}
       aria-label={label}
       title={label}
-      className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-[5px] border border-dashed border-border-button-default text-foreground-icon-tertiary transition-colors hover:bg-background-tertiary-default/60 hover:text-foreground-icon-secondary"
+      className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-md border border-transparent text-foreground-icon-tertiary transition-colors hover:bg-background-tertiary-default/60 hover:text-foreground-icon-secondary"
     >
       {open ? <PanelTopCloseIcon /> : <PanelTopIcon />}
     </button>
+  );
+}
+
+const AgentDock = createContext<HTMLDivElement | null>(null);
+
+/** Each split owns its portal. Size against the pane, not the window. */
+export function ConversationWorkspace({ children }: { children: ReactNode }) {
+  const [dock, setDock] = useState<HTMLDivElement | null>(null);
+  return (
+    <div className="@container flex min-h-0 min-w-0 flex-1">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <AgentDock.Provider value={dock}>{children}</AgentDock.Provider>
+      </div>
+      <div ref={setDock} className="hidden min-h-0 empty:hidden @min-[1040px]:block" />
+    </div>
+  );
+}
+
+function AgentRail({ steps }: { steps: AgentTaskStep[] }) {
+  const { t } = useTranslation();
+  const [collapsed, setCollapsed] = useState(false);
+  const [width, setWidth] = useState(288);
+  const resize = (value: number) => setWidth(Math.max(240, Math.min(360, value)));
+  const active = steps.filter((step) => step.state === "active");
+  if (!active.length) return null;
+  return (
+    <aside aria-label={t("chat.subagentPill")}
+      style={{ width: collapsed ? 48 : width }}
+      className="relative flex h-full flex-col border-l border-separator-border/60 pt-3">
+      {!collapsed && (
+        <div role="separator" aria-orientation="vertical" tabIndex={0}
+          aria-label={t("chat.resizePanel")} aria-valuemin={240} aria-valuemax={360} aria-valuenow={width}
+          className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize touch-none focus-visible:bg-background-secondary-hover"
+          onPointerDown={(event) => {
+            if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+              resize(event.currentTarget.parentElement!.getBoundingClientRect().right - event.clientX);
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            event.preventDefault();
+            resize(width + (event.key === "ArrowLeft" ? 16 : -16));
+          }}
+        />
+      )}
+      <button type="button" aria-expanded={!collapsed} aria-label={t("chat.subagentPill")}
+        className="mx-2 flex h-8 shrink-0 items-center justify-center gap-2 rounded-lg px-2 text-body-medium text-text-secondary hover:bg-background-secondary-hover"
+        onClick={() => setCollapsed(!collapsed)}>
+        <BotIcon />
+        {!collapsed && <>
+          {t("chat.subagentPill")}
+          <span className="mr-auto text-caption-1-medium text-text-tertiary">{active.length}</span>
+          <span aria-hidden>›</span>
+        </>}
+      </button>
+      {!collapsed && <div className="min-h-0 overflow-y-auto px-1 pt-2"><SubagentRows steps={active} /></div>}
+    </aside>
   );
 }
 
@@ -783,6 +862,7 @@ export const RunStatusStrip = memo(function RunStatusStrip({
   engine: string;
   workspacePath: string;
 }) {
+  const dock = useContext(AgentDock);
   const liveMessages = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.messages ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
   );
@@ -878,6 +958,8 @@ export const RunStatusStrip = memo(function RunStatusStrip({
 
   return (
     <div className="relative" data-testid="run-status-strip">
+      {dock && steps.some((step) => step.state === "active") &&
+        createPortal(<AgentRail key={sessionKey} steps={steps} />, dock)}
       <RunStatusPanel
         section={section}
         steps={steps}
@@ -887,6 +969,18 @@ export const RunStatusStrip = memo(function RunStatusStrip({
         total={total}
         live={streaming}
       />
+      {chromeOpen && !section && steps.some((step) => step.state === "active") && (
+        <div className={cx("flex max-h-20 flex-col overflow-y-auto", dock && "@min-[1040px]:hidden")}>
+          {steps.filter((step) => step.state === "active").map((step) => (
+            <button key={step.key} type="button" onClick={() => toggleSection("subagent")}
+              className="flex min-h-7 shrink-0 items-center gap-2 rounded-md px-2 text-caption-1-medium hover:bg-background-secondary-hover">
+              <BotIcon />
+              <span className="truncate text-text-secondary">{step.label}</span>
+              <span className="min-w-0 truncate text-text-tertiary">{step.actions?.at(-1) ?? step.detail}</span>
+            </button>
+          ))}
+        </div>
+      )}
       <div className="flex min-h-7 items-center gap-1.5">
         {chromeOpen ? (
           <RunStatusPills

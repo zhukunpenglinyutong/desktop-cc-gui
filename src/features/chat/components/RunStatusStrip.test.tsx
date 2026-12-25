@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { useChatStore } from "../store";
 import { useGitStore } from "@/features/git/store";
-import { RunStatusStrip } from "./RunStatusStrip";
+import { handleEngineEvents } from "../store/engine-events";
+import { routeRun, untrackRun } from "../store/stream";
+import { ConversationWorkspace, RunStatusStrip } from "./RunStatusStrip";
 import { deriveTodoList } from "./agent-task-steps";
 import { AGENT_STATUS_ROLE, ipc, type Message, type TodosPayload } from "@/lib/ipc";
 
@@ -87,6 +89,45 @@ function pill(label: string): Element {
 }
 
 describe("RunStatusStrip", () => {
+  it("isolates recent tool activity by dispatch, caps history and keeps the parent transcript intact", async () => {
+    seed([msg(1, "user", "inspect"),
+      { ...msg(2, "tool", "Agent"), toolCallId: "alpha", args: { description: "UI" } },
+      { ...msg(3, "tool", "Agent"), toolCallId: "beta", args: { description: "Tests" } },
+    ], true);
+    const runId = "agent-feed";
+    routeRun(runId, KEY);
+    try {
+      handleEngineEvents(Array.from({ length: 15 }, (_, i) => ({
+        seq: i + 1, engine: "claude", sessionId: KEY, runId, kind: "agent_activity" as const,
+        data: { callId: i === 14 ? "missing" : "alpha", action: "Read " + i },
+      })), {
+        set: useChatStore.setState, get: useChatStore.getState, drainQueue: vi.fn(),
+        markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn(),
+      });
+      const rows = useChatStore.getState().bySession[KEY].messages;
+      expect(rows).toHaveLength(3);
+      expect(rows[1].agentActions).toHaveLength(12);
+      expect(rows[2].agentActions).toBeUndefined();
+      await act(async () => root.render(<ConversationWorkspace>
+        <RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />
+      </ConversationWorkspace>));
+      const rail = container.querySelector("aside")!;
+      expect(rail.querySelectorAll("[data-agent-step-key]")).toHaveLength(2);
+      expect(rail.textContent).toContain("Read 13");
+      const divider = rail.querySelector('[role="separator"]')!;
+      await act(async () => {
+        divider.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      });
+      expect(divider.getAttribute("aria-valuenow")).toBe("304");
+      await click(rail.querySelector("[data-agent-step-key]")!);
+      expect(rail.querySelectorAll("ol li")).toHaveLength(12);
+      await act(async () => seed(rows, false));
+      expect(container.querySelector("aside")).toBeNull();
+    } finally {
+      untrackRun(runId);
+    }
+  });
+
   it("does not reread a completed edit payload when assistant text grows", async () => {
     const readContent = vi.fn(() => "one\ntwo");
     const tool: Message = {

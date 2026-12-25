@@ -212,7 +212,7 @@ export default function ChatPage() {
     <SplitDragProvider>
     <div
       className={cx(
-        "relative flex h-dvh w-full overflow-hidden bg-background-secondary-default",
+        "relative flex h-dvh w-full overflow-hidden bg-background-primary-default",
         // Phones with `viewport-fit=cover` (index.html) lay the app under the
         // status bar/notch: without the inset the tab strip — and with it the
         // only way to switch sessions — sits behind the iOS chrome, which is
@@ -256,7 +256,7 @@ export default function ChatPage() {
         onNewWorktree={handleNewWorktree}
         onDeleteWorktree={handleDeleteWorktree}
       />
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default md:rounded-l-[14px] md:border-l md:border-separator-border">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default md:border-l md:border-separator-border/60">
         <SessionTabStrip
           tabs={tabItems}
           activeKey={activeTabKey}

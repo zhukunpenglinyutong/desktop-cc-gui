@@ -145,10 +145,10 @@ export function SessionTab({
         onShowMenu(tab, { x: e.clientX, y: e.clientY });
       }}
       className={cx(
-        "group relative flex h-7 max-w-48 shrink-0 cursor-default items-center gap-1.5 rounded-lg px-2.5 text-body-medium transition-colors",
+        "group relative flex h-8 max-w-48 shrink-0 cursor-default items-center gap-1.5 rounded-lg px-2.5 text-body-medium transition-colors",
         dragged && "opacity-50",
         isActive
-          ? "bg-background-secondary-default text-text-primary"
+          ? "bg-background-secondary-default/70 text-text-primary"
           : "text-text-tertiary hover:bg-background-secondary-hover hover:text-text-secondary",
       )}
     >

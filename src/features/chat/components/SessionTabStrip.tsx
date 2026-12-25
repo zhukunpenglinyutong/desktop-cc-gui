@@ -198,7 +198,7 @@ export function SessionTabStrip({
       data-tauri-drag-region="deep"
       data-tab-strip=""
       className={cx(
-        "flex h-10 shrink-0 items-center border-b border-separator-border bg-background-primary-default select-none",
+        "flex h-10 shrink-0 items-center border-b border-separator-border/60 bg-background-primary-default select-none",
         (IS_MAC || customControls) && trafficLightInset && "pl-[80px]",
       )}
     >

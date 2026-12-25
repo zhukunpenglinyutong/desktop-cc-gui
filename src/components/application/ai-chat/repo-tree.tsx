@@ -211,7 +211,7 @@ function ThreadItem({
         onPointerDown={startDrag}
         onClick={() => id && onSelect?.(id)}
         className={cx(
-          "flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg py-[5px] text-left transition-colors duration-150 ease",
+          "flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-lg py-[5px] text-left transition-colors duration-150 ease",
           isSelected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
         )}
       >
@@ -336,7 +336,7 @@ function RepoHeaderRow({
   return (
     <div
       onContextMenu={onContextMenu}
-      className="group flex w-full cursor-pointer items-center gap-2 rounded-2lg p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
+      className="group flex w-full cursor-pointer items-center gap-2 rounded-lg p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
     >
       <button
         type="button"
@@ -503,7 +503,7 @@ function WorktreeChildRow({
     <div
       onContextMenu={onContextMenu}
       className={cx(
-        "group flex w-full cursor-pointer items-center gap-1 rounded-2lg pr-2 pl-4 transition-colors duration-150 ease",
+        "group flex w-full cursor-pointer items-center gap-1 rounded-lg pr-2 pl-4 transition-colors duration-150 ease",
         active ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
       )}
     >
@@ -637,7 +637,7 @@ function WorktreeGroup({
   if (children.length === 0 && pending.length === 0) return null;
   return (
     <div className="flex w-full flex-col gap-0.5 pt-0.5">
-      <div className="group flex w-full items-center gap-1 rounded-2lg px-2">
+      <div className="group flex w-full items-center gap-1 rounded-lg px-2">
         <button
           type="button"
           aria-expanded={!collapsed}
@@ -899,7 +899,7 @@ function EngineThreadGroups({
               type="button"
               aria-expanded={open}
               onClick={() => toggle(engine)}
-              className="ml-7 flex w-[calc(100%-1.75rem)] cursor-pointer items-center gap-1.5 rounded-2lg py-[5px] pr-2 pl-2 text-left transition-colors duration-150 ease hover:bg-background-secondary-hover"
+              className="ml-7 flex w-[calc(100%-1.75rem)] cursor-pointer items-center gap-1.5 rounded-lg py-[5px] pr-2 pl-2 text-left transition-colors duration-150 ease hover:bg-background-secondary-hover"
             >
               <ChevronRight
                 aria-hidden
@@ -1020,7 +1020,7 @@ function PagedThreadList({
   // The full-height collapse rail owns the left 28px. Pagination and engine
   // headers start after it, so their padded edges remain independently clickable.
   const pageButtonClasses =
-    "ml-8 flex w-[calc(100%-2rem)] cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
+    "ml-8 flex w-[calc(100%-2rem)] cursor-pointer items-center rounded-lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
   const renderThread = (thread: AiChatThread, inGroup = false) => (
     <ThreadItem
       key={thread.id ?? thread.label}

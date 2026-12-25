@@ -45,7 +45,7 @@ export interface ComposerPermissionOption {
  * fix as Select and Dropdown. */
 const PERMISSION_POPOVER = cx(
   "w-[323px] max-w-[calc(100vw-32px)]",
-  "rounded-[20px] border border-border-button-default bg-background-primary-default p-1.5 shadow-dropdown",
+  "rounded-xl border border-border-button-default bg-background-primary-default p-1.5 shadow-dropdown",
   "transition duration-150 ease-out",
   "data-[entering]:opacity-0 data-[entering]:scale-95 data-[entering]:blur-[2px]",
   "data-[exiting]:opacity-0 data-[exiting]:scale-95 data-[exiting]:blur-[2px]",
@@ -181,7 +181,7 @@ export function PermissionMenu({
                   title={disabled ? t("chat.permissionUnsupported") : undefined}
                   onClick={() => !disabled && select(option.id)}
                   className={cx(
-                    "flex w-full items-center gap-2 rounded-[14px] p-2 text-left outline-none transition-colors",
+                    "flex w-full items-center gap-2 rounded-lg p-2 text-left outline-none transition-colors",
                     disabled
                       ? "cursor-not-allowed opacity-50"
                       : cx(

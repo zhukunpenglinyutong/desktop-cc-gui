@@ -30,6 +30,7 @@ export interface EngineEventPayload {
     | "served"
     /** The CLI opened a follow-up turn on its own after `done` (a background
      *  task finished): reopen the settled run. Carries no data. */
+    | "agent_activity"
     | "turn_resumed";
   data: unknown;
   /** Emit-side timestamp (Unix ms), stamped in TurnState::push. Absent from

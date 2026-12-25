@@ -5,8 +5,23 @@ use serde::Serialize;
 use serde_json::Value;
 use super::plan_review::PlanReview;
 
+/// Keep raw commands, credentials, file contents and directory paths out of the feed.
+pub(super) fn agent_activity(call_id: &str, tool: &str, path: Option<&str>) -> EngineEvent {
+    let file = path.and_then(|p| p.rsplit(['/', '\\']).next()).filter(|f| !f.is_empty());
+    let label = match file {
+        Some(file) => format!("{tool} · {file}"),
+        None => tool.to_owned(),
+    };
+    EngineEvent::AgentActivity {
+        call_id: call_id.to_owned(),
+        action: label.chars().filter(|c| !c.is_control()).take(120).collect(),
+    }
+}
+
 #[derive(Debug)]
 pub enum EngineEvent {
+    /// Metadata only. Child traffic must never open a parent response.
+    AgentActivity { call_id: String, action: String },
     /// Streaming text delta (append).
     Delta(String),
     /// Reasoning/thinking delta (append).

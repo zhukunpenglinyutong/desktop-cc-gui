@@ -2353,6 +2353,24 @@ export function handleEngineEvents(
       }
       continue;
     }
+    // Child telemetry patches one existing dispatch. It cannot adopt a
+    // run, drain the text stream, open a tool or revive a settled parent.
+    if (event.kind === "agent_activity") {
+      const { callId, action } = event.data as { callId?: string; action?: string };
+      const session = state.bySession[key];
+      if (!session || !callId || typeof action !== "string" || !action) continue;
+      const messages = session.messages;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const row = messages[i];
+        if (row.role === "user") break;
+        if (row.role !== "tool" || row.toolCallId !== callId) continue;
+        const next = messages.slice();
+        next[i] = { ...row, agentActions: [...(row.agentActions ?? []).slice(-11), action] };
+        patchSession(deps.set, key, { messages: next });
+        break;
+      }
+      continue;
+    }
     // An open refresh check for this session must not trust its answer now.
     noteSessionActivity(key);
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;

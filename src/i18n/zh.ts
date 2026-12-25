@@ -449,6 +449,7 @@ export const zh = {
     runStatusCollapse: "收起运行状态",
     messageExpand: "展开完整消息",
     messageCollapse: "收起消息",
+    agentRecentActions: "最近操作",
     agentStatusRunning: "运行中",
     agentStatusDone: "已完成",
     agentDetailBack: "返回子代理列表",

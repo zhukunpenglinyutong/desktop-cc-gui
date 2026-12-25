@@ -23,6 +23,7 @@ import type { SessionState } from "../store/stream";
 
 import { MessageTimeline } from "./MessageTimeline";
 import { useTimelineVisible } from "./timeline-visibility";
+import { ConversationWorkspace } from "./RunStatusStrip";
 import { ConversationFooter } from "./ConversationFooter";
 import { useComposerActions } from "./use-composer-actions";
 import { filterEngineOptions, orderEngineOptions } from "./engine-options";
@@ -661,55 +662,56 @@ export const ChatConversation = memo(function ChatConversation({
 
   return (
     <SessionScope session={active}>
-      <ConversationBody
-        active={active}
-        hasSession={hasSession}
-        sessionError={sessionError}
-        sessionKey={key}
-        onDismissError={handleDismissSessionError}
-        onLoadEarlier={handleLoadEarlier}
-      />
+      <ConversationWorkspace>
+        <ConversationBody
+          active={active}
+          hasSession={hasSession}
+          sessionError={sessionError}
+          sessionKey={key}
+          onDismissError={handleDismissSessionError}
+          onLoadEarlier={handleLoadEarlier}
+        />
 
-      <ConversationFooter
-        active={active}
-        workspaces={workspaces}
-        queue={queue}
-        onRemoveQueued={handleRemoveQueued}
-        onMoveQueued={handleMoveQueued}
-        onSendQueuedNow={handleSendQueuedNow}
-        onClearQueued={handleClearQueue}
-        imageError={imageError}
-        branchError={branchError}
-        onDismissImageError={dismissImageError}
-        onDismissBranchError={dismissBranchError}
-        images={images}
-        previews={previews}
-        onRemoveImage={removeImage}
-        draft={draft}
-        onDraftChange={handleDraftChange}
-        onSubmit={submit}
-        sendShortcut={sendShortcut}
-        onStop={handleStop}
-        streaming={streaming}
-        noEnabledEngines={noEnabledEngines}
-        composerInputRef={composerInputRef}
-        addMenu={addMenu}
-        cliMenu={<>{cliMenu}<ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
-        permissionMenu={permissionMenu}
-        supportsImages={supportsImages}
-        onPasteImages={pasteImages}
-        onPastePaths={active ? handleDroppedPaths : undefined}
-        onDropPaths={active ? handleDroppedPaths : undefined}
-        onDropFiles={supportsImages ? pasteImages : undefined}
-        sessionUsage={sessionUsage}
-        contextMax={contextMax}
-        branch={branch}
-        branches={branches}
-        branchRepoName={branchRepoName}
-        onBranchSelect={handleBranchSelect}
-        startNewChat={startNewChat}
-      />
-
+        <ConversationFooter
+          active={active}
+          workspaces={workspaces}
+          queue={queue}
+          onRemoveQueued={handleRemoveQueued}
+          onMoveQueued={handleMoveQueued}
+          onSendQueuedNow={handleSendQueuedNow}
+          onClearQueued={handleClearQueue}
+          imageError={imageError}
+          branchError={branchError}
+          onDismissImageError={dismissImageError}
+          onDismissBranchError={dismissBranchError}
+          images={images}
+          previews={previews}
+          onRemoveImage={removeImage}
+          draft={draft}
+          onDraftChange={handleDraftChange}
+          onSubmit={submit}
+          sendShortcut={sendShortcut}
+          onStop={handleStop}
+          streaming={streaming}
+          noEnabledEngines={noEnabledEngines}
+          composerInputRef={composerInputRef}
+          addMenu={addMenu}
+          cliMenu={<>{cliMenu}<ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
+          permissionMenu={permissionMenu}
+          supportsImages={supportsImages}
+          onPasteImages={pasteImages}
+          onPastePaths={active ? handleDroppedPaths : undefined}
+          onDropPaths={active ? handleDroppedPaths : undefined}
+          onDropFiles={supportsImages ? pasteImages : undefined}
+          sessionUsage={sessionUsage}
+          contextMax={contextMax}
+          branch={branch}
+          branches={branches}
+          branchRepoName={branchRepoName}
+          onBranchSelect={handleBranchSelect}
+          startNewChat={startNewChat}
+        />
+      </ConversationWorkspace>
     </SessionScope>
   );
 });

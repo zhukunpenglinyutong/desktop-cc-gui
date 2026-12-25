@@ -16,6 +16,7 @@ export interface AgentTaskStep {
    *  may infer "complete" from the turn's shape; a status refresh must keep
    *  asking, or a late background delivery would never settle it. */
   pending?: boolean;
+  actions?: string[];
 }
 
 /**
@@ -63,6 +64,7 @@ export function extractSubagentTaskInfo(message: Message): {
     args.title,
     args.task,
     args.prompt,
+    args.message,
   ];
   let description: string | undefined;
   for (const c of descCandidates) {
@@ -611,7 +613,12 @@ export function deriveAgentTaskSteps(
       if (message.result !== undefined && message.result !== null) {
         settled = true;
       } else {
-        settled = blockingSpawn ? i + 1 < messages.length : nextSettleRow[i] !== -1;
+        // Concurrent Claude Agent calls have distinct ids. Another tool
+        // starting cannot settle them. Legacy rows without ids still need
+        // the original sequential inference.
+        settled = blockingSpawn && !message.toolCallId
+          ? i + 1 < messages.length
+          : nextSettleRow[i] !== -1;
       }
     }
     const hasLaterAssistant = nextAssistantRow[i] !== -1;
@@ -623,6 +630,7 @@ export function deriveAgentTaskSteps(
       steps.push({
         key: String(message.seq),
         label: info.label,
+        actions: message.agentActions,
         state: settledTurn ? "complete" : state,
         subagentType: info.subagentType,
         detail: info.detail,
@@ -654,6 +662,7 @@ export function deriveAgentTaskSteps(
         key: `${message.seq}:${runtimeId}`,
         label: ref.label && ref.label !== ref.id ? ref.label : runtimeId,
         state: finalState,
+        actions: refs.length === 1 ? message.agentActions : undefined,
         ...(pending ? { pending } : {}),
         subagentType: ref.agent ?? source?.agent ?? info.subagentType ?? toolHead(message.text),
         detail: ref.detail ?? source?.detail ?? info.detail,

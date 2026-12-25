@@ -68,7 +68,7 @@ function NavItem({
   dragLabel?: string;
 }) {
   const rowClass = cx(
-    "flex w-full cursor-pointer items-center gap-2 rounded-2lg p-2 transition-colors duration-150 ease",
+    "flex w-full cursor-pointer items-center gap-2 rounded-lg p-2 transition-colors duration-150 ease",
     "hover:bg-background-secondary-hover",
   );
   const labelContent = (
@@ -271,7 +271,7 @@ export function SidebarPrimaryNav({
               setPluginsExpanded(!expanded);
               writeStored(SIDEBAR_PLUGIN_EXPANDED_KEY, JSON.stringify(!expanded));
             }}
-            className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-2lg text-foreground-icon-secondary outline-none hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-foreground-icon-secondary outline-none hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
           >
             <ChevronRight className={cx("size-4 transition-transform duration-150 motion-reduce:transition-none", expanded && "rotate-90")} aria-hidden />
           </button>

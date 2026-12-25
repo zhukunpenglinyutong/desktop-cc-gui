@@ -126,6 +126,8 @@ export interface Message {
   /** Engine call id, shared by live events and transcript rows when available.
    *  An observer may receive only the result of an already running call. */
   toolCallId?: string;
+  /** Recent child tool labels, only retained in live session memory. */
+  agentActions?: string[];
   todos?: TodosPayload;
   ts: string | null;
   usage?: unknown;

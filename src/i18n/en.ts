@@ -470,6 +470,7 @@ export const en: Messages = {
     runStatusCollapse: "Collapse run status",
     messageExpand: "Expand full message",
     messageCollapse: "Collapse message",
+    agentRecentActions: "Recent actions",
     agentStatusRunning: "Running",
     agentStatusDone: "Done",
     agentDetailBack: "Back to subagents",

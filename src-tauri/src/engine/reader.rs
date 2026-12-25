@@ -565,6 +565,11 @@ impl TurnCore {
                 self.dispatch_event(state, EngineEvent::QuestionSettled { request_id });
             }
         }
+        // Once the parent has returned its result, child telemetry has no
+        // live dispatch to update. Keep it out of the next turn's stream.
+        if state.awaiting_followup && matches!(event, EngineEvent::AgentActivity { .. }) {
+            return;
+        }
         // Side record for the run-activity panel (pulled on demand, never
         // streamed): when the CLI last spoke and what the run is doing.
         super::activity::observe(&self.run_id, &self.engine_id, &event);
@@ -1118,6 +1123,15 @@ impl TurnCore {
                         catalog.record(commands);
                     }
                 }
+            }
+            EngineEvent::AgentActivity { call_id, action } => {
+                state.push(
+                    &self.sink,
+                    &self.run_id,
+                    &self.engine_id,
+                    "agent_activity",
+                    serde_json::json!({"callId": call_id, "action": action}),
+                )
             }
             EngineEvent::BackgroundTasks { pending } => {
                 state.pending_background_tasks = pending;

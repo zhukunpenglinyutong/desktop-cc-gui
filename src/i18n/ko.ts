@@ -432,6 +432,7 @@ export const ko: Messages = {
     runStatusCollapse: "실행 상태 접기",
     messageExpand: "전체 메시지 펼치기",
     messageCollapse: "메시지 접기",
+    agentRecentActions: "최근 작업",
     agentStatusRunning: "실행 중",
     agentStatusDone: "완료",
     agentDetailBack: "하위 에이전트로 돌아가기",
