@@ -22,7 +22,7 @@ import {
 } from "@/components/application/ai-chat/thread-context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
-import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
+import { needsWindowControls, needsWindowsCaptionControls, useTitlebarStyle } from "@/features/settings/titlebar";
 import { WindowControls } from "@/components/application/window-controls";
 import { useRemoteControl } from "@/hooks/use-remote-control";
 import { compareByOrder, sidebarNavRegistry, useRegistry } from "@ccgui/plugin-sdk";
@@ -174,7 +174,14 @@ export function SidebarDragStrip({
       className="flex h-10 w-full shrink-0 items-center justify-between gap-1 px-3"
     >
       <div className="flex min-w-0 items-center">
-        {needsWindowControls(titlebarStyle) && <WindowControls />}
+        {needsWindowControls(titlebarStyle) ? (
+          <WindowControls />
+        ) : needsWindowsCaptionControls(titlebarStyle) ? (
+          <div className="flex min-w-0 items-center gap-2 pl-0.5 select-none">
+            <img src="/app-icon.png" alt="CC GUI" className="size-5 shrink-0 rounded-[5px]" draggable={false} />
+            <span className="truncate text-body-2-medium font-semibold tracking-tight text-text-primary/90">CC GUI</span>
+          </div>
+        ) : null}
       </div>
       <div className="flex items-center gap-1">
         <SearchPaletteButton onOpen={onOpenSearch} />

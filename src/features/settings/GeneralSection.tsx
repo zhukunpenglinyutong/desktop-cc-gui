@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useTitlebarStyle, type TitlebarStyle } from "./titlebar";
 import Upload from "lucide-react/dist/esm/icons/upload";
 
 import { Select, SelectItem } from "@/components/base/select/select";
@@ -95,8 +95,8 @@ function useGeneralSettingsState() {
   // 正在读取/注册上传字体的行；null = 空闲，用于禁用再次点选。
   const [typographyBusy, setTypographyBusy] = useState(false);
   const [fontBusy, setFontBusy] = useState<FontField | null>(null);
-  // 窗口当前是否有系统装饰（isDecorated）；null = 还没读回来。
-  const [decorated, setDecorated] = useState<boolean | null>(null);
+  // 当前实际生效的标题栏样式，用来判断切换后是否需要重启才生效。
+  const appliedTitlebar = useTitlebarStyle();
 
   useEffect(() => {
     let cancelled = false;
@@ -158,26 +158,6 @@ function useGeneralSettingsState() {
     applyTheme(theme);
     void save({ theme });
   };
-
-  // 「窗口现在有没有系统装饰」= 当前实际生效的标题栏样式，用来判断设置是否
-  // 需要重启才生效（restart 按钮的可用态）。仅 Windows 桌面环境需要。
-  useEffect(() => {
-    if (!IS_WINDOWS || isWeb) return;
-    let alive = true;
-    try {
-      getCurrentWindow()
-        .isDecorated()
-        .then((value) => {
-          if (alive) setDecorated(value);
-        })
-        .catch(() => {});
-    } catch {
-      // 在浏览器/非 Tauri 环境下静默跳过
-    }
-    return () => {
-      alive = false;
-    };
-  }, []);
 
   const onTitlebarChange = (key: Key | null) => {
     if (!settings || key == null) return;
@@ -331,7 +311,7 @@ function useGeneralSettingsState() {
     settings,
     error,
     limitText,
-    decorated,
+    appliedTitlebar,
     fontBusy,
     onThemeChange,
     onTitlebarChange,
@@ -355,7 +335,7 @@ function useGeneralSettingsState() {
 function AppearanceCard({
   settings,
   limitText,
-  decorated,
+  appliedTitlebar,
   fontBusy,
   onThemeChange,
   onTitlebarChange,
@@ -371,7 +351,7 @@ function AppearanceCard({
 }: {
   settings: AppSettings;
   limitText: string | null;
-  decorated: boolean | null;
+  appliedTitlebar: TitlebarStyle;
   fontBusy: FontField | null;
   onThemeChange: (key: Key | null) => void;
   onTitlebarChange: (key: Key | null) => void;
@@ -421,15 +401,14 @@ function AppearanceCard({
                 onSelectionChange={onTitlebarChange}
                 triggerClassName={SELECT_TRIGGER}
               >
+                <SelectItem id="integrated">{t("settings.titlebarIntegrated")}</SelectItem>
                 <SelectItem id="native">{t("settings.titlebarNative")}</SelectItem>
                 <SelectItem id="mac">{t("settings.titlebarMac")}</SelectItem>
               </Select>
               <Button
                 size="small"
                 variant="ghost"
-                disabled={
-                  decorated === null || (settings.titlebar === "native") === decorated
-                }
+                disabled={settings.titlebar === appliedTitlebar}
                 onClick={() => void ipc.restartApp()}
               >
                 {t("settings.restartNow")}
@@ -991,7 +970,7 @@ export function GeneralSection() {
     settings,
     error,
     limitText,
-    decorated,
+    appliedTitlebar,
     onThemeChange,
     onTitlebarChange,
     onLanguageChange,
@@ -1023,7 +1002,7 @@ export function GeneralSection() {
         <AppearanceCard
           settings={settings}
           limitText={limitText}
-          decorated={decorated}
+          appliedTitlebar={appliedTitlebar}
           fontBusy={fontBusy}
           onThemeChange={onThemeChange}
           onTitlebarChange={onTitlebarChange}

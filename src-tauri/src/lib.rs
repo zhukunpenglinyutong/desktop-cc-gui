@@ -327,10 +327,11 @@ pub fn run() {
                 });
             }
             // 窗口在 setup 末尾创建（tauri.conf.json 不再声明 windows），这样能按持久化
-            // 设置决定装饰：Windows 可选仿 mac 自绘标题栏（decorations=false + shadow，
-            // 保留 DWM 阴影与四边缩放），macOS 保持 Overlay + 系统原生红绿灯（与原配置
-            // 一致）。放在 manage(state) 之后：窗口一开始加载前端就会 invoke 命令，
-            // 状态必须已经就位。设置改动需重启应用。
+            // 设置决定装饰：Windows 支持 "integrated"（默认：无装饰窗口 + 阴影，
+            // 顶部融合为单行导航栏，右侧 Win11 风格窗口按钮）、"mac"（无装饰 + 仿 mac
+            // 左侧三色按钮）与 "native"（系统原生标题栏）；macOS 保持 Overlay + 系统
+            // 原生红绿灯（与原配置一致）。放在 manage(state) 之后：窗口一开始加载前端
+            // 就会 invoke 命令，状态必须已经就位。设置改动需重启应用。
             #[cfg(target_os = "windows")]
             let settings = settings::read_settings().unwrap_or_default();
             // 窗口大小/位置/最大化/全屏跨启动记忆（issue #1381）。窗口以隐藏
@@ -356,9 +357,9 @@ pub fn run() {
             }
             #[cfg(target_os = "windows")]
             {
-                let mac_like = settings.titlebar == "mac";
-                window_builder = window_builder.decorations(!mac_like);
-                if mac_like {
+                let custom_titlebar = settings.titlebar != "native";
+                window_builder = window_builder.decorations(!custom_titlebar);
+                if custom_titlebar {
                     // 无装饰窗口默认没有 DWM 阴影；打开它保住阴影（也让四边缩放走原生路径）。
                     window_builder = window_builder.shadow(true);
                 }

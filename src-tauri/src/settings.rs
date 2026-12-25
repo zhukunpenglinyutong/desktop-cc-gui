@@ -273,7 +273,7 @@ fn default_theme() -> String {
     "system".to_string()
 }
 fn default_titlebar() -> String {
-    "native".to_string()
+    "integrated".to_string()
 }
 fn default_ui_font_size() -> u32 {
     16
@@ -1572,13 +1572,18 @@ mod tests {
     }
 
     #[test]
-    fn titlebar_defaults_to_native_and_round_trips() {
-        assert_eq!(AppSettings::default().titlebar, "native");
+    fn titlebar_defaults_to_integrated_and_round_trips() {
+        assert_eq!(AppSettings::default().titlebar, "integrated");
         let parsed: AppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(
-            parsed.titlebar, "native",
-            "旧设置文件没有 titlebar 字段 → 视为 native，不能崩"
+            parsed.titlebar, "integrated",
+            "旧设置文件没有 titlebar 字段 → 视为 integrated，不能崩"
         );
+        let native: AppSettings = serde_json::from_str(r#"{"titlebar":"native"}"#).unwrap();
+        assert_eq!(native.titlebar, "native");
+        assert!(serde_json::to_string(&native)
+            .unwrap()
+            .contains("\"titlebar\":\"native\""));
         let mac: AppSettings = serde_json::from_str(r#"{"titlebar":"mac"}"#).unwrap();
         assert_eq!(mac.titlebar, "mac");
         assert!(serde_json::to_string(&mac)

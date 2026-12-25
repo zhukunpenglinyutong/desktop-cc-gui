@@ -887,6 +887,7 @@ export const en: Messages = {
     language: "Language",
     appearance: "Appearance",
     titlebar: "Titlebar style",
+    titlebarIntegrated: "Integrated (recommended)",
     titlebarNative: "Windows native",
     titlebarMac: "Mac-style (traffic lights)",
     titlebarRestartHint: "Windows only; restart the app to apply",

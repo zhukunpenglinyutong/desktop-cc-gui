@@ -843,6 +843,7 @@ export const ko: Messages = {
     language: "언어",
     appearance: "모양",
     titlebar: "제목 표시줄 스타일",
+    titlebarIntegrated: "통합형 (권장)",
     titlebarNative: "Windows 기본",
     titlebarMac: "Mac 스타일 (신호등 버튼)",
     titlebarRestartHint: "Windows 전용이며, 적용하려면 앱을 다시 시작하세요",

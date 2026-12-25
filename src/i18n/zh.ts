@@ -861,6 +861,7 @@ export const zh = {
     language: "语言",
     appearance: "外观",
     titlebar: "标题栏样式",
+    titlebarIntegrated: "一体化融合（推荐）",
     titlebarNative: "Windows 原生",
     titlebarMac: "仿 Mac（三色按钮）",
     titlebarRestartHint: "仅 Windows 生效；切换后需重启应用",

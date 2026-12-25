@@ -21,8 +21,12 @@ import {
 } from "@/components/application/ai-chat/workspace-sortable-list";
 import { Input } from "@/components/base/input/input";
 import { SettingsAnchorFlashProvider } from "./settings-rows";
-import { WindowControls } from "@/components/application/window-controls";
-import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
+import { WindowControls, WindowsCaptionControls } from "@/components/application/window-controls";
+import {
+  needsWindowControls,
+  needsWindowsCaptionControls,
+  useTitlebarStyle,
+} from "@/features/settings/titlebar";
 import { IS_MAC } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { useBrowserOcclusion } from "@/features/browser/occlusion";
@@ -507,6 +511,7 @@ function RailGroupSection({
 function SettingsRail({
   ariaLabel,
   customControls,
+  windowsCaption,
   trafficLightInset,
   query,
   onQueryChange,
@@ -524,6 +529,7 @@ function SettingsRail({
 }: {
   ariaLabel: string;
   customControls: boolean;
+  windowsCaption: boolean;
   trafficLightInset: boolean;
   query: string;
   onQueryChange: (value: string) => void;
@@ -557,10 +563,17 @@ function SettingsRail({
         data-tauri-drag-region="deep"
         className={cx(
           "hidden w-full shrink-0 items-center md:flex md:-mb-3",
-          trafficLightInset ? "h-6.25" : "h-3",
+          windowsCaption ? "h-10 px-1" : trafficLightInset ? "h-6.25" : "h-3",
         )}
       >
-        {customControls && <WindowControls className="pl-2" />}
+        {customControls ? (
+          <WindowControls className="pl-2" />
+        ) : windowsCaption ? (
+          <div className="flex min-w-0 items-center gap-2 select-none">
+            <img src="/app-icon.png" alt="CC GUI" className="size-5 shrink-0 rounded-[5px]" draggable={false} />
+            <span className="truncate text-body-2-medium font-semibold tracking-tight text-text-primary/90">CC GUI</span>
+          </div>
+        ) : null}
       </div>
       {/* Back + search — vertical rail only; mobile closes via the X. */}
       <div className="hidden md:flex md:w-full md:shrink-0 md:flex-col md:gap-1.5">
@@ -850,10 +863,12 @@ export function SettingsShell({
   searchEntries = NO_SEARCH_ENTRIES,
 }: SettingsShellProps) {
   // macOS Overlay titlebar: the system traffic lights float over the
-  // rail's top-left; Windows 仿 mac mode draws its own controls instead.
-  // Both need the rail's first content row pushed below them.
+  // rail's top-left; Windows 仿 mac mode draws its own controls instead;
+  // Windows 默认 integrated mode draws the app icon on top-left and Win11
+  // caption controls on top-right.
   const titlebarStyle = useTitlebarStyle();
   const customControls = needsWindowControls(titlebarStyle);
+  const windowsCaption = needsWindowsCaptionControls(titlebarStyle);
   const trafficLightInset = IS_MAC || customControls;
   const { t, i18n } = useTranslation();
   const firstKey = groups[0]?.items[0]?.key ?? "general";
@@ -998,6 +1013,7 @@ export function SettingsShell({
       <SettingsRail
         ariaLabel={ariaLabel}
         customControls={customControls}
+        windowsCaption={windowsCaption}
         trafficLightInset={trafficLightInset}
         query={query}
         onQueryChange={setQuery}
@@ -1024,6 +1040,9 @@ export function SettingsShell({
         onContentScrolled={setContentScrolled}
         onClose={onClose}
       />
+      {windowsCaption && (
+        <WindowsCaptionControls className="absolute top-0 right-0 z-30" />
+      )}
     </dialog>
   );
 }

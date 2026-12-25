@@ -4,9 +4,9 @@ import Plus from "lucide-react/dist/esm/icons/plus";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ReactNode } from "react";
-import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
+import { needsWindowControls, needsWindowsCaptionControls, useTitlebarStyle } from "@/features/settings/titlebar";
 import { IS_MAC } from "@/lib/platform";
-import { WindowControls } from "@/components/application/window-controls";
+import { WindowControls, WindowsCaptionControls } from "@/components/application/window-controls";
 import { ContextMenu } from "@/components/context-menu";
 import { cx } from "@/utils/cx";
 import { useOptionalSplitDrag } from "../split/drag";
@@ -170,8 +170,10 @@ export function SessionTabStrip({
     splitDrag ? handleDragOut : undefined,
   );
   const titlebarStyle = useTitlebarStyle();
-  // 左侧红绿灯区：macOS 系统原生红绿灯 或 Windows 仿 mac 自绘按钮。
+  // 左侧红绿灯区：macOS 系统原生红绿灯 或 Windows 仿 mac 自绘按钮；
+  // Windows 默认 integrated 模式在右侧渲染 Win11 风格窗口按钮。
   const customControls = needsWindowControls(titlebarStyle);
+  const windowsCaption = needsWindowsCaptionControls(titlebarStyle);
   const [menu, setMenu] = useState<{ x: number; y: number; tab: SessionTabItem } | null>(null);
   const handleShowTabMenu = useCallback((tab: SessionTabItem, position: { x: number; y: number }) => {
     setMenu({ ...position, tab });
@@ -206,6 +208,14 @@ export function SessionTabStrip({
         <div className="flex h-full shrink-0 items-center pl-3 pr-4">
           <WindowControls />
         </div>
+      )}
+      {windowsCaption && trafficLightInset && (
+        <img
+          src="/app-icon.png"
+          alt="CC GUI"
+          className="ml-3 mr-1 size-5 shrink-0 rounded-[5px] select-none"
+          draggable={false}
+        />
       )}
       {leading && <div className="flex h-full shrink-0 items-center pl-2">{leading}</div>}
       <div
@@ -255,6 +265,7 @@ export function SessionTabStrip({
           {actions}
         </div>
       )}
+      {windowsCaption && <WindowsCaptionControls />}
       <TabStripContextMenu
         menu={menuTargetOpen ? menu : null}
         tabs={tabs}

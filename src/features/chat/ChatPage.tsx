@@ -311,7 +311,7 @@ export default function ChatPage() {
         <div
           className={cx(
             "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default",
-            "md:mr-2 md:rounded-2xl md:border md:border-separator-border/75 md:shadow-xs",
+            "md:mr-2 md:rounded-2xl md:border md:border-separator-border/60 md:shadow-xs",
             sidebarCollapsed && "md:ml-2",
           )}
         >
