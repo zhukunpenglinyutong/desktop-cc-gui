@@ -145,11 +145,11 @@ export function SessionTab({
         onShowMenu(tab, { x: e.clientX, y: e.clientY });
       }}
       className={cx(
-        "group relative flex h-8 max-w-48 shrink-0 cursor-default items-center gap-1.5 rounded-lg px-2.5 text-body-medium transition-colors",
+        "group relative flex h-7 max-w-44 shrink-0 cursor-default items-center gap-1.5 rounded-md px-2.5 transition-colors",
         dragged && "opacity-50",
         isActive
-          ? "bg-background-primary-default text-text-primary shadow-xs ring-1 ring-separator-border/60"
-          : "text-text-tertiary hover:bg-background-secondary-hover/80 hover:text-text-secondary",
+          ? "bg-background-primary-default text-caption-1-medium text-text-primary shadow-2xs ring-1 ring-separator-border/55"
+          : "text-caption-1-regular text-text-tertiary hover:bg-background-secondary-hover/75 hover:text-text-secondary",
       )}
     >
       <div
@@ -206,7 +206,7 @@ export function SessionTab({
           isActive ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
         )}
       >
-        <X className="h-3.5 w-3.5" />
+        <X className="size-3" />
       </button>
     </div>
   );

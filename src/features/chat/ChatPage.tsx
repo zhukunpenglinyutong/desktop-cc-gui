@@ -280,7 +280,7 @@ export default function ChatPage() {
                 onClick={toggleSidebarCollapsed}
                 className={PANEL_TOGGLE_CLASSES}
               >
-                <PanelLeftOpen className="size-4" aria-hidden />
+                <PanelLeftOpen className="size-3.5" aria-hidden />
               </button>
             ) : undefined
           }

@@ -43,9 +43,9 @@ function NewTabButton({
             }
           : undefined
       }
-      className="ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-foreground-icon-tertiary opacity-0 transition-opacity hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:opacity-100 group-hover:opacity-100"
+      className="ml-0.5 flex size-6.5 shrink-0 items-center justify-center rounded-md text-foreground-icon-tertiary opacity-0 transition-opacity hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:opacity-100 group-hover:opacity-100"
     >
-      <Plus className="size-4" aria-hidden />
+      <Plus className="size-3.5" aria-hidden />
     </button>
   );
 }
@@ -200,7 +200,7 @@ export function SessionTabStrip({
       data-tauri-drag-region="deep"
       data-tab-strip=""
       className={cx(
-        "flex h-10 shrink-0 items-center bg-transparent select-none",
+        "flex h-9 shrink-0 items-center bg-transparent select-none",
         (IS_MAC || customControls) && trafficLightInset && "pl-[80px]",
       )}
     >
@@ -213,7 +213,7 @@ export function SessionTabStrip({
         <img
           src="/app-icon.png"
           alt="CC GUI"
-          className="ml-3 mr-1 size-5 shrink-0 rounded-[5px] select-none"
+          className="ml-2.5 mr-1 size-4 shrink-0 rounded-[4px] select-none"
           draggable={false}
         />
       )}

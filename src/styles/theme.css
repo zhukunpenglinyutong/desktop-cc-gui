@@ -53,9 +53,10 @@
    * via @fontsource-variable/inter (imported in src/index.css) and exposed to
    * the document as --font-inter (see :root below).
    * --------------------------------------------------------------------------*/
-  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif,
-               "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol",
-               "Noto Color Emoji";
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+               "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
+               "Microsoft YaHei", sans-serif, "Apple Color Emoji", "Segoe UI Emoji",
+               "Segoe UI Symbol", "Noto Color Emoji";
 
   /* Monospace ramp for code blocks: JetBrains Mono Variable, loaded locally
    * via @fontsource-variable/jetbrains-mono and exposed as --font-mono-source.
@@ -194,9 +195,10 @@
    * working. Unlayered host declarations outrank every layer, so the app's
    * font stack (and the settings override of --font-inter / --font-mono-
    * source) always wins. */
-  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif,
-               "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol",
-               "Noto Color Emoji";
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+               "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
+               "Microsoft YaHei", sans-serif, "Apple Color Emoji", "Segoe UI Emoji",
+               "Segoe UI Symbol", "Noto Color Emoji";
   --font-mono: var(--font-mono-source), ui-monospace, "SFMono-Regular", Menlo,
                Consolas, "Liberation Mono", monospace;
   --default-font-family: var(--font-sans);

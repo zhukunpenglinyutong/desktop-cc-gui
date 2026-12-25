@@ -198,7 +198,7 @@ function ThreadItem({
         id && onContextMenu ? (event) => onContextMenu(event, id) : undefined
       }
       className={cx(
-        "group flex w-full items-center gap-2.5 pr-2 pl-9",
+        "group flex w-full items-center gap-1.5 pr-1.5 pl-7",
         filteredOut && "opacity-50",
       )}
     >
@@ -211,7 +211,7 @@ function ThreadItem({
         onPointerDown={startDrag}
         onClick={() => id && onSelect?.(id)}
         className={cx(
-          "flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-lg py-[5px] text-left transition-colors duration-150 ease",
+          "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-[5px] text-left transition-colors duration-150 ease",
           isSelected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
         )}
       >
@@ -226,7 +226,12 @@ function ThreadItem({
         {/* Native title tooltip: hover a moment to read the full title when
             the row truncates it (same pattern as the repo row below). */}
         <span
-          className="min-w-0 flex-1 truncate text-body-2-medium text-text-secondary"
+          className={cx(
+            "min-w-0 flex-1 truncate text-[12.5px]/[18px]",
+            isSelected
+              ? "font-medium text-text-primary"
+              : "font-normal text-text-secondary group-hover:text-text-primary",
+          )}
           title={filteredOut ? `${label}\n${t("chat.engineFilterKeptActive")}` : label}
         >
           {pinned && (
@@ -243,7 +248,7 @@ function ThreadItem({
         <ThreadHoverActions id={id} pinned={pinned} isDraft={isDraft} onAction={onAction} />
       )}
       {time ? (
-        <span className="inline-flex shrink-0 items-center justify-center rounded-sm bg-background-tertiary-default px-1 py-px text-caption-2-medium whitespace-nowrap text-text-secondary group-hover:hidden">
+        <span className="shrink-0 text-caption-2-regular whitespace-nowrap text-text-tertiary tabular-nums group-hover:hidden">
           {time}
         </span>
       ) : null}
@@ -336,7 +341,7 @@ function RepoHeaderRow({
   return (
     <div
       onContextMenu={onContextMenu}
-      className="group flex w-full cursor-pointer items-center gap-2 rounded-lg p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
+      className="group flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 transition-colors duration-150 ease hover:bg-background-secondary-hover"
     >
       <button
         type="button"
@@ -378,7 +383,7 @@ function RepoHeaderRow({
         >
           <WorkspaceAvatar
             path={repo.path}
-            fallback={<Icon className="size-4 text-foreground-icon-secondary" />}
+            fallback={<Icon className="size-[15px] text-foreground-icon-secondary" />}
           />
         </span>
         {dragHandleProps && (
@@ -402,7 +407,7 @@ function RepoHeaderRow({
         <span
           title={repo.originalLabel}
           className={cx(
-            "truncate text-body-2-medium whitespace-nowrap text-text-secondary",
+            "truncate text-body-2-regular whitespace-nowrap text-text-primary/85",
             running && "ml-1.5",
             dimmed && "opacity-50",
           )}

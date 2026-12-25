@@ -97,16 +97,16 @@ export function WindowsCaptionControls({ className }: { className?: string }) {
   const maximized = useWindowMaximized();
 
   const baseButton =
-    "flex h-10 w-11 cursor-default items-center justify-center transition-colors duration-100";
+    "flex h-9 w-11 cursor-default items-center justify-center transition-colors duration-100";
   const neutralHover =
     "text-foreground-icon-secondary hover:bg-background-secondary-hover hover:text-foreground-icon-primary";
 
   return (
     <div
-      className={cx("flex h-10 shrink-0 items-center", className)}
+      className={cx("flex h-9 shrink-0 items-center", className)}
       onDoubleClick={(e) => e.stopPropagation()}
     >
-      <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-separator-border/60" />
+      <span aria-hidden className="mx-1 h-3.5 w-px shrink-0 bg-separator-border/50" />
       <button
         type="button"
         aria-label="最小化"

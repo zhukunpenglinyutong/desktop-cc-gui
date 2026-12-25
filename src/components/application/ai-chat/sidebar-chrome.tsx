@@ -46,7 +46,7 @@ type IconComponent = ComponentType<{
 
 /** Shared look for the icon buttons in the window drag strip. */
 const headerButtonClasses = cx(
-  "flex size-7 cursor-pointer items-center justify-center rounded-lg transition-colors duration-150",
+  "flex size-6.5 cursor-pointer items-center justify-center rounded-md transition-colors duration-150",
   "text-foreground-icon-secondary hover:bg-background-secondary-hover hover:text-foreground-icon-primary",
 );
 
@@ -68,12 +68,12 @@ function NavItem({
   dragLabel?: string;
 }) {
   const rowClass = cx(
-    "flex w-full cursor-pointer items-center gap-2 rounded-lg p-2 transition-colors duration-150 ease",
+    "group flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 transition-colors duration-150 ease",
     "hover:bg-background-secondary-hover",
   );
   const labelContent = (
     <>
-      <span className="text-body-2-medium whitespace-nowrap text-text-secondary">{label}</span>
+      <span className="text-body-2-regular whitespace-nowrap text-text-secondary group-hover:text-text-primary">{label}</span>
       {badge != null && (
         <span className="ml-auto shrink-0 rounded-full bg-background-tertiary-default px-1.5 py-px text-caption-2-medium text-text-tertiary">
           {badge}
@@ -92,7 +92,7 @@ function NavItem({
           onClick={(event) => event.stopPropagation()}
           className="shrink-0 cursor-grab touch-none rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
         >
-          <Icon className="size-4 text-foreground-icon-secondary" aria-hidden />
+          <Icon className="size-[15px] text-foreground-icon-secondary" aria-hidden />
         </button>
         <button
           type="button"
@@ -110,7 +110,7 @@ function NavItem({
       onClick={onClick}
       className={rowClass}
     >
-      <Icon className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
+      <Icon className="size-[15px] shrink-0 text-foreground-icon-secondary" aria-hidden />
       {labelContent}
     </button>
   );
@@ -150,7 +150,7 @@ function SearchPaletteButton({ onOpen }: { onOpen?: () => void }) {
       onClick={onOpen}
       className={headerButtonClasses}
     >
-      <ScanSearch className="size-4" aria-hidden />
+      <ScanSearch className="size-3.5" aria-hidden />
     </button>
   );
 }
@@ -171,19 +171,19 @@ export function SidebarDragStrip({
   return (
     <div
       data-tauri-drag-region="deep"
-      className="flex h-10 w-full shrink-0 items-center justify-between gap-1 px-3"
+      className="flex h-9 w-full shrink-0 items-center justify-between gap-1 px-2.5"
     >
       <div className="flex min-w-0 items-center">
         {needsWindowControls(titlebarStyle) ? (
           <WindowControls />
         ) : needsWindowsCaptionControls(titlebarStyle) ? (
-          <div className="flex min-w-0 items-center gap-2 pl-0.5 select-none">
-            <img src="/app-icon.png" alt="CC GUI" className="size-5 shrink-0 rounded-[5px]" draggable={false} />
-            <span className="truncate text-body-2-medium font-semibold tracking-tight text-text-primary/90">CC GUI</span>
+          <div className="flex min-w-0 items-center gap-1.5 select-none">
+            <img src="/app-icon.png" alt="CC GUI" className="size-4 shrink-0 rounded-[4px]" draggable={false} />
+            <span className="truncate text-caption-1-semibold tracking-tight text-text-secondary">CC GUI</span>
           </div>
         ) : null}
       </div>
-      <div className="flex items-center gap-1">
+      <div className="flex items-center gap-0.5">
         <SearchPaletteButton onOpen={onOpenSearch} />
         <button
           type="button"
@@ -192,7 +192,7 @@ export function SidebarDragStrip({
           onClick={onClose}
           className={headerButtonClasses}
         >
-          <PanelLeft className="size-4 -scale-x-100" aria-hidden />
+          <PanelLeft className="size-3.5 -scale-x-100" aria-hidden />
         </button>
       </div>
     </div>
@@ -264,7 +264,7 @@ export function SidebarPrimaryNav({
       </div>
   );
   return (
-    <nav className="flex w-full shrink-0 flex-col gap-1">
+    <nav className="flex w-full shrink-0 flex-col gap-0.5">
       <NavItem icon={MessageSquarePlus} label={t("chat.newSession")} onClick={onNewSession} />
       <div className="flex items-center">
         <NavItem icon={LayoutGrid} label={t("plugins.hub.title")} onClick={onOpenPlugins} />
@@ -303,7 +303,7 @@ export function SidebarFooter({ onOpenSettings }: { onOpenSettings?: () => void 
   const { t } = useTranslation();
   const remoteActive = useRemoteControl();
   return (
-    <div className="flex w-full shrink-0 flex-col gap-3 px-3 pb-3">
+    <div className="flex w-full shrink-0 flex-col pt-1">
       <div className="relative flex w-full items-center">
         <nav className="flex w-full flex-col gap-1">
           <NavItem icon={Settings} label={t("settings.title")} onClick={onOpenSettings} />

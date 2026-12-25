@@ -19,7 +19,7 @@ export const FONT_CHANGE_EVENT = "ccgui:font-change";
 /** Stored `fontFamily` / `codeFontFamily` value meaning "the uploaded file". */
 export const CUSTOM_FONT_VALUE = "custom";
 
-export const UI_SYSTEM_STACK = 'ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji"';
+export const UI_SYSTEM_STACK = 'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji"';
 export const CODE_SYSTEM_STACK = 'ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace';
 /** Keep in sync with theme.css; also used by canvas consumers without CSS. */
 export const DEFAULT_CODE_FONT_STACK = `"JetBrains Mono Variable", ${CODE_SYSTEM_STACK}`;

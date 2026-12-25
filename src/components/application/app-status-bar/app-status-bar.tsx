@@ -114,7 +114,7 @@ export function AppStatusBar() {
 
   return (
     <div
-      className="flex h-7 shrink-0 items-center justify-end bg-transparent px-3 text-caption-1-medium text-text-tertiary select-none max-md:hidden"
+      className="flex h-6 shrink-0 items-center justify-end bg-transparent px-3 text-caption-2-regular text-text-tertiary select-none max-md:hidden"
     >
       {startItems.length > 0 && (
         <div className="me-auto flex min-w-0 items-center gap-3">
@@ -147,7 +147,7 @@ export function AppStatusBar() {
               : undefined
           }
         >
-          <Activity className="size-3.5 shrink-0 text-foreground-icon-tertiary" aria-hidden />
+          <Activity className="size-3 shrink-0 text-foreground-icon-tertiary" aria-hidden />
           <span className="whitespace-nowrap">
             {t("statusbar.performance")}
             {metrics ? ` ${formatMb(metrics.memoryBytes)} MB` : ""}
@@ -166,7 +166,7 @@ export function AppStatusBar() {
             className={iconButton}
             onClick={() => changeZoom(zoomPct - ZOOM_STEP)}
           >
-            <Minus className="size-3.5" aria-hidden />
+            <Minus className="size-3" aria-hidden />
           </button>
           <button
             type="button"
@@ -184,7 +184,7 @@ export function AppStatusBar() {
             className={iconButton}
             onClick={() => changeZoom(zoomPct + ZOOM_STEP)}
           >
-            <Plus className="size-3.5" aria-hidden />
+            <Plus className="size-3" aria-hidden />
           </button>
         </span>
         )}
@@ -203,7 +203,7 @@ export function AppStatusBar() {
             icon={RefreshCw}
             feedback={syncFeedback}
             spin
-            iconClassName="size-3.5"
+            iconClassName="size-3"
           />
         </button>
 

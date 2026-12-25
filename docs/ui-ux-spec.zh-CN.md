@@ -33,6 +33,8 @@
 
 ## 2. 设计基础
 
+- **桌面聊天外壳尺寸**：Windows 一体化融合顶栏固定为 36px（Tailwind `h-9`），其下页签条固定为 28px；聊天默认侧栏宽度为 228px。设置页 Windows 顶部拖拽带与融合顶栏同样使用 36px（`settings-shell.tsx` 的 `windowsCaption` 分支）。这些尺寸由 `ChatPage.tsx`、`SessionTabStrip.tsx`、`ai-chat-sidebar.tsx` 与 `settings-shell.tsx` 共同维护，修改时需同步布局测试与本文。
+
 - **Pi / OMP 订阅登出**：设置页仅在 OAuth 状态为已授权时显示登出入口。OMP 的「登出」经确认后在新终端执行对应供应商命令；Pi 的「前往登出」经确认后打开 CLI 的 `/logout` 选择器，不替用户选账号。终端命令发出不等于登出成功；授权状态以重新读取 CLI 凭据为准。实现：`PiFamilyOauthSection.tsx`、`PiFamilyAuthSection.tsx`、`piFamilyLogin.ts`。
 - **CodeBuddy 终端登录只报真实已交付**：设置 → CLI 管理 → CodeBuddy 的「终端登录」要求当前有活动工作区，不回退到侧栏首个工作区；每次只创建一个专用终端页签。启动命令与 `/login` 两次写入都需成功，且后者只在 CLI readiness 输出到达后发送；等待有界，PTY 消失、超时或写入失败都关闭本次新建的页签并在设置页显示失败，不把命令未交付当作成功。账号区不显示登录状态、不探测系统凭据存储（不运行 `cmdkey /list`、`security find-generic-password`、`secret-tool search`；1.2.0 曾因隐藏窗口反复枚举凭据被终端安全软件判为凭据窃取），只给中性说明「登录状态由 CLI 自行管理」与「终端登录」按钮，引擎禁用与否都不触发任何探测（回归：`CodeBuddyAuthSection.test.tsx`、`engine::codebuddy` 的 `never_spawns_credential_store_tools`）。自定义 CLI 路径按原生宿主平台及实际终端 shell 转义，Web 访问端不得按浏览器系统猜测。实现：`codebuddyLogin.ts`、`terminalLogin.ts`、`CodeBuddyAuthSection.tsx`。
 

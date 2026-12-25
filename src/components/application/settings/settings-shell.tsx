@@ -563,7 +563,7 @@ function SettingsRail({
         data-tauri-drag-region="deep"
         className={cx(
           "hidden w-full shrink-0 items-center md:flex md:-mb-3",
-          windowsCaption ? "h-10 px-1" : trafficLightInset ? "h-6.25" : "h-3",
+          windowsCaption ? "h-9 px-1" : trafficLightInset ? "h-6.25" : "h-3",
         )}
       >
         {customControls ? (

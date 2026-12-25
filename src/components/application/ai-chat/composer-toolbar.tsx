@@ -57,9 +57,9 @@ export function ComposerToolbar({
           type="button"
           aria-label={t("chat.stop")}
           onClick={() => onStop?.()}
-          className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-button-primary p-2 transition-opacity duration-200 ease"
+          className="flex size-7.5 shrink-0 cursor-pointer items-center justify-center rounded-full bg-button-primary p-0 transition-opacity duration-200 ease"
         >
-          <CircleStop className="size-5 text-text-white" aria-hidden />
+          <CircleStop className="size-4 text-text-white" aria-hidden />
         </button>
       ) : disabledReason ? (
         // 前置条件未满足（无会话/无工作区）：保持可 hover、可聚焦，把原因
@@ -80,14 +80,14 @@ export function ComposerToolbar({
                 onSend();
               }}
               className={cx(
-                "flex size-9 shrink-0 items-center justify-center rounded-full bg-button-primary p-2 transition-opacity duration-200 ease",
+                "flex size-7.5 shrink-0 items-center justify-center rounded-full bg-button-primary p-0 transition-opacity duration-200 ease",
                 // 键盘可达正是这条分支的意义（原生 disabled 收不到 focus），
                 // 所以焦点环必须显式给上。
                 "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
                 disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
               )}
             >
-              <ArrowUp className="size-5 text-text-white" aria-hidden />
+              <ArrowUp className="size-4 text-text-white" aria-hidden />
             </button>
           </Focusable>
           <TooltipContent>{disabledReason}</TooltipContent>
@@ -99,13 +99,13 @@ export function ComposerToolbar({
           disabled={disabled}
           onClick={onSend}
           className={cx(
-            "flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-button-primary p-2 transition-opacity duration-200 ease",
+            "flex size-7.5 shrink-0 cursor-pointer items-center justify-center rounded-full bg-button-primary p-0 transition-opacity duration-200 ease",
             // 与上面那条禁用分支统一到 opacity-50（§3：禁用态 50~60）：同一个
             // 发送键不该因为「有没有解释」而在两种灰之间跳。
             disabled && "cursor-not-allowed opacity-50",
           )}
         >
-          <ArrowUp className="size-5 text-text-white" aria-hidden />
+          <ArrowUp className="size-4 text-text-white" aria-hidden />
         </button>
       )}
     </div>

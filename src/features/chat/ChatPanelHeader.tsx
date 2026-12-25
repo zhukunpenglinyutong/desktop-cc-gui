@@ -60,9 +60,9 @@ export function ChatPanelHeader({
         className={cx(PANEL_TOGGLE_CLASSES, "mx-1.5")}
       >
         {panelCollapsed ? (
-          <PanelRightOpen className="size-4" aria-hidden />
+          <PanelRightOpen className="size-3.5" aria-hidden />
         ) : (
-          <PanelRightClose className="size-4" aria-hidden />
+          <PanelRightClose className="size-3.5" aria-hidden />
         )}
       </button>
       {
