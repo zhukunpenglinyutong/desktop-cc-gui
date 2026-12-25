@@ -205,6 +205,25 @@ fn build_windows_extra_search_paths(
 ) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
 
+    // Official native installer locations take priority over legacy npm global
+    // shims so an outdated npm copy in %APPDATA%\npm cannot shadow a newly
+    // installed native binary when neither is in the inherited process PATH.
+    if let Some(local_app_data) = local_app_data {
+        let programs_root = local_app_data.join("Programs");
+        if programs_root.is_dir() {
+            // Official OpenAI Codex Windows installer layout:
+            // %LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe.
+            paths.push(programs_root.join("OpenAI\\Codex\\bin"));
+        }
+    }
+    if let Some(user_profile) = user_profile {
+        paths.push(user_profile.join(".local\\bin"));
+    }
+    if let Some(local_app_data) = local_app_data {
+        // Official OMP CLI Windows installer layout: %LOCALAPPDATA%\omp\omp.exe.
+        paths.push(local_app_data.join("omp"));
+    }
+
     if let Some(appdata) = appdata {
         // npm -g default prefix on Windows (%APPDATA%\npm).
         paths.push(appdata.join("npm"));
@@ -212,7 +231,6 @@ fn build_windows_extra_search_paths(
     if let Some(user_profile) = user_profile {
         // Fallback: npm global install path via USERPROFILE.
         paths.push(user_profile.join("AppData\\Roaming\\npm"));
-        paths.push(user_profile.join(".local\\bin"));
         paths.push(user_profile.join(".codex-cli\\bin"));
         paths.push(user_profile.join(".local\\share\\mise\\shims"));
         // Hermes ships dsh as a Node-global bin, same layout as ~/.hermes/node/bin.
@@ -271,8 +289,6 @@ fn build_windows_extra_search_paths(
         }
     }
     if let Some(local_app_data) = local_app_data {
-        // Official OMP CLI Windows installer layout: %LOCALAPPDATA%\omp\omp.exe.
-        paths.push(local_app_data.join("omp"));
         // Hermes prefixes also live under %LOCALAPPDATA% (per-shell layout);
         // dsh ships as a Node-global bin there.
         paths.push(local_app_data.join("hermes\\node"));
@@ -293,10 +309,6 @@ fn build_windows_extra_search_paths(
         let programs_root = local_app_data.join("Programs");
         if programs_root.is_dir() {
             paths.push(programs_root.join("nodejs"));
-            // Official OpenAI Codex Windows installer layout:
-            // %LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe. The installer
-            // only appends to User PATH, which a stale-PATH GUI process misses.
-            paths.push(programs_root.join("OpenAI\\Codex\\bin"));
             if let Ok(entries) = std::fs::read_dir(&programs_root) {
                 for entry in entries.flatten() {
                     let candidate = entry.path();
@@ -434,21 +446,26 @@ fn get_extra_search_paths() -> Vec<PathBuf> {
 
     #[cfg(windows)]
     {
+        // Live User/Machine PATH comes first: it reflects the user's current
+        // precedence and installs made while the app was running, ahead of
+        // static fallback directories.
+        for path in registry_environment_paths() {
+            push_unique_path(&mut paths, path);
+        }
         let appdata = std::env::var("APPDATA").ok();
         let user_profile = std::env::var("USERPROFILE").ok();
         let local_app_data = std::env::var("LOCALAPPDATA").ok();
         let program_files = std::env::var("ProgramFiles").ok();
         let program_files_x86 = std::env::var("ProgramFiles(x86)").ok();
-        paths.extend(build_windows_extra_search_paths(
+        for path in build_windows_extra_search_paths(
             appdata.as_deref().map(Path::new),
             user_profile.as_deref().map(Path::new),
             local_app_data.as_deref().map(Path::new),
             program_files.as_deref().map(Path::new),
             program_files_x86.as_deref().map(Path::new),
-        ));
-        // Live User/Machine PATH: it reflects installs made while the
-        // app was running, which the inherited process PATH snapshot misses.
-        paths.extend(registry_environment_paths());
+        ) {
+            push_unique_path(&mut paths, path);
+        }
     }
     #[cfg(not(windows))]
     {
@@ -1166,5 +1183,38 @@ mod tests {
             "/definitely/missing/claude"
         };
         assert_eq!(resolve_launchable_cli_binary(missing), missing);
+    }
+
+    #[test]
+    fn windows_extra_search_paths_prioritize_native_installers_over_npm() {
+        let temp = std::env::temp_dir().join(format!("ccgui-native-order-{}", uuid::Uuid::new_v4()));
+        let programs = temp.join("Programs");
+        std::fs::create_dir_all(&programs).expect("create Programs dir");
+        let appdata = Path::new(r"C:\Users\demo\AppData\Roaming");
+        let user_profile = Path::new(r"C:\Users\demo");
+
+        let paths =
+            build_windows_extra_search_paths(Some(appdata), Some(user_profile), Some(&temp), None, None);
+        let codex_native = programs.join("OpenAI\\Codex\\bin");
+        let local_bin = user_profile.join(".local\\bin");
+        let npm_global = appdata.join("npm");
+
+        let codex_idx = paths
+            .iter()
+            .position(|p| p == &codex_native)
+            .expect("missing codex native dir");
+        let local_bin_idx = paths
+            .iter()
+            .position(|p| p == &local_bin)
+            .expect("missing .local\\bin");
+        let npm_idx = paths
+            .iter()
+            .position(|p| p == &npm_global)
+            .expect("missing npm global dir");
+
+        assert!(codex_idx < npm_idx, "codex native dir must precede npm global dir");
+        assert!(local_bin_idx < npm_idx, ".local\\bin must precede npm global dir");
+
+        let _ = std::fs::remove_dir_all(temp);
     }
 }

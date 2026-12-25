@@ -223,6 +223,10 @@ fn checked_engine(engine: &str) -> Result<String, String> {
 #[tauri::command]
 pub async fn cli_version_status(engine: String) -> Result<CliVersionStatus, String> {
     let engine = checked_engine(&engine)?;
+    // Always refresh the cached search paths on explicit version probes
+    // (including post-install refreshes) so upgraded binaries are found
+    // immediately instead of hitting a stale 30s PATH snapshot.
+    crate::engine::resolve::clear_search_paths_cache();
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = crate::engine::engine_bin(&settings, &engine);
     let package = npm_package(&engine);
@@ -311,6 +315,9 @@ pub async fn cli_update(
     let kind = update_kind(&engine, &bin).unwrap_or("none");
     match run_location(kind) {
         Some(RunLocation::App) => {
+            if engine == "opencode" {
+                state.opencode_server.kill_spawned();
+            }
             let package = npm_package(&engine).expect("npm kind implies package");
             run_npm_install(package, &reporter).await?;
         }
@@ -323,8 +330,11 @@ pub async fn cli_update(
         }
         None => return Err(format!("{engine} 不支持一键安装/更新。")),
     }
-    // Fresh local version after the install.
-    let probe = probe_local_version(&bin).await;
+    // Clear the cached PATH and re-resolve the binary before probing so an
+    // upgrade that replaces or shadows the old location reports the new build.
+    crate::engine::resolve::clear_search_paths_cache();
+    let fresh_bin = crate::engine::engine_bin(&settings, &engine);
+    let probe = probe_local_version(&fresh_bin).await;
     Ok(UpdateResult {
         ok: true,
         version: probe.version,
@@ -402,14 +412,25 @@ fn native_manual_command(engine: &str, windows: bool) -> String {
     }
 }
 
-/// `%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`, resolved
-/// here so the typed line never depends on command lookup.
+/// Preferred PowerShell executable on Windows (`pwsh.exe` when installed,
+/// otherwise `%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`),
+/// resolved here so the typed line never depends on command lookup.
 fn windows_powershell_path() -> String {
-    let root = std::env::var("SystemRoot")
-        .ok()
-        .filter(|root| !root.trim().is_empty())
-        .unwrap_or_else(|| "C:\\Windows".to_string());
-    format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", root.trim_end_matches('\\'))
+    #[cfg(windows)]
+    {
+        crate::terminal::preferred_windows_powershell()
+    }
+    #[cfg(not(windows))]
+    {
+        let root = std::env::var("SystemRoot")
+            .ok()
+            .filter(|root| !root.trim().is_empty())
+            .unwrap_or_else(|| "C:\\Windows".to_string());
+        format!(
+            "{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            root.trim_end_matches('\\')
+        )
+    }
 }
 
 /// The exact line typed into the built-in terminal: the official installer
@@ -424,16 +445,21 @@ fn native_terminal_line(engine: &str, shell: ShellKind, windows: bool) -> String
     if windows {
         // The terminal opens in the workspace, and cmd resolves a bare name
         // from the current directory before PATH: `powershell` could run a
-        // repo-planted powershell.bat. Always spell out the system binary.
+        // repo-planted powershell.bat. Always spell out the absolute binary.
+        // Enable TLS 1.2 explicitly so Windows PowerShell 5.1 does not fail
+        // HTTPS handshakes with modern installer endpoints (harmless on pwsh).
+        const TLS12_PREFIX: &str =
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072";
+        let ps_install = format!("{TLS12_PREFIX}; irm {ps1} | iex");
         let exe = windows_powershell_path();
-        let args = format!("-NoProfile -Command \"irm {ps1} | iex\"");
+        let args = format!("-NoProfile -Command \"{ps_install}\"");
         let quoted_backslash = format!("\"{exe}\" {args}");
         let quoted_slash = format!("'{}' {args}", exe.replace('\\', "/"));
         // cmd expands %errorlevel% before the line runs, so branch on the
         // result instead; `^_` keeps the typed text from matching the marker.
         let cmd_marker = &marker[..marker.len() - 1];
         match shell {
-            ShellKind::PowerShell => format!("irm {ps1} | iex; {ps_status}"),
+            ShellKind::PowerShell => format!("{ps_install}; {ps_status}"),
             ShellKind::Cmd => format!(
                 "{quoted_backslash} && echo {cmd_marker}^_0 || echo {cmd_marker}^_1"
             ),
@@ -886,17 +912,23 @@ mod tests {
         );
         // The terminal opens in the workspace and cmd resolves commands from
         // the current directory first: a bare `powershell` would run a
-        // repo-planted powershell.bat. Always the absolute system path.
-        // SystemRoot varies in case (C:\\WINDOWS on many machines).
+        // repo-planted powershell.bat. Always the absolute path (pwsh when
+        // installed, otherwise Windows PowerShell 5.1).
         let exe = windows_powershell_path();
-        assert!(exe.ends_with("\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"), "{exe}");
+        let lower_exe = exe.to_ascii_lowercase();
+        assert!(
+            lower_exe.ends_with("\\pwsh.exe")
+                || lower_exe.ends_with("\\system32\\windowspowershell\\v1.0\\powershell.exe"),
+            "{exe}"
+        );
+        let tls12 = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072";
         assert_eq!(
             native_terminal_line("claude", ShellKind::Cmd, true),
-            format!("\"{exe}\" -NoProfile -Command \"irm https://claude.ai/install.ps1 | iex\" && echo __CCGUI_CLI_DONE_^_0 || echo __CCGUI_CLI_DONE_^_1")
+            format!("\"{exe}\" -NoProfile -Command \"{tls12}; irm https://claude.ai/install.ps1 | iex\" && echo __CCGUI_CLI_DONE_^_0 || echo __CCGUI_CLI_DONE_^_1")
         );
         assert_eq!(
             native_terminal_line("claude", ShellKind::Posix, true),
-            format!("'{}' -NoProfile -Command \"irm https://claude.ai/install.ps1 | iex\"; echo \"__CCGUI_CLI_DONE__$?\"", exe.replace('\\', "/"))
+            format!("'{}' -NoProfile -Command \"{tls12}; irm https://claude.ai/install.ps1 | iex\"; echo \"__CCGUI_CLI_DONE__$?\"", exe.replace('\\', "/"))
         );
         for kind in [ShellKind::Cmd, ShellKind::Posix, ShellKind::Fish, ShellKind::Other] {
             let line = native_terminal_line("codex", kind, true);
@@ -904,7 +936,7 @@ mod tests {
         }
         assert_eq!(
             native_terminal_line("codex", ShellKind::PowerShell, true),
-            "irm https://chatgpt.com/codex/install.ps1 | iex; \"__CCGUI_CLI_DONE__$(if ($?) { 0 } else { 1 })\""
+            format!("{tls12}; irm https://chatgpt.com/codex/install.ps1 | iex; \"__CCGUI_CLI_DONE__$(if ($?) {{ 0 }} else {{ 1 }})\"")
         );
         // Unknown shells get the bare official command: no marker syntax to
         // get wrong, completion is then picked up when the tab closes.

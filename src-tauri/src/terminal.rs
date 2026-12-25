@@ -35,10 +35,64 @@ struct TerminalOutput {
     data: String,
 }
 
+#[cfg(any(windows, test))]
+fn select_windows_powershell_from(
+    candidates: &[std::path::PathBuf],
+    fallback_system_root: &str,
+) -> String {
+    if let Some(found) = candidates
+        .iter()
+        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+    {
+        return found.to_string_lossy().into_owned();
+    }
+    let root = if fallback_system_root.trim().is_empty() {
+        "C:\\Windows"
+    } else {
+        fallback_system_root.trim().trim_end_matches('\\')
+    };
+    format!("{root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+}
+
+/// Preferred PowerShell executable on Windows, always as an absolute path:
+/// PowerShell 7 (`pwsh.exe`) when installed, otherwise Windows PowerShell 5.1.
+#[cfg(windows)]
+pub(crate) fn preferred_windows_powershell() -> String {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+        candidates.push(std::path::PathBuf::from(pf).join(r"PowerShell\7\pwsh.exe"));
+    }
+    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)").filter(|v| !v.is_empty()) {
+        candidates.push(std::path::PathBuf::from(pf86).join(r"PowerShell\7\pwsh.exe"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        candidates.push(std::path::PathBuf::from(local).join(r"Microsoft\WindowsApps\pwsh.exe"));
+    }
+    if let Some(found) = crate::engine::resolve::find_cli_binary("pwsh", None) {
+        if found.is_absolute() {
+            candidates.push(found);
+        }
+    }
+    let system_root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|root| !root.trim().is_empty())
+        .unwrap_or_else(|| "C:\\Windows".to_string());
+    candidates.push(
+        std::path::PathBuf::from(system_root.trim_end_matches('\\'))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    );
+    select_windows_powershell_from(&candidates, &system_root)
+}
+
 fn default_shell_path() -> String {
     #[cfg(windows)]
     {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+        let ps = preferred_windows_powershell();
+        if std::path::Path::new(&ps).is_file() {
+            ps
+        } else {
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+        }
     }
     #[cfg(not(windows))]
     {
@@ -144,6 +198,17 @@ fn build_shell_command(shell: &str, cwd: &std::path::Path) -> CommandBuilder {
     cmd.env("LANG", &locale);
     cmd.env("LC_ALL", &locale);
     cmd.env("LC_CTYPE", &locale);
+    // Merge the live CLI search PATH (including Windows registry User/Machine
+    // PATH) so newly installed or upgraded CLIs are visible immediately
+    // without restarting the app.
+    let existing_path = cmd
+        .iter_full_env_as_str()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| std::ffi::OsString::from(normalize_env_value(value)));
+    cmd.env(
+        "PATH",
+        crate::engine::resolve::merge_cli_search_path(existing_path.as_deref()),
+    );
     normalize_command_env(&mut cmd);
     cmd
 }
@@ -465,5 +530,63 @@ mod tests {
         let _ = child.kill();
 
         assert!(!value.contains('\0'), "NUL survived: {value:?}");
+    }
+
+    #[test]
+    fn select_windows_powershell_prefers_pwsh_over_windows_powershell() {
+        let root = std::env::temp_dir().join(format!("ccgui-ps-select-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let pwsh = root.join("pwsh.exe");
+        let winps = root.join("powershell.exe");
+        std::fs::write(&pwsh, b"").expect("create pwsh");
+        std::fs::write(&winps, b"").expect("create powershell");
+
+        assert_eq!(
+            select_windows_powershell_from(&[pwsh.clone(), winps.clone()], r"C:\Windows"),
+            pwsh.to_string_lossy()
+        );
+        std::fs::remove_file(&pwsh).expect("remove pwsh");
+        assert_eq!(
+            select_windows_powershell_from(&[pwsh.clone(), winps.clone()], r"C:\Windows"),
+            winps.to_string_lossy()
+        );
+        std::fs::remove_file(&winps).expect("remove powershell");
+        assert_eq!(
+            select_windows_powershell_from(&[pwsh, winps], r"C:\Windows"),
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn build_shell_command_merges_cli_search_path() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let cmd = build_shell_command(&default_shell_path(), &cwd);
+        let path = cmd
+            .iter_full_env_as_str()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.to_string())
+            .expect("PATH present on shell command");
+        let actual_dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+        let expected_path = crate::engine::resolve::cli_search_path();
+        for dir in std::env::split_paths(&expected_path) {
+            assert!(
+                actual_dirs.iter().any(|existing| {
+                    #[cfg(windows)]
+                    {
+                        existing
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&dir.to_string_lossy())
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        existing == &dir
+                    }
+                }),
+                "missing CLI search dir {:?} in shell PATH {:?}",
+                dir,
+                actual_dirs
+            );
+        }
     }
 }
