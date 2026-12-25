@@ -171,7 +171,7 @@ export function SidebarDragStrip({
   return (
     <div
       data-tauri-drag-region="deep"
-      className="flex h-10 w-full shrink-0 items-center justify-between gap-1 border-b border-separator-border px-3"
+      className="flex h-10 w-full shrink-0 items-center justify-between gap-1 px-3"
     >
       <div className="flex min-w-0 items-center">
         {needsWindowControls(titlebarStyle) && <WindowControls />}

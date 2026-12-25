@@ -212,7 +212,7 @@ export default function ChatPage() {
     <SplitDragProvider>
     <div
       className={cx(
-        "relative flex h-dvh w-full overflow-hidden bg-background-primary-default",
+        "relative flex h-dvh w-full overflow-hidden bg-background-secondary-default",
         // Phones with `viewport-fit=cover` (index.html) lay the app under the
         // status bar/notch: without the inset the tab strip — and with it the
         // only way to switch sessions — sits behind the iOS chrome, which is
@@ -221,7 +221,7 @@ export default function ChatPage() {
         "pt-[env(safe-area-inset-top)]",
         // Same for the home indicator: it overlays AppStatusBar otherwise.
         "pb-[env(safe-area-inset-bottom)]",
-        NEEDS_TITLEBAR_HAIRLINE && titlebarStyle === "native" && "border-t border-separator-border",
+        NEEDS_TITLEBAR_HAIRLINE && titlebarStyle === "native" && "border-t border-separator-border/60",
         dragging && "cursor-col-resize select-none",
       )}
     >
@@ -256,7 +256,7 @@ export default function ChatPage() {
         onNewWorktree={handleNewWorktree}
         onDeleteWorktree={handleDeleteWorktree}
       />
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default md:border-l md:border-separator-border/60">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-transparent">
         <SessionTabStrip
           tabs={tabItems}
           activeKey={activeTabKey}
@@ -309,45 +309,53 @@ export default function ChatPage() {
         )}
 
         <div
-          id="center-tabpanel"
-          role="tabpanel"
-          ref={centerRowRef}
-          className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
+          className={cx(
+            "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default",
+            "md:mr-2 md:rounded-2xl md:border md:border-separator-border/75 md:shadow-xs",
+            sidebarCollapsed && "md:ml-2",
+          )}
         >
-          <ChatCenterPane
-            active={active}
-            engines={engines}
-            workspaces={workspaces}
-            startNewChat={startNewChat}
-            composerInputRef={composerInputRef}
-            openFiles={openFiles}
-            activeFilePath={activeFilePath}
-            browserTabs={browserTabs}
-            activeBrowserId={activeBrowserId}
-            pluginTabs={pluginTabs}
-            activePluginTabId={activePluginTabId}
-            pluginHubOpen={pluginHubOpen}
-            pluginHubActive={pluginHubActive}
-            missionOpen={missionOpen}
-            missionActive={missionActive}
-            notesOpen={notesOpen}
-            notesActive={notesActive}
-            diffView={diffView}
-            diffStatus={diffStatus}
-            closeDiff={closeDiff}
-          />
-          <ChatSidePanel
-            active={active}
-            panelRef={panelRef}
-            panelWidth={panelWidthEffective}
-            panelCollapsed={panelCollapsedEffective}
-            dragging={dragging}
-            panelTab={panelTab}
-            onResizeStart={handleResizeStart("panel")}
-            overlay={panelOverlay}
-          />
+          <div
+            id="center-tabpanel"
+            role="tabpanel"
+            ref={centerRowRef}
+            className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
+          >
+            <ChatCenterPane
+              active={active}
+              engines={engines}
+              workspaces={workspaces}
+              startNewChat={startNewChat}
+              composerInputRef={composerInputRef}
+              openFiles={openFiles}
+              activeFilePath={activeFilePath}
+              browserTabs={browserTabs}
+              activeBrowserId={activeBrowserId}
+              pluginTabs={pluginTabs}
+              activePluginTabId={activePluginTabId}
+              pluginHubOpen={pluginHubOpen}
+              pluginHubActive={pluginHubActive}
+              missionOpen={missionOpen}
+              missionActive={missionActive}
+              notesOpen={notesOpen}
+              notesActive={notesActive}
+              diffView={diffView}
+              diffStatus={diffStatus}
+              closeDiff={closeDiff}
+            />
+            <ChatSidePanel
+              active={active}
+              panelRef={panelRef}
+              panelWidth={panelWidthEffective}
+              panelCollapsed={panelCollapsedEffective}
+              dragging={dragging}
+              panelTab={panelTab}
+              onResizeStart={handleResizeStart("panel")}
+              overlay={panelOverlay}
+            />
+          </div>
+          {active && <TerminalDock workspacePath={active.workspacePath} />}
         </div>
-        {active && <TerminalDock workspacePath={active.workspacePath} />}
         <AppStatusBar />
       </div>
 

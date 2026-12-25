@@ -148,8 +148,8 @@ export function SessionTab({
         "group relative flex h-8 max-w-48 shrink-0 cursor-default items-center gap-1.5 rounded-lg px-2.5 text-body-medium transition-colors",
         dragged && "opacity-50",
         isActive
-          ? "bg-background-secondary-default/70 text-text-primary"
-          : "text-text-tertiary hover:bg-background-secondary-hover hover:text-text-secondary",
+          ? "bg-background-primary-default text-text-primary shadow-xs ring-1 ring-separator-border/60"
+          : "text-text-tertiary hover:bg-background-secondary-hover/80 hover:text-text-secondary",
       )}
     >
       <div

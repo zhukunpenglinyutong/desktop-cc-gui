@@ -79,7 +79,6 @@ export function ChatPanelHeader({
             // Width is mutated imperatively during panel drags.
             !dragging &&
               "transition-[width] duration-200 ease-out motion-reduce:transition-none",
-            !panelCollapsed && "border-l border-separator-border",
           )}
           style={{ width: panelCollapsed ? 0 : panelWidth }}
         >

@@ -138,12 +138,12 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
           aria-label={t("chat.resizeSidebar")}
           title={t("chat.resizeSidebar")}
           onPointerDown={onResizeStart}
-          className="group absolute inset-y-0 z-30 w-2 -translate-x-1/2 cursor-col-resize touch-none max-md:hidden"
+          className="group absolute inset-y-0 z-30 w-2 -translate-x-1/2 cursor-col-resize touch-none outline-none max-md:hidden"
           style={{ left: width }}
         >
           <span
             className={cx(
-              "absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 rounded-full bg-accent-300 opacity-0 transition-opacity group-hover:opacity-100",
+              "absolute inset-y-3 left-1/2 w-0.5 -translate-x-1/2 rounded-full bg-border-focus-ring/65 opacity-0 transition-opacity group-hover:opacity-100",
               dragging === "sidebar" && "opacity-100",
             )}
           />

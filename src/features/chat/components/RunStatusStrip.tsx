@@ -587,7 +587,7 @@ function SubagentRows({ steps }: { steps: AgentTaskStep[] }) {
                 data-agent-step-key={step.key}
                 onClick={() => setOpenKey(step.key)}
                 title={step.label}
-                className="grid w-full cursor-pointer grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded px-2 py-1.5 text-left transition-colors hover:bg-background-tertiary-default/50"
+                className="grid w-full cursor-pointer grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded-lg px-2 py-1.5 text-left outline-none transition-colors hover:bg-background-tertiary-default/50 focus-visible:ring-2 focus-visible:ring-border-focus-ring"
               >
                 <div className="flex items-center justify-center">
                   <BreathingDot active={!complete} />
@@ -812,39 +812,57 @@ function AgentRail({ steps }: { steps: AgentTaskStep[] }) {
   const { t } = useTranslation();
   const [collapsed, setCollapsed] = useState(false);
   const [width, setWidth] = useState(288);
+  const [dragging, setDragging] = useState(false);
   const resize = (value: number) => setWidth(Math.max(240, Math.min(360, value)));
   const active = steps.filter((step) => step.state === "active");
   if (!active.length) return null;
   return (
     <aside aria-label={t("chat.subagentPill")}
-      style={{ width: collapsed ? 48 : width }}
-      className="relative flex h-full flex-col border-l border-separator-border/60 pt-3">
+      style={{ width: collapsed ? 44 : width }}
+      className={cx(
+        "relative flex h-full flex-col border-l border-separator-border/55 bg-background-secondary-default/40 pt-2.5",
+        !dragging && "transition-[width] duration-200 ease-out motion-reduce:transition-none",
+      )}>
       {!collapsed && (
         <div role="separator" aria-orientation="vertical" tabIndex={0}
           aria-label={t("chat.resizePanel")} aria-valuemin={240} aria-valuemax={360} aria-valuenow={width}
-          className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize touch-none focus-visible:bg-background-secondary-hover"
+          className="group absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize touch-none outline-none"
           onPointerDown={(event) => {
-            if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
+            if (event.button === 0) {
+              setDragging(true);
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }
           }}
           onPointerMove={(event) => {
             if (event.currentTarget.hasPointerCapture(event.pointerId)) {
               resize(event.currentTarget.parentElement!.getBoundingClientRect().right - event.clientX);
             }
           }}
+          onPointerUp={() => setDragging(false)}
+          onPointerCancel={() => setDragging(false)}
+          onLostPointerCapture={() => setDragging(false)}
           onKeyDown={(event) => {
             if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
             event.preventDefault();
             resize(width + (event.key === "ArrowLeft" ? 16 : -16));
           }}
-        />
+        >
+          <span
+            aria-hidden
+            className={cx(
+              "pointer-events-none absolute inset-y-3 left-1/2 w-0.5 -translate-x-1/2 rounded-full bg-border-focus-ring/70 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100",
+              dragging && "opacity-100",
+            )}
+          />
+        </div>
       )}
       <button type="button" aria-expanded={!collapsed} aria-label={t("chat.subagentPill")}
-        className="mx-2 flex h-8 shrink-0 items-center justify-center gap-2 rounded-lg px-2 text-body-medium text-text-secondary hover:bg-background-secondary-hover"
+        className="mx-2 flex h-8 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg px-2 text-body-medium text-text-secondary outline-none transition-colors hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
         onClick={() => setCollapsed(!collapsed)}>
         <BotIcon />
         {!collapsed && <>
           {t("chat.subagentPill")}
-          <span className="mr-auto text-caption-1-medium text-text-tertiary">{active.length}</span>
+          <span className="mr-auto rounded-full bg-background-tertiary-default/80 px-1.5 py-px text-caption-2-medium text-text-secondary">{active.length}</span>
           <span aria-hidden>›</span>
         </>}
       </button>
