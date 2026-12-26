@@ -456,6 +456,14 @@ movement from newly appended lines is reported separately, not treated as
 proof of flicker. The existing manual fold and end-of-thinking fold setting
 are unaffected by removing the live 2,000-character window.
 
+Open `/tests/browser/send-follow.html?case=send` in a browser at 1024×800 or
+larger. Each case runs automatically and reports PASS or FAIL below the chat.
+Repeat with `queue`, `manual`, `grant`, `reject`, `toc`, `search`, `prepend`,
+`late` and `tabs`. These exercise the real composer, store and virtual list
+with simulated send acknowledgements and streaming events. They check
+the bottom gap after layout changes, search and directory navigation, and
+preservation of reading position after rejection, scrolling or a tab switch.
+
 Open `/tests/browser/tail-pin.html` for high-rate streaming scroll regression.
 Click `Replay 100 chars / 144ms`: the production Markdown renderer, virtualizer,
 and follow hooks receive 100-character bursts every 144ms (a synthetic burst
