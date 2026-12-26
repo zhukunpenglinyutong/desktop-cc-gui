@@ -37,6 +37,8 @@ export const en: Messages = {
     continue: "Keep using",
   },
   common: {
+    webDisconnected: "Disconnected from the desktop app.",
+    webInvalidResponse: "The desktop app returned an incomplete or invalid response.",
     confirm: "Confirm",
     showPassword: "Show password",
     hidePassword: "Hide password",
@@ -245,6 +247,7 @@ export const en: Messages = {
     followupReplyFailed: "Could not respond to a background question from Claude. This turn stopped waiting.",
     sessionEditRunning: "Stop the running session before editing its file.",
     sessionRefreshRunning: "Stop the running session before refreshing its rendering.",
+    webHistoryTimeout: "Loading chat history timed out. Check your connection and try again.",
     sessionRefreshFailed: "Failed to refresh conversation rendering: {{error}}",
     sessionRefreshCheckFailed: "Could not check whether the session is still running, so its rendering was not refreshed: {{error}}",
     sessionRevealRemote: "This session file is remote, so its folder cannot be opened here. Use \"Copy file path\" to find it in its own environment.",

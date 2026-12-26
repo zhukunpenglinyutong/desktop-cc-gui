@@ -37,6 +37,8 @@ export const ko: Messages = {
     continue: "계속 사용"
   },
   common: {
+    webDisconnected: "데스크톱 앱과의 연결이 끊어졌습니다.",
+    webInvalidResponse: "데스크톱 앱의 응답이 불완전하거나 형식이 잘못되었습니다.",
     confirm: "확인",
     showPassword: "비밀번호 표시",
     hidePassword: "비밀번호 숨기기",
@@ -234,6 +236,7 @@ export const ko: Messages = {
     followupReplyFailed: "Claude의 백그라운드 질문에 응답하지 못해 이 턴의 대기를 종료했습니다.",
     sessionEditRunning: "실행 중인 세션을 중지한 뒤 세션 파일을 편집하세요.",
     sessionRefreshRunning: "실행 중인 세션을 중지한 뒤 렌더링을 새로고침하세요.",
+    webHistoryTimeout: "대화 기록을 불러오는 시간이 초과되었습니다. 연결을 확인하고 다시 시도하세요.",
     sessionRefreshFailed: "세션 렌더링 새로고침 실패: {{error}}",
     sessionRefreshCheckFailed: "세션이 아직 실행 중인지 확인할 수 없어 렌더링을 새로고침하지 않았습니다: {{error}}",
     sessionRevealRemote: "원격 세션 파일은 이 컴퓨터에 없어 폴더를 열 수 없습니다. \"파일 경로 복사\"로 해당 환경에서 확인하세요.",

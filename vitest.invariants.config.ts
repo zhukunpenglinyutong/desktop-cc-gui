@@ -53,6 +53,9 @@ const include = [
   "src/features/plugins/manager/usePlugins.test.ts",
   "src/features/plugins/runtime/loader.test.ts",
   "src/hooks/use-throttled.test.tsx",
+  "src/lib/remote-wire.test.ts",
+  "src/lib/transport-previous-loopback.test.ts",
+  "src/lib/transport-remote.test.ts",
 ];
 
 for (const file of include) {
