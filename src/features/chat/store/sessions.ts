@@ -1,3 +1,4 @@
+import { joinCodexPatches } from "../codex-patches";
 import { normalizeOmpServiceTier } from "@/lib/omp-service-tier";
 import {
   AGENT_STATUS_ROLE,
@@ -211,14 +212,18 @@ function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
 function mergeFirstPage(history: Message[], live: Message[], priorCount: number): Message[] {
   // An evicted window can still contain the tail of a completed run. Only
   // controls and plans survive from that window; preserve all new arrivals.
-  const tail = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
+  const arrivals = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
+  const joined = joinCodexPatches(history, arrivals, matchesTranscriptRow);
+  if (joined) history = joined.messages;
+  const tail = joined?.remaining ?? arrivals;
   const incoming = tail.filter(m => !m.planReview && !m.question && !m.grant);
   if (!incoming.length) return appendAfterHistory(history, tail);
   // A compaction marker exists only on disk. Compare the surrounding messages
   // in order, retaining their original positions so we can restore every marker.
+  const alreadySaved = (row: Message) => isCompactSummaryRow(row) || joined?.matched.has(row);
   const positions: number[] = [];
   for (let i = 0; i < history.length; i++) {
-    if (!isCompactSummaryRow(history[i])) positions.push(i);
+    if (!alreadySaved(history[i])) positions.push(i);
   }
   let overlap = Math.min(positions.length, incoming.length);
   for (; overlap > 0; overlap--) {
@@ -245,7 +250,7 @@ function mergeFirstPage(history: Message[], live: Message[], priorCount: number)
     // Keep runtime-only fields (live segments, tool ids) for future patches.
     const saved = history[index++];
     merged.push({ ...saved, ...row, seq: saved.seq });
-    while (index < history.length && isCompactSummaryRow(history[index])) {
+    while (index < history.length && alreadySaved(history[index])) {
       merged.push(history[index++]);
     }
   }

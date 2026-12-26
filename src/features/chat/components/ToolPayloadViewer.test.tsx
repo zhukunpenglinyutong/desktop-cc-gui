@@ -2,7 +2,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { ToolPayloadViewer } from "./ToolPayloadViewer";
 
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+// MessageImages pulls in @/lib/i18n, which also needs initReactI18next.
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (key: string) => key }),
+  initReactI18next: { type: "3rdParty", init: () => {} },
+}));
 
 describe("ToolPayloadViewer edit outcomes", () => {
   const args = { path: "notes.md", old_string: "old", new_string: "new" };
