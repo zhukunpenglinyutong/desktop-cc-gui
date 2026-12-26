@@ -658,6 +658,132 @@ describe("closed history budget after asynchronous updates", () => {
   );
 });
 
+describe("live agent activity", () => {
+  beforeEach(resetStore);
+  const tab = { engine: "claude", sessionId: "activity", workspacePath: WS };
+  const key = sessionKey(tab.engine, tab.sessionId, WS);
+  const base = { engine: tab.engine, sessionId: tab.sessionId, runId: "activity-run" };
+  const tool = { role: "tool", text: "Agent", toolCallId: "call" };
+  const start = {
+    ...base, seq: 5, kind: "message" as const,
+    data: { ...tool, toolRunId: "untrusted", toolStartSeq: 0 },
+  };
+  const activity = (seq: number) => ({
+    ...base, seq, kind: "agent_activity" as const, data: { callId: "call", action: "Read " + seq },
+  });
+  const settle = (seq: number) => ({ ...activity(seq), data: { callId: "call", settled: true } });
+  const session = () => useChatStore.getState().bySession[key];
+
+  it("publishes one message array for 100 consecutive actions in a 100,000-row session", () => {
+    const history = Array.from({ length: 99_999 }, (_, i) => ({
+      role: "assistant", seq: i + 1, text: "history", ts: null,
+    }));
+    useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, messages: history } } });
+    handleEngineEvents([start], engineDeps());
+    const before = session().messages;
+    expect(before).toHaveLength(100_000);
+    const events = Array.from({ length: 100 }, (_, i) => activity(i + 6));
+    let publications = 0;
+    const unsubscribe = useChatStore.subscribe((current, previous) => {
+      if (current.bySession[key].messages !== previous.bySession[key].messages) publications++;
+    });
+    try {
+      handleEngineEvents(events, engineDeps());
+      const after = session().messages;
+      expect(publications).toBe(1);
+      expect(after).toHaveLength(before.length);
+      expect(after[0]).toBe(before[0]);
+      expect(after.at(-1)?.agentActions).toEqual(events.slice(-12).map(e => e.data.action));
+      expect(after.at(-1)?.agentActionSeqs).toEqual(events.slice(-12).map(e => e.seq));
+      handleEngineEvents(events, engineDeps());
+      expect(session().messages).toBe(after);
+      expect(publications).toBe(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("replays a legacy pre-ACK dispatch and flushes activity before patches and terminal events", async () => {
+    useChatStore.setState({ openTabs: [tab], active: tab });
+    const runId = "legacy-activity-ack";
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([
+        { ...start, runId }, { ...activity(6), runId },
+        { ...start, runId, seq: 7, data: { ...tool, patch: true, args: { description: "inspect" } } },
+      ], engineDeps());
+      expect(session().messages.some(row => row.role === "tool")).toBe(false);
+      return { runId, sessionId: tab.sessionId };
+    });
+    await useChatStore.getState().send("inspect", []);
+    handleEngineEvents([
+      { ...activity(8), runId },
+      { ...start, runId, seq: 9, data: { ...tool, patch: true, result: "done" } },
+      { ...activity(10), runId },
+      { ...base, runId, seq: 11, kind: "done", data: { usage: null } },
+    ], engineDeps());
+    expect(session().messages.at(-1)).toMatchObject({
+      ...tool, toolRunId: runId, toolStartSeq: 5, args: { description: "inspect" }, result: "done",
+      agentActions: ["Read 6", "Read 8"], agentActionSeqs: [6, 8],
+    });
+    expect(session().streaming).toBe(false);
+  });
+
+  it("keeps only the owning observed turn live across done and explicit resumption", () => {
+    handleEngineEvents([
+      start, activity(6), { ...base, seq: 7, kind: "done", data: { usage: null } }, activity(8),
+    ], engineDeps());
+    const first = session().messages;
+    expect(first[0].agentActionSeqs).toEqual([6]);
+    expect(session().streaming).toBe(false);
+    handleEngineEvents([{ ...base, seq: 9, kind: "turn_resumed", data: null }, activity(10)], engineDeps());
+    expect(session().streaming).toBe(true);
+    expect(session().messages).toBe(first);
+    handleEngineEvents([{ ...start, seq: 11 }, activity(10), activity(12), settle(13), activity(14)], engineDeps());
+    expect(session().messages[0]).toBe(first[0]);
+    expect(session().messages[1]).toMatchObject({ toolStartSeq: 11, agentActionSeqs: [12], agentSettled: true });
+  });
+
+  it("rejects invalid routes, idle sessions and both global and session terminal receipts", () => {
+    handleEngineEvents([start], engineDeps());
+    const initial = session();
+    const rows = initial.messages;
+    const reject = () => {
+      handleEngineEvents([activity(6), settle(7)], engineDeps());
+      expect(session().messages).toBe(rows);
+    };
+    runRouting.delete(base.runId);
+    reject();
+    expect(runRouting.has(base.runId)).toBe(false);
+    routeRun(base.runId, key);
+    handleEngineEvents([{ ...activity(6), sessionId: "wrong" }, { ...activity(7), engine: "codex" }], engineDeps());
+    expect(session().messages).toBe(rows);
+    settledRuns.set(base.runId, { kind: "done" });
+    reject();
+    settledRuns.delete(base.runId);
+    useChatStore.setState({ bySession: { [key]: { ...initial, settledRunIds: [base.runId] } } });
+    reject();
+    useChatStore.setState({ bySession: { [key]: { ...initial, streaming: false } } });
+    reject();
+    expect(session().streaming).toBe(false);
+  });
+
+  it("ignores late actions and settlements after Stop resolves, including during a replacement", async () => {
+    useChatStore.setState({ openTabs: [tab], active: tab });
+    handleEngineEvents([start, activity(6)], engineDeps());
+    await useChatStore.getState().interrupt();
+    expect(ipc.interruptSession).toHaveBeenCalledWith(base.runId);
+    expect(session().settledRunIds).toContain(base.runId);
+    const stopped = session().messages;
+    handleEngineEvents([activity(7), settle(8)], engineDeps());
+    expect(session().messages).toBe(stopped);
+    expect(session().streaming).toBe(false);
+    handleEngineEvents([{ ...start, runId: "replacement" }, activity(9), settle(10)], engineDeps());
+    expect(session().messages[0]).toBe(stopped[0]);
+    expect(session().messages[1].agentActions).toBeUndefined();
+    expect(session().messages[1].agentSettled).toBeUndefined();
+  });
+});
+
 describe("stop during an in-flight send", () => {
   beforeEach(resetStore);
 
@@ -1560,7 +1686,9 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     handleEngineEvents([{ ...event, seq: 2, kind: "message", data: { ...tool, patch: true, result: "ok" } }], engineDeps());
     const rows = useChatStore.getState().bySession["codex/observed-tool"].messages;
     expect(rows).toHaveLength(2);
-    expect(rows[1]).toMatchObject({ seq: 6, ...tool, result: "ok" });
+    expect(rows[1]).toMatchObject({
+      seq: 6, ...tool, toolRunId: event.runId, toolStartSeq: 1, result: "ok",
+    });
     runRouting.delete(event.runId);
   });
 

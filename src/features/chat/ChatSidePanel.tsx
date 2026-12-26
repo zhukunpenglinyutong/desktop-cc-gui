@@ -5,6 +5,7 @@ import { cx } from "@/utils/cx";
 import { ChangesTab } from "./panel-tabs";
 import { resolveActivePanelTab, useSortedPanelTabs } from "./use-panel-tabs";
 import type { ActiveSession } from "./store";
+import { WIDTH_LIMITS, type WidthRange } from "./panel-layout";
 
 export function ChatSidePanel({
   active,
@@ -13,7 +14,9 @@ export function ChatSidePanel({
   panelCollapsed,
   dragging,
   panelTab,
+  resizeRange = WIDTH_LIMITS.panel,
   onResizeStart,
+  onResizeKeyDown,
   overlay = false,
 }: {
   active: ActiveSession | null;
@@ -22,7 +25,9 @@ export function ChatSidePanel({
   panelCollapsed: boolean;
   dragging: "sidebar" | "panel" | null;
   panelTab: string;
-  onResizeStart: (e: React.PointerEvent) => void;
+  resizeRange?: WidthRange;
+  onResizeStart: React.PointerEventHandler<HTMLDivElement>;
+  onResizeKeyDown?: React.KeyboardEventHandler<HTMLDivElement>;
   overlay?: boolean;
 }) {
   const { t } = useTranslation();
@@ -50,24 +55,28 @@ export function ChatSidePanel({
       }}
     >
       {/* Panel resize strip: full height, straddling the border. */}
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label={t("chat.resizePanel")}
-        title={t("chat.resizePanel")}
-        onPointerDown={onResizeStart}
-        className={cx(
-          "group absolute inset-y-0 -left-1 z-30 w-2 cursor-col-resize touch-none outline-none",
-          panelCollapsed && "hidden",
-        )}
-      >
-        <span
-          className={cx(
-            "absolute inset-y-3 left-1/2 w-0.5 -translate-x-1/2 rounded-full bg-border-focus-ring/65 opacity-0 transition-opacity group-hover:opacity-100",
-            dragging === "panel" && "opacity-100",
-          )}
-        />
-      </div>
+      {!panelCollapsed && (
+        <div
+          role="separator"
+          tabIndex={onResizeKeyDown ? 0 : undefined}
+          aria-orientation="vertical"
+          aria-valuemin={resizeRange.min}
+          aria-valuemax={resizeRange.max}
+          aria-valuenow={panelWidth}
+          aria-label={t("chat.resizePanel")}
+          title={t("chat.resizePanel")}
+          onPointerDown={onResizeStart}
+          onKeyDown={onResizeKeyDown}
+          className="group absolute inset-y-0 -left-1 z-30 w-2 cursor-col-resize touch-none outline-none"
+        >
+          <span
+            className={cx(
+              "absolute inset-y-3 left-1/2 w-0.5 rounded-full bg-border-focus-ring/65 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100",
+              dragging === "panel" && "opacity-100",
+            )}
+          />
+        </div>
+      )}
       <div
         className={cx(
           "flex h-full w-full flex-col overflow-hidden border-separator-border/60 bg-background-primary-default",

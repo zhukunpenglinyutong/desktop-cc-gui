@@ -890,6 +890,9 @@ export const RunStatusStrip = memo(function RunStatusStrip({
   const streaming = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.streaming ?? false) : false,
   );
+  const observedTurn = useChatStore((s) =>
+    sessionKey ? s.bySession[sessionKey]?.observedTurn : undefined,
+  );
   // Every fold below walks the whole loaded session. Stream flushes replace
   // the array per frame, so the summary republishes at most four times a
   // second instead of re-reading a long transcript on every token.
@@ -912,8 +915,8 @@ export const RunStatusStrip = memo(function RunStatusStrip({
     [subagentHistory, messages],
   );
   const steps = useMemo(
-    () => deriveAgentTaskSteps(allHistory, streaming, engine),
-    [allHistory, streaming, engine],
+    () => deriveAgentTaskSteps(allHistory, streaming, engine, observedTurn),
+    [allHistory, streaming, engine, observedTurn],
   );
   const files = useMemo(() => deriveEditedFiles(messages, workspacePath), [messages, workspacePath]);
   const todos = useMemo(() => deriveTodoList(allHistory), [allHistory]);
@@ -941,23 +944,23 @@ export const RunStatusStrip = memo(function RunStatusStrip({
   );
 
   const [chromeOpen, setChromeOpen] = useState(readChromeOpen);
-  const [section, setSection] = useState<SectionId | null>(null);
+  const [selection, setSelection] = useState<{ sessionKey: string; section: SectionId } | null>(null);
+  const section = selection?.sessionKey === sessionKey ? selection.section : null;
 
-  // A section whose data vanished collapses itself.
-  // Render-time adjustment (React re-renders before paint): an effect would
-  // flash the stale panel for a frame first.
+  // Closing during render unmounts the detail's openKey before another
+  // session can reuse the same row key. Chrome visibility is a user preference.
   const sectionData: Record<SectionId, number> = {
     todo: todos.length,
     subagent: steps.length,
     files: files.length,
   };
-  if (section && sectionData[section] === 0) setSection(null);
+  if (selection && (!section || sectionData[section] === 0)) setSelection(null);
 
   // Esc collapses the open panel.
   useEffect(() => {
     if (!section) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSection(null);
+      if (event.key === "Escape") setSelection(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -966,9 +969,9 @@ export const RunStatusStrip = memo(function RunStatusStrip({
   if (steps.length === 0 && files.length === 0 && todos.length === 0) return null;
 
   const toggleSection = (id: SectionId) =>
-    setSection((current) => (current === id ? null : id));
+    setSelection((current) => (current?.section === id ? null : { sessionKey, section: id }));
   const toggleChrome = () => {
-    setSection(null);
+    setSelection(null);
     const next = !chromeOpen;
     writeChromeOpen(next);
     setChromeOpen(next);

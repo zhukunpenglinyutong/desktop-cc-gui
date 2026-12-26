@@ -23,6 +23,7 @@ import {
 } from "@/lib/notifications";
 import { planRevisionStatus, turnAwaitsUser, turnReplyText } from "./turn-notice";
 import { turnStartIndex } from "../internal-rows";
+import { applyAgentActivityBatch } from "./agent-activity";
 import { migrateSessionContributions } from "./session-contributions";
 import { moveComposerState } from "./attachments";
 import { migrateAutoCompactSettings } from "../auto-compact-context";
@@ -2277,24 +2278,44 @@ export function handleEngineEvents(
   deps: EngineEventDeps,
 ) {
   let toolBatch: { event: ChatEngineEvent; key: string; tools: ToolMessageInput[] } | undefined;
-  const flushTools = () => {
-    if (!toolBatch) return;
-    const { event, key, tools } = toolBatch;
-    toolBatch = undefined;
-    appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
+  let activityBatch: ChatEngineEvent[] = [];
+  const flushBatch = () => {
+    if (toolBatch) {
+      const { event, key, tools } = toolBatch;
+      toolBatch = undefined;
+      appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
+      return;
+    }
+    if (!activityBatch.length) return;
+    const batch = activityBatch;
+    activityBatch = [];
+    const { runId, engine, sessionId } = batch[0];
+    // A session-id fallback is never proof of ownership. Stop drops the
+    // route and records a session receipt even after stoppingRuns clears.
+    const key = runRouting.get(runId);
+    if (!key || stoppingRuns.has(runId) || settledRuns.has(runId)) return;
+    if (!key.startsWith(`new:${engine}:`) &&
+        (sessionId ? key !== sessionKey(engine, sessionId, "") : !key.startsWith(`${engine}/`))) return;
+    const session = deps.get().bySession[key];
+    if (!session?.streaming || session.settledRunIds?.includes(runId)) return;
+    const messages = applyAgentActivityBatch(session.messages, batch, session.observedTurn);
+    if (messages === session.messages) return;
+    touchRun(runId);
+    patchSession(deps.set, key, { messages });
   };
   for (const event of events) {
     const data = event.kind === "message"
       ? event.data as ToolMessageInput & { role: string }
       : undefined;
     const isTool = data?.role === "tool" || data?.role === "tool_result";
-    if (toolBatch && (
-      !isTool ||
-      event.runId !== toolBatch.event.runId ||
-      event.engine !== toolBatch.event.engine ||
-      event.sessionId !== toolBatch.event.sessionId
+    const first = toolBatch?.event ?? activityBatch[0];
+    if (first && (
+      (toolBatch ? !isTool : event.kind !== "agent_activity") ||
+      event.runId !== first.runId ||
+      event.engine !== first.engine ||
+      event.sessionId !== first.sessionId
     )) {
-      flushTools();
+      flushBatch();
     }
     // Plans outlive their run's terminal event: expire_parked_plans settles
     // parked approvals after done/error at teardown (either order for a
@@ -2357,7 +2378,7 @@ export function handleEngineEvents(
     let key = runRouting.get(event.runId) ?? terminal?.evictedKey ?? Object.keys(state.bySession).find(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     );
-    if (key) touchRun(event.runId);
+    if (key && event.kind !== "agent_activity") touchRun(event.runId);
     if (!key && event.sessionId) {
       key = sessionKey(event.engine, event.sessionId, "");
     }
@@ -2367,22 +2388,10 @@ export function handleEngineEvents(
       }
       continue;
     }
-    // Child telemetry patches one existing dispatch. It cannot adopt a
-    // run, drain the text stream, open a tool or revive a settled parent.
+    // Keep pre-ACK buffering above, but never adopt a run or drain text
+    // on child telemetry. A tool/result or terminal will flush this first.
     if (event.kind === "agent_activity") {
-      const { callId, action } = event.data as { callId?: string; action?: string };
-      const session = state.bySession[key];
-      if (!session || !callId || typeof action !== "string" || !action) continue;
-      const messages = session.messages;
-      for (let i = messages.length - 1; i >= 0; i--) {
-        const row = messages[i];
-        if (row.role === "user") break;
-        if (row.role !== "tool" || row.toolCallId !== callId) continue;
-        const next = messages.slice();
-        next[i] = { ...row, agentActions: [...(row.agentActions ?? []).slice(-11), action] };
-        patchSession(deps.set, key, { messages: next });
-        break;
-      }
+      activityBatch.push(event);
       continue;
     }
     // An open refresh check for this session must not trust its answer now.
@@ -2441,7 +2450,9 @@ export function handleEngineEvents(
         if (isTool && data) {
           if (retryingKeys.has(key)) clearRetry(key, deps);
           toolBatch ??= { event, key, tools: [] };
-          toolBatch.tools.push({ ...data, patch: data.patch === true });
+          toolBatch.tools.push({
+            ...data, patch: data.patch === true, toolRunId: event.runId, toolStartSeq: event.seq,
+          });
         } else {
           onMessage(event, key, deps);
         }
@@ -2504,5 +2515,5 @@ export function handleEngineEvents(
         break;
     }
   }
-  flushTools();
+  flushBatch();
 }

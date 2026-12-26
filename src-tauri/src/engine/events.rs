@@ -61,11 +61,9 @@ pub enum EngineEvent {
     /// "tool_input" | "other") or stopped (`None`). Only the run-activity
     /// panel reads it — see `engine/activity.rs`.
     Block { kind: Option<&'static str> },
-    /// Activity marker (never streamed to the UI): a tool call ended with no
-    /// timeline result — claude's error / permission-denied `tool_result`
-    /// blocks, which the timeline leaves to the denial card or the model's
-    /// own narration. Only `engine/activity.rs` reads it, so the run-activity
-    /// panel stops listing the call as running.
+    /// A tool ended without a timeline result (Claude error or denial).
+    /// The activity panel can match by name. Only an explicit call id may
+    /// settle a live dispatch on the agent_activity stream.
     ToolSettled {
         name: String,
         tool_call_id: Option<String>,

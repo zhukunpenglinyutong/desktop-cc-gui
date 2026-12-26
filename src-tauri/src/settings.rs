@@ -25,8 +25,8 @@ pub struct WorkspaceGroup {
 pub struct AppSettings {
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// Windows 标题栏样式："native"（系统原生）| "mac"（仿 mac 自绘标题栏 +
-    /// 三色按钮）。仅 Windows 生效；macOS 固定系统原生红绿灯（Overlay）。
+    /// Windows 标题栏样式："integrated"（默认融合导航栏）| "native"（系统原生）
+    /// | "mac"（仿 mac 三色按钮）。macOS 固定系统原生红绿灯（Overlay）。
     /// 窗口在启动时按此值创建，改动需重启应用。
     #[serde(default = "default_titlebar")]
     pub titlebar: String,
@@ -278,6 +278,17 @@ fn default_theme() -> String {
 fn default_titlebar() -> String {
     "integrated".to_string()
 }
+
+/// Only these literals may reach the main window's initialization script.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn applied_titlebar(preference: &str) -> &'static str {
+    match preference {
+        "native" => "native",
+        "mac" => "mac",
+        _ => "integrated",
+    }
+}
+
 fn default_ui_font_size() -> u32 {
     16
 }
@@ -1584,6 +1595,16 @@ mod tests {
             "the committed relay address survives the warning"
         );
         assert_eq!(saved.web_relay_key.as_deref(), Some("SAVED_KEY"));
+    }
+
+    #[test]
+    fn applied_titlebar_only_returns_supported_modes() {
+        for mode in ["integrated", "native", "mac"] {
+            assert_eq!(applied_titlebar(mode), mode);
+        }
+        for unknown in ["", "Native", "mac ", "unknown", "'; throw 1; //"] {
+            assert_eq!(applied_titlebar(unknown), "integrated");
+        }
     }
 
     #[test]

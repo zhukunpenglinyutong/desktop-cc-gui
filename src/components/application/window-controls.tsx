@@ -1,15 +1,12 @@
 import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isWeb } from "@/lib/platform";
 
 import { cx } from "@/utils/cx";
 
-/**
- * 仿 mac 的三色窗口按钮（Windows 自绘标题栏用；macOS 用系统原生红绿灯）。
- * 圆点悬停显示操作符号；绿色圆点随最大化状态切换 + / 还原。
- * 按钮本身会被各标题栏条的拖拽判定排除（button 不在拖拽区）。
- */
-function useWindowMaximized(): boolean {
+function useWindowCaptions() {
+  const { t } = useTranslation();
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -37,7 +34,12 @@ function useWindowMaximized(): boolean {
     };
   }, []);
 
-  return maximized;
+  return {
+    maximized,
+    close: t("common.close"),
+    minimize: t("common.minimize"),
+    toggle: t(maximized ? "common.restore" : "common.maximize"),
+  };
 }
 
 /**
@@ -46,7 +48,7 @@ function useWindowMaximized(): boolean {
  * 按钮本身会被各标题栏条的拖拽判定排除（button 不在拖拽区）。
  */
 export function WindowControls({ className }: { className?: string }) {
-  const maximized = useWindowMaximized();
+  const { maximized, close, minimize, toggle } = useWindowCaptions();
 
   const buttonClass =
     "group flex h-4 w-4 items-center justify-center rounded-full transition-[filter] hover:brightness-95";
@@ -60,8 +62,8 @@ export function WindowControls({ className }: { className?: string }) {
     >
       <button
         type="button"
-        aria-label="关闭"
-        title="关闭"
+        aria-label={close}
+        title={close}
         onClick={() => void getCurrentWindow().close()}
         className={cx(buttonClass, "bg-[#ff5f57]")}
       >
@@ -69,8 +71,8 @@ export function WindowControls({ className }: { className?: string }) {
       </button>
       <button
         type="button"
-        aria-label="最小化"
-        title="最小化"
+        aria-label={minimize}
+        title={minimize}
         onClick={() => void getCurrentWindow().minimize()}
         className={cx(buttonClass, "bg-[#febc2e]")}
       >
@@ -78,8 +80,8 @@ export function WindowControls({ className }: { className?: string }) {
       </button>
       <button
         type="button"
-        aria-label={maximized ? "还原" : "最大化"}
-        title={maximized ? "还原" : "最大化"}
+        aria-label={toggle}
+        title={toggle}
         onClick={() => void getCurrentWindow().toggleMaximize()}
         className={cx(buttonClass, "bg-[#28c840]")}
       >
@@ -91,13 +93,13 @@ export function WindowControls({ className }: { className?: string }) {
 
 /**
  * Win11 风格的融合窗口控制按钮（Windows "integrated" 标题栏用）。
- * 嵌在 40px 顶部导航栏最右侧，保留 44×40 点击热区与原生关闭红底悬停反馈。
+ * 嵌在 36px 顶栏最右侧，保留 44×36 点击热区与原生关闭红底悬停反馈。
  */
 export function WindowsCaptionControls({ className }: { className?: string }) {
-  const maximized = useWindowMaximized();
+  const { maximized, close, minimize, toggle } = useWindowCaptions();
 
   const baseButton =
-    "flex h-9 w-11 cursor-default items-center justify-center transition-colors duration-100";
+    "flex h-9 w-11 shrink-0 cursor-default items-center justify-center transition-colors duration-100";
   const neutralHover =
     "text-foreground-icon-secondary hover:bg-background-secondary-hover hover:text-foreground-icon-primary";
 
@@ -109,8 +111,8 @@ export function WindowsCaptionControls({ className }: { className?: string }) {
       <span aria-hidden className="mx-1 h-3.5 w-px shrink-0 bg-separator-border/50" />
       <button
         type="button"
-        aria-label="最小化"
-        title="最小化"
+        aria-label={minimize}
+        title={minimize}
         onClick={() => void getCurrentWindow().minimize()}
         className={cx(baseButton, neutralHover)}
       >
@@ -120,8 +122,8 @@ export function WindowsCaptionControls({ className }: { className?: string }) {
       </button>
       <button
         type="button"
-        aria-label={maximized ? "还原" : "最大化"}
-        title={maximized ? "还原" : "最大化"}
+        aria-label={toggle}
+        title={toggle}
         onClick={() => void getCurrentWindow().toggleMaximize()}
         className={cx(baseButton, neutralHover)}
       >
@@ -138,8 +140,8 @@ export function WindowsCaptionControls({ className }: { className?: string }) {
       </button>
       <button
         type="button"
-        aria-label="关闭"
-        title="关闭"
+        aria-label={close}
+        title={close}
         onClick={() => void getCurrentWindow().close()}
         className={cx(
           baseButton,

@@ -164,6 +164,7 @@ function ThreadItem({
   time,
   pinned = false,
   isSelected = false,
+  last,
   streaming = false,
   retrying = false,
   unseen = false,
@@ -174,6 +175,7 @@ function ThreadItem({
   onAction,
   onContextMenu,
 }: AiChatThread & {
+  last: boolean;
   /** The open session sits outside the engine filter: kept (dimmed) so the
    *  selection never vanishes; it hides once the user switches away. */
   filteredOut?: boolean;
@@ -198,10 +200,21 @@ function ThreadItem({
         id && onContextMenu ? (event) => onContextMenu(event, id) : undefined
       }
       className={cx(
-        "group flex w-full items-center gap-1.5 pr-1.5 pl-7",
+        "group relative flex w-full items-center gap-1.5 pr-1.5 pl-7",
         filteredOut && "opacity-50",
       )}
     >
+      {/* Anchor each elbow to the row center so the tree tracks the UI line height. */}
+      <span
+        aria-hidden
+        className="pointer-events-none absolute -top-0.5 bottom-1/2 left-4 w-3 rounded-bl-[5px] border-b border-l border-foreground-icon-quaternary"
+      />
+      {!last && (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute top-[calc(50%-5px)] bottom-0 left-4 border-l border-foreground-icon-quaternary"
+        />
+      )}
       {/* The row body is the button; hover actions sit beside it so no
           control nests inside another. */}
       <button
@@ -227,10 +240,10 @@ function ThreadItem({
             the row truncates it (same pattern as the repo row below). */}
         <span
           className={cx(
-            "min-w-0 flex-1 truncate text-[12.5px]/[18px]",
+            "min-w-0 flex-1 truncate",
             isSelected
-              ? "font-medium text-text-primary"
-              : "font-normal text-text-secondary group-hover:text-text-primary",
+              ? "text-body-2-medium text-text-primary"
+              : "text-body-2-regular text-text-secondary group-hover:text-text-primary",
           )}
           title={filteredOut ? `${label}\n${t("chat.engineFilterKeptActive")}` : label}
         >
@@ -253,40 +266,6 @@ function ThreadItem({
         </span>
       ) : null}
     </div>
-  );
-}
-
-/**
- * Curved tree connector (Figma "Vector 132"): a vertical guide dropping from
- * the repo's folder icon with a rounded elbow into each thread row.
- */
-function TreeConnector({ count }: { count: number }) {
-  // Rows are 28px tall (py-[5px] + 18px line-height) with a 2px gap,
-  // and the container's pt-0.5 pushes the first row down 2px.
-  const rowPitch = 30; // 28px row + 2px gap
-  const firstCenter = 16; // 2px container padding + half of the 28px row
-  const height = firstCenter + rowPitch * (count - 1) + 1;
-  return (
-    <svg
-      aria-hidden
-      width="12"
-      height={height}
-      viewBox={`0 0 12 ${height}`}
-      fill="none"
-      className="pointer-events-none absolute top-0 left-[16.5px] text-foreground-icon-quaternary"
-    >
-      {Array.from({ length: count }, (_, i) => {
-        const y = firstCenter + rowPitch * i;
-        return (
-          <path
-            key={y}
-            d={`M0.5 0 V${y - 5} Q0.5 ${y} 5.5 ${y} H11.5`}
-            stroke="currentColor"
-            strokeWidth="1"
-          />
-        );
-      })}
-    </svg>
   );
 }
 
@@ -884,7 +863,7 @@ function EngineThreadGroups({
   renderThread,
 }: {
   groups: PagedEngineGroup[];
-  renderThread: (thread: AiChatThread, inGroup: boolean) => ReactNode;
+  renderThread: (thread: AiChatThread, last: boolean, inGroup: boolean) => ReactNode;
 }) {
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const toggle = (engine: string) =>
@@ -929,8 +908,7 @@ function EngineThreadGroups({
             </button>
             <SidebarDisclosure expanded={open}>
               <div className="relative ml-4 flex flex-col gap-0.5 pt-0.5">
-                <TreeConnector count={items.length} />
-                {items.map((thread) => renderThread(thread, true))}
+                {items.map((thread, i) => renderThread(thread, i === items.length - 1, true))}
               </div>
             </SidebarDisclosure>
           </div>
@@ -1026,10 +1004,11 @@ function PagedThreadList({
   // headers start after it, so their padded edges remain independently clickable.
   const pageButtonClasses =
     "ml-8 flex w-[calc(100%-2rem)] cursor-pointer items-center rounded-lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
-  const renderThread = (thread: AiChatThread, inGroup = false) => (
+  const renderThread = (thread: AiChatThread, last: boolean, inGroup = false) => (
     <ThreadItem
       key={thread.id ?? thread.label}
       {...thread}
+      last={last}
       // 分组标题已带引擎图标，组内行不再重复。
       engine={inGroup ? undefined : thread.engine}
       filteredOut={filtering && !threadMatchesEngines(thread, hidden)}
@@ -1061,10 +1040,7 @@ function PagedThreadList({
       ) : grouped ? (
         <EngineThreadGroups groups={groups} renderThread={renderThread} />
       ) : (
-        <>
-          <TreeConnector count={visibleThreads.length} />
-          {visibleThreads.map((thread) => renderThread(thread))}
-        </>
+        visibleThreads.map((thread, i) => renderThread(thread, i === visibleThreads.length - 1))
       )}
       {hiddenCount > 0 ? (
         <button

@@ -668,8 +668,22 @@ impl TurnCore {
                     Value::String(text),
                 )
             }
-            // Activity-panel markers only (recorded above).
-            EngineEvent::Block { .. } | EngineEvent::ToolSettled { .. } => {}
+            EngineEvent::Block { .. } => {}
+            EngineEvent::ToolSettled { tool_call_id, .. } => {
+                // Claude suppresses failed/denied result rows. Close just that
+                // dispatch without forwarding its name, inputs or error text.
+                if self.engine_id == "claude" && !state.awaiting_followup {
+                    if let Some(id) = tool_call_id.filter(|id| !id.trim().is_empty()) {
+                        state.push(
+                            &self.sink,
+                            &self.run_id,
+                            &self.engine_id,
+                            "agent_activity",
+                            serde_json::json!({"callId": id, "settled": true}),
+                        );
+                    }
+                }
+            }
             EngineEvent::Generation { active } => {
                 // Internal marker: never streamed, only folded into genMs.
                 if active {
@@ -2622,6 +2636,44 @@ mod terminal_event_tests {
                 .lock()
                 .unwrap()
                 .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_identified_live_claude_settlements_reach_agent_activity() {
+        for engine in ["claude", "codex"] {
+            let collector = Arc::new(Collector::default());
+            let core = TurnCore {
+                sink: event_sink::EventSink::new(collector.clone()),
+                registry: Arc::new(ProcessRegistry::default()),
+                engine_id: engine.into(),
+                run_id: format!("tool-settlement-{engine}"),
+                db: None,
+                followup: None,
+            };
+            let mut state = TurnState::new(Some("session".into()));
+            let settle = |id| EngineEvent::ToolSettled {
+                name: "private tool details".into(),
+                tool_call_id: id,
+            };
+            core.dispatch_event(&mut state, settle(None));
+            core.dispatch_event(&mut state, settle(Some("  ".into())));
+            core.dispatch_event(&mut state, settle(Some("call-1".into())));
+            state.awaiting_followup = true;
+            core.dispatch_event(&mut state, settle(Some("parked".into())));
+            assert!(state.awaiting_followup);
+            state.awaiting_followup = false;
+            state.saw_done = true;
+            core.dispatch_event(&mut state, settle(Some("late".into())));
+            core.sink.flush();
+            let events = collector.0.lock().unwrap();
+            if engine == "claude" {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0]["kind"], "agent_activity");
+                assert_eq!(events[0]["data"], serde_json::json!({"callId":"call-1","settled":true}));
+            } else {
+                assert!(events.is_empty());
+            }
         }
     }
 

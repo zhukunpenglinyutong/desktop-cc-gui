@@ -1,5 +1,6 @@
 import { AGENT_STATUS_ROLE, type Message, type TodoItem, type TodosPayload } from "@/lib/ipc";
 import { editedFileRows } from "../edit-results";
+import { turnStartIndex } from "../internal-rows";
 
 export type AgentTaskStepState = "active" | "complete";
 
@@ -355,12 +356,17 @@ export function isEditToolLabel(text: string): boolean {
   ].includes(first);
 }
 
-/** Index just past the last user message — the start of the current turn. */
-function currentTurnStart(messages: Message[]): number {
+/** History-only callers lack the session's turn. Use its last output, ignoring
+ *  trailing cards and status deliveries, and never look past a local prompt. */
+function latestObservedTurn(messages: readonly Message[]): number | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user") return i + 1;
+    const row = messages[i];
+    if (row.role === "user") return undefined;
+    if (row.role === "assistant" || row.role === "thinking" || row.role === "tool") {
+      return row.observedTurn;
+    }
   }
-  return 0;
+  return undefined;
 }
 
 /** Per-message inputs of the fold. A message's args/result never change in
@@ -395,7 +401,7 @@ export function sameSummaryHistory(a: Message[], b: Message[]): boolean {
     if (a[i] === b[i]) continue;
     const left = a[i];
     const right = b[i];
-    if (left.seq !== right.seq || left.role !== right.role) return false;
+    if (left.seq !== right.seq || left.role !== right.role || left.observedTurn !== right.observedTurn) return false;
     // Only tool rows and hidden status rows carry fold inputs (args, result,
     // todos, toolCallId). A growing answer or thinking row changes nothing.
     if (right.role === "tool" || right.role === AGENT_STATUS_ROLE) return false;
@@ -417,8 +423,9 @@ export function deriveAgentTaskSteps(
   messages: Message[],
   streaming: boolean,
   engine: string,
+  observedTurn?: number,
 ): AgentTaskStep[] {
-  const turnStart = currentTurnStart(messages);
+  const turnStart = turnStartIndex(messages, observedTurn ?? latestObservedTurn(messages));
   const blockingSpawn = engine === "claude";
   // A Codex sub-agent lives on the app-server of its turn, which the host
   // tears down when the turn ends: a state still "running" after that is the
@@ -607,22 +614,13 @@ export function deriveAgentTaskSteps(
     if (refs.length === 0 && (declaresTaskList || !isSubagentToolLabel(message.text))) continue;
 
     const isCurrentTurn = i >= turnStart;
-    let settled = !isCurrentTurn || !streaming;
-
-    if (!settled) {
-      if (message.result !== undefined && message.result !== null) {
-        settled = true;
-      } else {
-        // Concurrent Claude Agent calls have distinct ids. Another tool
-        // starting cannot settle them. Legacy rows without ids still need
-        // the original sequential inference.
-        settled = blockingSpawn && !message.toolCallId
-          ? i + 1 < messages.length
-          : nextSettleRow[i] !== -1;
-      }
-    }
+    const turnEnded = !isCurrentTurn || !streaming;
+    const explicitlySettled = message.agentSettled === true;
+    // Concurrent Claude Agent calls have distinct ids. Another tool starting
+    // settles only legacy calls without ids. A denial may have no result.
+    const settled = explicitlySettled || turnEnded || message.result != null ||
+      (blockingSpawn && !message.toolCallId ? i + 1 < messages.length : nextSettleRow[i] !== -1);
     const hasLaterAssistant = nextAssistantRow[i] !== -1;
-    const settledTurn = !streaming && (!isCurrentTurn || hasLaterAssistant);
 
     const info = extractSubagentTaskInfo(message);
     const state = settled ? "complete" : "active";
@@ -631,7 +629,7 @@ export function deriveAgentTaskSteps(
         key: String(message.seq),
         label: info.label,
         actions: message.agentActions,
-        state: settledTurn ? "complete" : state,
+        state,
         subagentType: info.subagentType,
         detail: info.detail,
       });
@@ -654,10 +652,10 @@ export function deriveAgentTaskSteps(
           // A dispatch with no later reply may still be running after its turn
           // settles; only that fallback outranks the settle inference.
           : !hasLaterAssistant && states.get(runtimeId) === "active" ? "active" : undefined;
-      const finalState = turnScopedAgents && (!isCurrentTurn || !streaming)
+      const finalState = explicitlySettled || (turnScopedAgents && turnEnded)
         ? "complete"
         : reportedState ?? state;
-      const pending = !previousRun && isCurrentTurn && !observed.has(runtimeId);
+      const pending = !explicitlySettled && !previousRun && isCurrentTurn && !observed.has(runtimeId);
       steps.push({
         key: `${message.seq}:${runtimeId}`,
         label: ref.label && ref.label !== ref.id ? ref.label : runtimeId,

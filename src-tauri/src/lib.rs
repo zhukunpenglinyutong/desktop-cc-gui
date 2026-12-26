@@ -358,9 +358,15 @@ pub fn run() {
             }
             #[cfg(target_os = "windows")]
             {
-                let custom_titlebar = settings.titlebar != "native";
-                window_builder = window_builder.decorations(!custom_titlebar);
-                if custom_titlebar {
+                let titlebar = settings::applied_titlebar(&settings.titlebar);
+                // 每次加载主窗口都使用建窗时的样式，偏好改动只影响下次启动。
+                window_builder = window_builder
+                    .decorations(titlebar == "native")
+                    .initialization_script(format!(
+                        "Object.defineProperty(window, '__CCGUI_APPLIED_TITLEBAR__', \
+                         {{ value: '{titlebar}', writable: false, configurable: false }});"
+                    ));
+                if titlebar != "native" {
                     // 无装饰窗口默认没有 DWM 阴影；打开它保住阴影（也让四边缩放走原生路径）。
                     window_builder = window_builder.shadow(true);
                 }

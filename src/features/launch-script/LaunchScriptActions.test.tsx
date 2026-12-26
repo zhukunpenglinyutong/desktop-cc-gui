@@ -162,6 +162,19 @@ describe("LaunchScriptActions", () => {
     );
   });
 
+  it("keeps a rejected run visible in the correct editor", async () => {
+    writeLaunchScripts(WORKSPACE, [
+      { id: "a", label: "开发", script: "npm run dev" },
+      { id: "b", label: "检查", script: "npm test" },
+    ]);
+    mocks.terminalOpen.mockRejectedValueOnce(new Error("terminal unavailable"));
+    await render();
+    await act(async () => buttonByLabel("检查")!.click());
+    expect(theTextarea().value).toBe("npm test");
+    expect(document.body.textContent).toContain("terminal unavailable");
+    expect(mocks.terminalWrite).not.toHaveBeenCalled();
+  });
+
   it("persists the optional label when creating the first script", async () => {
     await render();
 

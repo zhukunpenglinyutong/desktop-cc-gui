@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
-import { useTitlebarStyle, type TitlebarStyle } from "./titlebar";
+import { normalizeTitlebarStyle, useTitlebarStyle, type TitlebarStyle } from "./titlebar";
 import Upload from "lucide-react/dist/esm/icons/upload";
 
 import { Select, SelectItem } from "@/components/base/select/select";
@@ -95,8 +95,14 @@ function useGeneralSettingsState() {
   // 正在读取/注册上传字体的行；null = 空闲，用于禁用再次点选。
   const [typographyBusy, setTypographyBusy] = useState(false);
   const [fontBusy, setFontBusy] = useState<FontField | null>(null);
-  // 当前实际生效的标题栏样式，用来判断切换后是否需要重启才生效。
+  // Only the select shows a pending choice. Restart compares confirmed settings
+  // against the mode used to construct this window, even after a remount.
   const appliedTitlebar = useTitlebarStyle();
+  const savedTitlebar = normalizeTitlebarStyle(settings?.titlebar);
+  const [pendingTitlebar, setPendingTitlebar] = useState<{ titlebar: TitlebarStyle } | null>(null);
+  const confirmTitlebar = (titlebar: string) => {
+    setSettings((current) => current && { ...current, titlebar });
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -129,15 +135,17 @@ function useGeneralSettingsState() {
       try {
         latest = await ipc.getAppSettings();
         await ipc.updateAppSettings({ ...latest, ...patch });
+        if (patch.titlebar != null) confirmTitlebar(patch.titlebar);
         setError(null);
         return true;
       } catch (e) {
         setError(String(e));
-        if (revision != null || thinkingRevision != null || autoRevision != null) {
+        if (patch.titlebar != null || revision != null || thinkingRevision != null || autoRevision != null) {
           // Native validation can report a warning after committing the
-          // sanitized settings. Re-read before rolling back the chat view.
+          // sanitized settings. Re-read before rolling back the UI.
           try {
             latest = await ipc.refreshAppSettings();
+            if (patch.titlebar != null) confirmTitlebar(latest.titlebar);
           } catch (readError) {
             setError([String(e), String(readError)].join("\n"));
           }
@@ -173,9 +181,26 @@ function useGeneralSettingsState() {
 
   const onTitlebarChange = (key: Key | null) => {
     if (!settings || key == null) return;
-    const titlebar = String(key);
-    setSettings({ ...settings, titlebar });
-    void save({ titlebar });
+    const patch = { titlebar: normalizeTitlebarStyle(String(key)) };
+    setPendingTitlebar(patch);
+    void save(patch).then(() => {
+      // Match the write itself, including when the same mode is selected twice.
+      setPendingTitlebar((current) => (current === patch ? null : current));
+    });
+  };
+
+  const onTitlebarRestart = async () => {
+    try {
+      if (pendingTitlebar) {
+        // A queued revert can make an already enabled restart unnecessary.
+        await generalWrites;
+        const saved = await ipc.getAppSettings();
+        if (normalizeTitlebarStyle(saved.titlebar) === appliedTitlebar) return;
+      }
+      await ipc.restartApp();
+    } catch (e) {
+      setError(String(e));
+    }
   };
 
   const onLanguageChange = (key: Key | null) => {
@@ -329,10 +354,14 @@ function useGeneralSettingsState() {
     settings,
     error,
     limitText,
-    appliedTitlebar,
+    titlebar: {
+      selected: pendingTitlebar?.titlebar ?? savedTitlebar,
+      needsRestart: savedTitlebar !== appliedTitlebar,
+      onChange: onTitlebarChange,
+      onRestart: onTitlebarRestart,
+    },
     fontBusy,
     onThemeChange,
-    onTitlebarChange,
     onLanguageChange,
     onThreadLimitChange,
     commitThreadLimitText,
@@ -354,10 +383,9 @@ function useGeneralSettingsState() {
 function AppearanceCard({
   settings,
   limitText,
-  appliedTitlebar,
+  titlebar,
   fontBusy,
   onThemeChange,
-  onTitlebarChange,
   onLanguageChange,
   typographyBusy,
   onTypographyChange,
@@ -370,10 +398,9 @@ function AppearanceCard({
 }: {
   settings: AppSettings;
   limitText: string | null;
-  appliedTitlebar: TitlebarStyle;
+  titlebar: ReturnType<typeof useGeneralSettingsState>["titlebar"];
   fontBusy: FontField | null;
   onThemeChange: (key: Key | null) => void;
-  onTitlebarChange: (key: Key | null) => void;
   onLanguageChange: (key: Key | null) => void;
   typographyBusy: boolean;
   onTypographyChange: (patch: InterfaceTypographyPreferences) => Promise<void>;
@@ -416,8 +443,8 @@ function AppearanceCard({
             <div className="flex items-center gap-2">
               <Select
                 aria-label={t("settings.titlebar")}
-                selectedKey={settings.titlebar}
-                onSelectionChange={onTitlebarChange}
+                selectedKey={titlebar.selected}
+                onSelectionChange={titlebar.onChange}
                 triggerClassName={SELECT_TRIGGER}
               >
                 <SelectItem id="integrated">{t("settings.titlebarIntegrated")}</SelectItem>
@@ -427,8 +454,8 @@ function AppearanceCard({
               <Button
                 size="small"
                 variant="ghost"
-                disabled={settings.titlebar === appliedTitlebar}
-                onClick={() => void ipc.restartApp()}
+                disabled={!titlebar.needsRestart}
+                onClick={titlebar.onRestart}
               >
                 {t("settings.restartNow")}
               </Button>
@@ -1004,9 +1031,8 @@ export function GeneralSection() {
     settings,
     error,
     limitText,
-    appliedTitlebar,
+    titlebar,
     onThemeChange,
-    onTitlebarChange,
     onLanguageChange,
     onThreadLimitChange,
     commitThreadLimitText,
@@ -1037,10 +1063,9 @@ export function GeneralSection() {
         <AppearanceCard
           settings={settings}
           limitText={limitText}
-          appliedTitlebar={appliedTitlebar}
+          titlebar={titlebar}
           fontBusy={fontBusy}
           onThemeChange={onThemeChange}
-          onTitlebarChange={onTitlebarChange}
           onLanguageChange={onLanguageChange}
           typographyBusy={typographyBusy}
           onTypographyChange={onTypographyChange}

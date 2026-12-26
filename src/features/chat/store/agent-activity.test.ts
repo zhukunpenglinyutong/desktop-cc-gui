@@ -1,0 +1,118 @@
+import { describe, expect, it } from "vitest";
+import type { Message } from "@/lib/ipc";
+import { applyAgentActivityBatch } from "./agent-activity";
+import type { ChatEngineEvent } from "./engine-events";
+
+const dispatch: Message = {
+  role: "tool", text: "Agent", seq: 400, ts: null,
+  toolCallId: "a", toolRunId: "run", toolStartSeq: 5,
+};
+
+function activity(seq: number, callId = "a", action = "Read", runId = "run"): ChatEngineEvent {
+  return {
+    engine: "claude", sessionId: "session", runId, seq,
+    kind: "agent_activity", data: { callId, action },
+  };
+}
+
+describe("applyAgentActivityBatch", () => {
+  it("deduplicates engine sequences across calls and batches but counts genuine repeated reads", () => {
+    const other = { ...dispatch, toolCallId: "b" };
+    const anotherRun = { ...dispatch, toolRunId: "second" };
+    const rows = [dispatch, other, anotherRun];
+    const first = applyAgentActivityBatch(rows, [
+      activity(8), activity(8), activity(6), activity(8, "a", "Edit", "second"),
+    ]);
+    const next = applyAgentActivityBatch(first, [activity(8, "b"), activity(7, "a", "Edit")]);
+    expect(next[0].agentActions).toEqual(["Read", "Edit", "Read"]);
+    expect(next[0].agentActionSeqs).toEqual([6, 7, 8]);
+    expect(next[1]).toBe(other);
+    expect(next[2]).toBe(first[2]);
+    expect(next[2].agentActions).toEqual(["Edit"]);
+    expect(first[0].agentActions).toEqual(["Read", "Read"]);
+    expect(dispatch.agentActions).toBeUndefined();
+    expect(applyAgentActivityBatch(next, [activity(6), activity(7), activity(8)])).toBe(next);
+  });
+
+  it("does not reuse settled or evicted sequences on another call in a later batch", () => {
+    const other = { ...dispatch, toolCallId: "b" };
+    const actions = Array.from({ length: 100 }, (_, i) => activity(6 + i * 2));
+    const settled = { ...activity(206), data: { callId: "a", settled: true } };
+    const rows = applyAgentActivityBatch([dispatch, other], [...actions, settled]);
+    expect(rows[0].agentActions).toHaveLength(12);
+    expect(applyAgentActivityBatch(rows, [activity(206, "b")])).toBe(rows);
+    expect(applyAgentActivityBatch(rows, [activity(6, "b")])).toBe(rows);
+    // A gap in one child's stream can belong to a slow sibling.
+    expect(applyAgentActivityBatch(rows, [activity(7, "b")])[1].agentActionSeqs).toEqual([7]);
+  });
+
+  it("keeps the twelve newest sequences even for shuffled deliveries and old replays", () => {
+    const events = Array.from({ length: 50 }, (_, i) => activity(i + 6, "a", String(i + 6)));
+    const expected = events.slice(-12).map(e => e.seq);
+    for (const step of [1, 7, 13, 49]) {
+      const shuffled = events.map((_, i) => events[(i * step) % events.length]);
+      let rows = [dispatch];
+      for (let i = 0; i < shuffled.length; i += 7) {
+        rows = applyAgentActivityBatch(rows, shuffled.slice(i, i + 7));
+      }
+      expect(rows[0].agentActionSeqs).toEqual(expected);
+      expect(rows[0].agentActions).toEqual(expected.map(String));
+      expect(applyAgentActivityBatch(rows, events)).toBe(rows);
+    }
+  });
+
+  it("bounds replay receipts without mutating previous snapshots or accepting older duplicates", () => {
+    const other = { ...dispatch, toolCallId: "b" };
+    const events = Array.from({ length: 500 }, (_, i) => activity(i + 6));
+    const first = applyAgentActivityBatch([dispatch, other], events.slice(0, 100));
+    const previous = structuredClone(first);
+    const next = applyAgentActivityBatch(first, events.slice(100));
+    expect(first).toEqual(previous);
+    expect(next[0].agentRetiredSeqs).toHaveLength(128);
+    expect(applyAgentActivityBatch(next, events.map(e => activity(e.seq, "b")))).toBe(next);
+    expect(applyAgentActivityBatch(next, [activity(506, "b")])[1].agentActionSeqs).toEqual([506]);
+  });
+
+  it("rejects missing ownership, stale starts, wrong calls and malformed envelopes without copying", () => {
+    const rows = [dispatch];
+    expect(applyAgentActivityBatch(rows, [
+      activity(4), activity(5), activity(NaN), activity(6.5), activity(7, "other"),
+      activity(8, "a", "Read", "other"), activity(9, "a", " "),
+      { ...activity(10), data: null },
+      { ...activity(11), data: { callId: "a", settled: true, action: "Read" } },
+      { ...activity(12), data: { callId: "a", settled: false, action: "Read" } },
+      { ...activity(13), kind: "message" },
+    ])).toBe(rows);
+    for (const fields of [
+      { toolRunId: undefined }, { toolStartSeq: undefined }, { role: "assistant" },
+      { text: "Read" }, { result: "" }, { result: { details: { progress: [] } } },
+    ]) {
+      const invalid = [{ ...dispatch, ...fields }];
+      expect(applyAgentActivityBatch(invalid, [activity(9)])).toBe(invalid);
+    }
+  });
+
+  it("respects prompt and observed-turn boundaries even when the run ID is reused", () => {
+    const observed = [{ ...dispatch, observedTurn: 1 }];
+    expect(applyAgentActivityBatch(observed, [activity(7)], 2)).toBe(observed);
+    expect(applyAgentActivityBatch(observed, [activity(7)])).toBe(observed);
+    expect(applyAgentActivityBatch(observed, [activity(7)], 1)[0].agentActions).toEqual(["Read"]);
+    const prompted = [dispatch, { role: "user", text: "next", seq: 401, ts: null }];
+    expect(applyAgentActivityBatch(prompted, [activity(7)])).toBe(prompted);
+  });
+
+  it("lets Codex running progress receive activity until a terminal result or explicit settlement", () => {
+    const spawn = (status: string) => ({
+      ...dispatch, text: "spawn_agent", result: { details: { progress: [{ index: 0, id: "child", status }] } },
+    });
+    const action = { ...activity(6), engine: "codex" };
+    for (const status of ["completed", "stopped", "errored"]) {
+      const closed = [spawn(status)];
+      expect(applyAgentActivityBatch(closed, [action])).toBe(closed);
+    }
+    const settled = { ...action, seq: 7, data: { callId: "a", settled: true } };
+    const next = applyAgentActivityBatch([spawn("running")], [action, settled, { ...action, seq: 8 }]);
+    expect(next[0]).toMatchObject({ agentSettled: true, agentActions: ["Read"], agentActionSeqs: [6] });
+    expect(applyAgentActivityBatch(next, [settled, { ...action, seq: 9 }])).toBe(next);
+  });
+});

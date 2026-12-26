@@ -10,6 +10,7 @@ import {
 import { cx } from "@/utils/cx";
 import { sessionKey, type ActiveSession } from "./store";
 import { ChatActiveMonitor } from "./ChatActiveMonitor";
+import { WIDTH_LIMITS, type WidthRange } from "./panel-layout";
 
 /** Left edge: the session sidebar, its full-height resize strip, and the
  * mobile drawer backdrop. Below the md breakpoint the sidebar floats over
@@ -21,7 +22,9 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
   dragging,
   sidebarRef,
   resizerRef,
+  resizeRange = WIDTH_LIMITS.sidebar,
   onResizeStart,
+  onResizeKeyDown,
   onClose,
   repos,
   sections,
@@ -51,7 +54,9 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
   dragging: "sidebar" | "panel" | null;
   sidebarRef: React.RefObject<HTMLElement>;
   resizerRef: React.RefObject<HTMLDivElement>;
-  onResizeStart: (e: React.PointerEvent) => void;
+  resizeRange?: WidthRange;
+  onResizeStart: React.PointerEventHandler<HTMLDivElement>;
+  onResizeKeyDown?: React.KeyboardEventHandler<HTMLDivElement>;
   onClose: () => void;
   repos: AiChatRepo[];
   /** Grouped repo tree (工作区二级分类); undefined = flat list. */
@@ -134,16 +139,21 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
         <div
           ref={resizerRef}
           role="separator"
+          tabIndex={onResizeKeyDown ? 0 : undefined}
           aria-orientation="vertical"
+          aria-valuemin={resizeRange.min}
+          aria-valuemax={resizeRange.max}
+          aria-valuenow={width}
           aria-label={t("chat.resizeSidebar")}
           title={t("chat.resizeSidebar")}
           onPointerDown={onResizeStart}
+          onKeyDown={onResizeKeyDown}
           className="group absolute inset-y-0 z-30 w-2 -translate-x-1/2 cursor-col-resize touch-none outline-none max-md:hidden"
           style={{ left: width }}
         >
           <span
             className={cx(
-              "absolute inset-y-3 left-1/2 w-0.5 -translate-x-1/2 rounded-full bg-border-focus-ring/65 opacity-0 transition-opacity group-hover:opacity-100",
+              "absolute inset-y-3 left-1/2 w-0.5 -translate-x-1/2 rounded-full bg-border-focus-ring/65 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100",
               dragging === "sidebar" && "opacity-100",
             )}
           />

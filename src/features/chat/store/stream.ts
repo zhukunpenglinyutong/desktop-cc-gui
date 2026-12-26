@@ -564,6 +564,9 @@ export function migratePendingStream(fromKey: string, toKey: string) {
 
 export interface ToolMessageInput {
   text: string;
+  /** Taken from the event envelope, never the tool payload. */
+  toolRunId?: string;
+  toolStartSeq?: number;
   path?: string | null;
   todos?: TodosPayload | null;
   args?: unknown;
@@ -684,7 +687,7 @@ export function appendToolMessages<T extends BySessionSlice>(
       if (hasPatches) indexMessage(message, i);
     }
     for (const tool of tools) {
-      const { text, path, todos, args, patch, result, partialResult, toolCallId } = tool;
+      const { text, path, todos, args, patch, result, partialResult, toolCallId, toolRunId, toolStartSeq } = tool;
       if (!patch) {
         const message: Message = {
           role: "tool",
@@ -693,6 +696,7 @@ export function appendToolMessages<T extends BySessionSlice>(
           path: path ?? null,
           ts: new Date().toISOString(),
           seq: messages.length ? messages[messages.length - 1].seq + 1 : 1,
+          ...(toolRunId != null && toolStartSeq != null && { toolRunId, toolStartSeq }),
           ...(toolCallId ? { toolCallId } : {}),
           ...(todos ? { todos } : {}),
           ...(args !== undefined ? { args } : {}),

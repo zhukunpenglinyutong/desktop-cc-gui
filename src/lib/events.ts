@@ -2,6 +2,11 @@ import { listen } from "./transport";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { performanceRecorder } from "./performance-diagnostics";
 
+/** Child telemetry only patches an existing dispatch. A settlement carries no tool output. */
+export type AgentActivityData =
+  | { callId: string; action: string; settled?: never }
+  | { callId: string; settled: true; action?: never };
+
 export interface EngineEventPayload {
   runId: string;
   sessionId: string | null;
@@ -28,9 +33,10 @@ export interface EngineEventPayload {
     | "effort"
     | "launch"
     | "served"
+    /** Sanitized child action or explicit call settlement (AgentActivityData). */
+    | "agent_activity"
     /** The CLI opened a follow-up turn on its own after `done` (a background
      *  task finished): reopen the settled run. Carries no data. */
-    | "agent_activity"
     | "turn_resumed";
   data: unknown;
   /** Emit-side timestamp (Unix ms), stamped in TurnState::push. Absent from

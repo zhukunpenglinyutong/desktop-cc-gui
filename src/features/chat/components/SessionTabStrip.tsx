@@ -200,8 +200,8 @@ export function SessionTabStrip({
       data-tauri-drag-region="deep"
       data-tab-strip=""
       className={cx(
-        "flex h-9 shrink-0 items-center bg-transparent select-none",
-        (IS_MAC || customControls) && trafficLightInset && "pl-[80px]",
+        "flex h-9 min-w-0 shrink-0 items-center bg-transparent select-none",
+        IS_MAC && trafficLightInset && "pl-[80px]",
       )}
     >
       {customControls && trafficLightInset && (
@@ -233,9 +233,9 @@ export function SessionTabStrip({
               }
             : undefined
         }
-        className="group scrollbar-none flex min-w-0 flex-1 items-center overflow-x-auto px-2"
+        className="group scrollbar-none flex min-w-[min(6rem,25%)] flex-1 items-center overflow-x-auto px-2"
       >
-      <div role="tablist" aria-label="tabs" className="flex min-w-0 items-center gap-1">
+      <div role="tablist" aria-label="tabs" className="flex shrink-0 items-center gap-1">
       {tabs.map((tab) => (
         <SessionTab
           key={tab.key}
@@ -261,7 +261,7 @@ export function SessionTabStrip({
       )}
       </div>
       {actions && (
-        <div className="flex h-full shrink-0 items-center">
+        <div className="flex h-full min-w-0 items-center">
           {actions}
         </div>
       )}

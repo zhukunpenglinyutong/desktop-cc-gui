@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Button as AriaButton,
@@ -7,6 +7,7 @@ import {
   Popover as AriaPopover,
 } from "react-aria-components";
 import Ellipsis from "lucide-react/dist/esm/icons/ellipsis";
+import Pencil from "lucide-react/dist/esm/icons/pencil";
 import Play from "lucide-react/dist/esm/icons/play";
 import Plus from "lucide-react/dist/esm/icons/plus";
 import SquareTerminal from "lucide-react/dist/esm/icons/square-terminal";
@@ -41,6 +42,47 @@ import {
   type CustomApp,
   type OpenAppTarget,
 } from "./open-app";
+
+export interface OverflowScript {
+  id: string;
+  label: string;
+  run: () => void;
+  edit: () => void;
+}
+
+export interface HeaderOpenActionsProps {
+  workspacePath: string;
+  overflowScripts?: readonly OverflowScript[];
+}
+
+/**
+ * The surrounding flex/grid layout reserves the fixed controls first.
+ * Keep every shortcut in flow (including invisible ones) so showing or
+ * hiding an item never changes the measurements that decided its visibility.
+ * Observe the buttons too: a label or a font can change without a resize.
+ */
+export function useHeaderOverflow(items: readonly unknown[] | null) {
+  const rowRef = useRef<HTMLDivElement>(null);
+  const [visibleCount, setVisibleCount] = useState(Infinity);
+  useLayoutEffect(() => {
+    const row = rowRef.current;
+    if (!row || !items) return;
+    const buttons = Array.from(row.children);
+    const measure = () => {
+      const { right } = row.getBoundingClientRect();
+      const firstOverflow = buttons.findIndex((button) => button.getBoundingClientRect().right > right);
+      setVisibleCount(firstOverflow === -1 ? buttons.length : firstOverflow);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(row);
+    for (const button of buttons) observer.observe(button);
+    return () => observer.disconnect();
+  }, [items]);
+
+  return { rowRef, visibleCount };
+}
 
 /**
  * Titlebar cluster migrated from the legacy MainHeader: pinned "open in"
@@ -157,7 +199,7 @@ function AddProgramDialog({
   );
 }
 
-export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) {
+export function HeaderOpenActions({ workspacePath, overflowScripts = [] }: HeaderOpenActionsProps) {
   const { t } = useTranslation();
   // Session tab keys are identities; external editors need their native source.
   // Finder still reveals the workspace folder.
@@ -278,6 +320,11 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
   const pinnedIdSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
 
   const terminalPinned = pinnedIdSet.has(TERMINAL_ACTION_ID);
+  const shortcuts = useMemo(() => {
+    const apps = [...OPEN_APP_TARGETS, ...customApps].filter((target) => pinnedIdSet.has(target.id));
+    return terminalPinned ? [...apps, null] : apps;
+  }, [customApps, pinnedIdSet, terminalPinned]);
+  const { rowRef, visibleCount } = useHeaderOverflow(shortcuts);
   const terminalLabel = t("openApp.terminal");
   const showInHeaderLabel = t("openApp.showInHeader");
 
@@ -324,7 +371,7 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
   };
 
   return (
-    <div className="flex items-center gap-0.5 px-1.5">
+    <div className="flex max-w-full shrink-0 items-center px-1.5">
       {openError && (
         <ModalShell onClose={() => setOpenError(null)} label={t("openApp.openFailedTitle")}>
           <p role="alert" className="break-words text-body-medium text-text-error-primary">
@@ -337,51 +384,33 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
           </div>
         </ModalShell>
       )}
-      {OPEN_APP_TARGETS.flatMap((target) => {
-        if (!pinnedIdSet.has(target.id)) return [];
-        return [
-          <button
-            key={target.id}
-            type="button"
-            title={t("openApp.openIn", { target: target.label })}
-            aria-label={t("openApp.openIn", { target: target.label })}
-            onClick={() => void openTarget(target)}
-            className={cx(ICON_BUTTON_CLASSES, "max-md:hidden")}
-          >
-            <img src={OPEN_APP_ICONS[target.id]} alt="" aria-hidden className="size-4" />
-          </button>,
-        ];
-      })}
-      {customApps.flatMap((app) => {
-        if (!pinnedIdSet.has(app.id)) return [];
-        return [
-          <button
-            key={app.id}
-            type="button"
-            title={t("openApp.openIn", { target: app.label })}
-            aria-label={t("openApp.openIn", { target: app.label })}
-            onClick={() => void openTarget(app)}
-            className={cx(ICON_BUTTON_CLASSES, "max-md:hidden")}
-          >
-            <TargetIcon target={app} />
-          </button>,
-        ];
-      })}
-      {terminalPinned && (
-        <button
-          type="button"
-          title={terminalLabel}
-          aria-label={terminalLabel}
-          aria-pressed={terminalOpen}
-          onClick={() => toggleTerminal(workspacePath)}
-          className={cx(
-            ICON_BUTTON_CLASSES,
-            terminalOpen && "bg-background-secondary-hover text-foreground-icon-primary",
-          )}
-        >
-          <SquareTerminal className="size-4" aria-hidden />
-        </button>
-      )}
+      <div ref={rowRef} className="flex min-w-0 items-center overflow-clip [overflow-clip-margin:2px]">
+        {shortcuts.map((target, index) => {
+          const label = target ? t("openApp.openIn", { target: target.label }) : terminalLabel;
+          const hidden = index >= visibleCount;
+          return (
+            <button
+              key={target?.id ?? TERMINAL_ACTION_ID}
+              type="button"
+              title={label}
+              aria-label={label}
+              aria-pressed={target ? undefined : terminalOpen}
+              disabled={hidden}
+              aria-hidden={hidden || undefined}
+              onClick={() => target ? void openTarget(target) : toggleTerminal(workspacePath)}
+              className={cx(
+                ICON_BUTTON_CLASSES,
+                "mr-0.5",
+                target && "max-md:hidden",
+                !target && terminalOpen && "bg-background-secondary-hover text-foreground-icon-primary",
+                hidden && "invisible",
+              )}
+            >
+              {target ? <TargetIcon target={target} /> : <SquareTerminal className="size-4" aria-hidden />}
+            </button>
+          );
+        })}
+      </div>
       <AriaDialogTrigger isOpen={menuOpen} onOpenChange={setOpen}>
         <AriaButton
           ref={triggerRef}
@@ -395,10 +424,48 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
           isNonModal
           placement="bottom end"
           offset={6}
-          className={POPOVER_CLASSES}
+          className={cx(POPOVER_CLASSES, "overflow-y-auto")}
         >
           <AriaDialog aria-label={t("openApp.more")} className="outline-none">
             <div className="flex w-full flex-col gap-0.5">
+              {overflowScripts.map((script) => {
+                const runLabel = t("launchScript.runNamed", { label: script.label });
+                const editLabel = t("launchScript.editNamed", { label: script.label });
+                const edit = () => {
+                  closeMenu();
+                  script.edit();
+                };
+                return (
+                  <div key={script.id} className="flex items-center gap-1 rounded-2lg pr-1.5">
+                    <button
+                      type="button"
+                      title={runLabel}
+                      aria-label={runLabel}
+                      onClick={() => {
+                        closeMenu();
+                        script.run();
+                      }}
+                      onContextMenu={(event) => {
+                        event.preventDefault();
+                        edit();
+                      }}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors hover:bg-background-primary-hover focus-visible:bg-background-primary-hover"
+                    >
+                      <Play className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
+                      <span className="truncate text-body-medium text-text-primary">{script.label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      title={editLabel}
+                      aria-label={editLabel}
+                      onClick={edit}
+                      className={ICON_BUTTON_CLASSES}
+                    >
+                      <Pencil className="size-3.5" aria-hidden />
+                    </button>
+                  </div>
+                );
+              })}
               {OPEN_APP_TARGETS.map((target) => renderTargetRow(target))}
               {customApps.map((app) => renderTargetRow(app))}
               <div className="flex items-center gap-1 rounded-2lg pr-1.5">

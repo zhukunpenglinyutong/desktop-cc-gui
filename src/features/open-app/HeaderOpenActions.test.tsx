@@ -28,7 +28,7 @@ vi.mock("@/lib/platform", () => ({
 import { useFilesStore } from "@/features/files/store";
 import "@/lib/i18n";
 import { onLaunchScriptEditorRequest } from "@/features/launch-script/launch-script";
-import { HeaderOpenActions } from "./HeaderOpenActions";
+import { HeaderOpenActions, type OverflowScript } from "./HeaderOpenActions";
 import {
   CUSTOM_APPS_KEY,
   LAUNCH_SCRIPT_ACTION_ID,
@@ -87,9 +87,9 @@ describe("HeaderOpenActions add-program", () => {
     document.body.querySelectorAll("[data-react-aria-top-layer]").forEach((node) => node.remove());
   });
 
-  async function openMenu() {
+  async function openMenu(overflowScripts?: readonly OverflowScript[]) {
     await act(async () => {
-      root.render(<HeaderOpenActions workspacePath="/workspace" />);
+      root.render(<HeaderOpenActions workspacePath="/workspace" overflowScripts={overflowScripts} />);
     });
     // The ellipsis trigger is the last header button; clicking it opens the menu.
     await act(async () => {
@@ -97,6 +97,25 @@ describe("HeaderOpenActions add-program", () => {
       buttons.item(buttons.length - 1).click();
     });
   }
+
+  it("runs and edits only the chosen overflow script and closes More", async () => {
+    const scripts = ["前端服务", "后端服务"].map((label) => ({
+      id: label, label, run: vi.fn(), edit: vi.fn(),
+    }));
+    const button = (label: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+    await openMenu(scripts);
+    const before = readPinnedIds();
+    await act(async () => button("运行「后端服务」").click());
+    expect(scripts[1].run).toHaveBeenCalledTimes(1);
+    expect(scripts[0].run).not.toHaveBeenCalled();
+    expect(button("更多").getAttribute("aria-expanded")).toBe("false");
+    await act(async () => button("更多").click());
+    await act(async () => button("编辑「前端服务」").click());
+    expect(scripts[0].edit).toHaveBeenCalledTimes(1);
+    expect(scripts[1].edit).not.toHaveBeenCalled();
+    expect(button("更多").getAttribute("aria-expanded")).toBe("false");
+    expect(readPinnedIds()).toEqual(before);
+  });
 
   it("opens IDEA from the pinned button and reports launcher failures", async () => {
     await act(async () => {
