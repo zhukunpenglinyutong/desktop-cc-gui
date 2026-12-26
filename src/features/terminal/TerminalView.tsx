@@ -269,7 +269,7 @@ export const TerminalView = memo(function TerminalView({
           if (purpose === "installer" && !hasTerminalSession(id)) return;
           lastInstance = getOpenedTerminal(id)?.instanceId;
           try {
-            await ipc.terminalWrite(id, purpose === "installer" ? "\x03" : data);
+            await ipc.terminalWrite(id, purpose === "installer" ? "\x03" : data, lastInstance);
           } catch (e) {
             if (!disposed && lastInstance === getOpenedTerminal(id)?.instanceId) {
               if (!String(e).includes("Terminal session not found")) setError(String(e));

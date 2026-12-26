@@ -311,15 +311,13 @@ impl OpencodeServerState {
     }
 
     fn requires_stop(&self, selected: &Path) -> bool {
-        if !cfg!(windows) {
-            return false;
-        }
         let cached = lock(&self.cached);
         let Some(managed) = cached.as_ref().and_then(|s| s.managed.as_ref()) else {
             return false;
         };
         let bin = Path::new(&managed.bin);
         bin == selected
+            || crate::cli_lifecycle::same_npm_installation("opencode", bin, selected)
             || matches!(
                 (dunce::canonicalize(bin), dunce::canonicalize(selected)),
                 (Ok(a), Ok(b)) if a == b
@@ -348,12 +346,19 @@ impl OpencodeServerState {
         if !allow_stop {
             return Err("CLI_PLAN_CHANGED".into());
         }
+        // Unix can replace files in use. Preserve the connection on failure,
+        // but never serve the next turn from the old in-memory version.
+        #[cfg(not(windows))]
+        let installed = update.await?;
         let mut managed = lock(&self.cached)
             .take()
             .and_then(|s| s.managed)
             .ok_or("CLI_PLAN_CHANGED")?;
         managed.terminate();
         managed.wait_for_exit().await?;
+        #[cfg(not(windows))]
+        return Ok(installed);
+        #[cfg(windows)]
         match update.await {
             Ok(value) => Ok(value),
             Err(primary) => {
@@ -662,6 +667,45 @@ mod tests {
         );
         assert!(start.elapsed() >= STOP_TIMEOUT);
         managed.child.kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_keeps_the_idle_server_on_failure_but_retires_it_after_success() {
+        let state = OpencodeServerState::default();
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let port = free_port().unwrap();
+        *lock(&state.cached) = Some(CachedServer {
+            handle: ServerHandle {
+                origin: format!("http://127.0.0.1:{port}"),
+                api: ApiFlavor::V1,
+                auth: None,
+            },
+            managed: Some(ManagedServer {
+                bin: "/usr/bin/opencode".into(),
+                port,
+                child,
+            }),
+        });
+        let bin = Path::new("/usr/bin/opencode");
+        assert_eq!(state.update_requires_stop(bin), Ok(true));
+        assert_eq!(
+            state
+                .with_idle_update(bin, true, async { Err::<(), _>("failed".into()) })
+                .await,
+            Err("failed".into())
+        );
+        assert_eq!(state.update_requires_stop(bin), Ok(true));
+        state
+            .with_idle_update(bin, true, async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(lock(&state.cached).is_none());
     }
 
     #[cfg(windows)]

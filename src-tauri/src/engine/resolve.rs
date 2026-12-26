@@ -248,6 +248,9 @@ fn resolve_npm_global_bin_dir_from_prefix(prefix: &str) -> Option<PathBuf> {
         return None;
     }
     let prefix_path = PathBuf::from(trimmed);
+    if !prefix_path.is_absolute() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
 
     #[cfg(windows)]
     {
@@ -723,6 +726,9 @@ fn cached_paths(
         let paths = probe();
         let mut state = cache.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation == generation {
+            // A peer may already have filled this miss while we were probing.
+            // Make its publication invalidate every other outstanding probe.
+            state.generation = state.generation.wrapping_add(1);
             state.entry = Some((paths.clone(), Instant::now()));
             return paths;
         }
@@ -772,6 +778,12 @@ fn prioritize_native(paths: &mut Vec<PathBuf>, installations: &[(&str, PathBuf)]
 
 fn build_seed_search_paths(extra_paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    #[cfg(not(windows))]
+    if let Some(dir) = std::env::var_os("CODEX_INSTALL_DIR").map(PathBuf::from) {
+        if dir.is_absolute() && dir.join("codex").is_file() {
+            push_unique_path(&mut paths, dir);
+        }
+    }
     #[cfg(windows)]
     {
         // Explicit overrides and CODEX_HOME outrank even a native install.
@@ -780,6 +792,11 @@ fn build_seed_search_paths(extra_paths: &[PathBuf]) -> Vec<PathBuf> {
             let dir = PathBuf::from(home).join("bin");
             let bin = prefer_windows_executable_variant(dir.join("codex"));
             if dir.is_absolute() && bin.extension().is_some() && bin.is_file() {
+                push_unique_path(&mut paths, dir);
+            }
+        }
+        if let Some(dir) = std::env::var_os("CODEX_INSTALL_DIR").map(PathBuf::from) {
+            if dir.is_absolute() && dir.join("codex.exe").is_file() {
                 push_unique_path(&mut paths, dir);
             }
         }
@@ -850,24 +867,16 @@ pub(crate) fn terminal_search_path(
             push_unique_path(&mut paths, parent.to_owned());
         }
     }
-    #[cfg(not(windows))]
+    for dir in build_seed_search_paths(&cached_extra_search_paths()) {
+        push_unique_path(&mut paths, dir);
+    }
     if let Some(base) = base {
         for dir in std::env::split_paths(base) {
             push_unique_path(&mut paths, dir);
         }
     }
-    for dir in build_seed_search_paths(&cached_extra_search_paths()) {
-        push_unique_path(&mut paths, dir);
-    }
     #[cfg(windows)]
-    {
-        if let Some(base) = base {
-            for dir in std::env::split_paths(base) {
-                push_unique_path(&mut paths, dir);
-            }
-        }
-        paths.retain(|dir| dir.is_absolute() && !windows_codex::is_bundled(dir));
-    }
+    paths.retain(|dir| dir.is_absolute() && !windows_codex::is_bundled(dir));
     std::env::join_paths(paths).map_err(|e| format!("invalid terminal PATH: {e}"))
 }
 
@@ -938,9 +947,9 @@ pub(super) fn upgrade_executable_variant(path: PathBuf) -> PathBuf {
 }
 
 pub(crate) fn is_windows_batch(bin: &str) -> bool {
-    Path::new(bin.trim()).extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
-    })
+    Path::new(bin.trim())
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
 /// The (program, leading args) a batch wrapper needs, or None for binaries
@@ -972,6 +981,12 @@ fn windows_wrapper(bin: &str) -> Option<(&'static str, Vec<String>)> {
 /// `cmd /c` and `.ps1` via `powershell -File`; everything else (and all of
 /// Unix) spawns directly. Args are appended by the caller afterwards.
 pub(crate) fn command_for_binary(bin: &str) -> Command {
+    // Rust builds the complete /d /c line for an absolute batch file, including
+    // the outer quotes required when both the program and arguments have spaces.
+    #[cfg(windows)]
+    if is_windows_batch(bin) && Path::new(bin).is_absolute() {
+        return Command::new(bin);
+    }
     #[cfg(windows)]
     if let Some((program, leading)) = windows_wrapper(bin) {
         // These wrappers are non-interactive. Resolve them from Windows'
@@ -1378,6 +1393,8 @@ mod tests {
         assert!(resolve_npm_global_bin_dir_from_prefix("").is_none());
         assert!(resolve_npm_global_bin_dir_from_prefix("undefined").is_none());
         assert!(resolve_npm_global_bin_dir_from_prefix("null").is_none());
+        assert!(resolve_npm_global_bin_dir_from_prefix("relative/prefix").is_none());
+        assert!(resolve_npm_global_bin_dir_from_prefix("invalid\n/path").is_none());
     }
 
     #[test]
@@ -1589,6 +1606,42 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(temp);
     }
+    #[test]
+    fn slower_concurrent_path_probe_does_not_overwrite_a_newer_result() {
+        let cache = StdMutex::new(SearchPathsCache::new());
+        let fresh = vec![PathBuf::from("fresh")];
+        let result = cached_paths(&cache, || {
+            assert_eq!(cached_paths(&cache, || fresh.clone()), fresh);
+            vec![PathBuf::from("old")]
+        });
+        assert_eq!(result, fresh);
+        assert_eq!(cached_paths(&cache, || panic!("cache miss")), fresh);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn batch_cli_and_its_argument_can_both_have_spaces() {
+        let root = std::env::temp_dir().join(format!("ccgui batch {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("cli tool.cmd");
+        std::fs::write(&path, "@echo [%~1]\r\n").unwrap();
+        let output = command_for_binary(path.to_str().unwrap())
+            .arg("two words")
+            .output()
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "[two words]"
+        );
+    }
+
     #[test]
     fn old_probe_cannot_repopulate_after_clear() {
         let cache = StdMutex::new(SearchPathsCache::new());

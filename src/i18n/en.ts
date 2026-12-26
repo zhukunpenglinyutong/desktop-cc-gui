@@ -1321,7 +1321,7 @@ export const en: Messages = {
     cliUpdateManual: "Update manually",
     cliInstallManual: "Install manually",
     cliInstallManualHint: "Follow the official installation instructions, then refresh the version.",
-    cliUpdateStopIdle: "Once you confirm, CC GUI will stop the idle OpenCode service it started before updating.",
+    cliUpdateStopIdle: "CC GUI will stop its idle OpenCode service before installation on Windows or after successful verification on macOS and Linux.",
     cliUpdateSelectedPath: "Executable",
     cliUpdateTarget: "Target version {{version}}",
     cliUpdateLaunching: "Opening the installation terminal…",

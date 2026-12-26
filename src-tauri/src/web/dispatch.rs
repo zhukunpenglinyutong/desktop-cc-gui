@@ -644,6 +644,7 @@ struct TerminalOpenArgs {
 struct TerminalWriteArgs {
     id: String,
     data: String,
+    instance_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1505,9 +1506,14 @@ pub(super) async fn dispatch(
         // terminal
         "terminal_host_info" => {
             #[derive(Deserialize)]
-            struct HostArgs { id: Option<String> }
+            #[serde(rename_all = "camelCase")]
+            struct HostArgs {
+                id: Option<String>,
+                auth_engine: Option<String>,
+                instance_id: Option<String>,
+            }
             let args: HostArgs = parse_args(&raw)?;
-            ser(crate::terminal::terminal_host_info(args.id, app.state()).await)
+            ser(crate::terminal::terminal_host_info(args.id, args.auth_engine, args.instance_id, app.state()).await)
         }
         "terminal_open" => {
             let a: TerminalOpenArgs = parse_args(&raw)?;
@@ -1515,7 +1521,7 @@ pub(super) async fn dispatch(
         }
         "terminal_write" => {
             let a: TerminalWriteArgs = parse_args(&raw)?;
-            ser(crate::terminal::terminal_write(a.id, a.data, app.state()).await)
+            ser(crate::terminal::terminal_write(a.id, a.data, a.instance_id, app.state()).await)
         }
         "terminal_resize" => {
             let a: TerminalResizeArgs = parse_args(&raw)?;

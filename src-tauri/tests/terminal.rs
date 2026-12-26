@@ -29,6 +29,7 @@ fn build_app(home: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
     let app = tauri::test::mock_builder()
         .invoke_handler(tauri::generate_handler![
             terminal::terminal_open,
+            terminal::terminal_host_info,
             terminal::terminal_write,
             terminal::terminal_resize,
             terminal::terminal_close,
@@ -137,6 +138,17 @@ fn terminal_session_roundtrip() {
     )
     .unwrap();
     assert_eq!(opened, again);
+    let stale = serde_json::json!({"id":"t1","instanceId":"obsolete","authEngine":"pi","data":"echo stale\r"});
+    for command in ["terminal_host_info", "terminal_write"] {
+        assert_eq!(
+            invoke(&app, command, stale.clone()).unwrap_err(),
+            "CLI_TERMINAL_EXITED"
+        );
+    }
+    assert_eq!(
+        invoke(&app, "terminal_host_info", serde_json::json!({"id":"t1"})).unwrap(),
+        opened["host"]
+    );
     // Run a command whose output is a unique marker.
     #[cfg(windows)]
     let input = if opened["host"]["shellPath"]
@@ -269,5 +281,22 @@ fn installer_is_a_reservation_and_cannot_be_reopened_as_a_shell() {
     .unwrap();
     let next = invoke(&app, "terminal_open", args).unwrap();
     assert_ne!(opened["instanceId"], next["instanceId"]);
+    let stale =
+        serde_json::json!({"id":"reserved","instanceId":opened["instanceId"],"data":"\u{3}"});
+    assert_eq!(
+        invoke(&app, "terminal_write", stale).unwrap_err(),
+        "CLI_TERMINAL_EXITED"
+    );
+    assert_eq!(
+        invoke(
+            &app,
+            "terminal_open",
+            serde_json::json!({
+                "id":"reserved","cwd":home,"cols":80,"rows":24,"purpose":"installer"
+            })
+        )
+        .unwrap(),
+        next
+    );
     invoke(&app, "terminal_close", serde_json::json!({"id":"reserved"})).unwrap();
 }

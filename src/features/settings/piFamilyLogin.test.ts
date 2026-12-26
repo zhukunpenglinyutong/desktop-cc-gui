@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  getAppSettings: vi.fn(),
+  terminalHostInfo: vi.fn(),
   getOpenedTerminal: vi.fn(),
   terminalWrite: vi.fn(),
   closeTab: vi.fn(),
@@ -34,7 +34,9 @@ import { launchPiFamilyLogin } from "./piFamilyLogin";
 
 beforeEach(() => {
   vi.useFakeTimers();
-  mocks.getAppSettings.mockReset().mockResolvedValue({});
+  mocks.terminalHostInfo.mockReset().mockResolvedValue({
+    platform: "windows", shellPath: "pwsh.exe", authExecutable: "C:\\Tools\\pi.cmd",
+  });
   mocks.getOpenedTerminal.mockReset().mockReturnValue({
     instanceId: "pty-1", host: { platform: "windows", shellPath: "pwsh.exe" },
   });
@@ -56,19 +58,23 @@ describe("Pi family login", () => {
     mocks.hasTerminalSession.mockReturnValue(true);
     await vi.advanceTimersByTimeAsync(2000);
     expect(mocks.getOpenedTerminal).toHaveBeenCalledWith("term-1");
-    expect(mocks.terminalWrite).toHaveBeenCalledExactlyOnceWith("term-1", "& 'pi'\r");
+    expect(mocks.terminalHostInfo).toHaveBeenCalledWith("term-1", "pi", "pty-1");
+    expect(mocks.terminalWrite).toHaveBeenCalledExactlyOnceWith("term-1", "& 'C:\\Tools\\pi.cmd'\r", "pty-1");
     mocks.backlog += "TUI".repeat(80);
     await vi.advanceTimersByTimeAsync(200);
     await expect(result).resolves.toBe(true);
-    expect(mocks.terminalWrite).toHaveBeenLastCalledWith("term-1", "/login openai-codex\r");
+    expect(mocks.terminalWrite).toHaveBeenLastCalledWith("term-1", "/login openai-codex\r", "pty-1");
     expect(mocks.closeTab).not.toHaveBeenCalled();
   });
 
   it("quotes a custom OMP executable and provider independently", async () => {
-    mocks.getAppSettings.mockResolvedValue({ ompBin: "C:\\Program Files\\O'Neil\\omp.exe" });
+    mocks.terminalHostInfo.mockResolvedValue({
+      platform: "windows", shellPath: "pwsh.exe", authExecutable: "C:\\Program Files\\O'Neil\\omp.exe",
+    });
     await expect(launchPiFamilyLogin("omp", "a'b; $x")).resolves.toBe(true);
     expect(mocks.terminalWrite).toHaveBeenCalledExactlyOnceWith(
       "term-1", "& 'C:\\Program Files\\O''Neil\\omp.exe' 'auth-broker' 'login' 'a''b; $x'\r",
+      "pty-1",
     );
   });
 
@@ -79,9 +85,17 @@ describe("Pi family login", () => {
   });
 
   it("does not substitute a PATH binary when the configured executable cannot be read", async () => {
-    mocks.getAppSettings.mockRejectedValue(new Error("unavailable"));
+    mocks.terminalHostInfo.mockRejectedValue(new Error("unavailable"));
     await expect(launchPiFamilyLogin("omp", "anthropic")).resolves.toBe(false);
     expect(mocks.terminalWrite).not.toHaveBeenCalled();
     expect(mocks.closeTab).toHaveBeenCalledWith("/project", "term-1");
+  });
+
+  it("never types a bare command or switches PTY while resolving an auth executable", async () => {
+    mocks.terminalHostInfo.mockResolvedValueOnce({ platform: "windows", shellPath: "cmd.exe" });
+    await expect(launchPiFamilyLogin("omp", "anthropic")).resolves.toBe(false);
+    mocks.getOpenedTerminal.mockReturnValueOnce({ instanceId: "old" });
+    await expect(launchPiFamilyLogin("omp", "anthropic")).resolves.toBe(false);
+    expect(mocks.terminalWrite).not.toHaveBeenCalled();
   });
 });

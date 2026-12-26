@@ -19,7 +19,7 @@ use std::time::Duration;
 use crate::terminal::InstallTab;
 use serde::{Deserialize, Serialize};
 use tauri::State;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -121,7 +121,7 @@ fn platform_name() -> &'static str {
     std::env::consts::OS
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Source {
     /// The prefix is absent only for a new installation.
     Npm(Option<PathBuf>),
@@ -218,16 +218,58 @@ fn npm_prefix(engine: &str, selected: &Path) -> Option<PathBuf> {
     if is_shim {
         let shim = std::fs::read_to_string(selected).ok()?.replace('\\', "/");
         let target = format!("node_modules/{package}/{relative}");
-        if !["%dp0%/", "%~dp0", "$basedir/"]
-            .iter()
-            .any(|base| shim.contains(&format!("\"{base}{target}\"")))
-        {
+        // A comment, echo or unrelated string literal is not a dispatch.
+        // Match the actual cmd-shim launcher and forwarding of the CLI args.
+        let dispatches = shim.lines().any(|line| {
+            let line = line.trim();
+            if selected
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+            {
+                let Some((launcher, rest)) = line.split_once(&format!("\"$basedir/{target}\""))
+                else {
+                    return false;
+                };
+                matches!(
+                    launcher.trim(),
+                    "&" | "& \"node$exe\"" | "& \"$basedir/node$exe\"" | "& node"
+                ) && rest.trim() == "$args"
+            } else {
+                let invocation = line
+                    .rsplit(" & ")
+                    .next()
+                    .unwrap_or(line)
+                    .trim_start_matches('@');
+                ["%dp0%/", "%~dp0"].iter().any(|base| {
+                    let Some((launcher, rest)) =
+                        invocation.split_once(&format!("\"{base}{target}\""))
+                    else {
+                        return false;
+                    };
+                    matches!(
+                        launcher.trim(),
+                        "" | "node"
+                            | "\"node\""
+                            | "\"%_prog%\""
+                            | "\"%dp0%/node.exe\""
+                            | "\"%~dp0node.exe\""
+                    ) && rest.trim() == "%*"
+                })
+            }
+        });
+        if !dispatches {
             return None;
         }
     } else if dunce::canonicalize(selected).ok()? != resolved {
         return None;
     }
     Some(prefix.to_owned())
+}
+
+/// Windows npm emits distinct .cmd and .ps1 launchers for the same package.
+pub(crate) fn same_npm_installation(engine: &str, first: &Path, second: &Path) -> bool {
+    matches!((npm_prefix(engine, first), npm_prefix(engine, second)),
+        (Some(a), Some(b)) if same_path(&a, &b))
 }
 
 fn source(engine: &str, selected: Option<&str>) -> Source {
@@ -322,21 +364,17 @@ pub(crate) async fn probe_local_version(bin: &str) -> CliProbe {
     }
 }
 
-/// For an absolute npm batch shim let Rust quote the complete command line.
-/// Explicit cmd /c strips the outer quotes when both npm and --prefix
-/// contain spaces. PowerShell shims still need the explicit -File wrapper.
-fn npm_command(npm: &str) -> Command {
-    #[cfg(windows)]
-    if resolve::is_windows_batch(npm) {
-        return Command::new(npm);
-    }
-    command_for_binary(npm)
+/// Do not let a workspace's .npmrc select the registry or install prefix.
+fn npm_command(npm: &str) -> Result<Command, String> {
+    let mut command = command_for_binary(npm);
+    command.current_dir(dirs::home_dir().ok_or(VERIFY_FAILED)?);
+    Ok(command)
 }
 
 /// Only a successful, single-valued npm response is authoritative. In
 /// particular a warning or an error with digits is not a version.
 async fn npm_value(npm: &str, args: &[&str]) -> Option<String> {
-    let mut command = npm_command(npm);
+    let mut command = npm_command(npm).ok()?;
     command.args(args);
     let output = run_capture(&mut command, NPM_VIEW_TIMEOUT).await.ok()?;
     let value = output.stdout.trim();
@@ -387,7 +425,16 @@ pub async fn cli_version_status(
         },
         latest_version(&engine, selected.npm.as_deref())
     );
-    let local_version = local.version.filter(|_| local.error.is_none());
+    let mut probe_error = local.error;
+    if selected.source.kind().is_some()
+        && local
+            .version
+            .as_deref()
+            .is_some_and(|s| parse_version(s).is_none())
+    {
+        probe_error = Some("versionFailed");
+    }
+    let local_version = local.version.filter(|_| probe_error.is_none());
     let update_available = match (
         local_version.as_deref().and_then(parse_version),
         latest.as_deref().and_then(registry_version),
@@ -400,7 +447,7 @@ pub async fn cli_version_status(
         update_kind: selected.source.kind(),
         executable_path: selected.path,
         bundled,
-        probe_error: local.error,
+        probe_error,
         engine,
         installed: local.installed,
         local_version,
@@ -460,7 +507,7 @@ async fn build_plan(engine: String, state: &AppState) -> Result<CliUpdatePlan, S
     let mut blockers = Vec::new();
     let mut manual_command = String::new();
     let mut terminal_command = None;
-    let mut destination = source;
+    let mut destination = source.clone();
     if matches!(destination, Source::Manual | Source::None) {
         blockers.push(MANUAL.to_owned());
     } else {
@@ -490,8 +537,16 @@ async fn build_plan(engine: String, state: &AppState) -> Result<CliUpdatePlan, S
                 )?
             }
             Source::Native(_) => native_argv(&engine)?,
-            _ => unreachable!(),
+            _ => return Err(MANUAL.into()),
         };
+        // npm view/prefix may take seconds. Re-read the effective executable
+        // and ownership after those awaits, before retiring a service or
+        // writing to what may no longer be the user's selected prefix.
+        let current = selection(&engine, true).await?;
+        if current.path != expected.selected_path || current.source != source || current.npm != npm
+        {
+            return Err(CHANGED.into());
+        }
         expected.target_version = Some(target);
         let shell = shell_kind(&crate::terminal::resolve_shell_path());
         manual_command = manual_invocation(&expected.command, shell)?;
@@ -705,13 +760,18 @@ fn manual_invocation(argv: &[String], shell: ShellKind) -> Result<String, String
         words.push("&".to_owned());
     }
     for arg in argv {
-        if arg.chars().any(char::is_control) {
+        if arg.chars().any(char::is_control) || arg.contains(['\u{2028}', '\u{2029}']) {
             return Err(MANUAL.into());
         }
         words.push(match shell {
             ShellKind::PowerShell => {
-                let escaped =
-                    arg.replace(['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'], "''");
+                let mut escaped = String::new();
+                for c in arg.chars() {
+                    if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                        escaped.push(c);
+                    }
+                    escaped.push(c);
+                }
                 format!("'{escaped}'")
             }
             ShellKind::Cmd => {
@@ -741,7 +801,7 @@ fn manual_invocation(argv: &[String], shell: ShellKind) -> Result<String, String
 
 async fn run_npm_install(argv: &[String], reporter: &ProgressReporter) -> Result<(), String> {
     let (npm, args) = argv.split_first().ok_or(VERIFY_FAILED)?;
-    let mut command = npm_command(npm);
+    let mut command = npm_command(npm)?;
     command.args(args);
     let output = run_streaming(&mut command, INSTALL_TIMEOUT, reporter)
         .await
@@ -813,6 +873,7 @@ struct ProcOutput {
 
 async fn run_capture(command: &mut Command, limit: Duration) -> std::io::Result<ProcOutput> {
     command
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -851,32 +912,46 @@ async fn run_capture(command: &mut Command, limit: Duration) -> std::io::Result<
     if let Some(pid) = pid.filter(|p| *p != 0) {
         crate::engine::kill_process_group(pid);
     }
-    let stdout = match stdout {
-        Some(handle) => handle.await.unwrap_or_default(),
-        None => String::new(),
-    };
-    let stderr = match stderr {
-        Some(handle) => handle.await.unwrap_or_default(),
-        None => String::new(),
-    };
+    let (stdout, stderr) = tokio::join!(finish_pipe(stdout), finish_pipe(stderr));
     Ok(ProcOutput {
         status,
-        stdout,
-        stderr,
+        stdout: stdout?,
+        stderr: stderr?,
         timed_out,
     })
 }
 
-fn spawn_read_all<R: AsyncRead + Unpin + Send + 'static>(pipe: R) -> JoinHandle<String> {
+type PipeReader = JoinHandle<std::io::Result<String>>;
+
+// Never wait indefinitely for an inherited handle, even if tree assignment
+// failed or a descendant left the original process group.
+async fn finish_pipe(reader: Option<PipeReader>) -> std::io::Result<String> {
+    let mut reader = reader.ok_or_else(|| std::io::Error::other("missing child pipe"))?;
+    match timeout(Duration::from_secs(3), &mut reader).await {
+        Ok(joined) => joined.map_err(std::io::Error::other)?,
+        Err(_) => {
+            reader.abort();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child output did not close",
+            ))
+        }
+    }
+}
+
+fn spawn_read_all<R: AsyncRead + Unpin + Send + 'static>(pipe: R) -> PipeReader {
     tokio::spawn(async move {
         // Keep the first CAPTURE_CAP_BYTES + 1 bytes, then drain the rest
         // to a sink so the child never blocks on a full pipe (same
         // pattern as plugin_caps::read_stream_capped).
         let mut taken = pipe.take((CAPTURE_CAP_BYTES + 1) as u64);
         let mut bytes = Vec::new();
-        let _ = taken.read_to_end(&mut bytes).await;
-        let _ = tokio::io::copy(&mut taken.into_inner(), &mut tokio::io::sink()).await;
-        String::from_utf8_lossy(&bytes).into_owned()
+        taken.read_to_end(&mut bytes).await?;
+        tokio::io::copy(&mut taken.into_inner(), &mut tokio::io::sink()).await?;
+        if bytes.len() > CAPTURE_CAP_BYTES {
+            return Err(std::io::Error::other("CLI probe output exceeded its limit"));
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     })
 }
 /// Like `run_capture`, but each output line is also pushed to the progress
@@ -888,6 +963,7 @@ async fn run_streaming(
     reporter: &ProgressReporter,
 ) -> Result<ProcOutput, String> {
     command
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -928,55 +1004,61 @@ async fn run_streaming(
     if let Some(pid) = pid.filter(|p| *p != 0) {
         crate::engine::kill_process_group(pid);
     }
-    let stdout = match stdout {
-        Some(handle) => handle.await.unwrap_or_default(),
-        None => String::new(),
-    };
-    let stderr = match stderr {
-        Some(handle) => handle.await.unwrap_or_default(),
-        None => String::new(),
-    };
-    reporter.emit("finished", None, status.map(|s| s.success()));
+    let (stdout, stderr) = tokio::join!(finish_pipe(stdout), finish_pipe(stderr));
+    reporter.emit(
+        "finished",
+        None,
+        status.map(|s| s.success() && stdout.is_ok() && stderr.is_ok()),
+    );
     reporter.flush();
     Ok(ProcOutput {
         status,
-        stdout,
-        stderr,
+        stdout: stdout.map_err(|e| e.to_string())?,
+        stderr: stderr.map_err(|e| e.to_string())?,
         timed_out,
     })
 }
 
-/// Read a stream line by line, reporting each line (clipped to
-/// PROGRESS_LINE_CAP chars) while capturing the full text. Invalid UTF-8
-/// ends the read early — captured-so-far is still returned.
+/// Bound even a newline-free line and keep draining past invalid UTF-8.
+/// npm can mix Windows code-page diagnostics with UTF-8 progress output.
 fn spawn_read_lines<R: AsyncRead + Unpin + Send + 'static>(
-    pipe: R,
+    mut pipe: R,
     reporter: ProgressReporter,
     stream: &'static str,
-) -> JoinHandle<String> {
+) -> PipeReader {
     tokio::spawn(async move {
-        let mut lines = tokio::io::BufReader::new(pipe).lines();
-        let mut captured = String::new();
+        let mut captured = Vec::new();
+        let mut line = Vec::new();
+        let mut chunk = [0; 8192];
         loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
-                    // Capture is capped; keep draining and reporting past the cap
-                    // so the child never blocks on a full pipe.
-                    if captured.len() + line.len() <= CAPTURE_CAP_BYTES {
-                        captured.push_str(&line);
-                        captured.push('\n');
-                    }
-                    let clipped = if line.chars().count() > PROGRESS_LINE_CAP {
-                        line.chars().take(PROGRESS_LINE_CAP).collect()
-                    } else {
-                        line
-                    };
+            let n = pipe.read(&mut chunk).await?;
+            if n == 0 && line.is_empty() {
+                break;
+            }
+            // Retain the tail, where npm writes the failure reason.
+            if captured.len() + n > CAPTURE_CAP_BYTES {
+                captured.drain(..CAPTURE_CAP_BYTES / 2);
+            }
+            captured.extend_from_slice(&chunk[..n]);
+            for &byte in if n == 0 { &b"\n"[..] } else { &chunk[..n] } {
+                if byte == b'\n' {
+                    let text = String::from_utf8_lossy(&line);
+                    let clipped = text
+                        .trim_end_matches('\r')
+                        .chars()
+                        .take(PROGRESS_LINE_CAP)
+                        .collect();
                     reporter.emit(stream, Some(clipped), None);
+                    line.clear();
+                } else if line.len() < 4 * PROGRESS_LINE_CAP {
+                    line.push(byte);
                 }
-                Ok(None) | Err(_) => break,
+            }
+            if n == 0 {
+                break;
             }
         }
-        captured
+        Ok(String::from_utf8_lossy(&captured).into_owned())
     })
 }
 
@@ -1002,7 +1084,7 @@ fn registry_version(text: &str) -> Option<Version> {
     let mut parts = text.split('.');
     let mut next = || {
         let part = parts.next()?;
-        if !part.bytes().all(|c| c.is_ascii_digit()) {
+        if !part.bytes().all(|c| c.is_ascii_digit()) || (part.len() > 1 && part.starts_with('0')) {
             return None;
         }
         part.parse::<u64>().ok()
@@ -1013,7 +1095,14 @@ fn registry_version(text: &str) -> Option<Version> {
 
 fn parse_version(text: &str) -> Option<Version> {
     static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|[\s(])v?(\d+)\.(\d+)(?:\.(\d+))?(-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?(?:$|[\s)])").unwrap()
+        // Never treat an update notice or a runtime requirement as the
+        // installed version just because it contains a larger number.
+        regex::Regex::new(concat!(
+            r"(?i)^(?:(?:codex(?:-cli)?|claude(?: code)?|kimi(?: code)?|pi|omp|dsh|opencode)",
+            r"(?: version)?[ /:]+)?v?([0-9]+)\.([0-9]+)(?:\.([0-9]+))?",
+            r"(-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?(?:\s+\([^()\r\n]+\))?$"
+        ))
+        .expect("static CLI version pattern")
     });
     let v = VERSION.captures(text)?;
     Some((
@@ -1027,6 +1116,31 @@ fn parse_version(text: &str) -> Option<Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn npm_progress_survives_invalid_bytes_and_a_long_line() {
+        struct Ignore;
+        impl crate::event_sink::Emit for Ignore {
+            fn emit_json(&self, _: &str, _: &str) {}
+        }
+        let reporter = ProgressReporter::new(
+            BroadcastEmit::new(Arc::new(Ignore)),
+            "test".into(),
+            "pi".into(),
+        );
+        let mut bytes = vec![0xff; CAPTURE_CAP_BYTES + 1];
+        bytes.extend_from_slice(b"\nfinal failure");
+        let pipe = spawn_read_lines(std::io::Cursor::new(bytes), reporter, "stderr");
+        let text = finish_pipe(Some(pipe)).await.unwrap();
+        assert!(text.ends_with("final failure"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inherited_pipe_cannot_hold_a_completed_probe_open() {
+        let (pipe, _writer) = tokio::io::duplex(64);
+        let error = finish_pipe(Some(spawn_read_all(pipe))).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1186,9 +1300,11 @@ mod tests {
         std::fs::write(&npm, "@echo [%~4]\r\n").unwrap();
         let prefix = Path::new(r"C:\O'Neil Apps\npm");
         let argv = npm_install_argv(npm.to_str().unwrap(), prefix, "opencode-ai", "1.2.3").unwrap();
-        let mut command = npm_command(&argv[0]);
+        let mut command = npm_command(&argv[0]).unwrap();
         command.args(&argv[1..]);
-        let output = run_capture(&mut command, CLI_VERSION_TIMEOUT).await.unwrap();
+        let output = run_capture(&mut command, CLI_VERSION_TIMEOUT)
+            .await
+            .unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert!(output.status.unwrap().success(), "{}", output.stderr);
         assert_eq!(output.stdout.trim(), format!("[{}]", prefix.display()));
@@ -1213,6 +1329,23 @@ mod tests {
         let argv = npm_install_argv("npm", &root, "opencode-ai", "1.2.3").unwrap();
         assert_eq!(&argv[3..5], ["--prefix", root.to_str().unwrap()]);
         assert_eq!(argv.last().unwrap(), "opencode-ai@1.2.3");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mentioning_a_package_in_a_comment_or_message_does_not_prove_ownership() {
+        let root = fixture();
+        let shim = npm_fixture(&root, "opencode");
+        for prefix in ["rem ", ":: ", "echo "] {
+            let text = format!(
+                r#"{prefix}node "%dp0%\node_modules\opencode-ai\cli.js" %*
+node "%dp0%\other.js" %*"#
+            );
+            std::fs::write(&shim, text).unwrap();
+            assert_eq!(source("opencode", shim.to_str()), Source::Manual);
+        }
+        std::fs::write(&shim, r#"endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_modules\opencode-ai\cli.js" %*"#).unwrap();
+        assert_eq!(npm_prefix("opencode", &shim), Some(root.clone()));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1262,6 +1395,12 @@ mod tests {
 
     #[test]
     fn manual_commands_quote_the_actual_shell_and_isolate_tls() {
+        let path = "C:/张三/O’Neil $tools/cli.exe".to_owned();
+        assert_eq!(
+            manual_invocation(&[path], ShellKind::PowerShell).unwrap(),
+            "& 'C:/张三/O’’Neil $tools/cli.exe'"
+        );
+        assert!(manual_invocation(&["a\u{2028}b".into()], ShellKind::PowerShell).is_err());
         let argv = powershell_installer("codex", "C:/O'Neil Apps/pwsh.exe");
         let bash = manual_invocation(&argv, ShellKind::Posix).unwrap();
         let fish = manual_invocation(&argv, ShellKind::Fish).unwrap();
@@ -1366,6 +1505,18 @@ mod tests {
             error: None,
         };
         let target = Some("1.2.3");
+        for line in [
+            "requires Node v22.13.0",
+            "update available 9.0.0",
+            "error 2.0.0",
+            "1.2.3.4",
+        ] {
+            assert_eq!(
+                verify_version(probe(line), target).unwrap_err(),
+                VERIFY_FAILED
+            );
+        }
+        assert!(registry_version("01.2.3").is_none());
         for line in ["v1.2.2", "codex-cli 1.2.3-alpha.5"] {
             assert_eq!(
                 verify_version(probe(line), target).unwrap_err(),

@@ -3,7 +3,6 @@
  * so the app drives its built-in terminal: open the dock on a fresh tab,
  * wait for the PTY, then run codebuddy and trigger /login.
  */
-import { ipc } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
 import { useTerminalStore } from "@/features/terminal/store";
 import {
@@ -37,11 +36,10 @@ export async function launchCodeBuddyLogin(): Promise<CodeBuddyLoginResult> {
   };
 
   try {
-    const settings = await ipc.getAppSettings();
-    const host = await waitForSessionHost(id);
+    const host = await waitForSessionHost(id, "codebuddy");
     if (!host) return unavailable();
-    const command = buildShellInvocation(settings.codebuddyBin || "codebuddy", [], host);
-    if (!(await runCliLogin(id, command, "/login"))) return unavailable();
+    const command = buildShellInvocation(host.authExecutable, [], host);
+    if (!(await runCliLogin(id, command, "/login", host.instanceId))) return unavailable();
     return { ok: true };
   } catch {
     return unavailable();

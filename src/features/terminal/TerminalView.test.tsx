@@ -436,7 +436,7 @@ describe("TerminalView wiring", () => {
     await act(async () => { xtermMocks.instances[0].emitData("paste\x03more"); });
     expect(ipcMocks.terminalWrite).not.toHaveBeenCalled();
     await act(async () => { finish(); });
-    expect(ipcMocks.terminalWrite.mock.calls).toEqual([[ID, "\x03"]]);
+    expect(ipcMocks.terminalWrite.mock.calls).toEqual([[ID, "\x03", "slow"]]);
   });
 
   it("allows only Ctrl+C for installers and never reopens a finished installer", async () => {
@@ -444,7 +444,7 @@ describe("TerminalView wiring", () => {
     const term = xtermMocks.instances[0];
     await act(async () => { term.emitData("unexpected\r"); });
     await act(async () => { term.emitData("\x03"); });
-    expect(ipcMocks.terminalWrite.mock.calls).toEqual([[ID, "\x03"]]);
+    expect(ipcMocks.terminalWrite.mock.calls).toEqual([[ID, "\x03", "pty-1"]]);
     markTerminalClosed(ID, "pty-1");
     await unmount();
     await mount("installer");
@@ -462,8 +462,8 @@ describe("TerminalView wiring", () => {
     });
     await flush();
     expect(ipcMocks.terminalWrite.mock.calls).toEqual([
-      [ID, "ab"],
-      [ID, "c"],
+      [ID, "ab", "pty-1"],
+      [ID, "c", "pty-1"],
     ]);
   });
 
@@ -478,8 +478,8 @@ describe("TerminalView wiring", () => {
     await flush();
     expect(ipcMocks.terminalOpen).toHaveBeenCalledTimes(2);
     expect(ipcMocks.terminalWrite.mock.calls).toEqual([
-      [ID, "x"],
-      [ID, "x"],
+      [ID, "x", "pty-1"],
+      [ID, "x", "pty-1"],
     ]);
   });
 });

@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { getAppSettings, getOpenedTerminal, terminalWrite, piFamilyAuthList, newTab, closeTab, backlog } =
+const { terminalHostInfo, getOpenedTerminal, terminalWrite, piFamilyAuthList, newTab, closeTab, backlog } =
   vi.hoisted(() => ({
-    getAppSettings: vi.fn(async () => ({})),
+    terminalHostInfo: vi.fn(async (_id: string, engine: string) => ({
+      platform: "macos", shellPath: "/bin/zsh", authExecutable: "/opt/bin/" + engine,
+    })),
     getOpenedTerminal: vi.fn(() => ({
       instanceId: "pty-1", host: { platform: "macos", shellPath: "/bin/zsh" },
     })),
@@ -14,7 +16,7 @@ const { getAppSettings, getOpenedTerminal, terminalWrite, piFamilyAuthList, newT
   }));
 
 vi.mock("@/lib/ipc", () => ({
-  ipc: { getAppSettings, terminalWrite, piFamilyAuthList },
+  ipc: { terminalHostInfo, terminalWrite, piFamilyAuthList },
 }));
 vi.mock("@/features/chat/store", () => ({
   useChatStore: { getState: () => ({ active: { workspacePath: "/project" } }) },
@@ -41,7 +43,7 @@ import { launchPiFamilyLogout, waitForPiFamilyLogout } from "./piFamilyLogin";
 
 beforeEach(() => {
   backlog.mockReset();
-  getAppSettings.mockClear();
+  terminalHostInfo.mockClear();
   getOpenedTerminal.mockClear();
   terminalWrite.mockClear();
   piFamilyAuthList.mockReset();
@@ -57,7 +59,7 @@ describe("Pi family subscription logout", () => {
     expect(newTab).toHaveBeenCalledWith("/project");
     expect(terminalWrite).toHaveBeenCalledWith(
       "term-1",
-      "'omp' 'auth-broker' 'logout' 'openai-codex'\r",
+      "'/opt/bin/omp' 'auth-broker' 'logout' 'openai-codex'\r", "pty-1",
     );
   });
 
@@ -71,11 +73,11 @@ describe("Pi family subscription logout", () => {
     vi.useFakeTimers();
     const result = launchPiFamilyLogout("pi", "openai-codex");
     await vi.advanceTimersByTimeAsync(2500);
-    expect(terminalWrite).toHaveBeenCalledExactlyOnceWith("term-1", "'pi'\r");
+    expect(terminalWrite).toHaveBeenCalledExactlyOnceWith("term-1", "'/opt/bin/pi'\r", "pty-1");
     backlog.mockReturnValue("TUI".repeat(80));
     await vi.advanceTimersByTimeAsync(200);
     await expect(result).resolves.toBe(true);
-    expect(terminalWrite).toHaveBeenCalledWith("term-1", "/logout\r");
+    expect(terminalWrite).toHaveBeenCalledWith("term-1", "/logout\r", "pty-1");
   });
 
   it("closes only its tab on timeout without typing /logout into the shell", async () => {
@@ -99,15 +101,14 @@ describe("Pi family subscription logout", () => {
   });
 
   it("quotes a custom binary for the host Git Bash shell", async () => {
-    getAppSettings.mockResolvedValueOnce({ ompBin: "C:\\Tools\\it's here\\omp.exe" });
-    getOpenedTerminal.mockReturnValueOnce({
-      instanceId: "pty-1",
-      host: { platform: "windows", shellPath: "C:\\Program Files\\Git\\bin\\bash.exe" },
+    terminalHostInfo.mockResolvedValueOnce({
+      authExecutable: "C:\\Tools\\it's here\\omp.exe",
+      platform: "windows", shellPath: "C:\\Program Files\\Git\\bin\\bash.exe",
     });
     expect(await launchPiFamilyLogout("omp", "anthropic")).toBe(true);
     expect(terminalWrite).toHaveBeenCalledWith(
       "term-1",
-      "'C:\\Tools\\it'\\''s here\\omp.exe' 'auth-broker' 'logout' 'anthropic'\r",
+      "'C:/Tools/it'\\''s here/omp.exe' 'auth-broker' 'logout' 'anthropic'\r", "pty-1",
     );
   });
 

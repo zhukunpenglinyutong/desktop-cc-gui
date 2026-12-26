@@ -56,5 +56,5 @@ export async function runLaunchScript(workspacePath: string, entry: LaunchScript
   // xterm sends Enter as CR across desktop PTYs. Normalize saved line endings
   // so each command is submitted consistently on every supported platform.
   const terminalInput = entry.script.replace(/\r\n|\r|\n/g, "\r").replace(/\r+$/, "");
-  await ipc.terminalWrite(id, `${terminalInput}\r`);
+  await ipc.terminalWrite(id, `${terminalInput}\r`, opened.instanceId);
 }

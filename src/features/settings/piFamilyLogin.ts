@@ -37,18 +37,17 @@ async function launchPiFamilyAuth(
 
   let launched = false;
   try {
-    const settings = await ipc.getAppSettings();
-    const host = await waitForSessionHost(id);
+    const host = await waitForSessionHost(id, engine);
     if (!host) return false;
-    const executable = (engine === "pi" ? settings.piBin : settings.ompBin) || engine;
+    const executable = host.authExecutable;
     if (engine === "omp") {
       const command = buildShellInvocation(executable, ["auth-broker", action, provider], host);
-      await ipc.terminalWrite(id, command + ENTER);
+      await ipc.terminalWrite(id, command + ENTER, host.instanceId);
       launched = true;
     } else {
       const command = buildShellInvocation(executable, [], host);
       const slash = action === "login" ? `/login ${provider}` : "/logout";
-      launched = await runCliLogin(id, command, slash);
+      launched = await runCliLogin(id, command, slash, host.instanceId);
     }
     return launched;
   } catch (error) {

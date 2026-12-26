@@ -31,6 +31,16 @@ export function buildShellInvocation(
     throw new Error("Invalid terminal command");
   }
   const shell = host.shellPath.split(/[\\/]/).pop()?.toLowerCase().replace(/\.exe$/, "");
+  if (host.platform === "windows" && /\.(cmd|bat)$/i.test(executable)) {
+    // Even PowerShell delegates batch files to cmd, which parses the
+    // expanded arguments again. Providers are identifiers, never shell text.
+    if (/["%!]/.test(executable) || args.some((arg) => !/^[a-zA-Z0-9_:@./-]+$/.test(arg))) {
+      throw new Error("Invalid batch command");
+    }
+  }
+  if (host.platform === "windows" && shell !== "powershell" && shell !== "pwsh" && shell !== "cmd") {
+    words[0] = executable.replace(/\\/g, "/");
+  }
   switch (shell) {
     case "powershell":
     case "pwsh":
@@ -88,9 +98,13 @@ export async function waitForSession(id: string, timeoutMs = 5000): Promise<bool
 }
 
 /** Resolve the shell only once the requested tab has a live PTY. */
-export async function waitForSessionHost(id: string): Promise<TerminalHostInfo | null> {
+export async function waitForSessionHost(id: string, engine: "pi" | "omp" | "codebuddy") {
   if (!(await waitForSession(id))) return null;
-  return getOpenedTerminal(id)?.host ?? null;
+  const instanceId = getOpenedTerminal(id)?.instanceId;
+  if (!instanceId) return null;
+  const host = await ipc.terminalHostInfo(id, engine, instanceId);
+  if (!host.authExecutable || getOpenedTerminal(id)?.instanceId !== instanceId) return null;
+  return { ...host, authExecutable: host.authExecutable, instanceId };
 }
 
 /**
@@ -154,22 +168,24 @@ export async function runCliLogin(
   id: string,
   launchCommand: string,
   loginCommand: string,
+  instanceId = getOpenedTerminal(id)?.instanceId,
 ): Promise<boolean> {
   if (TERMINAL_CONTROL.test(launchCommand) || TERMINAL_CONTROL.test(loginCommand)) return false;
-  const instanceId = getOpenedTerminal(id)?.instanceId;
+  // A failed CLI may already have returned control to the shell.
+  if (!/^\/(?:logout|login(?: [\w.:-]+)?)$/.test(loginCommand)) return false;
   if (!instanceId) return false;
   await ensureTerminalOutputListener();
   const baseline = await settleTerminalBacklog(id);
   if (getOpenedTerminal(id)?.instanceId !== instanceId) return false;
   try {
-    await ipc.terminalWrite(id, `${launchCommand}${ENTER}`);
+    await ipc.terminalWrite(id, `${launchCommand}${ENTER}`, instanceId);
   } catch {
     return false;
   }
   if (!(await waitForCliReady(id, baseline, launchCommand.length + ENTER.length, 15_000, instanceId))) return false;
   if (getOpenedTerminal(id)?.instanceId !== instanceId) return false;
   try {
-    await ipc.terminalWrite(id, `${loginCommand}${ENTER}`);
+    await ipc.terminalWrite(id, `${loginCommand}${ENTER}`, instanceId);
   } catch {
     return false;
   }

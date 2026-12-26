@@ -1240,7 +1240,7 @@ export const ko: Messages = {
     cliUpdateManual: "수동 업데이트",
     cliInstallManual: "수동 설치",
     cliInstallManualHint: "공식 문서에 따라 직접 설치한 후 버전 정보를 새로 고치세요.",
-    cliUpdateStopIdle: "확인하면 CC GUI가 직접 시작한 유휴 OpenCode 서비스를 중지한 후 업데이트합니다.",
+    cliUpdateStopIdle: "CC GUI가 직접 시작한 유휴 OpenCode 서비스를 Windows에서는 설치 전에, macOS와 Linux에서는 업데이트 검증 성공 후에 중지합니다.",
     cliUpdateSelectedPath: "실행 파일",
     cliUpdateTarget: "목표 버전 {{version}}",
     cliUpdateLaunching: "설치 터미널 여는 중…",

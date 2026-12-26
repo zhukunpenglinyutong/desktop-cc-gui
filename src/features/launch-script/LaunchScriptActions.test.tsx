@@ -132,7 +132,7 @@ describe("LaunchScriptActions", () => {
     const openArgs = mocks.terminalOpen.mock.calls[0][0];
     expect(openArgs.cwd).toBe(WORKSPACE);
     expect(openArgs.purpose).toBe("legacyCmd");
-    expect(mocks.terminalWrite).toHaveBeenCalledWith(openArgs.id, "npm run dev\r");
+    expect(mocks.terminalWrite).toHaveBeenCalledWith(openArgs.id, "npm run dev\r", "opened-1");
     // Dock opened with the launch tab active.
     const state = useTerminalStore.getState();
     expect(state.open).toBe(true);
@@ -209,6 +209,7 @@ describe("LaunchScriptActions", () => {
     expect(mocks.terminalWrite).toHaveBeenCalledWith(
       openArgs.id,
       "echo first\recho second\r",
+      "opened-1",
     );
   });
 

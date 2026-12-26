@@ -3,18 +3,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   active: null as null | { workspacePath: string },
   workspaces: [] as { path: string }[],
-  getAppSettings: vi.fn(),
   waitForSessionHost: vi.fn(),
   openDedicatedTerminalTab: vi.fn(),
   runCliLogin: vi.fn(),
   closeTab: vi.fn(),
 }));
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    getAppSettings: mocks.getAppSettings,
-  },
-}));
+vi.mock("@/lib/ipc", () => ({ ipc: {} }));
 vi.mock("@/features/chat/store", () => ({
   useChatStore: {
     getState: () => ({ active: mocks.active, workspaces: mocks.workspaces }),
@@ -35,10 +30,9 @@ import { launchCodeBuddyLogin } from "./codebuddyLogin";
 beforeEach(() => {
   mocks.active = { workspacePath: "/project" };
   mocks.workspaces = [];
-  mocks.getAppSettings.mockReset().mockResolvedValue({ codebuddyBin: "codebuddy" });
   mocks.waitForSessionHost
     .mockReset()
-    .mockResolvedValue({ platform: "macos", shellPath: "/bin/zsh" });
+    .mockResolvedValue({ platform: "macos", shellPath: "/bin/zsh", instanceId: "pty", authExecutable: "/bin/codebuddy" });
   mocks.openDedicatedTerminalTab.mockReset().mockReturnValue("login-tab");
   mocks.runCliLogin.mockReset().mockResolvedValue(true);
   mocks.closeTab.mockReset();
@@ -46,12 +40,13 @@ beforeEach(() => {
 
 describe("CodeBuddy terminal login", () => {
   it("builds the command for the opened PTY and keeps /login out of argv", async () => {
-    mocks.getAppSettings.mockResolvedValue({ codebuddyBin: "C:\\Dev Tools\\O'Neil\\cb.exe" });
-    mocks.waitForSessionHost.mockResolvedValue({ platform: "windows", shellPath: "pwsh.exe" });
+    mocks.waitForSessionHost.mockResolvedValue({
+      platform: "windows", shellPath: "pwsh.exe", instanceId: "pty", authExecutable: "C:\\Dev Tools\\O'Neil\\cb.exe",
+    });
     await expect(launchCodeBuddyLogin()).resolves.toEqual({ ok: true });
-    expect(mocks.waitForSessionHost).toHaveBeenCalledWith("login-tab");
+    expect(mocks.waitForSessionHost).toHaveBeenCalledWith("login-tab", "codebuddy");
     expect(mocks.runCliLogin).toHaveBeenCalledWith(
-      "login-tab", "& 'C:\\Dev Tools\\O''Neil\\cb.exe'", "/login",
+      "login-tab", "& 'C:\\Dev Tools\\O''Neil\\cb.exe'", "/login", "pty",
     );
   });
 

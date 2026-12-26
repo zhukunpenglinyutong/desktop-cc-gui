@@ -94,7 +94,7 @@ describe("buildShellInvocation", () => {
       shellPath: "C:\\Program Files\\Git\\bin\\bash.exe",
     };
     expect(buildShellInvocation("C:\\Tools\\it's here\\codebuddy.exe", ["o'neil", ""], host)).toBe(
-      "'C:\\Tools\\it'\\''s here\\codebuddy.exe' 'o'\\''neil' ''",
+      "'C:/Tools/it'\\''s here/codebuddy.exe' 'o'\\''neil' ''",
     );
   });
 
@@ -123,6 +123,10 @@ describe("buildShellInvocation", () => {
 
 describe("terminal login outcomes", () => {
   it("rejects extra terminal input before starting the CLI", async () => {
+    await expect(runCliLogin("term-1", "pi", "/login arg; echo other")).resolves.toBe(false);
+    expect(() => buildShellInvocation("C:\\Tools\\omp.cmd", ["arg&other"], {
+      platform: "windows", shellPath: "pwsh.exe",
+    })).toThrow();
     await expect(runCliLogin("term-1", "pi", "/login arg\rnext")).resolves.toBe(false);
     expect(mocks.terminalWrite).not.toHaveBeenCalled();
   });
@@ -181,8 +185,8 @@ describe("terminal login outcomes", () => {
     await vi.advanceTimersByTimeAsync(400);
     await expect(result).resolves.toBe(true);
     expect(mocks.terminalWrite.mock.calls).toEqual([
-      ["term-1", "codebuddy\r"],
-      ["term-1", "/login\r"],
+      ["term-1", "codebuddy\r", "original"],
+      ["term-1", "/login\r", "original"],
     ]);
   });
 

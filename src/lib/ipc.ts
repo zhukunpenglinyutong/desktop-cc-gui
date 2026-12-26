@@ -1577,6 +1577,7 @@ export interface PetPackage extends PetSummary {
 export interface TerminalHostInfo {
   platform: string;
   shellPath: string;
+  authExecutable?: string;
 }
 
 export const ipc = {
@@ -1974,12 +1975,13 @@ export const ipc = {
   setWorkspaceGroup: (id: string, groupId: string | null) =>
     invoke<void>("set_workspace_group", { id, groupId }),
   // terminal
-  terminalHostInfo: (id?: string) => invoke<TerminalHostInfo>("terminal_host_info", { id: id ?? null }),
+  terminalHostInfo: (id?: string, authEngine?: "pi" | "omp" | "codebuddy", instanceId?: string) =>
+    invoke<TerminalHostInfo>("terminal_host_info", { id: id ?? null, authEngine, instanceId }),
   /** Idempotent: re-opening a live session id is a no-op on the backend. */
   terminalOpen: (args: { id: string; cwd: string; cols: number; rows: number; purpose?: TerminalPurpose }) =>
     invoke<OpenedTerminal>("terminal_open", args),
-  terminalWrite: (id: string, data: string) =>
-    invoke<void>("terminal_write", { id, data }),
+  terminalWrite: (id: string, data: string, instanceId?: string) =>
+    invoke<void>("terminal_write", { id, data, instanceId }),
   terminalResize: (id: string, cols: number, rows: number) =>
     invoke<void>("terminal_resize", { id, cols, rows }),
   /** No-op when the session is already gone. */

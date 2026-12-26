@@ -187,6 +187,7 @@ describe("useCliVersionStatus session store", () => {
     });
     expect(mocks.cliUpdate).toHaveBeenCalledWith("claude", "visible", native, tab);
     expect(latest.updating).toBe(true);
+    await act(async () => latest.refresh());
     expect(mocks.cliVersionStatus).toHaveBeenCalledTimes(1);
     await act(async () => {
       pending.reject("CLI_INSTALL_CANCELLED");

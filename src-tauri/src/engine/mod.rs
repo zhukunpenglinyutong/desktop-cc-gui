@@ -1914,7 +1914,7 @@ async fn send_host_stream(
             launch.req,
             launch.bin,
             state.opencode_server.clone(),
-            opencode_lease.expect("OpenCode lease acquired before reservation"),
+            opencode_lease.ok_or("OpenCode turn was not reserved")?,
             killed,
             pid,
         )),

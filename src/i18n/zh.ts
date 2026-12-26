@@ -1276,7 +1276,7 @@ export const zh = {
     cliUpdateManual: "手动更新",
     cliInstallManual: "手动安装",
     cliInstallManualHint: "请按官方文档手动安装，然后刷新版本信息。",
-    cliUpdateStopIdle: "确认后，CC GUI 将先停止由它启动的空闲 OpenCode 服务，再执行更新。",
+    cliUpdateStopIdle: "确认后，CC GUI 将停止由它启动的空闲 OpenCode 服务。Windows 在安装前停止，macOS 和 Linux 在更新验证成功后停止。",
     cliUpdateSelectedPath: "可执行文件",
     cliUpdateTarget: "目标版本 {{version}}",
     cliUpdateLaunching: "正在打开安装终端…",

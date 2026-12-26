@@ -54,6 +54,9 @@ export function useCachedCliStatus(engine: EngineId) {
  * completion cannot overwrite the new path or clear the new loading state. */
 function refresh(engine: EngineId, refreshPaths = false): Promise<void> {
   const current = entries.get(engine) ?? EMPTY;
+  // The installer owns the next authoritative refresh. A remount must
+  // not launch a --version probe against files being replaced.
+  if (current.updating) return Promise.resolve();
   if (current.inflight && !refreshPaths) return current.inflight;
   const task: Promise<void> = Promise.resolve()
     .then(() => refreshPaths ? ipc.cliVersionStatus(engine, true) : ipc.cliVersionStatus(engine))
@@ -85,7 +88,7 @@ async function recheck(engine: EngineId) {
  * result separate from the independent status probe, including on remount. */
 async function update(engine: EngineId, runId: string, expected: ExpectedUpdate, terminal?: InstallTab) {
   if (entries.get(engine)?.updating) throw new Error("CLI_PLAN_CHANGED");
-  patch(engine, { updating: true, updateError: null });
+  patch(engine, { updating: true, updateError: null, inflight: null, loading: false });
   try {
     const result = await ipc.cliUpdate(engine, runId, expected, terminal);
     if (!result?.ok || !result.version || !result.executablePath) {

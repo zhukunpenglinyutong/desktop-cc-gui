@@ -45,6 +45,8 @@ pub struct InstallTab {
 pub struct TerminalHostInfo {
     platform: &'static str,
     shell_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_executable: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -137,21 +139,42 @@ fn host_info(shell_path: String) -> TerminalHostInfo {
     TerminalHostInfo {
         platform: std::env::consts::OS,
         shell_path,
+        auth_executable: None,
     }
 }
 
 #[tauri::command]
 pub async fn terminal_host_info(
     id: Option<String>,
+    auth_engine: Option<String>,
+    instance_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<TerminalHostInfo, String> {
     if let Some(id) = id {
-        return session_by_id(&state.terminals, &id)
-            .await?
-            .opened
-            .host
-            .clone()
-            .ok_or_else(|| EXITED.to_owned());
+        let session = session_by_id(&state.terminals, &id).await?;
+        let mut host = session.opened.host.clone().ok_or(EXITED)?;
+        if let Some(engine) = auth_engine {
+            if instance_id.as_ref() != Some(&session.opened.instance_id)
+                || !matches!(engine.as_str(), "pi" | "omp" | "codebuddy")
+            {
+                return Err(EXITED.into());
+            }
+            // Resolve only for an explicit login/logout. In particular cmd
+            // searches the workspace before PATH, even for quoted bare names.
+            host.auth_executable = Some(
+                tokio::task::spawn_blocking(move || {
+                    let settings = crate::settings::read_settings()?;
+                    let bin = crate::engine::engine_bin(&settings, &engine);
+                    Path::new(&bin)
+                        .is_absolute()
+                        .then_some(bin)
+                        .ok_or_else(|| SPAWN_FAILED.to_owned())
+                })
+                .await
+                .map_err(|e| e.to_string())??,
+            );
+        }
+        return Ok(host);
     }
     Ok(host_info(default_shell()?.to_string_lossy().into_owned()))
 }
@@ -386,22 +409,58 @@ fn installer_job(
     }
 }
 
+// Bind the tree on the spawning thread, before returning the child to the
+// async supervisor. A wrapper can exit with its descendants still alive.
+struct InstallerTree {
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+    #[cfg(unix)]
+    group: i32,
+}
+
+impl InstallerTree {
+    fn attach(child: &dyn portable_pty::Child) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            installer_job(child)
+                .map(|job| Self { _job: job })
+                .map_err(|e| format!("installer job assignment failed: {e}"))
+        }
+        #[cfg(unix)]
+        {
+            // portable-pty uses setsid. Never signal group 0 or -1.
+            let group = child
+                .process_id()
+                .and_then(|id| i32::try_from(id).ok())
+                .filter(|id| *id > 1)
+                .ok_or("missing installer process group")?;
+            Ok(Self { group })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for InstallerTree {
+    fn drop(&mut self) {
+        // Sweep even after a successful/failed direct child exit. Inherited
+        // slave descriptors otherwise keep the PTY reader waiting forever.
+        if unsafe { libc::kill(-self.group, libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                eprintln!("[terminal] installer process group cleanup failed: {error}");
+            }
+        }
+    }
+}
+
 async fn monitor_child(
     mut child: Child,
-    session: &TerminalSession,
+    tree: Option<InstallerTree>,
     cancel: &mut watch::Receiver<bool>,
     reader: &tauri::async_runtime::JoinHandle<std::io::Result<()>>,
     reply: Option<&oneshot::Sender<InstallResult>>,
     timeout: Duration,
 ) -> InstallResult {
-    #[cfg(windows)]
-    let _job = reply.and_then(|_| {
-        installer_job(child.as_ref())
-            .map_err(|e| {
-                eprintln!("[terminal] installer job assignment failed: {e}");
-            })
-            .ok()
-    });
     let deadline = tokio::time::Instant::now() + timeout;
     let mut eof = None;
     let reason = loop {
@@ -439,19 +498,9 @@ async fn monitor_child(
             _ = tokio::time::sleep(Duration::from_millis(50)) => {},
         }
     };
-    #[cfg(unix)]
-    if session.purpose == TerminalPurpose::Installer {
-        if let Some(pid) = child.process_id() {
-            // portable-pty makes its child the session leader (setsid).
-            // Only target the process group of this still-owned PTY child.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
-    }
-    #[cfg(windows)]
-    let _ = session;
-    if let Err(error) = child.kill() {
+    if let Some(tree) = tree {
+        drop(tree);
+    } else if let Err(error) = child.kill() {
         eprintln!("[terminal] failed to stop PTY child: {error}");
     }
     let reap = tauri::async_runtime::spawn_blocking(move || child.wait());
@@ -476,7 +525,7 @@ async fn supervise(
     let mut cancel = session.cancel.subscribe();
     let mut reply = None;
     let child = match launch {
-        Launch::Shell(child) => Ok(child),
+        Launch::Shell(child) => Ok((child, None)),
         Launch::Reserved(slave, request) => {
             let request = tokio::select! {
                 req = request => req.ok(),
@@ -486,7 +535,19 @@ async fn supervise(
                 Some(req) if !*cancel.borrow() && !req.reply.is_closed() => {
                     reply = Some(req.reply);
                     tauri::async_runtime::spawn_blocking(move || {
-                        spawn_installer(slave.as_ref(), &req.argv)
+                        let mut child = spawn_installer(slave.as_ref(), &req.argv)?;
+                        match InstallerTree::attach(child.as_ref()) {
+                            Ok(tree) => Ok((child, Some(tree))),
+                            Err(error) => {
+                                eprintln!("[terminal] {error}");
+                                if let Err(error) = child.kill().and_then(|_| child.wait()) {
+                                    eprintln!(
+                                        "[terminal] failed to reap unguarded installer: {error}"
+                                    );
+                                }
+                                Err(SPAWN_FAILED.to_owned())
+                            }
+                        }
                     })
                     .await
                     .unwrap_or_else(|e| {
@@ -509,10 +570,10 @@ async fn supervise(
         }
     });
     let mut result = match child {
-        Ok(child) => {
+        Ok((child, tree)) => {
             monitor_child(
                 child,
-                &session,
+                tree,
                 &mut cancel,
                 &read_task,
                 reply.as_ref(),
@@ -777,9 +838,13 @@ async fn bind_installer(
 pub async fn terminal_write(
     id: String,
     data: String,
+    instance_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let session = session_by_id(&state.terminals, &id).await?;
+    if instance_id.is_some_and(|expected| expected != session.opened.instance_id) {
+        return Err(EXITED.into());
+    }
     if session.purpose == TerminalPurpose::Installer {
         // Renderer input must never turn a reserved installer into a shell.
         if data.contains('\x03') {
@@ -944,6 +1009,47 @@ mod tests {
             let text: String = events.iter().map(|e| e["data"].as_str().unwrap()).collect();
             assert!(text.contains("final-output"), "{text:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn failed_installer_does_not_leave_a_descendant_holding_the_pty() {
+        let registry = TerminalRegistry::default();
+        let sink = EventSink::with_name(Arc::new(Output::default()), TERMINAL_OUTPUT_EVENT);
+        let tab = reserve(&registry, &sink, INSTALL_TIMEOUT).await;
+        let marker = std::env::temp_dir().join(format!("ccgui-survivor-{}", uuid::Uuid::new_v4()));
+        let ready = marker.with_extension("ready");
+        #[cfg(windows)]
+        let command = {
+            let script = marker.with_extension("cjs");
+            std::fs::write(&script, r#"
+const fs = require('fs');
+const marker = __filename.slice(0, -4);
+if (process.argv[2]) {
+  fs.writeFileSync(marker + '.ready', '');
+  setTimeout(() => fs.writeFileSync(marker, ''), 1500);
+} else {
+  require('child_process').spawn(process.execPath, [__filename, 'child'], {stdio:'inherit'}).unref();
+  const wait = setInterval(() => { if (fs.existsSync(marker + '.ready')) clearInterval(wait); }, 10);
+  setTimeout(() => process.exit(8), 5000).unref();
+}
+"#).unwrap();
+            format!(
+                "node '{}'; exit 7",
+                script.display().to_string().replace('\'', "''")
+            )
+        };
+        #[cfg(unix)]
+        let command = format!("file='{}'; (touch \"$file.ready\"; sleep 1; touch \"$file\") & while [ ! -f \"$file.ready\" ]; do sleep .01; done; exit 7", marker.display().to_string().replace('\'', "'\\''"));
+        assert_eq!(
+            bind_installer(&registry, &tab, &fixture_argv(&command)).await,
+            Err(FAILED.into())
+        );
+        assert!(ready.exists(), "descendant never started");
+        std::fs::remove_file(ready).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_file(marker.with_extension("cjs")).unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!marker.exists(), "installer descendant survived its parent");
     }
 
     #[tokio::test]
