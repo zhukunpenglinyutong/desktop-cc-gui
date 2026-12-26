@@ -325,3 +325,158 @@ it("accepts relay UTF-8 text bytes after a normal request error on the same conn
   expect(socket.close).not.toHaveBeenCalled();
   expect(FakeWebSocket.instances).toHaveLength(1);
 });
+
+it.each([
+  ["damaged header", gzipFrame({ type: "response", id: 1 }).slice(1)],
+  ["invalid JSON inside gzip", Uint8Array.from(gzipSync('{"type":"response",')).buffer],
+  ["missing id", JSON.stringify({ type: "response", ok: true, payload: {} })],
+  ["invalid id", JSON.stringify({ type: "response", id: true, ok: true, payload: {} })],
+  ["null envelope", "null"],
+] as const)("ends an unidentifiable request on %s and reconnects without replay", async (_, frame) => {
+  vi.useFakeTimers();
+  const { invoke, socket } = await openBridge(gzipNegotiation);
+  const calls = Promise.allSettled([invoke("load_session_page"), invoke("send_message")]);
+  await vi.waitFor(() => expect(socket.send).toHaveBeenCalledTimes(2));
+  socket.receive(frame);
+  await vi.waitFor(() => expect(socket.close).toHaveBeenCalledOnce());
+  expect((await calls).map(c => c.status)).toEqual(["rejected", "rejected"]);
+  await vi.advanceTimersByTimeAsync(1000);
+  const next = FakeWebSocket.instances[1];
+  expect(new URL(next.url).searchParams.has("encoding")).toBe(false);
+  next.open();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(next.send).not.toHaveBeenCalled();
+});
+
+it("rejects only the malformed response with a known id and ignores duplicate replies", async () => {
+  vi.useFakeTimers();
+  const { invoke, socket } = await openBridge();
+  const calls = Promise.allSettled([invoke("load_session_page"), invoke("list_sessions")]);
+  await vi.waitFor(() => expect(socket.send).toHaveBeenCalledTimes(2));
+  socket.receive(JSON.stringify({ type: "response", id: 1, ok: true }));
+  socket.receive(JSON.stringify({ type: "response", id: 1, ok: true, payload: "late" }));
+  socket.receive(JSON.stringify({ type: "response", id: 2, ok: true, payload: [] }));
+  expect(await calls).toEqual([
+    { status: "rejected", reason: expect.any(Error) },
+    { status: "fulfilled", value: [] },
+  ]);
+  expect(socket.close).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("times out both history commands only and leaves a long-running send untouched", async () => {
+  vi.useFakeTimers();
+  const { invoke, socket } = await openBridge();
+  const histories = vi.fn();
+  void Promise.allSettled([invoke("load_session_page"), invoke("load_remote_session_page")]).then(histories);
+  const send = invoke("send_message");
+  await vi.advanceTimersByTimeAsync(60_001);
+  expect(histories).toHaveBeenCalledWith([
+    { status: "rejected", reason: expect.any(Error) },
+    { status: "rejected", reason: expect.any(Error) },
+  ]);
+  socket.receive(JSON.stringify({ type: "response", id: 2, ok: true, payload: "late" }));
+  socket.receive(JSON.stringify({ type: "response", id: 3, ok: true, payload: null }));
+  await expect(send).resolves.toBeNull();
+  expect(socket.close).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("clears the pending history timer when the socket cannot send", async () => {
+  vi.useFakeTimers();
+  const { invoke, socket } = await openBridge();
+  socket.send.mockImplementationOnce(() => { throw new Error("send failed"); });
+  await expect(invoke("load_session_page")).rejects.toThrow("send failed");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["disconnect", "decode timeout", "frame count", "queued bytes"])(
+  "retires a stalled receiver on %s and prevents old callbacks from reaching the new socket",
+  async (cause) => {
+    vi.useFakeTimers();
+    const release = Promise.withResolvers<string>();
+    const started = Promise.withResolvers<AbortSignal>();
+    vi.doMock("./remote-wire", () => ({
+      REMOTE_PROTOCOL: 2,
+      decodeRemoteFrame: (_: ArrayBuffer, _gzip: boolean, signal: AbortSignal) => {
+        started.resolve(signal);
+        return release.promise;
+      },
+    }));
+    const { invoke, socket, onEvent } = await openBridge(gzipNegotiation);
+    const previous = vi.fn();
+    void invoke("load_session_page").then(previous, previous);
+    await vi.waitFor(() => expect(socket.send).toHaveBeenCalledOnce());
+    socket.receive(gzipFrame({ type: "response", id: 1 }));
+    const signal = await started.promise;
+    const old = JSON.stringify({ type: "event", name: eventName, payload: "stale" });
+    socket.receive(old);
+    if (cause === "disconnect") socket.close();
+    if (cause === "frame count") for (let i = 0; i < 257; i++) socket.receive(old);
+    if (cause === "queued bytes") {
+      const chunk = new ArrayBuffer(1024 * 1024);
+      for (let i = 0; i < 33; i++) socket.receive(chunk);
+    }
+    await vi.advanceTimersByTimeAsync(cause === "disconnect" ? 5001 : cause === "decode timeout" ? 10001 : 1);
+    expect(previous).toHaveBeenCalledWith(expect.any(Error));
+    expect(signal.aborted).toBe(true);
+    const fresh = invoke("list_sessions");
+    await vi.advanceTimersByTimeAsync(0);
+    const next = FakeWebSocket.instances[1];
+    next.open();
+    await vi.waitFor(() => expect(next.send).toHaveBeenCalledOnce());
+    release.resolve(old);
+    next.receive(JSON.stringify({ type: "event", name: eventName, payload: "fresh" }));
+    next.receive(JSON.stringify({ type: "response", id: 2, ok: true, payload: [] }));
+    await expect(fresh).resolves.toEqual([]);
+    expect(onEvent.mock.calls).toEqual([[{ payload: "fresh" }]]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(previous).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+it("reports asynchronous listener rejections without waiting on listeners", async () => {
+  const { listen } = await import("./transport");
+  const error = new Error("async listener failed");
+  const release = Promise.withResolvers<void>();
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const other = vi.fn();
+  try {
+    await listen(eventName, () => release.promise);
+    await listen(eventName, async () => { throw error; });
+    await listen(eventName, other);
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    socket.receive(JSON.stringify({ type: "event", name: eventName, payload: "ok" }));
+    await vi.waitFor(() => expect(other).toHaveBeenCalledOnce());
+    expect(log.mock.calls.some(args => args.includes(error))).toBe(true);
+  } finally {
+    release.resolve();
+    log.mockRestore();
+  }
+});
+
+it("abandons a stalled opening handshake and ignores its late open event", async () => {
+  vi.useFakeTimers();
+  const { invoke, serverVersion } = await import("./transport");
+  const first = Promise.allSettled([invoke("load_session_page"), serverVersion()]);
+  const stale = FakeWebSocket.instances[0];
+  await vi.advanceTimersByTimeAsync(30_001);
+  expect(stale.close).toHaveBeenCalledOnce();
+  expect(await first).toEqual([
+    { status: "rejected", reason: new Error("web bridge disconnected") },
+    { status: "fulfilled", value: null },
+  ]);
+  await vi.advanceTimersByTimeAsync(1_000);
+  const next = FakeWebSocket.instances[1];
+  stale.open();
+  stale.receive(JSON.stringify({ type: "hello", version: "stale" }));
+  next.open();
+  next.receive(JSON.stringify({ type: "hello", version: "current" }));
+  await expect(serverVersion()).resolves.toBe("current");
+  expect(stale.send).not.toHaveBeenCalled();
+  expect(next.send).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});

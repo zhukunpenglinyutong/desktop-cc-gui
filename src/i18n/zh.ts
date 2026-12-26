@@ -35,6 +35,8 @@ export const zh = {
     continue: "继续使用",
   },
   common: {
+    webDisconnected: "与桌面端的连接已断开。",
+    webInvalidResponse: "桌面端返回的数据不完整或格式有误。",
     confirm: "确认",
     showPassword: "显示明文",
     hidePassword: "隐藏明文",
@@ -234,6 +236,7 @@ export const zh = {
     followupReplyFailed: "无法回复 Claude 的后台提问，已结束该轮等待。",
     sessionEditRunning: "请先停止正在运行的会话，再编辑会话文件。",
     sessionRefreshRunning: "请先停止正在运行的会话，再刷新渲染。",
+    webHistoryTimeout: "加载聊天记录超时，请检查连接后重试。",
     sessionRefreshFailed: "刷新会话渲染失败：{{error}}",
     sessionRefreshCheckFailed: "无法确认会话是否仍在运行，未刷新渲染：{{error}}",
     sessionRevealRemote: "远端会话文件不在本机，无法打开所在目录；可用「复制文件路径」到所属环境中查看。",
