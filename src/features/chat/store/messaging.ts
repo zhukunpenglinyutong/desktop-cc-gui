@@ -344,6 +344,7 @@ export function createMessagingActions(
       ],
       {
         streaming: true,
+        historySource: get().bySession[key]?.historySource ?? { workspacePath: tab.workspacePath },
         observedTurn: undefined,
         error: null,
         deliveryUncertain: false,

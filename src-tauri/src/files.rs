@@ -768,6 +768,52 @@ pub async fn write_file(
     .map_err(|e| e.to_string())?
 }
 
+/// Desktop-only Markdown export: opens the native save dialog and writes
+/// directly to the user-selected destination so exports can target Desktop,
+/// Downloads, or any other folder without widening `write_file`'s workspace
+/// allowlist. Intentionally omitted from `web/dispatch.rs`.
+#[tauri::command]
+pub async fn save_markdown_export(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    title: String,
+    default_filename: String,
+    content: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::{DialogExt as _, FilePath};
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .set_title(&title)
+        .set_file_name(&default_filename)
+        .add_filter("Markdown", &["md"])
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let picked = rx.await.map_err(|_| "save dialog closed".to_string())?;
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = match file_path {
+        FilePath::Path(path) => path,
+        FilePath::Url(url) => url
+            .to_file_path()
+            .map_err(|_| format!("unsupported save destination: {url}"))?,
+    };
+    let display = path.to_string_lossy().to_string();
+    tauri::async_runtime::spawn_blocking(move || write_markdown_export_file(&path, &content))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(Some(display))
+}
+
+pub(crate) fn write_markdown_export_file(path: &std::path::Path, content: &str) -> Result<(), String> {
+    crate::settings::atomic_write_document(path, content)
+}
+
 #[tauri::command]
 pub async fn create_dir(
     db: tauri::State<'_, Arc<crate::db::Db>>,
@@ -1723,6 +1769,72 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn markdown_export_atomic_write_preserves_original_permissions_and_symlinks() {
+        use std::io::Write;
+
+        let scratch = Scratch::new();
+        // 1. Overwriting a regular file succeeds via the real export writer.
+        let file = scratch.0.join("chat.md");
+        std::fs::write(&file, "original").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_markdown_export_file(&file, "updated").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "updated");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "overwriting a shared doc must not narrow permissions to 0600");
+        }
+        assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 1);
+
+        // 2. Mid-write failure (e.g. FileTooLarge / ENOSPC) keeps the existing regular file intact
+        //    and removes the staging temp file.
+        let err = crate::settings::atomic_write_document_with(&file, |staged| {
+            staged.write_all(b"partial write")?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "simulated disk full",
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated disk full"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "updated");
+        assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 1);
+
+        // 3. Rename failure against a directory leaves destination untouched and cleans staging.
+        let dir_dest = scratch.0.join("dir.md");
+        std::fs::create_dir(&dir_dest).unwrap();
+        std::fs::write(dir_dest.join("keep"), "old").unwrap();
+        assert!(write_markdown_export_file(&dir_dest, "new").is_err());
+        assert_eq!(std::fs::read_to_string(dir_dest.join("keep")).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 2);
+
+        // 4. Symlink destination writes through to the link target without replacing the symlink.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let target = scratch.0.join("real-doc.md");
+            let link = scratch.0.join("link-doc.md");
+            std::fs::write(&target, "before").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&target, &link).unwrap();
+
+            write_markdown_export_file(&link, "through-link").unwrap();
+            assert!(
+                std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+                "symlink must stay a symlink"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "through-link");
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
         }
     }
 

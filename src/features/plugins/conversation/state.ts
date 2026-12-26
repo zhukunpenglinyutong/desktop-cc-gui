@@ -5,6 +5,18 @@ export class ConversationModeState {
   private identities = new Map<string, string>();
   private selections = new Map<string, string>();
   private blocked = new Map<string, string>();
+  private listeners = new Set<() => void>();
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(): void {
+    for (const listener of this.listeners) listener();
+  }
 
   constructor(
     saved: Record<string, string> = {},
@@ -31,19 +43,23 @@ export class ConversationModeState {
   retain(sessions: readonly { key: string; workspacePath: string }[]): void {
     const retained = new Set(sessions.map((session) => JSON.stringify([session.workspacePath, session.key])));
     let changed = false;
+    let selectionChanged = false;
     for (const [key, identity] of this.identities) {
       if (!retained.has(key) && !this.isExitBlocked(identity)) {
         this.identities.delete(key);
-        this.selections.delete(identity);
+        if (this.selections.delete(identity)) selectionChanged = true;
         changed = true;
       }
     }
     if (changed) this.persist(Object.fromEntries(this.identities));
+    if (selectionChanged) this.notify();
   }
 
   select(identity: string, mode: string, streaming: boolean, queued: number): boolean {
     if (streaming || queued > 0 || (this.isExitBlocked(identity) && this.blocked.get(identity) !== mode)) return false;
+    const prev = this.selections.get(identity);
     this.selections.set(identity, mode);
+    if (prev !== mode) this.notify();
     return true;
   }
 
@@ -53,7 +69,7 @@ export class ConversationModeState {
 
   exit(identity: string): void {
     if (this.isExitBlocked(identity)) return;
-    this.selections.delete(identity);
+    if (this.selections.delete(identity)) this.notify();
   }
 
   setExitBlocked(identity: string, mode: string, blocked: boolean): void {
@@ -64,6 +80,7 @@ export class ConversationModeState {
       this.blocked.delete(identity);
     } else return;
     this.persistLocks(Object.fromEntries(this.blocked));
+    this.notify();
   }
 
   isExitBlocked(identity: string): boolean {
@@ -76,9 +93,14 @@ export class ConversationModeState {
   }
 
   removeMode(mode: string): void {
+    let changed = false;
     for (const [identity, selected] of this.selections) {
-      if (selected === mode) this.selections.delete(identity);
+      if (selected === mode) {
+        this.selections.delete(identity);
+        changed = true;
+      }
     }
+    if (changed) this.notify();
   }
 }
 

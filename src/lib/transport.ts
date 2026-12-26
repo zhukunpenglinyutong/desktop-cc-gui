@@ -48,6 +48,7 @@ export const webToken: string | null = takeWebToken();
 type Listener = (payload: unknown) => unknown;
 
 interface PendingReq {
+  exportChunks?: string[];
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
 }
@@ -128,6 +129,9 @@ class WebBridge {
       encoding?: string;
       id?: unknown;
       ok?: boolean;
+      index?: number;
+      chunked?: boolean;
+      chunks?: number;
       payload?: unknown;
       error?: unknown;
       name?: string;
@@ -138,7 +142,7 @@ class WebBridge {
       for (const w of this.versionWaiters.splice(0)) w(this.versionValue);
       return msg.protocol === REMOTE_PROTOCOL && msg.encoding === "gzip";
     }
-    if (msg.type === "response" || "id" in msg) {
+    if (msg.type === "response" || msg.type === "exportChunk" || "id" in msg) {
       // The bridge echoes our numeric id. Never coerce true, arrays or null
       // into the id of a different request.
       const id = msg.id;
@@ -147,10 +151,36 @@ class WebBridge {
       }
       const entry = this.pending.get(id);
       if (!entry) return; // Duplicate or late response to a timed-out read.
-      if (msg.type !== "response") entry.reject(invalidResponse());
-      else if (msg.ok === true && "payload" in msg) entry.resolve(msg.payload);
-      else if (msg.ok === false && typeof msg.error === "string") entry.reject(new Error(msg.error));
-      else entry.reject(invalidResponse());
+      if (msg.type === "exportChunk") {
+        if (entry.exportChunks && entry.exportChunks.length === msg.index && typeof msg.payload === "string") {
+          entry.exportChunks.push(msg.payload);
+        } else {
+          this.pending.delete(id);
+          entry.reject(new Error("Invalid export chunk"));
+        }
+        return;
+      }
+      this.pending.delete(id);
+      if (msg.type !== "response") {
+        entry.reject(invalidResponse());
+      } else if (msg.ok === true && msg.chunked === true) {
+        const received = entry.exportChunks?.length ?? 0;
+        if (typeof msg.chunks === "number" && received !== msg.chunks) {
+          entry.reject(new Error("Invalid export snapshot"));
+        } else {
+          try {
+            entry.resolve(JSON.parse(entry.exportChunks?.join("") ?? ""));
+          } catch {
+            entry.reject(new Error("Invalid export snapshot"));
+          }
+        }
+      } else if (msg.ok === true && "payload" in msg) {
+        entry.resolve(msg.payload);
+      } else if (msg.ok === false && typeof msg.error === "string") {
+        entry.reject(new Error(msg.error));
+      } else {
+        entry.reject(invalidResponse());
+      }
       return;
     }
     if (msg.type !== "event" || typeof msg.name !== "string") throw invalidResponse();
@@ -198,6 +228,7 @@ class WebBridge {
     const id = this.nextId++;
     const { promise, resolve, reject } = Promise.withResolvers<T>();
     this.pending.set(id, {
+      exportChunks: cmd === "load_all_session_messages" ? [] : undefined,
       resolve: resolve as (v: unknown) => void,
       reject,
     });

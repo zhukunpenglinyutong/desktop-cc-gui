@@ -14,6 +14,7 @@ import { ipc, worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc
 import { isWeb, pickDirectories } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
 import { sessionTitle } from "@/lib/session-title";
+import { resolveExportTargetByIdentity } from "./export-target";
 import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups } from "./store";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { captureCenterSelection, dismissCenterSurfaces } from "./center-surfaces";
@@ -346,6 +347,20 @@ export function useChatSidebar({
             return;
           }
           void useFilesStore.getState().openSessionFile(session);
+        } else if (action === "exportMarkdown") {
+          const resolved = resolveExportTargetByIdentity(
+            { engine: session.engine, sessionId: session.sessionId },
+            useChatStore.getState(),
+          );
+          if (resolved.status === "invalid") {
+            useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
+            return;
+          }
+          if (resolved.status === "empty") {
+            useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
+            return;
+          }
+          setDialog({ kind: "exportMarkdown", session: resolved.session });
         } else if (action === "refresh") {
           // reloadSession refuses a session the host still runs, and settles
           // one whose run is already gone before it re-reads the history.

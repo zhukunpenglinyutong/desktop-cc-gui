@@ -1028,6 +1028,67 @@ impl RemoteFetch {
     }
 }
 
+struct FetchedRemoteTranscript {
+    dir: PathBuf,
+    fetch: RemoteFetch,
+    raw: String,
+}
+
+impl std::fmt::Debug for FetchedRemoteTranscript {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchedRemoteTranscript")
+            .field("path", &self.fetch.path)
+            .finish()
+    }
+}
+
+impl FetchedRemoteTranscript {
+    fn store_blocking(self, engine: &str, session_id: &str) -> Result<PathBuf, String> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(self.raw.trim())
+            .map_err(|e| format!("远程转录本解码失败: {e}"))?;
+        drop(self.raw);
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+        self.fetch.store(engine, session_id, &bytes)?;
+        drop(bytes);
+        Ok(self.fetch.path)
+    }
+}
+
+/// Validate `remote_path` and pull the raw transcript over the workspace's
+/// remote transport with ticket ordering and bounded transfer size. Blocking
+/// decoding, cache writes, and parsing stay together in the caller's single
+/// `spawn_blocking` task.
+async fn fetch_remote_session_bytes(
+    db: &crate::db::Db,
+    workspace_path: &str,
+    engine: &str,
+    session_id: &str,
+    remote_path: &str,
+) -> Result<FetchedRemoteTranscript, String> {
+    use sha2::Digest as _;
+    if !is_plausible_remote_session_path(engine, remote_path) {
+        return Err(format!("远程会话路径不合法: {remote_path}"));
+    }
+    let transport = crate::engine::wsl_transport::transport_for_workspace(db, workspace_path)
+        .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
+    let dir = crate::paths::app_home().join("remote-sessions");
+    let digest = sha2::Sha256::digest(format!(
+        "{workspace_path}|{engine}|{session_id}|{remote_path}"
+    ));
+    let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let compressed_codex = engine == "codex" && remote_path.ends_with(".jsonl.zst");
+    let suffix = if compressed_codex { "jsonl.zst" } else { "jsonl" };
+    // 远端 I/O 之前登记请求，避免先发后到的响应覆盖已经发布的新版。
+    let fetch = RemoteFetch::begin(dir.join(format!("{name}.{suffix}")));
+    let script = remote_session_fetch_script(remote_path);
+    let receive_cap = remote_transfer_receive_cap(MAX_REMOTE_SESSION_BYTES);
+    let raw =
+        crate::engine::wsl_transport::run_script_output_bounded(&transport, &script, receive_cap)
+            .await?;
+    Ok(FetchedRemoteTranscript { dir, fetch, raw })
+}
+
 /// 远程工作区会话的历史回放:插件会话源把远端 jsonl 绝对路径随 `remotePath`
 /// 上报;这里经引擎 spawn 同一套远程通道 `base64` 拉回转录本,落到本机缓存
 /// 文件后复用既有解析/分页/子代理折叠。缓存文件仅在内容有变化时重写(stat
@@ -1043,45 +1104,113 @@ pub async fn load_remote_session_page(
     before_seq: Option<i64>,
     force_reload: Option<bool>,
 ) -> Result<SessionPage, String> {
-    use sha2::Digest as _;
-    if !is_plausible_remote_session_path(&engine, &remote_path) {
-        return Err(format!("远程会话路径不合法: {remote_path}"));
-    }
-    let transport =
-        crate::engine::wsl_transport::transport_for_workspace(&state.db, &workspace_path)
-            .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
-    let dir = crate::paths::app_home().join("remote-sessions");
-    let digest = sha2::Sha256::digest(format!(
-        "{workspace_path}|{engine}|{session_id}|{remote_path}"
-    ));
-    let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    let compressed_codex = engine == "codex" && remote_path.ends_with(".jsonl.zst");
-    let suffix = if compressed_codex { "jsonl.zst" } else { "jsonl" };
-    // 远端 I/O 之前登记请求，避免先发后到的响应覆盖已经发布的新版。
-    let fetch = RemoteFetch::begin(dir.join(format!("{name}.{suffix}")));
-    let script = remote_session_fetch_script(&remote_path);
-    let receive_cap = remote_transfer_receive_cap(MAX_REMOTE_SESSION_BYTES);
-    let raw =
-        crate::engine::wsl_transport::run_script_output_bounded(&transport, &script, receive_cap)
-            .await?;
+    let fetched = fetch_remote_session_bytes(
+        &state.db,
+        &workspace_path,
+        &engine,
+        &session_id,
+        &remote_path,
+    )
+    .await?;
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(raw.trim())
-            .map_err(|e| format!("远程转录本解码失败: {e}"))?;
-        drop(raw);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
-        fetch.store(&engine, &session_id, &bytes)?;
-        drop(bytes);
+        let cache_path = fetched.store_blocking(&engine, &session_id)?;
         remote_session_page_blocking(
             &db,
             &engine,
             &session_id,
-            &fetch.path,
+            &cache_path,
             limit,
             before_seq,
             force_reload.unwrap_or(false),
         )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Sync body of `load_all_session_messages` for a local transcript.
+pub(super) fn load_all_session_messages_blocking(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    workspace: &str,
+) -> Result<Vec<Message>, String> {
+    let path = db.read().query_row(
+        "SELECT file_path FROM sessions WHERE engine=?1 AND session_id=?2 AND workspace_path=?3",
+        rusqlite::params![engine, session_id, workspace],
+        |row| row.get::<_, String>(0).map(PathBuf::from),
+    ).optional().map_err(|e| e.to_string())?.ok_or_else(|| "export_source_mismatch".to_string())?;
+    let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
+    if engine == "opencode" {
+        let mut messages = super::extract::export_opencode_session(&path, &accepted_frames)?;
+        super::images::externalize_messages(&mut messages);
+        return Ok(messages);
+    }
+    let cached = cached_session(engine, &path, &accepted_frames, &accepted_signature, true)?;
+    Ok(cached.parsed.messages.clone())
+}
+
+fn load_all_remote_session_messages_blocking(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    cache_path: &Path,
+) -> Result<Vec<Message>, String> {
+    let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
+    let cached = cached_session(engine, cache_path, &accepted_frames, &accepted_signature, true)?;
+    Ok(cached.parsed.messages.clone())
+}
+
+/// Read the complete parsed message list of a local or remote session for
+/// full-transcript export, bypassing the timeline's per-page count and byte
+/// budget while preserving `accepted_internal_frames` filtering. Remote
+/// sessions pull the transcript once instead of once per page.
+#[tauri::command]
+pub async fn load_all_session_messages(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    workspace_path: Option<String>,
+    remote_path: Option<String>,
+) -> Result<Vec<Message>, String> {
+    if remote_path.as_ref().is_some_and(|path| path.trim().is_empty()) {
+        return Err("export_source_mismatch".into());
+    }
+    let remote = remote_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(remote_path) = remote {
+        let workspace_path = workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "远程会话缺少工作区路径".to_string())?
+            .to_string();
+        let fetched = fetch_remote_session_bytes(
+            &state.db,
+            &workspace_path,
+            &engine,
+            &session_id,
+            &remote_path,
+        )
+        .await?;
+        let db = Arc::clone(&state.db);
+        return tauri::async_runtime::spawn_blocking(move || {
+            let cache_path = fetched.store_blocking(&engine, &session_id)?;
+            load_all_remote_session_messages_blocking(&db, &engine, &session_id, &cache_path)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let workspace = workspace_path.filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Missing export workspace".to_string())?;
+        load_all_session_messages_blocking(&db, &engine, &session_id, &workspace)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3175,6 +3304,8 @@ mod tests {
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, false,
         ).unwrap()), "before");
+        let exported = load_all_session_messages_blocking(&db, "opencode", "ses_edit", "/ws").unwrap();
+        assert_eq!(exported[0].text, "after!");
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
@@ -3212,6 +3343,8 @@ mod tests {
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, false,
         ).unwrap()), "before");
+        let exported = load_all_session_messages_blocking(&db, "opencode", "ses_edit", "/ws").unwrap();
+        assert_eq!(exported[0].text, "after!");
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
@@ -3257,6 +3390,8 @@ mod tests {
         write_prompt("after!");
         assert_eq!(super::super::stat_signature(&file), original_stat);
         assert_eq!(load_session_page_blocking(&db, "agy", "conv_edit", None, None, false).unwrap().messages[0].text, "before");
+        let exported = load_all_session_messages_blocking(&db, "agy", "conv_edit", "/ws").unwrap();
+        assert_eq!(exported[0].text, "after!");
         let refreshed = load_session_page_blocking(&db, "agy", "conv_edit", None, None, true).unwrap();
         assert_eq!(refreshed.messages[0].text, "after!");
         assert_eq!(refreshed.messages[0].role, "user");
@@ -5474,5 +5609,193 @@ mod tests {
 
         assert!(db_path.exists());
         assert!(refused_backup.exists(), "SQLite refusal removed its backup");
+    }
+
+    #[test]
+    fn load_all_session_messages_returns_full_transcript_across_pages() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("full-export.jsonl");
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+
+        let mut lines = Vec::new();
+        for i in 0..8 {
+            lines.push(json!({
+                "type": "message",
+                "message": { "role": "user", "content": format!("question {i}") }
+            }));
+            lines.push(json!({
+                "type": "message",
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("answer {i}") }] }
+            }));
+        }
+        let body = lines
+            .into_iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        register_history_source(&db, "omp", "full-export", &path);
+
+        // Timeline paging cuts at limit=4...
+        let page = load_session_page_blocking(&db, "omp", "full-export", Some(4), None, false).unwrap();
+        assert_eq!(page.messages.len(), 4);
+        assert!(page.next_before.is_some());
+
+        // ...while full export returns every message in order without truncation.
+        let all = load_all_session_messages_blocking(&db, "omp", "full-export", "/ws").unwrap();
+        assert!(load_all_session_messages_blocking(&db, "omp", "full-export", "/other").is_err());
+        assert_eq!(all.len(), 16);
+        assert_eq!(all[0].text, "question 0");
+        assert_eq!(all[15].text, "answer 7");
+    }
+
+    #[test]
+    fn load_all_session_messages_hides_recorded_internal_frames() {
+        let home = scratch_dir("full-export-frames");
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let path = home.join("session.jsonl");
+        let recorded = "<CCGUI_INTERNAL_12345678>{\"pluginId\":\"bridge\"}</CCGUI_INTERNAL_12345678>";
+        let unrecorded = "<CCGUI_INTERNAL_87654321>{\"pluginId\":\"other\"}</CCGUI_INTERNAL_87654321>";
+        write_session(&path, &workspace, &format!("before {recorded} after {unrecorded}"));
+
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        register_history_source(&db, "omp", "sid-full", &path);
+        db.record_accepted_internal_frame_hash(
+            "omp",
+            "sid-full",
+            &super::super::internal_frame_hash(recorded),
+            &workspace.to_string_lossy(),
+        )
+        .unwrap();
+
+        let all = load_all_session_messages_blocking(&db, "omp", "sid-full", "/ws").unwrap();
+        let assistant = all
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant row");
+        assert_eq!(assistant.text, format!("before  after {unrecorded}"));
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn load_all_session_messages_externalizes_opencode_attachments_and_nested_tool_images() {
+        let scratch = Scratch::new();
+        let _home_lock = crate::paths::HOME_ENV_LOCK.lock();
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("HOME", value),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let _restore = RestoreHome(std::env::var_os("HOME"));
+        std::env::set_var("HOME", &scratch.0);
+
+        let db_file = scratch.0.join("opencode.db");
+        let conn = rusqlite::Connection::open(&db_file).unwrap();
+        // Minimal valid 1x1 PNG encoded as base64 data URL.
+        let png_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+        let user_msg = json!({"id":"msg_1","role":"user","time":{"created":1}}).to_string();
+        let asst_msg = json!({"id":"msg_2","role":"assistant","time":{"created":2}}).to_string();
+        let p_text = json!({"type":"text","text":"look at these"}).to_string();
+        let p_img1 = json!({"type":"file","mime":"image/png","url":png_data_url}).to_string();
+        let p_img2 = json!({"type":"file","mime":"image/png","url":png_data_url}).to_string();
+        let p_tool = json!({
+            "type": "tool",
+            "tool": "inspect",
+            "callID": "call_img",
+            "state": {
+                "input": { "screenshot": { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=" } } },
+                "output": "ok"
+            }
+        }).to_string();
+        conn.execute_batch(
+            "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);",
+        ).unwrap();
+        conn.execute("INSERT INTO message VALUES('msg_1','ses_img',1,?1)", [&user_msg]).unwrap();
+        conn.execute("INSERT INTO message VALUES('msg_2','ses_img',2,?1)", [&asst_msg]).unwrap();
+        conn.execute("INSERT INTO part VALUES('p1','msg_1',1,?1)", [&p_text]).unwrap();
+        conn.execute("INSERT INTO part VALUES('p2','msg_1',2,?1)", [&p_img1]).unwrap();
+        conn.execute("INSERT INTO part VALUES('p3','msg_1',3,?1)", [&p_img2]).unwrap();
+        conn.execute("INSERT INTO part VALUES('p4','msg_2',4,?1)", [&p_tool]).unwrap();
+        drop(conn);
+
+        let address = super::super::opencode_db_session_path(&db_file, "ses_img");
+        let app_db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&app_db, "opencode", "ses_img", &address);
+
+        let exported = load_all_session_messages_blocking(&app_db, "opencode", "ses_img", "/ws").unwrap();
+        let user = exported.iter().find(|m| m.role == "user").expect("user row");
+        assert_eq!(user.images.len(), 2);
+        assert!(user.images.iter().all(|img| img.starts_with("ccgui-image:")));
+        assert!(user.images.iter().all(|img| !img.contains("data:image/")));
+
+        let tool = exported.iter().find(|m| m.role == "tool").expect("tool row");
+        let serialized_args = serde_json::to_string(&tool.args).unwrap();
+        assert!(serialized_args.contains("ccguiImage"));
+        assert!(!serialized_args.contains("iVBORw0KGgo"));
+    }
+
+    #[test]
+    fn load_all_remote_session_messages_rejects_invalid_remote_path() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+
+        let traversal = rt.block_on(fetch_remote_session_bytes(
+            &db,
+            "/remote/ws",
+            "claude",
+            "sid-1",
+            "/home/dev/.claude/projects/../secrets.jsonl",
+        ));
+        assert!(traversal.is_err());
+        assert!(traversal.unwrap_err().contains("远程会话路径不合法"));
+
+        let outside = rt.block_on(fetch_remote_session_bytes(
+            &db,
+            "/remote/ws",
+            "claude",
+            "sid-1",
+            "/etc/passwd.jsonl",
+        ));
+        assert!(outside.is_err());
+        assert!(outside.unwrap_err().contains("远程会话路径不合法"));
+    }
+
+    #[test]
+    fn load_all_remote_codex_zst_session_returns_full_transcript() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let raw = [
+            json!({"type":"session_meta","payload":{"id":"sid-zst"}}).to_string(),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first question"}]}}).to_string(),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first answer"}]}}).to_string(),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second question"}]}}).to_string(),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second answer"}]}}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let compressed = zstd::encode_all(raw.as_bytes(), 0).unwrap();
+        let fetch = RemoteFetch::begin(scratch.0.join("codex-zst.jsonl.zst"));
+        fetch.store("codex", "sid-zst", &compressed).unwrap();
+        let cache_path = fetch.path;
+        assert!(cache_path.to_string_lossy().ends_with(".jsonl.zst"));
+
+        let all = load_all_remote_session_messages_blocking(&db, "codex", "sid-zst", &cache_path).unwrap();
+        let texts: Vec<&str> = all.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["first question", "first answer", "second question", "second answer"]
+        );
     }
 }

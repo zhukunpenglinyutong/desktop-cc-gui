@@ -121,6 +121,9 @@ export interface Message {
   path?: string | null;
   /** Full tool-call arguments; shown in the expandable tool-call panel. */
   args?: unknown;
+  /** Web export truncates tool payloads before transmission. */
+  argsOmitted?: number;
+  resultOmitted?: number;
   /** Tool execution result/output; shown in the tool panel. */
   result?: unknown;
   /** Engine call id, shared by live events and transcript rows when available.
@@ -1872,6 +1875,22 @@ export const ipc = {
       beforeSeq,
       forceReload,
     }),
+  /** Full parsed message list for exporting a session without timeline page
+   *  truncation; remote sessions pull the transcript once instead of per page. */
+  loadAllSessionMessages: (
+    engine: string,
+    sessionId: string,
+    workspacePath?: string,
+    remotePath?: string,
+    options?: { includeTools: boolean; includeThinking: boolean },
+  ) =>
+    invoke<Message[]>("load_all_session_messages", {
+      engine,
+      sessionId,
+      workspacePath: workspacePath ?? null,
+      remotePath: remotePath ?? null,
+      ...(isWeb && { ...options, chunked: true }),
+    }),
   deleteSession: (engine: string, sessionId: string) =>
     invoke<void>("delete_session", { engine, sessionId }),
   /** Remote (plugin-fed, e.g. WSL distro) session delete: no local db row
@@ -1981,6 +2000,18 @@ export const ipc = {
       bom: bom ?? false,
       lineEnding: lineEnding ?? null,
     })),
+  /** Desktop-only Markdown export: native save dialog + direct backend write
+   *  to the user-selected destination without widening writeFile's boundary. */
+  saveMarkdownExport: (
+    title: string,
+    defaultFilename: string,
+    content: string,
+  ) =>
+    invoke<string | null>("save_markdown_export", {
+      title,
+      defaultFilename,
+      content,
+    }),
   createDir: (path: string) => withGrantRetry(() => invoke<void>("create_dir", { path })),
   /** Fails when the file already exists (unlike write_file, which overwrites). */
   createFile: (path: string) => withGrantRetry(() => invoke<void>("create_file", { path })),

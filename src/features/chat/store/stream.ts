@@ -24,6 +24,8 @@ export interface QueuedMessage {
 export type QueueMoveDirection = "up" | "down";
 
 export interface SessionState {
+  /** The session key alone cannot distinguish identical IDs from different workspaces. */
+  historySource?: { workspacePath: string; remote?: boolean; remotePath?: string; filePath?: string };
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];

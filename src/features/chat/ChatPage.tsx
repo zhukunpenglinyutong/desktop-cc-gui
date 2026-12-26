@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useChatStore } from "./store";
+import { canExportActiveSession, resolveExportTarget, resolveExportTargetByIdentity } from "./export-target";
+import type { SessionMeta } from "@/lib/ipc";
+import { sessionKey, useChatStore } from "./store";
 import { SessionTabStrip } from "./components/SessionTabStrip";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { AppStatusBar } from "@/components/application/app-status-bar/app-status-bar";
@@ -26,10 +28,11 @@ import { ChatPanelHeader } from "./ChatPanelHeader";
 import { PANEL_TOGGLE_CLASSES } from "./panel-toggle-classes";
 import { ChatSidebarFrame } from "./ChatSidebarFrame";
 import { ChatSidePanel } from "./ChatSidePanel";
-import { ChatCenterPane } from "./ChatCenterPane";
+import { ChatCenterPane, centerSurfaces } from "./ChatCenterPane";
 import { SplitDragProvider } from "./split/drag";
 import { useComposerBridge } from "./split/composer-bridge";
 import { resolvePanelLayout } from "./panel-layout";
+import { useConversationMode } from "@/features/plugins/conversation/use-conversation-mode";
 // Side-effect import: registers the builtin files/changes tabs into
 // panelTabRegistry (plan §4.2 #4).
 import "./panel-tabs";
@@ -60,7 +63,26 @@ export default function ChatPage() {
   const gitRefresh = useGitStore((s) => s.refresh);
   // Terminal dock: toggled from the header open-actions cluster (and ⌘J).
   const toggleTerminal = useTerminalStore((s) => s.toggle);
-  const [dialog, setDialog] = useState<ChatPageDialog | null>(null);
+  const [dialog, updateDialog] = useState<ChatPageDialog | null>(null);
+  const savingExport = useRef(false);
+  const onSavingChange = useCallback((saving: boolean) => { savingExport.current = saving; }, []);
+  const setDialog = useCallback((next: ChatPageDialog | null) => {
+    if (savingExport.current) return;
+    if (next?.kind === "exportMarkdown") {
+      const resolved = resolveExportTarget(next.session, useChatStore.getState());
+      if (resolved.status === "invalid") {
+        useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
+        return;
+      }
+      if (resolved.status === "empty") {
+        useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
+        return;
+      }
+      updateDialog({ kind: "exportMarkdown", session: resolved.session });
+      return;
+    }
+    updateDialog(next);
+  }, [t]);
   // 全局 composer ref 是一层「读到当前聚焦栏」的桥：单栏就是原来那一个输入框，
   // 分屏后落到聚焦格（空格子没有输入框时为空，不抢焦点）。
   const composerInputRef = useComposerBridge();
@@ -123,7 +145,6 @@ export default function ChatPage() {
       isWeb,
     });
 
-  useLayoutCommands(handleTogglePanel, toggleSidebarCollapsed);
   const {
     tabItems,
     activeTabKey,
@@ -188,6 +209,63 @@ export default function ChatPage() {
     composerInputRef,
     setDialog,
   });
+
+  const activeSessionKey = active
+    ? sessionKey(active.engine, active.sessionId, active.workspacePath)
+    : "";
+  // Low-frequency slices: flip only on empty/non-empty transitions or source
+  // changes, so stream deltas never re-render ChatPage.
+  const activeHasMessages = useChatStore((s) =>
+    activeSessionKey ? (s.bySession[activeSessionKey]?.messages.length ?? 0) > 0 : false,
+  );
+  const activeHistorySource = useChatStore((s) =>
+    activeSessionKey ? s.bySession[activeSessionKey]?.historySource : undefined,
+  );
+  const exportSessions = useChatStore((s) => s.sessions);
+  const activeExportSession = useMemo<SessionMeta | null>(() => {
+    if (!active?.sessionId) return null;
+    const bySession = activeSessionKey
+      ? { [activeSessionKey]: { hasMessages: activeHasMessages, historySource: activeHistorySource } }
+      : undefined;
+    const resolved = resolveExportTargetByIdentity(
+      { engine: active.engine, sessionId: active.sessionId, workspacePath: active.workspacePath },
+      { sessions: exportSessions, bySession, active },
+    );
+    return resolved.status === "ok" ? resolved.session : null;
+  }, [active, activeSessionKey, exportSessions, activeHasMessages, activeHistorySource]);
+  const conversationMode = useConversationMode(active);
+  const inConversationMode = Boolean(
+    active && (conversationMode.mode || conversationMode.exitBlocked),
+  );
+  const isChatSurface =
+    !inConversationMode &&
+    centerSurfaces({
+      activeFilePath,
+      activeBrowserId,
+      activePluginTabId,
+      pluginHubActive,
+      missionActive,
+      notesActive,
+      diffOpen: diffView !== null,
+    }).chat;
+  const openExportSessionDialog = useCallback(
+    (session: SessionMeta) => setDialog({ kind: "exportMarkdown", session }),
+    [setDialog],
+  );
+  // Keep command-palette handler reference stable across session scans and
+  // switches so useLayoutCommands does not repeatedly churn commandRegistry.
+  const exportTargetRef = useRef<SessionMeta | null>(null);
+  exportTargetRef.current = activeExportSession;
+  const handleExportActiveSession = useCallback(() => {
+    const session = exportTargetRef.current;
+    if (session && canExportActiveSession(session, useChatStore.getState().active)) {
+      setDialog({ kind: "exportMarkdown", session });
+    } else {
+      useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
+    }
+  }, [setDialog, t]);
+
+  useLayoutCommands(handleTogglePanel, toggleSidebarCollapsed, handleExportActiveSession);
 
   // 内测功能（设置 → 其他 → 内测功能，默认关闭）：入口按开关显示/隐藏。
   const betaNewBrowser = useBetaFeature("newBrowser");
@@ -266,6 +344,7 @@ export default function ChatPage() {
           onCloseInactive={handleTabCloseInactive}
           onCloseLeft={handleTabCloseLeft}
           onCloseRight={handleTabCloseRight}
+          onExportSession={openExportSessionDialog}
           closeLabel={t("common.close")}
           onReorder={handleTabReorder}
           onNew={handleNewSession}
@@ -295,6 +374,9 @@ export default function ChatPage() {
                 panelWidth={panelWidthEffective}
                 panelHeaderRef={panelHeaderRef}
                 dragging={dragging}
+                showExportSession={isChatSurface}
+                canExportSession={Boolean(activeExportSession)}
+                onExportSession={handleExportActiveSession}
               />
             ) : undefined
           }
@@ -351,7 +433,7 @@ export default function ChatPage() {
         <AppStatusBar />
       </div>
 
-      <ChatPageDialogs dialog={dialog} onClose={() => setDialog(null)} />
+      <ChatPageDialogs onSavingChange={onSavingChange} dialog={dialog} onClose={() => setDialog(null)} />
     </div>
     </SplitDragProvider>
   );

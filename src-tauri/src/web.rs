@@ -767,6 +767,19 @@ async fn ws_handler(
     }
 }
 
+// Split a single serialized snapshot on UTF-8 boundaries. Even after JSON
+// escaping these frames stay well below the relay's 16 MiB limit.
+fn export_chunks(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() { return None; }
+        let mut end = text.len().min(256 * 1024);
+        while !text.is_char_boundary(end) { end -= 1; }
+        let (chunk, rest) = text.split_at(end);
+        text = rest;
+        Some(chunk)
+    })
+}
+
 #[derive(Deserialize)]
 struct InvokeReq {
     #[serde(rename = "type")]
@@ -822,12 +835,42 @@ async fn handle_socket(ctx: WebCtx, socket: WebSocket, device: String, remote: b
                         let app = ctx.app.clone();
                         let out = out_tx.clone();
                         tokio::spawn(async move {
-                            let frame = match dispatch(&app, &req.cmd, req.args).await {
-                                Ok(payload) => {
-                                    let text = json!({"type": "response", "id": req.id, "ok": true, "payload": payload}).to_string();
-                                    wire.response(&req.cmd, text).await
+                            let chunked = req.cmd == "load_all_session_messages" && req.args["chunked"] == true;
+                            let frame = if chunked {
+                                match dispatch::dispatch_export_json(&app, req.args).await {
+                                    Ok(snapshot) => {
+                                        let mut count = 0usize;
+                                        for (index, part) in export_chunks(&snapshot).enumerate() {
+                                            let chunk = json!({"type":"exportChunk","id":req.id,"index":index,"payload":part});
+                                            if out.send(Message::Text(chunk.to_string().into())).await.is_err() {
+                                                return;
+                                            }
+                                            count += 1;
+                                        }
+                                        Message::Text(
+                                            json!({"type":"response","id":req.id,"ok":true,"chunked":true,"chunks":count})
+                                                .to_string()
+                                                .into(),
+                                        )
+                                    }
+                                    Err(error) => Message::Text(
+                                        json!({"type": "response", "id": req.id, "ok": false, "error": error})
+                                            .to_string()
+                                            .into(),
+                                    ),
                                 }
-                                Err(error) => Message::Text(json!({"type": "response", "id": req.id, "ok": false, "error": error}).to_string().into()),
+                            } else {
+                                match dispatch(&app, &req.cmd, req.args).await {
+                                    Ok(payload) => {
+                                        let text = json!({"type": "response", "id": req.id, "ok": true, "payload": payload}).to_string();
+                                        wire.response(&req.cmd, text).await
+                                    }
+                                    Err(error) => Message::Text(
+                                        json!({"type": "response", "id": req.id, "ok": false, "error": error})
+                                            .to_string()
+                                            .into(),
+                                    ),
+                                }
                             };
                             let _ = out.send(frame).await;
                         });
@@ -1291,6 +1334,133 @@ pub fn available_lan_ips() -> Vec<LanIpEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_chunks_preserve_unicode_and_bound_large_frames() {
+        let snapshot = format!("{}{}", "x".repeat(262143), "中文🙂\"".repeat(1_800_000));
+        let parts: Vec<_> = export_chunks(&snapshot).collect();
+        assert!(snapshot.len() > 16 << 20);
+        assert!(parts.iter().all(|part| json!({"payload":part}).to_string().len() < 16 << 20));
+        assert_eq!(parts.concat(), snapshot);
+    }
+
+    #[test]
+    fn chunked_export_frames_roundtrip_filtered_messages_end_to_end() {
+        let messages = vec![
+            crate::history::Message {
+                seq: 1,
+                compact_command_seq: None,
+                role: "user".into(),
+                text: "请分析以下日志 中文🙂".into(),
+                ts: Some("1700000000000".into()),
+                path: None,
+                tool_call_id: None,
+                args: None,
+                result: None,
+                todos: None,
+                usage: None,
+                model: None,
+                effort: None,
+                duration_ms: None,
+                images: vec!["ccgui-image:abc.png".into(), "ccgui-image:def.png".into()],
+            },
+            crate::history::Message {
+                seq: 2,
+                compact_command_seq: None,
+                role: "thinking".into(),
+                text: "secret reasoning".into(),
+                ts: None,
+                path: None,
+                tool_call_id: None,
+                args: None,
+                result: None,
+                todos: None,
+                usage: None,
+                model: None,
+                effort: None,
+                duration_ms: None,
+                images: vec![],
+            },
+            crate::history::Message {
+                seq: 3,
+                compact_command_seq: None,
+                role: "tool".into(),
+                text: "read".into(),
+                ts: None,
+                path: Some("src/main.rs".into()),
+                tool_call_id: Some("call-1".into()),
+                args: Some(json!({"path": "src/main.rs"})),
+                result: Some(Value::String("测".repeat(10_010))),
+                todos: None,
+                usage: Some(json!({"input_tokens": 100})),
+                model: None,
+                effort: None,
+                duration_ms: None,
+                images: vec![],
+            },
+            crate::history::Message {
+                seq: 4,
+                compact_command_seq: None,
+                role: "assistant".into(),
+                text: "最终结论：".to_string() + &"数据块".repeat(95_000),
+                ts: None,
+                path: None,
+                tool_call_id: None,
+                args: None,
+                result: None,
+                todos: None,
+                usage: None,
+                model: Some("gpt-5".into()),
+                effort: None,
+                duration_ms: None,
+                images: vec![],
+            },
+        ];
+        let args = json!({"includeTools": true, "includeThinking": false, "chunked": true});
+        let snapshot = dispatch::export_payload_json(messages, &args).unwrap();
+        let req_id = json!(42);
+        let mut wire_frames = Vec::new();
+        let mut count = 0usize;
+        for (index, part) in export_chunks(&snapshot).enumerate() {
+            wire_frames.push(
+                json!({"type":"exportChunk","id":req_id,"index":index,"payload":part}).to_string(),
+            );
+            count += 1;
+        }
+        assert!(count > 1, "snapshot should span multiple chunks");
+        wire_frames.push(
+            json!({"type":"response","id":req_id,"ok":true,"chunked":true,"chunks":count}).to_string(),
+        );
+
+        // Reassemble using the exact transport protocol expectations.
+        let mut chunks = Vec::new();
+        let mut completed: Option<usize> = None;
+        for raw in &wire_frames {
+            assert!(raw.len() < 16 << 20);
+            let frame: Value = serde_json::from_str(raw).unwrap();
+            match frame["type"].as_str() {
+                Some("exportChunk") => {
+                    assert_eq!(frame["id"], req_id);
+                    assert_eq!(frame["index"].as_u64().unwrap() as usize, chunks.len());
+                    chunks.push(frame["payload"].as_str().unwrap().to_owned());
+                }
+                Some("response") => {
+                    assert_eq!(frame["ok"], true);
+                    assert_eq!(frame["chunked"], true);
+                    completed = Some(frame["chunks"].as_u64().unwrap() as usize);
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+        assert_eq!(completed, Some(chunks.len()));
+        let reassembled: Vec<Value> = serde_json::from_str(&chunks.concat()).unwrap();
+        assert_eq!(reassembled.len(), 3, "thinking row must be filtered before transport");
+        assert_eq!(reassembled[0]["images"], json!(["", ""]));
+        assert_eq!(reassembled[1]["result"].as_str().unwrap().chars().count(), 10_000);
+        assert_eq!(reassembled[1]["resultOmitted"], 10);
+        assert!(reassembled[1].get("usage").is_none());
+        assert!(reassembled[2]["text"].as_str().unwrap().starts_with("最终结论："));
+    }
 
     struct SettingsHome {
         dir: std::path::PathBuf,
