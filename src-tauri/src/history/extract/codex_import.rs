@@ -113,7 +113,9 @@ impl Compaction {
                     key: id.as_ref().map_or(CodexUsageKey::Ambiguous, |id| {
                         CodexUsageKey::Response(id.clone())
                     }),
-                    usage: payload.get("usage").filter(|u| u.is_object()).cloned(),
+                    usage: payload.get("usage")
+                        .filter(|u| crate::engine::codex_usage::has_response_counters(u))
+                        .cloned(),
                 }
             });
             // Only an adjacent, same-turn record can confirm a local summary.
@@ -698,6 +700,33 @@ mod tests {
         assert_eq!(100 * cached / usage["input_tokens"].as_u64().unwrap(), 50);
         assert_eq!(usage["context_usage"]["output_tokens"], 20);
         assert_eq!(usage["model_context_window"], 128_000);
+    }
+
+    #[test]
+    fn codex_empty_snapshot_does_not_erase_billing_or_rewind_occupancy() {
+        let mut record = response_record("t", "B");
+        record["payload"]["usage"] = json!({
+            "input_tokens": 100, "output_tokens": 20, "cached_input_tokens": 10, "total_tokens": 120
+        });
+        let empty = json!({"type":"event_msg","payload":{
+            "type":"token_count","info":{"model_context_window":128_000,"last_token_usage":{}}
+        }});
+        assert_two_responses(&[
+            codex_event("task_started", "t"), codex_message("user", "question"),
+            response_record("t", "A"), response_count(10, 90, 64_000),
+            codex_message("assistant", "done"), record, empty,
+        ]);
+    }
+
+    #[test]
+    fn codex_combines_mixed_explicit_and_implicit_totals() {
+        let mut a = response_count(10, 90, 64_000);
+        a["payload"]["info"]["last_token_usage"].as_object_mut().unwrap().remove("total_tokens");
+        assert_two_responses(&[
+            codex_event("task_started", "t"), codex_message("user", "question"),
+            response_record("t", "A"), a, codex_message("assistant", "done"),
+            response_record("t", "B"), response_count(20, 10, 128_000),
+        ]);
     }
 
     #[test]

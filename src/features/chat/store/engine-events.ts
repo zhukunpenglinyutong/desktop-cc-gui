@@ -1294,6 +1294,7 @@ function onSession(
 interface UsageStep {
   billing: ParsedUsage | null;
   timed: boolean;
+  untimedOutput: boolean;
   outputReported: boolean;
   cacheComplete: boolean;
 }
@@ -1301,6 +1302,7 @@ interface UsageStep {
 interface TurnMetrics {
   steps: Map<string, UsageStep>;
   latestStepId?: string;
+  occupancy?: unknown;
   totals: ParsedUsage;
   reportedSteps: number;
   generationMs: number;
@@ -1338,7 +1340,6 @@ function releaseRunMetrics(runId: string) {
 /** A legacy ACK can change the id after the first chunks and usage already
  * arrived under the requested id. Drain before relabeling to keep frame order. */
 export function migrateRunOutput(from: string, to: string, key: string, deps: EngineEventDeps) {
-  rememberSettledRunTombstone(from, deps);
   const metrics = turnMetrics.get(from);
   if (metrics) {
     turnMetrics.delete(from);
@@ -1513,9 +1514,20 @@ function onUsage(
   deps: EngineEventDeps,
 ) {
   const billing = parseUsage(event.data);
-  const turn = recordUsageStep(event, event.data, billing, generationSpan(event));
   const previous = deps.get().bySession[key]?.usage;
+  const occupancy = occupancyUsageOf(event.data);
+  if (!billing && occupancy !== event.data) {
+    // A context update is not a response boundary. The host may have
+    // closed a real generation span on this event before sending the bill.
+    const turn = metricsForRun(event.runId);
+    turn.generationMs += generationSpan(event);
+    turn.occupancy = mergeUsage(occupancy, previous);
+    patchSession(deps.set, key, { usage: turn.occupancy });
+    return;
+  }
+  const turn = recordUsageStep(event, event.data, billing, generationSpan(event));
   const usage = stepOccupancy(turn, event, event.data, previous);
+  if (usage !== previous || !("occupancy" in turn)) turn.occupancy = usage;
   // Keep the latest occupancy for the meter and whole-turn billing for the strip.
   const turnUsage = turn.reportedSteps ? usageSnapshot(turn.totals, turn.incompleteCaches === 0) : null;
   turn.published = turnUsage ? { snapshot: turnUsage, get: deps.get, set: deps.set } : undefined;
@@ -1559,13 +1571,8 @@ function applyUsageStep(turn: TurnMetrics, step: UsageStep, sign: 1 | -1) {
   if (!step.cacheComplete) turn.incompleteCaches += sign;
 }
 
-function recordUsageStep(
-  event: ChatEngineEvent,
-  data: unknown,
-  billing: ParsedUsage | null,
-  span: number,
-): TurnMetrics {
-  let turn = turnMetrics.get(event.runId);
+function metricsForRun(runId: string): TurnMetrics {
+  let turn = turnMetrics.get(runId);
   if (!turn) {
     turn = {
       steps: new Map(),
@@ -1576,18 +1583,28 @@ function recordUsageStep(
       missingOutputs: 0,
       incompleteCaches: 0,
     };
-    turnMetrics.set(event.runId, turn);
+    turnMetrics.set(runId, turn);
   }
+  return turn;
+}
+
+function recordUsageStep(
+  event: ChatEngineEvent,
+  data: unknown,
+  billing: ParsedUsage | null,
+  span: number,
+): TurnMetrics {
+  const turn = metricsForRun(event.runId);
   const id = usageStepIdOf(event);
   const previous = id ? turn.steps.get(id) : undefined;
   // A cache-only correction can retain the same output's timing. A later
   // disjoint span cannot account for output already produced without timing.
-  const timed = span > 0
-    ? !previous || previous.timed || !previous.billing?.output
-    : !!previous?.timed && previous.billing?.output === billing?.output;
+  const sameOutput = previous?.timed && previous.billing?.output === billing?.output;
+  const untimedOutput = !!previous?.untimedOutput || (!span && !sameOutput && !!billing?.output);
   const step: UsageStep = {
     billing,
-    timed,
+    timed: !untimedOutput && (span > 0 || !!sameOutput),
+    untimedOutput,
     outputReported: hasReportedOutput(data),
     cacheComplete: hasReportedCacheRead(data) && hasReportedInput(data),
   };
@@ -1642,13 +1659,16 @@ function settleTurnMetrics(event: ChatEngineEvent, previousUsage: unknown) {
   // A dedicated context_usage can update the meter even after step reports.
   // Otherwise keep the latest step's occupancy, never the multi-step sum.
   const occupancy = occupancyUsageOf(usage);
-  let settledUsage = turn && stepId && !hasTurnTotal
+  // An older run can finish after another run has published its occupancy,
+  // even after that other run has already settled. Keep the bill run-local.
+  const superseded = turn && "occupancy" in turn && turn.occupancy !== previousUsage;
+  let settledUsage = superseded ? previousUsage : turn && stepId && !hasTurnTotal
     ? stepOccupancy(turn, event, usage, previousUsage)
     : mergeUsage(totals && occupancy === usage ? null : occupancy, previousUsage);
   const window = turn && stepId && stepId !== turn.latestStepId && !hasTurnTotal
     ? reportedContextWindow(settledUsage)
     : reportedContextWindow(usage) ?? reportedContextWindow(settledUsage);
-  if (window && settledUsage && typeof settledUsage === "object") {
+  if (!superseded && window && settledUsage && typeof settledUsage === "object") {
     settledUsage = { ...settledUsage, model_context_window: window };
   }
   const finalUsage = billing ? usageSnapshot(billing, cacheReadReported) : null;
@@ -2569,7 +2589,7 @@ function settledTombstoneIndexes(runId: string): number[] {
   );
 }
 
-function rememberSettledRunTombstone(runId: string, deps: EngineEventDeps): void {
+export function rememberSettledRunTombstone(runId: string, deps: EngineEventDeps): void {
   let tombstones = settledRunTombstones.get(deps.set);
   if (!tombstones) {
     tombstones = new Uint8Array(SETTLED_TOMBSTONE_BITS >>> 3);

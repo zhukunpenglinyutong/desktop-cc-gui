@@ -78,6 +78,18 @@ describe("single tool events across flushes", () => {
     expect(h.messages()[1].result).toBeUndefined();
   });
 
+  it("never folds per-file receipts onto another run's Codex patch", () => {
+    const h = harness();
+    const parent = { text: "apply_patch", toolCallId: "call" };
+    const child = { ...parent, toolCallId: "codex:file:call:0" };
+    appendToolMessages(h.set, "k", [parent], null, "a");
+    appendToolMessages(h.set, "k", [child], null, "b");
+    const result = { status: "completed", details: { path: "b.md" } };
+    appendToolMessages(h.set, "k", [{ ...child, patch: true, result }], null, "b");
+    expect(h.messages()[0].result).toBeUndefined();
+    expect(h.messages()[1]).toMatchObject({ runId: "b", result });
+  });
+
   it("stores args on a new tool row", () => {
     const h = harness();
     appendToolMessages(h.set, "k", [{ text: "Read", path: "src/a.ts", args: { file_path: "src/a.ts" } }], null);

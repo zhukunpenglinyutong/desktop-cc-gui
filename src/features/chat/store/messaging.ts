@@ -14,6 +14,7 @@ import {
   cancelPendingQuestions,
   drainPending,
   drainPendingRun,
+  migratePendingStream,
   moveSessionFlag,
   cancelRefreshCheck,
   stoppingRuns,
@@ -48,6 +49,7 @@ import {
   optimisticMeta,
   patchGrantBySeq,
   registerPendingRunLifecycle,
+  rememberSettledRunTombstone,
   replayBufferedEngineEvents,
   clearPendingSessionMetadata,
   replayUnclaimedEvents,
@@ -181,6 +183,17 @@ export function createMessagingActions(
   };
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
   const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
+
+  // A failed send or already-finished replacement has no future terminal
+  // event under the provisional id to flush its rows and release its usage.
+  function settleProvisionalOutput(key: string, runId: string) {
+    const owner = get().bySession[key];
+    if (owner) {
+      const messages = settleLiveRowsForRun(drainPendingRun(owner, key, runId), runId);
+      if (messages !== owner.messages) patchSession(set, key, { messages });
+    }
+    dropRunUsage(runId);
+  }
 
   /**
    * Send a prompt to a specific tab. Unlike the public `send` action this is
@@ -528,7 +541,10 @@ export function createMessagingActions(
       if (changedId) {
         if (ownerKey && !settled && !pendingSend.cancelled) {
           migrateRunOutput(requestedRunId, result.runId, ownerKey, replayDeps);
+        } else if (ownerKey && settled) {
+          settleProvisionalOutput(ownerKey, requestedRunId);
         }
+        rememberSettledRunTombstone(requestedRunId, replayDeps);
         retireRunRoute(requestedRunId);
       }
       if (ownerKey && !settled && !pendingSend.cancelled) {
@@ -568,6 +584,7 @@ export function createMessagingActions(
       // migrated the state, bySession[key] is gone and this stays a no-op.
       const stillPending = evictedPending || (get().bySession[key] !== undefined && (!knownKey || knownKey === key));
       if (result.sessionId && adoptedKey && (!ownerKey || ownerKey === key)
+          && (!pendingSend.cancelled || get().bySession[key]?.interrupted)
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
         // Preassigned native id (grok): adopt immediately.
         migrateSelectedBot(tab.workspacePath, result.sessionId);
@@ -589,6 +606,7 @@ export function createMessagingActions(
             ?.catch(() => {});
         }
         clearPendingSessionMetadata(result.runId);
+        migratePendingStream(key, newKey);
         // Whether this set is the one that hands the active tab its native
         // id: when the session event beat this response, onSession already
         // adopted it and announced the activation.
@@ -697,6 +715,12 @@ export function createMessagingActions(
           dispatchSessionCreated(sessionLifecycleBase(get, createdTab));
         }
       }
+      // A buffered legacy run was never adopted locally. Mark it stopped
+      // before replay so a queued delta cannot reopen a cancelled session.
+      if (pendingSend.cancelled) {
+        rememberSettledRunTombstone(result.runId, replayDeps);
+        settleInterruptedRun(confirmedKey ?? adoptedKey ?? ownerKey ?? key, result.runId);
+      }
       replayBufferedEngineEvents(result.runId, replayDeps);
       // Stop can precede native spawn while invoke is still in flight; retry
       // the interrupt now that the backend has registered the child.
@@ -734,7 +758,7 @@ export function createMessagingActions(
       }
       if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
         clearPendingSessionMetadata(result.runId);
-        settleInterruptedRun(liveKey, result.runId);
+        if (!pendingSend.cancelled) settleInterruptedRun(liveKey, result.runId);
         // A replacement may already own the same native session. Only the
         // immutable run id belongs to this late acknowledgement.
         await ipc.interruptSession(result.runId).catch(() => false);
@@ -761,7 +785,7 @@ export function createMessagingActions(
       if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
         withdrawUnsent(failedKey);
       }
-      dropRunUsage(requestedRunId);
+      settleProvisionalOutput(failedKey, requestedRunId);
       if (ownsSend) {
         if (options?.computerUse) releaseComputerUseIfIdle(get());
         if (!resumed) {
@@ -936,6 +960,11 @@ export function createMessagingActions(
     for (const [runId, routed] of runRouting) {
       if (routed !== key || stoppingRuns.has(runId)) continue;
       deadRunIds.push(runId);
+      // An early native session event moves routing before the ACK. The
+      // launch still lives under its original draft key until invoke returns.
+      for (const launch of pendingSends.values()) {
+        if (launch.runId === runId) launch.cancelled = true;
+      }
       stoppingRuns.add(runId);
     }
     const computerUse = deadRunIds.some(id => ownsComputerUse(get().bySession[key], id));

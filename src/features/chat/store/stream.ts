@@ -594,6 +594,7 @@ export function migratePendingStream(fromKey: string, toKey: string) {
 }
 
 export interface ToolMessageInput {
+  runId?: string;
   text: string;
   path?: string | null;
   todos?: TodosPayload | null;
@@ -612,7 +613,7 @@ export function applyHistoryReceipts(rows: Message[], receipts: SessionState["hi
   rows = joinCodexPatches(rows, [...receipts.values()])?.messages ?? rows;
   return rows.map(row => {
     const receipt = row.role === "tool" && row.toolCallId && receipts.get(row.toolCallId);
-    if (!receipt) return row;
+    if (!receipt || (row.runId && receipt.runId && row.runId !== receipt.runId)) return row;
     return { ...row, result: receipt.result, ...(receipt.todos && { todos: receipt.todos }) };
   });
 }
@@ -662,7 +663,7 @@ export function appendToolMessages<T extends BySessionSlice>(
   set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
     let messages = applyPendingStream(prev, pending, model);
-    const joined = joinCodexPatches(messages, batch);
+    const joined = joinCodexPatches(messages, batch, undefined, runId);
     if (joined) messages = joined.messages;
     const tools = joined?.remaining ?? batch;
     let receipts: Map<string, ToolMessageInput> | undefined;
@@ -744,7 +745,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         if (target < 0) {
           if (prev.loading && prev.historyReadId != null && !partialResult && result !== undefined) {
             receipts ??= new Map(prev.historyReceipts);
-            receipts.set(toolCallId, tool);
+            receipts.set(toolCallId, runId ? { ...tool, runId } : tool);
             // A normal history read fetches at most 100 rows.
             if (receipts.size > 100) receipts.delete(receipts.keys().next().value!);
           }

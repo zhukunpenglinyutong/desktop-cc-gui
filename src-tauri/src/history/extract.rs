@@ -634,7 +634,18 @@ impl TurnUsage {
         self.steps.push(usage);
     }
 
-    fn codex_reading(&mut self, key: CodexUsageKey, usage: Option<Value>) {
+    fn codex_reading(&mut self, key: CodexUsageKey, mut usage: Option<Value>) {
+        // Some records omit the total but the adjacent response supplies
+        // one. Complete each before summing, since Codex input includes cache.
+        if let Some(reading) = &mut usage {
+            if !reading["total_tokens"].is_u64() {
+                if let (Some(input), Some(output)) = (
+                    reading["input_tokens"].as_u64(), reading["output_tokens"].as_u64(),
+                ) {
+                    reading["total_tokens"] = Value::from(input.saturating_add(output));
+                }
+            }
+        }
         let index = match key {
             CodexUsageKey::Response(id) => {
                 // An initial unkeyed snapshot is not an additional response.
@@ -1005,7 +1016,11 @@ fn pi_blob_base64(engine: &str, hash: &str, mime: &str) -> Option<String> {
 /// cumulative and must not fill the context bar.
 fn usage_from_codex_token_info(info: Option<&Value>) -> Option<Value> {
     let info = info?;
-    let mut usage = info.get("last_token_usage")?.as_object()?.clone();
+    let last = info.get("last_token_usage")?;
+    if !crate::engine::codex_usage::has_response_counters(last) {
+        return None;
+    }
+    let mut usage = last.as_object()?.clone();
     if let Some(window) = info.get("model_context_window") {
         usage.insert("model_context_window".to_string(), window.clone());
     }
@@ -1982,7 +1997,7 @@ fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
                 .get("compactMetadata")
                 .and_then(|m| m.get("postTokens").or_else(|| m.get("post_tokens")))
                 .and_then(Value::as_i64);
-            if let Some(tokens) = post_tokens {
+            if let Some(tokens) = post_tokens.filter(|tokens| *tokens >= 0) {
                 let ts = ts_string(value, &["timestamp"]);
                 let usage = serde_json::json!({
                     "input_tokens": tokens,

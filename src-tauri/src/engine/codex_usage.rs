@@ -56,6 +56,14 @@ pub(crate) fn prefer_plain_rollouts<T>(files: &mut Vec<T>, path: impl Fn(&T) -> 
     files.retain(|f| !compressed_rollout(path(f)) || !plain.contains(&path(f).with_extension("")));
 }
 
+/// Empty snapshots can accompany a window update. They are not evidence
+/// that an already measured response used zero tokens.
+pub(crate) fn has_response_counters(usage: &Value) -> bool {
+    ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "total_tokens"]
+        .iter()
+        .any(|key| usage[*key].is_u64())
+}
+
 /// One run's rollout tail: the byte offset already read plus the newest
 /// context window seen (records do not carry one themselves).
 #[derive(Debug)]
@@ -63,6 +71,9 @@ pub struct UsageTail {
     file: File,
     offset: u64,
     context_window: Option<i64>,
+    /// A record without usage can be completed by its adjacent token_count,
+    /// including when the two lines arrive in separate polls.
+    pending_response: Option<(String, Option<String>)>,
 }
 
 impl UsageTail {
@@ -85,13 +96,14 @@ impl UsageTail {
             file,
             offset,
             context_window: None,
+            pending_response: None,
         })
     }
 
     /// Usage reports appended since the previous call, oldest first. A partial
     /// trailing line stays unread until the CLI finishes writing it.
     pub fn poll(&mut self) -> Vec<Value> {
-        let mut out = Vec::new();
+        let mut out: Vec<Value> = Vec::new();
         if self.file.seek(SeekFrom::Start(self.offset)).is_err() {
             return out;
         }
@@ -106,6 +118,16 @@ impl UsageTail {
         for line in text[..last_newline].lines() {
             let previous_window = self.context_window;
             if let Some(usage) = self.line_usage(line) {
+                // One read may contain both the boundary and its counters.
+                // Consume only one generation span for that response.
+                if let Some(last) = out.last_mut().filter(|last| {
+                    !has_response_counters(last)
+                        && last["usage_step_id"].is_string()
+                        && last["usage_step_id"] == usage["usage_step_id"]
+                }) {
+                    *last = usage;
+                    continue;
+                }
                 out.push(usage);
             } else if self.context_window != previous_window {
                 // token_count commonly follows its response record. Carry the
@@ -122,21 +144,31 @@ impl UsageTail {
 
     /// Usage one rollout line reported, if any.
     fn line_usage(&mut self, line: &str) -> Option<Value> {
+        let pending = self.pending_response.take();
         let value: Value = serde_json::from_str(line).ok()?;
         match value.get("type").and_then(Value::as_str)? {
             // One per model response: the response's own tokens, so a turn's
             // usage is the sum of its records.
             "token_usage_record" => {
                 let payload = value.get("payload")?;
-                let mut usage = self.with_window(payload.get("usage")?);
-                let object = usage.as_object_mut()?;
+                let measured = has_response_counters(&payload["usage"]);
+                let mut usage = if measured {
+                    self.with_window(&payload["usage"])
+                } else {
+                    serde_json::json!({})
+                };
                 if let Some(id) = payload["response_id"].as_str().filter(|id| !id.is_empty()) {
-                    object.insert("usage_step_id".into(), Value::from(id));
+                    usage["usage_step_id"] = Value::from(id);
+                    if !measured {
+                        self.pending_response = Some((
+                            id.to_owned(), payload["turn_id"].as_str().map(str::to_owned),
+                        ));
+                    }
                 }
                 Some(usage)
             }
-            // A context-only snapshot: its `last_token_usage` repeats until
-            // the next response, so it updates the window and reports nothing.
+            // A repeated count only updates the window. Use counters exactly
+            // once when the preceding identified record supplied none.
             "event_msg" => {
                 let payload = value.get("payload")?;
                 if payload.get("type").and_then(Value::as_str) != Some("token_count") {
@@ -146,8 +178,18 @@ impl UsageTail {
                     .get("info")
                     .and_then(|info| info.get("model_context_window"))
                     .and_then(Value::as_i64)
+                    .filter(|window| *window > 0)
                     .or(self.context_window);
-                None
+                let (id, turn) = pending?;
+                let last = &payload["info"]["last_token_usage"];
+                if turn.as_deref().zip(payload["turn_id"].as_str()).is_some_and(|(a, b)| a != b)
+                    || !has_response_counters(last)
+                {
+                    return None;
+                }
+                let mut usage = self.with_window(last);
+                usage["usage_step_id"] = Value::from(id);
+                Some(usage)
             }
             _ => None,
         }
@@ -661,6 +703,39 @@ mod tests {
         assert_eq!(polled.len(), 1, "only what was appended after open");
         assert_eq!(polled[0]["input_tokens"], 1_000);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn adjacent_counts_repair_only_their_own_unmeasured_response() {
+        let dir = scratch("missing-response");
+        let (mut tail, path) = tail_over(&dir, T1);
+        let record = |id| format!("{}\n", serde_json::json!({
+            "type":"token_usage_record","payload":{"response_id":id,"turn_id":"t"}
+        }));
+        append(&path, &record("a"));
+        append(&path, &token_count_line(100, 10, 110, 1000));
+        append(&path, &token_count_line(100, 10, 110, 1000));
+        append(&path, &record("b"));
+        let reports = tail.poll();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0]["usage_step_id"], "a");
+        assert_eq!(reports[0]["output_tokens"], 10);
+        assert_eq!(reports[1]["usage_step_id"], "b");
+        assert!(!has_response_counters(&reports[1]));
+        append(&path, &token_count_line(100, 20, 120, 0));
+        let reports = tail.poll();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["usage_step_id"], "b");
+        assert_eq!(reports[0]["output_tokens"], 20);
+        assert_eq!(reports[0]["model_context_window"], 1000);
+        append(&path, &record("c"));
+        append(&path, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n");
+        append(&path, &token_count_line(100, 30, 130, 1000));
+        let reports = tail.poll();
+        assert_eq!(reports.len(), 1);
+        assert!(!has_response_counters(&reports[0]));
+        drop(tail);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

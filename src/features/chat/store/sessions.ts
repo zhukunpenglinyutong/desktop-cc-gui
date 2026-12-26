@@ -44,6 +44,7 @@ import {
 } from "./plan-review";
 import { dropComposerState } from "./attachments";
 import { historyOccupancy, parseUsage } from "../usage";
+import { modelDisplayName } from "../model-display-name";
 import i18n from "@/lib/i18n";
 import {
   listExternalSessionMetas,
@@ -220,7 +221,10 @@ function retainMeasuredSpans(history: Message[], prior: Message[]): Message[] {
     else if (!old || !matchesTranscriptRow(row, old)) samePrompt = false;
     if (!samePrompt || row.role !== "assistant" || !old || old.live ||
         old.generationMs == null || old.generationOutputTokens == null ||
-        row.generationMs != null || (row.model && old.model && row.model !== old.model)) return row;
+        row.generationMs != null) return row;
+    // The native transcript may omit the launch provider. Two different
+    // qualified ids still identify different models, even with the same slug.
+    if (row.model && old.model && row.model !== old.model && row.model !== modelDisplayName(old.model)) return row;
     const saved = parseUsage(row.usage);
     const measured = parseUsage(old.usage);
     if (!saved || !measured || saved.output !== old.generationOutputTokens ||

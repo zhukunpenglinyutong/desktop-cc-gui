@@ -194,6 +194,7 @@ export function mergeUsage(next: unknown, prev: unknown): unknown {
   const prevObj = asRecord(prev);
   if (!nextObj || !prevObj) return next;
   const nextWindow = reportedContextWindow(nextObj);
+  if (!nextWindow && !parseUsage(nextObj)) return prev;
   if (nextWindow) {
     // A window-only report (no token counters — e.g. a turn whose done payload
     // carries just the host-announced window) refines the denominator, not the

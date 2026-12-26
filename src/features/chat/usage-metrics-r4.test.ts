@@ -141,6 +141,30 @@ describe("late backend acknowledgement after an early terminal", () => {
     expect(hasRunGenerationMetrics(provisional)).toBe(false);
   });
 
+  it.each(["failed", "settled"])("retires buffered provisional output on a %s acknowledgement", async kind => {
+    const deps = {
+      get: useChatStore.getState, set: useChatStore.setState,
+      drainQueue: vi.fn(), markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn(),
+    };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      const base = { runId: runId!, engine: ENGINE, sessionId: SESSION };
+      handleEngineEvents([
+        { ...base, seq: 1, kind: "usage", genMs: 200, data: { input: 10, output: 7 } },
+        { ...base, seq: 2, kind: "delta", data: "partial" },
+      ], deps);
+      if (kind === "failed") throw new Error("launch failed");
+      markBackendSettled("done");
+      return { runId: LATE_RUN, sessionId: SESSION };
+    });
+    await useChatStore.getState().send("hello", []);
+    const provisional = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    const session = useChatStore.getState().bySession[KEY];
+    expect(session.messages.find(row => row.text === "partial")).toMatchObject({ live: false });
+    expect(session.streaming).toBe(false);
+    expect(session.turnUsage).toBeNull();
+    expect(hasRunGenerationMetrics(provisional)).toBe(false);
+  });
+
   it("drains the queue exactly once after retiring P and R", async () => {
     vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
       markBackendSettled("done");
@@ -317,6 +341,62 @@ describe("usage_step_id revision replacement", () => {
     expect(reply.usage).toMatchObject({ input_tokens: kind === "empty" ? 100 : 102, output_tokens: 30 });
     expect(reply.cacheReadReported).toBe(kind !== "empty");
     expect(reply.generationMs).toBe(kind === "empty" ? undefined : 300);
+  });
+
+  it.each(["active", "finished"])("keeps a newer %s run's occupancy on an older terminal echo", (stage) => {
+    const first = { engine: "opencode", runId: "old-" + stage, sessionId: SESSION };
+    const second = { ...first, runId: "new-" + stage };
+    const key = sessionKey(first.engine, SESSION, WS);
+    const a = { usage_step_id: "a", input: 10, output: 10, model_context_window: 500 };
+    const b = { usage_step_id: "b", input: 100, output: 20, model_context_window: 1000 };
+    handleEngineEvents([
+      { ...first, seq: 1, kind: "delta", data: "old" },
+      { ...first, seq: 2, kind: "usage", genMs: 100, data: a },
+      { ...second, seq: 1, kind: "usage", genMs: 200, data: b },
+    ], deps);
+    const finish = () => handleEngineEvents([{ ...second, seq: 2, kind: "done", data: { usage: b } }], deps);
+    if (stage === "finished") finish();
+    handleEngineEvents([{ ...first, seq: 3, kind: "done", data: { usage: a } }], deps);
+    const session = useChatStore.getState().bySession[key];
+    if (stage === "active") finish();
+    expect(session.usage).toEqual(b);
+    expect(session.messages.at(-1)?.usage).toMatchObject({ output_tokens: 10, model_context_window: 500 });
+  });
+
+  it("keeps an untimed output gap through a later partial revision", () => {
+    const base = { engine: "opencode", runId: "timing-gap", sessionId: SESSION };
+    const data = { usage_step_id: "step", input: 10 };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "answer" },
+      { ...base, seq: 2, kind: "usage", data: { ...data, output: 10 } },
+      { ...base, seq: 3, kind: "usage", data },
+      { ...base, seq: 4, kind: "usage", genMs: 100, data: { ...data, output: 20 } },
+      { ...base, seq: 5, kind: "done", data: {} },
+    ], deps);
+    const reply = useChatStore.getState().bySession[sessionKey(base.engine, SESSION, WS)].messages.at(-1)!;
+    expect(reply.usage).toMatchObject({ output_tokens: 20 });
+    expect(reply.generationMs).toBeUndefined();
+  });
+
+  it.each(["minimax", "claude"])("keeps %s context-only reports out of billed counters and timing", engine => {
+    const base = { engine, runId: "context-" + engine, sessionId: SESSION };
+    const key = sessionKey(engine, SESSION, WS);
+    const context_usage = { input_tokens: 120, model_context_window: 1000 };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "reply" },
+      { ...base, seq: 2, kind: "usage", data: { context_usage } },
+    ], deps);
+    expect(useChatStore.getState().bySession[key].usage).toEqual(context_usage);
+    expect(useChatStore.getState().bySession[key].turnUsage).toBeNull();
+    handleEngineEvents([{
+      ...base, seq: 3, kind: "done", genMs: 300,
+      data: { usage: { input: 100, output: 30, cacheRead: 100, context_usage } },
+    }], deps);
+    const session = useChatStore.getState().bySession[key];
+    expect(session.usage).toEqual(context_usage);
+    expect(session.messages.at(-1)).toMatchObject({
+      generationMs: 300, generationOutputTokens: 30, usage: { input_tokens: 100, cache_read_input_tokens: 100 },
+    });
   });
 
   it.each(["qoder", "qoder-cn"])("uses %s terminal totals including an explicit zero output", (engine) => {

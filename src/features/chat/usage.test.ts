@@ -216,6 +216,11 @@ describe("historyOccupancy", () => {
 });
 
 describe("mergeUsage", () => {
+  it("does not erase occupancy with an empty terminal report", () => {
+    const previous = { total_tokens: 120, model_context_window: 1000 };
+    expect(mergeUsage({}, previous)).toEqual(previous);
+  });
+
   it("keeps a previously reported context window", () => {
     const merged = mergeUsage(
       { input_tokens: 10, output_tokens: 2, total_tokens: 12 },

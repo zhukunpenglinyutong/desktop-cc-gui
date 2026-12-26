@@ -286,6 +286,7 @@ function formatMessageTime(ts: string | null | undefined): string | null {
   const ms = /^\d+$/.test(ts) ? Number(ts) : Date.parse(ts);
   if (!Number.isFinite(ms)) return null;
   const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return null;
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
   const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;

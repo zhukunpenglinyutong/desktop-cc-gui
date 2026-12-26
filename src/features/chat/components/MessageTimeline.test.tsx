@@ -579,6 +579,16 @@ describe("assistant message actions", () => {
     expect(container.textContent).not.toContain("缓存 60% · 600");
   });
 
+  it("omits an epoch outside the Date range without losing valid metrics", async () => {
+    await act(async () => {
+      root.render(<MessageRow message={{
+        ...reply, ts: "9223372036854775807", usage: { output_tokens: 30 }, generationMs: 300,
+      }} workspacePath="/ws" turnFinal />);
+    });
+    expect(container.textContent).toContain("100 tok/s");
+    expect(container.textContent).not.toMatch(/NaN|Infinity/);
+  });
+
   it("keeps a long provider/model identifier wrap-safe alongside both badges", async () => {
     const model = "tenant/" + "x".repeat(180);
     await act(async () => {
