@@ -175,7 +175,9 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         assert!(rename("exit").await.unwrap_err().contains("closed stdout"));
     }
 
-    #[tokio::test(start_paused = true)]
+    // Windows pipe I/O uses blocking tasks. While a read is pending Tokio
+    // cannot auto-advance a paused clock, so exercise the real RPC deadline.
+    #[tokio::test]
     async fn rename_deadline_bounds_unresponsive_app_server() {
         assert!(rename("stall").await.unwrap_err().contains("timed out"));
     }

@@ -49,6 +49,90 @@ describe("engine status words", () => {
   });
 });
 
+describe("Claude agent lifecycle", () => {
+  const user: Message = { seq: 1, role: "user", text: "inspect", ts: null };
+  const alpha = { ...tool(2, "Agent"), toolCallId: "alpha" };
+  const beta = { ...tool(3, "Agent"), toolCallId: "beta" };
+
+  it("keeps concurrent calls active and settles only the denied sibling", () => {
+    const rows = [user, alpha, beta, tool(4, "Read")];
+    expect(deriveAgentTaskSteps(rows, true, "claude").map(s => s.state)).toEqual(["active", "active"]);
+    const denied: Message = { ...alpha, agentSettled: true, agentActions: ["Read"] };
+    expect(deriveAgentTaskSteps([user, denied, beta], true, "claude")).toMatchObject([
+      { key: "2", state: "complete", actions: ["Read"] },
+      { key: "3", state: "active" },
+    ]);
+  });
+
+  it("does not close an identified sibling on interleaved parent output", () => {
+    const rows = [user, { ...alpha, agentSettled: true as const }, beta,
+      { seq: 4, role: "thinking", text: "continuing", ts: null }];
+    expect(deriveAgentTaskSteps(rows, true, "claude").map(s => s.state)).toEqual(["complete", "active"]);
+  });
+
+  it("keeps a named Claude dispatch settled when its parent turn ends", () => {
+    const dispatch = { ...alpha, args: { tasks: [{ name: "worker" }] } };
+    expect(deriveAgentTaskSteps([user, dispatch], false, "claude")[0].state).toBe("complete");
+    expect(deriveAgentTaskSteps([user, dispatch], true, "claude", 8)[0].state).toBe("complete");
+  });
+
+  it("does not keep polling a named dispatch after explicit settlement", () => {
+    const dispatch: Message = {
+      ...tool(2, "task", { tasks: [{ name: "worker" }] }),
+      agentSettled: true,
+    };
+    const [step] = deriveAgentTaskSteps([user, dispatch], true, "claude");
+    expect(step.state).toBe("complete");
+    expect(step.pending).toBeUndefined();
+  });
+
+  it("keeps same-name Claude calls separate through denial, output and a new turn", () => {
+    const first: Message = {
+      ...alpha, args: { tasks: [{ name: "worker", task: "first" }] },
+      agentSettled: true, agentActions: ["Read"],
+    };
+    const second = {
+      ...beta, args: { tasks: [{ name: "worker", task: "second" }] },
+      agentActions: ["Edit"],
+    };
+    const rows = [user, first, second, { ...tool(4, "reply"), role: "assistant" }];
+    expect(deriveAgentTaskSteps(rows, true, "claude")).toMatchObject([
+      { state: "complete", detail: "first", actions: ["Read"] },
+      { state: "active", detail: "second", actions: ["Edit"] },
+    ]);
+    const next = { ...second, seq: 5, toolCallId: "gamma", observedTurn: 9 };
+    const steps = deriveAgentTaskSteps([...rows, next], true, "claude", 9);
+    expect(steps.map(step => step.state)).toEqual(["complete", "complete", "active"]);
+    expect(steps.slice(0, 2).some(step => step.pending)).toBe(false);
+  });
+
+  it("retains sequential inference for legacy calls without an id", () => {
+    const rows = [user, tool(2, "Agent"), tool(3, "Read")];
+    expect(deriveAgentTaskSteps(rows, true, "claude")[0].state).toBe("complete");
+    expect(deriveAgentTaskSteps([user, { ...alpha, toolCallId: "  " }, beta], true, "claude")
+      .map(s => s.state)).toEqual(["complete", "active"]);
+  });
+
+  it("does not revive a stopped call when another client starts a Read without a user row", () => {
+    const stopped = [user, alpha];
+    expect(deriveAgentTaskSteps(stopped, false, "claude")[0].state).toBe("complete");
+    // The session adopts the observed turn before its first row is published.
+    expect(deriveAgentTaskSteps(stopped, true, "claude", 7)[0].state).toBe("complete");
+    const reading = [...stopped, { ...tool(3, "Read"), observedTurn: 7 }];
+    expect(deriveAgentTaskSteps(reading, true, "claude", 7)[0].state).toBe("complete");
+    expect(deriveAgentTaskSteps(reading, true, "claude")[0].state).toBe("complete");
+  });
+
+  it("infers the latest observed turn through trailing non-output rows", () => {
+    const rows = [
+      { ...alpha, observedTurn: 7 },
+      { ...beta, observedTurn: 8 },
+      { seq: 4, role: AGENT_STATUS_ROLE, text: "", ts: null },
+    ];
+    expect(deriveAgentTaskSteps(rows, true, "claude").map(s => s.state)).toEqual(["complete", "active"]);
+  });
+});
+
 describe("subagent counting", () => {
   it("counts the agents a call names, not the call", () => {
     const steps = deriveAgentTaskSteps([DISPATCH], true, "omp");
@@ -649,6 +733,22 @@ describe("subagent counting", () => {
     ]);
     // An engine whose agents outlive the turn keeps the reported state.
     expect(deriveAgentTaskSteps(rows, false, "omp").map((s) => s.state)).toEqual(["complete", "active"]);
+    const reading = [...rows, { ...tool(4, "Read"), observedTurn: 5 }];
+    expect(deriveAgentTaskSteps(reading, true, "codex", 5).map(s => s.state)).toEqual(["complete", "complete"]);
+    expect(deriveAgentTaskSteps(reading, true, "omp", 5).map(s => s.state)).toEqual(["complete", "active"]);
+  });
+
+  it("shows a Codex thread dispatched again after its previous turn ended", () => {
+    const spawn = (seq: number, turn: number, status: string) => ({
+      ...tool(seq, "spawn_agent", { tasks: [{ id: "thread" }] }, {
+        details: { progress: [{ index: 0, id: "thread", status }] },
+      }),
+      toolCallId: "subagent-thread", observedTurn: turn, agentActions: [String(turn)],
+    });
+    const rows = [spawn(1, 1, "completed"), spawn(2, 2, "running")];
+    expect(deriveAgentTaskSteps(rows, true, "codex", 2)).toMatchObject([
+      { state: "complete", actions: ["1"] }, { state: "active", actions: ["2"] },
+    ]);
   });
 
   it("reads named agents but ignores background-job ids", () => {
@@ -817,6 +917,11 @@ describe("deriveTodoList id-keyed patches", () => {
 });
 
 describe("sameSummaryHistory", () => {
+  it.each(["assistant", "thinking"])("detects an observed turn change on %s rows", (role) => {
+    const row = { seq: 1, role, text: "same", ts: null, observedTurn: 1 };
+    expect(sameSummaryHistory([row], [{ ...row, observedTurn: 2 }])).toBe(false);
+  });
+
   it("ignores text growth on answer and thinking rows", () => {
     const rows: Message[] = [
       tool(1, "edit_file", { file_path: "/ws/a.ts" }),

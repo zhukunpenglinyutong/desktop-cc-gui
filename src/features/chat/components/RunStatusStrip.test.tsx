@@ -1,10 +1,13 @@
-import { act } from "react";
+import { act, Profiler } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { useChatStore } from "../store";
 import { useGitStore } from "@/features/git/store";
-import { RunStatusStrip } from "./RunStatusStrip";
+import { handleEngineEvents } from "../store/engine-events";
+import { sessionKey } from "../store/persistence";
+import { EMPTY_SESSION, routeRun, untrackRun } from "../store/stream";
+import { ConversationWorkspace, RunStatusStrip } from "./RunStatusStrip";
 import { deriveTodoList } from "./agent-task-steps";
 import { AGENT_STATUS_ROLE, ipc, type Message, type TodosPayload } from "@/lib/ipc";
 
@@ -30,9 +33,9 @@ const TURN: Message[] = [
   msg(3, "tool", "edit_file", "/ws/src/a.ts"),
 ];
 
-function seed(messages: Message[], streaming: boolean) {
+function seed(messages: Message[], streaming: boolean, key = KEY) {
   useChatStore.setState({
-    bySession: { [KEY]: { messages, streaming } as never },
+    bySession: { [key]: { ...EMPTY_SESSION, messages, streaming } },
   });
 }
 
@@ -87,6 +90,146 @@ function pill(label: string): Element {
 }
 
 describe("RunStatusStrip", () => {
+  it("isolates recent tool activity by dispatch, caps history and keeps the parent transcript intact", async () => {
+    const run = { engine: "claude", sessionId: KEY, runId: "agent-feed" };
+    const key = sessionKey(run.engine, run.sessionId, WS);
+    seed([msg(1, "user", "inspect")], true, key);
+    routeRun(run.runId, key);
+    try {
+      const deps = {
+        set: useChatStore.setState, get: useChatStore.getState, drainQueue: vi.fn(),
+        markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn(),
+      };
+      const start = (seq: number, toolCallId: string, description: string) => ({
+        ...run, seq, kind: "message" as const,
+        data: { role: "tool", text: "Agent", toolCallId, args: { description } },
+      });
+      handleEngineEvents([
+        start(1, "alpha", "UI"),
+        start(2, "beta", "Tests"),
+        ...Array.from({ length: 15 }, (_, i) => ({
+          ...run, seq: i + 3, kind: "agent_activity" as const,
+          data: { callId: i === 14 ? "missing" : "alpha", action: "Read " + i },
+        })),
+      ], deps);
+      const rows = useChatStore.getState().bySession[key].messages;
+      expect(rows).toHaveLength(3);
+      expect(rows[1].agentActions).toHaveLength(12);
+      expect(rows[2].agentActions).toBeUndefined();
+      await act(async () => root.render(<ConversationWorkspace>
+        <RunStatusStrip sessionKey={key} engine="claude" workspacePath={WS} />
+      </ConversationWorkspace>));
+      const rail = container.querySelector("aside")!;
+      expect(rail.querySelectorAll("[data-agent-step-key]")).toHaveLength(2);
+      expect(rail.textContent).toContain("Read 13");
+      const divider = rail.querySelector('[role="separator"]')!;
+      await act(async () => {
+        divider.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      });
+      expect(divider.getAttribute("aria-valuenow")).toBe("304");
+      await click(rail.querySelector("[data-agent-step-key]")!);
+      expect(rail.querySelectorAll("ol li")).toHaveLength(12);
+
+      // A failed dispatch can settle without a tool result while its sibling runs.
+      await act(async () => handleEngineEvents([
+        { ...run, seq: 18, kind: "agent_activity", data: { callId: "alpha", settled: true } },
+      ], deps));
+      expect(pill("子代理").textContent).toContain("1/2");
+      expect(rail.querySelectorAll("[data-agent-step-key]")).toHaveLength(1);
+      expect(rail.querySelector("[data-agent-step-key]")?.textContent).toContain("Tests");
+      const settled = useChatStore.getState().bySession[key].messages;
+      expect(settled).toHaveLength(3);
+      expect(settled[1].agentSettled).toBe(true);
+      await act(async () => seed(settled, false, key));
+      expect(container.querySelector("aside")).toBeNull();
+    } finally {
+      untrackRun(run.runId);
+    }
+  });
+
+  it("keeps a stopped Claude agent off the rail as a remote turn starts with Read", async () => {
+    const messages = [msg(1, "user", "inspect"), { ...msg(2, "tool", "Agent"), toolCallId: "alpha" }];
+    seed(messages, false);
+    await act(async () => root.render(<ConversationWorkspace>
+      <RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />
+    </ConversationWorkspace>));
+    expect(pill("子代理").textContent).toContain("1/1");
+    // Even while the coalesced history still ends at the stopped dispatch,
+    // the session already knows the observed turn.
+    const remote = { ...EMPTY_SESSION, messages, streaming: true, observedTurn: 7 };
+    await act(async () => useChatStore.setState({ bySession: { [KEY]: remote } }));
+    expect(container.querySelector("aside")).toBeNull();
+    expect(pill("子代理").textContent).toContain("1/1");
+    const read = { ...msg(3, "tool", "Read"), observedTurn: 7 };
+    await act(async () => useChatStore.setState({
+      bySession: { [KEY]: { ...remote, messages: [...messages, read] } },
+    }));
+    expect(container.querySelector("aside")).toBeNull();
+    expect(pill("子代理").textContent).toContain("1/1");
+  });
+
+  it("uses the new local prompt immediately after Stop within the coalescing window", async () => {
+    const rows = [msg(1, "user", "inspect"), { ...msg(2, "tool", "Agent"), toolCallId: "alpha" }];
+    seed([], false);
+    await act(async () => root.render(<ConversationWorkspace>
+      <RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />
+    </ConversationWorkspace>));
+    await act(async () => seed(rows, true));
+    expect(container.querySelector("aside")).not.toBeNull();
+    await act(async () => seed(rows, false));
+    await act(async () => seed([...rows, msg(3, "user", "next")], true));
+    expect(container.querySelector("aside")).toBeNull();
+    expect(pill("子代理").textContent).toContain("1/1");
+  });
+
+  it("does not show a previous call when React batches Stop and the next send into one render", async () => {
+    const rows = [msg(1, "user", "inspect"), { ...msg(2, "tool", "Agent"), toolCallId: "a" }];
+    seed([], false);
+    await act(async () => root.render(<ConversationWorkspace>
+      <RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />
+    </ConversationWorkspace>));
+    await act(async () => seed(rows, true));
+    expect(container.querySelector("aside")).not.toBeNull();
+    await act(async () => {
+      seed(rows, false);
+      useChatStore.setState({ bySession: { [KEY]: {
+        ...EMPTY_SESSION, messages: [...rows, msg(3, "user", "next")],
+        streaming: true, settledRunIds: ["old-run"], turnStartedAt: Date.now(),
+      } } });
+    });
+    expect(container.querySelector("aside")).toBeNull();
+    expect(pill("子代理").textContent).toContain("1/1");
+  });
+
+  it.each(["pointercancel", "blur", "lostpointercapture"])("rolls back an agent rail drag on %s", async (reason) => {
+    seed([msg(1, "tool", "Agent")], true);
+    await act(async () => root.render(<ConversationWorkspace>
+      <RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />
+    </ConversationWorkspace>));
+    const rail = container.querySelector("aside")!;
+    const handle = rail.querySelector<HTMLElement>('[role="separator"]')!;
+    handle.setPointerCapture = vi.fn();
+    function pointer(type: string, clientX: number, id = 1) {
+      const e = new MouseEvent(type, { bubbles: true, clientX });
+      Object.defineProperty(e, "pointerId", { value: id });
+      act(() => { handle.dispatchEvent(e); });
+    }
+    pointer("pointerdown", 712);
+    pointer("pointermove", 670);
+    expect(rail.style.width).toBe("330px");
+    pointer("pointercancel", 670, 2);
+    if (reason === "blur") act(() => { window.dispatchEvent(new Event("blur")); });
+    else pointer(reason, 670);
+    pointer("pointermove", 650);
+    expect(rail.style.width).toBe("288px");
+    expect(rail.classList.contains("transition-[width]")).toBe(true);
+    pointer("pointerdown", 712);
+    pointer("pointermove", 680);
+    pointer("pointerup", 660);
+    pointer("lostpointercapture", 660);
+    expect(rail.style.width).toBe("340px");
+  });
+
   it("does not reread a completed edit payload when assistant text grows", async () => {
     const readContent = vi.fn(() => "one\ntwo");
     const tool: Message = {
@@ -715,6 +858,38 @@ describe("RunStatusStrip", () => {
 });
 
 describe("RunStatusStrip session switch", () => {
+  it("clears the popup on the first commit even when both sessions use the same step key", async () => {
+    const session = (description: string) => ({
+      ...EMPTY_SESSION,
+      messages: [msg(1, "user", "inspect"), { ...msg(2, "tool", "Agent"), args: { description } }],
+    });
+    useChatStore.setState({ bySession: { A: session("Alpha"), B: session("Beta") } });
+    const selection = vi.fn(() => container.querySelector('[role="tab"]')?.getAttribute("aria-selected"));
+    const render = async (key: string) => {
+      await act(async () => root.render(
+        <Profiler id="strip" onRender={selection}>
+          <RunStatusStrip sessionKey={key} engine="claude" workspacePath={WS} />
+        </Profiler>,
+      ));
+    };
+    await render("A");
+    await click(pill("子代理"));
+    await click(container.querySelector('[data-agent-step-key="2"]')!);
+    expect(container.querySelector('[data-testid="subagent-detail-overlay"]')?.textContent).toContain("Alpha");
+
+    selection.mockClear();
+    await render("B");
+    expect(selection).toHaveNthReturnedWith(1, "false");
+    expect(container.querySelector('[data-testid="run-status-subagents"]')).toBeNull();
+    await click(pill("子代理"));
+    expect(container.querySelector('[data-testid="subagent-detail-overlay"]')).toBeNull();
+    expect(container.querySelector('[data-agent-step-key="2"]')?.textContent).toContain("Beta");
+
+    await click(container.querySelector("[aria-label='收起运行状态']")!);
+    await render("A");
+    expect(container.querySelector("[aria-label='展开运行状态']")).not.toBeNull();
+  });
+
   it("never shows the previous session's summary after a switch", async () => {
     const edited = [msg(1, "user", "a"), msg(2, "tool", "edit_file", "/ws/src/a.ts")];
     useChatStore.setState({

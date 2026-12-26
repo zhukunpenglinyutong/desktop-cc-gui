@@ -321,6 +321,24 @@ impl ClaudeEngine {
                 .and_then(Value::as_str)
                 .is_some_and(|id| !id.trim().is_empty())
         {
+            // Only the full assistant block has the final tool input. Ignore
+            // its streamed duplicate, text, reasoning and tool results.
+            if event_type == "assistant" {
+                if let (Some(parent), Some(blocks)) = (
+                    value["parent_tool_use_id"].as_str(),
+                    value.pointer("/message/content").and_then(Value::as_array),
+                ) {
+                    for block in blocks {
+                        if block["type"] != "tool_use" {
+                            continue;
+                        }
+                        if let Some(name) = block["name"].as_str() {
+                            let file = block.pointer("/input/file_path").and_then(Value::as_str);
+                            out.push(super::events::agent_activity(parent.trim(), name, file));
+                        }
+                    }
+                }
+            }
             return;
         }
         match event_type {
@@ -2547,6 +2565,36 @@ mod tests {
         assert!(!args
             .windows(2)
             .any(|w| w == ["--permission-mode", "acceptEdits"]));
+    }
+
+    #[test]
+    fn blank_parent_ids_are_main_turn_output_without_child_activity() {
+        let engine = ClaudeEngine::new();
+        for parent in ["", "  \t "] {
+            let mut out = Vec::new();
+            engine.parse_line(
+                &serde_json::json!({
+                    "type": "assistant", "parent_tool_use_id": parent,
+                    "message": { "model": "main", "content": [{"type":"tool_use","name":"Read"}] }
+                })
+                .to_string(),
+                &mut out,
+            );
+            assert!(out.iter().any(|e| matches!(e, EngineEvent::Model(m) if m == "main")));
+            assert!(!out.iter().any(|e| matches!(e, EngineEvent::AgentActivity { .. })));
+        }
+    }
+
+    #[test]
+    fn subagent_activity_only_exposes_tool_and_basename() {
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(&serde_json::json!({
+            "type":"assistant","parent_tool_use_id":" parent ",
+            "message":{"content":[{"type":"tool_use","name":"Read",
+                "input":{"file_path":"/private/example.ts"}}]}
+        }).to_string(), &mut out);
+        assert!(matches!(&out[..], [EngineEvent::AgentActivity { call_id, action }]
+            if call_id == "parent" && action == "Read · example.ts"));
     }
 
     /// 子代理（`parent_tool_use_id` 非空）的流事件不属于主轮次：不得产出

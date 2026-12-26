@@ -603,7 +603,7 @@ export function StatusBar({
           <AriaButton
             ref={contextTriggerRef}
             aria-label={t("chat.contextWindow")}
-            className="flex cursor-pointer items-center gap-1 rounded-[40px] py-1 pr-2 pl-1.5 outline-none transition-colors duration-150 ease focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            className="flex cursor-pointer items-center gap-1 rounded-md py-1 pr-2 pl-1.5 outline-none transition-colors duration-150 ease focus-visible:ring-2 focus-visible:ring-border-focus-ring"
           >
             <ContextRing pct={usagePct ?? 0} />
             <span className="text-body-2-medium whitespace-nowrap text-text-secondary">

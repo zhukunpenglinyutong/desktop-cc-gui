@@ -57,8 +57,8 @@ function WorkspaceSectionSwitcher({
 }) {
   const { t } = useTranslation();
   return (
-    <div className="mb-2 flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-1 border-b border-border-button-default/60 pb-2">
-      <div role="tablist" aria-label={t("chat.workspaces")} className="flex w-max max-w-full items-stretch gap-0.5 rounded-lg bg-background-primary-default p-0.5">
+    <div className="mb-1.5 flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-1 border-b border-separator-border/45 pb-1.5">
+      <div role="tablist" aria-label={t("chat.workspaces")} className="flex w-max max-w-full items-stretch gap-0.5 rounded-lg p-0.5">
         {([
           { id: "workspaces", label: t("chat.workspaces") },
           { id: "archived", label: t("chat.archivedWorkspaces", { count }) },
@@ -74,7 +74,7 @@ function WorkspaceSectionSwitcher({
               onChange(next);
               document.getElementById(`sidebar-${next}-tab`)?.focus();
             }}
-            className={cx("min-h-6 rounded-md px-1 text-caption-1-medium outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active", view === item.id ? "bg-background-secondary-hover text-text-primary shadow-xs data-[drop-hover=true]:bg-background-secondary-hover" : "text-text-tertiary hover:text-text-secondary data-[drop-hover=true]:bg-background-secondary-hover")}
+            className={cx("min-h-6 rounded-md px-2 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active", view === item.id ? "bg-background-secondary-hover text-caption-1-medium text-text-primary shadow-2xs data-[drop-hover=true]:bg-background-secondary-hover" : "text-caption-1-regular text-text-tertiary hover:text-text-secondary data-[drop-hover=true]:bg-background-secondary-hover")}
           >
             {item.label}
           </button>
@@ -88,8 +88,8 @@ function WorkspaceSectionSwitcher({
       >
         {headerActions}
         {!isWeb && (
-          <button type="button" aria-label={t("chat.addWorkspace")} title={t("chat.addWorkspaceHint")} onClick={onAddWorkspace} className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary">
-            <FolderPlus className="size-4" aria-hidden />
+          <button type="button" aria-label={t("chat.addWorkspace")} title={t("chat.addWorkspaceHint")} onClick={onAddWorkspace} className="flex size-6.5 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary">
+            <FolderPlus className="size-3.5" aria-hidden />
           </button>
         )}
       </div>
@@ -103,7 +103,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
   workspaceMonitor,
   archivedRepos = [],
   className,
-  width = 260,
+  width = 228,
   rootRef,
   activeThreadId,
   onThreadSelect,
@@ -228,16 +228,17 @@ export const AiChatSidebar = memo(function AiChatSidebar({
     <aside
       ref={rootRef}
       style={{ width }}
+      {...(width === 0 ? { inert: "" } : {})}
       className={cx(
         "flex h-full shrink-0 flex-col overflow-hidden select-none",
         flat
           ? "bg-background-full"
-          : "bg-background-secondary-default",
+          : "bg-transparent max-md:bg-background-secondary-default",
         className,
       )}
     >
-      {!flat && <SidebarDragStrip onClose={onClose} onOpenSearch={openSearch} />}
-      <div className="flex min-h-0 w-full flex-1 flex-col gap-3 p-3">
+      {!flat && width > 0 && <SidebarDragStrip onClose={onClose} onOpenSearch={openSearch} />}
+      <div className="flex min-h-0 w-full flex-1 flex-col gap-2 px-2 py-1.5">
         {flat && <SidebarBrandRow onOpenSearch={openSearch} />}
 
         <SidebarPrimaryNav

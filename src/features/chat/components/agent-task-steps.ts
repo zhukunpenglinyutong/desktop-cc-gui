@@ -1,5 +1,6 @@
 import { AGENT_STATUS_ROLE, type Message, type TodoItem, type TodosPayload } from "@/lib/ipc";
 import { editedFileRows } from "../edit-results";
+import { turnStartIndex } from "../internal-rows";
 
 export type AgentTaskStepState = "active" | "complete";
 
@@ -16,6 +17,7 @@ export interface AgentTaskStep {
    *  may infer "complete" from the turn's shape; a status refresh must keep
    *  asking, or a late background delivery would never settle it. */
   pending?: boolean;
+  actions?: string[];
 }
 
 /**
@@ -63,6 +65,7 @@ export function extractSubagentTaskInfo(message: Message): {
     args.title,
     args.task,
     args.prompt,
+    args.message,
   ];
   let description: string | undefined;
   for (const c of descCandidates) {
@@ -353,12 +356,17 @@ export function isEditToolLabel(text: string): boolean {
   ].includes(first);
 }
 
-/** Index just past the last user message — the start of the current turn. */
-function currentTurnStart(messages: Message[]): number {
+/** History-only callers lack the session's turn. Use its last output, ignoring
+ *  trailing cards and status deliveries, and never look past a local prompt. */
+function latestObservedTurn(messages: readonly Message[]): number | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user") return i + 1;
+    const row = messages[i];
+    if (row.role === "user") return undefined;
+    if (row.role === "assistant" || row.role === "thinking" || row.role === "tool") {
+      return row.observedTurn;
+    }
   }
-  return 0;
+  return undefined;
 }
 
 /** Per-message inputs of the fold. A message's args/result never change in
@@ -393,7 +401,7 @@ export function sameSummaryHistory(a: Message[], b: Message[]): boolean {
     if (a[i] === b[i]) continue;
     const left = a[i];
     const right = b[i];
-    if (left.seq !== right.seq || left.role !== right.role) return false;
+    if (left.seq !== right.seq || left.role !== right.role || left.observedTurn !== right.observedTurn) return false;
     // Only tool rows and hidden status rows carry fold inputs (args, result,
     // todos, toolCallId). A growing answer or thinking row changes nothing.
     if (right.role === "tool" || right.role === AGENT_STATUS_ROLE) return false;
@@ -415,13 +423,13 @@ export function deriveAgentTaskSteps(
   messages: Message[],
   streaming: boolean,
   engine: string,
+  observedTurn?: number,
 ): AgentTaskStep[] {
-  const turnStart = currentTurnStart(messages);
+  const turnStart = turnStartIndex(messages, observedTurn ?? latestObservedTurn(messages));
   const blockingSpawn = engine === "claude";
-  // A Codex sub-agent lives on the app-server of its turn, which the host
-  // tears down when the turn ends: a state still "running" after that is the
-  // last report before the teardown, not a live agent.
-  const turnScopedAgents = engine === "codex";
+  // Claude calls block their turn and Codex tears down its app-server on
+  // completion. Only engines with persistent agents can outlive this boundary.
+  const turnScopedAgents = blockingSpawn || engine === "codex";
 
   // Pass 1 — one state per allocated agent. Dispatch progress supplies the
   // identity; later tool and hidden snapshots advance that identity's state.
@@ -577,7 +585,7 @@ export function deriveAgentTaskSteps(
 
   // Pass 2 — display order: one step per agent, first naming wins.
   const steps: AgentTaskStep[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, Message>();
   // The settle checks only ever look forward. Index the next reply/boundary row
   // once so a long session stays linear instead of O(tool rows × messages).
   const nextSettleRow = new Int32Array(messages.length + 1).fill(-1);
@@ -605,17 +613,14 @@ export function deriveAgentTaskSteps(
     if (refs.length === 0 && (declaresTaskList || !isSubagentToolLabel(message.text))) continue;
 
     const isCurrentTurn = i >= turnStart;
-    let settled = !isCurrentTurn || !streaming;
-
-    if (!settled) {
-      if (message.result !== undefined && message.result !== null) {
-        settled = true;
-      } else {
-        settled = blockingSpawn ? i + 1 < messages.length : nextSettleRow[i] !== -1;
-      }
-    }
+    const turnEnded = !isCurrentTurn || !streaming;
+    const explicitlySettled = message.agentSettled === true;
+    // An identified Claude call ends on its own result, denial or turn
+    // boundary. A sibling's output can interleave with a still-running call.
+    const identified = !!argText(message.toolCallId);
+    const settled = explicitlySettled || turnEnded || message.result != null ||
+      (blockingSpawn ? !identified && i + 1 < messages.length : nextSettleRow[i] !== -1);
     const hasLaterAssistant = nextAssistantRow[i] !== -1;
-    const settledTurn = !streaming && (!isCurrentTurn || hasLaterAssistant);
 
     const info = extractSubagentTaskInfo(message);
     const state = settled ? "complete" : "active";
@@ -623,21 +628,27 @@ export function deriveAgentTaskSteps(
       steps.push({
         key: String(message.seq),
         label: info.label,
-        state: settledTurn ? "complete" : state,
+        actions: message.agentActions,
+        state,
         subagentType: info.subagentType,
         detail: info.detail,
       });
       continue;
     }
+    // A task name is not a call identity. Claude siblings can use the same
+    // name, and Codex can open a new row for an old thread in a later turn.
+    // Keep id-only waits and persistent jobs folded into their original row.
+    const scopedDispatch = turnScopedAgents && identified && declaresTaskList;
     for (const ref of refs) {
       const runtimeId = runtimeIds.get(ref) ?? ref.id;
       // A re-dispatch of the same name starts a second run: let its own step
       // through, while the previous one keeps the verdict it ended with.
       const restartAt = lastRestart.get(runtimeId) ?? lastRestart.get(ref.id);
       if (restartAt === i) seen.delete(runtimeId);
-      if (seen.has(runtimeId)) continue;
-      seen.add(runtimeId);
-      const source = runtimeDispatches.get(runtimeId) ?? resolveDispatch(ref.id, dispatched);
+      const previous = seen.get(runtimeId);
+      if (previous && (!scopedDispatch || previous === message)) continue;
+      seen.set(runtimeId, message);
+      const source = scopedDispatch ? ref : runtimeDispatches.get(runtimeId) ?? resolveDispatch(ref.id, dispatched);
       const previousRun = restartAt !== undefined && i < restartAt;
       const reportedState = previousRun
         ? "complete"
@@ -646,14 +657,19 @@ export function deriveAgentTaskSteps(
           // A dispatch with no later reply may still be running after its turn
           // settles; only that fallback outranks the settle inference.
           : !hasLaterAssistant && states.get(runtimeId) === "active" ? "active" : undefined;
-      const finalState = turnScopedAgents && (!isCurrentTurn || !streaming)
-        ? "complete"
-        : reportedState ?? state;
-      const pending = !previousRun && isCurrentTurn && !observed.has(runtimeId);
+      let finalState = reportedState ?? state;
+      if (explicitlySettled || (turnScopedAgents && turnEnded) || (blockingSpawn && settled)) {
+        finalState = "complete";
+      } else if (scopedDispatch && (blockingSpawn || previous)) {
+        finalState = factsOf(message).jobStates?.get(runtimeId) ?? state;
+      }
+      const pending = !explicitlySettled && !previousRun && isCurrentTurn && !observed.has(runtimeId)
+        && !(turnScopedAgents && finalState === "complete");
       steps.push({
         key: `${message.seq}:${runtimeId}`,
         label: ref.label && ref.label !== ref.id ? ref.label : runtimeId,
         state: finalState,
+        actions: refs.length === 1 ? message.agentActions : undefined,
         ...(pending ? { pending } : {}),
         subagentType: ref.agent ?? source?.agent ?? info.subagentType ?? toolHead(message.text),
         detail: ref.detail ?? source?.detail ?? info.detail,

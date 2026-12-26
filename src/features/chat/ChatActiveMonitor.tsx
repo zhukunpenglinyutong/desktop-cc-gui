@@ -40,18 +40,18 @@ export function ChatActiveMonitor({
   if (items.length === 0) return null;
 
   return (
-    <section aria-labelledby={headerId} className="border-b border-separator-border pb-2">
+    <section aria-labelledby={headerId} className="border-b border-separator-border/45 pb-1.5">
       <button
         id={headerId}
         type="button"
         aria-expanded={expanded}
         aria-controls={listId}
         onClick={() => setExpanded(!expanded)}
-        className="flex w-full cursor-pointer items-center gap-1 rounded-2lg px-1 py-[5px] text-left text-caption-1-medium text-text-tertiary tabular-nums outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
+        className="flex w-full cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-left text-caption-2-medium text-text-tertiary tabular-nums outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
       >
         <ChevronRight
           className={cx(
-            "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-150 motion-reduce:transition-none",
+            "size-3 shrink-0 text-foreground-icon-secondary transition-transform duration-150 motion-reduce:transition-none",
             expanded && "rotate-90",
           )}
           aria-hidden
@@ -71,14 +71,22 @@ export function ChatActiveMonitor({
                     aria-current={selected ? "page" : undefined}
                     onClick={() => onThreadSelect(item.key)}
                     className={cx(
-                      "flex w-full cursor-pointer items-center gap-2 rounded-2lg px-2 py-1.5 text-left outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring",
+                      "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring",
                       selected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
                     )}
                   >
                     <EngineIcon engine={item.engine} size={12} className="size-3 text-foreground-icon-secondary" />
                     <span className="flex min-w-0 flex-1 flex-col">
-                      <span className="truncate text-body-2-medium text-text-secondary" title={title}>{title}</span>
-                      <span className="flex min-w-0 items-center gap-1.5 text-caption-2-medium text-text-tertiary">
+                      <span
+                        className={cx(
+                          "truncate",
+                          selected ? "text-caption-1-medium text-text-primary" : "text-caption-1-regular text-text-primary/90",
+                        )}
+                        title={title}
+                      >
+                        {title}
+                      </span>
+                      <span className="flex min-w-0 items-center gap-1.5 text-caption-2-regular text-text-tertiary">
                         <span aria-hidden className="inline-flex size-2.5 shrink-0 items-center justify-center">
                           <span
                             className={cx(

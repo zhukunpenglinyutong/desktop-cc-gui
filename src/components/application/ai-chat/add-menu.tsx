@@ -148,13 +148,13 @@ export function AddMenu({
         aria-label={t("chat.attach")}
         isDisabled={disabled}
         className={cx(
-          "flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-ai-chat-composer-add-background p-2 outline-none transition-colors duration-150 ease hover:bg-ai-chat-composer-add-hover-background focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+          "flex size-7.5 shrink-0 cursor-pointer items-center justify-center rounded-full bg-ai-chat-composer-add-background p-0 outline-none transition-colors duration-150 ease hover:bg-ai-chat-composer-add-hover-background focus-visible:ring-2 focus-visible:ring-border-focus-ring",
           disabled && "cursor-not-allowed opacity-40",
         )}
       >
         <Plus
           className={cx(
-            "size-5 text-foreground-icon-primary transition-transform duration-200 ease",
+            "size-4 text-foreground-icon-primary transition-transform duration-200 ease",
             isOpen && "rotate-45",
           )}
           aria-hidden

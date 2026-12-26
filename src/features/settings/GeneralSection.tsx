@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { normalizeTitlebarStyle, useTitlebarStyle, type TitlebarStyle } from "./titlebar";
 import Upload from "lucide-react/dist/esm/icons/upload";
 
 import { Select, SelectItem } from "@/components/base/select/select";
@@ -95,8 +95,14 @@ function useGeneralSettingsState() {
   // 正在读取/注册上传字体的行；null = 空闲，用于禁用再次点选。
   const [typographyBusy, setTypographyBusy] = useState(false);
   const [fontBusy, setFontBusy] = useState<FontField | null>(null);
-  // 窗口当前是否有系统装饰（isDecorated）；null = 还没读回来。
-  const [decorated, setDecorated] = useState<boolean | null>(null);
+  // Only the select shows a pending choice. Restart compares confirmed settings
+  // against the mode used to construct this window, even after a remount.
+  const appliedTitlebar = useTitlebarStyle();
+  const savedTitlebar = normalizeTitlebarStyle(settings?.titlebar);
+  const [pendingTitlebar, setPendingTitlebar] = useState<{ titlebar: TitlebarStyle } | null>(null);
+  const confirmTitlebar = (titlebar: string) => {
+    setSettings((current) => current && { ...current, titlebar });
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -129,15 +135,17 @@ function useGeneralSettingsState() {
       try {
         latest = await ipc.getAppSettings();
         await ipc.updateAppSettings({ ...latest, ...patch });
+        if (patch.titlebar != null) confirmTitlebar(patch.titlebar);
         setError(null);
         return true;
       } catch (e) {
         setError(String(e));
-        if (revision != null || thinkingRevision != null || autoRevision != null) {
+        if (patch.titlebar != null || revision != null || thinkingRevision != null || autoRevision != null) {
           // Native validation can report a warning after committing the
-          // sanitized settings. Re-read before rolling back the chat view.
+          // sanitized settings. Re-read before rolling back the UI.
           try {
             latest = await ipc.refreshAppSettings();
+            if (patch.titlebar != null) confirmTitlebar(latest.titlebar);
           } catch (readError) {
             setError([String(e), String(readError)].join("\n"));
           }
@@ -171,31 +179,38 @@ function useGeneralSettingsState() {
     void save({ theme });
   };
 
-  // 「窗口现在有没有系统装饰」= 当前实际生效的标题栏样式，用来判断设置是否
-  // 需要重启才生效（restart 按钮的可用态）。仅 Windows 桌面环境需要。
-  useEffect(() => {
-    if (!IS_WINDOWS || isWeb) return;
-    let alive = true;
-    try {
-      getCurrentWindow()
-        .isDecorated()
-        .then((value) => {
-          if (alive) setDecorated(value);
-        })
-        .catch(() => {});
-    } catch {
-      // 在浏览器/非 Tauri 环境下静默跳过
-    }
-    return () => {
-      alive = false;
-    };
-  }, []);
-
   const onTitlebarChange = (key: Key | null) => {
     if (!settings || key == null) return;
-    const titlebar = String(key);
-    setSettings({ ...settings, titlebar });
-    void save({ titlebar });
+    const patch = { titlebar: normalizeTitlebarStyle(String(key)) };
+    setPendingTitlebar(patch);
+    void save(patch).then(() => {
+      // Match the write itself, including when the same mode is selected twice.
+      setPendingTitlebar((current) => (current === patch ? null : current));
+    });
+  };
+
+  const restarting = useRef(false);
+  const onTitlebarRestart = async () => {
+    if (restarting.current) return;
+    restarting.current = true;
+    try {
+      // A newer save can join the queue during either await, including a
+      // revert that makes this restart unnecessary.
+      for (;;) {
+        const writes = generalWrites;
+        await writes;
+        if (writes !== generalWrites) continue;
+        const saved = await ipc.getAppSettings();
+        if (writes !== generalWrites) continue;
+        if (normalizeTitlebarStyle(saved.titlebar) === appliedTitlebar) return;
+        break;
+      }
+      await ipc.restartApp();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      restarting.current = false;
+    }
   };
 
   const onLanguageChange = (key: Key | null) => {
@@ -349,10 +364,14 @@ function useGeneralSettingsState() {
     settings,
     error,
     limitText,
-    decorated,
+    titlebar: {
+      selected: pendingTitlebar?.titlebar ?? savedTitlebar,
+      needsRestart: savedTitlebar !== appliedTitlebar,
+      onChange: onTitlebarChange,
+      onRestart: onTitlebarRestart,
+    },
     fontBusy,
     onThemeChange,
-    onTitlebarChange,
     onLanguageChange,
     onThreadLimitChange,
     commitThreadLimitText,
@@ -374,10 +393,9 @@ function useGeneralSettingsState() {
 function AppearanceCard({
   settings,
   limitText,
-  decorated,
+  titlebar,
   fontBusy,
   onThemeChange,
-  onTitlebarChange,
   onLanguageChange,
   typographyBusy,
   onTypographyChange,
@@ -390,10 +408,9 @@ function AppearanceCard({
 }: {
   settings: AppSettings;
   limitText: string | null;
-  decorated: boolean | null;
+  titlebar: ReturnType<typeof useGeneralSettingsState>["titlebar"];
   fontBusy: FontField | null;
   onThemeChange: (key: Key | null) => void;
-  onTitlebarChange: (key: Key | null) => void;
   onLanguageChange: (key: Key | null) => void;
   typographyBusy: boolean;
   onTypographyChange: (patch: InterfaceTypographyPreferences) => Promise<void>;
@@ -436,20 +453,19 @@ function AppearanceCard({
             <div className="flex items-center gap-2">
               <Select
                 aria-label={t("settings.titlebar")}
-                selectedKey={settings.titlebar}
-                onSelectionChange={onTitlebarChange}
+                selectedKey={titlebar.selected}
+                onSelectionChange={titlebar.onChange}
                 triggerClassName={SELECT_TRIGGER}
               >
+                <SelectItem id="integrated">{t("settings.titlebarIntegrated")}</SelectItem>
                 <SelectItem id="native">{t("settings.titlebarNative")}</SelectItem>
                 <SelectItem id="mac">{t("settings.titlebarMac")}</SelectItem>
               </Select>
               <Button
                 size="small"
                 variant="ghost"
-                disabled={
-                  decorated === null || (settings.titlebar === "native") === decorated
-                }
-                onClick={() => void ipc.restartApp()}
+                disabled={!titlebar.needsRestart}
+                onClick={titlebar.onRestart}
               >
                 {t("settings.restartNow")}
               </Button>
@@ -1025,9 +1041,8 @@ export function GeneralSection() {
     settings,
     error,
     limitText,
-    decorated,
+    titlebar,
     onThemeChange,
-    onTitlebarChange,
     onLanguageChange,
     onThreadLimitChange,
     commitThreadLimitText,
@@ -1058,10 +1073,9 @@ export function GeneralSection() {
         <AppearanceCard
           settings={settings}
           limitText={limitText}
-          decorated={decorated}
+          titlebar={titlebar}
           fontBusy={fontBusy}
           onThemeChange={onThemeChange}
-          onTitlebarChange={onTitlebarChange}
           onLanguageChange={onLanguageChange}
           typographyBusy={typographyBusy}
           onTypographyChange={onTypographyChange}

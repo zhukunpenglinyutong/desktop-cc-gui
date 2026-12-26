@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useChatStore } from "./store";
 import { SessionTabStrip } from "./components/SessionTabStrip";
@@ -29,7 +29,6 @@ import { ChatSidePanel } from "./ChatSidePanel";
 import { ChatCenterPane } from "./ChatCenterPane";
 import { SplitDragProvider } from "./split/drag";
 import { useComposerBridge } from "./split/composer-bridge";
-import { resolvePanelLayout } from "./panel-layout";
 // Side-effect import: registers the builtin files/changes tabs into
 // panelTabRegistry (plan §4.2 #4).
 import "./panel-tabs";
@@ -64,7 +63,12 @@ export default function ChatPage() {
   // 全局 composer ref 是一层「读到当前聚焦栏」的桥：单栏就是原来那一个输入框，
   // 分屏后落到聚焦格（空格子没有输入框时为空，不抢焦点）。
   const composerInputRef = useComposerBridge();
+  const narrowPanel = useMediaQuery(PANEL_MEDIA);
   const {
+    centerRowRef,
+    panelOverlay,
+    panelRange,
+    sidebarRange,
     panelWidth,
     panelCollapsed,
     togglePanelCollapsed,
@@ -76,17 +80,17 @@ export default function ChatPage() {
     sidebarWidth,
     dragging,
     handleResizeStart,
+    handleResizeKeyDown,
     panelRef,
     panelHeaderRef,
     sidebarRef,
     sidebarResizerRef,
-  } = useLayoutPanels();
+  } = useLayoutPanels({ narrowPanel, isWeb });
 
   // Narrow windows default to a collapsed panel. The override is local and
   // deliberately NOT persisted: toggling while narrow must not clobber the
   // wide-window preference, and every breakpoint crossing re-applies the
   // default while an explicit expand sticks until the next crossing.
-  const narrowPanel = useMediaQuery(PANEL_MEDIA);
   const [narrowPanelExpanded, setNarrowPanelExpanded] = useState(false);
   useEffect(() => {
     setNarrowPanelExpanded(false);
@@ -98,30 +102,6 @@ export default function ChatPage() {
     if (narrowPanel) setNarrowPanelExpanded((prev) => !prev);
     else togglePanelCollapsed();
   }, [narrowPanel, togglePanelCollapsed]);
-  // Panel width is clamped against the row actually available. Measured off
-  // the center row rather than window.innerWidth because the sidebar overlays
-  // the content below md instead of taking layout space.
-  const centerRowRef = useRef<HTMLDivElement>(null);
-  const [centerRowWidth, setCenterRowWidth] = useState(0);
-  useEffect(() => {
-    const el = centerRowRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() =>
-      setCenterRowWidth(el.getBoundingClientRect().width),
-    );
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-  // The persisted width can exceed what is available in the current row.
-  // Wide and native layouts reserve a readable chat column; a narrow remote
-  // browser overlays the panel instead so its contents are never halved.
-  const { panelWidth: panelWidthEffective, overlay: panelOverlay } =
-    resolvePanelLayout({
-      storedWidth: panelWidth,
-      centerRowWidth,
-      narrowPanel,
-      isWeb,
-    });
 
   useLayoutCommands(handleTogglePanel, toggleSidebarCollapsed);
   const {
@@ -221,7 +201,7 @@ export default function ChatPage() {
         "pt-[env(safe-area-inset-top)]",
         // Same for the home indicator: it overlays AppStatusBar otherwise.
         "pb-[env(safe-area-inset-bottom)]",
-        NEEDS_TITLEBAR_HAIRLINE && titlebarStyle === "native" && "border-t border-separator-border",
+        NEEDS_TITLEBAR_HAIRLINE && titlebarStyle === "native" && "border-t border-separator-border/60",
         dragging && "cursor-col-resize select-none",
       )}
     >
@@ -232,7 +212,9 @@ export default function ChatPage() {
         dragging={dragging}
         sidebarRef={sidebarRef}
         resizerRef={sidebarResizerRef}
+        resizeRange={sidebarRange}
         onResizeStart={handleResizeStart("sidebar")}
+        onResizeKeyDown={handleResizeKeyDown("sidebar")}
         onClose={toggleSidebarCollapsed}
         repos={repos}
         sections={sections}
@@ -256,7 +238,7 @@ export default function ChatPage() {
         onNewWorktree={handleNewWorktree}
         onDeleteWorktree={handleDeleteWorktree}
       />
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default md:rounded-l-[14px] md:border-l md:border-separator-border">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-transparent">
         <SessionTabStrip
           tabs={tabItems}
           activeKey={activeTabKey}
@@ -280,7 +262,7 @@ export default function ChatPage() {
                 onClick={toggleSidebarCollapsed}
                 className={PANEL_TOGGLE_CLASSES}
               >
-                <PanelLeftOpen className="size-4" aria-hidden />
+                <PanelLeftOpen className="size-3.5" aria-hidden />
               </button>
             ) : undefined
           }
@@ -292,7 +274,7 @@ export default function ChatPage() {
                 onPanelTabChange={setPanelTab}
                 panelCollapsed={panelCollapsedEffective}
                 onTogglePanelCollapsed={handleTogglePanel}
-                panelWidth={panelWidthEffective}
+                panelWidth={panelWidth}
                 panelHeaderRef={panelHeaderRef}
                 dragging={dragging}
               />
@@ -309,45 +291,55 @@ export default function ChatPage() {
         )}
 
         <div
-          id="center-tabpanel"
-          role="tabpanel"
-          ref={centerRowRef}
-          className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
+          className={cx(
+            "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default",
+            "md:mr-2 md:rounded-2xl md:border md:border-separator-border/60 md:shadow-xs",
+            sidebarCollapsed && "md:ml-2",
+          )}
         >
-          <ChatCenterPane
-            active={active}
-            engines={engines}
-            workspaces={workspaces}
-            startNewChat={startNewChat}
-            composerInputRef={composerInputRef}
-            openFiles={openFiles}
-            activeFilePath={activeFilePath}
-            browserTabs={browserTabs}
-            activeBrowserId={activeBrowserId}
-            pluginTabs={pluginTabs}
-            activePluginTabId={activePluginTabId}
-            pluginHubOpen={pluginHubOpen}
-            pluginHubActive={pluginHubActive}
-            missionOpen={missionOpen}
-            missionActive={missionActive}
-            notesOpen={notesOpen}
-            notesActive={notesActive}
-            diffView={diffView}
-            diffStatus={diffStatus}
-            closeDiff={closeDiff}
-          />
-          <ChatSidePanel
-            active={active}
-            panelRef={panelRef}
-            panelWidth={panelWidthEffective}
-            panelCollapsed={panelCollapsedEffective}
-            dragging={dragging}
-            panelTab={panelTab}
-            onResizeStart={handleResizeStart("panel")}
-            overlay={panelOverlay}
-          />
+          <div
+            id="center-tabpanel"
+            role="tabpanel"
+            ref={centerRowRef}
+            className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
+          >
+            <ChatCenterPane
+              active={active}
+              engines={engines}
+              workspaces={workspaces}
+              startNewChat={startNewChat}
+              composerInputRef={composerInputRef}
+              openFiles={openFiles}
+              activeFilePath={activeFilePath}
+              browserTabs={browserTabs}
+              activeBrowserId={activeBrowserId}
+              pluginTabs={pluginTabs}
+              activePluginTabId={activePluginTabId}
+              pluginHubOpen={pluginHubOpen}
+              pluginHubActive={pluginHubActive}
+              missionOpen={missionOpen}
+              missionActive={missionActive}
+              notesOpen={notesOpen}
+              notesActive={notesActive}
+              diffView={diffView}
+              diffStatus={diffStatus}
+              closeDiff={closeDiff}
+            />
+            <ChatSidePanel
+              active={active}
+              panelRef={panelRef}
+              panelWidth={panelWidth}
+              panelCollapsed={panelCollapsedEffective}
+              dragging={dragging}
+              panelTab={panelTab}
+              resizeRange={panelRange}
+              onResizeStart={handleResizeStart("panel")}
+              onResizeKeyDown={handleResizeKeyDown("panel")}
+              overlay={panelOverlay}
+            />
+          </div>
+          {active && <TerminalDock workspacePath={active.workspacePath} />}
         </div>
-        {active && <TerminalDock workspacePath={active.workspacePath} />}
         <AppStatusBar />
       </div>
 

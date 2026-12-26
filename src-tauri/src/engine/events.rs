@@ -5,8 +5,23 @@ use serde::Serialize;
 use serde_json::Value;
 use super::plan_review::PlanReview;
 
+/// Keep raw commands, credentials, file contents and directory paths out of the feed.
+pub(super) fn agent_activity(call_id: &str, tool: &str, path: Option<&str>) -> EngineEvent {
+    let file = path.and_then(|p| p.rsplit(['/', '\\']).next()).filter(|f| !f.is_empty());
+    let label = match file {
+        Some(file) => format!("{tool} · {file}"),
+        None => tool.to_owned(),
+    };
+    EngineEvent::AgentActivity {
+        call_id: call_id.to_owned(),
+        action: label.chars().filter(|c| !c.is_control()).take(120).collect(),
+    }
+}
+
 #[derive(Debug)]
 pub enum EngineEvent {
+    /// Metadata only. Child traffic must never open a parent response.
+    AgentActivity { call_id: String, action: String },
     /// Streaming text delta (append).
     Delta(String),
     /// Reasoning/thinking delta (append).
@@ -46,11 +61,9 @@ pub enum EngineEvent {
     /// "tool_input" | "other") or stopped (`None`). Only the run-activity
     /// panel reads it — see `engine/activity.rs`.
     Block { kind: Option<&'static str> },
-    /// Activity marker (never streamed to the UI): a tool call ended with no
-    /// timeline result — claude's error / permission-denied `tool_result`
-    /// blocks, which the timeline leaves to the denial card or the model's
-    /// own narration. Only `engine/activity.rs` reads it, so the run-activity
-    /// panel stops listing the call as running.
+    /// A tool ended without a timeline result (Claude error or denial).
+    /// The activity panel can match by name. Only an explicit call id may
+    /// settle a live dispatch on the agent_activity stream.
     ToolSettled {
         name: String,
         tool_call_id: Option<String>,

@@ -248,7 +248,7 @@ function SortableRow<T extends { id?: string }>({
         dragging
           ? // pointer-events-none: elementFromPoint must see the drop
             // container under the row, not the row itself.
-            "pointer-events-none cursor-grabbing rounded-2lg bg-background-secondary-hover ring-1 ring-border-button-active"
+            "pointer-events-none cursor-grabbing rounded-lg bg-background-secondary-hover ring-1 ring-border-button-active"
           : undefined
       }
     >

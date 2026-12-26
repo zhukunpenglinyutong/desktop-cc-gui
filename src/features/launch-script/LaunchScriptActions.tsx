@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useSyncExternalStore, useState } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import Play from "lucide-react/dist/esm/icons/play";
 import { Button } from "@/components/base/buttons/button";
 import { Input } from "@/components/base/input/input";
 import { TextArea } from "@/components/base/input/textarea";
 import { ModalShell } from "@/components/dialogs";
+import { useHeaderOverflow, type OverflowScript } from "@/features/open-app/HeaderOpenActions";
 import {
   LAUNCH_SCRIPT_ACTION_ID,
   readPinnedIds,
@@ -33,7 +34,13 @@ const RUN_BUTTON_CLASSES = cx(
  * dialog edits the primary script with an expandable "new script" section.
  * `index: null` edits the not-yet-created first script.
  */
-export function LaunchScriptActions({ workspacePath }: { workspacePath: string }) {
+export function LaunchScriptActions({
+  workspacePath,
+  children,
+}: {
+  workspacePath: string;
+  children?: (overflowScripts: readonly OverflowScript[]) => ReactNode;
+}) {
   const { t } = useTranslation();
   const [entries, setEntries] = useState<LaunchScriptEntry[]>(() =>
     readLaunchScripts(workspacePath),
@@ -58,9 +65,12 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
   );
 
   const dialogOpen = editIndex !== false;
+  const editorOpen = useRef(false);
 
   const openEditor = useCallback(
     (index: number | null) => {
+      if (editorOpen.current) return;
+      editorOpen.current = true;
       // Read from storage (not render state) so the 更多 menu's editor request
       // can call this without depending on a possibly stale closure.
       const stored = readLaunchScripts(workspacePath);
@@ -80,6 +90,7 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
   // checkbox controls this cluster's visibility across components.
   const pinnedIds = useSyncExternalStore(subscribePinnedIds, readPinnedIds);
   const pinned = pinnedIds.includes(LAUNCH_SCRIPT_ACTION_ID);
+  const { rowRef, visibleCount } = useHeaderOverflow(pinned && children ? entries : null);
 
   // The 更多 menu's 启动脚本 row asks this cluster to open its editor; the
   // dialog stays reachable even while the header buttons are unpinned.
@@ -90,18 +101,22 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
   }, [workspacePath, openEditor]);
 
   const closeDialog = useCallback(() => {
+    editorOpen.current = false;
     setEditIndex(false);
     setShowNew(false);
     setError(null);
   }, []);
 
   const runEntry = useCallback(
-    (entry: LaunchScriptEntry, index: number) => {
+    (entry: LaunchScriptEntry) => {
       setError(null);
       void runLaunchScript(workspacePath, entry.script).catch((e: unknown) => {
-        // Surface the failure in the editor so a rejected run is never silent.
+        // A different draft may be open, or deletion may have shifted indices.
+        if (!editorOpen.current) {
+          const index = readLaunchScripts(workspacePath).findIndex(item => item.id === entry.id);
+          openEditor(index < 0 ? null : index);
+        }
         setError(t("launchScript.runFailed", { message: String(e) }));
-        openEditor(index);
       });
     },
     [workspacePath, t, openEditor],
@@ -129,50 +144,66 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
     closeDialog();
   }, [entries, newLabel, newScript, persist, closeDialog]);
 
-  const primary = entries[0] ?? null;
-  const primaryLabel = primary ? t("launchScript.run") : t("launchScript.set");
+  const scripts: OverflowScript[] = pinned
+    ? entries.map((entry, index) => ({
+        id: entry.id,
+        label: entry.label || (index === 0 ? t("launchScript.title") : entry.script),
+        run: () => runEntry(entry),
+        edit: () => openEditor(index),
+      }))
+    : [];
 
   return (
-    <div className="flex items-center gap-0.5">
+    <>
       {pinned && (
-        <>
-          <button
-            type="button"
-            title={primary ? `${primary.label || primaryLabel}: ${primary.script}` : primaryLabel}
-            aria-label={primaryLabel}
-            onClick={() => (primary ? runEntry(primary, 0) : openEditor(null))}
-            onContextMenu={(event) => {
-              event.preventDefault();
-              openEditor(primary ? 0 : null);
-            }}
-            className={cx(RUN_BUTTON_CLASSES, primary?.label ? "gap-1 px-2" : "w-7")}
-          >
-            <Play className={primary?.label ? "size-3.5" : "size-4"} aria-hidden />
-            {primary?.label && (
-              <span className="max-w-24 truncate text-caption-1-medium">{primary.label}</span>
-            )}
-          </button>
-          {entries.slice(1).map((entry, index) => (
+        <div ref={rowRef} className="flex min-w-0 items-center gap-0.5 overflow-clip [overflow-clip-margin:2px]">
+          {scripts.length === 0 && (
             <button
-              key={entry.id}
               type="button"
-              title={entry.script}
-              aria-label={entry.label || entry.script}
-              onClick={() => runEntry(entry, index + 1)}
+              title={t("launchScript.set")}
+              aria-label={t("launchScript.set")}
+              disabled={visibleCount === 0}
+              aria-hidden={visibleCount === 0 || undefined}
+              onClick={() => openEditor(null)}
               onContextMenu={(event) => {
                 event.preventDefault();
-                openEditor(index + 1);
+                openEditor(null);
               }}
-              className={cx(RUN_BUTTON_CLASSES, "gap-1 px-2")}
+              className={cx(RUN_BUTTON_CLASSES, "w-7", visibleCount === 0 && "invisible")}
             >
-              <Play className="size-3.5" aria-hidden />
-              <span className="max-w-24 truncate text-caption-1-medium">
-                {entry.label || entry.script}
-              </span>
+              <Play className="size-4" aria-hidden />
             </button>
-          ))}
-        </>
+          )}
+          {scripts.map((action, index) => {
+            const entry = entries[index];
+            const primary = index === 0;
+            const showLabel = !primary || !!entry.label;
+            const hidden = index >= visibleCount;
+            return (
+              <button
+                key={action.id}
+                type="button"
+                title={primary ? `${entry.label || t("launchScript.run")}: ${entry.script}` : entry.script}
+                aria-label={primary ? t("launchScript.run") : action.label}
+                disabled={hidden}
+                aria-hidden={hidden || undefined}
+                onClick={action.run}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  action.edit();
+                }}
+                className={cx(RUN_BUTTON_CLASSES, showLabel ? "gap-1 px-2" : "w-7", hidden && "invisible")}
+              >
+                <Play className={showLabel ? "size-3.5" : "size-4"} aria-hidden />
+                {showLabel && (
+                  <span className="max-w-24 truncate text-caption-1-medium">{action.label}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       )}
+      {children?.(scripts.slice(visibleCount))}
       {dialogOpen && (
         <ModalShell
           onClose={closeDialog}
@@ -244,6 +275,6 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
           </div>
         </ModalShell>
       )}
-    </div>
+    </>
   );
 }

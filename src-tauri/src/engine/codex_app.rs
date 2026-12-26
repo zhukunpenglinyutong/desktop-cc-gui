@@ -484,6 +484,27 @@ fn handle_notification(
     params: &Value,
 ) -> Handled {
     if is_foreign_thread(view, params) {
+        // Only project named children of this turn. Never forward their raw
+        // content or let a child completion settle the parent.
+        if method == "item/started" {
+            if let Some(agent) = non_blank(params.get("threadId"))
+                .filter(|id| view.sub_agents.contains(*id))
+            {
+                let item = &params["item"];
+                let action = match item["type"].as_str() {
+                    Some("commandExecution") => Some(("Shell", None)),
+                    Some("fileChange") => Some(("Edit", non_blank(item.pointer("/changes/0/path")))),
+                    Some("webSearch") => Some(("WebSearch", None)),
+                    Some("mcpToolCall" | "dynamicToolCall") => non_blank(item.get("tool")).map(|name| (name, None)),
+                    _ => None,
+                };
+                if let Some((name, file)) = action {
+                    core.dispatch_event(state, super::events::agent_activity(
+                        &format!("subagent-{agent}"), name, file,
+                    ));
+                }
+            }
+        }
         return Handled::Ignore;
     }
     if view.approvals.is_some() {
@@ -4110,6 +4131,27 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                 )
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn sub_agent_activity_is_scoped_and_omits_command_input() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView {
+            thread_id: Some("parent".into()),
+            ..TurnView::default()
+        };
+        view.sub_agents.insert("child".into());
+        for id in ["foreign", "child"] {
+            route(&core, &mut state, &mut view, &json!({
+                "method":"item/started", "params":{"threadId":id,
+                    "item":{"type":"commandExecution","command":"private"}}
+            }));
+        }
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "agent_activity");
+        assert_eq!(events[0].1, json!({"callId":"subagent-child","action":"Shell"}));
     }
 
     fn progress(agent: &str, status: &str) -> Value {

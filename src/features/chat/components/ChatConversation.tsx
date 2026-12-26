@@ -24,6 +24,7 @@ import type { SessionState } from "../store/stream";
 import { SendFollowContext, type PrepareFollow } from "./send-follow";
 import { MessageTimeline } from "./MessageTimeline";
 import { useTimelineVisible } from "./timeline-visibility";
+import { ConversationWorkspace } from "./RunStatusStrip";
 import { ConversationFooter } from "./ConversationFooter";
 import { useComposerActions } from "./use-composer-actions";
 import { filterEngineOptions, orderEngineOptions } from "./engine-options";
@@ -669,57 +670,58 @@ export const ChatConversation = memo(function ChatConversation({
 
   return (
     <SessionScope session={active}>
-      <SendFollowContext.Provider value={sendFollow}>
-        <ConversationBody
+      <ConversationWorkspace>
+        <SendFollowContext.Provider value={sendFollow}>
+          <ConversationBody
+            active={active}
+            hasSession={hasSession}
+            sessionError={sessionError}
+            sessionKey={key}
+            onDismissError={handleDismissSessionError}
+            onLoadEarlier={handleLoadEarlier}
+          />
+        </SendFollowContext.Provider>
+
+        <ConversationFooter
           active={active}
-          hasSession={hasSession}
-          sessionError={sessionError}
-          sessionKey={key}
-          onDismissError={handleDismissSessionError}
-          onLoadEarlier={handleLoadEarlier}
+          workspaces={workspaces}
+          queue={queue}
+          onRemoveQueued={handleRemoveQueued}
+          onMoveQueued={handleMoveQueued}
+          onSendQueuedNow={handleSendQueuedNow}
+          onClearQueued={handleClearQueue}
+          imageError={imageError}
+          branchError={branchError}
+          onDismissImageError={dismissImageError}
+          onDismissBranchError={dismissBranchError}
+          images={images}
+          previews={previews}
+          onRemoveImage={removeImage}
+          draft={draft}
+          onDraftChange={handleDraftChange}
+          onSubmit={submit}
+          sendShortcut={sendShortcut}
+          onStop={handleStop}
+          streaming={streaming}
+          noEnabledEngines={noEnabledEngines}
+          composerInputRef={composerInputRef}
+          addMenu={addMenu}
+          cliMenu={<>{cliMenu}<ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
+          permissionMenu={permissionMenu}
+          supportsImages={supportsImages}
+          onPasteImages={pasteImages}
+          onPastePaths={active ? handleDroppedPaths : undefined}
+          onDropPaths={active ? handleDroppedPaths : undefined}
+          onDropFiles={supportsImages ? pasteImages : undefined}
+          sessionUsage={sessionUsage}
+          contextMax={contextMax}
+          branch={branch}
+          branches={branches}
+          branchRepoName={branchRepoName}
+          onBranchSelect={handleBranchSelect}
+          startNewChat={startNewChat}
         />
-      </SendFollowContext.Provider>
-
-      <ConversationFooter
-        active={active}
-        workspaces={workspaces}
-        queue={queue}
-        onRemoveQueued={handleRemoveQueued}
-        onMoveQueued={handleMoveQueued}
-        onSendQueuedNow={handleSendQueuedNow}
-        onClearQueued={handleClearQueue}
-        imageError={imageError}
-        branchError={branchError}
-        onDismissImageError={dismissImageError}
-        onDismissBranchError={dismissBranchError}
-        images={images}
-        previews={previews}
-        onRemoveImage={removeImage}
-        draft={draft}
-        onDraftChange={handleDraftChange}
-        onSubmit={submit}
-        sendShortcut={sendShortcut}
-        onStop={handleStop}
-        streaming={streaming}
-        noEnabledEngines={noEnabledEngines}
-        composerInputRef={composerInputRef}
-        addMenu={addMenu}
-        cliMenu={<>{cliMenu}<ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
-        permissionMenu={permissionMenu}
-        supportsImages={supportsImages}
-        onPasteImages={pasteImages}
-        onPastePaths={active ? handleDroppedPaths : undefined}
-        onDropPaths={active ? handleDroppedPaths : undefined}
-        onDropFiles={supportsImages ? pasteImages : undefined}
-        sessionUsage={sessionUsage}
-        contextMax={contextMax}
-        branch={branch}
-        branches={branches}
-        branchRepoName={branchRepoName}
-        onBranchSelect={handleBranchSelect}
-        startNewChat={startNewChat}
-      />
-
+      </ConversationWorkspace>
     </SessionScope>
   );
 });

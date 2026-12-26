@@ -138,13 +138,13 @@ export function SessionEngineFilterMenu({
         <DropdownTrigger
           aria-label={label}
           className={cx(
-            "relative flex size-7 items-center justify-center rounded-full transition-colors duration-150 hover:bg-background-tertiary-hover/55",
+            "relative flex size-6.5 items-center justify-center rounded-md transition-colors duration-150 hover:bg-background-tertiary-hover/55",
             filtering
               ? "text-button-ghost-foreground"
               : "text-foreground-icon-secondary hover:text-foreground-icon-primary",
           )}
         >
-          <ListFilter className="size-4" aria-hidden />
+          <ListFilter className="size-3.5" aria-hidden />
           {filtering && (
             <span aria-hidden className="absolute top-1 right-1 size-1.5 rounded-full bg-current" />
           )}

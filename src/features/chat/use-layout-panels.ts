@@ -1,23 +1,37 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MOBILE_MEDIA } from "@/hooks/use-media-query";
 import { readStoredBool, readStoredNumber, writeStored } from "@/lib/storage";
+import {
+  CHAT_MIN_WIDTH,
+  clampWidth,
+  resizedWidth,
+  resizeRange,
+  resolvePanelLayout,
+  WIDTH_LIMITS,
+  type ResizeTarget,
+} from "./panel-layout";
 
-const PANEL_MIN_WIDTH = 300;
-const PANEL_MAX_WIDTH = 560;
-// Open at the narrowest usable width; users can widen via the resize grip.
-const PANEL_DEFAULT_WIDTH = PANEL_MIN_WIDTH;
-const SIDEBAR_MIN_WIDTH = 200;
-const SIDEBAR_MAX_WIDTH = 480;
-const SIDEBAR_DEFAULT_WIDTH = 260;
+const KEYBOARD_STEP = 16;
 const PANEL_COLLAPSED_KEY = "ccgui-next.panelCollapsed";
 const SIDEBAR_COLLAPSED_KEY = "ccgui-next.sidebarCollapsed";
-const PANEL_WIDTH_KEY = "ccgui-next.panelWidth";
-const SIDEBAR_WIDTH_KEY = "ccgui-next.sidebarWidth";
+const WIDTH_KEYS = {
+  panel: "ccgui-next.panelWidth",
+  sidebar: "ccgui-next.sidebarWidth",
+};
 
 /** Stored width, validated against the live min/max before use. */
-function readStoredWidth(key: string, min: number, max: number, fallback: number): number {
-  const raw = readStoredNumber(key, fallback);
+function readStoredWidth(target: ResizeTarget, fallback: number): number {
+  const { min, max } = WIDTH_LIMITS[target];
+  const raw = readStoredNumber(WIDTH_KEYS[target], fallback);
   return raw >= min && raw <= max ? raw : fallback;
+}
+
+interface Drag {
+  target: ResizeTarget;
+  separator: HTMLDivElement;
+  pointerId: number;
+  startX: number;
+  startWidth: number;
 }
 
 /** Sidebar + side-panel chrome: persisted widths and collapse flags, the
@@ -25,8 +39,11 @@ function readStoredWidth(key: string, min: number, max: number, fallback: number
  * resize the same way: press anywhere on the strip, drag, release. Width is
  * mutated directly during the drag; committing to state once on pointerup
  * avoids a re-render per pointermove. */
-export function useLayoutPanels() {
-  const [panelWidth, setPanelWidth] = useState(() => readStoredWidth(PANEL_WIDTH_KEY, PANEL_MIN_WIDTH, PANEL_MAX_WIDTH, PANEL_DEFAULT_WIDTH));
+export function useLayoutPanels({ narrowPanel, isWeb }: { narrowPanel: boolean; isWeb: boolean }) {
+  const [storedWidths, setStoredWidths] = useState(() => ({
+    panel: readStoredWidth("panel", WIDTH_LIMITS.panel.min),
+    sidebar: readStoredWidth("sidebar", 228),
+  }));
   const [panelCollapsed, setPanelCollapsed] = useState(
     () => readStoredBool(PANEL_COLLAPSED_KEY, false),
   );
@@ -54,72 +71,136 @@ export function useLayoutPanels() {
       return true;
     });
   }, []);
-  const [dragging, setDragging] = useState<"sidebar" | "panel" | null>(null);
-  const [sidebarWidth, setSidebarWidth] = useState(() => readStoredWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH));
+  const [drag, setDrag] = useState<Drag | null>(null);
+  const dragX = useRef(0);
   const [panelTab, setPanelTab] = useState("files");
-  const widthAtDragStart = useRef(PANEL_DEFAULT_WIDTH);
-  const dragStartX = useRef(0);
-  const dragWidth = useRef(PANEL_DEFAULT_WIDTH);
+  const centerRowRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const panelHeaderRef = useRef<HTMLDivElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
   const sidebarResizerRef = useRef<HTMLDivElement>(null);
 
-  const handleResizeStart = useCallback(
-    (target: "sidebar" | "panel") => (e: React.PointerEvent) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      widthAtDragStart.current = target === "panel" ? panelWidth : sidebarWidth;
-      dragWidth.current = widthAtDragStart.current;
-      dragStartX.current = e.clientX;
-      setDragging(target);
-    },
-    [panelWidth, sidebarWidth],
-  );
-
+  const [row, setRow] = useState<{ center: number; sidebarSpace: number } | null>(null);
   useEffect(() => {
-    if (!dragging) return;
-    const isPanel = dragging === "panel";
+    const el = centerRowRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      const center = el.getBoundingClientRect().width;
+      // Use the live sidebar width, including the in-progress drag or transition.
+      // On phones the drawer floats above the row and takes no layout space.
+      const sidebarSpace = window.matchMedia(MOBILE_MEDIA).matches
+        ? center
+        : center + (sidebarRef.current?.getBoundingClientRect().width ?? 0) - CHAT_MIN_WIDTH;
+      setRow(center > 0 ? { center, sidebarSpace } : null);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const { panelWidth, range: panelRange, overlay: panelOverlay } = resolvePanelLayout({
+    storedWidth: storedWidths.panel,
+    centerRowWidth: row?.center ?? 0,
+    narrowPanel,
+    isWeb,
+  });
+  const sidebarRange = row ? resizeRange("sidebar", row.sidebarSpace) : WIDTH_LIMITS.sidebar;
+  const sidebarWidth = clampWidth(storedWidths.sidebar, sidebarRange);
+  const widths = { sidebar: sidebarWidth, panel: panelWidth };
+  const ranges = { sidebar: sidebarRange, panel: panelRange };
+
+  // Only explicit changes replace the saved preference. A forced width below
+  // the stored minimum has a one-point range, so neither input can change it.
+  const commitWidth = useCallback((target: ResizeTarget, current: number, next: number) => {
+    if (current === next) return;
+    setStoredWidths((prev) => ({ ...prev, [target]: next }));
+    writeStored(WIDTH_KEYS[target], next);
+  }, []);
+
+  function handleResizeKeyDown(target: ResizeTarget): React.KeyboardEventHandler<HTMLDivElement> {
+    return (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      if (drag) return;
+      const delta = event.key === "ArrowLeft" ? -KEYBOARD_STEP : KEYBOARD_STEP;
+      const width = widths[target];
+      commitWidth(target, width, resizedWidth(target, width, delta, ranges[target]));
+    };
+  }
+
+  function handleResizeStart(target: ResizeTarget): React.PointerEventHandler<HTMLDivElement> {
+    return (event) => {
+      if (event.button !== 0 || drag) return;
+      event.preventDefault();
+      dragX.current = event.clientX;
+      setDrag({
+        target,
+        separator: event.currentTarget,
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startWidth: widths[target],
+      });
+    };
+  }
+
+  const dragRange = drag && ranges[drag.target];
+  const dragMin = dragRange?.min;
+  const dragMax = dragRange?.max;
+  const currentWidth = drag && widths[drag.target];
+  // Responsive collapse or closing the last tab removes the target before
+  // pointerup. Cancel before paint so a reopened divider accepts input.
+  useLayoutEffect(() => {
+    if (drag && !drag.separator.isConnected) setDrag(null);
+  });
+  useLayoutEffect(() => {
+    if (!drag || dragMin == null || dragMax == null || currentWidth == null) return;
+    const { target, separator, pointerId, startX, startWidth } = drag;
+    const isPanel = target === "panel";
     const sized = isPanel ? panelRef.current : sidebarRef.current;
-    const resizer = isPanel ? null : sidebarResizerRef.current;
     // The panel's titlebar header tracks live drags so its border never
     // lags the panel edge on pointerup.
     const header = isPanel ? panelHeaderRef.current : null;
-    const min = isPanel ? PANEL_MIN_WIDTH : SIDEBAR_MIN_WIDTH;
-    const max = isPanel ? PANEL_MAX_WIDTH : SIDEBAR_MAX_WIDTH;
+    const previewWidth = () => resizedWidth(target, startWidth, dragX.current - startX, { min: dragMin, max: dragMax });
+    const paint = (width: number) => {
+      if (sized) sized.style.width = `${width}px`;
+      if (!isPanel) separator.style.left = `${width}px`;
+      if (header) header.style.width = `${width}px`;
+      separator.setAttribute("aria-valuenow", String(width));
+    };
+    // A ResizeObserver update can change the bounds between move and up.
+    // Re-clamp the same pointer position instead of resetting the preview.
+    paint(previewWidth());
     const onMove = (e: PointerEvent) => {
-      // The panel grows leftward, the sidebar rightward.
-      const delta = isPanel
-        ? dragStartX.current - e.clientX
-        : e.clientX - dragStartX.current;
-      const next = Math.min(max, Math.max(min, widthAtDragStart.current + delta));
-      dragWidth.current = next;
-      if (sized) sized.style.width = `${next}px`;
-      if (resizer) resizer.style.left = `${next}px`;
-      if (header) header.style.width = `${next}px`;
+      if (e.pointerId !== pointerId || !separator.isConnected) return;
+      dragX.current = e.clientX;
+      paint(previewWidth());
     };
-    const onUp = () => {
-      setDragging(null);
-      // Persist once on release; mid-drag writes would thrash storage.
-      if (isPanel) {
-        setPanelWidth(dragWidth.current);
-        writeStored(PANEL_WIDTH_KEY, dragWidth.current);
-      } else {
-        setSidebarWidth(dragWidth.current);
-        writeStored(SIDEBAR_WIDTH_KEY, dragWidth.current);
-      }
+    const cancel = () => {
+      if (separator.isConnected) paint(currentWidth);
+      setDrag(null);
     };
+    const onEnd = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      if (e.type === "pointercancel") return cancel();
+      if (separator.isConnected) commitWidth(target, currentWidth, previewWidth());
+      setDrag(null);
+    };
+    window.addEventListener("blur", cancel);
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
     return () => {
+      window.removeEventListener("blur", cancel);
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
     };
-  }, [dragging]);
+  }, [drag, dragMin, dragMax, currentWidth, commitWidth]);
 
   return {
+    centerRowRef,
+    panelOverlay,
+    panelRange,
+    sidebarRange,
     panelWidth,
     panelCollapsed,
     togglePanelCollapsed,
@@ -129,8 +210,9 @@ export function useLayoutPanels() {
     toggleSidebarCollapsed,
     collapseSidebarOnMobile,
     sidebarWidth,
-    dragging,
+    dragging: drag?.target ?? null,
     handleResizeStart,
+    handleResizeKeyDown,
     panelRef,
     panelHeaderRef,
     sidebarRef,

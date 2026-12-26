@@ -4,9 +4,9 @@ import Plus from "lucide-react/dist/esm/icons/plus";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ReactNode } from "react";
-import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
+import { needsWindowControls, needsWindowsCaptionControls, useTitlebarStyle } from "@/features/settings/titlebar";
 import { IS_MAC } from "@/lib/platform";
-import { WindowControls } from "@/components/application/window-controls";
+import { WindowControls, WindowsCaptionControls } from "@/components/application/window-controls";
 import { ContextMenu } from "@/components/context-menu";
 import { cx } from "@/utils/cx";
 import { useOptionalSplitDrag } from "../split/drag";
@@ -43,9 +43,9 @@ function NewTabButton({
             }
           : undefined
       }
-      className="ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-foreground-icon-tertiary opacity-0 transition-opacity hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:opacity-100 group-hover:opacity-100"
+      className="ml-0.5 flex size-6.5 shrink-0 items-center justify-center rounded-md text-foreground-icon-tertiary opacity-0 transition-opacity hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:opacity-100 group-hover:opacity-100"
     >
-      <Plus className="size-4" aria-hidden />
+      <Plus className="size-3.5" aria-hidden />
     </button>
   );
 }
@@ -170,8 +170,10 @@ export function SessionTabStrip({
     splitDrag ? handleDragOut : undefined,
   );
   const titlebarStyle = useTitlebarStyle();
-  // 左侧红绿灯区：macOS 系统原生红绿灯 或 Windows 仿 mac 自绘按钮。
+  // 左侧红绿灯区：macOS 系统原生红绿灯 或 Windows 仿 mac 自绘按钮；
+  // Windows 默认 integrated 模式在右侧渲染 Win11 风格窗口按钮。
   const customControls = needsWindowControls(titlebarStyle);
+  const windowsCaption = needsWindowsCaptionControls(titlebarStyle);
   const [menu, setMenu] = useState<{ x: number; y: number; tab: SessionTabItem } | null>(null);
   const handleShowTabMenu = useCallback((tab: SessionTabItem, position: { x: number; y: number }) => {
     setMenu({ ...position, tab });
@@ -198,14 +200,22 @@ export function SessionTabStrip({
       data-tauri-drag-region="deep"
       data-tab-strip=""
       className={cx(
-        "flex h-10 shrink-0 items-center border-b border-separator-border bg-background-primary-default select-none",
-        (IS_MAC || customControls) && trafficLightInset && "pl-[80px]",
+        "flex h-9 min-w-0 shrink-0 items-center bg-transparent select-none",
+        IS_MAC && trafficLightInset && "pl-[80px]",
       )}
     >
       {customControls && trafficLightInset && (
         <div className="flex h-full shrink-0 items-center pl-3 pr-4">
           <WindowControls />
         </div>
+      )}
+      {windowsCaption && trafficLightInset && (
+        <img
+          src="/app-icon.png"
+          alt="CC GUI"
+          className="ml-2.5 mr-1 size-4 shrink-0 rounded-[4px] select-none"
+          draggable={false}
+        />
       )}
       {leading && <div className="flex h-full shrink-0 items-center pl-2">{leading}</div>}
       <div
@@ -223,9 +233,9 @@ export function SessionTabStrip({
               }
             : undefined
         }
-        className="group scrollbar-none flex min-w-0 flex-1 items-center overflow-x-auto px-2"
+        className="group scrollbar-none flex min-w-[min(6rem,25%)] flex-1 items-center overflow-x-auto px-2"
       >
-      <div role="tablist" aria-label="tabs" className="flex min-w-0 items-center gap-1">
+      <div role="tablist" aria-label="tabs" className="flex shrink-0 items-center gap-1">
       {tabs.map((tab) => (
         <SessionTab
           key={tab.key}
@@ -251,10 +261,11 @@ export function SessionTabStrip({
       )}
       </div>
       {actions && (
-        <div className="flex h-full shrink-0 items-center">
+        <div className="flex h-full min-w-0 items-center">
           {actions}
         </div>
       )}
+      {windowsCaption && <WindowsCaptionControls />}
       <TabStripContextMenu
         menu={menuTargetOpen ? menu : null}
         tabs={tabs}

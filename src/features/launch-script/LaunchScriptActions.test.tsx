@@ -162,6 +162,49 @@ describe("LaunchScriptActions", () => {
     );
   });
 
+  it("keeps a rejected run visible in the correct editor", async () => {
+    writeLaunchScripts(WORKSPACE, [
+      { id: "a", label: "开发", script: "npm run dev" },
+      { id: "b", label: "检查", script: "npm test" },
+    ]);
+    mocks.terminalOpen.mockRejectedValueOnce(new Error("terminal unavailable"));
+    await render();
+    await act(async () => buttonByLabel("检查")!.click());
+    expect(theTextarea().value).toBe("npm test");
+    expect(document.body.textContent).toContain("terminal unavailable");
+    expect(mocks.terminalWrite).not.toHaveBeenCalled();
+  });
+
+  it("keeps the current editor draft when another script fails late", async () => {
+    writeLaunchScripts(WORKSPACE, [
+      { id: "a", label: "开发", script: "npm run dev" },
+      { id: "b", label: "检查", script: "npm test" },
+    ]);
+    const pending = Promise.withResolvers<void>();
+    mocks.terminalOpen.mockReturnValueOnce(pending.promise);
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    await act(async () => rightClick(buttonByLabel("检查")!));
+    await act(async () => typeInto(theTextarea(), "npm test --watch"));
+    await act(async () => pending.reject(new Error("terminal unavailable")));
+    expect(theTextarea().value).toBe("npm test --watch");
+    expect(document.body.textContent).toContain("terminal unavailable");
+  });
+
+  it("does not reset an open draft on another More menu editor request", async () => {
+    writeLaunchScripts(WORKSPACE, [
+      { id: "a", label: "开发", script: "npm run dev" },
+      { id: "b", label: "检查", script: "npm test" },
+    ]);
+    await render();
+    await act(async () => rightClick(buttonByLabel("检查")!));
+    await act(async () => typeInto(theTextarea(), "npm test --watch"));
+    await act(async () => requestLaunchScriptEditor());
+    expect(theTextarea().value).toBe("npm test --watch");
+    await act(async () => buttonByText("保存")!.click());
+    expect(readLaunchScripts(WORKSPACE).map(s => s.script)).toEqual(["npm run dev", "npm test --watch"]);
+  });
+
   it("persists the optional label when creating the first script", async () => {
     await render();
 

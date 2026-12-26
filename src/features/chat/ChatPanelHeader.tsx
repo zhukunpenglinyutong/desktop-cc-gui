@@ -42,9 +42,16 @@ export function ChatPanelHeader({
     panelCollapsed ? "openApp.expandPanel" : "openApp.collapsePanel",
   );
   return (
-    <div className="flex h-full items-center">
-      <LaunchScriptActions key={workspacePath} workspacePath={workspacePath} />
-      <HeaderOpenActions workspacePath={workspacePath} />
+    // The first track can shrink down to More (size-7 + px-1.5). The
+    // toggle and the live panel width take precedence over shortcuts.
+    <div className="grid h-full min-w-0 grid-cols-[minmax(2.5rem,1fr)_auto_auto] items-center">
+      <div className="flex min-w-0 items-center">
+        <LaunchScriptActions key={workspacePath} workspacePath={workspacePath}>
+          {(overflowScripts) => (
+            <HeaderOpenActions workspacePath={workspacePath} overflowScripts={overflowScripts} />
+          )}
+        </LaunchScriptActions>
+      </div>
       {
         // Deliberately outside the xl-gated chrome below: that wrapper is
         // display:none on narrow windows, and the toggle used to vanish with
@@ -60,9 +67,9 @@ export function ChatPanelHeader({
         className={cx(PANEL_TOGGLE_CLASSES, "mx-1.5")}
       >
         {panelCollapsed ? (
-          <PanelRightOpen className="size-4" aria-hidden />
+          <PanelRightOpen className="size-3.5" aria-hidden />
         ) : (
-          <PanelRightClose className="size-4" aria-hidden />
+          <PanelRightClose className="size-3.5" aria-hidden />
         )}
       </button>
       {
@@ -71,23 +78,24 @@ export function ChatPanelHeader({
         // mounted so width animates in sync with the panel; stays put in
         // changes mode so its pills remain reachable.
       }
-      <div className="hidden h-full items-center xl:flex">
+      <div
+        className="hidden h-full min-w-0 items-center xl:flex"
+        {...(panelCollapsed ? { inert: "" } : {})}
+      >
         <div
           ref={panelHeaderRef}
           className={cx(
-            "flex h-full items-center justify-end overflow-hidden",
+            "flex h-full min-w-0 items-center overflow-hidden",
             // Width is mutated imperatively during panel drags.
             !dragging &&
               "transition-[width] duration-200 ease-out motion-reduce:transition-none",
-            !panelCollapsed && "border-l border-separator-border",
           )}
           style={{ width: panelCollapsed ? 0 : panelWidth }}
         >
           <div
-            className="flex h-full shrink-0 items-center gap-2 px-3"
-            style={{ width: panelWidth }}
+            className="scrollbar-none flex h-full w-full min-w-0 items-center gap-2 overflow-x-auto px-3"
           >
-            <PillTabList>
+            <PillTabList className="shrink-0">
               {panelTabs.map((tab) => {
                 // Plugin pills are icon-only: their labels are plugin-supplied
                 // and the strip is tight. `title` carries the label for hover

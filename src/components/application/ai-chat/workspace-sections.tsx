@@ -17,7 +17,7 @@ import { cx } from "@/utils/cx";
 /** Drop-target container chrome: the drag layer marks the hovered section
  *  with data-drop-hover; group/ungrouped all share the look. */
 const dropTargetClasses = cx(
-  "flex w-full flex-col rounded-2lg transition-colors duration-150",
+  "flex w-full flex-col rounded-lg transition-colors duration-150",
   "data-[drop-hover=true]:bg-background-secondary-hover data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active",
 );
 
@@ -37,7 +37,7 @@ function GroupHeaderRow({
       type="button"
       aria-expanded={!collapsed}
       onClick={onToggle}
-      className="flex min-h-8 w-full cursor-pointer items-center gap-1 rounded-2lg px-1 transition-colors duration-150 ease hover:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+      className="flex min-h-8 w-full cursor-pointer items-center gap-1 rounded-lg px-1 transition-colors duration-150 ease hover:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
     >
       <span className="min-w-0 flex-1 truncate text-left text-caption-1-medium text-text-tertiary">
         {name}
@@ -71,7 +71,7 @@ function GroupComposerRow({
   const [value, setValue] = useState("");
   const [hint, setHint] = useState<string | null>(null);
   return (
-    <div className="flex w-full items-center gap-1 rounded-2lg px-1 py-[5px]">
+    <div className="flex w-full items-center gap-1 rounded-lg px-1 py-[5px]">
       <ChevronRight className="size-3.5 shrink-0 text-foreground-icon-secondary" aria-hidden />
       <Input
         autoFocus
@@ -115,7 +115,7 @@ function ArchivedRepoRow({
   return (
     <div
       onContextMenu={onContextMenu}
-      className="flex w-full cursor-default items-center gap-2 rounded-2lg p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
+      className="flex w-full cursor-default items-center gap-2 rounded-lg p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
     >
       <span className="flex size-6 shrink-0 items-center justify-center" aria-hidden>
         <FolderSymlink className="size-4 text-foreground-icon-tertiary" />

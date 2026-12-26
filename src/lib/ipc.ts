@@ -126,6 +126,19 @@ export interface Message {
   /** Engine call id, shared by live events and transcript rows when available.
    *  An observer may receive only the result of an already running call. */
   toolCallId?: string;
+  /** Runtime ownership from the start envelope. Transcript seq can be rebased. */
+  toolRunId?: string;
+  toolStartSeq?: number;
+  /** Explicit end without a timeline result. */
+  agentSettled?: true;
+  /** Terminal receipt, retained independently of the rolling action history. */
+  agentSettledSeq?: number;
+  /** Recent child labels and their matching engine seqs, only retained in memory. */
+  agentActions?: string[];
+  agentActionSeqs?: number[];
+  /** Bounded replay bitmap of retired labels, indexed by engine seq / 32. */
+  agentRetiredBase?: number;
+  agentRetiredWords?: number[];
   todos?: TodosPayload;
   ts: string | null;
   usage?: unknown;
