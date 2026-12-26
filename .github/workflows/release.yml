@@ -457,6 +457,7 @@ jobs:
           if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) { $mode = 'thumbprint' }
           if ($env:WINDOWS_CERTIFICATE_PFX_B64) { $mode = 'pfx' }
           if ($env:AZURE_SIGNING_ENDPOINT) { $mode = 'azure' }
+          "mode=$mode" >> $env:GITHUB_OUTPUT
           if ($mode -eq 'none') {
             Write-Output "::warning::No Authenticode provider configured. Unsigned builds cannot be published (see scripts/windows-sign.ps1)"
             exit 0
@@ -520,6 +521,7 @@ jobs:
       # signature on the installer and on every exe inside it — which also
       # proves the computer-use helper made it into the package.
       - name: Verify Authenticode signatures
+        if: steps.winsign.outputs.mode != 'none'
         shell: pwsh
         run: |
           $installers = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe)
