@@ -13,6 +13,8 @@ export interface LaunchScriptEntry {
   /** Optional display label for extra entries; "" renders the script text. */
   label: string;
   script: string;
+  /** Unmarked records predate the Windows switch from cmd to PowerShell. */
+  shell?: "default" | "legacyCmd";
 }
 
 const keyFor = (workspacePath: string) => `ccgui-next.launchScripts.${workspacePath}`;
@@ -26,6 +28,7 @@ function normalize(value: unknown): LaunchScriptEntry | null {
     id: candidate.id,
     label: typeof candidate.label === "string" ? candidate.label : "",
     script: candidate.script,
+    shell: candidate.shell === "default" ? "default" : "legacyCmd",
   };
 }
 
@@ -44,7 +47,7 @@ export function writeLaunchScripts(workspacePath: string, entries: LaunchScriptE
 }
 
 export function createLaunchScriptEntry(label: string, script: string): LaunchScriptEntry {
-  return { id: newId(), label: label.trim(), script: script.trim() };
+  return { id: newId(), label: label.trim(), script: script.trim(), shell: "default" };
 }
 
 // ---------- cross-cluster editor requests (更多 menu row → header cluster) ----------

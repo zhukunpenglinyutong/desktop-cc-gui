@@ -3,20 +3,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   active: null as null | { workspacePath: string },
   workspaces: [] as { path: string }[],
-  getAppSettings: vi.fn(),
-  terminalHostInfo: vi.fn(),
+  waitForSessionHost: vi.fn(),
   openDedicatedTerminalTab: vi.fn(),
   runCliLogin: vi.fn(),
-  waitForSession: vi.fn(),
   closeTab: vi.fn(),
 }));
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    getAppSettings: mocks.getAppSettings,
-    terminalHostInfo: mocks.terminalHostInfo,
-  },
-}));
+vi.mock("@/lib/ipc", () => ({ ipc: {} }));
 vi.mock("@/features/chat/store", () => ({
   useChatStore: {
     getState: () => ({ active: mocks.active, workspaces: mocks.workspaces }),
@@ -25,11 +18,11 @@ vi.mock("@/features/chat/store", () => ({
 vi.mock("@/features/terminal/store", () => ({
   useTerminalStore: { getState: () => ({ closeTab: mocks.closeTab }) },
 }));
-vi.mock("./terminalLogin", () => ({
+vi.mock("./terminalLogin", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./terminalLogin")>(),
   openDedicatedTerminalTab: mocks.openDedicatedTerminalTab,
   runCliLogin: mocks.runCliLogin,
-  shellQuote: (value: string) => value,
-  waitForSession: mocks.waitForSession,
+  waitForSessionHost: mocks.waitForSessionHost,
 }));
 
 import { launchCodeBuddyLogin } from "./codebuddyLogin";
@@ -37,17 +30,33 @@ import { launchCodeBuddyLogin } from "./codebuddyLogin";
 beforeEach(() => {
   mocks.active = { workspacePath: "/project" };
   mocks.workspaces = [];
-  mocks.getAppSettings.mockReset().mockResolvedValue({ codebuddyBin: "codebuddy" });
-  mocks.terminalHostInfo
+  mocks.waitForSessionHost
     .mockReset()
-    .mockResolvedValue({ platform: "macos", shellPath: "/bin/zsh" });
+    .mockResolvedValue({ platform: "macos", shellPath: "/bin/zsh", instanceId: "pty", authExecutable: "/bin/codebuddy" });
   mocks.openDedicatedTerminalTab.mockReset().mockReturnValue("login-tab");
   mocks.runCliLogin.mockReset().mockResolvedValue(true);
-  mocks.waitForSession.mockReset().mockResolvedValue(true);
   mocks.closeTab.mockReset();
 });
 
 describe("CodeBuddy terminal login", () => {
+  it("builds the command for the opened PTY and keeps /login out of argv", async () => {
+    mocks.waitForSessionHost.mockResolvedValue({
+      platform: "windows", shellPath: "pwsh.exe", instanceId: "pty", authExecutable: "C:\\Dev Tools\\O'Neil\\cb.exe",
+    });
+    await expect(launchCodeBuddyLogin()).resolves.toEqual({ ok: true });
+    expect(mocks.waitForSessionHost).toHaveBeenCalledWith({ id: "login-tab" }, "codebuddy");
+    expect(mocks.runCliLogin).toHaveBeenCalledWith(
+      "login-tab", "& 'C:\\Dev Tools\\O''Neil\\cb.exe'", "/login", "pty",
+    );
+  });
+
+  it("does not attempt a launch without a live PTY", async () => {
+    mocks.waitForSessionHost.mockResolvedValue(null);
+    await expect(launchCodeBuddyLogin()).resolves.toEqual({ ok: false, reason: "terminal-unavailable" });
+    expect(mocks.runCliLogin).not.toHaveBeenCalled();
+    expect(mocks.closeTab).toHaveBeenCalledWith("/project", "login-tab");
+  });
+
   it("requires an active workspace instead of mounting an inactive workspace dock", async () => {
     mocks.active = null;
     mocks.workspaces = [{ path: "/inactive-project" }];

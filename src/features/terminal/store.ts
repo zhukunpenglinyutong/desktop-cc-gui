@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { ipc } from "@/lib/ipc";
+import { ipc, type TerminalPurpose } from "@/lib/ipc";
 import { readStoredNumber, writeStored } from "@/lib/storage";
 import { newId } from "@/lib/id";
 import { clearTerminalSessionState } from "./sessions";
@@ -12,6 +12,7 @@ export const TERMINAL_DEFAULT_HEIGHT = 240;
 export interface TerminalTab {
   /** Globally unique; doubles as the backend PTY session key. */
   id: string;
+  purpose: TerminalPurpose;
 }
 
 interface TerminalState {
@@ -22,7 +23,7 @@ interface TerminalState {
   activeByWorkspace: Record<string, string>;
   toggle: (workspacePath: string) => void;
   closePanel: () => void;
-  newTab: (workspacePath: string) => void;
+  newTab: (workspacePath: string, purpose?: TerminalPurpose) => string;
   selectTab: (workspacePath: string, id: string) => void;
   closeTab: (workspacePath: string, id: string) => void;
   removeWorkspace: (workspacePath: string) => void;
@@ -32,7 +33,7 @@ interface TerminalState {
 /** Kill the backend session and drop its frontend buffer. */
 function destroySession(id: string): void {
   clearTerminalSessionState(id);
-  void ipc.terminalClose(id).catch(() => {});
+  void ipc.terminalClose(id).catch((error: unknown) => console.error("Terminal close failed", error));
 }
 
 function clampHeight(height: number): number {
@@ -65,15 +66,16 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     set({ open: false });
   },
 
-  newTab: (workspacePath) => {
+  newTab: (workspacePath, purpose = "interactive") => {
     const id = newId();
     set((s) => ({
       tabsByWorkspace: {
         ...s.tabsByWorkspace,
-        [workspacePath]: [...(s.tabsByWorkspace[workspacePath] ?? []), { id }],
+        [workspacePath]: [...(s.tabsByWorkspace[workspacePath] ?? []), { id, purpose }],
       },
       activeByWorkspace: { ...s.activeByWorkspace, [workspacePath]: id },
     }));
+    return id;
   },
 
   selectTab: (workspacePath, id) =>

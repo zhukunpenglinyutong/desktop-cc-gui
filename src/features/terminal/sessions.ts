@@ -1,61 +1,158 @@
-import { listenTerminalOutput } from "@/lib/events";
+import { listenTerminalOutput, type TerminalOutputPayload } from "@/lib/events";
+import { ipc, type OpenedTerminal, type TerminalPurpose } from "@/lib/ipc";
 
-/**
- * Backend PTY sessions outlive their xterm view (dock collapse and tab
- * switches remount the view). Output accumulates here in between so nothing
- * is lost; a (re)mounting view replays the backlog. Module-level on purpose:
- * these mutate at PTY frequency and must never go through React state.
- */
+/** A tab survives xterm remounts. Only the matching instance owns its input
+ * and output. Keep high-frequency writes outside React state. */
 const MAX_BUFFER_CHARS = 200_000;
+type Writer = (data: string) => void;
+type Pending = { data: string; terminated: boolean };
+interface Session {
+  backlog: string;
+  writer?: Writer;
+  opened?: OpenedTerminal;
+  opening?: Promise<OpenedTerminal | null>;
+  pending: Map<string, Pending>;
+  ended: boolean;
+  purpose?: TerminalPurpose;
+}
 
-const buffers = new Map<string, string>();
-const writers = new Map<string, (data: string) => void>();
-const openSessions = new Set<string>();
-let listening = false;
+const sessions = new Map<string, Session>();
+let listening: Promise<void> | undefined;
 
-/** One global `terminal://output` subscription; idempotent. */
-export function ensureTerminalOutputListener(): void {
-  if (listening) return;
-  listening = true;
-  void listenTerminalOutput((chunks) => {
-    for (const { id, data } of chunks) {
-      const next = (buffers.get(id) ?? "") + data;
-      buffers.set(
-        id,
-        next.length > MAX_BUFFER_CHARS ? next.slice(next.length - MAX_BUFFER_CHARS) : next,
-      );
-      writers.get(id)?.(data);
+function sessionFor(id: string): Session {
+  let session = sessions.get(id);
+  if (!session) {
+    session = { backlog: "", pending: new Map(), ended: false };
+    sessions.set(id, session);
+  }
+  return session;
+}
+
+function append(buffer: string, data: string): string {
+  const next = buffer + data;
+  const start = next.length - MAX_BUFFER_CHARS;
+  if (start <= 0) return next;
+  // Never split a surrogate pair at the scrollback limit.
+  const code = next.charCodeAt(start);
+  return next.slice(code >= 0xdc00 && code <= 0xdfff ? start + 1 : start);
+}
+
+function deliver(session: Session, { data, terminated }: Pending) {
+  if (data) {
+    session.backlog = append(session.backlog, data);
+    session.writer?.(data);
+  }
+  if (terminated) {
+    session.ended = true;
+    session.opened = undefined;
+  }
+}
+
+function receive(chunks: TerminalOutputPayload[]) {
+  for (const chunk of chunks) {
+    const session = sessions.get(chunk.id);
+    if (!session) continue; // A late event must never recreate a closed tab.
+    if (session.opened?.instanceId === chunk.instanceId) {
+      deliver(session, chunk);
+    } else if (session.opening) {
+      // A short-lived command may exit before the open response arrives.
+      // Wait for the real instance ID before replaying anything into xterm.
+      const pending = session.pending.get(chunk.instanceId);
+      if (pending?.terminated) continue;
+      session.pending.set(chunk.instanceId, {
+        data: append(pending?.data ?? "", chunk.data),
+        terminated: chunk.terminated,
+      });
     }
-  });
+  }
 }
 
-/** Buffered output for replay on view (re)mount. */
+export function ensureTerminalOutputListener(): Promise<void> {
+  listening ??= listenTerminalOutput(receive).then(
+    () => undefined,
+    (error: unknown) => {
+      listening = undefined;
+      throw error;
+    },
+  );
+  return listening;
+}
+
 export function terminalBacklog(id: string): string {
-  return buffers.get(id) ?? "";
+  return sessions.get(id)?.backlog ?? "";
 }
 
-/** Drop all frontend state for a session (tab closed / workspace removed). */
 export function clearTerminalSessionState(id: string): void {
-  buffers.delete(id);
-  writers.delete(id);
-  openSessions.delete(id);
+  sessions.delete(id);
 }
 
-/** Register the live xterm writer for a session; `null` unregisters. */
-export function setTerminalWriter(id: string, writer: ((data: string) => void) | null): void {
-  if (writer) writers.set(id, writer);
-  else writers.delete(id);
+export function setTerminalWriter(id: string, writer: Writer | null): void {
+  if (writer) sessionFor(id).writer = writer;
+  else {
+    const session = sessions.get(id);
+    if (session) session.writer = undefined;
+  }
 }
 
-export function markTerminalOpened(id: string): void {
-  openSessions.add(id);
+function markTerminalOpened(session: Session, opened: OpenedTerminal): void {
+  session.opened = opened;
+  session.ended = false;
+  const pending = session.pending.get(opened.instanceId);
+  session.pending.clear();
+  if (pending) deliver(session, pending);
 }
 
-export function markTerminalClosed(id: string): void {
-  openSessions.delete(id);
+export function markTerminalClosed(id: string, instanceId: string): void {
+  const session = sessions.get(id);
+  if (!session || session.opened?.instanceId !== instanceId) return;
+  session.opened = undefined;
+  session.ended = true;
 }
 
-/** Whether the backend confirmed a live PTY for this id. */
+export function getOpenedTerminal(id: string): OpenedTerminal | undefined {
+  return sessions.get(id)?.opened;
+}
+
 export function hasTerminalSession(id: string): boolean {
-  return openSessions.has(id);
+  return !!getOpenedTerminal(id);
+}
+
+/** Share pending IPC across React remounts. Only a user-created new installer
+ * tab may reserve a new PTY. A completed installer remains a replay surface. */
+export function openTerminalSession(args: {
+  id: string;
+  cwd: string;
+  cols: number;
+  rows: number;
+  purpose?: TerminalPurpose;
+}): Promise<OpenedTerminal | null> {
+  const { id, purpose = "interactive" } = args;
+  const session = sessionFor(id);
+  // Apply the same purpose check as terminal_open even when no new IPC is
+  // needed. An existing interactive PTY cannot become an installer.
+  if (session.purpose && session.purpose !== purpose) {
+    return Promise.reject(new Error("CLI_TERMINAL_EXITED"));
+  }
+  if (session.opening) return session.opening;
+  if (session.opened) return Promise.resolve(session.opened);
+  if (session.purpose === "installer" && session.ended) return Promise.resolve(null);
+  session.purpose = purpose;
+  session.opening = ensureTerminalOutputListener()
+    .then(async () => {
+      if (sessions.get(id) !== session) return null;
+      const opened = await ipc.terminalOpen(args);
+      if (sessions.get(id) !== session) {
+        // Close raced the open response. Tab IDs are globally unique and
+        // never reused after removal. An in-flight replacement owns its ID.
+        if (!sessions.has(id)) await ipc.terminalClose(id);
+        return null;
+      }
+      markTerminalOpened(session, opened);
+      return session.opened ?? null;
+    })
+    .finally(() => {
+      session.opening = undefined;
+      session.pending.clear();
+    });
+  return session.opening;
 }

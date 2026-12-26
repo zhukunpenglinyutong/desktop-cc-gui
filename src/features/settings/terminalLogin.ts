@@ -7,6 +7,7 @@
 import { ipc, type TerminalHostInfo } from "@/lib/ipc";
 import {
   ensureTerminalOutputListener,
+  getOpenedTerminal,
   hasTerminalSession,
   terminalBacklog,
 } from "@/features/terminal/sessions";
@@ -15,32 +16,72 @@ import { useTerminalStore } from "@/features/terminal/store";
 /** PTY Enter is CR, not LF. */
 export const ENTER = "\r";
 
-/** Characters that need no shell quoting on either platform. */
-const SAFE_UNQUOTED = /^[A-Za-z0-9_@%+=:,./-]+$/;
+// A PTY interprets controls (including Enter and Esc) before the shell parser.
+const TERMINAL_CONTROL = /[\p{Cc}\u2028\u2029]/u;
 
-/**
- * Quote a user-supplied binary path for the terminal's shell. The backend only
- * validates "absolute path", so `$`, backticks, quotes and `;` reach here; the
- * old "wrap only when it contains a space" left them live. Plain command names
- * and safe paths stay unquoted so the typed line reads as before.
- */
-export function shellQuote(value: string, host: TerminalHostInfo): string {
-  if (value && SAFE_UNQUOTED.test(value)) return value;
-  const shellName =
-    host.shellPath
-      .split(/[\\/]/)
-      .pop()
-      ?.toLowerCase()
-      .replace(/\.exe$/, "") ?? "";
-  const posix =
-    host.platform !== "windows" || ["sh", "bash", "zsh", "ksh", "dash"].includes(shellName);
-  if (!posix) {
-    // PowerShell / cmd: double quotes; a literal quote is doubled.
-    return `"${value.replace(/"/g, '""')}"`;
+function absoluteExecutable(path: string, platform: string): boolean {
+  return platform === "windows"
+    ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])/i.test(path)
+    : path.startsWith("/");
+}
+
+/** Build one shell command for the actual PTY, never the browser platform.
+ * Slash commands belong to the TUI and must not be passed in args. */
+export function buildShellInvocation(
+  executable: string,
+  args: readonly string[],
+  host: TerminalHostInfo,
+): string {
+  const shell = host.shellPath.split(/[\\/]/).pop()?.toLowerCase().replace(/\.exe$/, "");
+  const words = [executable, ...args];
+  if (host.platform === "windows" && /\.ps1$/i.test(executable) && shell !== "pwsh" && shell !== "powershell") {
+    // cmd and Git Bash cannot invoke a PowerShell script as an executable.
+    const interpreter = host.authInterpreter;
+    if (!interpreter || !absoluteExecutable(interpreter, host.platform)) {
+      throw new Error("Missing PowerShell executable");
+    }
+    words.unshift(interpreter, "-NoProfile", "-File");
   }
-  // POSIX sh (including Git Bash on Windows): single quotes make everything
-  // literal except `'` itself.
-  return `'${value.replace(/'/g, `'\\''`)}'`;
+  if (!executable.trim() || words.some((word) => TERMINAL_CONTROL.test(word))) {
+    throw new Error("Invalid terminal command");
+  }
+  if (host.platform === "windows" && /\.(cmd|bat)$/i.test(executable)) {
+    // Even PowerShell delegates batch files to cmd, which parses the
+    // expanded arguments again. Providers are identifiers, never shell text.
+    if (/["%!]/.test(executable) || args.some((arg) => !/^[a-zA-Z0-9_:@./-]+$/.test(arg))) {
+      throw new Error("Invalid batch command");
+    }
+  }
+  if (host.platform === "windows" && shell !== "powershell" && shell !== "pwsh" && shell !== "cmd") {
+    words[0] = words[0].replace(/\\/g, "/");
+  }
+  switch (shell) {
+    case "powershell":
+    case "pwsh":
+      // PowerShell treats smart apostrophes as string delimiters too. A
+      // quoted path alone would just print a string without the call operator.
+      return "& " + words
+        .map((word) => "'" + word.replace(/['\u2018-\u201b]/g, "$&$&") + "'")
+        .join(" ");
+    case "cmd":
+      // cmd expands %variables% (and !variables! with delayed expansion)
+      // even between quotes. A literal quote can also reopen shell syntax.
+      if (words.some((word) => /["%!]/.test(word))) {
+        throw new Error("Cannot safely quote this command in cmd");
+      }
+      return words.map((word) => '"' + word.replace(/\\+$/, "$&$&") + '"').join(" ");
+    case "fish":
+      return words.map((word) => "'" + word.replace(/['\\]/g, "\\$&") + "'").join(" ");
+    case "sh":
+    case "ash":
+    case "bash":
+    case "dash":
+    case "ksh":
+    case "zsh":
+      return words.map((word) => "'" + word.replace(/'/g, "'\\''") + "'").join(" ");
+    default:
+      throw new Error("Unsupported terminal shell");
+  }
 }
 
 /** Open exactly one dedicated login tab, including when a closed dock has no
@@ -68,6 +109,30 @@ export async function waitForSession(id: string, timeoutMs = 5000): Promise<bool
     await delay(100);
   }
   return false;
+}
+
+interface LoginTab {
+  id: string;
+  instanceId?: string;
+}
+
+export function closeLoginTab(workspace: string, tab: LoginTab) {
+  const current = getOpenedTerminal(tab.id);
+  if (current && current.instanceId !== tab.instanceId) return;
+  useTerminalStore.getState().closeTab(workspace, tab.id);
+}
+
+/** Bind cleanup as well as input before waiting for executable resolution. */
+export async function waitForSessionHost(tab: LoginTab, engine: "pi" | "omp" | "codebuddy") {
+  const { id } = tab;
+  if (!(await waitForSession(id))) return null;
+  const instanceId = getOpenedTerminal(id)?.instanceId;
+  if (!instanceId) return null;
+  tab.instanceId = instanceId;
+  const host = await ipc.terminalHostInfo(id, engine, instanceId);
+  if (!host.authExecutable || !absoluteExecutable(host.authExecutable, host.platform) ||
+      getOpenedTerminal(id)?.instanceId !== instanceId) return null;
+  return { ...host, authExecutable: host.authExecutable, instanceId };
 }
 
 /**
@@ -110,13 +175,14 @@ export async function waitForCliReady(
   baseline: number,
   echoLength: number,
   timeoutMs = 15_000,
+  instanceId = getOpenedTerminal(id)?.instanceId,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   // Echo of the launch line plus shell control bytes; real CLI output (TUI
   // redraw) is far larger than this slack.
   const threshold = baseline + echoLength + 80;
   while (Date.now() < deadline) {
-    if (!hasTerminalSession(id)) return false;
+    if (!instanceId || getOpenedTerminal(id)?.instanceId !== instanceId) return false;
     if (terminalBacklog(id).length > threshold) return true;
     await delay(200);
   }
@@ -130,19 +196,24 @@ export async function runCliLogin(
   id: string,
   launchCommand: string,
   loginCommand: string,
+  instanceId = getOpenedTerminal(id)?.instanceId,
 ): Promise<boolean> {
-  ensureTerminalOutputListener();
+  if (TERMINAL_CONTROL.test(launchCommand) || TERMINAL_CONTROL.test(loginCommand)) return false;
+  // A failed CLI may already have returned control to the shell.
+  if (!/^\/(?:logout|login(?: [\w.:-]+)?)$/.test(loginCommand)) return false;
+  if (!instanceId) return false;
+  await ensureTerminalOutputListener();
   const baseline = await settleTerminalBacklog(id);
-  if (!hasTerminalSession(id)) return false;
+  if (getOpenedTerminal(id)?.instanceId !== instanceId) return false;
   try {
-    await ipc.terminalWrite(id, `${launchCommand}${ENTER}`);
+    await ipc.terminalWrite(id, `${launchCommand}${ENTER}`, instanceId);
   } catch {
     return false;
   }
-  if (!(await waitForCliReady(id, baseline, launchCommand.length + ENTER.length))) return false;
-  if (!hasTerminalSession(id)) return false;
+  if (!(await waitForCliReady(id, baseline, launchCommand.length + ENTER.length, 15_000, instanceId))) return false;
+  if (getOpenedTerminal(id)?.instanceId !== instanceId) return false;
   try {
-    await ipc.terminalWrite(id, `${loginCommand}${ENTER}`);
+    await ipc.terminalWrite(id, `${loginCommand}${ENTER}`, instanceId);
   } catch {
     return false;
   }

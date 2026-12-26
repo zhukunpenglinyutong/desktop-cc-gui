@@ -45,6 +45,7 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
   const [newLabel, setNewLabel] = useState("");
   const [newScript, setNewScript] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [launching, setLaunching] = useState(false);
 
   // Workspace switch resets this cluster wholesale: the header mounts it
   // with key={workspacePath}, so the useState initializer above reloads
@@ -60,7 +61,7 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
   const dialogOpen = editIndex !== false;
 
   const openEditor = useCallback(
-    (index: number | null) => {
+    (index: number | null, failure: string | null = null) => {
       // Read from storage (not render state) so the 更多 menu's editor request
       // can call this without depending on a possibly stale closure.
       const stored = readLaunchScripts(workspacePath);
@@ -70,7 +71,7 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
       setNewLabel("");
       setNewScript("");
       setShowNew(false);
-      setError(null);
+      setError(failure);
       setEditIndex(index);
     },
     [workspacePath],
@@ -96,13 +97,19 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
   }, []);
 
   const runEntry = useCallback(
-    (entry: LaunchScriptEntry, index: number) => {
-      setError(null);
-      void runLaunchScript(workspacePath, entry.script).catch((e: unknown) => {
-        // Surface the failure in the editor so a rejected run is never silent.
-        setError(t("launchScript.runFailed", { message: String(e) }));
-        openEditor(index);
-      });
+    async (entry: LaunchScriptEntry, index: number) => {
+      setLaunching(true);
+      try {
+        await runLaunchScript(workspacePath, entry);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        const message = detail === "TERMINAL_SPAWN_FAILED"
+          ? t("settings.cliUpdateErrors.TERMINAL_SPAWN_FAILED")
+          : detail;
+        openEditor(index, t("launchScript.runFailed", { message }));
+      } finally {
+        setLaunching(false);
+      }
     },
     [workspacePath, t, openEditor],
   );
@@ -140,6 +147,7 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
             type="button"
             title={primary ? `${primary.label || primaryLabel}: ${primary.script}` : primaryLabel}
             aria-label={primaryLabel}
+            disabled={launching}
             onClick={() => (primary ? runEntry(primary, 0) : openEditor(null))}
             onContextMenu={(event) => {
               event.preventDefault();
@@ -158,6 +166,7 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
               type="button"
               title={entry.script}
               aria-label={entry.label || entry.script}
+              disabled={launching}
               onClick={() => runEntry(entry, index + 1)}
               onContextMenu={(event) => {
                 event.preventDefault();
@@ -196,7 +205,7 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
               value={draftScript}
               onChange={setDraftScript}
             />
-            {error && <p className="text-caption-1-medium text-text-error-primary">{error}</p>}
+            {error && <p role="alert" className="text-caption-1-medium text-text-error-primary">{error}</p>}
             <div className="flex justify-end gap-2">
               <Button variant="secondary" size="small" onClick={closeDialog}>
                 {t("common.cancel")}

@@ -1109,6 +1109,11 @@ async fn send_message_inner_with_sink(
         .as_deref()
         .filter(|_| claude_chat)
         .and_then(|id| state.processes.awaiting_followup(id));
+    // Cover the pid-0 reservation and blocking launch preparation too. On an
+    // early error keep the lease here until the reservation has been removed.
+    let mut opencode_lease = (engine == "opencode")
+        .then(|| state.opencode_server.try_begin_turn())
+        .transpose()?;
     let (killed, reader_abort) = reserve_chat_run(
         &state.processes,
         &engine,
@@ -1120,6 +1125,7 @@ async fn send_message_inner_with_sink(
     let reserved = run_id.clone();
     let result = send_reserved(
         state,
+        &mut opencode_lease,
         parked,
         sink,
         engine,
@@ -1339,6 +1345,7 @@ async fn deliver_to_idle_followup(
 #[allow(clippy::too_many_arguments)]
 async fn send_reserved(
     state: &crate::AppState,
+    opencode_lease: &mut Option<opencode_server::TurnLease>,
     parked: Option<Arc<registry::AwaitingFollowup>>,
     sink: Arc<event_sink::EventSink>,
     engine: String,
@@ -1469,6 +1476,7 @@ async fn send_reserved(
             killed,
             reader_abort,
             Some(spec),
+            None,
         )
         .await;
     }
@@ -1532,6 +1540,7 @@ async fn send_reserved(
             killed,
             reader_abort,
             None,
+            opencode_lease.take(),
         )
         .await;
     }
@@ -1862,6 +1871,7 @@ async fn send_host_stream(
     killed: Arc<std::sync::atomic::AtomicBool>,
     reader_abort: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
     omp_daemon_spec: Option<omp_daemon::OmpDaemonSpec>,
+    opencode_lease: Option<opencode_server::TurnLease>,
 ) -> Result<SendResult, String> {
     let pid = next_virtual_pid();
     let entry = ChildEntry {
@@ -1904,6 +1914,7 @@ async fn send_host_stream(
             launch.req,
             launch.bin,
             state.opencode_server.clone(),
+            opencode_lease.ok_or("OpenCode turn was not reserved")?,
             killed,
             pid,
         )),
@@ -2171,6 +2182,11 @@ pub async fn answer_question(
     // opencode attached sessions park an answer context: the reply is an HTTP
     // POST to the managed server, not a stdin line.
     if let Some(opencode) = input.get("opencode") {
+        // A reply can still be in flight when the SSE stream settles.
+        let _reply = state.opencode_server.try_begin_turn()?;
+        if !entry.questions.lock().map_err(|_| "question state is poisoned")?.contains_key(&request_id) {
+            return Err("question is no longer pending".into());
+        }
         let handle = opencode_server::ServerHandle::from_json(opencode)
             .ok_or_else(|| "question answer context is missing the server endpoint".to_string())?;
         let directory = opencode

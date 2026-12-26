@@ -2,13 +2,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   active: null as null | { workspacePath: string },
-  openDedicatedTerminalTab: vi.fn(),
-  waitForSession: vi.fn(),
-  settleTerminalBacklog: vi.fn(),
-  hasTerminalSession: vi.fn(),
-  ensureTerminalOutputListener: vi.fn(),
+  openTerminalSession: vi.fn(),
+  getOpenedTerminal: vi.fn(),
   terminalWrite: vi.fn(),
-  closeTab: vi.fn(),
+  store: {
+    open: false,
+    newTab: vi.fn(),
+    toggle: vi.fn(),
+    closeTab: vi.fn(),
+    tabsByWorkspace: { "/project": [] as { id: string }[] },
+  },
 }));
 
 vi.mock("@/lib/ipc", () => ({ ipc: { terminalWrite: mocks.terminalWrite } }));
@@ -16,81 +19,69 @@ vi.mock("@/features/chat/store", () => ({
   useChatStore: { getState: () => ({ active: mocks.active }) },
 }));
 vi.mock("@/features/terminal/store", () => ({
-  useTerminalStore: { getState: () => ({ closeTab: mocks.closeTab }) },
+  useTerminalStore: { getState: () => mocks.store },
 }));
 vi.mock("@/features/terminal/sessions", () => ({
-  hasTerminalSession: mocks.hasTerminalSession,
-  ensureTerminalOutputListener: mocks.ensureTerminalOutputListener,
-}));
-vi.mock("./terminalLogin", () => ({
-  ENTER: "\r",
-  openDedicatedTerminalTab: mocks.openDedicatedTerminalTab,
-  waitForSession: mocks.waitForSession,
-  settleTerminalBacklog: mocks.settleTerminalBacklog,
+  openTerminalSession: mocks.openTerminalSession,
+  getOpenedTerminal: mocks.getOpenedTerminal,
 }));
 
-import { launchCliInstallInTerminal, terminalInstallOutcome } from "./cliInstallTerminal";
+import { launchCliInstallInTerminal } from "./cliInstallTerminal";
 
-const LINE = 'curl -fsSL https://claude.ai/install.sh | bash; echo "__CCGUI_CLI_DONE__$?"';
-
+const opened = { instanceId: "pty-1", host: null };
 beforeEach(() => {
+  vi.resetAllMocks();
   mocks.active = { workspacePath: "/project" };
-  mocks.openDedicatedTerminalTab.mockReset().mockReturnValue("install-tab");
-  mocks.waitForSession.mockReset().mockResolvedValue(true);
-  mocks.settleTerminalBacklog.mockReset().mockResolvedValue(120);
-  mocks.hasTerminalSession.mockReset().mockReturnValue(true);
-  mocks.ensureTerminalOutputListener.mockReset();
-  mocks.terminalWrite.mockReset().mockResolvedValue(undefined);
-  mocks.closeTab.mockReset();
+  mocks.store.open = false;
+  mocks.store.tabsByWorkspace["/project"] = [{ id: "install-tab" }];
+  mocks.store.newTab.mockReturnValue("install-tab");
+  mocks.openTerminalSession.mockResolvedValue(opened);
+  mocks.getOpenedTerminal.mockReturnValue(opened);
 });
 
-describe("CLI install in the built-in terminal", () => {
-  it("types the planned line into a fresh terminal tab", async () => {
-    await expect(launchCliInstallInTerminal(LINE)).resolves.toEqual({
-      ok: true,
-      terminalId: "install-tab",
+describe("CLI installer PTY reservation", () => {
+  it("creates only an installer tab before opening the dock and never types shell input", async () => {
+    const launch = await launchCliInstallInTerminal();
+    expect(launch).toMatchObject({ ok: true, tab: { id: "install-tab", instanceId: "pty-1" } });
+    expect(mocks.store.newTab).toHaveBeenCalledWith("/project", "installer");
+    expect(mocks.store.newTab).toHaveBeenCalledBefore(mocks.store.toggle);
+    expect(mocks.openTerminalSession).toHaveBeenCalledWith({
+      id: "install-tab", purpose: "installer", cwd: "/project", cols: 100, rows: 30,
     });
-    expect(mocks.openDedicatedTerminalTab).toHaveBeenCalledWith("/project");
-    expect(mocks.terminalWrite).toHaveBeenCalledWith("install-tab", `${LINE}\r`);
-    expect(mocks.closeTab).not.toHaveBeenCalled();
+    expect(mocks.terminalWrite).not.toHaveBeenCalled();
+    expect(mocks.store.closeTab).not.toHaveBeenCalled();
   });
 
-  it("needs an active workspace: the terminal dock lives in one", async () => {
+  it("leaves a replacement instance or finished output alone", async () => {
+    mocks.store.open = true;
+    const launch = await launchCliInstallInTerminal();
+    if (!launch.ok) throw new Error("reservation failed");
+    expect(mocks.store.toggle).not.toHaveBeenCalled();
+    mocks.getOpenedTerminal.mockReturnValueOnce({ instanceId: "replacement" }).mockReturnValueOnce(undefined);
+    launch.release();
+    launch.release();
+    expect(mocks.store.closeTab).not.toHaveBeenCalled();
+    launch.release();
+    expect(mocks.store.closeTab).toHaveBeenCalledWith("/project", "install-tab");
+  });
+
+  it("needs an active workspace", async () => {
     mocks.active = null;
-    await expect(launchCliInstallInTerminal(LINE)).resolves.toEqual({
-      ok: false,
-      reason: "no-workspace",
-    });
-    expect(mocks.openDedicatedTerminalTab).not.toHaveBeenCalled();
+    await expect(launchCliInstallInTerminal()).resolves.toEqual({ ok: false, reason: "no-workspace" });
+    expect(mocks.store.newTab).not.toHaveBeenCalled();
   });
 
-  it("closes only its own tab when the PTY never appears or the write fails", async () => {
-    mocks.waitForSession.mockResolvedValueOnce(false);
-    await expect(launchCliInstallInTerminal(LINE)).resolves.toEqual({
-      ok: false,
-      reason: "terminal-unavailable",
-    });
-    expect(mocks.closeTab).toHaveBeenCalledWith("/project", "install-tab");
-
-    mocks.closeTab.mockReset();
-    mocks.terminalWrite.mockRejectedValueOnce(new Error("pty gone"));
-    await expect(launchCliInstallInTerminal(LINE)).resolves.toEqual({
-      ok: false,
-      reason: "terminal-unavailable",
-    });
-    expect(mocks.closeTab).toHaveBeenCalledWith("/project", "install-tab");
+  it("rejects an unavailable PTY or an interactive shell", async () => {
+    for (const result of [null, { instanceId: "other", host: { shellPath: "/bin/sh" } }]) {
+      mocks.openTerminalSession.mockResolvedValueOnce(result);
+      await expect(launchCliInstallInTerminal()).resolves.toEqual({ ok: false, reason: "terminal-unavailable" });
+      expect(mocks.store.closeTab).toHaveBeenCalledWith("/project", "install-tab");
+    }
   });
 
-  it("reads completion only from the marker the finished command prints", () => {
-    expect(terminalInstallOutcome("")).toBe("running");
-    // The echo of the typed command is not a completion.
-    expect(terminalInstallOutcome(`$ ${LINE}\r\n`)).toBe("running");
-    expect(terminalInstallOutcome("> echo __CCGUI_CLI_DONE_^_0 || echo __CCGUI_CLI_DONE_^_1")).toBe(
-      "running",
-    );
-    expect(terminalInstallOutcome(`$ ${LINE}\r\nInstalled!\r\n__CCGUI_CLI_DONE__0\r\n$ `)).toBe(
-      "succeeded",
-    );
-    expect(terminalInstallOutcome("error\r\n__CCGUI_CLI_DONE__1\r\n")).toBe("failed");
+  it("closes its own failed reservation and preserves the spawn error", async () => {
+    mocks.openTerminalSession.mockRejectedValueOnce("TERMINAL_SPAWN_FAILED");
+    await expect(launchCliInstallInTerminal()).rejects.toBe("TERMINAL_SPAWN_FAILED");
+    expect(mocks.store.closeTab).toHaveBeenCalledWith("/project", "install-tab");
   });
 });

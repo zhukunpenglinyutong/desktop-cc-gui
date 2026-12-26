@@ -118,6 +118,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO", # Validate the PowerShell Store app execution alias in place.
     "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Ole",

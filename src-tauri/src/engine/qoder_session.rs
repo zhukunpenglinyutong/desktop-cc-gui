@@ -1315,7 +1315,7 @@ async fn turn_inner(
     let mut command = acp_command(bin, &[]);
     let requested_model = req.model.as_deref().map(str::trim);
     if cfg!(windows)
-        && command.as_std().get_program() == "cmd"
+        && super::resolve::is_windows_batch(bin)
         && requested_model.is_some_and(|model| !is_batch_model_id(model))
     {
         return Err(UNSUPPORTED_MODEL_ID.to_string());

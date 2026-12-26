@@ -3,14 +3,13 @@
  * so the app drives its built-in terminal: open the dock on a fresh tab,
  * wait for the PTY, then run codebuddy and trigger /login.
  */
-import { ipc } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
-import { useTerminalStore } from "@/features/terminal/store";
 import {
+  buildShellInvocation,
+  closeLoginTab,
   openDedicatedTerminalTab,
   runCliLogin,
-  shellQuote,
-  waitForSession,
+  waitForSessionHost,
 } from "./terminalLogin";
 
 export type CodeBuddyLoginResult =
@@ -31,24 +30,19 @@ export async function launchCodeBuddyLogin(): Promise<CodeBuddyLoginResult> {
 
   const id = openDedicatedTerminalTab(workspacePath);
   if (!id) return { ok: false, reason: "terminal-unavailable" };
+  const tab = { id };
   const unavailable = (): CodeBuddyLoginResult => {
-    useTerminalStore.getState().closeTab(workspacePath, id);
+    closeLoginTab(workspacePath, tab);
     return { ok: false, reason: "terminal-unavailable" };
   };
 
-  let bin: string;
   try {
-    const [settings, host] = await Promise.all([
-      ipc.getAppSettings().catch(() => null),
-      ipc.terminalHostInfo(),
-    ]);
-    const customBin = settings?.codebuddyBin?.trim();
-    bin = shellQuote(customBin || "codebuddy", host);
+    const host = await waitForSessionHost(tab, "codebuddy");
+    if (!host) return unavailable();
+    const command = buildShellInvocation(host.authExecutable, [], host);
+    if (!(await runCliLogin(id, command, "/login", host.instanceId))) return unavailable();
+    return { ok: true };
   } catch {
     return unavailable();
   }
-
-  if (!(await waitForSession(id))) return unavailable();
-  if (!(await runCliLogin(id, bin, "/login"))) return unavailable();
-  return { ok: true };
 }

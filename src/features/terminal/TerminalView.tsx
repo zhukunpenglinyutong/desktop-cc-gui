@@ -3,7 +3,7 @@ import type { IDisposable, Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
 import { useTranslation } from "react-i18next";
 import { isMacPlatform } from "@/features/shortcuts/shortcuts";
-import { ipc } from "@/lib/ipc";
+import { ipc, type TerminalPurpose } from "@/lib/ipc";
 import { loadXterm, type XtermModules } from "./xterm-loader";
 import { terminalFontFamily, terminalFontSize, terminalTheme } from "./appearance";
 import { FONT_CHANGE_EVENT } from "@/features/settings/font";
@@ -13,10 +13,9 @@ import { attachInputBridge } from "./input-bridge";
 import { createInputQueue } from "./input-queue";
 import { TerminalContextMenu, type TerminalMenuState } from "./TerminalContextMenu";
 import {
-  ensureTerminalOutputListener,
-  hasTerminalSession,
+  getOpenedTerminal,
   markTerminalClosed,
-  markTerminalOpened,
+  openTerminalSession,
   setTerminalWriter,
   terminalBacklog,
 } from "./sessions";
@@ -51,7 +50,13 @@ function waitForFontLoad(family: string, size: number): Promise<void> {
  * Memoized: the dock re-renders per animation frame during height drags, and
  * an xterm re-render per frame would jank the drag.
  */
-export const TerminalView = memo(function TerminalView({ id, cwd }: { id: string; cwd: string }) {
+export const TerminalView = memo(function TerminalView({
+  id, cwd, purpose = "interactive",
+}: {
+  id: string;
+  cwd: string;
+  purpose?: TerminalPurpose;
+}) {
   const { t } = useTranslation();
   const hostRef = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -65,7 +70,6 @@ export const TerminalView = memo(function TerminalView({ id, cwd }: { id: string
   // so this resolves immediately for every tab after the first.
   useEffect(() => {
     let cancelled = false;
-    ensureTerminalOutputListener();
     void loadXterm()
       .then((modules) => {
         if (!cancelled) setXterm(modules);
@@ -109,8 +113,16 @@ export const TerminalView = memo(function TerminalView({ id, cwd }: { id: string
       clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
         resizeTimer = undefined;
-        if (termRef && hasTerminalSession(id)) {
-          void ipc.terminalResize(id, termRef.cols, termRef.rows).catch(() => {});
+        const instance = getOpenedTerminal(id);
+        if (termRef && instance) {
+          void ipc.terminalResize(id, termRef.cols, termRef.rows).catch((e: unknown) => {
+            if (disposed || instance !== getOpenedTerminal(id)) return;
+            if (String(e).includes("Terminal session not found")) {
+              markTerminalClosed(id, instance.instanceId);
+            } else {
+              setError(String(e));
+            }
+          });
         }
       }, PTY_RESIZE_DEBOUNCE_MS);
     };
@@ -210,26 +222,21 @@ export const TerminalView = memo(function TerminalView({ id, cwd }: { id: string
       if (backlog) term.write(backlog);
       setTerminalWriter(id, (data) => term.write(data));
 
-      const openSession = () =>
-        ipc
-          .terminalOpen({ id, cwd, cols: term.cols, rows: term.rows })
-          .then(() => {
-            // Unmounted before the open resolved: leave the PTY alone (it
-            // outlives the view by design — a remount reopens/reuses it),
-            // but don't mark or touch state for a dead view.
-            if (disposed) return;
-            markTerminalOpened(id);
-            // Font loading may have refitted while PTY spawn was pending.
-            // Replay the latest cell dimensions once the session can resize.
-            schedulePtyResize();
-            setError(null);
-          })
-          .catch((e: unknown) => {
-            if (!disposed) setError(String(e));
-          });
+      const openSession = async () => {
+        if (disposed) return;
+        const opened = await openTerminalSession({ id, cwd, cols: term.cols, rows: term.rows, purpose });
+        if (disposed || !opened) return;
+        // Font loading may have refitted while PTY spawn was pending.
+        schedulePtyResize();
+        setError(null);
+        return opened;
+      };
 
       safeFit();
-      void openSession();
+      const initialOpen = openSession();
+      void initialOpen.catch((e: unknown) => {
+        if (!disposed) setError(String(e));
+      });
       // The default 代码 face is a bundled webfont; xterm measured at open,
       // possibly against a fallback. Re-measure once the face is ready.
       refitAfterFontLoad(initialFontFamily, initialFontSize);
@@ -248,15 +255,51 @@ export const TerminalView = memo(function TerminalView({ id, cwd }: { id: string
 
       // One ordered write channel for typed input: xterm's onData plus the
       // WKWebView/IME insertion fallback (input-bridge.ts).
-      const inputQueue = createInputQueue({
-        write: (data) => ipc.terminalWrite(id, data),
-        reopen: () => {
-          markTerminalClosed(id);
-          return openSession();
-        },
-        isSessionGone: (error) => String(error).includes("Terminal session not found"),
+      // Bind before coalescing bytes. A launch script can replace the PTY
+      // while an earlier write is blocked, without remounting this view.
+      const queueFor = (instanceId: string) => {
+        const current = () => !disposed && getOpenedTerminal(id)?.instanceId === instanceId;
+        const queue = createInputQueue({
+          write: async (data) => {
+            if (!current()) return;
+            try {
+              await ipc.terminalWrite(id, data, instanceId);
+            } catch (e) {
+              if (current()) {
+                if (!String(e).includes("Terminal session not found")) setError(String(e));
+                else if (purpose === "installer") markTerminalClosed(id, instanceId);
+              }
+              throw e;
+            }
+          },
+          reopen: async () => {
+            if (!current()) return;
+            markTerminalClosed(id, instanceId);
+            try {
+              const reopened = await openSession();
+              if (reopened) instanceId = reopened.instanceId;
+            } catch (e) {
+              if (!disposed) setError(String(e));
+              throw e;
+            }
+          },
+          isSessionGone: (error) =>
+            purpose !== "installer" && current() && String(error).includes("Terminal session not found"),
+        });
+        return { current, send: queue.send };
+      };
+      let inputQueue: ReturnType<typeof queueFor> | undefined;
+      inputDisposable = attachInputBridge(term, async (data) => {
+        if (disposed || (purpose === "installer" && !data.includes("\x03"))) return;
+        try {
+          const opened = getOpenedTerminal(id) ?? await (purpose === "installer" ? initialOpen : openSession());
+          if (!opened || disposed || getOpenedTerminal(id)?.instanceId !== opened.instanceId) return;
+          if (!inputQueue?.current()) inputQueue = queueFor(opened.instanceId);
+          await inputQueue.send(purpose === "installer" ? "\x03" : data);
+        } catch (e) {
+          if (!disposed) setError(String(e));
+        }
       });
-      inputDisposable = attachInputBridge(term, inputQueue.send);
 
       resizeObserver = new ResizeObserver(() => {
         safeFit();
@@ -296,7 +339,7 @@ export const TerminalView = memo(function TerminalView({ id, cwd }: { id: string
         liveTermRef.current = null;
       }
     };
-  }, [xterm, id, cwd]);
+  }, [xterm, id, cwd, purpose]);
 
   return (
     <div
@@ -316,7 +359,9 @@ export const TerminalView = memo(function TerminalView({ id, cwd }: { id: string
       )}
       {error && (
         <div className="absolute inset-x-0 top-0 z-10 border-b border-separator-border bg-background-quaternary-error px-3 py-1.5 text-caption-1-medium text-text-error-primary">
-          {t("terminal.failed", { message: error })}
+          {error === "TERMINAL_SPAWN_FAILED" || error === "CLI_TERMINAL_EXITED"
+            ? t("settings.cliUpdateErrors." + error)
+            : t("terminal.failed", { message: error })}
         </div>
       )}
     </div>
