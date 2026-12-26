@@ -902,6 +902,7 @@ export function createSessionActions(
 
     init: async () => {
       if (get().initialized) return;
+      const { thinkingAutoRevision, thinkingDefaultRevision } = get();
       set({ initialized: true });
       // Remember revisions changed live until the startup database snapshot is applied.
       let changedPlans: Set<string> | null = new Set();
@@ -1049,7 +1050,12 @@ export function createSessionActions(
           workspaceAliases: settings.workspaceAliases ?? {},
           archivedWorkspaces: settings.archivedWorkspaces ?? [],
           sendShortcut: settings.composerSendShortcut ?? "enter",
-          thinkingAutoCollapse: settings.thinkingAutoCollapse ?? true,
+          ...(get().thinkingAutoRevision === thinkingAutoRevision && {
+            thinkingAutoCollapse: settings.thinkingAutoCollapse ?? true,
+          }),
+          ...(get().thinkingDefaultRevision === thinkingDefaultRevision && {
+            thinkingDefaultCollapsed: settings.thinkingDefaultCollapsed ?? false,
+          }),
           alwaysShowReplyDetails: settings.alwaysShowReplyDetails ?? false,
           wideLayout: settings.chatWideLayout ?? false,
         });

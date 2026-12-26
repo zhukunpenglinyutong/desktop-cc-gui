@@ -84,6 +84,11 @@ export interface ChatStore {
    *  (default), false = stay expanded until the user folds it. Persisted in
    *  app settings. */
   thinkingAutoCollapse: boolean;
+  thinkingDefaultCollapsed: boolean;
+  /** Per-switch edit counters. A late settings read must not undo a newer click,
+   *  even when the user has toggled back to the initial value. */
+  thinkingAutoRevision: number;
+  thinkingDefaultRevision: number;
   /** 始终显示回复明细 (设置 → 通用 → 行为): false = reveal on hover
    *  (default), true = keep completed replies' metadata visible. Persisted in
    *  app settings. */
@@ -239,6 +244,7 @@ export interface ChatStore {
   ) => Promise<void>;
   setSendShortcut: (shortcut: string) => void;
   setThinkingAutoCollapse: (autoCollapse: boolean) => void;
+  setThinkingDefaultCollapsed: (collapsed: boolean) => void;
   /** 始终显示回复明细 (设置 → 通用 → 行为), persisted in app settings. */
   setAlwaysShowReplyDetails: (alwaysShow: boolean) => void;
   /** 宽幕布 (设置 → 通用 → 外观), persisted in app settings. */

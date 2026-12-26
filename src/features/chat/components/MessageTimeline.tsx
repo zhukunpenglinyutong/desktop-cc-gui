@@ -54,6 +54,7 @@ import {
   clearSearchHighlights,
   findTimelineMatches,
   paintSearchHighlights,
+  processMatchRange,
   scrollMatchIntoView,
   searchHighlightSupported,
 } from "./timeline-search";
@@ -145,6 +146,7 @@ const TimelineRowView = memo(function TimelineRowView({
   autoExpand,
   answered,
   thinkingAutoCollapse,
+  thinkingDefaultCollapsed,
   alwaysShowReplyDetails,
   seenTools,
   searchTarget,
@@ -168,6 +170,7 @@ const TimelineRowView = memo(function TimelineRowView({
   answered: boolean;
   /** False keeps a settled thinking row expanded (设置 → 通用 → 行为). */
   thinkingAutoCollapse: boolean;
+  thinkingDefaultCollapsed: boolean;
   /** True keeps completed replies' metadata visible without hover (设置 → 通用 → 行为). */
   alwaysShowReplyDetails: boolean;
   seenTools: Set<string>;
@@ -207,6 +210,7 @@ const TimelineRowView = memo(function TimelineRowView({
         turnLive={turnLive}
         answered={answered}
         thinkingAutoCollapse={thinkingAutoCollapse}
+        thinkingDefaultCollapsed={thinkingDefaultCollapsed}
         processId={row.firstSeq}
         seenTools={seenTools}
         searchTarget={searchTarget}
@@ -800,19 +804,13 @@ function useTimelineSearch({
     while (end < searchMatches.length && searchMatches[end].rowIndex === currentSearchRow) end++;
     return { occurrence: safeCursor - first, total: end - first };
   }, [currentSearchRow, searchMatches, safeCursor]);
-  const currentSearchItem = useMemo(() => {
+  const processMatch = useMemo(() => {
     if (currentSearchRow === null) return undefined;
     const row = rows[currentSearchRow];
     if (row.kind !== "process") return undefined;
-    const match = searchMatches[safeCursor];
-    if (!match) return undefined;
-    let itemEnd = 0;
-    for (let index = 0; index < row.items.length; index++) {
-      itemEnd += row.items[index].text.length + 1;
-      if (match.start < itemEnd) return index;
-    }
-    return undefined;
+    return processMatchRange(row.items, searchMatches[safeCursor]);
   }, [currentSearchRow, rows, safeCursor, searchMatches]);
+  const currentSearchItem = processMatch?.first;
   const processSearchTarget = useMemo<ProcessSearchTarget | undefined>(
     () => !navigateSearch || currentSearchItem === undefined ? undefined : {
       itemIndex: currentSearchItem,
@@ -857,6 +855,17 @@ function useTimelineSearch({
         (safeCursor - 1 + searchMatches.length) % searchMatches.length,
       );
   };
+  // A growing regexp match may reach another thought. Keep navigation stable
+  // on ordinary text deltas, even when the in-item offsets change.
+  const lastItemIndex = processMatch?.last;
+  const processRangeTarget = useMemo(() => {
+    if (!processSearchTarget || lastItemIndex === processSearchTarget.itemIndex) return processSearchTarget;
+    return {
+      ...processSearchTarget,
+      lastItemIndex,
+      requestKey: `${processSearchTarget.requestKey}:${lastItemIndex}`,
+    };
+  }, [processSearchTarget, lastItemIndex]);
   // 搜索跳转即用户阅读意图：暂停尾部跟随，流式追加不再把视口拽回底部
   // （回到底部按钮/向下滚到底会恢复跟随）。
   useEffect(() => {
@@ -900,6 +909,7 @@ function useTimelineSearch({
           },
           currentRowOccurrence,
           currentRowTotal,
+          processMatch,
         );
         // 行刚被虚拟器挂载时 Range 还不存在；MutationObserver 会再画一次。
         if (navigateSearch && lastScrolledSearchKeyRef.current !== searchKey) {
@@ -936,6 +946,7 @@ function useTimelineSearch({
     currentSearchRow,
     currentRowOccurrence,
     currentRowTotal,
+    processMatch,
     safeCursor,
     searchRevision,
     searchCaseSensitive,
@@ -971,7 +982,7 @@ function useTimelineSearch({
     safeCursor,
     matchCount: searchMatches.length,
     currentSearchRow,
-    processSearchTarget,
+    processSearchTarget: processRangeTarget,
     gotoNextMatch,
     gotoPrevMatch,
     searchInputRef,
@@ -994,6 +1005,7 @@ export const MessageTimeline = memo(function MessageTimeline({
 }) {
   const { t } = useTranslation();
   const thinkingAutoCollapse = useChatStore((s) => s.thinkingAutoCollapse);
+  const thinkingDefaultCollapsed = useChatStore((s) => s.thinkingDefaultCollapsed);
   const alwaysShowReplyDetails = useChatStore((s) => s.alwaysShowReplyDetails);
   const wideLayout = useChatStore((s) => s.wideLayout);
   // 分叉入口的可用性在这里取一次再往下传（而不是每行各订阅一次）：会话目录
@@ -1392,6 +1404,7 @@ export const MessageTimeline = memo(function MessageTimeline({
                       }
                       answered={processAnswered[item.index]}
                       thinkingAutoCollapse={thinkingAutoCollapse}
+                      thinkingDefaultCollapsed={thinkingDefaultCollapsed}
                       alwaysShowReplyDetails={alwaysShowReplyDetails}
                       seenTools={seenTools}
                       searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}

@@ -142,6 +142,12 @@ const generalEntries: SettingsSearchEntry[] = [
   },
   {
     page: "general",
+    anchor: "thinkingDefaultCollapsed",
+    labelKey: "settings.thinkingDefaultCollapsed",
+    sectionKey: "settings.behavior",
+  },
+  {
+    page: "general",
     anchor: "alwaysShowReplyDetails",
     labelKey: "settings.alwaysShowReplyDetails",
     sectionKey: "settings.behavior",

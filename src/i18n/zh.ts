@@ -983,9 +983,11 @@ export const zh = {
     sendShortcutEnter: "Enter",
     sendShortcutCmdEnter: "Cmd+Enter",
     sendShortcutCmdEnterCtrl: "Ctrl+Enter",
+    thinkingDefaultCollapsed: "思考内容默认折叠",
+    thinkingDefaultCollapsedDesc: "开启后，思考内容从开始输出时就折叠，工具调用照常显示，仍可手动展开",
     thinkingAutoCollapse: "思考结束后自动收起",
     thinkingAutoCollapseDesc:
-      "关闭后，思考过程在本轮回复中保持展开，可点击标题手动收起",
+      "开启后，回答开始或本轮结束时会收起整组思考和工具调用。每段思考是否默认折叠由上方开关控制。",
     alwaysShowReplyDetails: "始终显示回复明细",
     alwaysShowReplyDetailsDesc:
       "开启后，每条已完成回复下方会常驻显示时间、耗时、用量和模型；关闭时悬停回复才显示",
