@@ -17,8 +17,10 @@ import {
 import { patchSession, resolveLaunchModel } from "./store/stream";
 import { readPermissionPref } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
+import { onOwnershipChange } from "./store/ownership";
 import { createMessagingActions } from "./store/messaging";
 import { createSessionActions } from "./store/sessions";
+import { createRevertActions } from "./store/revert-actions";
 import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
@@ -95,7 +97,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     const sessionId = tab?.sessionId ?? meta?.sessionId;
     const workspacePath = tab?.workspacePath ?? meta?.workspacePath;
     if (!engine || !sessionId || !workspacePath) return null;
-    const selected = getSelectedBot(workspacePath, sessionId);
+    const selected = getSelectedBot(workspacePath, sessionId, engine);
     const bot = selected ? botById(selected.id) : null;
     const schedule = reviewSchedule(bot);
     if (!bot || !schedule) return null;
@@ -130,6 +132,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     if (context) noteSessionEnded(context);
   };
 
+  let invalidateQueueHeadPreparation = (_key: string) => {};
   const {
     activateTab,
     stampActiveTab,
@@ -138,15 +141,16 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     forgetClosedTabs,
     onClosedTabChange,
     ...tabActions
-  } = createTabActions({ set, get, sessionEnded });
-  eventTeardowns.push(api.subscribe(onClosedTabChange));
-  const { drainQueue, markUnseenIfBackground, ...messagingActions } =
+  } = createTabActions({ set, get, sessionEnded, invalidateQueuePreparation: (key) => invalidateQueueHeadPreparation(key) });
+  eventTeardowns.push(api.subscribe(onOwnershipChange), api.subscribe(onClosedTabChange));
+  const { drainQueue, markUnseenIfBackground, invalidateQueuePreparation, ...messagingActions } =
     createMessagingActions({
       set,
       get,
       loadHistoryPage,
       subscribe: (listener) => useChatStore.subscribe(listener),
     });
+  invalidateQueueHeadPreparation = invalidateQueuePreparation;
   const sessionActions = createSessionActions({
     set,
     get,
@@ -205,6 +209,9 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     streamingByKey: {},
     retryingByKey: {},
     forkingByKey: {},
+    pendingRevert: null,
+    revertPreview: null,
+    parkedPendingChats: {},
     unseen: {},
     drafts: {},
     composerAttachments: NO_COMPOSER_ATTACHMENTS,
@@ -218,6 +225,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     pendingRuntimeSwitch: null,
 
     ...sessionActions,
+    ...createRevertActions({ set, get, loadHistoryPage }),
     ...workspaceActions,
     ...tabActions,
     ...preferenceActions,

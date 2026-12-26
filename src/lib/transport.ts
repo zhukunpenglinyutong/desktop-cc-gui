@@ -88,14 +88,14 @@ class WebBridge {
       }
       return this.closeGate!.then(() => this.ensure());
     }
-    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
     const params = new URLSearchParams({ token: webToken ?? "" });
     const offerGzip = this.allowGzip && typeof DecompressionStream === "function";
     if (offerGzip) {
       params.set("protocol", String(REMOTE_PROTOCOL));
       params.set("encoding", "gzip");
     }
-    const ws = new WebSocket(`${proto}://${location.host}/ws?${params}`);
+    const ws = new WebSocket(`${proto}://${window.location.host}/ws?${params}`);
     this.ws = ws;
     const { promise, resolve } = Promise.withResolvers<void>();
     const { promise: closeGate, resolve: resolveClose } = Promise.withResolvers<void>();
@@ -187,7 +187,10 @@ class WebBridge {
     // Keep retrying: the desktop may have restarted the bridge.
     const delay = this.retryMs;
     this.retryMs = Math.min(this.retryMs * 2, RETRY_MAX_MS);
-    setTimeout(() => void this.ensure(), delay);
+    setTimeout(() => {
+      if (typeof window === "undefined") return;
+      void this.ensure();
+    }, delay);
   }
 
   async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {

@@ -408,6 +408,7 @@ impl TurnCore {
         if state.native_session_id.as_deref() == Some(id) {
             return;
         }
+        super::snapshot::identify(&self.run_id, id);
         state.native_session_id = Some(id.to_string());
         self.registry.rekey(&self.run_id, id.to_string());
         #[cfg(any(windows, test))]
@@ -620,6 +621,7 @@ impl TurnCore {
         // Side record for the run-activity panel (pulled on demand, never
         // streamed): when the CLI last spoke and what the run is doing.
         super::activity::observe(&self.run_id, &self.engine_id, &event);
+        super::snapshot::observe(&self.run_id, &event);
         // The CLI's follow-up turn (after a background task) streams under a
         // run the UI already settled: tell it to reopen the run first.
         if state.awaiting_followup
@@ -752,6 +754,7 @@ impl TurnCore {
                 )
             }
             EngineEvent::Error(error) => {
+                super::snapshot::finish(&self.run_id, false);
                 state.gen_end();
                 state.saw_error = true;
                 crate::mcp::mark_run_ended(&self.run_id);
@@ -1175,6 +1178,7 @@ impl TurnCore {
                 if let Some(id) = session_id {
                     self.adopt_session_id(state, &id, false);
                 }
+                super::snapshot::finish(&self.run_id, false);
                 if state.pending_background_tasks > 0 && self.followup.is_some() {
                     // A background task is still running: the CLI opens a
                     // follow-up turn by itself when it finishes. Settle the
@@ -1249,6 +1253,7 @@ impl Drop for RunContext {
     fn drop(&mut self) {
         // Also runs when the reader is aborted during interrupt or shutdown.
         super::activity::end(&self.core.run_id);
+        super::snapshot::finish(&self.core.run_id, true);
         if self.core.engine_id == "claude" && self.core.sink.is_chat() {
             self.core
                 .registry
@@ -1307,6 +1312,7 @@ impl VirtualRunGuard {
 impl Drop for VirtualRunGuard {
     fn drop(&mut self) {
         super::activity::end(&self.run_id);
+        super::snapshot::finish(&self.run_id, true);
         self.registry
             .remove_run_if_pid(&self.run_id, self.virtual_pid);
     }

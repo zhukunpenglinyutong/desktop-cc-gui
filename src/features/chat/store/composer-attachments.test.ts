@@ -47,6 +47,8 @@ const { handleEngineEvents } = await import("./engine-events");
 type EngineEventDeps = import("./engine-events").EngineEventDeps;
 const { sessionKey } = await import("./persistence");
 const { EMPTY_SESSION, routeRun, runRouting } = await import("./stream");
+const { watchTab, watchDraft } = await import("./ownership");
+const { getSelectedBot, selectSelectedBot, watchSelectedBot } = await import("@/features/bots/selected-bot");
 
 const WS = "/tmp/ws";
 const PENDING = sessionKey("claude", null, WS);
@@ -104,6 +106,8 @@ describe("composer attachments follow their session key", () => {
       streamingByKey: {},
       unseen: {},
       drafts: {},
+      parkedPendingChats: {},
+      pendingRuntimeSwitch: null,
       composerAttachments: {},
       composerAttachmentMoves: NO_ATTACHMENT_MOVES,
     });
@@ -151,6 +155,37 @@ describe("composer attachments follow their session key", () => {
     expect(state.composerAttachments[target]?.images).toEqual(["/sandbox/b.png"]);
     expect(state.composerAttachments[PENDING]).toBeUndefined();
     expect(landing(PENDING, 0)).toBe(target);
+  });
+
+  it("retires only displaced uploads before forwarding the source across repeated retargets", () => {
+    const source = { engine: "claude", sessionId: null, workspacePath: WS };
+    const destination = { ...source, engine: "codex" };
+    const target = sessionKey("codex", null, WS);
+    useChatStore.setState({
+      active: source, openTabs: [source, destination],
+      drafts: { [PENDING]: "source", [target]: "" },
+    });
+    useChatStore.getState().setActiveEngine("codex");
+    expect(landing(target, 0)).toBeNull();
+    expect(landing(PENDING, 0)).toBe(target);
+    const since = useChatStore.getState().composerAttachmentMoves.seq;
+    useChatStore.getState().setActiveEngine("claude");
+    expect(landing(target, 0)).toBeNull();
+    expect(landing(PENDING, 0)).toBe(PENDING);
+    expect(landing(PENDING, since)).toBeNull();
+    expect(landing(target, since)).toBe(PENDING);
+  });
+
+  it("leaves outstanding uploads with their independent drafts on a focus switch", () => {
+    const source = { engine: "claude", sessionId: null, workspacePath: WS };
+    const target = sessionKey("codex", null, WS);
+    useChatStore.setState({
+      active: source, openTabs: [source],
+      bySession: { [target]: { ...EMPTY_SESSION, rewindAttachments: true } },
+    });
+    useChatStore.getState().setActiveEngine("codex");
+    expect(landing(PENDING, 0)).toBe(PENDING);
+    expect(landing(target, 0)).toBe(target);
   });
 
   it("forwards a picture still being saved when the pending chat adopts its id", () => {
@@ -262,6 +297,56 @@ describe("composer attachments follow their session key", () => {
     await useChatStore.getState().removeWorkspace("w1");
 
     expect(useChatStore.getState().composerAttachments[PENDING]).toBeUndefined();
+  });
+
+  it("purges parked drafts and pending work only after successful workspace removal", async () => {
+    const tab = { engine: "claude", sessionId: null, workspacePath: WS };
+    const other = sessionKey("claude", null, WS + "-other");
+    const bot = { id: "bot", name: "Bot", avatar: { type: "emoji" as const, value: "📝" } };
+    const parked = {
+      [PENDING]: { tab, draft: "private", attachments: attachments(["private.png"]), selectedBot: bot },
+      [other]: { tab: { ...tab, workspacePath: WS + "-other" }, draft: "keep" },
+    };
+    const scope = { remembered: {}, resets: {}, overflowed: false };
+    const contributions = {
+      [`pending:claude:${WS}`]: scope,
+      [`pending:codex:${WS}`]: scope,
+      [`pending:claude:${WS}-other`]: scope,
+    };
+    useChatStore.setState({
+      workspaces: [{ id: "w1", path: WS } as never],
+      parkedPendingChats: parked,
+      sessionContributions: contributions,
+    });
+    selectSelectedBot(WS, null, bot, "codex");
+    const leases = [watchTab(PENDING), watchDraft(PENDING), watchSelectedBot(WS, null, "codex")];
+    try {
+      vi.mocked(ipc.removeWorkspace).mockRejectedValueOnce(new Error("still in use"));
+      await useChatStore.getState().removeWorkspace("w1");
+      expect(useChatStore.getState().actionError).toContain("still in use");
+      expect(useChatStore.getState().parkedPendingChats).toEqual(parked);
+      expect(useChatStore.getState().sessionContributions).toEqual(contributions);
+      expect(leases.every((lease) => lease.isCurrent())).toBe(true);
+      expect(landing(PENDING, 0)).toBe(PENDING);
+      const refresh = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listWorkspaces>>>();
+      vi.mocked(ipc.listWorkspaces).mockReturnValueOnce(refresh.promise);
+      const removal = useChatStore.getState().removeWorkspace("w1");
+      await vi.waitFor(() => expect(ipc.listWorkspaces).toHaveBeenCalledOnce());
+      expect(useChatStore.getState().parkedPendingChats).toEqual({ [other]: parked[other] });
+      expect(useChatStore.getState().sessionContributions).toEqual({ [`pending:claude:${WS}-other`]: scope });
+      expect(leases.some((lease) => lease.isCurrent())).toBe(false);
+      expect(getSelectedBot(WS, null, "codex")).toBeNull();
+      expect(landing(PENDING, 0)).toBeNull();
+      expect(landing(other, 0)).toBe(other);
+      refresh.resolve([]);
+      await removal;
+      useChatStore.getState().startNewChat(WS, "claude");
+      expect(useChatStore.getState().drafts[PENDING]).toBeUndefined();
+      expect(useChatStore.getState().composerAttachments[PENDING]).toBeUndefined();
+      expect(getSelectedBot(WS, null, "claude")).toBeNull();
+    } finally {
+      for (const lease of leases) lease.release();
+    }
   });
 
   it("keeps each session's own pictures apart", () => {

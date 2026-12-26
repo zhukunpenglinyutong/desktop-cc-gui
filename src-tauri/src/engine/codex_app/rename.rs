@@ -175,7 +175,10 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         assert!(rename("exit").await.unwrap_err().contains("closed stdout"));
     }
 
-    #[tokio::test(start_paused = true)]
+    // Windows child pipes use blocking I/O. A pending read can prevent
+    // Tokio from auto-advancing a paused clock while the real peer stalls.
+    #[cfg_attr(windows, tokio::test)]
+    #[cfg_attr(not(windows), tokio::test(start_paused = true))]
     async fn rename_deadline_bounds_unresponsive_app_server() {
         assert!(rename("stall").await.unwrap_err().contains("timed out"));
     }

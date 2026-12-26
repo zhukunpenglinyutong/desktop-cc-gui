@@ -191,6 +191,17 @@ export function moveComposerState(
   };
 }
 
+/** An engine switch replaces an empty destination. Retire its outstanding
+ * pickers before forwarding source uploads, including on a round trip. */
+export function retargetComposerState(
+  s: ComposerAttachmentState,
+  fromKey: string,
+  toKey: string,
+): ComposerAttachmentState {
+  if (fromKey === toKey) return s;
+  return moveComposerState(dropComposerState(s, [toKey]), fromKey, toKey);
+}
+
 /** Drop attachments for keys whose sessions are gone (delete / archive /
  *  removed workspace). Keys not present keep their reference. */
 export function withoutComposerAttachments(

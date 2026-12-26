@@ -1,5 +1,6 @@
 use base64::Engine as _;
 use serde_json::{json, Value};
+use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 /// Pasted clipboard images arrive as bytes with no path; every engine consumes
 /// real files (codex `-i`, kimi path injection, pi/omp `@file`), so persist
@@ -35,14 +36,17 @@ fn normalize_base64(payload: &str) -> Option<String> {
 
 /// Persist validated image bytes under pasted-images with a UUID name.
 fn store_image_bytes(bytes: &[u8], ext: &str) -> Result<String, String> {
+    store_image_bytes_in(&pasted_images_dir(), bytes, ext)
+}
+
+fn store_image_bytes_in(dir: &Path, bytes: &[u8], ext: &str) -> Result<String, String> {
     if bytes.is_empty() {
         return Err("empty image payload".to_string());
     }
     if bytes.len() > MAX_PASTED_IMAGE_BYTES {
         return Err("pasted image exceeds 8MB".to_string());
     }
-    let dir = pasted_images_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create pasted image dir: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create pasted image dir: {e}"))?;
     let path = dir.join(format!("paste-{}.{}", uuid::Uuid::new_v4(), ext));
     std::fs::write(&path, bytes).map_err(|e| format!("write pasted image: {e}"))?;
     Ok(path.to_string_lossy().to_string())
@@ -50,6 +54,10 @@ fn store_image_bytes(bytes: &[u8], ext: &str) -> Result<String, String> {
 
 #[tauri::command]
 pub fn save_pasted_image(data_base64: String, extension: String) -> Result<String, String> {
+    save_pasted_image_to(&pasted_images_dir(), &data_base64, &extension)
+}
+
+fn save_pasted_image_to(dir: &Path, data_base64: &str, extension: &str) -> Result<String, String> {
     let ext = extension.trim().to_ascii_lowercase();
     if !PASTED_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
         return Err(format!("unsupported image extension: {ext}"));
@@ -61,7 +69,7 @@ pub fn save_pasted_image(data_base64: String, extension: String) -> Result<Strin
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(clean.as_bytes())
         .map_err(|_| "invalid base64 payload".to_string())?;
-    store_image_bytes(&bytes, &ext)
+    store_image_bytes_in(dir, &bytes, &ext)
 }
 
 /// Images the user picked via the system open dialog arrive as arbitrary
@@ -122,7 +130,8 @@ mod tests {
 
     #[test]
     fn round_trips_png_to_pasted_images_dir() {
-        let path = save_pasted_image(PNG_B64.to_string(), "png".to_string()).unwrap();
+        let dir = std::env::temp_dir().join(format!("ccgui-paste-roundtrip-{}", uuid::Uuid::new_v4()));
+        let path = save_pasted_image_to(&dir.join("pasted-images"), PNG_B64, "png").unwrap();
         let written = std::fs::read(&path).unwrap();
         assert_eq!(
             written,
@@ -132,12 +141,80 @@ mod tests {
         );
         assert!(path.contains("pasted-images"));
         assert!(path.ends_with(".png"));
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn rejects_unknown_extension() {
         assert!(save_pasted_image(PNG_B64.to_string(), "exe".to_string()).is_err());
+    }
+
+    #[test]
+    fn outbound_images_are_deduplicated_and_reduced_before_transport() {
+        let dir = std::env::temp_dir().join(format!("ccgui-image-budget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let workspace = dir.as_path();
+        let mut state = 0x7a64_319bu32;
+        let original = image::RgbImage::from_fn(950, 950, |_, _| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let [r, g, b, _] = state.to_le_bytes();
+            image::Rgb([r, g, b])
+        });
+        original.save(workspace.join("large.png")).unwrap();
+        std::fs::copy(workspace.join("large.png"), workspace.join("copy.png")).unwrap();
+        let original_bytes = std::fs::metadata(workspace.join("large.png")).unwrap().len();
+        assert!(original_bytes > 2 * 1024 * 1024);
+
+        let (paths, adjusted) = prepare_turn_images(
+            &[
+                "large.png".into(),
+                "large.png".into(),
+                "copy.png".into(),
+                format!("data:image/png;base64,{PNG_B64}"),
+            ],
+            workspace,
+            workspace,
+        ).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(adjusted, 1);
+        let total: u64 = paths.iter().map(|path| std::fs::metadata(path).unwrap().len()).sum();
+        assert!(total <= MAX_TURN_IMAGE_BYTES as u64);
+        assert!(image::open(&paths[0]).unwrap().width() > 0);
+        assert_eq!(std::fs::metadata(workspace.join("large.png")).unwrap().len(), original_bytes);
+        let payload = claude_stdin_message("Edited", &paths, workspace).unwrap();
+        assert!(payload.len() < 513 * 1024);
+        let content: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(content["message"]["content"].as_array().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tall_screenshot_is_supported_and_only_the_rewind_copy_is_reduced() {
+        let dir = std::env::temp_dir().join(format!("ccgui-tall-image-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut rng = 321u32;
+        let image = image::RgbImage::from_fn(240, 8_300, |_, _| {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let [r, g, b, _] = rng.to_le_bytes();
+            image::Rgb([r, g, b])
+        });
+        let path = dir.join("tall.jpg");
+        image.save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert!(original.len() > MAX_TURN_IMAGE_BYTES);
+        assert!(original.len() < MAX_PASTED_IMAGE_BYTES);
+
+        let (_, base64) = load_image("tall.jpg", &dir).unwrap();
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(base64).unwrap(), original);
+        let (staged, adjusted) = prepare_turn_images(&["tall.jpg".into()], &dir, &dir).unwrap();
+        assert_eq!(adjusted, 1);
+        assert!(std::fs::metadata(&staged[0]).unwrap().len() <= MAX_TURN_IMAGE_BYTES as u64);
+        assert_eq!(image::open(path).unwrap().height(), 8_300);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -243,12 +320,13 @@ pub(crate) fn absolutize_image_path(raw: &str, workspace: &Path) -> Option<PathB
     })
 }
 
-/// Resolve an image reference (data URL, absolute path, or workspace-relative
-/// path) to a local file path plus its base64 payload and mime type.
-pub fn load_image(
-    raw: &str,
-    workspace: &Path,
-) -> Result<(String /*mime*/, String /*base64*/), String> {
+/// Resolve an image reference to its mime type and base64 payload.
+pub fn load_image(raw: &str, workspace: &Path) -> Result<(String, String), String> {
+    let (mime, bytes) = read_image(raw, workspace)?;
+    Ok((mime, base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+
+fn read_image(raw: &str, workspace: &Path) -> Result<(String, Vec<u8>), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("empty image reference".to_string());
@@ -266,15 +344,16 @@ pub fn load_image(
         if clean.is_empty() {
             return Err("empty data url payload".to_string());
         }
-        // Cheap gate before a multi-MB decode: validity only (the payload is
-        // forwarded, not stored).
         if !base64_fits_limit(clean.len()) {
             return Err("image data url exceeds 8MB".to_string());
         }
-        base64::engine::general_purpose::STANDARD
+        let bytes = base64::engine::general_purpose::STANDARD
             .decode(clean.as_bytes())
             .map_err(|_| "invalid base64 payload".to_string())?;
-        return Ok((mime.to_string(), clean));
+        if bytes.len() > MAX_PASTED_IMAGE_BYTES {
+            return Err("image data url exceeds 8MB".into());
+        }
+        return Ok((mime.to_string(), bytes));
     }
     let Some(path) = absolutize_image_path(trimmed, workspace) else {
         return Err("empty image reference".to_string());
@@ -296,11 +375,19 @@ pub fn load_image(
     }
     let meta = std::fs::metadata(&resolved)
         .map_err(|e| format!("stat image {}: {e}", resolved.display()))?;
-    if meta.len() > 8 * 1024 * 1024 {
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("empty or invalid image file".into());
+    }
+    if meta.len() > MAX_PASTED_IMAGE_BYTES as u64 {
         return Err(format!("image {} exceeds 8MB", resolved.display()));
     }
-    let bytes =
-        std::fs::read(&resolved).map_err(|e| format!("read image {}: {e}", resolved.display()))?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&resolved)
+        .and_then(|file| file.take(MAX_PASTED_IMAGE_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("read image {}: {e}", resolved.display()))?;
+    if bytes.len() > MAX_PASTED_IMAGE_BYTES {
+        return Err(format!("image {} exceeds 8MB", resolved.display()));
+    }
     let mime = match resolved
         .extension()
         .and_then(|e| e.to_str())
@@ -314,10 +401,99 @@ pub fn load_image(
         "svg" => "image/svg+xml",
         _ => "image/png",
     };
-    Ok((
-        mime.to_string(),
-        base64::engine::general_purpose::STANDARD.encode(bytes),
-    ))
+    Ok((mime.to_string(), bytes))
+}
+
+// Bound the whole set, including file paths the CLI will encode itself.
+// 384 KiB of image bytes takes about 512 KiB of base64.
+const MAX_TURN_IMAGE_BYTES: usize = 384 * 1024;
+const MAX_TURN_IMAGES: usize = 8;
+const IMAGE_LIMIT_ERROR: &str = "send_images_too_large";
+
+pub(super) fn prepare_turn_images(
+    images: &[String],
+    workspace: &Path,
+    staging_dir: &Path,
+) -> Result<(Vec<String>, usize), String> {
+    use sha2::{Digest as _, Sha256};
+    use std::collections::HashSet;
+
+    let mut references = HashSet::new();
+    let mut unique = Vec::new();
+    for raw in images {
+        let reference = raw.trim();
+        if !reference.is_empty() && references.insert(reference) {
+            if unique.len() == MAX_TURN_IMAGES {
+                return Err(IMAGE_LIMIT_ERROR.into());
+            }
+            unique.push(reference);
+        }
+    }
+
+    let mut digests = HashSet::new();
+    let mut out = Vec::with_capacity(unique.len());
+    let mut bytes_left = MAX_TURN_IMAGE_BYTES;
+    let mut adjusted = 0;
+    for (index, reference) in unique.iter().enumerate() {
+        let (mime, bytes) = read_image(reference, workspace)?;
+        if !digests.insert(Sha256::digest(&bytes)) {
+            continue;
+        }
+        // Share what is left so one large attachment cannot consume the set.
+        let allowance = bytes_left / (unique.len() - index);
+        if bytes.len() > allowance {
+            let (reduced, ext) = reduce_image(&bytes, allowance)?;
+            adjusted += 1;
+            bytes_left -= reduced.len();
+            out.push(store_image_bytes_in(staging_dir, &reduced, ext)?);
+        } else {
+            bytes_left -= bytes.len();
+            if reference.starts_with("data:") {
+                let ext = match mime.as_str() {
+                    "image/jpeg" => "jpg",
+                    "image/gif" => "gif",
+                    "image/webp" => "webp",
+                    "image/png" => "png",
+                    _ => return Err("unsupported image data URL".into()),
+                };
+                out.push(store_image_bytes_in(staging_dir, &bytes, ext)?);
+            } else {
+                out.push((*reference).to_string());
+            }
+        }
+    }
+    Ok((out, adjusted))
+}
+
+fn reduce_image(bytes: &[u8], allowance: usize) -> Result<(Vec<u8>, &'static str), String> {
+    let image = crate::history::images::decode_oriented(bytes, Some(128 * 1024 * 1024)).ok_or(IMAGE_LIMIT_ERROR)?;
+    let longest = image.width().max(image.height());
+    let mut edge = longest.min(1536);
+    loop {
+        let view = if longest > edge {
+            std::borrow::Cow::Owned(image.thumbnail(edge, edge))
+        } else {
+            std::borrow::Cow::Borrowed(&image)
+        };
+        let mut out = Vec::new();
+        let ext = if view.has_alpha() {
+            view.write_to(Cursor::new(&mut out), image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            "png"
+        } else {
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
+                .encode_image(view.as_ref())
+                .map_err(|e| e.to_string())?;
+            "jpg"
+        };
+        if out.len() <= allowance {
+            return Ok((out, ext));
+        }
+        if edge <= 128 {
+            return Err(IMAGE_LIMIT_ERROR.into());
+        }
+        edge = (edge * 3 / 4).max(128);
+    }
 }
 
 /// Claude stream-json stdin user message with image + text content blocks.

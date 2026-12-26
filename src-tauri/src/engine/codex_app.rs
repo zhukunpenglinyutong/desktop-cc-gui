@@ -502,6 +502,11 @@ fn handle_notification(
         }
     }
     match method {
+        "turn/started" => {
+            if let Some(id) = params.pointer("/turn/id").and_then(Value::as_str) {
+                super::snapshot::identify_codex_turn(&core.run_id, id);
+            }
+        }
         "item/agentMessage/delta" => {
             if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
@@ -797,6 +802,7 @@ fn handle_item(
             }
         }
         "fileChange" => {
+            super::snapshot::codex_changes(&core.run_id, item, completed);
             handle_file_change(core, state, view, item, completed);
         }
         "mcpToolCall" => {
@@ -1451,6 +1457,8 @@ fn handle_file_change(
                 .as_ref()
                 .and_then(|files| files.get(path.as_str()));
             if item["status"] == "completed"
+                && (item.get("changes").is_none() || final_changes.is_some())
+                && !change.is_some_and(|entry| final_file_change_failed(entry))
                 && receipt["isError"] != true
                 && (final_changes.is_none() || change.is_some())
             {
@@ -1545,18 +1553,27 @@ fn mark_result_error(mut result: Value) -> Value {
     result
 }
 
-/// 非命令类完成态 item（`fileChange` / `mcpToolCall` / `dynamicToolCall` /
-/// `imageGeneration`）的工具结果。失败状态（`failed` / `declined`）、
-/// `success: false` 或有效 `error` / `failure` 载荷统一在顶层标 `isError: true`
-/// （覆盖已有的 `false`），正常结果原样透传。
-fn settled_item_result(item: &Value, picked: Value) -> Value {
-    let failed = matches!(
+/// 非命令类 item 的失败信号。工具结果与文件快照必须同样处理完成态中的显式失败。
+pub(super) fn codex_item_failed(item: &serde_json::Value) -> bool {
+    matches!(
         item.get("status").and_then(Value::as_str),
-        Some("failed" | "declined")
+        Some("failed" | "declined" | "cancelled" | "canceled" | "error" | "rejected")
     ) || item.get("success").and_then(Value::as_bool) == Some(false)
-        || is_failure_payload(item.get("error"))
-        || is_failure_payload(item.get("failure"));
-    if failed {
+        || item["isError"] == true
+        || item["is_error"] == true
+        || has_signal_value(item.get("error"))
+        || has_signal_value(item.get("failure"))
+}
+
+/// Legacy changes omit status and inherit completion from the enclosing item.
+/// An explicit unfinished state cannot inherit a successful batch result.
+pub(super) fn final_file_change_failed(change: &Value) -> bool {
+    codex_item_failed(change)
+        || change.get("status").is_some_and(|status| status != "completed")
+}
+
+fn settled_item_result(item: &Value, picked: Value) -> Value {
+    if codex_item_failed(item) {
         mark_result_error(picked)
     } else {
         picked
@@ -2408,6 +2425,9 @@ async fn pump_turn_to_end(
 ) -> Result<(), String> {
     // A compact turn's id may still be in flight on the notification stream.
     view.turn_id = started.turn_id.clone();
+    if let Some(id) = view.turn_id.as_deref() {
+        super::snapshot::identify_codex_turn(&core.run_id, id);
+    }
     let mut interrupt = started.clone();
     server
         .pump(
@@ -3267,7 +3287,7 @@ mod tests {
         let peer = r#"
 const assert = require('node:assert/strict');
 const mode = process.argv[1];
-const resumed = mode !== 'new';
+const resumed = mode === 'resume' || mode === 'decision';
 const methods = ['initialize', resumed ? 'thread/resume' : 'thread/start'];
 if (mode === 'decision') methods.push('thread/turns/list');
 methods.push('turn/start');
@@ -3292,7 +3312,17 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     result = {data: [{id: 'plan-turn', items: [{id: 'plan-1', type: 'plan', text: '# Plan'}]}]};
   } else {
     assert.equal(params.threadId, 'thread-123');
-    assert.equal(params.input[0].text, 'Continue the conversation');
+    if (mode === 'rewind') {
+      assert.ok(params.input[0].text.startsWith('Edited message'));
+      assert.ok(params.input[0].text.includes('Recent answer'));
+      assert.ok(Buffer.byteLength(JSON.stringify(params.input[0].text)) < 25 * 1024);
+      assert.equal(params.input.length, 2);
+      assert.equal(params.input[1].type, 'localImage');
+      assert.ok(params.input[1].path.endsWith('current.png'));
+    } else {
+      assert.equal(params.input[0].text, 'Continue the conversation');
+      assert.equal(params.input.length, 1);
+    }
     assert.equal(params.history, undefined);
     if (resumed) {
       // A plain resumed turn restates Default too: an earlier planning turn
@@ -3310,7 +3340,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   });
 });
 "#;
-        for mode in ["new", "resume", "decision"] {
+        for mode in ["new", "resume", "decision", "rewind"] {
             let mut child = Command::new("node")
                 .args(["-e", peer, mode])
                 .stdin(Stdio::piped())
@@ -3320,13 +3350,18 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                 .expect("protocol test requires the project's Node runtime");
             let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
             let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+            let rewind = mode == "rewind";
             let req = SendRequest {
-                session_id: (mode != "new").then(|| "thread-123".into()),
+                session_id: matches!(mode, "resume" | "decision").then(|| "thread-123".into()),
                 workspace: std::env::temp_dir(),
-                prompt: "Continue the conversation".into(),
+                prompt: if rewind {
+                    format!("Edited message\n\n[CCGUI internal request-tail]\nRecent answer {}", "x".repeat(23 * 1024))
+                } else {
+                    "Continue the conversation".into()
+                },
                 prompt_contributions: Vec::new(),
                 native_compact: false,
-                images: Vec::new(),
+                images: if rewind { vec!["current.png".into()] } else { Vec::new() },
                 model: None,
                 effort: None,
                 service_tier: None,
@@ -4977,6 +5012,95 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                 assert_eq!(result["status"], "completed");
                 assert_eq!(result["details"]["path"], args["path"]);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn file_changes_respect_failure_signals_on_completed_receipts() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for (id, signals, failed) in [
+            ("a", json!({"success":false}), true),
+            ("b", json!({"error":"denied"}), true),
+            ("c", json!({"failure":{"message":"interrupted"}}), true),
+            ("numeric", json!({"error":1}), true),
+            ("flag", json!({"isError":true}), true),
+            ("zero", json!({"failure":0}), false),
+            ("d", json!({"error":null, "failure":[]}), false),
+            ("e", json!({"error":{}, "failure":"  "}), false),
+        ] {
+            let mut item = json!({
+                "type":"fileChange", "id":id, "status":"inProgress",
+                "changes":[{"path":id, "kind":"add", "diff":"ok"}],
+            });
+            handle_item(&core, &mut state, &mut view, &item, false, None);
+            item["status"] = json!("completed");
+            item.as_object_mut()
+                .unwrap()
+                .extend(signals.as_object().unwrap().clone());
+            handle_item(&core, &mut state, &mut view, &item, true, None);
+            let rows = tool_rows(&core, &emitter);
+            let result = &rows.last().unwrap().2;
+            assert_eq!(result["isError"] == true, failed, "{id}");
+            assert_eq!(result.get("details").is_none(), failed, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_batch_does_not_report_unfinished_files_as_edited() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        let mut item = json!({
+            "type":"fileChange", "id":"changes", "status":"inProgress",
+            "changes":[{"path":"file","kind":"add","diff":"same"}],
+        });
+        handle_item(&core, &mut state, &mut view, &item, false, None);
+        item["status"] = json!("completed");
+        item["changes"][0]["status"] = json!("inProgress");
+        handle_item(&core, &mut state, &mut view, &item, true, None);
+        let rows = tool_rows(&core, &emitter);
+        let result = &rows.last().unwrap().2;
+        assert_eq!(result["isError"], true);
+        assert!(result.get("details").is_none());
+    }
+
+    #[tokio::test]
+    async fn status_only_file_change_completion_applies_to_all_planned_paths() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        handle_item(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "type": "fileChange", "id": "legacy", "status": "inProgress",
+                "changes": [
+                    {"path": "me.txt", "diff": "+me"},
+                    {"path": "other.txt", "diff": "+other"},
+                ],
+            }),
+            false,
+            None,
+        );
+        handle_item(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({"type": "fileChange", "id": "legacy", "status": "completed"}),
+            true,
+            None,
+        );
+        let rows = tool_rows(&core, &emitter);
+        assert_eq!(rows.len(), 4);
+        let (starts, receipts) = rows.split_at(2);
+        for (start, receipt) in starts.iter().zip(receipts) {
+            let result = &receipt.2;
+            assert_eq!(result["status"], "completed");
+            assert!(result.get("isError").is_none());
+            assert_eq!(result["details"]["path"], start.1["path"]);
         }
     }
 

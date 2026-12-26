@@ -190,6 +190,7 @@ export function Composer({
     editableRef,
     wrapperRef,
     workspacePath,
+    engine,
     value,
     lastEmittedRef,
     emitChange,

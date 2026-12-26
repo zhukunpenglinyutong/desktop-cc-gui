@@ -45,12 +45,15 @@ pub mod pi_family;
 pub mod pi_family_auth;
 mod pi_family_env;
 pub mod plan_review;
+mod prompt;
 pub mod qoder;
 mod qoder_session;
 mod reader;
 mod registry;
 pub mod resolve;
 mod shell_env;
+/// 每轮文件快照：撤回 / 编辑功能的后盾，见模块文档。
+pub mod snapshot;
 pub mod wsl_transport;
 
 pub(crate) use resolve::command_for_binary;
@@ -76,7 +79,9 @@ pub(crate) use reader::{
 };
 
 use crate::event_sink;
-use serde::{Deserialize, Serialize};
+use prompt::effective_prompt;
+pub use prompt::{PromptContribution, PromptPlacement};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -94,46 +99,32 @@ pub(crate) fn hide_console(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PromptPlacement {
-    SystemTail,
-    RequestTail,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PromptContribution {
-    pub id: String,
-    pub content: String,
-    pub placement: PromptPlacement,
-    pub visibility: String,
-    pub persistence: String,
-}
-
-fn effective_prompt(prompt: &str, contributions: Vec<PromptContribution>) -> String {
-    let mut effective = prompt.to_string();
-    for (placement, label) in [
-        (PromptPlacement::SystemTail, "system-tail"),
-        (PromptPlacement::RequestTail, "request-tail"),
-    ] {
-        for contribution in contributions.iter().filter(|contribution| {
-            matches!(
-                (&contribution.placement, &placement),
-                (PromptPlacement::SystemTail, PromptPlacement::SystemTail)
-                    | (PromptPlacement::RequestTail, PromptPlacement::RequestTail)
-            )
-        }) {
-            if contribution.visibility != "internal" || contribution.content.trim().is_empty() {
-                continue;
-            }
-            effective.push_str("\n\n[CCGUI internal ");
-            effective.push_str(label);
-            effective.push_str("]\n");
-            effective.push_str(&contribution.content);
+/// A few CLI transports pass the entire prompt in argv on Windows.
+#[cfg(windows)]
+fn fit_rewind_context_in_argv(
+    engine: &str,
+    prompt: &str,
+    contributions: &mut [PromptContribution],
+) -> Result<(), String> {
+    use std::io::Write as _;
+    if !matches!(engine, "kimi" | "grok" | "agy" | "minimax") {
+        return Ok(());
+    }
+    let units = prompt.encode_utf16().count()
+        + contributions.iter().map(|part| part.content.encode_utf16().count()).sum::<usize>();
+    if units >= 6_000 {
+        if let Some(context) = contributions.iter_mut().find(|part| part.id == prompt::REWIND_CONTEXT_ID) {
+            let identity = format!("rewind\0{}", context.content);
+            let path = crate::history::reader::write_session_reference(&crate::paths::app_home(), &identity, |output| {
+                output.write_all(context.content.as_bytes()).map_err(|error| error.to_string())
+            })?;
+            context.content = format!(
+                "Resume the conversation before this message. Read the historical context at the local path below, then answer the new user message above.\n{}",
+                path.display(),
+            );
         }
     }
-    effective
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -410,8 +401,12 @@ fn fallback_home() -> PathBuf {
 #[serde(rename_all = "camelCase")]
 pub struct SendResult {
     pub run_id: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub adjusted_images: usize,
     pub session_id: Option<String>,
 }
+
+fn is_zero(value: &usize) -> bool { *value == 0 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineInfo {
@@ -1090,6 +1085,13 @@ async fn send_message_inner_with_sink(
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
 ) -> Result<SendResult, String> {
+    // The empty native-rewind marker is removed by bound_contributions.
+    // Ordinary sends (including stdin follow-ups) have no rewind text cap.
+    let rewind_attachments = prompt::uses_rewind_attachment_budget(&prompt_contributions);
+    if rewind_attachments {
+        prompt::validate_visible_prompt(&prompt)?;
+    }
+    let prompt_contributions = prompt::bound_contributions(prompt_contributions);
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
         || run_id.len() > 128
@@ -1129,6 +1131,7 @@ async fn send_message_inner_with_sink(
         prompt_contributions,
         native_compact,
         image_paths,
+        rewind_attachments,
         model,
         effort,
         permission,
@@ -1143,6 +1146,7 @@ async fn send_message_inner_with_sink(
     )
     .await;
     if result.is_err() {
+        snapshot::discard(&reserved);
         state.processes.remove_reservation(&reserved);
     }
     result
@@ -1348,6 +1352,7 @@ async fn send_reserved(
     prompt_contributions: Vec<PromptContribution>,
     native_compact: Option<bool>,
     image_paths: Option<Vec<String>>,
+    rewind_attachments: bool,
     model: Option<String>,
     effort: Option<String>,
     permission: Option<String>,
@@ -1368,9 +1373,27 @@ async fn send_reserved(
     let engine_for_launch = engine.clone();
     let workspace_for_launch = workspace_path.clone();
     let parked_claude = parked.is_some();
-    let (wsl_tp, mut launch, child_search_path, slash_catalog) =
+    let snapshot_prompt = prompt.clone();
+    let (wsl_tp, mut launch, child_search_path, slash_catalog, adjusted_images) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
+            let (image_paths, adjusted_images) = match image_paths {
+                Some(paths) if rewind_attachments && !paths.is_empty() && wsl_tp.is_none() => {
+                    let (prepared, adjusted) = images::prepare_turn_images(
+                        &paths, Path::new(&workspace_for_launch), &images::pasted_images_dir(),
+                    )?;
+                    (Some(prepared), adjusted)
+                }
+                paths => (paths, 0),
+            };
+            #[cfg(windows)]
+            let prompt_contributions = {
+                let mut contributions = prompt_contributions;
+                if wsl_tp.is_none() && session_id.is_none() {
+                    fit_rewind_context_in_argv(&engine_for_launch, &prompt, &mut contributions)?;
+                }
+                contributions
+            };
             // 授权目录通过启动参数传递。无工具轮次不挂载目录。
             let additional_dirs = if no_tools {
                 Vec::new()
@@ -1408,7 +1431,7 @@ async fn send_reserved(
             } else {
                 None
             };
-            Ok((wsl_tp, launch, resolve::cli_search_path(), slash_catalog))
+            Ok((wsl_tp, launch, resolve::cli_search_path(), slash_catalog, adjusted_images))
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
@@ -1428,23 +1451,42 @@ async fn send_reserved(
         } else {
             None
         };
+        let snapshots = compatible
+            && wsl_tp.is_none()
+            && Arc::ptr_eq(&sink, &state.sink)
+            && !no_tools;
+        if snapshots {
+            snapshot::start(&state.db, &run_id, &engine, &launch.req.workspace,
+                launch.req.session_id.as_deref(), &snapshot_prompt, &run_id);
+        }
         let sent = deliver_to_idle_followup(&state.processes, &waiting, &run_id, payload).await;
         if !matches!(sent, Ok(false)) {
             cleanup_staged_files(&launch.built.cleanup_files);
             if let Some(restore) = &launch.built.mcp_restore {
                 restore.restore();
             }
+            if sent.is_err() && snapshots {
+                snapshot::discard(&run_id);
+            }
             sent?;
             return Ok(SendResult {
                 run_id,
                 session_id: launch.req.session_id,
+                adjusted_images,
             });
+        }
+        if snapshots {
+            snapshot::discard(&run_id);
         }
     }
     if wsl_tp.is_none() && matches!(engine.as_str(), "pi" | "omp") {
         // 只向登录 shell 查询当前引擎配置中的变量：PI 用 $VAR，OMP 用裸名字。
         // 只注入这次子进程；WSL 不带本机 env，跳过。
         pi_family_env::apply(&mut launch.built.command, &engine).await;
+    }
+    if wsl_tp.is_none() && Arc::ptr_eq(&sink, &state.sink) && !no_tools {
+        snapshot::start(&state.db, &run_id, &engine, &launch.req.workspace,
+            launch.req.session_id.as_deref(), &snapshot_prompt, &run_id);
     }
     // Eligible local OMP turns run on the shared long-lived `omp --mode acp`
     // daemon: single process across sessions & workspaces, zero cold start on
@@ -1470,7 +1512,7 @@ async fn send_reserved(
             reader_abort,
             Some(spec),
         )
-        .await;
+        .await.map(|result| SendResult { adjusted_images, ..result });
     }
     // Non-daemon OMP send (including workspace extensions): close any idle
     // handle in the resident daemon so `--resume` never collides with the
@@ -1533,7 +1575,7 @@ async fn send_reserved(
             reader_abort,
             None,
         )
-        .await;
+        .await.map(|result| SendResult { adjusted_images, ..result });
     }
     let (mut command, extra_cleanup, skip_local_cwd) = match &wsl_tp {
         Some(tp) => {
@@ -1648,6 +1690,7 @@ async fn send_reserved(
                         return Ok(SendResult {
                             run_id,
                             session_id: Some(session_id.to_string()),
+                            adjusted_images,
                         });
                     }
                 }
@@ -1803,6 +1846,7 @@ async fn send_reserved(
     Ok(SendResult {
         run_id,
         session_id: launch.built.preassigned_session_id,
+        adjusted_images,
     })
 }
 
@@ -1952,6 +1996,7 @@ async fn send_host_stream(
     };
     let _ = reader_abort.set(task.abort_handle());
     Ok(SendResult {
+        adjusted_images: 0,
         run_id,
         session_id: resume_session_id,
     })

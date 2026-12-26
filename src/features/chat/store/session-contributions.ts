@@ -1,4 +1,5 @@
 import type { PromptContribution } from "@ccgui/plugin-sdk";
+import { promptStringBytes, REWIND_ATTACHMENTS_ID, REWIND_CONTEXT_ID } from "./rewind-context";
 import { isPromptContributionActive, isPromptContributionConfirmed, promptContributionOwner } from "@/features/plugins/runtime/hooks";
 
 interface ContributionScope {
@@ -15,6 +16,9 @@ export type SessionContributions = Record<string, ContributionScope>;
 /** Capacity bounds: ids kept per scope, scopes kept overall (oldest evicted). */
 const PER_SCOPE_LIMIT = 32;
 const SCOPE_LIMIT = 64;
+// Includes the IPC envelope and the markers added by the engine. Keep in
+// sync with engine/prompt.rs. The host reserves a separate replay allowance.
+const MAX_CONTRIBUTION_BYTES = 16 * 1024;
 
 function withdrawalContribution(pluginId: string): PromptContribution {
   const subject = pluginId
@@ -122,7 +126,23 @@ export function prepareSessionContributions(
   const withdrawals = Object.entries(resets)
     .filter(([owner, notice]) => !owners.has(owner) && !isPromptContributionConfirmed(notice))
     .map(([, notice]) => notice);
-  const promptContributions = withdrawals.length > 0 ? [...withdrawals, ...contributed] : contributed;
+  const available = [...withdrawals, ...contributed];
+  const freshSet = new Set(fresh);
+  const admitted = new Set<PromptContribution>();
+  let bytesLeft = MAX_CONTRIBUTION_BYTES;
+  for (const contribution of [
+    ...withdrawals,
+    ...contributed.filter((part) => freshSet.has(part)),
+    ...contributed.filter((part) => !freshSet.has(part)).reverse(),
+  ]) {
+    if (contribution.id === REWIND_CONTEXT_ID || contribution.id === REWIND_ATTACHMENTS_ID || !contribution.content.trim()
+      || contribution.id.length + contribution.content.length > bytesLeft) continue;
+    const bytes = 96 + promptStringBytes(contribution.id) + promptStringBytes(contribution.content);
+    if (bytes > bytesLeft) continue;
+    bytesLeft -= bytes;
+    admitted.add(contribution);
+  }
+  const promptContributions = available.filter((part) => admitted.has(part));
   if (!changed) return { promptContributions, next: null };
   const next = { ...all, [scope]: { remembered, resets, overflowed } };
   const scopes = Object.keys(next);
@@ -139,8 +159,9 @@ export function migrateSessionContributions(
   engine: string,
   workspacePath: string,
   sessionId: string,
+  fromScope?: string,
 ): SessionContributions | null {
-  const from = sessionContributionScope(engine, null, workspacePath);
+  const from = fromScope ?? sessionContributionScope(engine, null, workspacePath);
   const pending = all[from];
   if (!pending) return null;
   const to = sessionContributionScope(engine, sessionId, workspacePath);
@@ -170,5 +191,21 @@ export function forgetSessionContributions(
   if (!(scope in all)) return null;
   const next = { ...all };
   delete next[scope];
+  return next;
+}
+
+/** Remove pending scopes even when their tab has already been closed. */
+export function forgetWorkspaceContributions(
+  all: SessionContributions,
+  workspacePath: string,
+  removed: ReadonlySet<string>,
+): SessionContributions {
+  const next = { ...all };
+  for (const scope of Object.keys(next)) {
+    const separator = scope.startsWith("pending:") ? scope.indexOf(":", "pending:".length) : -1;
+    if (removed.has(scope) || (separator !== -1 && scope.slice(separator + 1) === workspacePath)) {
+      delete next[scope];
+    }
+  }
   return next;
 }

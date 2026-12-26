@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -12,6 +12,9 @@ import {
 } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
+import { watchTab, type OwnershipLease } from "../store/ownership";
+import { sendSizeError } from "../store/rewind-context";
+import type { SendOptions } from "../store/types";
 import type { PrepareFollow } from "./send-follow";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
 
@@ -66,6 +69,41 @@ export function useComposerActions({
   const submit = useCallback(
     (value: string) => {
       if (!active || (!value.trim() && images.length === 0)) return;
+      const state = useChatStore.getState();
+      if (state.forkingByKey[sessionKey]) return;
+      const consume = () => {
+        recordPrompt(value);
+        setDraft(sessionKey, "");
+        clearImages();
+      };
+      const dispatch = (prompt: string, options?: SendOptions) => {
+        const sizeError = sendSizeError(prompt, images, !!state.bySession[sessionKey]?.rewindAttachments);
+        if (sizeError) {
+          setSessionError(sessionKey, t(sizeError));
+          return;
+        }
+        const resume = prepareFollow?.();
+        if (streaming) {
+          queueMessage(prompt, images, options, active);
+          consume();
+          resume?.();
+          return;
+        }
+        const text = state.drafts[sessionKey];
+        const paths = state.composerAttachments[sessionKey]?.images;
+        void send(prompt, images, {
+          ...options,
+          isCurrent: () => {
+            const current = useChatStore.getState();
+            return current.drafts[sessionKey] === text
+              && current.composerAttachments[sessionKey]?.images === paths
+              && !current.bySession[sessionKey]?.streaming && !current.streamingByKey[sessionKey];
+          },
+          onAccepted: consume,
+        }, active).then((accepted) => {
+          if (accepted) resume?.();
+        });
+      };
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
@@ -91,41 +129,27 @@ export function useComposerActions({
           setSessionError(sessionKey, t(refusal));
           return;
         }
-      }
-      if (appCommand?.command === "new") {
-        startNewChat(active.workspacePath, undefined, () => {
-          recordPrompt(value);
-          setDraft(sessionKey, "");
-          clearImages();
-        });
+        // The task rides the queue with its flag, so a drained turn still
+        // drives the machine instead of silently running text-only.
+        dispatch(appCommand.arg, { computerUse: true });
         return;
       }
-      recordPrompt(value);
-      setDraft(sessionKey, "");
-      clearImages();
+      if (appCommand?.command === "new") {
+        startNewChat(active.workspacePath, undefined, consume);
+        return;
+      }
       // App commands are handled locally; catalog commands take precedence.
       if (appCommand?.command === "compact" && active.sessionId && !streaming) {
+        consume();
         void compactContext(sessionKey);
         return;
       }
       if (appCommand?.command === "mcp") {
+        consume();
         useMcpPanel.getState().openPanel();
         return;
       }
-      const computerUse = appCommand?.command === "cua";
-      const prompt = computerUse ? appCommand.arg : value;
-      const options = computerUse ? { computerUse: true } : undefined;
-      const resume = prepareFollow?.();
-      if (streaming) {
-        // Queue acceptance is synchronous. Automatic drain is not a second
-        // user action and must respect a later pause.
-        queueMessage(prompt, images, options, active);
-        resume?.();
-        return;
-      }
-      void send(prompt, images, options, active).then(accepted => {
-        if (accepted) resume?.();
-      });
+      dispatch(value);
     },
     [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t, prepareFollow],
   );
@@ -163,7 +187,7 @@ export function useComposerActions({
   // other file becomes an @mention at the caret — same as the file tree's
   // "+" — so its content stays live instead of a frozen sandbox copy.
   const routeIncomingPaths = useCallback(
-    (paths: string[]) => {
+    (paths: string[], insertMentions = true) => {
       if (paths.length === 0) return;
       const imagePaths: string[] = [];
       const mentionPaths: string[] = [];
@@ -171,7 +195,7 @@ export function useComposerActions({
         const ext = path.split(".").pop()?.toLowerCase() ?? "";
         (IMAGE_EXTENSIONS.includes(ext) ? imagePaths : mentionPaths).push(path);
       }
-      if (mentionPaths.length > 0) {
+      if (insertMentions && mentionPaths.length > 0) {
         const input = composerInputRef.current;
         if (input) {
           input.focus();
@@ -184,12 +208,27 @@ export function useComposerActions({
   );
 
   // "Add → Files and folders": native multi-picker.
+  const picker = useRef<OwnershipLease | null>(null);
+  useLayoutEffect(() => () => {
+    picker.current?.release();
+    picker.current = null;
+  }, [sessionKey]);
   const handleAddAttachments = useCallback(() => {
+    if (picker.current?.isCurrent()) return;
+    const owner = watchTab(sessionKey);
+    picker.current = owner;
     void (async () => {
-      const picked = await pickFiles(t("chat.addFilesFolders"));
-      routeIncomingPaths(picked);
+      try {
+        const picked = await pickFiles(t("chat.addFilesFolders"));
+        // Images follow the upload move log. A mention needs the original
+        // mounted editor, whose ref can now point at a different tab.
+        routeIncomingPaths(picked, owner.isCurrent());
+      } finally {
+        owner.release();
+        if (picker.current === owner) picker.current = null;
+      }
     })();
-  }, [t, routeIncomingPaths]);
+  }, [t, routeIncomingPaths, sessionKey]);
 
   const handleStop = useCallback(() => void interrupt(active), [interrupt, active]);
   const handlePickSkills = useCallback(

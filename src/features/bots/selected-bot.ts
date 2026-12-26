@@ -2,11 +2,12 @@ import { useCallback } from "react";
 import { create } from "zustand";
 import type { BotAvatar } from "@/lib/ipc";
 import { readStoredJson, writeStored } from "@/lib/storage";
+import { createOwnershipRegistry, type OwnershipLease } from "@/features/chat/store/ownership";
 import { avatarFromLegacyIcon } from "./bot-avatar-model";
 
 /**
  * Per-thread pinned bot, persisted across restarts. Draft tabs (no session id
- * yet) share the `${root}::draft` slot; when the engine stamps a native session
+ * yet) use an engine-scoped draft slot; when the engine stamps a native session
  * id, `migrateSelectedBot` moves the entry onto the real key so the selection
  * survives the draft → session transition.
  *
@@ -20,8 +21,23 @@ const STORAGE_KEY = "ccgui-next.selectedBotByThread:v1";
 /** v1 key: agent picks. Read once and converted, never written back. */
 const LEGACY_STORAGE_KEY = "ccgui-next.selectedAgentByThread:v1";
 const DRAFT_SESSION = "draft";
+const selections = createOwnershipRegistry();
+// Keep the legacy numeric snapshot on the live pick only. An empty slot
+// has no retained history; asynchronous callers use watchSelectedBot.
+const version = Symbol("selectionVersion");
+let nextVersion = 0;
+
+function replaceSelection(key: string) {
+  selections.invalidate(key);
+  return ++nextVersion;
+}
+
+function versioned(bot: SelectedBot, revision: number): SelectedBot {
+  return Object.defineProperty({ ...bot }, version, { value: revision });
+}
 
 export interface SelectedBot {
+  readonly [version]?: number;
   id: string;
   name: string;
   title?: string;
@@ -35,7 +51,8 @@ export interface SelectedBot {
   assembledAt?: number;
 }
 
-export function selectedBotKey(root: string, sessionId: string | null): string {
+export function selectedBotKey(root: string, sessionId: string | null, engine?: string): string {
+  if (sessionId === null && engine) return `${root}::${DRAFT_SESSION}:${engine}`;
   return `${root}::${sessionId ?? DRAFT_SESSION}`;
 }
 
@@ -98,10 +115,12 @@ function loadInitial(): Record<string, SelectedBot> {
 interface SelectedBotState {
   byThread: Record<string, SelectedBot>;
   select(key: string, bot: SelectedBot): void;
+  restore(key: string, bot: SelectedBot): void;
   /** Merge fields into an existing pick (used to freeze the prompt block). */
   patch(key: string, patch: Partial<SelectedBot>): void;
   clear(key: string): void;
-  migrate(root: string, sessionId: string): void;
+  migrate(from: string, to: string): void;
+  clearWorkspaceDrafts(root: string): void;
   /** Drop a bot from every thread (a deleted bot must not stay pinned). */
   forgetBot(botId: string): void;
 }
@@ -115,29 +134,53 @@ function persist(
 
 const useSelectedBotStore = create<SelectedBotState>((set, get) => ({
   byThread: loadInitial(),
-  select: (key, bot) =>
-    set((s) => persist({ ...s.byThread, [key]: { ...bot, block: undefined } })),
+  select: (key, bot) => {
+    const pick = versioned({ ...bot, block: undefined }, replaceSelection(key));
+    set((s) => persist({ ...s.byThread, [key]: pick }));
+  },
+  restore: (key, bot) => {
+    const pick = versioned(bot, replaceSelection(key));
+    set((s) => persist({ ...s.byThread, [key]: pick }));
+  },
   patch: (key, patch) =>
     set((s) => {
       const current = s.byThread[key];
       if (!current) return s;
-      return persist({ ...s.byThread, [key]: { ...current, ...patch } });
+      return persist({ ...s.byThread, [key]: versioned({ ...current, ...patch }, current[version] ?? 0) });
     }),
   clear: (key) =>
     set((s) => {
+      replaceSelection(key);
       if (!(key in s.byThread)) return s;
       const next = { ...s.byThread };
       delete next[key];
       return persist(next);
     }),
-  migrate: (root, sessionId) =>
+  migrate: (from, to) =>
     set((s) => {
-      const draftKey = selectedBotKey(root, null);
-      const nextKey = selectedBotKey(root, sessionId);
-      const bot = s.byThread[draftKey];
-      if (!bot || s.byThread[nextKey]) return s;
-      const next = { ...s.byThread, [nextKey]: bot };
-      delete next[draftKey];
+      const bot = s.byThread[from];
+      if (from === to || s.byThread[to]) return s;
+      selections.invalidate(from);
+      selections.invalidate(to);
+      if (!bot) return s;
+      const next = { ...s.byThread, [to]: versioned(bot, ++nextVersion) };
+      delete next[from];
+      return persist(next);
+    }),
+  clearWorkspaceDrafts: (root) =>
+    set((s) => {
+      const draft = selectedBotKey(root, null);
+      const belongs = (key: string) => key === draft || key.startsWith(draft + ":");
+      for (const key of selections.keys()) {
+        if (belongs(key)) selections.invalidate(key);
+      }
+      const keys = Object.keys(s.byThread).filter(belongs);
+      if (!keys.length) return s;
+      const next = { ...s.byThread };
+      for (const key of keys) {
+        replaceSelection(key);
+        delete next[key];
+      }
       return persist(next);
     }),
   forgetBot: (botId) => {
@@ -146,14 +189,15 @@ const useSelectedBotStore = create<SelectedBotState>((set, get) => ({
     const next: Record<string, SelectedBot> = {};
     for (const [key, bot] of Object.entries(byThread)) {
       if (bot.id !== botId) next[key] = bot;
+      else replaceSelection(key);
     }
     set(persist(next));
   },
 }));
 
 /** Hook for the composer pickers: the bot pinned to this thread. */
-export function useSelectedBot(root: string, sessionId: string | null) {
-  const key = selectedBotKey(root, sessionId);
+export function useSelectedBot(root: string, sessionId: string | null, engine?: string) {
+  const key = selectedBotKey(root, sessionId, engine);
   const bot = useSelectedBotStore((s) => s.byThread[key] ?? null);
   const selectEntry = useSelectedBotStore((s) => s.select);
   const clearEntry = useSelectedBotStore((s) => s.clear);
@@ -171,8 +215,27 @@ export function useSelectedBot(root: string, sessionId: string | null) {
 export function getSelectedBot(
   root: string,
   sessionId: string | null,
+  engine?: string,
 ): SelectedBot | null {
-  return useSelectedBotStore.getState().byThread[selectedBotKey(root, sessionId)] ?? null;
+  return useSelectedBotStore.getState().byThread[selectedBotKey(root, sessionId, engine)] ?? null;
+}
+
+export function watchSelectedBot(root: string, sessionId: string | null, engine?: string): OwnershipLease {
+  return selections.watch(selectedBotKey(root, sessionId, engine));
+}
+
+export function selectionLeaseCountForTests(): number {
+  return selections.count();
+}
+
+/** @deprecated Use watchSelectedBot for ownership, including empty slots. */
+export function getSelectedBotSelectionVersion(
+  root: string,
+  sessionId: string | null,
+  engine?: string,
+): number {
+  const pick = getSelectedBot(root, sessionId, engine);
+  return pick ? pick[version] ?? 0 : nextVersion;
 }
 
 /** Non-hook select, the write half of getSelectedBot (send path, tests). */
@@ -180,14 +243,23 @@ export function selectSelectedBot(
   root: string,
   sessionId: string | null,
   bot: SelectedBot,
+  engine?: string,
 ): void {
-  useSelectedBotStore.getState().select(selectedBotKey(root, sessionId), bot);
+  useSelectedBotStore.getState().select(selectedBotKey(root, sessionId, engine), bot);
+}
+
+/** Move a saved draft's exact selection, including its frozen prompt. */
+export function restoreSelectedBot(root: string, sessionId: string | null, bot: SelectedBot | null, engine?: string): void {
+  const store = useSelectedBotStore.getState();
+  const key = selectedBotKey(root, sessionId, engine);
+  if (!bot) { store.clear(key); return; }
+  store.restore(key, bot);
 }
 
 /** Non-hook clear for the send path (e.g. a built-in pick whose catalog
  *  entry was disabled since). */
-export function clearSelectedBot(root: string, sessionId: string | null): void {
-  useSelectedBotStore.getState().clear(selectedBotKey(root, sessionId));
+export function clearSelectedBot(root: string, sessionId: string | null, engine?: string): void {
+  useSelectedBotStore.getState().clear(selectedBotKey(root, sessionId, engine));
 }
 
 /** Freeze the assembled prompt block onto this thread's pick. */
@@ -195,22 +267,31 @@ export function freezeSelectedBotBlock(
   root: string,
   sessionId: string | null,
   block: string,
+  engine?: string,
 ): void {
   useSelectedBotStore
     .getState()
-    .patch(selectedBotKey(root, sessionId), { block, assembledAt: Date.now() });
+    .patch(selectedBotKey(root, sessionId, engine), { block, assembledAt: Date.now() });
 }
 
 /** Drop the frozen block so the next send re-assembles it (刷新上下文). */
-export function refreshSelectedBotBlock(root: string, sessionId: string | null): void {
+export function refreshSelectedBotBlock(root: string, sessionId: string | null, engine?: string): void {
   useSelectedBotStore
     .getState()
-    .patch(selectedBotKey(root, sessionId), { block: undefined, assembledAt: undefined });
+    .patch(selectedBotKey(root, sessionId, engine), { block: undefined, assembledAt: undefined });
 }
 
 /** Move a draft-tab selection onto the freshly stamped native session id. */
-export function migrateSelectedBot(root: string, sessionId: string): void {
-  useSelectedBotStore.getState().migrate(root, sessionId);
+export function migrateSelectedBot(root: string, sessionId: string, engine?: string): void {
+  useSelectedBotStore.getState().migrate(selectedBotKey(root, null, engine), selectedBotKey(root, sessionId));
+}
+
+export function retargetSelectedBot(root: string, fromEngine: string, toEngine: string): void {
+  useSelectedBotStore.getState().migrate(selectedBotKey(root, null, fromEngine), selectedBotKey(root, null, toEngine));
+}
+
+export function clearWorkspaceDraftBots(root: string): void {
+  useSelectedBotStore.getState().clearWorkspaceDrafts(root);
 }
 
 /** Forget a deleted bot everywhere it was pinned. */

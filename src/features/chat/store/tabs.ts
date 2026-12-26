@@ -16,12 +16,13 @@ import {
   resolveLaunchModel,
   resolveSessionProvider,
   settledRuns,
+  type SessionState,
 } from "./stream";
 import { effectivePermission } from "./permissions";
-import { getSelectedBot } from "@/features/bots/selected-bot";
+import { clearSelectedBot, getSelectedBot, restoreSelectedBot, retargetSelectedBot } from "@/features/bots/selected-bot";
 import { botById } from "@/features/bots/bot-store";
 import { engineSupportsMemory } from "@/features/bots/memory";
-import { isEmptyAttachments, moveComposerState, resolveAttachmentKey } from "./attachments";
+import { dropComposerState, isEmptyAttachments, moveComposerState, resolveAttachmentKey, retargetComposerState } from "./attachments";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
@@ -40,6 +41,7 @@ import type { StoreGet, StoreSet } from "./context";
 export interface TabDeps {
   set: StoreSet;
   get: StoreGet;
+  invalidateQueuePreparation?: (key: string) => void;
   /** 离开一个会话（关标签 / 切走）时的钩子：后台复盘用它补一次收尾
    *  （features/bots/memory-review.ts）。 */
   sessionEnded?: (engine: string, sessionId: string, workspacePath: string) => void;
@@ -66,6 +68,23 @@ export interface TabHelpers {
   forgetClosedTabs: (keys: Set<string>) => void;
 }
 
+/** History is shared with the original conversation. Clear engine-specific
+ * hints only on the migrated copies: effort can fall back to any older row. */
+function retargetSession(source: SessionState): SessionState {
+  return {
+    ...source,
+    activeModel: null,
+    requestedModel: null,
+    reportedModel: null,
+    activeProvider: null,
+    activeEffort: null,
+    responseCheck: null,
+    messages: source.messages.map((row) =>
+      row.effort || row.model ? { ...row, effort: null, model: null } : row,
+    ),
+  };
+}
+
 export function createTabActions(
   deps: TabDeps,
 ): TabHelpers &
@@ -83,7 +102,7 @@ export function createTabActions(
     const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
     const session = get().bySession[key];
     if (get().streamingByKey[key] || session?.loading) return;
-    const selectedBot = getSelectedBot(tab.workspacePath, tab.sessionId);
+    const selectedBot = getSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
     const pinnedBot = selectedBot ? botById(selectedBot.id) : null;
     const memoryBot =
       pinnedBot &&
@@ -264,6 +283,36 @@ export function createTabActions(
     });
   }
 
+  function clearUnsentRewind(state: ChatStore, key: string): Partial<ChatStore> {
+    if (state.streamingByKey[key] || state.bySession[key]?.streaming
+      || !(state.bySession[key]?.rewindAttachments || state.bySession[key]?.continuation)) return {};
+    const bySession = { ...state.bySession };
+    const drafts = { ...state.drafts };
+    delete bySession[key];
+    delete drafts[key];
+    return {
+      bySession,
+      drafts,
+      ...dropComposerState(state, [key]),
+    };
+  }
+
+  function clearNativeRewindDraft(state: ChatStore, key: string): Partial<ChatStore> {
+    const current = state.bySession[key];
+    if (state.streamingByKey[key] || current?.streaming
+      || !(current?.rewindAttachments || current?.continuation)) return {};
+    const bySession = { ...state.bySession };
+    const { rewindAttachments: _rewindAttachments, continuation: _continuation, ...history } = current;
+    bySession[key] = history;
+    const drafts = { ...state.drafts };
+    delete drafts[key];
+    return {
+      bySession,
+      drafts,
+      ...dropComposerState(state, [key]),
+    };
+  }
+
   let trimScheduled = false;
   function onClosedTabChange(state: ChatStore, prev: ChatStore) {
     const moved = state.composerAttachmentMoves !== prev.composerAttachmentMoves;
@@ -327,8 +376,25 @@ export function createTabActions(
     );
     if (idx < 0) return;
     const openTabs = s.openTabs.filter((_, i) => i !== idx);
-    set({ openTabs });
-    rememberClosedTab(sessionKey(engine, sessionId, workspacePath));
+    const key = sessionKey(engine, sessionId, workspacePath);
+    const rewind = sessionId === null
+      ? clearUnsentRewind(s, key)
+      : clearNativeRewindDraft(s, key);
+    const closePreview = s.pendingRevert?.engine === engine && s.pendingRevert.sessionId === sessionId;
+    // A pending tab's key is immediately reusable by the next new chat in
+    // this workspace/engine. Retire in-flight attachment work with the tab so
+    // a late paste cannot attach to that replacement draft.
+    const attachmentState = sessionId === null
+      ? {
+          ...dropComposerState(s, [key]),
+          // Preserve saved ordinary draft images while retiring late uploads.
+          // Unsent rewind images still follow clearUnsentRewind.
+          composerAttachments: rewind.composerAttachments ?? s.composerAttachments,
+        }
+      : {};
+    set({ openTabs, ...rewind, ...attachmentState, ...(closePreview ? { pendingRevert: null, revertPreview: null } : {}) });
+    if (sessionId === null && rewind.bySession) clearSelectedBot(workspacePath, null, engine);
+    if (sessionId !== null || !rewind.bySession) rememberClosedTab(key);
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       // activateTab 会为这个被关掉的会话触发一次 sessionEnded。
       activateTab(openTabs[Math.min(idx, openTabs.length - 1)] ?? null);
@@ -388,20 +454,26 @@ export function createTabActions(
       }
       const usesWorkspaceEngine = Boolean(engineOverride || preferred);
       const engine = engineOverride ?? (preferred || state.activeEngine);
+      const pendingKey = sessionKey(engine, null, workspacePath);
+      let restoredDraft: typeof state.parkedPendingChats[string] | undefined;
+      if (state.forkingByKey[pendingKey]) return;
       if (engine !== state.activeEngine) writeStored(ENGINE_PREF_KEY, engine);
       // Before activation: callers clear center surfaces and the /new draft here.
       onOpened?.();
       // One pending chat per workspace+engine: re-focus it instead of
       // piling up empty "new" tabs.
       const previous = get().active;
-      set((s) => {
-        const existing = s.openTabs.find(
+      set((current) => {
+        const existing = current.openTabs.find(
           (t) =>
             t.sessionId === null &&
             t.engine === engine &&
             t.workspacePath === workspacePath,
         );
-        const tab: ActiveSession = existing ?? {
+        const clean = existing ? {} : clearUnsentRewind(current, pendingKey);
+        const s = { ...current, ...clean };
+        const saved = existing ? undefined : s.parkedPendingChats[pendingKey];
+        const tab: ActiveSession = existing ?? saved?.tab ?? {
           engine,
           sessionId: null,
           workspacePath,
@@ -429,6 +501,17 @@ export function createTabActions(
               ? null
               : s.pendingRuntimeSwitch;
         persistTabs(openTabs, tab);
+        if (saved) {
+          restoredDraft = saved;
+          const parkedPendingChats = { ...s.parkedPendingChats };
+          delete parkedPendingChats[pendingKey];
+          return {
+            ...clean, openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch,
+            parkedPendingChats,
+            drafts: saved.draft ? { ...s.drafts, [pendingKey]: saved.draft } : s.drafts,
+            composerAttachments: saved.attachments ? { ...s.composerAttachments, [pendingKey]: saved.attachments } : s.composerAttachments,
+          };
+        }
         // 没有标签页时贴的图（composerAttachments[""]）同样交给这个会话。
         // 图片能合并去重、不会丢，所以总是搬（不像草稿要让位给已有文字）。
         // 无标签页输入框正显示着时（!s.active），即使图还没保存完也记一笔
@@ -447,12 +530,13 @@ export function createTabActions(
         // 整个 drafts 对象的订阅者无谓重渲染。
         const unbound = s.drafts[UNBOUND_DRAFT_KEY];
         if (!unbound || s.drafts[newKey] !== undefined) {
-          return { openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, ...attachments };
+          return { ...clean, openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, ...attachments };
         }
         const drafts = { ...s.drafts, [newKey]: unbound };
         delete drafts[UNBOUND_DRAFT_KEY];
-        return { openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, drafts, ...attachments };
+        return { ...clean, openTabs, active: tab, activeEngine: engine, unavailableNewChat: null, pendingRuntimeSwitch, drafts, ...attachments };
       });
+      if (restoredDraft) restoreSelectedBot(workspacePath, null, restoredDraft.selectedBot ?? null, engine);
       // New-chat entry points (sidebar, ⌘N, workspace plus) skip activateTab,
       // so announce the switch here — otherwise plugins keep the previous
       // session's provider/model (and its sessionId) as the active one.
@@ -474,6 +558,7 @@ export function createTabActions(
 
     closeTab: (engine, sessionId, workspacePath) => {
       if (getConversationModeState().isTabCloseBlocked(sessionKey(engine, sessionId, workspacePath), workspacePath)) return;
+      deps.invalidateQueuePreparation?.(sessionKey(engine, sessionId, workspacePath));
       dispatchSessionClosed(
         sessionLifecycleBase(get, { engine, sessionId, workspacePath }),
       );
@@ -507,133 +592,69 @@ export function createTabActions(
     },
 
     setActiveEngine: (engine) => {
-      const current = get().active;
-      if (current && getConversationModeState().isTabCloseBlocked(
-        sessionKey(current.engine, current.sessionId, current.workspacePath), current.workspacePath,
-      )) return;
-      writeStored(ENGINE_PREF_KEY, engine);
-      // Plugins follow the active engine through `session://activated`; the
-      // picker is one of the ways it changes. Only the retarget below actually
-      // changes what the active tab runs (a tab with a real session keeps its
-      // own engine, and a first turn still in flight is left alone), so that
-      // is exactly what gets announced.
-      const before = get();
-      const beforeActive = before.active;
-      const retargets =
-        !!beforeActive &&
-        beforeActive.sessionId === null &&
-        beforeActive.engine !== engine &&
-        !before.bySession[
-          sessionKey(beforeActive.engine, null, beforeActive.workspacePath)
-        ]?.streaming;
-      set((s) => {
-        const active = s.active;
-        // A pending (never-sent) tab has no backend session yet, so it
-        // follows the picker: retarget it to the newly selected engine.
-        // Otherwise the chip shows the new CLI while sends still go to the
-        // engine the tab was created with.
-        if (!active || active.sessionId !== null || active.engine === engine) {
-          return { activeEngine: engine };
-        }
-        const oldKey = sessionKey(active.engine, null, active.workspacePath);
-        // First turn still in flight (native id not yet assigned): event
-        // routing is keyed to the old engine, so leave the tab untouched.
-        if (s.bySession[oldKey]?.streaming) return { activeEngine: engine };
-        const newKey = sessionKey(engine, null, active.workspacePath);
-        const existing = s.openTabs.find(
-          (t) =>
-            !sameTab(
-              t,
-              active.engine,
-              active.sessionId,
-              active.workspacePath,
-            ) &&
-            t.sessionId === null &&
-            t.engine === engine &&
-            t.workspacePath === active.workspacePath,
-        );
-        // Carry unsent drafts / session state over to the new key.
-        const bySession = { ...s.bySession };
-        const drafts = { ...s.drafts };
-        if (bySession[oldKey] && !bySession[newKey])
-          bySession[newKey] = bySession[oldKey];
-        delete bySession[oldKey];
-        // The text the user is looking at belongs to the tab the picker is
-        // retargeting, so it wins over an empty destination draft. A
-        // destination that already holds typed text keeps it (the tab was
-        // folded into, not replaced), but an empty string is not a draft.
-        if (drafts[oldKey] !== undefined) {
-          if (!drafts[newKey]) drafts[newKey] = drafts[oldKey];
-          delete drafts[oldKey];
-        }
-        // Un-sent attachments belong to the tab being retargeted, exactly like
-        // its draft: the pending tab keeps its pictures across the switch.
-        const attachments = moveComposerState(s, oldKey, newKey);
-        let openTabs: ActiveSession[];
-        let nextActive: ActiveSession;
-        if (existing) {
-          // A pending tab for this engine+workspace already exists: fold
-          // into it instead of stacking a duplicate.
-          openTabs = s.openTabs.filter(
-            (t) =>
-              !sameTab(
-                t,
-                active.engine,
-                active.sessionId,
-                active.workspacePath,
-              ),
-          );
-          nextActive = existing;
-        } else {
-          // Engine retarget: the old engine's model/effort overrides don't
-          // apply to the new one — drop them so defaults resolve fresh.
-          nextActive = {
-            ...active,
-            engine,
-            model: undefined,
-            effort: undefined,
-            provider: undefined,
-          };
-          openTabs = s.openTabs.map((t) =>
-            sameTab(t, active.engine, active.sessionId, active.workspacePath)
-              ? nextActive
-              : t,
-          );
-        }
-        persistTabs(openTabs, nextActive);
-        return {
-          activeEngine: engine,
-          openTabs,
-          active: nextActive,
-          bySession,
-          drafts,
-          ...attachments,
-          pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, oldKey, newKey),
-          streamingByKey: moveSessionFlag(s.streamingByKey, oldKey, newKey),
-          pendingRuntimeSwitch: {
-            sourceEngine: active.engine,
-            targetEngine: engine,
-            sourceSessionId: active.sessionId,
-            targetSessionId: null,
-            workspacePath: active.workspacePath,
-          },
-          retryingByKey: moveSessionFlag(s.retryingByKey, oldKey, newKey),
-        };
-      });
-      if (retargets) {
-        const nextActive = get().active;
-        if (nextActive) prewarmOmpSession(nextActive);
-        emitSessionActivated(
-          engine,
-          null,
-          sessionSelection(
-            get(),
-            engine,
-            null,
-            nextActive?.workspacePath ?? beforeActive.workspacePath,
-          ),
-        );
+      const s = get();
+      const active = s.active;
+      if (active) {
+        const currentKey = tabKey(active);
+        const destinationKey = sessionKey(engine, null, active.workspacePath);
+        if (s.forkingByKey[currentKey] || s.forkingByKey[destinationKey]
+          || getConversationModeState().isTabCloseBlocked(currentKey, active.workspacePath)) return;
       }
+      writeStored(ENGINE_PREF_KEY, engine);
+      // Established sessions and first turns awaiting an id keep their engine.
+      if (!active || active.sessionId !== null || active.engine === engine || running(s, tabKey(active))) {
+        set({ activeEngine: engine });
+        return;
+      }
+
+      const { workspacePath } = active;
+      const from = tabKey(active);
+      const to = sessionKey(engine, null, workspacePath);
+      const existing = s.openTabs.find((tab) => sameTab(tab, engine, null, workspacePath));
+      const destination = s.bySession[to];
+      // A pending draft owns all of its state, including an assistant or
+      // rewind context with no visible text. Switching to it is only focus.
+      const occupied = s.drafts[to] || destination?.continuation || destination?.rewindAttachments ||
+        !isEmptyAttachments(s.composerAttachments[to]) || getSelectedBot(workspacePath, null, engine) ||
+        running(s, to) || destination?.queue.length || destination?.messages.length;
+      if (occupied) {
+        activateTab(existing ?? { engine, sessionId: null, workspacePath });
+        return;
+      }
+      if (!existing && s.parkedPendingChats[to]) {
+        s.startNewChat(workspacePath, engine);
+        return;
+      }
+
+      // An existing empty destination retains its own tab overrides. A new
+      // tab starts with the destination engine's defaults.
+      const nextActive = existing ?? { engine, sessionId: null, workspacePath };
+      const openTabs = existing
+        ? s.openTabs.filter((tab) => tabKey(tab) !== from)
+        : s.openTabs.map((tab) => tabKey(tab) === from ? nextActive : tab);
+      const bySession = { ...s.bySession };
+      const source = bySession[from];
+      if (source) bySession[to] = retargetSession(source);
+      delete bySession[from];
+      const drafts = { ...s.drafts };
+      if (drafts[from] !== undefined) drafts[to] = drafts[from];
+      delete drafts[from];
+
+      persistTabs(openTabs, nextActive);
+      set({
+        activeEngine: engine, openTabs, active: nextActive, bySession, drafts,
+        ...retargetComposerState(s, from, to),
+        pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, from, to),
+        streamingByKey: moveSessionFlag(s.streamingByKey, from, to),
+        retryingByKey: moveSessionFlag(s.retryingByKey, from, to),
+        pendingRuntimeSwitch: {
+          sourceEngine: active.engine, targetEngine: engine,
+          sourceSessionId: null, targetSessionId: null, workspacePath,
+        },
+      });
+      retargetSelectedBot(workspacePath, active.engine, engine);
+      prewarmOmpSession(nextActive);
+      emitSessionActivated(engine, null, sessionSelection(get(), engine, null, workspacePath));
     },
   };
 }

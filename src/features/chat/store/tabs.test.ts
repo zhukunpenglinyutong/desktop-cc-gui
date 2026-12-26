@@ -5,7 +5,7 @@ import { deriveActiveMonitorItems, selectActiveMonitorStatuses } from "../active
 import { handleEngineEvents, type EngineEventDeps } from "./engine-events";
 import type { ActiveSession } from "./persistence";
 import { EMPTY_SESSION, type SessionState } from "./stream";
-import { dropComposerState, NO_ATTACHMENT_MOVES } from "./attachments";
+import { dropComposerState, NO_ATTACHMENT_MOVES, resolveAttachmentKey } from "./attachments";
 import { createTabActions } from "./tabs";
 import type { ChatStore } from "./types";
 
@@ -38,7 +38,9 @@ function setup(tabs: ActiveSession[], bySession: Record<string, SessionState>) {
     pendingPlanReviewsByKey: {},
     streamingByKey: {},
     retryingByKey: {},
+    forkingByKey: {},
     drafts: {},
+    parkedPendingChats: {},
     composerAttachments: {},
     composerAttachmentMoves: NO_ATTACHMENT_MOVES,
     unseen: {},
@@ -251,5 +253,63 @@ describe("OMP ACP daemon prewarm and close lifecycle", () => {
 
     actions.closeTab("omp", "s1", "/ws");
     expect(closeOmp).toHaveBeenCalledWith("s1");
+  });
+});
+
+describe("closing an unsent native rewind draft", () => {
+  it("clears composer text and images but retains the native branch history", () => {
+    const tab = { engine: "claude", sessionId: "native-rewind", workspacePath: "/ws" };
+    const key = "claude/native-rewind";
+    const history = [{ seq: 1, role: "user" as const, text: "persisted prefix", ts: null }];
+    const { store, actions } = setup([tab], { [key]: {
+      ...EMPTY_SESSION, messages: history, rewindAttachments: true, continuation: "private edit context",
+    } });
+    store.setState({
+      drafts: { [key]: "unsent edit" },
+      composerAttachments: { [key]: { images: ["image://draft"], previews: {}, error: null } },
+    });
+    actions.closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+    expect(store.getState().drafts[key]).toBeUndefined();
+    expect(store.getState().composerAttachments[key]).toBeUndefined();
+    expect(store.getState().bySession[key].messages).toEqual(history);
+    expect(store.getState().bySession[key].continuation).toBeUndefined();
+    expect(store.getState().bySession[key].rewindAttachments).toBeUndefined();
+    actions.focusTab(tab.engine, tab.sessionId, tab.workspacePath);
+    expect(store.getState().bySession[key].messages).toEqual(history);
+    expect(store.getState().drafts[key]).toBeUndefined();
+    expect(store.getState().composerAttachments[key]).toBeUndefined();
+  });
+
+  it("preserves a streaming native branch's current composer when its tab closes", () => {
+    const tab = { engine: "claude", sessionId: "streaming-rewind", workspacePath: "/ws" };
+    const key = "claude/streaming-rewind";
+    const { store, actions } = setup([tab], { [key]: { ...EMPTY_SESSION, rewindAttachments: true, streaming: true } });
+    const attachments = { images: ["image://next"], previews: {}, error: null };
+    store.setState({ drafts: { [key]: "next prompt" }, composerAttachments: { [key]: attachments }, streamingByKey: { [key]: true } });
+    actions.closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+    expect(store.getState().drafts[key]).toBe("next prompt");
+    expect(store.getState().composerAttachments[key]).toBe(attachments);
+  });
+});
+
+describe("closing a pending chat with an attachment upload in flight", () => {
+  it("retires the reusable draft key so a late paste cannot attach to its replacement", () => {
+    const tab = { engine: "claude", sessionId: null, workspacePath: "/ws" };
+    const key = "new:claude:/ws";
+    const { store, actions } = setup([tab], {});
+    const attachments = { images: ["image://saved"], previews: {}, error: null };
+    store.setState({ drafts: { [key]: "edit draft" }, composerAttachments: { [key]: attachments } });
+    const uploadStartedAt = store.getState().composerAttachmentMoves.seq;
+    actions.closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+
+    expect(store.getState().composerAttachmentMoves.log.at(-1)).toEqual({
+      removed: new Set([key]),
+      workspace: undefined,
+      seq: 1,
+    });
+    actions.startNewChat(tab.workspacePath, tab.engine);
+    expect(store.getState().drafts[key]).toBe("edit draft");
+    expect(store.getState().composerAttachments[key]).toBe(attachments);
+    expect(resolveAttachmentKey(store.getState().composerAttachmentMoves, key, uploadStartedAt)).toBeNull();
   });
 });

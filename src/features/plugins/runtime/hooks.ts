@@ -264,15 +264,20 @@ export async function collectBeforeTurnContributions(
       captureOwners.set(registeredCapture, origin);
       internalMessageCaptures.push(registeredCapture);
     }
-    for (const contribution of result.promptContributions ?? []) {
-      const content = contribution.content;
+    if (!Array.isArray(result.promptContributions)) continue;
+    for (const contribution of result.promptContributions) {
+      // A boxed ID or custom serializer can change identity between the
+      // host's reserved-ID check and IPC serialization.
+      const id = contribution?.id;
+      const content = contribution?.content;
+      if (typeof id !== "string" || typeof content !== "string") continue;
       const contributionBytes = encoder.encode(content).byteLength;
       if (usedBytes + contributionBytes > maxBytes) continue;
       usedBytes += contributionBytes;
       // A plugin may reuse one source object across registrations or workspaces.
       // Snapshot the admitted fields so rebinding it cannot revive cached work.
       const admitted: PromptContribution = {
-        id: contribution.id,
+        id,
         content,
         placement: contribution.placement,
         visibility: contribution.visibility,

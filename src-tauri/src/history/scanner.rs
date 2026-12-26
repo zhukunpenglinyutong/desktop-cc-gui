@@ -170,6 +170,92 @@ fn gather_candidates(workspaces: &[String], _db: &crate::db::Db) -> Result<Vec<C
     Ok(candidates)
 }
 
+fn discovered_under(candidate: &Path, root: &Path) -> bool {
+    if same_or_child(candidate, root) {
+        return true;
+    }
+    // The CLI and workspace picker can use different drive casing or the
+    // Win32 verbatim prefix for the same directory.
+    #[cfg(windows)]
+    if let (Ok(candidate), Ok(root)) = (candidate.canonicalize(), root.canonicalize()) {
+        return same_or_child(&candidate, &root);
+    }
+    false
+}
+
+/// Index a just-announced session on first use. CLI session ids can arrive
+/// before the periodic scan or even before the transcript is on disk.
+pub(crate) fn index_discovered_session(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    workspace: Option<&str>,
+    validate: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<Option<PathBuf>, String> {
+    if session_id.is_empty() || !crate::config::ENGINES.contains(&engine) {
+        return Ok(None);
+    }
+    let registered = db.workspace_paths()?;
+    let roots = match workspace.filter(|path| !path.is_empty()) {
+        Some(path) if Path::new(path).is_absolute()
+            && registered.iter().any(|root| discovered_under(Path::new(path), Path::new(root))) =>
+        {
+            vec![path.to_string()]
+        }
+        Some(_) => return Ok(None),
+        None => registered,
+    };
+    if roots.is_empty() {
+        return Ok(None);
+    }
+
+    let _scan = SCAN_LOCK.lock();
+    if let Some(existing) = super::reader::session_meta_by_id(db, engine, session_id)? {
+        let path = PathBuf::from(existing.file_path);
+        if stat_signature(&path).is_some() {
+            validate(&path)?;
+            return Ok(Some(path));
+        }
+    }
+    let candidates = gather_candidates(&roots, db)?;
+    let mut pi_aliases = std::collections::BTreeMap::new();
+    if candidates.iter().any(|candidate| candidate.engine == "pi") {
+        pi_aliases = crate::workspace_extensions::pi_aliases(db)?;
+        pi_aliases.retain(|root, _| !roots.contains(root));
+    }
+    let candidate = candidates.into_iter()
+        .filter(|candidate| candidate.engine == engine)
+        .find_map(|mut candidate| {
+            let (id, cwd) = match (candidate.known_id.take(), candidate.known_workspace.take()) {
+                (Some(id), Some(cwd)) => (id, cwd),
+                _ => identify_head(engine, &candidate.path)?,
+            };
+            let cwd = if engine == "pi" {
+                pi_aliases.get(&cwd).cloned().unwrap_or(cwd)
+            } else {
+                cwd
+            };
+            if id != session_id || !roots.iter().any(|root| discovered_under(Path::new(&cwd), Path::new(root))) {
+                return None;
+            }
+            candidate.known_id = Some(id);
+            candidate.known_workspace = Some(cwd);
+            Some(candidate)
+        });
+    let Some(candidate) = candidate else { return Ok(None); };
+    validate(&candidate.path)?;
+    let Some(signature) = stat_signature(&candidate.path) else { return Ok(None); };
+    let (hashes, frame_signature) = db.accepted_internal_frames(engine, session_id)?;
+    let frames = crate::db::AcceptedFrameSet { hashes, signature: frame_signature };
+    let accepted = HashMap::from([(engine.to_string(), HashMap::from([(session_id.to_string(), frames)]))]);
+    let row = prepare_candidate(&candidate, signature, &HashMap::new(), &HashSet::new(), &roots, &pi_aliases, &accepted)?;
+    if let Some(row) = row {
+        upsert_rows(db, &[row], &HashSet::new(), None, false, false)?;
+        return Ok(Some(candidate.path));
+    }
+    Ok(None)
+}
+
 /// Stat every candidate and fold (path, size, mtime) into one signature. The
 /// recorded accepted-frame table signature folds in too: recording a new frame
 /// identity changes derived history without touching any session file, and a
@@ -849,9 +935,10 @@ fn prune_stale_sessions(db: &crate::db::Db) -> Result<bool, String> {
 fn upsert_rows(
     db: &crate::db::Db,
     rows: &[PreparedUpsert],
-    tier1: &Tier1,
-    advance_signature: bool,
+    codex_reindex: &HashSet<String>,
+    signature: Option<&str>,
     advance_title_version: bool,
+    refresh_compactions: bool,
 ) -> Result<(), String> {
     let mut conn = db.0.lock();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -903,7 +990,7 @@ fn upsert_rows(
             ],
         )
         .map_err(|e| e.to_string())?;
-        if row.engine == "codex" && tier1.codex_reindex.contains(&row.session_id) {
+        if row.engine == "codex" && codex_reindex.contains(&row.session_id) {
             // The source stat didn't change. Let the regular indexer replace
             // old message roles and remove superseded seqs after this commit.
             tx.execute(
@@ -913,11 +1000,11 @@ fn upsert_rows(
             .map_err(|e| e.to_string())?;
         }
     }
-    if advance_signature {
+    if let Some(signature) = signature {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES('stat_signature', ?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            rusqlite::params![tier1.signature],
+            rusqlite::params![signature],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -928,7 +1015,7 @@ fn upsert_rows(
             [TITLE_VERSION],
         )
         .map_err(|e| e.to_string())?;
-        if tier1.compaction_version.as_deref() != Some(COMPACTION_VERSION) {
+        if refresh_compactions {
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES('compaction_version', ?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1046,9 +1133,10 @@ fn scan_inner(
     upsert_rows(
         db,
         &rows,
-        &tier1,
-        retitle_complete && native_titles_complete,
+        &tier1.codex_reindex,
+        (retitle_complete && native_titles_complete).then_some(tier1.signature.as_str()),
         retitle_complete,
+        tier1.compaction_version.as_deref() != Some(COMPACTION_VERSION),
     )?;
     prune_missing_file_sessions(db, &candidates)?;
     prune_stale_sessions(db)?;
@@ -1899,6 +1987,43 @@ pub(super) mod tests {
         assert!(error.contains("no such table"), "{error}");
         drop(db);
         std::fs::remove_dir_all(&home).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn opens_and_indexes_a_new_codex_rollout_before_the_periodic_scan() -> Result<(), String> {
+        let home = scratch_dir(&format!("fresh-codex-{}", uuid::Uuid::new_v4()));
+        let guard = HomeGuard::set(&home);
+        let workspace = home.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        register_workspace(&db, "workspace", &workspace);
+
+        // Discover in the same active home as the CLI, without reading a
+        // user's configured home in this test.
+        let saved = std::env::var_os("CODEX_HOME");
+        std::env::set_var("CODEX_HOME", home.join(".codex"));
+        let rollout = home.join(".codex").join("sessions").join(format!("rollout-2026-12-07T00-00-00-{id}.jsonl"));
+        std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":workspace}});
+        let message = serde_json::json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":[{"type":"input_text","text":"first real turn"}],
+        }});
+        std::fs::write(&rollout, format!("{meta}\n{message}\n")).unwrap();
+
+        assert!(super::super::reader::session_meta_by_id(&db, "codex", &id)?.is_none());
+        let page = super::super::reader::load_session_page_blocking(&db, "codex", &id, None, None, false);
+        match saved {
+            Some(path) => std::env::set_var("CODEX_HOME", path),
+            None => std::env::remove_var("CODEX_HOME"),
+        }
+        assert_eq!(page?.messages[0].text, "first real turn");
+        assert_eq!(super::super::reader::session_file_path(&db, "codex", &id)?, rollout);
+        assert!(super::super::reader::session_meta_by_id(&db, "claude", &id)?.is_none());
+        drop(db);
+        drop(guard);
+        std::fs::remove_dir_all(&home).ok();
         Ok(())
     }
 
