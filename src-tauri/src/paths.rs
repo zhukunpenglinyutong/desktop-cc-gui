@@ -1,5 +1,40 @@
 use std::path::PathBuf;
 
+/// Resolve a path through any existing junction/symlink prefix while keeping
+/// a not-yet-created leaf intact. Portable mode creates its home lazily, so a
+/// plain `canonicalize` would reject valid new directories. Returning `None`
+/// fails closed when an existing prefix cannot be resolved.
+fn canonicalize_existing_prefix(path: &std::path::Path) -> Option<PathBuf> {
+    use std::io::ErrorKind::NotFound;
+
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match std::fs::canonicalize(current) {
+            Ok(mut resolved) => {
+                if !resolved.is_dir() {
+                    return None;
+                }
+                for component in missing.iter().rev() {
+                    resolved.push(component);
+                }
+                return Some(resolved);
+            }
+            Err(error) if error.kind() == NotFound => {
+                // A dangling link also reports NotFound when followed. Only
+                // append components that really are absent from the parent.
+                if std::fs::symlink_metadata(current).err()?.kind() != NotFound {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+        let name = current.file_name()?.to_owned();
+        missing.push(name);
+        current = current.parent()?;
+    }
+}
+
 fn read_portable_app_home() -> Option<PathBuf> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let path = exe_dir.join("portable-data.json");
@@ -9,7 +44,10 @@ fn read_portable_app_home() -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
     }
-    let path = PathBuf::from(raw);
+    validate_portable_home(PathBuf::from(raw), &home_dir())
+}
+
+fn validate_portable_home(path: PathBuf, home: &std::path::Path) -> Option<PathBuf> {
     // A portable home must be absolute: a relative path would resolve against
     // whatever directory the process happened to launch from and scatter app
     // data across machines.
@@ -20,7 +58,16 @@ fn read_portable_app_home() -> Option<PathBuf> {
     // assetProtocol scope statically denies only `$HOME/.ccgui-next`, so an
     // in-home portable dir (e.g. ~/portable-ccgui/data) would let webview JS
     // read provider API keys and session history through the asset: protocol.
-    if path.starts_with(home_dir()) {
+    // Lexical `starts_with` misses a portable path outside `$HOME` that is a
+    // junction/symlink into it. Resolve both sides before applying the asset
+    // protocol boundary. Parent-directory components are rejected because a
+    // missing leaf cannot otherwise be normalized without touching the disk.
+    if path.components().any(|c| c == std::path::Component::ParentDir) {
+        return None;
+    }
+    let resolved_path = canonicalize_existing_prefix(&path)?;
+    let resolved_home = canonicalize_existing_prefix(home)?;
+    if resolved_path.starts_with(&resolved_home) {
         return None;
     }
     Some(path)
@@ -187,5 +234,55 @@ mod owner_only_tests {
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod portable_home_tests {
+    use super::{canonicalize_existing_prefix, validate_portable_home};
+
+    #[test]
+    fn existing_and_missing_directories_use_the_same_canonical_root() {
+        let root = std::env::temp_dir().join(format!("ccgui-portable-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let outside = root.join("home-other");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let resolved = std::fs::canonicalize(&home).unwrap();
+        assert_eq!(canonicalize_existing_prefix(&home).unwrap(), resolved);
+        let child = home.join("missing").join("data");
+        let resolved_child = canonicalize_existing_prefix(&child).unwrap();
+        assert_eq!(resolved_child, resolved.join("missing").join("data"));
+        assert!(resolved_child.starts_with(&resolved));
+        #[cfg(windows)]
+        assert!(resolved_child.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(validate_portable_home(home.clone(), &home), None);
+        assert_eq!(validate_portable_home(child.clone(), &home), None);
+        assert_eq!(validate_portable_home(outside.clone(), &home), Some(outside.clone()));
+        let new_home = outside.join("data");
+        assert_eq!(validate_portable_home(new_home.clone(), &home), Some(new_home.clone()));
+        assert!(!new_home.exists());
+        assert_eq!(validate_portable_home(new_home.join("..").join("other"), &home), None);
+        std::fs::write(&new_home, b"file").unwrap();
+        assert_eq!(validate_portable_home(new_home.join("child"), &home), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_portable_home_rejects_link_into_user_home() {
+        let root = std::env::temp_dir().join(format!("ccgui-portable-link-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let outside = root.join("portable");
+        let link = root.join("link");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        assert_eq!(validate_portable_home(link.clone(), &home), None);
+        assert_eq!(validate_portable_home(link.join("missing"), &home), None);
+        assert_eq!(validate_portable_home(link.clone(), &outside), Some(link.clone()));
+        std::fs::remove_dir(&home).unwrap();
+        assert_eq!(validate_portable_home(link.join("missing"), &outside), None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

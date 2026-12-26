@@ -119,6 +119,8 @@ struct TaskLedger {
     retired: std::collections::VecDeque<(String, TaskReport)>,
 }
 
+const MAX_LIVE_TASKS: usize = 256;
+
 impl TaskLedger {
     fn retire(&mut self, id: &str, task: TaskReport) {
         if self.retired.len() == 256 {
@@ -227,6 +229,14 @@ impl TaskLedger {
             return false;
         }
         if task.live() && same.is_some_and(|old| !old.live()) {
+            return false;
+        }
+        // Terminal reports stay in current for deduplication. Only a live
+        // predecessor already occupies a slot, including a paused task.
+        if task.live()
+            && !previous.is_some_and(TaskReport::live)
+            && self.current.values().filter(|task| task.live()).count() >= MAX_LIVE_TASKS
+        {
             return false;
         }
         let arm_stop = subtype == "task_notification" && status == "stopped"
@@ -2373,6 +2383,43 @@ mod tests {
         let settled = super::super::activity::snapshot(&[id.to_string()]);
         super::super::activity::end(id);
         assert!(settled[0].tools.is_empty(), "a failed command is no longer running");
+    }
+
+    #[test]
+    fn task_ledger_caps_live_generations_even_when_a_retired_id_is_reused() {
+        let mut ledger = TaskLedger::default();
+        let mut out = Vec::new();
+        let report = |id: usize, run: &str, status: &str| serde_json::json!({
+            "task_id": id.to_string(), "run_id": run, "status": status,
+        });
+        ledger.report(report(256, "old", "completed"), true, &mut out);
+        for id in 0..256 {
+            let status = if id == 0 { "paused" } else { "running" };
+            ledger.report(report(id, "a", status), true, &mut out);
+        }
+        let live = |ledger: &TaskLedger| ledger.current.values().filter(|t| t.live()).count();
+        assert_eq!(live(&ledger), 256);
+        out.clear();
+        ledger.report(report(257, "new", "running"), true, &mut out);
+        ledger.report(report(256, "new", "running"), true, &mut out);
+        assert!(out.is_empty());
+        assert!(!ledger.current.contains_key("257"));
+        assert_eq!(ledger.current["256"].run.as_deref(), Some("old"));
+
+        // Replacing a live generation consumes no extra slot. Its old run
+        // cannot reclaim ownership even when a later terminal frees space.
+        ledger.report(report(1, "b", "running"), true, &mut out);
+        assert_eq!(ledger.current["1"].run.as_deref(), Some("b"));
+        assert_eq!(live(&ledger), 256);
+        ledger.report(report(0, "a", "completed"), true, &mut out);
+        assert_eq!(live(&ledger), 255);
+        ledger.report(report(1, "a", "running"), true, &mut out);
+        ledger.report(report(256, "old", "running"), true, &mut out);
+        assert_eq!(ledger.current["1"].run.as_deref(), Some("b"));
+        assert_eq!(live(&ledger), 255);
+        ledger.report(report(256, "new", "running"), true, &mut out);
+        assert_eq!(ledger.current["256"].run.as_deref(), Some("new"));
+        assert_eq!(live(&ledger), 256);
     }
 
     #[test]

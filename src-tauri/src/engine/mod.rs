@@ -2025,13 +2025,18 @@ async fn control_claude_task_in_registry(
     }
 
     let entry = registry.get(session_id).ok_or("The CLI task has ended")?;
-    let expected_run = task_run_id.filter(|id| !id.trim().is_empty());
-    let call = tool_use_id.filter(|id| !id.trim().is_empty());
+    if task_run_id.is_none() && tool_use_id.is_none()
+        || [task_run_id, tool_use_id].into_iter().flatten().any(|id| id.trim().is_empty())
+    {
+        return Err("The CLI task has ended".into());
+    }
     let owner = activity::claude_task_owner(&entry.run_id, task_id)
         .filter(|o| {
-            (expected_run.is_some() || call.is_some())
-                && o.task_run_id.as_deref() == expected_run
-                && o.tool_use_id.as_deref() == call
+            // A call can be reused across runs. Require the run when known,
+            // and accept a call alone only for a runless owner. The pipe
+            // rechecks the captured generation after waiting for stdin.
+            o.task_run_id.as_deref() == task_run_id
+                && tool_use_id.is_none_or(|call| o.tool_use_id.as_deref() == Some(call))
         })
         .ok_or("The CLI task has ended")?;
     let id = format!("ccgui-task-{}", uuid::Uuid::new_v4());
@@ -4175,46 +4180,50 @@ mod retry_lifecycle_tests {
         registry.insert("claude-task-session".into(), entry.clone());
         registry.insert(activity_run.into(), entry.clone());
         activity::begin(activity_run, "claude", pid);
+        let control = |stop, run, call| control_claude_task_in_registry(
+            &registry, "claude-task-session", "task1", run, stop, call,
+        );
+        feed(serde_json::json!({"type":"system","subtype":"task_started","task_id":"task1",
+            "tool_use_id":"legacy","is_backgrounded":true}));
+        let permit = entry.stdin.as_ref().unwrap().lock().await;
+        let mut call_only = Box::pin(control(false, None, Some("legacy")));
+        std::future::poll_fn(|cx| {
+            assert!(call_only.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
         feed(serde_json::json!({"type":"system","subtype":"task_started","task_id":"task1",
             "run_id":"runA","tool_use_id":"callA","is_backgrounded":true}));
-        let permit = entry.stdin.as_ref().unwrap().lock().await;
-        let control = |stop, run, call| control_claude_task_in_registry(
-            &registry, "claude-task-session", "task1", Some(run), stop, Some(call),
-        );
-        let mut read = Box::pin(control(false, "runA", "callA"));
-        let mut stop = Box::pin(control(true, "runA", "callA"));
+        let mut read = Box::pin(control(false, Some("runA"), Some("callA")));
+        let mut stop = Box::pin(control(true, Some("runA"), Some("callA")));
+        let mut run_only = Box::pin(control(true, Some("runA"), None));
         std::future::poll_fn(|cx| {
             assert!(read.as_mut().poll(cx).is_pending());
             assert!(stop.as_mut().poll(cx).is_pending());
+            assert!(run_only.as_mut().poll(cx).is_pending());
             std::task::Poll::Ready(())
         }).await;
         feed(serde_json::json!({"type":"system","subtype":"task_notification","task_id":"task1",
             "tool_use_id":"callA","status":"failed"}));
         feed(serde_json::json!({"type":"system","subtype":"task_started","task_id":"task1",
-            "run_id":"runB","tool_use_id":"callB","is_backgrounded":true}));
+            "run_id":"runB","tool_use_id":"callA","is_backgrounded":true}));
         feed(serde_json::json!({"type":"system","subtype":"task_progress","task_id":"task1","run_id":"runA"}));
         assert!(!activity::owns_claude_task(activity_run, "task1", Some("runA")));
         assert!(activity::owns_claude_task(activity_run, "task1", Some("runB")));
         drop(permit);
-        assert_eq!(read.await.unwrap_err(), "The CLI task has ended");
-        assert_eq!(stop.await.unwrap_err(), "The CLI task has ended");
-
-        for call in [None, Some(""), Some("callA")] {
-            let error = control_claude_task_in_registry(
-                &registry, "claude-task-session", "task1", Some("runB"), true, call,
-            ).await.unwrap_err();
-            assert_eq!(error, "The CLI task has ended");
+        let (legacy, read, stop, run_only) = tokio::join!(call_only, read, stop, run_only);
+        for result in [legacy, read, stop, run_only] {
+            assert_eq!(result.unwrap_err(), "The CLI task has ended");
         }
-        let rejected = control_claude_task_in_registry(
-            &registry,
-            "claude-task-session",
-            "task1",
-            Some("runA"),
-            true,
-            Some("callB"),
-        )
-        .await;
-        assert_eq!(rejected.unwrap_err(), "The CLI task has ended");
+
+        // The same call id now denotes a different run. Even a request
+        // submitted after the switch must not target it by call alone.
+        for (run, call) in [
+            (None, None), (Some(" "), Some("")), (None, Some("callA")),
+            (Some(""), Some("callA")), (Some("runB"), Some(" ")),
+            (Some("runA"), Some("callA")), (Some("runB"), Some("callB")),
+        ] {
+            assert_eq!(control(true, run, call).await.unwrap_err(), "The CLI task has ended");
+        }
 
         // A stale frame in the pipe would have an unresolvable request id.
         let next = "claude-task-registry-next";
@@ -4230,7 +4239,7 @@ mod retry_lifecycle_tests {
                 assert!(!registry.resolve_pending_rpc_reply(activity_run, "outstanding", Ok(Value::Null)));
             }
             let reply = if stop { serde_json::json!({"stopped":true}) } else { serde_json::json!({"output":"OK"}) };
-            let mut request = Box::pin(control(stop, "runB", "callB"));
+            let mut request = Box::pin(control(stop, Some("runB"), (turn == next).then_some("callA")));
             let line = tokio::select! {
                 result = &mut request => panic!("control failed before frame: {result:?}"),
                 line = lines.next_line() => line.unwrap().expect("control request line"),

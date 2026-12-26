@@ -78,6 +78,56 @@ describe("SwimlanePanel", () => {
     } finally { interrupt.mockRestore(); native.mockRestore(); }
   });
 
+  it.each([
+    { toolCallId: undefined, nativeTaskRunAmbiguous: false },
+    { toolCallId: "call-a", nativeTaskRunAmbiguous: true },
+  ])("separates disabled task stop from explicit session stop for an unsafe native binding %o", async binding => {
+    const active = { engine: "claude", sessionId: "unsafe-stop", workspacePath: "/repo" };
+    const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    const messages: Message[] = [
+      { seq: 1, role: "tool", text: "Bash", ts: null, toolCallId: "call-a", args: { command: "sleep 10", run_in_background: true } },
+      { seq: 2, role: AGENT_STATUS_ROLE, text: "", ts: null, result: { claudeTask: { id: "task-a", tool_use_id: "call-a", status: "running" } } },
+    ];
+    const graph = runSteps.deriveSessionRunGraph(messages, [], true, "claude");
+    expect(graph.backgroundTasks[0].nativeTaskId).toBe("task-a");
+    const derive = vi.spyOn(runSteps, "deriveSessionRunGraph").mockReturnValue({
+      ...graph, backgroundTasks: [{ ...graph.backgroundTasks[0], ...binding }],
+    });
+    const control = vi.spyOn(ipc, "controlClaudeTask").mockResolvedValue({});
+    const interrupt = vi.spyOn(useChatStore.getState(), "interrupt").mockResolvedValueOnce(false).mockResolvedValue(true);
+    const setStreaming = (streaming: boolean) => useChatStore.setState({
+      active, bySession: { [key]: { ...EMPTY_SESSION, streaming, messages } },
+    });
+    try {
+      setStreaming(true);
+      renderPanel();
+      act(() => container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:1"]')!.click());
+      const actions = () => [...drawer().querySelectorAll<HTMLButtonElement>("footer button")];
+      expect(actions().map(b => [b.title, b.disabled])).toEqual([
+        [i18n.t("subagents.stopUnavailable"), true],
+        [i18n.t("subagents.stopScope"), false],
+      ]);
+      const [task, session] = actions();
+      expect(session.textContent).toContain(i18n.t("subagents.stopSessionAction"));
+      await act(async () => task.click());
+      expect(interrupt).not.toHaveBeenCalled();
+      await act(async () => session.click());
+      expect(drawer().textContent).toContain(i18n.t("subagents.stopUnavailable"));
+      expect(session.disabled).toBe(false);
+      await act(async () => session.click());
+      expect(interrupt.mock.calls).toEqual([[active], [active]]);
+      expect(drawer().textContent).toContain(i18n.t("subagents.stopRequested"));
+      expect(session.disabled).toBe(true);
+      expect(control).not.toHaveBeenCalled();
+      act(() => setStreaming(false));
+      expect(actions()).toEqual([task]);
+    } finally {
+      derive.mockRestore();
+      control.mockRestore();
+      interrupt.mockRestore();
+    }
+  });
+
   it("keeps a sibling background task and foreground turn active after stopping one Claude task", async () => {
     const active = { engine: "claude", sessionId: "sibling-stop", workspacePath: "/repo" };
     const control = vi.spyOn(ipc, "controlClaudeTask").mockResolvedValue({});
@@ -93,6 +143,7 @@ describe("SwimlanePanel", () => {
     try {
       renderPanel();
       act(() => container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:2"]')!.click());
+      expect(drawer().querySelectorAll("footer button")).toHaveLength(1);
       const stop = [...drawer().querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes(i18n.t("subagents.stopAction")))!;
       await act(async () => stop.click());
 
@@ -397,14 +448,15 @@ describe("SwimlanePanel", () => {
       useChatStore.setState({ active, bySession: { "claude/reused-task": { ...EMPTY_SESSION, messages, streaming: true } } });
       renderPanel();
       await act(async () => container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:1"]')!.click());
-      const buttons = [...drawer().querySelectorAll("button")].filter(button =>
-        button.textContent?.includes(i18n.t("subagents.stopAction")));
+      const buttons = [...drawer().querySelectorAll<HTMLButtonElement>("footer button")];
       if (failed) {
         expect(drawer().textContent).toContain(i18n.t("subagents.status.failed"));
         expect(buttons).toHaveLength(0);
       } else {
-        expect(buttons).toHaveLength(1);
+        expect(buttons).toHaveLength(2);
         expect(buttons[0].disabled).toBe(true);
+        expect(buttons[1].title).toBe(i18n.t("subagents.stopScope"));
+        expect(buttons[1].disabled).toBe(false);
         await act(async () => buttons[0].click());
       }
       expect(control).not.toHaveBeenCalled();

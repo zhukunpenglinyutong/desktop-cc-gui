@@ -111,9 +111,10 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
   const [liveOutputUnavailable, setLiveOutputUnavailable] = useState(false);
   const present = useIsPresent();
   const { nativeTaskId, nativeTaskRunId, nativeTaskRunAmbiguous, toolCallId } = taskBinding(node) ?? {};
+  const canStopTask = !!nativeTaskId && !!toolCallId && !nativeTaskRunAmbiguous;
   const task = present && node.lane === "background" ? node.task : undefined;
   const history = useTaskHistoryOutput(target, task);
-  const liveTask = task?.state === "active" && !nativeTaskRunAmbiguous && toolCallId ? nativeTaskId : undefined;
+  const liveTask = task?.state === "active" && canStopTask ? nativeTaskId : undefined;
   useEffect(() => {
     if (!liveTask || !toolCallId || target.engine !== "claude" || !target.sessionId) return;
     const session = target.sessionId;
@@ -150,7 +151,7 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
   const engine = CLI_DISPLAY_NAMES[target.engine] ?? target.engine;
   const model = node.lane === "subagent" ? node.agent.model : undefined;
   const role = node.lane === "subagent" ? node.agent.subagentType : node.lane === "background" ? node.task.taskType : undefined;
-  const stopKey = nativeTaskId ? taskControlKey(node.key, nativeTaskId, nativeTaskRunId, toolCallId) : taskControlKey(node.key);
+  const stopKey = canStopTask ? taskControlKey(node.key, nativeTaskId, nativeTaskRunId, toolCallId) : taskControlKey(node.key);
   const feedback = stop.state?.key === stopKey ? stop.state.status : undefined;
   const { startedAtMs, endedAtMs } = node;
   const hasElapsed = startedAtMs !== undefined && (node.state === "active" || endedAtMs !== undefined);
@@ -239,16 +240,18 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
           }]} />
         )}
       </div>
-      <footer className="flex min-w-0 shrink-0 items-center gap-1.5 border-t border-separator-border bg-background-primary-default px-3 py-2 sm:px-4">
+      <footer className="flex min-w-0 shrink-0 flex-wrap items-center gap-1.5 border-t border-separator-border bg-background-primary-default px-3 py-2 sm:px-4">
         <span className="min-w-0 truncate rounded-md bg-background-secondary-default px-1.5 py-0.5 text-caption-2-medium leading-4 text-text-secondary" title={engine}>{engine}</span>
         {model && <ModelBadge model={model} />}
         {role && role !== model && <span title={role} className="min-w-0 truncate text-caption-2-regular text-text-tertiary">{role}</span>}
         {steps && <span className="shrink-0 text-caption-2-regular tabular-nums text-text-tertiary">{steps}</span>}
         {node.lane !== "main" && node.state === "active" && (
-          <div className="ml-auto shrink-0">
+          <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1.5">
             <SwimlaneStopButton stop={stop} nodeKey={node.key} nativeTaskId={nativeTaskId} nativeTaskRunId={nativeTaskRunId}
               toolCallId={toolCallId} nativeTaskRunAmbiguous={nativeTaskRunAmbiguous} />
-            {!nativeTaskId && sessionStreaming && <SwimlaneStopButton stop={stop} nodeKey={node.key} wholeSession />}
+            {!canStopTask && sessionStreaming && (
+              <SwimlaneStopButton stop={stop} nodeKey={node.key} wholeSession />
+            )}
           </div>
         )}
       </footer>
