@@ -452,6 +452,128 @@ pub async fn run_script_output(
     Ok(String::from_utf8_lossy(&strip_transport_noise(output.stdout.as_slice())).to_string())
 }
 
+/// 与 [`run_script_output`] 相同的上传、执行、超时与噪声剥离,但给 stdout 设硬上限:
+/// 最多缓存 `max_stdout_bytes` 字节;再收到哪怕 1 个字节就立刻终止本地 ssh 并报错。
+/// 供大载荷只读传输使用——即使远端脚本的上限失效,本地也不会把整段输出读进内存。
+pub async fn run_script_output_bounded(
+    transport: &WslTransport,
+    script_body: &str,
+    max_stdout_bytes: usize,
+) -> Result<String, String> {
+    let script_id = uuid::Uuid::new_v4().simple().to_string();
+    let remote_path = format!("/tmp/ccgui-wsl-{script_id}.sh");
+    let body = format!("rm -f \"$0\"\n{script_body}");
+    upload_script(transport, &body, &remote_path).await?;
+    let mut command = base_ssh_command(transport);
+    command.arg(wsl_command_string(transport, &["bash", &remote_path]));
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // 与 run_script_output 相同的 deadline 与 kill_on_drop 语义。
+    command.kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("远程命令执行失败: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "远程命令缺少 stdout 管道".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "远程命令缺少 stderr 管道".to_string())?;
+
+    let read = async move {
+        use tokio::io::AsyncReadExt as _;
+        const STDERR_KEEP: usize = 64 * 1024;
+        // stdout 由读取任务独占:超限后立即关闭管道,远端继续写会得到 SIGPIPE,
+        // 不会因管道写满而把 stderr 的 EOF 拖到超时。
+        let read_stdout = async move {
+            let mut out_chunk = [0u8; 64 * 1024];
+            let mut out: Vec<u8> = Vec::new();
+            let mut exceeded = false;
+            let mut read_failed: Option<std::io::Error> = None;
+            let mut stdout = stdout;
+            loop {
+                match stdout.read(&mut out_chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if out.len() + n > max_stdout_bytes {
+                            exceeded = true;
+                            break;
+                        }
+                        out.extend_from_slice(&out_chunk[..n]);
+                    }
+                    Err(e) => {
+                        read_failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            drop(stdout);
+            (out, exceeded, read_failed)
+        };
+        // 并发读 stderr:只保留开头一段供报错使用,持续读到 EOF,避免远端因管道写满阻塞。
+        let read_stderr = async move {
+            let mut err_chunk = [0u8; 8 * 1024];
+            let mut err: Vec<u8> = Vec::new();
+            let mut stderr = stderr;
+            loop {
+                match stderr.read(&mut err_chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if err.len() < STDERR_KEEP {
+                            let room = STDERR_KEEP - err.len();
+                            err.extend_from_slice(&err_chunk[..n.min(room)]);
+                        }
+                    }
+                }
+            }
+            err
+        };
+        let ((out, exceeded, read_failed), err) = tokio::join!(read_stdout, read_stderr);
+        (out, err, exceeded, read_failed)
+    };
+
+    let (out, err, exceeded, read_failed) =
+        match tokio::time::timeout(REMOTE_CALL_TIMEOUT, read).await {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(format!(
+                    "远程命令超时({}s,检查远程主机 wsl.exe 是否无响应)",
+                    REMOTE_CALL_TIMEOUT.as_secs()
+                ));
+            }
+        };
+    if exceeded {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(format!(
+            "远程输出超过上限({max_stdout_bytes}B),已中止读取"
+        ));
+    }
+    if let Some(e) = read_failed {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(format!("读取远程输出失败: {e}"));
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("远程命令执行失败: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "远程命令退出码 {:?}: {}",
+            status.code(),
+            String::from_utf8_lossy(&err).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&strip_transport_noise(out.as_slice())).to_string())
+}
+
 /// wsl.exe 传输层噪声:NUL 残迹(UTF-16LE lossy 后)与 `wsl:`/`wsl.` 开头
 /// 的诊断行。行结构保留(多行输出各剥各的),载荷行原样通过。
 fn strip_transport_noise(raw: &[u8]) -> Vec<u8> {

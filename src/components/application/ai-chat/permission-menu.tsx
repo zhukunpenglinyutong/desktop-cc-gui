@@ -65,6 +65,8 @@ export interface PermissionMenuProps {
    * omitted = all modes selectable. Unsupported modes render disabled rather
    * than silently sending a different mode to the CLI. */
   supported?: string[];
+  /** Engine-specific explanation when manual mode only asks on demand. */
+  manualDescription?: string;
   className?: string;
 }
 
@@ -75,6 +77,7 @@ export function PermissionMenu({
   learnMoreHref,
   onLearnMore,
   supported,
+  manualDescription,
   className,
 }: PermissionMenuProps) {
   const { t } = useTranslation();
@@ -171,6 +174,7 @@ export function PermissionMenu({
               const Icon = option.icon;
               const checked = option.id === selected;
               const disabled = supported !== undefined && !supported.includes(option.id);
+              const description = option.id === "manual" ? manualDescription : undefined;
               return (
                 <button
                   key={option.id}
@@ -203,8 +207,8 @@ export function PermissionMenu({
                     <span className="truncate text-body-medium text-text-secondary">
                       {t(`chat.${option.labelKey}`)}
                     </span>
-                    <span className="truncate text-body-2-medium text-text-tertiary">
-                      {t(`chat.${option.descriptionKey}`)}
+                    <span className={cx("text-body-2-medium text-text-tertiary", !description && "truncate")}>
+                      {description ?? t(`chat.${option.descriptionKey}`)}
                     </span>
                   </span>
                 </button>

@@ -299,6 +299,13 @@ the totals summed. A cache-bearing turn is seeded too, so the summary row must
 read 累计 = 输入 + 输出 (输入 being the whole prompt side: fresh + cache). It
 also replays a live report (`usage://changed`) to show the page growing
 mid-turn. No app, no database, no saved state.
+Open `/tests/browser/palette-ime.html` in WebKit and Chromium with the Vite
+dev server running. The title changes to `PASS` when IME Escape leaves the
+command palette and Settings open and the next plain Escape closes only
+the palette. The fixture uses a native dialog, synthetic composition events
+and a local IPC stub. For a desktop check, open the palette above Settings,
+type `shezhi` with Pinyin and cancel the candidates before closing the palette.
+
 Open `/tests/browser/plan-review.html` for the plan preview & approval UI:
 timeline cards in every lifecycle state (draft / awaiting / superseded /
 approved / expired) with accessible status text, the approval dock over the
@@ -455,6 +462,18 @@ and eventually display the exact received text. The result reports PASS,
 movement from newly appended lines is reported separately, not treated as
 proof of flicker. The existing manual fold and end-of-thinking fold setting
 are unaffected by removing the live 2,000-character window.
+
+Open `/tests/browser/send-follow.html?case=send` in a browser at 1024×800 or
+larger. Each case runs automatically and reports PASS or FAIL below the chat.
+Repeat with `queue`, `manual`, `grant`, `reject`, `toc`, `search`, `prepend`,
+`late`, `tabs`, `empty`, `remote`, `resumed`, `compact`, `cancel` and `keyboard`.
+The last six cover a first send after scrolling an empty conversation, an
+observed remote turn, a background continuation, automatic compaction and
+its hidden follow-up, cancellation before acknowledgement and Page Up.
+These exercise the real composer, store and virtual list
+with simulated send acknowledgements and streaming events. They check
+the bottom gap after layout changes, search and directory navigation, and
+preservation of reading position after rejection, scrolling or a tab switch.
 
 Open `/tests/browser/tail-pin.html` for high-rate streaming scroll regression.
 Click `Replay 100 chars / 144ms`: the production Markdown renderer, virtualizer,

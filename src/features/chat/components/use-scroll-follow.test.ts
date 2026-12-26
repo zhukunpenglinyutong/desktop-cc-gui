@@ -14,7 +14,7 @@ function pointerEvent(
   init: { pointerType?: string; offsetX?: number; offsetY?: number },
 ) {
   const ev = new MouseEvent(type, { bubbles: true });
-  Object.assign(ev, init);
+  for (const [name, value] of Object.entries(init)) Object.defineProperty(ev, name, { value });
   return ev;
 }
 
@@ -190,6 +190,74 @@ describe("useScrollFollow touch intent", () => {
     geometry.scrollTop = 4390;
     el.dispatchEvent(new WheelEvent("wheel", { deltaY: -10 }));
     flushFrames();
+    expect(follow.isFollowing()).toBe(false);
+  });
+
+  it("honors Page Up even in the same frame as a send pin", () => {
+    mount();
+    follow.resumeFollow();
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "PageUp" }));
+    scrollTo(3500);
+    expect(follow.isFollowing()).toBe(false);
+  });
+
+  it("ignores the pin itself, then measures touch movement from the pinned position", () => {
+    mount();
+    geometry.scrollTop = 2000;
+    el.dispatchEvent(pointerEvent("pointerdown", { pointerType: "touch" }));
+    follow.resumeFollow();
+    el.dispatchEvent(new Event("scroll"));
+    expect(follow.isFollowing()).toBe(true);
+    scrollTo(3700);
+    expect(follow.isFollowing()).toBe(false);
+  });
+
+  it("pauses on Page Up and resumes after End reaches the tail", () => {
+    mount();
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "PageUp" }));
+    scrollTo(3500);
+    expect(follow.isFollowing()).toBe(false);
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "End" }));
+    scrollTo(4400);
+    expect(follow.isFollowing()).toBe(true);
+  });
+
+  it("keeps End pinned when measuring newly visible replies moves the tail", () => {
+    mount();
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -1400 }));
+    scrollTo(3000);
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "End" }));
+    scrollTo(3400);
+    geometry.scrollHeight += 250;
+    scrollTo(4400); // Chromium still targets the old end.
+    expect(follow.isFollowing()).toBe(true);
+    expect(el.scrollTop).toBe(4650);
+  });
+
+  it("ignores editing keys and scrolls without user intent", () => {
+    mount();
+    const input = el.appendChild(document.createElement("textarea"));
+    input.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Home" }));
+    scrollTo(3100);
+    expect(follow.isFollowing()).toBe(true);
+  });
+
+  it("allows a scrollbar drag back to the tail after a wheel pause", () => {
+    mount();
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -1000 }));
+    scrollTo(3400);
+    el.dispatchEvent(pointerEvent("pointerdown", { pointerType: "mouse", offsetX: 501 }));
+    scrollTo(4400);
+    window.dispatchEvent(pointerEvent("pointerup", { pointerType: "mouse" }));
+    expect(follow.isFollowing()).toBe(true);
+  });
+
+  it("uses the final thumb position even if pointerup precedes the scroll event", () => {
+    mount();
+    el.dispatchEvent(pointerEvent("pointerdown", { pointerType: "mouse", offsetX: 501 }));
+    geometry.scrollTop = 3100;
+    window.dispatchEvent(pointerEvent("pointerup", { pointerType: "mouse" }));
+    scrollTo(3100);
     expect(follow.isFollowing()).toBe(false);
   });
 

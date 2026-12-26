@@ -259,6 +259,7 @@ pub fn run() {
                 });
             }
             // Initial history scan, non-blocking.
+            app.manage(history::codex_titles::watch(scan_db.clone(), scan_sink.clone()));
             history::scanner::spawn_scan(scan_db, scan_sink);
             // DSH host autostart: adopt-or-spawn in the background only when
             // the switch is on, the engine is enabled and `dsh` is installed
@@ -742,6 +743,9 @@ pub fn run() {
                 slash_commands::snapshot::flush();
                 if let Some(metrics) = app.try_state::<metrics::MetricsState>() {
                     metrics.stop();
+                }
+                if let Some(watcher) = app.try_state::<history::codex_titles::TitleWatcher>() {
+                    watcher.stop();
                 }
             }
         });

@@ -12,6 +12,7 @@ import {
 } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
+import type { PrepareFollow } from "./send-follow";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
 
 /** Composer submit/draft/attach/stop handlers plus the pending-@mention
@@ -25,7 +26,9 @@ export function useComposerActions({
   importImageFiles,
   supportsImages,
   composerInputRef,
-}: {  active: ActiveSession | null;
+  prepareFollow,
+}: {
+  active: ActiveSession | null;
   sessionKey: string;
   streaming: boolean;
   images: string[];
@@ -33,6 +36,7 @@ export function useComposerActions({
   importImageFiles: (paths: string[], supported: boolean) => void;
   supportsImages: boolean;
   composerInputRef: React.RefObject<ComposerInputHandle | null>;
+  prepareFollow?: PrepareFollow;
 }) {
   const { t } = useTranslation();
   const pendingMention = useChatStore((s) => s.pendingMention);
@@ -87,17 +91,6 @@ export function useComposerActions({
           setSessionError(sessionKey, t(refusal));
           return;
         }
-        recordPrompt(value);
-        setDraft(sessionKey, "");
-        clearImages();
-        // The task rides the queue with its flag, so a drained turn still
-        // drives the machine instead of silently running text-only.
-        if (streaming) {
-          queueMessage(appCommand.arg, images, { computerUse: true }, active);
-          return;
-        }
-        void send(appCommand.arg, images, { computerUse: true }, active);
-        return;
       }
       if (appCommand?.command === "new") {
         startNewChat(active.workspacePath, undefined, () => {
@@ -119,15 +112,22 @@ export function useComposerActions({
         useMcpPanel.getState().openPanel();
         return;
       }
-      // A turn is in flight: park the message in the session's queue; the
-      // store drains it FIFO when the turn ends.
+      const computerUse = appCommand?.command === "cua";
+      const prompt = computerUse ? appCommand.arg : value;
+      const options = computerUse ? { computerUse: true } : undefined;
+      const resume = prepareFollow?.();
       if (streaming) {
-        queueMessage(value, images, undefined, active);
+        // Queue acceptance is synchronous. Automatic drain is not a second
+        // user action and must respect a later pause.
+        queueMessage(prompt, images, options, active);
+        resume?.();
         return;
       }
-      void send(value, images, undefined, active);
+      void send(prompt, images, options, active).then(accepted => {
+        if (accepted) resume?.();
+      });
     },
-    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
+    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t, prepareFollow],
   );
 
   // 文件树「+」的 pendingMention 是全局信号：分屏时只有当前聚焦那一栏（就是
