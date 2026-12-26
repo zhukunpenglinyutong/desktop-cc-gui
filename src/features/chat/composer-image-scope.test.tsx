@@ -3,11 +3,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { ipc } from "@/lib/ipc";
-import { clearSelectedBot, freezeSelectedBotBlock, selectSelectedBot } from "@/features/bots/selected-bot";
+import { clearSelectedBot, freezeSelectedBotBlock, getSelectedBot, selectSelectedBot, selectionLeaseCountForTests } from "@/features/bots/selected-bot";
 import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { ChatConversation } from "./components/ChatConversation";
 import { useChatStore } from "./store";
 import { NO_ATTACHMENT_MOVES } from "./store/attachments";
+import { ownershipCountsForTests } from "./store/ownership";
 import { sessionKey, type ActiveSession } from "./store/persistence";
 import { promptFits } from "./store/rewind-context";
 import { EMPTY_SESSION } from "./store/stream";
@@ -15,6 +16,7 @@ import { EMPTY_SESSION } from "./store/stream";
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
+    resolveEnabledBuiltInAgent: vi.fn(),
     savePastedImage: vi.fn(async () => "/sandbox/paste-a.png"),
     importAttachments: vi.fn(async (paths: string[]) => paths),
     readFile: vi.fn(async () => ({ kind: "other" })),
@@ -188,6 +190,113 @@ describe("composer attachments are scoped to their session", () => {
     expect(container.querySelector('[role="status"]')?.textContent ?? "").not.toContain("2");
   });
 
+  it("sends an ordinary 512 KiB prompt without applying rewind limits", async () => {
+    const draft = "x".repeat(512 * 1024);
+    const images = Array.from({ length: 9 }, (_, i) => `ordinary-${i}.png`);
+    useChatStore.setState({
+      drafts: { [KEY_A]: draft },
+      composerAttachments: { [KEY_A]: { images, previews: {}, error: null } },
+    });
+    render(A);
+    await act(async () => footerState.onSubmit?.(draft));
+    expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    const request = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+    expect(request.prompt).toBe(draft);
+    expect(request.imagePaths).toEqual(images);
+    expect(footerState.draft).toBe("");
+    expect(footerState.images).toEqual([]);
+  });
+
+  it.each(["text", "images"])("retains a rewind draft with excessive %s", async (overflow) => {
+    const draft = overflow === "text" ? "汉".repeat(22 * 1024) : "retry";
+    const images = Array.from({ length: overflow === "images" ? 9 : 1 }, (_, i) => `edit-${i}.png`);
+    useChatStore.setState({
+      bySession: { [KEY_A]: { ...EMPTY_SESSION, rewindAttachments: true } },
+      drafts: { [KEY_A]: draft },
+      composerAttachments: { [KEY_A]: { images, previews: {}, error: null } },
+    });
+    render(A);
+    await act(async () => footerState.onSubmit?.(draft));
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().bySession[KEY_A].error).toBe(
+      i18n.t(overflow === "text" ? "chat.promptTooLarge" : "chat.sendImagesTooLarge"),
+    );
+    expect(footerState.draft).toBe(draft);
+    expect(footerState.images).toEqual(images);
+  });
+
+  it.each(["reopen", "draft", "restore", "images", "assistant", "focus"])(
+    "rechecks direct submission ownership after %s during preset resolution",
+    async (change) => {
+      const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+      vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+      const bot = { id: "bot", name: "Bot", avatar: { type: "emoji", value: "A" }, source: "builtIn" } as const;
+      selectSelectedBot(WS, A.sessionId, bot);
+      const attachment = { images: ["one.png"], previews: {}, error: null };
+      useChatStore.setState({
+        drafts: { [KEY_A]: "original", [KEY_B]: "other" },
+        composerAttachments: { [KEY_A]: attachment },
+      });
+      render(A);
+      act(() => footerState.onSubmit?.("original"));
+      expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledOnce();
+      await act(async () => {
+        const chat = useChatStore.getState();
+        if (change === "reopen") {
+          chat.closeTab(A.engine, A.sessionId, WS);
+          chat.focusTab(A.engine, A.sessionId, WS);
+        } else if (change === "draft" || change === "restore") {
+          chat.setDraft(KEY_A, "replacement");
+          if (change === "restore") chat.setDraft(KEY_A, "original");
+        } else if (change === "images") {
+          chat.setComposerAttachments(KEY_A, { ...attachment, images: ["two.png"] });
+        } else if (change === "assistant") {
+          selectSelectedBot(WS, A.sessionId, { ...bot, id: "other" });
+          selectSelectedBot(WS, A.sessionId, bot);
+        } else {
+          useChatStore.setState({ active: B });
+        }
+        pending.resolve({ id: "bot", name: "Bot", icon: null, prompt: "role", promptHash: "hash" });
+      });
+      const state = useChatStore.getState();
+      expect(state.drafts[KEY_B]).toBe("other");
+      expect(ownershipCountsForTests()).toEqual({ tabs: 0, drafts: 0 });
+      expect(selectionLeaseCountForTests()).toBe(0);
+      if (change === "focus") {
+        expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          sessionId: A.sessionId, prompt: expect.stringContaining("original"), imagePaths: attachment.images,
+        }));
+        expect(state.drafts[KEY_A]).toBe("");
+        expect(state.active).toBe(B);
+      } else {
+        expect(ipc.sendMessage).not.toHaveBeenCalled();
+        expect(getSelectedBot(WS, A.sessionId)?.block).toBeUndefined();
+        expect(state.drafts[KEY_A]).toBe(change === "draft" ? "replacement" : "original");
+        expect(state.composerAttachments[KEY_A]?.images).toEqual(change === "images" ? ["two.png"] : attachment.images);
+        expect(state.bySession[KEY_A].messages).toEqual([]);
+      }
+    },
+  );
+
+  it("returns the submitted text and pictures when the host rejects the image budget", async () => {
+    const draft = "try smaller pictures";
+    const images = ["original.png"];
+    useChatStore.setState({
+      bySession: { [KEY_A]: { ...EMPTY_SESSION, rewindAttachments: true } },
+      drafts: { [KEY_A]: draft },
+      composerAttachments: { [KEY_A]: { images, previews: {}, error: null } },
+    });
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("send_images_too_large"));
+    render(A);
+    await act(async () => footerState.onSubmit?.(draft));
+    expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    expect(useChatStore.getState().bySession[KEY_A]).toMatchObject({
+      messages: [], error: i18n.t("chat.sendImagesTooLarge"), rewindAttachments: true,
+    });
+    expect(footerState.draft).toBe(draft);
+    expect(footerState.images).toEqual(images);
+  });
+
   it("keeps a draft and its images when the assistant preset makes the send too large", async () => {
     const draft = "x".repeat(61 * 1024);
     const botBlock = "y".repeat(4 * 1024);
@@ -290,6 +399,8 @@ describe("composer attachments are scoped to their session", () => {
     useChatStore.setState({
       active: A,
       openTabs: [A, B],
+      streamingByKey: {},
+      forkingByKey: {},
       bySession: {
         [KEY_A]: { ...EMPTY_SESSION },
         [KEY_B]: { ...EMPTY_SESSION },

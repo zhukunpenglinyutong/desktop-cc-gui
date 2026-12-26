@@ -18,6 +18,21 @@ export function promptFits(text: string): boolean {
   return text.length <= MAX_PROMPT_BYTES && promptStringBytes(text) <= MAX_PROMPT_BYTES;
 }
 
+/** Ordinary text can be larger than a rewind. Only a preset actually added
+ * to this request needs the same final text check outside a rewind. */
+export function sendSizeError(
+  prompt: string,
+  images: readonly string[],
+  rewind: boolean,
+  assembledPreset = false,
+): "chat.promptTooLarge" | "chat.sendImagesTooLarge" | null {
+  if ((rewind || assembledPreset) && !promptFits(prompt)) return "chat.promptTooLarge";
+  if (rewind && new Set(images.map(path => path.trim()).filter(Boolean)).size > MAX_SEND_IMAGES) {
+    return "chat.sendImagesTooLarge";
+  }
+  return null;
+}
+
 function clipped(text: string, bytes: number): string {
   // At most this many UTF-16 units can fit. Bound the work for MB-sized rows.
   const sample = text.slice(0, bytes);

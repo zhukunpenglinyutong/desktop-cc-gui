@@ -1,6 +1,7 @@
-use super::{hash, FileState, Stamp, Turn, FILE_LIMIT};
-use crate::engine::EngineEvent;
+use super::{hash, FileState, Stamp, Turn, FILE_LIMIT, PATH_LIMIT};
+use crate::engine::{codex_app::codex_item_failed, EngineEvent};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 pub(super) enum Mutation<'a> {
@@ -201,98 +202,146 @@ pub(super) fn observe(turn: &mut Turn, event: &EngineEvent) {
             for candidate in turn.pending.remove(&key).into_iter().flatten() {
                 turn.skip(candidate.path);
             }
-            if let Some(relative) = turn
-                .root()
-                .and_then(|root| super::relative_path(&turn.workspace, root, path))
-            {
+            if let Some(relative) = turn.note_touch(path) {
                 turn.skip(relative);
             }
             return;
         }
         turn.prepare(&key, path, mutation);
-    } else {
-        turn.incomplete = true;
-    }
-}
-
-fn skip_raw_path(turn: &mut Turn, raw: &str) {
-    match turn
-        .root()
-        .and_then(|root| super::relative_path(&turn.workspace, root, raw))
-    {
-        Some(relative) => turn.skip(relative),
-        None => turn.incomplete = true,
-    }
-}
-
-pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
-    let Some(id) = item["id"].as_str() else {
-        return;
-    };
-    let key = format!("codex patch:{id}");
-    if let Some(changes) = item["changes"].as_array() {
-        for change in changes.iter().take(super::PATH_LIMIT) {
-            let kind = change["kind"]
-                .as_str()
-                .or_else(|| change["kind"]["type"].as_str());
-            if kind == Some("update") {
-                if let Some(move_path) = change["kind"]["movePath"]
-                    .as_str()
-                    .filter(|path| !path.trim().is_empty())
-                {
-                    // A rename cannot be reversed by a single-path snapshot.
-                    // Mark both ends so preview and earlier turns treat them
-                    // as conflicts.
-                    match change["path"].as_str() {
-                        Some(source) => skip_raw_path(turn, source),
-                        None => turn.incomplete = true,
-                    }
-                    skip_raw_path(turn, move_path);
-                    continue;
-                }
-            }
-            let mutation = match (kind, change["diff"].as_str()) {
-                (Some("add"), Some(content)) => Some(Mutation::Create(content)),
-                (Some("delete"), Some(content)) => Some(Mutation::Delete(content)),
-                (Some("update"), Some(diff)) => Some(Mutation::Patch(diff)),
-                _ => None,
-            };
-            if let (Some(path), Some(mutation)) = (change["path"].as_str(), mutation) {
-                turn.prepare(&key, path, mutation);
-            } else {
-                turn.incomplete = true;
-            }
+    } else if let Some(path) = path {
+        if let Some(relative) = turn.note_touch(path) {
+            turn.skip(relative);
         }
-        turn.incomplete |= changes.len() > super::PATH_LIMIT;
+    } else {
+        turn.mark_path_evidence_incomplete();
     }
-    if completed {
-        if let Some(changes) = item["changes"].as_array() {
-            let retained = changes
-                .iter()
-                .take(super::PATH_LIMIT)
-                .filter_map(|change| change["path"].as_str())
-                .filter_map(|path| {
-                    turn.root()
-                        .and_then(|root| super::relative_path(&turn.workspace, root, path))
-                })
-                .collect::<Vec<_>>();
-            let omitted = turn
-                .pending
-                .get(&key)
-                .into_iter()
-                .flatten()
-                .filter(|candidate| {
-                    !retained
-                        .iter()
-                        .any(|path| super::same_path(path, &candidate.path))
-                })
-                .map(|candidate| candidate.path.clone())
-                .collect::<Vec<_>>();
-            for path in omitted {
+}
+
+// Keep the operation and a digest of the exact payload, never a second copy
+// of the file or patch. Different diffs can produce the same after-image.
+#[derive(PartialEq, Eq)]
+enum CodexEdit {
+    Add(String),
+    Delete(String),
+    Update(String),
+}
+
+#[derive(Default)]
+pub(super) struct CodexPlans {
+    by_item: HashMap<String, HashMap<String, CodexEdit>>,
+}
+
+fn codex_edit(change: &Value) -> Option<(CodexEdit, Mutation<'_>)> {
+    let kind = change["kind"]
+        .as_str()
+        .or_else(|| change["kind"]["type"].as_str())?;
+    let diff = change["diff"].as_str()?;
+    let digest = || hash(diff.as_bytes());
+    match kind {
+        "add" if diff.len() <= FILE_LIMIT => {
+            Some((CodexEdit::Add(digest()), Mutation::Create(diff)))
+        }
+        "delete" if diff.len() <= FILE_LIMIT => {
+            Some((CodexEdit::Delete(digest()), Mutation::Delete(diff)))
+        }
+        "update" if diff.len() <= 2 * FILE_LIMIT => {
+            Some((CodexEdit::Update(digest()), Mutation::Patch(diff)))
+        }
+        _ => None,
+    }
+}
+
+fn codex_path(turn: &mut Turn, change: &Value) -> Option<String> {
+    let source = match change["path"].as_str() {
+        Some(raw) => turn.note_touch(raw),
+        None => {
+            turn.mark_path_evidence_incomplete();
+            None
+        }
+    };
+    let kind = &change["kind"];
+    let destination = kind.get("movePath").or_else(|| kind.get("move_path"));
+    match destination {
+        None | Some(Value::Null) => return source,
+        Some(Value::String(raw)) if raw.trim().is_empty() => return source,
+        Some(Value::String(raw)) => {
+            if let Some(path) = turn.note_touch(raw) {
                 turn.skip(path);
             }
         }
-        turn.complete(&key, item["status"] == "completed");
+        _ => turn.mark_path_evidence_incomplete(),
+    }
+    // A single-path snapshot cannot reverse a rename. Both ends still
+    // invalidate earlier snapshots, even outside the backup budget.
+    if let Some(path) = source {
+        turn.skip(path);
+    }
+    None
+}
+
+pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
+    let id = item["id"].as_str().filter(|id| !id.trim().is_empty());
+    let key = id.map(|id| format!("codex patch:{id}"));
+    let previous = id.and_then(|id| turn.codex_plans.by_item.remove(id));
+    let check_plan = completed && previous.is_some();
+    let mut plan = previous.unwrap_or_default();
+    let success = item["status"] == "completed" && !codex_item_failed(item);
+    let changes = item["changes"].as_array();
+    if changes.is_none() && !item["changes"].is_null() {
+        turn.mark_path_evidence_incomplete();
+    }
+
+    // Do not truncate the event. Only the before-images and their plans
+    // are bounded by PATH_LIMIT, not the set of paths this turn touched.
+    for change in changes.into_iter().flatten() {
+        let Some(path) = codex_path(turn, change) else {
+            continue;
+        };
+        let Some(key) = &key else {
+            turn.skip(path);
+            continue;
+        };
+        if completed && !success {
+            turn.skip(path);
+            continue;
+        }
+        let Some((edit, mutation)) = codex_edit(change) else {
+            turn.skip(path);
+            continue;
+        };
+        if check_plan {
+            // A receipt cannot replace an existing proposal with a different
+            // operation or introduce a new path as a late, unplanned write.
+            if plan.remove(&path) != Some(edit) {
+                turn.skip(path);
+            }
+        } else if let Some(original) = plan.get(&path) {
+            if *original != edit {
+                turn.skip(path);
+            }
+        } else if plan.len() >= PATH_LIMIT {
+            turn.skip(path);
+        } else {
+            // Older servers may send only the completion. Mutation::expected
+            // can recover a delete or reverse a patch with an exact match.
+            turn.prepare(key, &path, mutation);
+            plan.insert(path, edit);
+        }
+    }
+
+    if let (Some(id), Some(key)) = (id, key) {
+        if !completed {
+            turn.codex_plans.by_item.insert(id.to_owned(), plan);
+            return;
+        }
+        // An absent changes list is a status-only receipt. An explicit
+        // list (even an empty one) must account for each planned path.
+        if check_plan && (!success || !item["changes"].is_null()) {
+            for omitted in plan.into_keys() {
+                turn.skip(omitted);
+            }
+        }
+        turn.complete(&key, success);
     }
 }
 
@@ -387,7 +436,7 @@ mod tests {
     use super::super::{
         fs, persistence, preview, restore, text_sha256_hex, Db, SnapshotAnchor, Turn,
     };
-    use super::codex_changes;
+    use super::{codex_changes, PATH_LIMIT};
     use serde_json::json;
     use std::fs::OpenOptions;
     use std::io::Write;
@@ -402,8 +451,8 @@ mod tests {
 
     impl Workspace {
         fn new() -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("ccgui-codex-tools-{}", uuid::Uuid::new_v4()));
+            let path =
+                std::env::temp_dir().join(format!("ccgui-codex-tools-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&path).unwrap();
             Self(dunce::canonicalize(path).unwrap())
         }
@@ -464,6 +513,196 @@ mod tests {
             transcript_timestamp: Some(timestamp.into()),
             live_turn_id: None,
         }
+    }
+
+    #[test]
+    fn failed_receipts_do_not_own_matching_bytes() {
+        let ws = Workspace::new();
+        let root = &ws.0;
+        let mut turn = ws.turn();
+        for (path, mut receipt) in [
+            ("a", json!({"status":"completed", "success":false})),
+            (
+                "b",
+                json!({"status":"completed", "error":{"message":"denied"}}),
+            ),
+            (
+                "c",
+                json!({"status":"completed", "failure":["interrupted"]}),
+            ),
+            ("d", json!({"status":"failed"})),
+            ("e", json!({"status":"declined"})),
+            ("f", json!({"status":"inProgress"})),
+        ] {
+            let start = json!({
+                "id":path, "status":"inProgress",
+                "changes":[{"path":path, "kind":"add", "diff":"same"}]
+            });
+            codex_changes(&mut turn, &start, false);
+            fs::write(root.join(path), "same").unwrap();
+            receipt["id"] = json!(path);
+            if path != "a" {
+                receipt["changes"] = start["changes"].clone();
+            }
+            codex_changes(&mut turn, &receipt, true);
+        }
+        ws.save(&mut turn, "session", FIRST);
+
+        let plan = preview(&turn.db, root, "codex", "session", root, &anchor(FIRST)).unwrap();
+        assert!(plan.files.is_empty(), "{:?}", plan.files);
+        assert_eq!(plan.conflicts, ["a", "b", "c", "d", "e", "f"]);
+        assert!(plan.incomplete);
+    }
+
+    #[test]
+    fn contradictory_final_changes_conflict_only_on_the_affected_paths() {
+        let ws = Workspace::new();
+        let root = &ws.0;
+        let mut turn = ws.turn();
+        fs::write(root.join("edited"), "old\n").unwrap();
+        let start = json!({
+            "id":"batch", "status":"inProgress",
+            "changes":[
+                {"path":"./valid", "kind":"add", "diff":"ok"},
+                {"path":"edited", "kind":"update", "diff":"@@ -1 +1 @@\n-old\n+new\n"},
+                {"path":"operation", "kind":"add", "diff":"same"},
+                {"path":"content", "kind":"add", "diff":"text\n"},
+            ]
+        });
+        codex_changes(&mut turn, &start, false);
+        for (path, text) in [
+            ("valid", "ok"),
+            ("edited", "new\n"),
+            ("operation", "same"),
+            ("content", "text\n"),
+        ] {
+            fs::write(root.join(path), text).unwrap();
+        }
+        let done = json!({
+            "id":"batch", "status":"completed", "error":[], "failure":"  ",
+            "changes":[
+                {"path":"content", "kind":"add", "diff":"text\r\n"},
+                {"path":"operation", "kind":"delete", "diff":"same"},
+                {"path":"edited", "kind":"update", "diff":"@@ -1 +1 @@\n-other\n+new\n"},
+                {"path":root.join("valid"), "kind":{"type":"add"}, "diff":"ok"},
+            ]
+        });
+        codex_changes(&mut turn, &done, true);
+        ws.save(&mut turn, "session", FIRST);
+
+        let plan = preview(&turn.db, root, "codex", "session", root, &anchor(FIRST)).unwrap();
+        assert_eq!(plan.files, ["valid"]);
+        assert_eq!(plan.conflicts, ["content", "edited", "operation"]);
+        assert!(plan.incomplete);
+        let report = restore(
+            &turn.db,
+            root,
+            "codex",
+            "session",
+            root,
+            &anchor(FIRST),
+            &[
+                "edited".into(),
+                "operation".into(),
+                "content".into(),
+                "valid".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(report.reverted, ["valid"]);
+        assert_eq!(fs::read(root.join("edited")).unwrap(), b"new\n");
+        assert_eq!(fs::read(root.join("operation")).unwrap(), b"same");
+        assert_eq!(fs::read(root.join("content")).unwrap(), b"text\n");
+    }
+
+    #[test]
+    fn legacy_completion_only_delete_and_update_preserve_the_original_bytes() {
+        let ws = Workspace::new();
+        let root = &ws.0;
+        let mut turn = ws.turn();
+        fs::write(root.join("edited"), "new\n").unwrap();
+        let done = json!({
+            "id":"late", "status":"completed", "error":null, "failure":{},
+            "changes":[
+                {"path":"gone", "kind":"delete", "diff":"原文\r\n"},
+                {"path":"edited", "kind":{"type":"update"}, "diff":"@@ -1 +1 @@\n-old\n+new\n"},
+            ]
+        });
+        codex_changes(&mut turn, &done, true);
+        ws.save(&mut turn, "session", FIRST);
+        let plan = preview(&turn.db, root, "codex", "session", root, &anchor(FIRST)).unwrap();
+        assert_eq!(plan.files, ["edited", "gone"]);
+        assert!(plan.conflicts.is_empty());
+        assert!(!plan.incomplete);
+        let report = restore(
+            &turn.db,
+            root,
+            "codex",
+            "session",
+            root,
+            &anchor(FIRST),
+            &plan.files,
+        )
+        .unwrap();
+        assert_eq!(report.reverted, ["edited", "gone"]);
+        assert_eq!(fs::read(root.join("gone")).unwrap(), "原文\r\n".as_bytes());
+        assert_eq!(fs::read(root.join("edited")).unwrap(), b"old\n");
+    }
+
+    #[test]
+    fn codex_records_touches_beyond_the_backup_limit_including_both_rename_paths() {
+        let ws = Workspace::new();
+        let mut turn = ws.turn();
+        let mut changes = (0..PATH_LIMIT)
+            .map(|i| json!({"path":format!("file-{i}"), "kind":"add", "diff":"ok"}))
+            .collect::<Vec<_>>();
+        changes.push(json!({"path":"./overflow", "kind":"delete", "diff":"late"}));
+        changes.push(json!({
+            "path":"./source", "kind":{"type":"update", "movePath":ws.0.join("destination")},
+            "diff":""
+        }));
+        let mut item = json!({"id":"batch", "status":"inProgress", "changes":changes});
+        codex_changes(&mut turn, &item, false);
+        assert_eq!(turn.touched_paths.len(), PATH_LIMIT + 3);
+        assert_eq!(
+            turn.pending.values().map(Vec::len).sum::<usize>(),
+            PATH_LIMIT
+        );
+        assert!(turn.path_evidence_complete);
+        for path in ["overflow", "source", "destination"] {
+            assert!(turn.touched_paths.contains(path));
+        }
+        for i in 0..PATH_LIMIT {
+            fs::write(ws.0.join(format!("file-{i}")), "ok").unwrap();
+        }
+        item["status"] = json!("completed");
+        let changes = item["changes"].as_array_mut().unwrap();
+        changes.reverse();
+        changes.push(json!({"path":"unplanned", "kind":"delete", "diff":"late"}));
+        codex_changes(&mut turn, &item, true);
+        assert_eq!(turn.files.len(), PATH_LIMIT);
+        assert!(turn.touched_paths.contains("unplanned"));
+        assert!(turn.path_evidence_complete);
+        assert!(turn.incomplete);
+    }
+
+    #[test]
+    fn missing_path_does_not_hide_known_touches_or_grant_ownership() {
+        let ws = Workspace::new();
+        let mut turn = ws.turn();
+        let item = json!({
+            "status":"completed",
+            "changes":[
+                {"kind":{"type":"update", "move_path":"destination"}, "diff":""},
+                {"path":"orphan", "kind":"delete", "diff":"late"},
+            ]
+        });
+        codex_changes(&mut turn, &item, true);
+        assert!(turn.touched_paths.contains("destination"));
+        assert!(turn.touched_paths.contains("orphan"));
+        assert!(!turn.path_evidence_complete);
+        assert!(turn.files.is_empty());
+        assert!(turn.incomplete);
     }
 
     #[test]
@@ -570,8 +809,15 @@ mod tests {
         });
         codex_changes(&mut first, &deleted, true);
         ws.save(&mut first, "first-session", FIRST);
-        let approved =
-            preview(&first.db, root, "codex", "first-session", root, &anchor(FIRST)).unwrap();
+        let approved = preview(
+            &first.db,
+            root,
+            "codex",
+            "first-session",
+            root,
+            &anchor(FIRST),
+        )
+        .unwrap();
         assert_eq!(approved.files, ["list.txt"]);
 
         let mut second = ws.turn();
@@ -588,14 +834,28 @@ mod tests {
         codex_changes(&mut second, &rename, true);
         ws.save(&mut second, "second-session", SECOND);
 
-        let second_plan =
-            preview(&second.db, root, "codex", "second-session", root, &anchor(SECOND)).unwrap();
+        let second_plan = preview(
+            &second.db,
+            root,
+            "codex",
+            "second-session",
+            root,
+            &anchor(SECOND),
+        )
+        .unwrap();
         assert!(second_plan.files.is_empty());
         assert_eq!(second_plan.conflicts, ["list.txt", "renamed.txt"]);
         assert!(second_plan.incomplete);
 
-        let stale =
-            preview(&first.db, root, "codex", "first-session", root, &anchor(FIRST)).unwrap();
+        let stale = preview(
+            &first.db,
+            root,
+            "codex",
+            "first-session",
+            root,
+            &anchor(FIRST),
+        )
+        .unwrap();
         assert!(stale.files.is_empty());
         assert_eq!(stale.conflicts, ["list.txt"]);
         let report = restore(

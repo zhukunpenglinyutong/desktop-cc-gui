@@ -2,6 +2,7 @@ import { ipc, type WorkspaceGroup } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { newId } from "@/lib/id";
+import { clearWorkspaceDraftBots } from "@/features/bots/selected-bot";
 import { pruneMentionIndex } from "@/components/application/ai-chat/mention-files";
 import { pruneSlashCommands } from "@/components/application/ai-chat/slash-commands";
 import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./persistence";
@@ -114,12 +115,14 @@ export function createWorkspaceActions(
       try {
         const removedPath = get().workspaces.find((w) => w.id === id)?.path;
         await ipc.removeWorkspace(id);
-        await get().refreshWorkspaces();
         set({ actionError: null });
-        if (!removedPath) return;
+        if (!removedPath) return get().refreshWorkspaces();
+        // Retire drafts and outstanding work as soon as removal succeeds.
+        // A slow list refresh must not leave their old keys usable.
         // The composer's per-root picker caches die with the workspace.
         pruneMentionIndex(removedPath);
         pruneSlashCommands(removedPath);
+        clearWorkspaceDraftBots(removedPath);
         // Evict cached session state belonging to the removed workspace:
         // real session keys come from the list cache, pending-chat keys
         // carry the path in the key itself.
@@ -139,6 +142,7 @@ export function createWorkspaceActions(
         for (const key of [
           ...Object.keys(current.bySession),
           ...Object.keys(current.drafts),
+          ...Object.keys(current.parkedPendingChats),
           ...Object.keys(current.unseen),
           // A pending chat may hold only pictures: no draft, no session yet.
           ...Object.keys(current.composerAttachments),
@@ -159,16 +163,19 @@ export function createWorkspaceActions(
           set((s) => {
             const bySession = { ...s.bySession };
             const drafts = { ...s.drafts };
+            const parkedPendingChats = { ...s.parkedPendingChats };
             const unseen = { ...s.unseen };
             for (const key of dead) {
               delete bySession[key];
               delete drafts[key];
+              delete parkedPendingChats[key];
               delete unseen[key];
             }
             return {
               bySession,
               pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, dead),
               drafts,
+              parkedPendingChats,
               unseen,
               ...dropComposerState(s, dead, removedPath),
             };
@@ -180,13 +187,19 @@ export function createWorkspaceActions(
         const openTabs = get().openTabs.filter(
           (t) => t.workspacePath !== removedPath,
         );
-        set({ openTabs });
+        set((s) => ({
+          openTabs,
+          ...(s.pendingRuntimeSwitch?.workspacePath === removedPath && { pendingRuntimeSwitch: null }),
+          ...(s.pendingRevert?.workspacePath === removedPath && { pendingRevert: null, revertPreview: null }),
+          ...(s.unavailableNewChat?.workspacePath === removedPath && { unavailableNewChat: null }),
+        }));
         const active = get().active;
         if (active && active.workspacePath === removedPath) {
           activateTab(openTabs[0] ?? null);
         } else {
           persistTabs(openTabs, active);
         }
+        await get().refreshWorkspaces();
       } catch (error) {
         set({ actionError: errorText(error) });
       }

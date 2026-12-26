@@ -21,13 +21,40 @@ static STORAGE: Mutex<()> = Mutex::new(());
 pub(super) struct StoredTurn {
     live_turn_id: String,
     #[serde(default)]
-    started_at_ms: Option<i64>,
+    completed_before_start: Option<i64>,
+    #[serde(default)]
+    completed_revision: Option<i64>,
+    #[serde(default)]
+    path_evidence_complete: Option<bool>,
     #[serde(default)]
     touched_paths: Vec<String>,
     pub(super) blob_id: Option<String>,
     pub(super) files: BTreeMap<String, StoredFile>,
     pub(super) incomplete: bool,
     pub(super) skipped: Vec<String>,
+}
+
+impl StoredTurn {
+    fn paths_known(&self) -> bool {
+        // Older incomplete manifests could have truncated their path list.
+        self.path_evidence_complete.unwrap_or(!self.incomplete)
+    }
+
+    fn completed_before(&self, selected: &Self) -> bool {
+        matches!(
+            (self.completed_revision, selected.completed_before_start, selected.completed_revision),
+            (Some(end), Some(boundary), Some(selected_end))
+                if end > 0 && end <= boundary && boundary < selected_end
+        )
+    }
+
+    fn touches(&self, path: &str) -> bool {
+        self.touched_paths
+            .iter()
+            .chain(self.files.keys())
+            .chain(&self.skipped)
+            .any(|candidate| super::same_path(path, candidate))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -60,8 +87,37 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             created_at INTEGER NOT NULL,
             PRIMARY KEY(engine, session_id, anchor_hash, anchor_tail, phase)
         );
-        CREATE INDEX IF NOT EXISTS turn_snapshots_age ON turn_snapshots(created_at);",
+        CREATE INDEX IF NOT EXISTS turn_snapshots_age ON turn_snapshots(created_at);
+        CREATE TABLE IF NOT EXISTS turn_snapshot_clock(
+            id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL
+        );",
     )
+}
+
+// Read the last committed finish *before* launching the tool process. A run
+// can report changes after the fact, so two overlapping runs have no reliable
+// mutation order. A durable counter survives restarts, pruning and clock skew.
+pub(super) fn completed_revision(db: &Db) -> Option<i64> {
+    fn read(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+        let initialized: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='turn_snapshot_clock')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !initialized {
+            return Ok(None);
+        }
+        conn.query_row("SELECT max(revision) FROM turn_snapshot_clock", [], |row| {
+            row.get(0)
+        })
+    }
+    match read(&db.read()) {
+        Ok(revision) => revision,
+        Err(error) => {
+            eprintln!("[snapshot] could not establish turn ordering: {error}");
+            None
+        }
+    }
 }
 
 fn storage_dir(home: &Path, relative: &str, create: bool) -> Result<PathBuf, String> {
@@ -114,14 +170,17 @@ pub(super) fn read_blob(
 }
 
 pub(super) fn save(turn: &Turn, session_id: &str, home: &Path) -> Result<(), String> {
-    if turn.files.is_empty() && turn.skipped.is_empty() && !turn.incomplete {
+    if turn.touched_paths.is_empty() && turn.path_evidence_complete && !turn.incomplete {
         return Ok(());
     }
     // A turn that touched files but could not be uniquely matched to a
     // transcript turn still invalidates older snapshots for those paths.
     // Give that observation its own key; it contains no reversible files.
-    let turn_key = super::captured_turn_key(turn, session_id)
-        .unwrap_or_else(|| format!("unattributed:{}", uuid::Uuid::new_v4()));
+    let turn_key = if session_id.is_empty() {
+        None
+    } else {
+        super::captured_turn_key(turn, session_id)
+    };
     let root = turn.root().ok_or("snapshot workspace is missing")?;
     let key = scope(root, session_id);
     let _storage = STORAGE.lock();
@@ -129,7 +188,11 @@ pub(super) fn save(turn: &Turn, session_id: &str, home: &Path) -> Result<(), Str
     migrate(&conn).map_err(|error| error.to_string())?;
     let mut before_bytes = Vec::new();
     let mut files = BTreeMap::new();
-    for (path, file) in &turn.files {
+    for (path, file) in turn
+        .files
+        .iter()
+        .filter(|_| turn_key.is_some() && turn.path_evidence_complete)
+    {
         if file
             .before
             .as_ref()
@@ -160,7 +223,13 @@ pub(super) fn save(turn: &Turn, session_id: &str, home: &Path) -> Result<(), Str
         );
     }
     let mut skipped: Vec<_> = turn.skipped.iter().cloned().collect();
+    if !turn.path_evidence_complete {
+        skipped.extend(turn.files.keys().cloned());
+    }
     skipped.sort();
+    skipped.dedup();
+    let mut touched_paths: Vec<_> = turn.touched_paths.iter().cloned().collect();
+    touched_paths.sort();
     let blob_id = files
         .values()
         .any(|file| file.before.is_some())
@@ -183,30 +252,38 @@ pub(super) fn save(turn: &Turn, session_id: &str, home: &Path) -> Result<(), Str
         }
         blob_path = Some(path);
     }
-    let data = StoredTurn {
+    let mut data = StoredTurn {
         live_turn_id: turn.live_turn_id.clone(),
-        started_at_ms: Some(turn.started_at_ms),
-        touched_paths: turn
-            .files
-            .keys()
-            .chain(turn.skipped.iter())
-            .cloned()
-            .collect(),
+        completed_before_start: turn.completed_before_start,
+        completed_revision: None,
+        path_evidence_complete: Some(turn.path_evidence_complete),
+        touched_paths,
         blob_id,
         files,
         skipped,
         incomplete: turn.incomplete,
     };
     let result = (|| {
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let revision: i64 = tx
+            .query_row(
+                "INSERT INTO turn_snapshot_clock(id, revision) VALUES(1, 1)
+             ON CONFLICT(id) DO UPDATE SET revision=revision+1 RETURNING revision",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        data.completed_revision = Some(revision);
         let manifest = serde_json::to_string(&data).map_err(|error| error.to_string())?;
-        // anchor_tail is retained for the old table layout. The native turn
-        // key is independent of how many older snapshots are still retained.
-        conn.execute(
+        let turn_key = turn_key.unwrap_or_else(|| format!("unattributed:{}", uuid::Uuid::new_v4()));
+        // Keep duplicate transcript keys as separate evidence. A lookup with
+        // more than one matching row is deliberately ineligible for restore.
+        tx.execute(
             "INSERT INTO turn_snapshots(engine, session_id, anchor_hash, anchor_tail, phase, manifest_json, created_at)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
-            params![turn.engine, key, turn_key, PHASE, manifest, now()],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![turn.engine, key, turn_key, revision, PHASE, manifest, now()],
         ).map_err(|error| error.to_string())?;
-        Ok(())
+        tx.commit().map_err(|error| error.to_string())
     })();
     if result.is_err() {
         if let Some(path) = blob_path {
@@ -275,52 +352,50 @@ pub(super) fn load(
     // Absence (and even identical bytes) cannot prove that no later turn
     // touched the path. Check all engines/sessions in the same workspace.
     let prefix = format!("{}:", hash(root.as_os_str().as_encoded_bytes()));
-    let later = {
+    let others = {
         let _storage = STORAGE.lock();
         let conn = db.0.lock();
         let mut statement = conn
             .prepare(
-                "SELECT rowid, manifest_json FROM turn_snapshots
+                "SELECT manifest_json FROM turn_snapshots
              WHERE substr(session_id, 1, length(?1))=?1 AND rowid<>?2
              AND phase IN (?3, ?4)",
             )
             .map_err(|error| error.to_string())?;
         let rows = statement
             .query_map(params![prefix, rowid, PHASE, LEGACY_TOOL_PHASE], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                row.get::<_, String>(0)
             })
             .map_err(|error| error.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?
     };
-    for (other_rowid, json) in later {
-        let other: StoredTurn = serde_json::from_str(&json).map_err(|error| error.to_string())?;
-        let later_or_unknown = match (data.started_at_ms, other.started_at_ms) {
-            (Some(selected), Some(other)) => other >= selected || other_rowid > rowid,
-            _ => true,
-        };
-        if later_or_unknown {
-            let conflicts: Vec<_> = data
-                .files
-                .keys()
-                .filter(|path| {
-                    other
-                        .files
-                        .keys()
-                        .chain(other.skipped.iter())
-                        .chain(other.touched_paths.iter())
-                        .any(|candidate| super::same_path(path, candidate))
-                })
-                .cloned()
-                .collect();
-            for path in conflicts {
-                data.files.remove(&path);
-                if !data.skipped.contains(&path) {
-                    data.skipped.push(path);
-                }
-            }
-        }
+    if !data.paths_known() {
+        data.incomplete = true;
+        data.skipped
+            .extend(std::mem::take(&mut data.files).into_keys());
     }
+    for json in others {
+        if data.files.is_empty() {
+            break;
+        }
+        let other: StoredTurn = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+        if other.completed_before(&data) {
+            continue;
+        }
+        let unknown_paths = !other.paths_known();
+        data.incomplete |= unknown_paths;
+        data.files.retain(|path, _| {
+            if unknown_paths || other.touches(path) {
+                data.skipped.push(path.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    data.skipped.sort();
+    data.skipped.dedup();
     if let Some(id) = &data.blob_id {
         if !blob_file(home, id, false).is_ok_and(|path| path.is_file()) {
             return Ok(None);

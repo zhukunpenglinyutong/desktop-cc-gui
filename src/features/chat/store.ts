@@ -17,6 +17,7 @@ import {
 import { patchSession, resolveLaunchModel } from "./store/stream";
 import { readPermissionPref } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
+import { onOwnershipChange } from "./store/ownership";
 import { createMessagingActions } from "./store/messaging";
 import { createSessionActions } from "./store/sessions";
 import { createRevertActions } from "./store/revert-actions";
@@ -141,7 +142,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     onClosedTabChange,
     ...tabActions
   } = createTabActions({ set, get, sessionEnded, invalidateQueuePreparation: (key) => invalidateQueueHeadPreparation(key) });
-  eventTeardowns.push(api.subscribe(onClosedTabChange));
+  eventTeardowns.push(api.subscribe(onOwnershipChange), api.subscribe(onClosedTabChange));
   const { drainQueue, markUnseenIfBackground, invalidateQueuePreparation, ...messagingActions } =
     createMessagingActions({
       set,

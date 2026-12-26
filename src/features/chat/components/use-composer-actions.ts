@@ -11,8 +11,10 @@ import {
   computerUseRefusalKey,
 } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
+import { watchSelectedBot } from "@/features/bots/selected-bot";
 import { recordPrompt } from "../prompt-history";
-import { MAX_SEND_IMAGES, promptFits } from "../store/rewind-context";
+import { watchDraft, watchTab } from "../store/ownership";
+import { sendSizeError } from "../store/rewind-context";
 import type { SendOptions } from "../store/types";
 import type { PrepareFollow } from "./send-follow";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
@@ -69,15 +71,8 @@ export function useComposerActions({
   const submit = useCallback(
     (value: string) => {
       if (!active || (!value.trim() && images.length === 0)) return;
-      if (useChatStore.getState().forkingByKey[sessionKey]) return;
-      if (!promptFits(value)) {
-        setSessionError(sessionKey, t("chat.promptTooLarge"));
-        return;
-      }
-      if (useChatStore.getState().bySession[sessionKey]?.rewindAttachments && new Set(images).size > MAX_SEND_IMAGES) {
-        setSessionError(sessionKey, t("chat.sendImagesTooLarge"));
-        return;
-      }
+      const state = useChatStore.getState();
+      if (state.forkingByKey[sessionKey]) return;
       const consume = () => {
         recordPrompt(value);
         setDraft(sessionKey, "");
@@ -85,6 +80,11 @@ export function useComposerActions({
       };
       const dispatch = (prompt: string, options?: SendOptions) => {
         if (!streaming && submitting.current.has(sessionKey)) return;
+        const sizeError = sendSizeError(prompt, images, !!state.bySession[sessionKey]?.rewindAttachments);
+        if (sizeError) {
+          setSessionError(sessionKey, t(sizeError));
+          return;
+        }
         const resume = prepareFollow?.();
         if (streaming) {
           queueMessage(prompt, images, options, active);
@@ -93,21 +93,29 @@ export function useComposerActions({
           return;
         }
         submitting.current.add(sessionKey);
-        const { drafts, composerAttachments } = useChatStore.getState();
-        const draft = drafts[sessionKey];
-        const paths = composerAttachments[sessionKey]?.images;
+        const tab = watchTab(sessionKey);
+        const draft = watchDraft(sessionKey);
+        const bot = watchSelectedBot(active.workspacePath, active.sessionId, active.engine);
+        const text = state.drafts[sessionKey];
+        const paths = state.composerAttachments[sessionKey]?.images;
         void send(prompt, images, {
           ...options,
-          onAccepted: () => {
-            // Preset resolution can await IPC. Keep any edits made since submit.
-            const state = useChatStore.getState();
-            recordPrompt(value);
-            if (state.drafts[sessionKey] === draft) setDraft(sessionKey, "");
-            if (state.composerAttachments[sessionKey]?.images === paths) clearImages();
+          isCurrent: () => {
+            const current = useChatStore.getState();
+            return tab.isCurrent() && draft.isCurrent() && bot.isCurrent()
+              && current.drafts[sessionKey] === text
+              && current.composerAttachments[sessionKey]?.images === paths
+              && !current.bySession[sessionKey]?.streaming && !current.streamingByKey[sessionKey];
           },
+          onAccepted: consume,
         }, active).then((accepted) => {
           if (accepted) resume?.();
-        }).finally(() => submitting.current.delete(sessionKey));
+        }).finally(() => {
+          bot.release();
+          draft.release();
+          tab.release();
+          submitting.current.delete(sessionKey);
+        });
       };
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and

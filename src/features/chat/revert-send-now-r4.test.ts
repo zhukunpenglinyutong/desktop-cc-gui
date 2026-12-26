@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearSelectedBot, getSelectedBot, selectSelectedBot, selectionLeaseCountForTests } from "@/features/bots/selected-bot";
+import { ownershipCountsForTests } from "./store/ownership";
 import { resetPluginBusForTests } from "@/features/plugins/runtime/events";
 import { ipc } from "@/lib/ipc";
 import { sessionKey, useChatStore } from "./store";
@@ -99,6 +100,77 @@ function resolvedPreset() {
 
 describe("deferred sendQueuedNow ownership", () => {
   beforeEach(resetStore);
+  afterEach(() => {
+    expect(ownershipCountsForTests()).toEqual({ tabs: 0, drafts: 0 });
+    expect(selectionLeaseCountForTests()).toBe(0);
+  });
+
+  it.each(["preparing", "deferred", "stopping"])("rejects A → B → A while %s", async (stage) => {
+    const chat = useChatStore.getState();
+    const stop = Promise.withResolvers<boolean>();
+    const preset = stage === "stopping" ? null : pendingPreset();
+    if (stage === "stopping") {
+      vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
+      useChatStore.setState({ bySession: { [KEY]: { ...chat.bySession[KEY], streaming: true } } });
+    }
+    const previous = stage === "deferred" ? (await startPendingHead()).sending : null;
+    const id = previous ? "B" : "A";
+    const sending = chat.sendQueuedNow(id, KEY);
+    const order = useChatStore.getState().bySession[KEY].queue;
+    chat.moveQueued(id, "up", KEY);
+    chat.moveQueued(id, "down", KEY);
+    expect(useChatStore.getState().bySession[KEY].queue).toEqual(order);
+    stop.resolve(true);
+    preset?.resolve(resolvedPreset());
+    if (previous) expect(await previous).toBe(false);
+    expect(await sending).toBe(false);
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(getSelectedBot(WS, TAB.sessionId)?.block).toBeUndefined();
+    expect(useChatStore.getState().bySession[KEY].queue).toEqual(order);
+  });
+
+  it("sends only the newest explicit A after A → B → A", async () => {
+    const pending = pendingPreset();
+    const { sending } = await startPendingHead();
+    const chat = useChatStore.getState();
+    const second = chat.sendQueuedNow("B", KEY);
+    const latest = chat.sendQueuedNow("A", KEY);
+    expect(await second).toBe(false);
+    pending.resolve(resolvedPreset());
+    expect(await Promise.all([sending, second, latest])).toEqual([false, false, true]);
+    expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      prompt: expect.stringContaining("message A"),
+    }));
+    expect(useChatStore.getState().bySession[KEY].queue.map(({ id }) => id)).toEqual(["B", "C"]);
+  });
+
+  it("does not transfer a deferred request to a newly selected assistant", async () => {
+    const pending = pendingPreset();
+    const { sending } = await startPendingHead();
+    const deferred = useChatStore.getState().sendQueuedNow("B", KEY);
+    selectSelectedBot(WS, TAB.sessionId, {
+      id: "other", name: "Other", avatar: { type: "emoji", value: "B" }, source: "builtIn",
+    });
+    pending.resolve(resolvedPreset());
+    expect(await Promise.all([sending, deferred])).toEqual([false, false]);
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(getSelectedBot(WS, TAB.sessionId)?.id).toBe("other");
+    expect(useChatStore.getState().bySession[KEY].queue[0].id).toBe("B");
+  });
+
+  it("keeps A current across tail-only edits and no-op moves", async () => {
+    const pending = pendingPreset();
+    const { sending } = await startPendingHead();
+    const chat = useChatStore.getState();
+    chat.moveQueued("A", "down", KEY);
+    chat.moveQueued("B", "up", KEY);
+    chat.removeQueued("C", KEY);
+    chat.queueMessage("D", [], undefined, TAB);
+    pending.resolve(resolvedPreset());
+    expect(await sending).toBe(true);
+    expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    expect(useChatStore.getState().bySession[KEY].queue.map(({ text }) => text)).toEqual(["message B", "D"]);
+  });
 
   it("does not send B after the session tab is closed and reopened", async () => {
     const pending = pendingPreset();

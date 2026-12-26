@@ -3,13 +3,17 @@ use serde::Deserialize;
 pub(super) const REWIND_CONTEXT_ID: &str = "ccgui:reverted-context";
 const REWIND_ATTACHMENTS_ID: &str = "ccgui:rewind-attachments";
 
-pub(super) fn uses_rewind_attachment_budget(parts: &[PromptContribution]) -> bool {
-    parts.iter().any(|part| {
-        part.visibility == "internal"
-            && matches!(part.placement, PromptPlacement::RequestTail)
-            && matches!(part.id.as_str(), REWIND_CONTEXT_ID | REWIND_ATTACHMENTS_ID)
-    })
+fn is_rewind_part(part: &PromptContribution) -> bool {
+    matches!(part.id.as_str(), REWIND_CONTEXT_ID | REWIND_ATTACHMENTS_ID)
+        && part.visibility == "internal"
+        && part.persistence == "turn"
+        && matches!(part.placement, PromptPlacement::RequestTail)
 }
+
+pub(super) fn uses_rewind_attachment_budget(parts: &[PromptContribution]) -> bool {
+    parts.iter().any(is_rewind_part)
+}
+
 const MAX_REWIND_CONTEXT_BYTES: usize = 24 * 1024;
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
 const MAX_CONTRIBUTION_BYTES: usize = 16 * 1024;
@@ -64,7 +68,7 @@ pub(super) fn bound_contributions(mut parts: Vec<PromptContribution>) -> Vec<Pro
             return false;
         }
         if part.id == REWIND_CONTEXT_ID {
-            if replay || !matches!(part.placement, PromptPlacement::RequestTail) {
+            if replay || !is_rewind_part(part) {
                 return false;
             }
             replay = true;
@@ -150,6 +154,18 @@ mod tests {
     }
 
     #[test]
+    fn misplaced_replay_cannot_inject_context_or_limit_an_ordinary_send() {
+        let replay = contribution(REWIND_CONTEXT_ID, REWIND_CONTEXT_HEADER.into());
+        let mut system = replay.clone();
+        system.placement = PromptPlacement::SystemTail;
+        let mut persistent = replay;
+        persistent.persistence = "session".into();
+        let parts = vec![system, persistent];
+        assert!(!uses_rewind_attachment_budget(&parts));
+        assert!(bound_contributions(parts).is_empty());
+    }
+
+    #[test]
     fn normalizes_windows_file_mentions_before_any_transport() {
         let prompt =
             r#"Read @/C:/User/file.jsonl and @"/D:/User Data/a.jsonl"; unix @/tmp/log.jsonl"#;
@@ -169,6 +185,10 @@ mod tests {
             serde_json::to_vec(text).unwrap().len()
         );
         assert!(validate_visible_prompt(&"a".repeat(MAX_PROMPT_BYTES - 2)).is_ok());
+        assert_eq!(
+            validate_visible_prompt(&"a".repeat(MAX_PROMPT_BYTES - 1)),
+            Err("send_prompt_too_large".into())
+        );
         assert!(validate_visible_prompt(&text.repeat(MAX_PROMPT_BYTES / 8)).is_err());
     }
 

@@ -2,6 +2,7 @@ import { selectSelectedBot, freezeSelectedBotBlock, clearSelectedBot, getSelecte
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
+import i18n from "@/lib/i18n";
 import { sessionKey, useChatStore } from "./store";
 import { EMPTY_SESSION } from "./store/stream";
 
@@ -137,6 +138,37 @@ describe("queued messages after a turn settles", () => {
       expect(ipc.sendMessage).not.toHaveBeenCalled();
       expect(queueOf()).toEqual([{ id: "large", text, images, queuedAt: 0 }]);
     } finally { clearSelectedBot(WS, TAB.sessionId); }
+  });
+
+  it("allows 512 KiB through an ordinary queue drain", async () => {
+    const chat = useChatStore.getState();
+    chat.clearQueue(KEY);
+    chat.queueMessage("x".repeat(512 * 1024), [], undefined, TAB);
+    await settle("done");
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+    expect(vi.mocked(ipc.sendMessage).mock.calls[0][0].prompt.length).toBe(512 * 1024);
+    expect(queueOf()).toEqual([]);
+  });
+
+  it.each(["text", "images", "backend"])("keeps the rewind queue intact after %s validation fails", async (reason) => {
+    const item = {
+      id: "oversize", text: reason === "text" ? "\n".repeat(32 * 1024) : "edit",
+      images: Array.from({ length: reason === "images" ? 9 : 1 }, (_, i) => `image-${i}.png`), queuedAt: 0,
+    };
+    const queue = [item, ...queueOf()];
+    useChatStore.setState({
+      bySession: { [KEY]: { ...EMPTY_SESSION, rewindAttachments: true, queue } },
+      drafts: { [KEY]: "other draft" },
+    });
+    if (reason === "backend") vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("send_images_too_large"));
+    expect(await useChatStore.getState().sendQueuedNow(item.id, KEY)).toBe(false);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(reason === "backend" ? 1 : 0);
+    expect(queueOf()).toEqual(queue);
+    expect(useChatStore.getState().drafts[KEY]).toBe("other draft");
+    expect(useChatStore.getState().bySession[KEY]).toMatchObject({
+      messages: [], streaming: false, rewindAttachments: true,
+      error: i18n.t(reason === "text" ? "chat.promptTooLarge" : "chat.sendImagesTooLarge"),
+    });
   });
 
   it.each(["remove", "clear", "edit", "reorder", "close", "busy"])("does not send a stale queue head after %s while its assistant preset is loading", async (change) => {

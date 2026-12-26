@@ -21,20 +21,64 @@ fn temp_home(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-fn write_fake_claude(dir: &std::path::Path) {
-    let script = r#"#!/bin/sh
-read -r line
-echo '{"type":"system","subtype":"init","session_id":"fake-session-123","slash_commands":["test-plugin:loop"]}'
-echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}'
-echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"from fake"}}}'
-echo '{"type":"result","subtype":"success","session_id":"fake-session-123","usage":{"input_tokens":10,"output_tokens":5}}'
-"#;
-    let path = dir.join("claude");
-    std::fs::write(&path, script).unwrap();
+fn install_fake_claude(home: &std::path::Path, hang: bool) {
+    let events = if hang {
+        r#"{"type":"system","subtype":"init","session_id":"fake-hang-1"}"#
+    } else {
+        r#"{"type":"system","subtype":"init","session_id":"fake-session-123","slash_commands":["test-plugin:loop"]}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"from fake"}}}
+{"type":"result","subtype":"success","session_id":"fake-session-123","usage":{"input_tokens":10,"output_tokens":5}}"#
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let dir = home.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claude");
+        let wait = if hang { "sleep 60\n" } else { "" };
+        let script = format!("#!/bin/sh\nread -r line\nprintf '%s\\n' '{events}'\n{wait}");
+        std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", dir.display()));
+    }
+    #[cfg(windows)]
+    {
+        // Use the same npm shim layout as codex_probe. Keep the real CLI
+        // out of the search path and invalidate the previous test's paths.
+        static NODE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let node = NODE.get_or_init(|| which::which("node.exe").expect("Node.js for fake Claude"));
+        let appdata = home.join("appdata");
+        let dir = appdata.join("npm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = format!(
+            "@echo off\r\n\"{}\" \"%~dp0fake-claude.cjs\"\r\n",
+            node.display()
+        );
+        std::fs::write(dir.join("claude.cmd"), shim).unwrap();
+        let wait = if hang {
+            "setTimeout(() => {}, 60000);"
+        } else {
+            ""
+        };
+        let script = format!(
+            r#"const input = require("node:readline").createInterface({{ input: process.stdin }});
+input.once("line", () => {{
+  input.close();
+  process.stdin.pause();
+  console.log({});
+  {wait}
+}});"#,
+            serde_json::to_string(events).unwrap()
+        );
+        std::fs::write(dir.join("fake-claude.cjs"), script).unwrap();
+        std::env::set_var("APPDATA", appdata);
+        std::env::set_var("USERPROFILE", home.join("profile"));
+        std::env::set_var("LOCALAPPDATA", home.join("localappdata"));
+        let system =
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::env::set_var("PATH", std::env::join_paths([dir, system]).unwrap());
+        ccgui_next_lib::engine::resolve::clear_search_paths_cache();
     }
 }
 
@@ -93,10 +137,7 @@ fn build_app(
 async fn send_message_streams_events_end_to_end() {
     let _env_guard = ENV_LOCK.lock().unwrap();
     let home = temp_home("stream");
-    let bin_dir = home.join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    write_fake_claude(&bin_dir);
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
+    install_fake_claude(&home, false);
 
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -372,22 +413,7 @@ sleep 0.3
 async fn interrupt_kills_running_child() {
     let _env_guard = ENV_LOCK.lock().unwrap();
     let home = temp_home("interrupt");
-    let bin_dir = home.join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    // Fake engine that emits a session id then hangs forever.
-    let script = r#"#!/bin/sh
-read -r line
-echo '{"type":"system","subtype":"init","session_id":"fake-hang-1"}'
-sleep 60
-"#;
-    let path = bin_dir.join("claude");
-    std::fs::write(&path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
+    install_fake_claude(&home, true);
 
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -465,11 +491,8 @@ sleep 60
 fn ipc_send_message_accepts_camel_case_args() {
     let _env_guard = ENV_LOCK.lock().unwrap();
     let home = temp_home("ipc");
-    let bin_dir = home.join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    write_fake_claude(&bin_dir);
+    install_fake_claude(&home, false);
     std::env::set_var("HOME", &home);
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
 
@@ -517,6 +540,10 @@ fn ipc_send_message_accepts_camel_case_args() {
             cmd: "send_message".into(),
             callback: tauri::ipc::CallbackFn(0),
             error: tauri::ipc::CallbackFn(1),
+            // WebView2 maps Tauri's local protocol to an HTTP origin.
+            #[cfg(windows)]
+            url: "http://tauri.localhost".parse().unwrap(),
+            #[cfg(not(windows))]
             url: "tauri://localhost".parse().unwrap(),
             body: tauri::ipc::InvokeBody::Json(serde_json::json!({
                 "engine": "claude",

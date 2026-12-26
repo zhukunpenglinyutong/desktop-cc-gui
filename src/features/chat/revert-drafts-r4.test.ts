@@ -144,6 +144,101 @@ const twoTurnMessages = [
 beforeEach(resetStore);
 
 describe("r4 draft and anchor regressions", () => {
+  it.each(["bot", "continuation", "rewind marker", "attachment"] as const)(
+    "keeps a destination owned only by its %s independent of a complete edit",
+    async (owner) => {
+      const source = { engine: "omp", sessionId: null, workspacePath: WS };
+      const target = { ...source, engine: "codex", model: "target-model" };
+      const from = sessionKey(source.engine, null, WS);
+      const to = sessionKey(target.engine, null, WS);
+      const role = { id: "source", name: "Source", avatar: { type: "emoji" as const, value: "🧭" } };
+      selectSelectedBot(WS, null, role, source.engine);
+      freezeSelectedBotBlock(WS, null, "SOURCE ROLE", source.engine);
+      if (owner === "bot") {
+        selectSelectedBot(WS, null, { ...role, id: "target" }, target.engine);
+        freezeSelectedBotBlock(WS, null, "TARGET ROLE", target.engine);
+      }
+      const targetSession = {
+        ...EMPTY_SESSION,
+        continuation: owner === "continuation" ? "target summary" : undefined,
+        rewindAttachments: owner === "rewind marker" || undefined,
+      };
+      useChatStore.setState({
+        openTabs: [source, target], active: source,
+        drafts: { [from]: "edited", [to]: "" },
+        bySession: {
+          [from]: { ...EMPTY_SESSION, continuation: "source summary", rewindAttachments: true },
+          [to]: targetSession,
+        },
+        composerAttachments: {
+          [from]: { images: ["source.png"], previews: {}, error: null },
+          ...(owner === "attachment" && { [to]: { images: ["target.png"], previews: {}, error: null } }),
+        },
+      });
+      const before = useChatStore.getState();
+      before.setActiveEngine(target.engine);
+      const after = useChatStore.getState();
+      expect(after.active).toBe(target);
+      expect(after.openTabs).toEqual([source, target]);
+      expect(after.drafts).toEqual(before.drafts);
+      expect(after.bySession).toEqual(before.bySession);
+      expect(after.composerAttachments).toEqual(before.composerAttachments);
+      expect(after.composerAttachmentMoves).toBe(before.composerAttachmentMoves);
+      expect(after.pendingRuntimeSwitch).toBeNull();
+      expect(getSelectedBot(WS, null, source.engine)?.block).toBe("SOURCE ROLE");
+      expect(getSelectedBot(WS, null, target.engine)?.block).toBe(owner === "bot" ? "TARGET ROLE" : undefined);
+      await after.send("target text", after.composerAttachments[to]?.images ?? [], undefined, target);
+      const request = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+      expect(request).toMatchObject({
+        engine: "codex", model: "target-model",
+        prompt: owner === "bot" ? "target text\n\nTARGET ROLE" : "target text",
+        imagePaths: owner === "attachment" ? ["target.png"] : null,
+      });
+      expect(JSON.stringify(request.promptContributions)).not.toContain("source summary");
+    },
+  );
+
+  it.each([true, false])("launches a migrated edit with only destination settings (defaults present: %s)", async (defaults) => {
+    const from = sessionKey("omp", null, WS);
+    const to = sessionKey("codex", null, WS);
+    const source = {
+      engine: "omp", sessionId: null, workspacePath: WS,
+      model: "source-tab", provider: "source-tab-provider", effort: "max" as const,
+    };
+    const history = { ...twoTurnMessages[1], effort: "max", model: "source-history" };
+    useChatStore.setState({
+      active: source, openTabs: [source],
+      drafts: { [from]: "edited" },
+      models: defaults ? { codex: "target-model" } : {},
+      providers: defaults ? { codex: "target-provider" } : {},
+      efforts: defaults ? { codex: "low" } : {},
+      bySession: {
+        [from]: {
+          ...EMPTY_SESSION, continuation: "prior answer", rewindAttachments: true,
+          messages: [history], requestedModel: "source-requested", reportedModel: "source-reported",
+          activeModel: "source-active", activeEffort: "high", activeProvider: "source-provider",
+        },
+        ...(defaults && { [to]: { ...EMPTY_SESSION } }),
+      },
+    });
+    useChatStore.getState().setActiveEngine("codex");
+    const migrated = useChatStore.getState();
+    expect(migrated.bySession[from]).toBeUndefined();
+    expect(migrated.bySession[to].messages[0].text).toBe(history.text);
+    expect(history.effort).toBe("max");
+    expect(migrated.bySession[to]).toMatchObject({
+      activeModel: null, requestedModel: null, reportedModel: null, activeProvider: null, activeEffort: null,
+    });
+    await migrated.send(migrated.drafts[to], []);
+    expect(vi.mocked(ipc.sendMessage).mock.calls[0][0]).toMatchObject({
+      engine: "codex", prompt: "edited",
+      model: defaults ? "target-model" : null,
+      providerId: defaults ? "target-provider" : null,
+      effort: defaults ? "low" : null,
+      promptContributions: [expect.objectContaining({ id: REWIND_CONTEXT_ID, content: "prior answer" })],
+    });
+  });
+
   it("keeps a closed destination draft isolated when an edited OMP summary switches to Codex", async () => {
     const ompPending = sessionKey("omp", null, WS);
     const codexPending = sessionKey("codex", null, WS);
@@ -265,6 +360,31 @@ describe("r4 draft and anchor regressions", () => {
       ompPending,
       afterEdit,
     )).toBe(ompPending);
+  });
+
+  it("restores a parked ordinary draft when switching back from its migrated edit", async () => {
+    const from = sessionKey("omp", null, WS);
+    const to = sessionKey("codex", null, WS);
+    useChatStore.getState().startNewChat(WS, "omp");
+    useChatStore.getState().setDraft(from, "parked");
+    useChatStore.getState().setComposerAttachments(from, { images: ["ordinary.png"], previews: {}, error: null });
+    selectSelectedBot(WS, null, { id: "ordinary", name: "Ordinary", avatar: { type: "emoji", value: "🧭" } }, "omp");
+    freezeSelectedBotBlock(WS, null, "ORDINARY ROLE", "omp");
+    openSource("omp", twoTurnMessages);
+    await useChatStore.getState().requestRevert(editRequest("omp", twoTurnMessages, "edited", ["edit.png"]));
+    await useChatStore.getState().confirmPendingRevert();
+    useChatStore.getState().setActiveEngine("codex");
+    useChatStore.getState().setActiveEngine("omp");
+    const state = useChatStore.getState();
+    expect(state.parkedPendingChats[from]).toBeUndefined();
+    expect(state.drafts).toEqual({ [from]: "parked", [to]: "edited" });
+    expect(state.bySession[to].continuation).toContain("第一答");
+    expect(state.composerAttachments[to].images).toEqual(["edit.png"]);
+    expect(getSelectedBot(WS, null, "codex")).toBeNull();
+    await state.send(state.drafts[from], state.composerAttachments[from].images);
+    expect(vi.mocked(ipc.sendMessage).mock.calls[0][0]).toMatchObject({
+      engine: "omp", prompt: "parked\n\nORDINARY ROLE", imagePaths: ["ordinary.png"], promptContributions: [],
+    });
   });
 
   it("migrates the pinned assistant and frozen prompt across an engine switch and clears the source slot", async () => {

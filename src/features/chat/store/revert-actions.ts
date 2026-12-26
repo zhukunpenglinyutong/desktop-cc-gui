@@ -8,13 +8,13 @@ import { inspectTurnFiles } from "../turn-snapshots";
 import { getSelectedBot, restoreSelectedBot } from "@/features/bots/selected-bot";
 import { dropComposerState } from "./attachments";
 import type { LoadHistoryPage, StoreGet, StoreSet } from "./context";
+import { watchTab } from "./ownership";
 import { persistTabs, sameTab, sessionKey, type ActiveSession } from "./persistence";
 import { buildRewindContext } from "./rewind-context";
 import { sessionSelection } from "./selection";
 import { EMPTY_SESSION, resolveLaunchModel, resolveSessionEffort, resolveSessionProvider, type SessionState } from "./stream";
 import type { ChatStore, PendingRevert } from "./types";
 
-const MAX_HISTORY_PAGES = 4;
 const MAX_PREVIEW_ROWS = 500;
 
 type ContextPlan =
@@ -33,78 +33,125 @@ function canUseSummary(error: unknown) {
 const AMBIGUOUS_TARGET_ERROR =
   "rewind_source_changed: selected turn is ambiguous; refresh the conversation and try again";
 
-class AmbiguousRewindTargetError extends Error {}
+type PageLoader = (before: number | null) => ReturnType<LoadHistoryPage>;
 
-async function readPrefix(source: SessionState, anchor: TurnAnchor, load: (before: number | null) => ReturnType<LoadHistoryPage>) {
-  let { messages, nextBefore } = source;
-  let pages = 0;
-  if (!messages.length) ({ messages, nextBefore } = await load(null));
+async function* historyPages(source: SessionState | null, load: PageLoader) {
+  let before: number | null = null;
+  let page = source?.messages.length ? source : await load(null);
+  for (;;) {
+    const { messages, nextBefore } = page;
+    if ((!messages.length && (before !== null || nextBefore !== null)) ||
+      (nextBefore !== null && (!Number.isSafeInteger(nextBefore) || nextBefore <= 0 ||
+        (before !== null && nextBefore >= before)))) {
+      throw new Error("history pagination did not advance");
+    }
+    yield messages;
+    if (nextBefore === null) return;
+    before = nextBefore;
+    page = await load(before);
+  }
+}
 
+function predecessorAnchor(previous: Message, newerUsers: Message[]): TurnAnchor {
+  return {
+    userTextSha256: sha256Hex(previous.text),
+    seqHint: previous.seq,
+    tailOccurrence: newerUsers.filter((row) => row.text === previous.text).length,
+  };
+}
+
+// The live ID must identify one transcript row and that row's timestamp must
+// in turn identify one native target. Neither old positional hint proves this.
+async function recoverLiveBoundary(load: PageLoader, anchor: TurnAnchor, selected: TurnAnchor): Promise<TurnAnchor> {
+  const users: Message[] = [];
+  for await (const rows of historyPages(null, load)) {
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].role === "user") users.push(rows[i]);
+    }
+  }
+  const matches = users.filter((row) => row.liveTurnId === selected.liveTurnId);
+  const target = matches[0];
+  if (matches.length !== 1 || !target.ts || sha256Hex(target.text) !== selected.userTextSha256 ||
+    users.some((row) => row !== target && row.text === target.text && row.ts === target.ts)) {
+    throw new Error(AMBIGUOUS_TARGET_ERROR);
+  }
+  const index = users.indexOf(target);
+  const previous = users[index + 1];
+  if (!previous || sha256Hex(previous.text) !== anchor.userTextSha256) {
+    throw new Error(AMBIGUOUS_TARGET_ERROR);
+  }
+  const newer = users.slice(0, index + 1);
+  return {
+    ...predecessorAnchor(previous, newer),
+    rewindBefore: {
+      userTextSha256: selected.userTextSha256,
+      transcriptTimestamp: target.ts,
+      tailOccurrence: newer.filter((row) => row.text === target.text).length - 1,
+    },
+  };
+}
+
+async function readPrefix(source: SessionState, anchor: TurnAnchor, load: PageLoader) {
+  let laterMatches = 0;
   const targetIndex = (rows: readonly Message[]) => {
     const candidates = rows.flatMap((row, index) =>
       row.role === "user" && sha256Hex(row.text) === anchor.userTextSha256 ? [{ row, index }] : [],
     );
-    if (!candidates.length) return { index: undefined, ambiguous: false };
+    if (!candidates.length) return;
+    const tailIndex = candidates.length - 1 - ((anchor.tailOccurrence ?? 0) - laterMatches);
+    laterMatches += candidates.length;
     if (anchor.liveTurnId) {
       const live = candidates.filter(({ row }) => row.liveTurnId === anchor.liveTurnId);
-      if (live.length === 1) return { index: live[0].index, ambiguous: false };
+      if (live.length > 1) throw new Error(AMBIGUOUS_TARGET_ERROR);
+      if (live.length === 1) return live[0].index;
+      if (!anchor.transcriptTimestamp) return;
     }
     const timestamped = anchor.transcriptTimestamp
       ? candidates.filter(({ row }) => row.ts === anchor.transcriptTimestamp)
       : [];
-    if (timestamped.length === 1) return { index: timestamped[0].index, ambiguous: false };
+    if (timestamped.length === 1) return timestamped[0].index;
+    if (anchor.transcriptTimestamp && !timestamped.length) return;
     // `tailOccurrence` counts every same-text user turn from the end of the
     // conversation. It is only valid against the full candidate list; indexing
     // the timestamp-filtered subset with it selects an older message whenever
     // same-text turns exist outside the filter.
     if (anchor.tailOccurrence !== undefined) {
-      const tail = candidates[candidates.length - 1 - anchor.tailOccurrence];
+      const tail = candidates[tailIndex];
       if (tail && (timestamped.length === 0 || tail.row.ts === anchor.transcriptTimestamp)) {
-        return { index: tail.index, ambiguous: false };
+        return tail.index;
       }
+      return;
     }
     if (anchor.seqHint !== undefined) {
       const scoped = timestamped.length > 1 ? timestamped : candidates;
       const distances = scoped.map(({ row }) => Math.abs(row.seq - anchor.seqHint!));
       const best = Math.min(...distances);
       const nearest = scoped.filter((_, i) => distances[i] === best);
-      if (nearest.length === 1) return { index: nearest[0].index, ambiguous: false };
+      if (nearest.length === 1) return nearest[0].index;
     }
-    return { index: undefined, ambiguous: true };
+    throw new Error(AMBIGUOUS_TARGET_ERROR);
   };
 
-  for (;;) {
-    const { index, ambiguous } = targetIndex(messages);
-    if (index !== undefined) {
-      const target = messages[index];
-      const newer = messages.slice(index);
-      let prefix = messages.slice(0, index);
-      let previous = prefix.findLast((row) => row.role === "user");
-      // The current page can begin at the selected question while earlier
-      // pages still contain its preceding user turn. Keep loading until that
-      // turn is found or the start of history is confirmed; only then is this
-      // the first turn.
-      while (!previous && nextBefore !== null && pages < MAX_HISTORY_PAGES) {
-        const page = await load(nextBefore);
-        if (page.nextBefore !== null && page.nextBefore >= nextBefore) throw new Error("history pagination did not advance");
-        previous = page.messages.findLast((row) => row.role === "user");
-        prefix = [...page.messages, ...prefix];
-        nextBefore = page.nextBefore;
-        pages++;
+  // Pages arrive newest first. Only materialize the prefix once, even when
+  // thousands of tool rows separate the selected turn and its predecessor.
+  const prefixPages: Message[][] = [];
+  const newerUsers: Message[] = [];
+  for await (const messages of historyPages(source, load)) {
+    let earlier = messages;
+    if (!prefixPages.length) {
+      const index = targetIndex(messages);
+      for (let i = index ?? 0; i < messages.length; i++) {
+        if (messages[i].role === "user") newerUsers.push(messages[i]);
       }
-      return { prefix, previous, newer, target };
+      if (index === undefined) continue;
+      earlier = messages.slice(0, index);
     }
-    if (nextBefore === null || pages === MAX_HISTORY_PAGES) {
-      if (ambiguous) throw new AmbiguousRewindTargetError(AMBIGUOUS_TARGET_ERROR);
-      break;
-    }
-    const page = await load(nextBefore);
-    if (page.nextBefore !== null && page.nextBefore >= nextBefore) throw new Error("history pagination did not advance");
-    messages = [...page.messages, ...messages];
-    nextBefore = page.nextBefore;
-    pages++;
+    prefixPages.push(earlier);
+    const previous = earlier.findLast((row) => row.role === "user");
+    if (previous) return { prefix: prefixPages.reverse().flat(), previous, newerUsers };
   }
-  throw new Error("rewind target is ambiguous or was not located");
+  if (prefixPages.length) return null; // Confirmed beginning of history.
+  throw new Error(laterMatches ? AMBIGUOUS_TARGET_ERROR : i18n.t("chat.revertHistoryFailed"));
 }
 
 function unavailable(get: StoreGet, args: PendingRevert) {
@@ -125,58 +172,45 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
   async function prepareContext(args: PendingRevert, requireSummary = false): Promise<ContextPlan> {
     const { engine, sessionId, workspacePath, turnAnchor, forkAnchor } = args;
     const native = !requireSummary && engineSupportsFork(engine);
-    async function check(anchor: TurnAnchor, targetTimestamp = turnAnchor.transcriptTimestamp): Promise<ContextPlan | undefined> {
+    async function load(before: number | null, forceReload = false) {
       try {
-        const verified = { ...anchor, rewindBefore: {
-          userTextSha256: turnAnchor.userTextSha256,
-          ...(turnAnchor.tailOccurrence !== undefined ? { tailOccurrence: turnAnchor.tailOccurrence } : {}),
-          ...(targetTimestamp ? { transcriptTimestamp: targetTimestamp } : {}),
-        } };
+        return await loadHistoryPage(engine, sessionId, workspacePath, MAX_PREVIEW_ROWS, before, undefined, forceReload);
+      } catch (cause) {
+        throw new Error(i18n.t("chat.revertHistoryFailed"), { cause });
+      }
+    }
+    async function preview(verified: TurnAnchor): Promise<ContextPlan | undefined> {
+      try {
         const sourceRevision = await ipc.previewRewindFork(engine, sessionId, verified);
         return { kind: "native", anchor: { ...verified, sourceRevision } };
       } catch (error) {
-        const code = errorText(error);
-        if (!canUseSummary(error) && !(turnAnchor.liveTurnId && code.startsWith("rewind_source_changed"))) throw error;
+        if (!canUseSummary(error)) throw error;
+      }
+    }
+    async function check(anchor: TurnAnchor) {
+      try {
+        return await preview({ ...anchor, rewindBefore: {
+          userTextSha256: turnAnchor.userTextSha256,
+          ...(turnAnchor.tailOccurrence !== undefined ? { tailOccurrence: turnAnchor.tailOccurrence } : {}),
+          ...(turnAnchor.transcriptTimestamp ? { transcriptTimestamp: turnAnchor.transcriptTimestamp } : {}),
+        } });
+      } catch (error) {
+        if (!turnAnchor.liveTurnId || turnAnchor.transcriptTimestamp || anchor.sourceRevision ||
+          !errorText(error).startsWith("rewind_source_changed: selected message is ambiguous")) throw error;
+        const verified = await recoverLiveBoundary((before) => load(before, before === null), anchor, turnAnchor);
+        return preview(verified);
       }
     }
     if (native && forkAnchor) {
       const result = await check(forkAnchor);
       if (result) return result;
-      // A live optimistic row carries a local send id, but native transcripts
-      // do not. Re-read the transcript and retry with its exact timestamp.
-      if (turnAnchor.liveTurnId && !turnAnchor.transcriptTimestamp) {
-        try {
-          const first = await loadHistoryPage(engine, sessionId, workspacePath, MAX_PREVIEW_ROWS, null);
-          const refreshed = await readPrefix(
-            { ...EMPTY_SESSION, messages: first.messages, nextBefore: first.nextBefore },
-            { ...turnAnchor, liveTurnId: undefined },
-            (before) => loadHistoryPage(engine, sessionId, workspacePath, MAX_PREVIEW_ROWS, before),
-          );
-          if (refreshed.target.ts) {
-            const retry = await check(forkAnchor, refreshed.target.ts);
-            if (retry) return retry;
-          }
-        } catch (error) {
-          if (!canUseSummary(error)) throw error;
-        }
-      }
     }
     const source = get().bySession[sessionKey(engine, sessionId, workspacePath)] ?? EMPTY_SESSION;
-    let history: Awaited<ReturnType<typeof readPrefix>>;
-    try {
-      history = await readPrefix(source, turnAnchor, (before) => loadHistoryPage(engine, sessionId, workspacePath, MAX_PREVIEW_ROWS, before));
-    } catch (error) {
-      if (error instanceof AmbiguousRewindTargetError) throw error;
-      throw new Error(i18n.t("chat.revertHistoryFailed"));
-    }
-    const { prefix, previous, newer } = history;
-    if (!previous) return { kind: "fresh" };
+    const history = await readPrefix(source, turnAnchor, load);
+    if (!history) return { kind: "fresh" };
+    const { prefix, previous, newerUsers } = history;
     if (native && !forkAnchor && previous.text.trim()) {
-      const result = await check({
-        userTextSha256: sha256Hex(previous.text),
-        seqHint: previous.seq,
-        tailOccurrence: newer.filter((row) => row.role === "user" && row.text === previous.text).length,
-      });
+      const result = await check(predecessorAnchor(previous, newerUsers));
       if (result) return result;
     }
     const messages = prefix.slice(-MAX_PREVIEW_ROWS);
@@ -216,10 +250,14 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     const sourceTabWasOpen = get().openTabs.some((tab) => sameTab(tab, engine, sessionId, workspacePath));
     const pendingBot = getSelectedBot(workspacePath, null, engine);
     const sourceBot = getSelectedBot(workspacePath, sessionId, engine);
-    set((s) => ({ actionError: null, forkingByKey: { ...s.forkingByKey, [key]: true } }));
+    const tab = watchTab(key);
+    const isCurrent = () => tab.isCurrent() && (!sourceTabWasOpen ||
+      get().openTabs.some((item) => sameTab(item, engine, sessionId, workspacePath)));
     let lockedPending = false;
     try {
+      set((s) => ({ actionError: null, forkingByKey: { ...s.forkingByKey, [key]: true } }));
       const { context, files } = typeof input === "function" ? await input() : input;
+      if (!isCurrent()) return null;
       const isPending = context.kind !== "native";
       const state = get();
       if (isPending) {
@@ -236,6 +274,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
         try {
           plan = await ipc.forkSession(engine, sessionId, context.anchor, true);
         } catch (error) {
+          if (!isCurrent()) return null;
           if (showUpdatedPrompt && canUseSummary(error)) {
             await requestRevert(args, true);
           } else {
@@ -244,14 +283,19 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
           return null;
         }
       }
+      // A closed and reopened tab has the same session key but a new owner.
+      // Check before starting a restore, and again when its IPC completes.
+      if (!isCurrent()) return null;
       let result = { reverted: [] as string[], conflicts: [] as string[] };
       if (files.files.length) {
         try {
           result = await ipc.restoreTurnFiles(engine, sessionId, workspacePath, turnAnchor, files.files);
+          if (!isCurrent()) return null;
           if (result.conflicts.length) {
             set({ actionError: i18n.t("chat.revertFileConflicts", { count: result.conflicts.length }) });
           }
         } catch (error) {
+          if (!isCurrent()) return null;
           set({ actionError: i18n.t("chat.revertFileRestoreFailed", { reason: errorText(error) }) });
         }
       }
@@ -266,12 +310,8 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
         workspacePath: plan?.workspacePath ?? workspacePath,
       };
       const targetKey = sessionKey(replacement.engine, replacement.sessionId, replacement.workspacePath);
-      let sourceTabClosedWhileForking = false;
+      if (!isCurrent()) return null;
       set((s) => {
-        if (sourceTabWasOpen && !s.openTabs.some((tab) => sameTab(tab, engine, sessionId, workspacePath))) {
-          sourceTabClosedWhileForking = true;
-          return {};
-        }
         const sourceTab: ActiveSession = s.openTabs.find((tab) => sameTab(tab, engine, sessionId, workspacePath))
           ?? { engine, sessionId, workspacePath };
         const source = s.bySession[key];
@@ -334,9 +374,6 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
           pendingRuntimeSwitch: isPending && handoff?.targetEngine === engine && handoff.workspacePath === workspacePath ? null : handoff,
         };
       });
-      if (sourceTabClosedWhileForking) {
-        return { result, key: targetKey };
-      }
       restoreSelectedBot(workspacePath, replacement.sessionId, sourceBot, replacement.engine);
       if (replacement.sessionId) {
         try {
@@ -349,6 +386,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
       }
       return { result, key: targetKey };
     } finally {
+      tab.release();
       set((s) => {
         const forkingByKey = { ...s.forkingByKey };
         delete forkingByKey[key];

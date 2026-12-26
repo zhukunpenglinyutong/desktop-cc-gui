@@ -69,11 +69,15 @@ struct Turn {
     session_id: Option<String>,
     live_turn_id: String,
     codex_turn_id: Option<String>,
+    codex_plans: tools::CodexPlans,
     tool_call_ids: HashSet<String>,
     started_at_ms: i64,
+    completed_before_start: Option<i64>,
     prompt_hash: String,
     pending: HashMap<String, Vec<Candidate>>,
     files: BTreeMap<String, SavedFile>,
+    touched_paths: HashSet<String>,
+    path_evidence_complete: bool,
     skipped: HashSet<String>,
     incomplete: bool,
     settled: bool,
@@ -96,11 +100,15 @@ impl Turn {
             session_id: session_id.map(str::to_owned),
             live_turn_id: live_turn_id.into(),
             codex_turn_id: None,
+            codex_plans: tools::CodexPlans::default(),
             tool_call_ids: HashSet::new(),
             started_at_ms: persistence::now(),
+            completed_before_start: persistence::completed_revision(db),
             prompt_hash: text_sha256_hex(prompt),
             pending: HashMap::new(),
             files: BTreeMap::new(),
+            touched_paths: HashSet::new(),
+            path_evidence_complete: true,
             skipped: HashSet::new(),
             incomplete: false,
             settled: false,
@@ -122,11 +130,29 @@ impl Turn {
         }
     }
 
-    fn skip(&mut self, path: String) {
-        if self.skipped.len() < PATH_LIMIT {
-            self.skipped.insert(path.clone());
+    // Evidence is independent of the budget for reversible before-images.
+    // Even a rejected write can invalidate another turn's absent after-image.
+    fn note_touch(&mut self, raw: &str) -> Option<String> {
+        let path = self
+            .root()
+            .and_then(|root| relative_path(&self.workspace, root, raw));
+        if let Some(path) = &path {
+            self.touched_paths.insert(path.clone());
+        } else {
+            self.mark_path_evidence_incomplete();
         }
-        self.files.remove(&path);
+        path
+    }
+
+    fn mark_path_evidence_incomplete(&mut self) {
+        self.path_evidence_complete = false;
+        self.incomplete = true;
+    }
+
+    fn skip(&mut self, path: String) {
+        self.touched_paths.insert(path.clone());
+        self.files.retain(|existing, _| !same_path(existing, &path));
+        self.skipped.insert(path);
         self.incomplete = true;
     }
 
@@ -144,12 +170,7 @@ impl Turn {
     }
 
     fn prepare(&mut self, id: &str, raw: &str, mutation: tools::Mutation<'_>) {
-        let Some(root) = self.root() else {
-            self.incomplete = true;
-            return;
-        };
-        let Some(path) = relative_path(&self.workspace, root, raw) else {
-            self.incomplete = true;
+        let Some(path) = self.note_touch(raw) else {
             return;
         };
         if self.skipped.contains(&path) {
@@ -172,6 +193,7 @@ impl Turn {
             self.skip(path);
             return;
         }
+        let root = self.root().expect("normalized touch has a workspace");
         let candidate = read_file(root, &path).ok().and_then(|before| {
             let (before, after_hash) = mutation.expected(before)?;
             (self.observing_bytes() + before.as_ref().map_or(0, |file| file.bytes.len())
@@ -405,9 +427,9 @@ pub(super) fn discard(run_id: &str) {
 }
 
 fn persist(turn: &mut Turn) {
-    let Some(session_id) = turn.session_id.take() else {
-        return;
-    };
+    // A run can exit before the engine has supplied a session id. Its
+    // mutations still invalidate snapshots in this workspace.
+    let session_id = turn.session_id.take().unwrap_or_default();
     let pending: Vec<_> = turn
         .pending
         .drain()
@@ -557,6 +579,37 @@ fn permission_mode(meta: &Metadata) -> u32 {
     }
 }
 
+// Atomic replacement would split a hard-link set, and unlinking one of
+// several names cannot be undone from a byte snapshot. Check the open file,
+// not just a path that may have been replaced while we were reading it.
+fn single_link_id(file: &File) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if meta.nlink() == 1 {
+            return Ok((meta.dev() as u64, meta.ino()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file owns the handle throughout the call and info is writable.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .map_err(io::Error::other)?;
+        if info.nNumberOfLinks == 1 {
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            return Ok((u64::from(info.dwVolumeSerialNumber), index));
+        }
+    }
+    Err(io::Error::other("snapshot requires a single-link file"))
+}
+
 fn read_file(root: &Path, relative: &str) -> io::Result<Option<FileState>> {
     let path = target(root, relative)?;
     let file = match File::open(&path) {
@@ -567,15 +620,19 @@ fn read_file(root: &Path, relative: &str) -> io::Result<Option<FileState>> {
     if !meta.is_file() || meta.len() > FILE_LIMIT as u64 || reparse_point(&meta) {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let identity = single_link_id(&file)?;
     let mut bytes = Vec::new();
-    file.take((FILE_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-    let after = fs::symlink_metadata(path)?;
+    (&file)
+        .take((FILE_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let after = fs::symlink_metadata(&path)?;
     if bytes.len() > FILE_LIMIT
         || bytes.len() as u64 != meta.len()
         || after.modified()? != meta.modified()?
         || after.len() != meta.len()
         || permission_mode(&after) != permission_mode(&meta)
         || reparse_point(&after)
+        || single_link_id(&File::open(&path)?)? != identity
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -604,17 +661,14 @@ fn same_path(left: &str, right: &str) -> bool {
 fn other_writes(root: &Path, path: &str) -> bool {
     active_turns().into_iter().any(|active| {
         let turn = active.lock();
-        !turn.settled
-            && (turn
-                .files
-                .keys()
-                .any(|candidate| same_path(candidate, path))
-                || turn
-                    .pending
-                    .values()
-                    .flatten()
-                    .any(|candidate| same_path(&candidate.path, path)))
-            && turn.root() == Some(root)
+        // A settled turn may still be waiting for its session id. Keep
+        // protecting its writes until it is replaced by a durable record.
+        (!turn.path_evidence_complete
+            || turn
+                .touched_paths
+                .iter()
+                .any(|candidate| same_path(candidate, path)))
+            && turn.is_in_workspace(root)
     })
 }
 
@@ -810,6 +864,7 @@ fn restore_file(
             // Replacing the inode must carry forward its owner and native ACL.
             // This helper also avoids chmod after ACL installation on macOS.
             let source = File::open(&path)?;
+            single_link_id(&source)?;
             crate::history::edit::preserve_source_permissions(&source, &file)
                 .map_err(|_| io::Error::other("could not preserve file security metadata"))?;
         }
@@ -826,6 +881,7 @@ fn restore_file(
             permissions.set_readonly(mode != 0);
             file.set_permissions(permissions)?;
         }
+        single_link_id(&file)?;
         drop(file);
         if !stamp_matches(root, relative, after) {
             return Err(io::ErrorKind::AlreadyExists.into());

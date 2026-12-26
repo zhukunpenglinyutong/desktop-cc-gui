@@ -1085,8 +1085,12 @@ async fn send_message_inner_with_sink(
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
 ) -> Result<SendResult, String> {
-    prompt::validate_visible_prompt(&prompt)?;
+    // The empty native-rewind marker is removed by bound_contributions.
+    // Ordinary sends (including stdin follow-ups) have no rewind text cap.
     let rewind_attachments = prompt::uses_rewind_attachment_budget(&prompt_contributions);
+    if rewind_attachments {
+        prompt::validate_visible_prompt(&prompt)?;
+    }
     let prompt_contributions = prompt::bound_contributions(prompt_contributions);
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()

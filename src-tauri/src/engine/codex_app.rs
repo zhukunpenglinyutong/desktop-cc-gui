@@ -1551,18 +1551,18 @@ fn mark_result_error(mut result: Value) -> Value {
     result
 }
 
-/// 非命令类完成态 item（`fileChange` / `mcpToolCall` / `dynamicToolCall` /
-/// `imageGeneration`）的工具结果。失败状态（`failed` / `declined`）、
-/// `success: false` 或有效 `error` / `failure` 载荷统一在顶层标 `isError: true`
-/// （覆盖已有的 `false`），正常结果原样透传。
-fn settled_item_result(item: &Value, picked: Value) -> Value {
-    let failed = matches!(
+/// 非命令类 item 的失败信号。工具结果与文件快照必须同样处理完成态中的显式失败。
+pub(super) fn codex_item_failed(item: &serde_json::Value) -> bool {
+    matches!(
         item.get("status").and_then(Value::as_str),
         Some("failed" | "declined")
     ) || item.get("success").and_then(Value::as_bool) == Some(false)
         || is_failure_payload(item.get("error"))
-        || is_failure_payload(item.get("failure"));
-    if failed {
+        || is_failure_payload(item.get("failure"))
+}
+
+fn settled_item_result(item: &Value, picked: Value) -> Value {
+    if codex_item_failed(item) {
         mark_result_error(picked)
     } else {
         picked
@@ -4998,6 +4998,35 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
                 assert_eq!(result["status"], "completed");
                 assert_eq!(result["details"]["path"], args["path"]);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn file_changes_respect_failure_signals_on_completed_receipts() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for (id, signals, failed) in [
+            ("a", json!({"success":false}), true),
+            ("b", json!({"error":"denied"}), true),
+            ("c", json!({"failure":{"message":"interrupted"}}), true),
+            ("d", json!({"error":null, "failure":[]}), false),
+            ("e", json!({"error":{}, "failure":"  "}), false),
+        ] {
+            let mut item = json!({
+                "type":"fileChange", "id":id, "status":"inProgress",
+                "changes":[{"path":id, "kind":"add", "diff":"ok"}],
+            });
+            handle_item(&core, &mut state, &mut view, &item, false, None);
+            item["status"] = json!("completed");
+            item.as_object_mut()
+                .unwrap()
+                .extend(signals.as_object().unwrap().clone());
+            handle_item(&core, &mut state, &mut view, &item, true, None);
+            let rows = tool_rows(&core, &emitter);
+            let result = &rows.last().unwrap().2;
+            assert_eq!(result["isError"] == true, failed, "{id}");
+            assert_eq!(result.get("details").is_none(), failed, "{id}");
         }
     }
 

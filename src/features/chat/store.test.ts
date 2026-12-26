@@ -3252,6 +3252,7 @@ describe("revertTurn", () => {
 
   it("撤回进行中关闭源标签页后，完成时不重新打开任何标签页", async () => {
     let resolveFork!: (plan: ForkPlan) => void;
+    vi.mocked(ipc.restoreTurnFiles).mockClear();
     vi.mocked(ipc.forkSession).mockImplementationOnce(() => new Promise((resolve) => { resolveFork = resolve; }));
     useChatStore.setState({
       openTabs: [{ engine: "claude", sessionId: SRC, workspacePath: WS }],
@@ -3262,7 +3263,8 @@ describe("revertTurn", () => {
     await vi.waitFor(() => expect(resolveFork).toBeTypeOf("function"));
     useChatStore.setState({ openTabs: [], active: null });
     resolveFork({ sourceSessionId: SRC, sourceEngine: "claude", targetSessionId: "target-session", atTip: true, sourceTitle: "源" });
-    await pending;
+    expect(await pending).toBeNull();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
     expect(useChatStore.getState().openTabs).toEqual([]);
     expect(useChatStore.getState().active).toBeNull();
     expect(useChatStore.getState().forkingByKey[`claude/${SRC}`]).toBeUndefined();
@@ -3620,22 +3622,35 @@ describe("universal edit and revert", () => {
 
   it("uses the live send identity to isolate repeated Codex prompts before transcript reload", async () => {
     const repeated = [
+      { role: "user", seq: 0, text: "earlier question", ts: null },
       { role: "user", seq: 1, text: "continue", ts: "2026-12-12T00:01:00Z", liveTurnId: "local-1" },
       { role: "assistant", seq: 2, text: "first answer", ts: null },
       { role: "user", seq: 3, text: "continue", ts: "2026-12-12T00:02:00Z", liveTurnId: "local-2" },
     ];
     const request = openSource("codex", repeated as Message[]);
-    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({ messages: repeated as Message[], nextBefore: null, subagentHistory: [] });
-    vi.mocked(ipc.previewRewindFork).mockRejectedValueOnce("rewind_source_changed: selected message is ambiguous");
+    const refreshed = [...repeated, { role: "user", seq: 4, text: "continue", ts: "2026-12-12T00:03:00Z" }];
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({ messages: refreshed, nextBefore: null, subagentHistory: [] });
+    vi.mocked(ipc.previewRewindFork)
+      .mockRejectedValueOnce("rewind_source_changed: selected message is ambiguous; refresh history")
+      .mockResolvedValueOnce("verified-live-revision");
     await useChatStore.getState().requestRevert({ ...request, forkAnchor: nativeAnchor, turnAnchor: {
       userTextSha256: sha256Hex("continue"), seqHint: 1, tailOccurrence: 1,
       liveTurnId: "local-1",
     } });
     expect(ipc.previewRewindFork).toHaveBeenCalledTimes(2);
     expect(useChatStore.getState().revertPreview).toMatchObject({ context: { kind: "native" } });
-    expect(vi.mocked(ipc.previewRewindFork).mock.calls[1][2].rewindBefore).toMatchObject({
-      transcriptTimestamp: "2026-12-12T00:01:00Z", tailOccurrence: 1,
-    });
+    expect(ipc.loadSessionPage).toHaveBeenCalledWith("codex", request.sessionId, 500, null, true);
+    const verified = {
+      ...nativeAnchor, seqHint: 0,
+      rewindBefore: {
+        userTextSha256: sha256Hex("continue"), transcriptTimestamp: "2026-12-12T00:01:00Z", tailOccurrence: 2,
+      },
+    };
+    expect(ipc.previewRewindFork).toHaveBeenLastCalledWith("codex", request.sessionId, verified);
+    await useChatStore.getState().confirmPendingRevert();
+    expect(ipc.forkSession).toHaveBeenCalledWith("codex", request.sessionId, {
+      ...verified, sourceRevision: "verified-live-revision",
+    }, true);
   });
 
   it("keeps only messages before the selected row when duplicate text and timestamps collide", async () => {

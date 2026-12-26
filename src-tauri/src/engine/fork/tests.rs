@@ -2079,6 +2079,64 @@ fn concurrent_forks_of_one_source_get_distinct_numbers() {
 }
 
 #[test]
+fn rewind_repeated_prompts_require_independent_identity_after_an_append() {
+    use std::io::Write;
+
+    let id = "11111111-1111-4111-8111-111111111111";
+    let first = "2026-12-19T00:01:00.000Z";
+    let second = "2026-12-19T00:02:00.000Z";
+    let body = [
+        claude_user_line(id, "keep this", false, "2026-12-19T00:00:00.000Z"),
+        claude_assistant_line(id, "kept answer", "2026-12-19T00:00:05.000Z"),
+        claude_user_line(id, "continue", false, first),
+        claude_assistant_line(id, "discard this", "2026-12-19T00:01:05.000Z"),
+        claude_user_line(id, "continue", false, second),
+    ]
+    .join("\n");
+    let (dir, db, path) = fork_source_fixture("claude", id, "C:/repo", &(body + "\n"));
+    let mut anchor = ForkAnchor {
+        user_text_sha256: text_sha256_hex("keep this"),
+        seq_hint: Some(1),
+        tail_occurrence: Some(0),
+        source_revision: None,
+        rewind_before: Some(anchor::RewindTarget {
+            user_text_sha256: text_sha256_hex("continue"),
+            transcript_timestamp: None,
+            tail_occurrence: Some(1),
+        }),
+    };
+    // The selected first 'continue' used to be one from the tail. The same
+    // offset now points to the second prompt, across a different boundary.
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap(),
+        "{}",
+        claude_user_line(id, "continue", false, "2026-12-19T00:03:00.000Z")
+    )
+    .unwrap();
+    assert_eq!(
+        preview_rewind_revision(&db, "claude", id, &anchor).unwrap_err(),
+        "rewind_source_changed: selected message is ambiguous; refresh history"
+    );
+    anchor.rewind_before.as_mut().unwrap().transcript_timestamp = Some(second.into());
+    assert_eq!(
+        preview_rewind_revision(&db, "claude", id, &anchor).unwrap_err(),
+        "rewind_source_changed: selected message boundary changed; refresh history"
+    );
+    anchor.rewind_before.as_mut().unwrap().transcript_timestamp = Some(first.into());
+    anchor.source_revision = Some(preview_rewind_revision(&db, "claude", id, &anchor).unwrap());
+    let plan = fork_session_blocking(&db, "claude", id, Some(&anchor), true).unwrap();
+    let branch = crate::history::reader::session_meta_by_id(&db, "claude", &plan.target_session_id)
+        .unwrap()
+        .unwrap();
+    let transcript = std::fs::read_to_string(branch.file_path).unwrap();
+    assert!(transcript.contains("kept answer"));
+    assert!(!transcript.contains("continue"));
+    assert!(!transcript.contains("discard this"));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rewind_confirmation_rejects_a_duplicate_appended_after_preview() {
     use serde_json::json;
     let id = "01a191b1-7741-71b1-b55b-74b820b5210f";
@@ -2094,7 +2152,7 @@ fn rewind_confirmation_rejects_a_duplicate_appended_after_preview() {
     use std::io::Write;
     writeln!(std::fs::OpenOptions::new().append(true).open(path).unwrap(), "{}\n{end}", msg("continue")).unwrap();
     let error = fork_session_blocking(&db, "codex", id, Some(&anchor), true).unwrap_err();
-    assert!(error.contains("rewind_source_changed"), "{error}");
+    assert_eq!(error, "rewind_source_changed: preview again");
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }

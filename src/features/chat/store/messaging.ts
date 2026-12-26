@@ -10,6 +10,7 @@ import {
 } from "./persistence";
 import {
   EMPTY_SESSION,
+  type QueuedMessage,
   applyPendingStream,
   cancelPendingQuestions,
   drainPending,
@@ -67,8 +68,8 @@ import {
   clearSelectedBot,
   freezeSelectedBotBlock,
   getSelectedBot,
-  getSelectedBotSelectionVersion,
   migrateSelectedBot,
+  watchSelectedBot,
 } from "@/features/bots/selected-bot";
 import { buildBotPromptBlock } from "@/features/bots/bot-block";
 import { engineSupportsMemory } from "@/features/bots/memory";
@@ -95,7 +96,8 @@ import {
 } from "@/features/plugins/runtime/hooks";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { normalizeWindowsFileMentions } from "@/components/application/ai-chat/file-tags";
-import { MAX_SEND_IMAGES, promptFits, REWIND_ATTACHMENTS_ID, REWIND_CONTEXT_ID } from "./rewind-context";
+import { watchTab } from "./ownership";
+import { sendSizeError, REWIND_ATTACHMENTS_ID, REWIND_CONTEXT_ID } from "./rewind-context";
 import { sessionSelection } from "./selection";
 import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
@@ -172,13 +174,6 @@ export function createMessagingActions(
   invalidateQueuePreparation: (key: string) => void;
 } {
   const { set, get, loadHistoryPage, subscribe } = deps;
-  // Bumped when a tab closes. Besides invalidating in-flight queue head
-  // preparation, this is the open-tab generation for deferred send-now
-  // requests; a focus switch does not bump it.
-  const queuePreparationVersions = new Map<string, number>();
-  function invalidateQueuePreparation(key: string) {
-    queuePreparationVersions.set(key, (queuePreparationVersions.get(key) ?? 0) + 1);
-  }
   // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
   const computerUseRows = new WeakSet<object>();
   const replayDeps: EngineEventDeps = {
@@ -199,6 +194,7 @@ export function createMessagingActions(
     prompt: string,
     images: string[],
     options?: SendOptions,
+    queued?: QueuedMessage,
   ): Promise<boolean> {
     if (!prompt.trim() && images.length === 0) return false;
     const composerText = prompt;
@@ -214,11 +210,6 @@ export function createMessagingActions(
     const selectedBot = options?.includeSelectedBot === false
       ? null
       : getSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
-    // A pick can change A → B → A while preparation is pending. Compare its
-    // version, not just its id, without treating our own prompt freeze as a pick.
-    const selectionVersion = getSelectedBotSelectionVersion(tab.workspacePath, tab.sessionId, tab.engine);
-    const selectionIsCurrent = () => options?.includeSelectedBot === false ||
-      getSelectedBotSelectionVersion(tab.workspacePath, tab.sessionId, tab.engine) === selectionVersion;
     // 记忆工具每次发送都要重新挂载（每次发送都是一个新进程）；冻结的只是
     // 提示词。能挂的条件：选中了自定义 Bot、它开着记忆、这个引擎支持 MCP。
     const pinnedBot = selectedBot ? botById(selectedBot.id) : null;
@@ -229,45 +220,40 @@ export function createMessagingActions(
     // Built-in resolve failures are re-flagged after the optimistic-turn
     // patch below (which resets `error` for the new turn).
     let agentResolveError: string | null = null;
+    let presetBlock: string | undefined;
     if (selectedBot && !prompt.startsWith("/") && !hasAgentBlock(prompt)) {
-      if (selectedBot.block) {
-        prompt += `\n\n${selectedBot.block}`;
-      } else if (selectedBot.source === "builtIn") {
-        // Built-in picks store no prompt: resolve the current catalog prompt
-        // at send time. A since-disabled catalog entry fails the resolve —
-        // drop the stale pin, surface the session error banner, and still
-        // send the bare text.
-        try {
-          const resolved = await ipc.resolveEnabledBuiltInAgent(selectedBot.id);
-          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return false;
-          const block = buildBotBlock({
-            name: resolved.name,
-            icon: resolved.icon ?? undefined,
-            body: assembleBotPrompt({
-              bot: builtInBotShell(resolved.name, resolved.prompt),
-            }).text,
-          });
-          freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block, tab.engine);
-          prompt += `\n\n${block}`;
-        } catch {
-          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return false;
-          clearSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
-          agentResolveError = i18n.t("chat.agentUnavailable");
-        }
-      } else {
-        const bot = botById(selectedBot.id);
-        if (bot) {
-          const block = await buildBotPromptBlock(bot, { memoryToolAvailable });
-          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return false;
-          freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block, tab.engine);
-          prompt += `\n\n${block}`;
+      // Store callers outside the composer also resolve presets asynchronously.
+      const selection = watchSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
+      try {
+        if (selectedBot.block) {
+          presetBlock = selectedBot.block;
+        } else if (selectedBot.source === "builtIn") {
+          // A disabled catalog entry keeps the existing bare-send fallback.
+          let resolved;
+          try {
+            resolved = await ipc.resolveEnabledBuiltInAgent(selectedBot.id);
+          } catch {
+            agentResolveError = i18n.t("chat.agentUnavailable");
+          }
+          if (resolved) {
+            presetBlock = buildBotBlock({
+              name: resolved.name,
+              icon: resolved.icon ?? undefined,
+              body: assembleBotPrompt({
+                bot: builtInBotShell(resolved.name, resolved.prompt),
+              }).text,
+            });
+          }
+        } else if (pinnedBot) {
+          presetBlock = await buildBotPromptBlock(pinnedBot, { memoryToolAvailable });
         } else {
-          // The bot was deleted between picking and sending. Say so instead
-          // of silently sending a bare prompt the user did not ask for.
-          clearSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
           agentResolveError = i18n.t("chat.botUnavailable");
         }
+        if (!selection.isCurrent()) return false;
+      } finally {
+        selection.release();
       }
+      if (presetBlock) prompt += `\n\n${presetBlock}`;
     }
     if (options?.isCurrent && !options.isCurrent()) return false;
     const engine = tab.engine;
@@ -281,8 +267,7 @@ export function createMessagingActions(
     const useRewind = options?.allowRewindContext !== false;
     const continuation = useRewind && tab.sessionId === null ? session?.continuation : undefined;
     const rewindAttachments = useRewind && Boolean(session?.rewindAttachments);
-    const sizeError = !promptFits(prompt) ? "chat.promptTooLarge"
-      : rewindAttachments && new Set(images).size > MAX_SEND_IMAGES ? "chat.sendImagesTooLarge" : null;
+    const sizeError = sendSizeError(prompt, images, rewindAttachments, !!presetBlock);
     if (sizeError) {
       const error = i18n.t(sizeError);
       patchSession(set, key, { error });
@@ -302,6 +287,12 @@ export function createMessagingActions(
     if (cuaRefusal) {
       patchSession(set, key, { error: i18n.t(cuaRefusal) });
       return false;
+    }
+    // Commit the prepared selection only after ownership and size checks.
+    // Clearing an unavailable selection invalidates its lease by design.
+    if (agentResolveError) clearSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
+    else if (presetBlock && !selectedBot?.block) {
+      freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, presetBlock, tab.engine);
     }
     options?.onAccepted?.();
     // Resolve BEFORE the optimistic rows land: the patch below writes
@@ -411,18 +402,19 @@ export function createMessagingActions(
     if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
     // Only the original row belongs to this request. An automatic reply or a
     // newly drained queue item may already follow it when the rejection lands.
-    function withdrawUnsent(target: string) {
+    function withdrawUnsent(target: string, restoreQueue?: QueuedMessage) {
       if (pendingSend.cancelled || !optimisticRow) return;
       const state = get();
       const session = state.bySession[target];
       if (!session?.messages.includes(optimisticRow)) return;
       patchSession(set, target, {
         messages: session.messages.filter(row => row !== optimisticRow),
+        ...(restoreQueue && { queue: [restoreQueue, ...session.queue] }),
         ...(session.messages.findLast(row => row.role === "user") === optimisticRow && {
           activeComputerUse: false, computerUseRunId: undefined,
         }),
       });
-      if (options?.onStarted) return; // Host prompts never belong to the composer.
+      if (restoreQueue || options?.onStarted) return; // Neither source belongs to the composer.
       state.setDraft(target, [composerText, state.drafts[target]].filter(Boolean).join("\n"));
       if (images.length) {
         state.setComposerAttachments(target, mergeAttachments(
@@ -781,6 +773,7 @@ export function createMessagingActions(
       const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
       const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
       const detail = errorText(error);
+      const rejectedSize = detail === "send_images_too_large" || detail === "send_prompt_too_large";
       const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
         : conflict ? i18n.t("chat.followupChanged")
         : detail === "send_images_too_large" ? i18n.t("chat.sendImagesTooLarge")
@@ -788,8 +781,10 @@ export function createMessagingActions(
         : recoveryFailed ? detail : String(error);
       const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
       const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
-      if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
-        withdrawUnsent(failedKey);
+      if (!uncertain && (rejectedSize || !ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+        // Image byte limits can only be checked by the host. Return the
+        // rejected item to its source without sending it again on this error.
+        withdrawUnsent(failedKey, rejectedSize ? queued : undefined);
       }
       untrackRun(requestedRunId);
       dropRunUsage(requestedRunId);
@@ -802,7 +797,7 @@ export function createMessagingActions(
           });
           // A failed launch has no terminal event to drain its queue.
           void get().refreshSessionUsage(failedKey);
-          if (!uncertain && !recoveryFailed && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
+          if (!uncertain && !rejectedSize && !recoveryFailed && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
             drainQueue(failedKey);
           }
         } else if (uncertain || !options?.onStarted) {
@@ -829,77 +824,110 @@ export function createMessagingActions(
     set((s) => (s.unseen[key] ? {} : { unseen: { ...s.unseen, [key]: true } }));
   }
 
-  const drainingQueue = new Set<string>();
-  type DeferredSendNow = {
-    messageId: string;
-    openTabGeneration: number;
+  // Observe only keys with outstanding preparations. A head can be replaced
+  // by a store update outside the queue actions, or leave and return during
+  // the same Stop/preset await. Tail mutations preserve the head reference.
+  type QueuePreparation = {
+    generation: number;
+    users: number;
+    unsubscribe: () => void;
+    drain?: symbol;
+    waiting?: PromiseWithResolvers<void>;
   };
-  const drainRequested = new Map<string, DeferredSendNow & {
-    resolve: (result: boolean | PromiseLike<boolean>) => void;
-  }>();
-
-  /** A deferred send-now belongs to one queued message and one open-tab
-   *  generation. closeTab bumps queuePreparationVersions, while a focus switch
-   *  leaves both the tab and its generation intact. */
-  function deferredSendNowIsCurrent(key: string, request: DeferredSendNow) {
-    const state = get();
-    const tabOpen = state.openTabs.some((candidate) =>
-      sessionKey(candidate.engine, candidate.sessionId, candidate.workspacePath) === key,
-    );
-    return tabOpen
-      && (queuePreparationVersions.get(key) ?? 0) === request.openTabGeneration
-      && state.bySession[key]?.queue[0]?.id === request.messageId;
+  const preparations = new Map<string, QueuePreparation>();
+  function trackQueue(key: string) {
+    const existing = preparations.get(key);
+    if (existing) {
+      existing.users++;
+      return existing;
+    }
+    let head = get().bySession[key]?.queue[0];
+    const entry: QueuePreparation = {
+      generation: 0,
+      users: 1,
+      unsubscribe: subscribe(() => {
+        const next = get().bySession[key]?.queue[0];
+        if (next !== head) {
+          head = next;
+          entry.generation++;
+          entry.waiting?.resolve();
+        }
+      }),
+    };
+    preparations.set(key, entry);
+    return entry;
   }
 
-  /** After a turn ends, send the oldest queued message for that session. */
-  function drainQueue(key: string, expectedId?: string): false | Promise<boolean> {
+  function invalidateQueuePreparation(key: string) {
+    const entry = preparations.get(key);
+    if (!entry) return;
+    preparations.delete(key);
+    entry.generation++;
+    entry.unsubscribe();
+    entry.waiting?.resolve();
+  }
+
+  /** Automatic drains only run when idle. Explicit requests keep their own
+   * ownership across Stop and any earlier drain still resolving its preset. */
+  async function drainQueue(key: string, expectedId?: string): Promise<boolean> {
     const s = get();
     const session = s.bySession[key];
-    if (drainingQueue.has(key) || !session || session.streaming || session.queue.length === 0) return false;
-    // Stop awaits native IPC. A removal or reorder during that wait must
-    // never turn a specific "send now" click into a different send.
-    if (expectedId !== undefined && session.queue[0].id !== expectedId) return false;
+    const head = session?.queue[0];
+    if (!head || session.loading || s.forkingByKey[key]) return false;
+    if (expectedId === undefined) {
+      if (session.streaming || s.streamingByKey[key] || preparations.get(key)?.drain) return false;
+    } else if (head.id !== expectedId) return false;
     const tab = s.openTabs.find(
       (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
     );
     if (!tab) return false;
-    const [head] = session.queue;
-    const preparationVersion = queuePreparationVersions.get(key) ?? 0;
-    drainingQueue.add(key);
-    let accepted = false;
-    return sendPrompt(tab, head.text, head.images, {
-      computerUse: head.computerUse,
-      isCurrent: () => {
-        if (accepted) return true;
-        const current = get().bySession[key];
-        const currentTab = get().openTabs.some((candidate) =>
-          sessionKey(candidate.engine, candidate.sessionId, candidate.workspacePath) === key,
-        );
-        return (queuePreparationVersions.get(key) ?? 0) === preparationVersion
-          && currentTab && !current?.streaming && !get().streamingByKey[key]
-          && !get().forkingByKey[key] && current?.queue[0]?.id === head.id;
-      },
-      onAccepted: () => {
-        accepted = true;
-        drainingQueue.delete(key);
-        drainRequested.get(key)?.resolve(false);
-        drainRequested.delete(key);
-        set((prev) => {
-          const current = prev.bySession[key] ?? EMPTY_SESSION;
-          return { bySession: { ...prev.bySession, [key]: {
-            ...current, queue: current.queue.filter((item) => item.id !== head.id),
-          } } };
-        });
-      },
-    }).finally(() => {
-      if (accepted) return;
-      drainingQueue.delete(key);
-      const request = drainRequested.get(key);
-      drainRequested.delete(key);
-      if (request) {
-        request.resolve(deferredSendNowIsCurrent(key, request) && drainQueue(key, request.messageId));
+    const entry = trackQueue(key);
+    const { generation } = entry;
+    const owner = watchTab(key);
+    const bot = watchSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
+    const isCurrent = () => {
+      const state = get();
+      const current = state.bySession[key];
+      return entry.generation === generation && owner.isCurrent() && bot.isCurrent()
+        && current?.queue[0]?.id === head.id && !current.loading && !current.streaming
+        && !state.streamingByKey[key] && !state.forkingByKey[key]
+        && state.openTabs.some(candidate => keyOfTarget(candidate, null) === key);
+    };
+    const lock = Symbol();
+    const unlock = () => {
+      if (entry.drain === lock) {
+        entry.drain = undefined;
+        entry.waiting?.resolve();
       }
-    });
+    };
+    try {
+      if (session.streaming) await interruptByKey(key);
+      if (entry.drain) {
+        // Keep at most the latest explicit click behind a slow preset.
+        entry.waiting?.resolve();
+        const waiting = Promise.withResolvers<void>();
+        entry.waiting = waiting;
+        await waiting.promise;
+        if (entry.waiting !== waiting) return false;
+        entry.waiting = undefined;
+      }
+      if (entry.drain || !isCurrent()) return false;
+      entry.drain = lock;
+      return await sendPrompt(tab, head.text, head.images, {
+        computerUse: head.computerUse,
+        isCurrent,
+        onAccepted: () => {
+          // An early terminal event may drain the next item before IPC returns.
+          unlock();
+          patchSession(set, key, { queue: get().bySession[key].queue.slice(1) });
+        },
+      }, head);
+    } finally {
+      unlock();
+      bot.release();
+      owner.release();
+      if (--entry.users === 0 && preparations.get(key) === entry) invalidateQueuePreparation(key);
+    }
   }
 
   function settleInterruptedSession(key: string) {
@@ -1317,17 +1345,7 @@ const acceptedSession = await sessionStop;
       const session = get().bySession[targetKey];
       const item = session?.queue.find((entry) => entry.id === id);
       if (!item || !session) return false;
-      // A drain may be preparing an older head (for example resolving its
-      // assistant preset) while streaming is already false. Preserve this
-      // explicit send-now request, bound to the selected message and the
-      // current open-tab generation, until that stale preparation releases its
-      // per-session drain lock. Closing/reopening the tab or removing the
-      // selected message invalidates it; a focus switch does not.
-      const request: DeferredSendNow = {
-        messageId: id,
-        openTabGeneration: queuePreparationVersions.get(targetKey) ?? 0,
-      };
-      const running = session.streaming;
+      // Capture the generation after promoting the chosen item, before Stop.
       set((s) => {
         const prev = s.bySession[targetKey] ?? EMPTY_SESSION;
         return {
@@ -1341,14 +1359,6 @@ const acceptedSession = await sessionStop;
           },
         };
       });
-      if (running) await interruptByKey(targetKey);
-      if (!deferredSendNowIsCurrent(targetKey, request)) return false;
-      if (drainingQueue.has(targetKey)) {
-        const { promise, resolve } = Promise.withResolvers<boolean>();
-        drainRequested.get(targetKey)?.resolve(false);
-        drainRequested.set(targetKey, { ...request, resolve });
-        return promise;
-      }
       return drainQueue(targetKey, id);
     },
 

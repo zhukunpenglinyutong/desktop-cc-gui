@@ -642,3 +642,324 @@ fn codex_add_of_identical_existing_file_conflicts_and_preserves_bytes() {
     assert!(report.reverted.is_empty());
     assert_eq!(fs::read(ws.0.join("note.txt")).unwrap(), b"hello\n");
 }
+
+fn codex_delete(turn: &mut Turn, path: &str, contents: &str) {
+    turn.engine = "codex".into();
+    turn.codex_turn_id = Some(turn.live_turn_id.clone());
+    let item = json!({
+        "id": turn.live_turn_id, "status": "completed",
+        "changes": [{"path": path, "kind": {"type": "delete"}, "diff": contents}]
+    });
+    tools::codex_changes(turn, &item, true);
+}
+
+fn preview_source(ws: &Workspace, turn: &Turn) -> UndoPreview {
+    preview(
+        &turn.db,
+        &ws.0,
+        &turn.engine,
+        "source",
+        &ws.0,
+        &anchor(FIRST),
+    )
+    .unwrap()
+}
+
+fn assert_blocked(ws: &Workspace, turn: &Turn, approved: &[String]) {
+    assert!(!approved.is_empty());
+    let plan = preview_source(ws, turn);
+    assert!(plan.available);
+    assert!(plan.files.is_empty());
+    assert_eq!(plan.conflicts, approved);
+    let report = restore(
+        &turn.db,
+        &ws.0,
+        &turn.engine,
+        "source",
+        &ws.0,
+        &anchor(FIRST),
+        approved,
+    )
+    .unwrap();
+    assert!(report.reverted.is_empty());
+    assert_eq!(report.conflicts, approved);
+}
+
+#[test]
+fn rename_of_reconstructed_v2_blocks_v1_while_active_and_after_persistence() {
+    let ws = Workspace::new();
+    let mut first = ws.turn();
+    codex_delete(&mut first, "list.txt", "v1");
+    ws.save(&mut first, "source", FIRST);
+    let approved = preview_source(&ws, &first).files;
+    assert_eq!(approved, ["list.txt"]);
+
+    let id = uuid::Uuid::new_v4().to_string();
+    start(&first.db, &id, "codex", &ws.0, None, PROMPT, &id);
+    identify_codex_turn(&id, &id);
+    fs::write(ws.0.join("list.txt"), "v2").unwrap();
+    fs::rename(ws.0.join("list.txt"), ws.0.join("moved.txt")).unwrap();
+    let item = json!({
+        "id": "move", "status": "completed",
+        "changes": [{"path": "./list.txt", "kind": {"type": "update", "movePath": "moved.txt"}, "diff": ""}]
+    });
+    codex_changes(&id, &item, true);
+    assert_blocked(&ws, &first, &approved);
+    // No session id yet. Settlement must not create a gap before persistence.
+    finish(&id, false);
+    assert_blocked(&ws, &first, &approved);
+    let active = active_turn(&id).unwrap();
+    ws.save(&mut active.lock(), "renamer", SECOND);
+    discard(&id);
+    assert_blocked(&ws, &first, &approved);
+    assert!(!ws.0.join("list.txt").exists());
+    assert_eq!(fs::read(ws.0.join("moved.txt")).unwrap(), b"v2");
+}
+
+#[test]
+fn overlapping_deletes_cannot_be_ordered_by_start_or_persistence() {
+    let ws = Workspace::new();
+    let mut early = ws.turn();
+    let mut selected = ws.turn();
+    codex_delete(&mut selected, "list.txt", "v1");
+    fs::write(ws.0.join("list.txt"), "v2").unwrap();
+    fs::remove_file(ws.0.join("list.txt")).unwrap();
+    codex_delete(&mut early, "list.txt", "v2");
+    // The later mutation both started and was saved first.
+    ws.save(&mut early, "early", FIRST);
+    ws.save(&mut selected, "source", SECOND);
+    for (turn, session, timestamp) in [(&selected, "source", SECOND), (&early, "early", FIRST)] {
+        let key = anchor(timestamp);
+        let plan = preview(&turn.db, &ws.0, "codex", session, &ws.0, &key).unwrap();
+        assert!(plan.files.is_empty());
+        assert_eq!(plan.conflicts, ["list.txt"]);
+        let report = restore(
+            &turn.db,
+            &ws.0,
+            "codex",
+            session,
+            &ws.0,
+            &key,
+            &["list.txt".into()],
+        )
+        .unwrap();
+        assert!(report.reverted.is_empty());
+        assert_eq!(report.conflicts, ["list.txt"]);
+    }
+    assert!(!ws.0.join("list.txt").exists());
+}
+
+#[test]
+fn path_65_blocks_an_approved_delete_even_when_the_backup_budget_is_full() {
+    let ws = Workspace::new();
+    let mut first = ws.turn();
+    codex_delete(&mut first, "overflow", "v1");
+    ws.save(&mut first, "source", FIRST);
+    let approved = preview_source(&ws, &first).files;
+    assert_eq!(approved, ["overflow"]);
+
+    let id = uuid::Uuid::new_v4().to_string();
+    start(&first.db, &id, "codex", &ws.0, Some("batch"), PROMPT, &id);
+    identify_codex_turn(&id, &id);
+    let changes: Vec<_> = (0..PATH_LIMIT)
+        .map(|i| json!({"path":format!("file-{i}"), "kind":"delete", "diff":"before"}))
+        .chain([json!({"path":"./overflow", "kind":"delete", "diff":"v2"})])
+        .collect();
+    codex_changes(
+        &id,
+        &json!({"id":"batch", "status":"completed", "changes":changes}),
+        true,
+    );
+    assert_blocked(&ws, &first, &approved);
+    {
+        let active = active_turn(&id).unwrap();
+        let mut batch = active.lock();
+        assert_eq!(batch.files.len(), PATH_LIMIT);
+        assert_eq!(batch.touched_paths.len(), PATH_LIMIT + 1);
+        assert!(batch.path_evidence_complete);
+        ws.save(&mut batch, "batch", SECOND);
+    }
+    discard(&id);
+    assert_blocked(&ws, &first, &approved);
+    let batch = preview(&first.db, &ws.0, "codex", "batch", &ws.0, &anchor(SECOND)).unwrap();
+    assert_eq!(batch.files.len(), PATH_LIMIT);
+    assert_eq!(batch.conflicts, ["overflow"]);
+    assert!(!ws.0.join("overflow").exists());
+}
+
+#[test]
+fn round_trip_write_with_an_identical_stamp_still_invalidates_preview() {
+    let ws = Workspace::new();
+    let mut first = ws.turn();
+    let path = ws.0.join("note");
+    write(&mut first, &ws.0, "note", "after");
+    ws.save(&mut first, "source", FIRST);
+    let approved = preview_source(&ws, &first).files;
+    assert_eq!(approved, ["note"]);
+    let stamp = first.files["note"].after.as_ref().unwrap();
+
+    let mut later = ws.turn();
+    write(&mut later, &ws.0, "note", "temporary");
+    write(&mut later, &ws.0, "note", "after");
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(stamp.modified)
+        .unwrap();
+    assert!(stamp_matches(&ws.0, "note", Some(stamp)));
+    // The net change is empty, so the manifest contains no reversible file.
+    ws.save(&mut later, "later", SECOND);
+    assert_blocked(&ws, &first, &approved);
+    assert_eq!(fs::read(path).unwrap(), b"after");
+}
+
+#[test]
+fn unknown_path_blocks_preview_and_confirmation_while_active_and_when_saved() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    write(&mut turn, &ws.0, "owned", "after");
+    ws.save(&mut turn, "source", FIRST);
+    let approved = preview_source(&ws, &turn).files;
+    assert_eq!(approved, ["owned"]);
+
+    let id = uuid::Uuid::new_v4().to_string();
+    start(&turn.db, &id, "codex", &ws.0, None, PROMPT, &id);
+    let active = active_turn(&id).unwrap();
+    assert!(active.lock().note_touch("../unknown").is_none());
+    assert_blocked(&ws, &turn, &approved);
+    // Even an unattributed turn with no recoverable files is evidence.
+    persistence::save(&active.lock(), "", &ws.0).unwrap();
+    discard(&id);
+    assert_blocked(&ws, &turn, &approved);
+    assert!(preview_source(&ws, &turn).incomplete);
+    assert_eq!(fs::read(ws.0.join("owned")).unwrap(), b"after");
+}
+
+#[test]
+fn incomplete_selected_turn_cannot_restore_its_own_verified_files() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    write(&mut turn, &ws.0, "owned", "after");
+    turn.mark_path_evidence_incomplete();
+    ws.save(&mut turn, "source", FIRST);
+    assert_blocked(&ws, &turn, &["owned".into()]);
+    assert!(preview_source(&ws, &turn).incomplete);
+    assert_eq!(fs::read(ws.0.join("owned")).unwrap(), b"after");
+}
+
+#[test]
+fn legacy_order_is_unknown_only_for_affected_paths_unless_the_list_was_truncated() {
+    let ws = Workspace::new();
+    let mut legacy = ws.turn();
+    codex_delete(&mut legacy, "overlap", "v1");
+    ws.save(&mut legacy, "legacy", FIRST);
+    legacy.db.0.lock().execute(
+        "UPDATE turn_snapshots SET manifest_json=json_remove(manifest_json,
+            '$.completed_revision', '$.completed_before_start', '$.path_evidence_complete', '$.touched_paths')",
+        [],
+    ).unwrap();
+    let mut selected = ws.turn();
+    codex_delete(&mut selected, "overlap", "v2");
+    write(&mut selected, &ws.0, "independent", "after");
+    ws.save(&mut selected, "source", FIRST);
+    let plan = preview_source(&ws, &selected);
+    assert_eq!(plan.files, ["independent"]);
+    assert_eq!(plan.conflicts, ["overlap"]);
+    selected.db.0.lock().execute(
+        "UPDATE turn_snapshots SET manifest_json=json_set(manifest_json, '$.incomplete', json('true'))
+         WHERE json_extract(manifest_json, '$.live_turn_id')=?1",
+        [&legacy.live_turn_id],
+    ).unwrap();
+    assert_blocked(&ws, &selected, &["independent".into(), "overlap".into()]);
+    assert_eq!(fs::read(ws.0.join("independent")).unwrap(), b"after");
+    assert!(!ws.0.join("overlap").exists());
+}
+
+#[test]
+fn multi_link_edits_never_replace_either_name() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    let left = ws.0.join("left");
+    let right = ws.0.join("right");
+    fs::write(&left, "before").unwrap();
+    fs::hard_link(&left, &right).unwrap();
+    write(&mut turn, &ws.0, "left", "middle");
+    write(&mut turn, &ws.0, "right", "after");
+    assert!(turn.files.is_empty());
+    ws.save(&mut turn, "source", FIRST);
+    assert_blocked(&ws, &turn, &["left".into(), "right".into()]);
+    assert_eq!(fs::read(&left).unwrap(), b"after");
+    assert_eq!(fs::read(&right).unwrap(), b"after");
+    fs::write(&right, "still linked").unwrap();
+    assert_eq!(fs::read(&left).unwrap(), b"still linked");
+}
+
+#[test]
+fn hard_link_during_capture_invalidates_the_before_image_even_if_removed_later() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    let path = ws.0.join("edit");
+    let alias = ws.0.join("alias");
+    fs::write(&path, "before").unwrap();
+    turn.prepare("edit", "edit", tools::Mutation::Write("after"));
+    fs::hard_link(&path, &alias).unwrap();
+    fs::write(&path, "after").unwrap();
+    turn.complete("edit", true);
+    fs::remove_file(alias).unwrap();
+    assert!(turn.files.is_empty());
+    assert!(turn.skipped.contains("edit"));
+    assert_eq!(fs::read(path).unwrap(), b"after");
+}
+
+#[test]
+fn hard_link_added_after_preview_blocks_replacement_and_removal_at_final_check() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    fs::write(ws.0.join("edit"), "before").unwrap();
+    for name in ["create", "edit"] {
+        write(&mut turn, &ws.0, name, "after");
+    }
+    ws.save(&mut turn, "source", FIRST);
+    let approved = preview_source(&ws, &turn).files;
+    assert_eq!(approved, ["create", "edit"]);
+    for name in &approved {
+        fs::hard_link(ws.0.join(name), ws.0.join(format!("{name}.link"))).unwrap();
+    }
+    assert_blocked(&ws, &turn, &approved);
+    for name in &approved {
+        let saved = &turn.files[name];
+        assert!(restore_file(&ws.0, name, saved.before.clone(), saved.after.as_ref()).is_err());
+        let path = ws.0.join(name);
+        let alias = ws.0.join(format!("{name}.link"));
+        assert_eq!(fs::read(&path).unwrap(), b"after");
+        assert_eq!(fs::read(&alias).unwrap(), b"after");
+        fs::write(&alias, "linked").unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"linked");
+    }
+}
+
+#[test]
+fn single_link_edit_remains_reversible() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    let path = ws.0.join("single");
+    fs::write(&path, "before").unwrap();
+    write(&mut turn, &ws.0, "single", "after");
+    ws.save(&mut turn, "source", FIRST);
+    let plan = preview_source(&ws, &turn);
+    assert_eq!(plan.files, ["single"]);
+    let report = restore(
+        &turn.db,
+        &ws.0,
+        "claude",
+        "source",
+        &ws.0,
+        &anchor(FIRST),
+        &plan.files,
+    )
+    .unwrap();
+    assert_eq!(report.reverted, plan.files);
+    assert!(report.conflicts.is_empty());
+    assert_eq!(fs::read(path).unwrap(), b"before");
+}

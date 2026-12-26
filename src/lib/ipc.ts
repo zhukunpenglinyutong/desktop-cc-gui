@@ -1937,7 +1937,7 @@ export const ipc = {
   forkSession: (
     engine: string,
     sessionId: string,
-    anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number; sourceRevision?: string } | null,
+    anchor?: TurnAnchor | null,
     forRevert?: boolean,
   ) =>
     invoke<ForkPlan>("fork_session", {
