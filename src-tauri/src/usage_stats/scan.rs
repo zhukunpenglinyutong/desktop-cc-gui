@@ -107,8 +107,16 @@ fn scan_all(
                     files_read += i64::from(outcome.read);
                     changed += outcome.changed;
                 }
-                // Path only: never log file contents.
-                Err(error) => eprintln!("[usage-stats] {id} {}: {error}", found.path.display()),
+                Err(error) => {
+                    // A truncated frame can fail after a valid session_meta.
+                    // Do not let its uncommitted lineage affect later forks.
+                    if !ctx.new_lineage.is_empty() {
+                        ctx.codex_roots = store::load_lineage(conn)
+                            .map_err(|e| format!("reload lineage: {e}"))?;
+                        ctx.new_lineage.clear();
+                    }
+                    eprintln!("[usage-stats] {id} {}: {error}", found.path.display());
+                }
             }
             seen.push(key);
             done += 1;
@@ -153,7 +161,11 @@ fn process_file(
         return Ok(FileOutcome::default());
     }
     let mut file = File::open(&found.path).map_err(|e| e.to_string())?;
-    let resume = match previous {
+    // Compressed offsets aren't JSONL offsets. On a changed zstd stream,
+    // replay from zero and let the usual per-response keys deduplicate it.
+    let compressed =
+        engine == Engine::Codex && crate::engine::codex_usage::compressed_rollout(&found.path);
+    let resume = match previous.filter(|_| !compressed) {
         Some(c)
             if c.offset <= len
                 && hash_head(&mut file, c.head_len)?.as_deref() == Some(c.head_hash.as_str()) =>
@@ -173,8 +185,18 @@ fn process_file(
     let mut parser = FileParser::new(engine, file_name, state.as_deref());
     let mut events = Vec::new();
     ctx.new_lineage.clear();
-    let offset = read_lines(&mut file, start, len, &mut parser, ctx, &mut events)
-        .map_err(|e| format!("read: {e}"))?;
+    file.seek(SeekFrom::Start(start as u64))
+        .map_err(|e| e.to_string())?;
+    let source = file.take((len - start).max(0) as u64);
+    let offset = if compressed {
+        let decoder = zstd::stream::read::Decoder::new(source).map_err(|e| format!("zstd: {e}"))?;
+        read_lines(decoder, 0, &mut parser, ctx, &mut events)
+            .map_err(|e| format!("read zstd: {e}"))?;
+        len
+    } else {
+        read_lines(source, start, &mut parser, ctx, &mut events)
+            .map_err(|e| format!("read: {e}"))?
+    };
     let cursor = Cursor {
         path: found.path.to_string_lossy().into_owned(),
         engine: engine.id().to_string(),
@@ -219,21 +241,18 @@ enum LineRead {
     Oversized { consumed: usize, terminated: bool },
 }
 
-/// Read `[start, len)` line by line; returns the offset after the last
+/// Read the bounded stream line by line; returns the offset after the last
 /// line consumed. An unterminated tail is consumed only if it is already a
 /// complete JSON value — otherwise the writer is mid-line and the next scan
 /// picks it up whole.
 fn read_lines(
-    file: &mut File,
+    source: impl Read,
     start: i64,
-    len: i64,
     parser: &mut FileParser,
     ctx: &mut ParseCtx,
     out: &mut Vec<UsageEvent>,
 ) -> std::io::Result<i64> {
-    file.seek(SeekFrom::Start(start as u64))?;
-    let limit = (len - start).max(0) as u64;
-    let mut reader = BufReader::with_capacity(READ_BUFFER, Read::by_ref(file).take(limit));
+    let mut reader = BufReader::with_capacity(READ_BUFFER, source);
     let mut offset = start;
     let mut buf = Vec::new();
     loop {
@@ -254,6 +273,11 @@ fn read_lines(
                 terminated,
             } => {
                 let line = trim_eol(&buf);
+                let line = if offset == 0 {
+                    line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line)
+                } else {
+                    line
+                };
                 if !terminated && serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err() {
                     break;
                 }

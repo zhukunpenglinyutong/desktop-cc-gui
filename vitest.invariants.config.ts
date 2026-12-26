@@ -24,15 +24,18 @@ const include = [
   "src/features/chat/components/resolve-fork-anchor.test.ts",
   "src/features/chat/components/run-activity-panel.test.tsx",
   "src/features/chat/components/session-history-selectors.test.tsx",
+  "src/features/chat/components/text-reference.acceptance.test.tsx",
   "src/features/chat/components/timeline-rows.test.ts",
   "src/features/chat/components/use-composer-images.test.tsx",
   "src/features/chat/components/use-scroll-follow.test.ts",
+  "src/features/chat/components/use-tail-pin.test.tsx",
   "src/features/chat/composer-image-scope.test.tsx",
   "src/features/chat/internal-rows.test.ts",
   "src/features/chat/launch-model.test.ts",
   "src/features/chat/normalized-runtime-events.test.ts",
   "src/features/chat/observer-streaming.test.ts",
   "src/features/chat/question.test.tsx",
+  "src/features/chat/queue-drain.test.ts",
   "src/features/chat/session-model-memory.test.ts",
   "src/features/chat/session-timeline-keepalive.test.tsx",
   "src/features/chat/split/SplitLayout.test.tsx",
@@ -53,6 +56,9 @@ const include = [
   "src/features/plugins/manager/usePlugins.test.ts",
   "src/features/plugins/runtime/loader.test.ts",
   "src/hooks/use-throttled.test.tsx",
+  "src/lib/remote-wire.test.ts",
+  "src/lib/transport-previous-loopback.test.ts",
+  "src/lib/transport-remote.test.ts",
 ];
 
 for (const file of include) {

@@ -20,6 +20,32 @@ pub fn parse_session_file(
     path: &Path,
     accepted_internal_frames: &HashSet<String>,
 ) -> Result<ParsedSession, String> {
+    parse_with_images(engine, path, accepted_internal_frames, ImageMode::Collect)
+}
+
+/// The text index needs the same row positions, but no Codex tool payloads.
+pub(super) fn parse_for_index(
+    engine: &str,
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    parse_with_images(engine, path, accepted_internal_frames, text_only_mode(engine))
+}
+
+fn text_only_mode(engine: &str) -> ImageMode {
+    if engine == "codex" {
+        ImageMode::SkipDataUrls
+    } else {
+        ImageMode::Collect
+    }
+}
+
+fn parse_with_images(
+    engine: &str,
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+    mode: ImageMode,
+) -> Result<ParsedSession, String> {
     if engine == "agy" {
         return Ok(super::agy::parse_agy_session(path, accepted_internal_frames));
     }
@@ -28,11 +54,11 @@ pub fn parse_session_file(
     }
     let _guard = (engine == "codex").then(|| super::codex_image_budget::read_guard(path)).transpose()?;
     let reader = open_line_reader(engine, path)?;
-    Ok(collect_session(
+    try_collect_session(
         reader,
-        &extractor_for(engine, ImageMode::Collect),
+        &extractor_for(engine, mode),
         accepted_internal_frames,
-    ))
+    ).map_err(|e| format!("read {}: {e}", path.display()))
 }
 
 /// Everything the sidebar needs from a scan: title/preview/timestamps/count.
@@ -75,7 +101,8 @@ pub fn scan_summary_file(
         }
         extract(value)
     });
-    walk_lines(reader, &observing, accepted_internal_frames, |_, row| acc.accept(row));
+    walk_lines(reader, &observing, accepted_internal_frames, |_, row| acc.accept(row))
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
     drop(observing);
     let mut summary = acc.finish();
     if engine == "claude" {
@@ -91,7 +118,7 @@ pub fn scan_summary_file(
     Ok(summary)
 }
 
-/// dsh session files are zstd-compressed NDJSON; everything else is plain.
+/// DSH always uses zstd. Codex compresses older rollouts in place.
 ///
 /// dsh 的压缩不是可选项：`Decoder` 默认**跨帧拼接到 EOF**（`single_frame()` 才是
 /// 只读第一帧），而真实转录本的第 1 帧通常只有 header 一行（实测：7.4 MB / 3 887
@@ -99,8 +126,8 @@ pub fn scan_summary_file(
 /// 可见性暴露出去——两处各包一层 zstd 解码必然漂移。
 pub(crate) fn open_line_reader(engine: &str, path: &Path) -> Result<Box<dyn BufRead>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    if engine == "dsh" {
-        let decoder = zstd::stream::read::Decoder::new(std::io::BufReader::new(file))
+    if engine == "dsh" || (engine == "codex" && crate::engine::codex_usage::compressed_rollout(path)) {
+        let decoder = zstd::stream::read::Decoder::new(file)
             .map_err(|e| format!("zstd {}: {e}", path.display()))?;
         Ok(Box::new(std::io::BufReader::new(decoder)))
     } else {
@@ -292,7 +319,7 @@ fn walk_lines(
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
     mut consume: impl FnMut(usize, LineRow),
-) {
+) -> std::io::Result<()> {
     let mut emit = |line, value: &Value| {
         for row in extract(value) {
             if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
@@ -300,9 +327,12 @@ fn walk_lines(
             }
         }
     };
-    for (line, text) in reader.lines().enumerate() {
-        let Ok(text) = text else { continue };
-        let trimmed = text.trim();
+    // Malformed JSON or non-UTF8 is a bad record. A stream error (including
+    // truncated zstd) must stop the scan before a partial title is cached.
+    for (line, bytes) in reader.split(b'\n').enumerate() {
+        let bytes = bytes?;
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+        let trimmed = text.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() || !trimmed.contains("\"type\"") {
             continue;
         }
@@ -315,6 +345,7 @@ fn walk_lines(
     // the Codex extractor's one pending assistant message, including when
     // reading a still-open rollout. Fork anchors are never deferred.
     emit(usize::MAX, &Value::Null);
+    Ok(())
 }
 
 /// 分叉切点用的**用户消息源行号**，按出现顺序排列；最后一个元素是 `usize::MAX`
@@ -356,9 +387,9 @@ fn fork_lines(
     include_followups: bool,
 ) -> Vec<usize> {
     let mut lines = Vec::new();
-    walk_lines(
+    if walk_lines(
         reader,
-        &extractor_for(engine, ImageMode::Collect),
+        &extractor_for(engine, text_only_mode(engine)),
         accepted_internal_frames,
         |line, row| {
             // 丢弃条件走 `user_row_is_visible`（与 `fold_rows` 同一个函数）：少算或多算
@@ -372,22 +403,57 @@ fn fork_lines(
                 }
             }
         },
-    );
+    ).is_err() {
+        // An unreadable transcript cannot establish a safe fork boundary.
+        return Vec::new();
+    }
     // 末尾哨兵：锚点轮是最后一轮时，切点取它（= 整份文件），分支仍**包含**该轮。
     lines.push(usize::MAX);
     lines
 }
 
+fn try_collect_session(
+    reader: impl BufRead,
+    extract: &LineExtractor<'_>,
+    accepted_internal_frames: &HashSet<String>,
+) -> std::io::Result<ParsedSession> {
+    let mut rows = Vec::new();
+    let mut calls = HashMap::new();
+    walk_lines(reader, extract, accepted_internal_frames, |_, mut row| {
+        // Native Codex receipts never use the legacy nearest-unresolved fallback.
+        // Resolve after reading so an early receipt and duplicate IDs are safe.
+        if let (Some(kind), Some(id)) = (row.codex_tool, &row.tool_call_id) {
+            let key = (row.request_scope, kind, id.clone());
+            let call = calls.entry(key).or_insert_with(CodexCall::default);
+            if row.role == "__tool_result__" {
+                if call.output.is_none() {
+                    call.output = row.result.take();
+                }
+                return;
+            }
+            if call.row.replace(rows.len()).is_some() {
+                call.ambiguous = true;
+            }
+        }
+        rows.push(row);
+    })?;
+    for call in calls.into_values() {
+        if let (false, Some(index), Some(result)) = (call.ambiguous, call.row, call.output) {
+            let row = &mut rows[index];
+            row.todos = crate::engine::parse_todo_result(&row.text, &result);
+            row.result = Some(result);
+        }
+    }
+    Ok(fold_rows(rows))
+}
+
+#[cfg(test)]
 fn collect_session(
     reader: impl BufRead,
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
 ) -> ParsedSession {
-    let mut rows = Vec::new();
-    walk_lines(reader, extract, accepted_internal_frames, |_, row| {
-        rows.push(row)
-    });
-    fold_rows(rows)
+    try_collect_session(reader, extract, accepted_internal_frames).unwrap()
 }
 
 /// Shared fold over extracted rows (usage markers, tool-result pairing,
@@ -486,8 +552,10 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         compact_command = (row.confirmed_compact && row.role == "user")
             .then_some((row.request_scope, seq));
         let call_id = crate::engine::tool_call_identity(row.tool_call_id.as_deref());
-        if let Some(id) = &call_id {
-            call_rows.insert(id.clone(), messages.len());
+        if row.codex_tool.is_none() {
+            if let Some(id) = &call_id {
+                call_rows.insert(id.clone(), messages.len());
+            }
         }
         messages.push(Message {
             seq,
@@ -517,7 +585,6 @@ struct ScanAcc {
     first_ts: Option<String>,
     last_ts: Option<String>,
     title: Option<String>,
-    first_user_text: Option<String>,
     last_assistant_text: Option<String>,
 }
 
@@ -535,17 +602,12 @@ impl ScanAcc {
         self.count += 1;
         self.last_ts = row.ts.clone();
         match row.role.as_str() {
-            "user" => {
-                // Mirrors strip_title_noise: first non-noise user body wins, the
-                // first user row (even noise) is the fallback.
-                if self.title.is_none() {
-                    let body = super::strip_title_noise(&row.text);
-                    if !body.is_empty() {
-                        self.title = Some(super::truncate_chars(&body, 80));
-                    }
-                }
-                if self.first_user_text.is_none() && !row.text.trim().is_empty() {
-                    self.first_user_text = Some(row.text);
+            "user" if self.title.is_none() && !row.text.is_empty() => {
+                // Never restore the raw text of an attachment or injected
+                // context when there is no actual question in the rollout.
+                let body = super::strip_title_noise(&row.text);
+                if !body.is_empty() {
+                    self.title = Some(super::truncate_chars(&body, 80));
                 }
             }
             "assistant" if !row.text.trim().is_empty() => self.last_assistant_text = Some(row.text),
@@ -554,14 +616,10 @@ impl ScanAcc {
     }
 
     fn finish(self) -> ScanSummary {
-        let title = self
-            .title
-            .or_else(|| self.first_user_text.map(|t| super::truncate_chars(&t, 80)))
-            .unwrap_or_default();
         ScanSummary {
             native_title: None,
             native_title_error: None,
-            title,
+            title: self.title.unwrap_or_default(),
             preview: self
                 .last_assistant_text
                 .map(|t| super::truncate_chars(&t, 120))
@@ -778,6 +836,19 @@ fn text_of_parts(parts: &[Value], typed_only: bool, sep: &str) -> String {
         .join(sep)
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum CodexTool {
+    Function,
+    Custom,
+}
+
+#[derive(Default)]
+struct CodexCall {
+    row: Option<usize>,
+    ambiguous: bool,
+    output: Option<Value>,
+}
+
 /// One extracted row from a native session line.
 struct LineRow {
     role: String,
@@ -791,6 +862,7 @@ struct LineRow {
     path: Option<String>,
     args: Option<Value>,
     tool_call_id: Option<String>,
+    codex_tool: Option<CodexTool>,
     result: Option<Value>,
     todos: Option<crate::engine::TodosPayload>,
     usage: Option<Value>,
@@ -817,6 +889,7 @@ impl LineRow {
             path: None,
             args: None,
             tool_call_id: None,
+            codex_tool: None,
             result: None,
             todos: None,
             usage: None,
@@ -1138,8 +1211,7 @@ fn minimax_usage(usage: Option<&Value>) -> Option<Value> {
 
 // ==================== Codex ====================
 
-/// Codex rollout lines: {timestamp, type, payload}. Messages are
-/// response_item payloads of type "message".
+/// Codex rollout lines: {timestamp, type, payload}.
 fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
     let line_type = type_str(value);
     let ts = ts_string(value, &["timestamp"]);
@@ -1148,9 +1220,10 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
             let Some(payload) = value.get("payload") else {
                 return Vec::new();
             };
+            let kind = type_str(payload);
             // Reasoning items persist the visible summary; encrypted
             // content is skipped.
-            if payload.get("type").and_then(Value::as_str) == Some("reasoning") {
+            if kind == "reasoning" {
                 let text = match payload.get("summary") {
                     Some(Value::Array(parts)) => text_of_parts(parts, false, "\n"),
                     _ => String::new(),
@@ -1161,7 +1234,41 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
                     vec![LineRow::new("thinking", text, ts)]
                 };
             }
-            if payload.get("type").and_then(Value::as_str) != Some("message") {
+            if matches!(kind, "function_call" | "custom_tool_call") {
+                let name = payload["name"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("tool");
+                let mut row = LineRow::new("tool", name.to_owned(), ts);
+                if images == ImageMode::Collect {
+                    row.tool_call_id = crate::engine::tool_call_identity(payload["call_id"].as_str());
+                    if kind == "function_call" {
+                        row.codex_tool = Some(CodexTool::Function);
+                        row.args = crate::engine::parse_tool_args_value(&payload["arguments"]);
+                    } else {
+                        row.codex_tool = Some(CodexTool::Custom);
+                        row.args = payload.get("input").filter(|input| !input.is_null()).cloned();
+                    }
+                    row.path = row.args.as_ref().and_then(crate::engine::tool_path_arg);
+                }
+                return vec![row];
+            }
+            if matches!(kind, "function_call_output" | "custom_tool_call_output") {
+                if images == ImageMode::SkipDataUrls || payload["output"].is_null() {
+                    return Vec::new();
+                }
+                let Some(id) = crate::engine::tool_call_identity(payload["call_id"].as_str()) else {
+                    return Vec::new();
+                };
+                return vec![LineRow {
+                    tool_call_id: Some(id),
+                    codex_tool: Some(if kind == "function_call_output" {
+                        CodexTool::Function
+                    } else {
+                        CodexTool::Custom
+                    }),
+                    result: Some(payload["output"].clone()),
+                    ..LineRow::new("__tool_result__", String::new(), ts)
+                }];
+            }
+            if kind != "message" {
                 return Vec::new();
             }
             let role = payload
@@ -3489,7 +3596,7 @@ mod tests {
             &extractor_for("claude", ImageMode::SkipDataUrls),
             &HashSet::new(),
             |_, row| acc.accept(row),
-        );
+        ).unwrap();
         assert_eq!(acc.finish().title, "review下本地代码");
     }
 
@@ -3638,6 +3745,147 @@ mod tests {
         });
         assert!(extract_codex_line(&encrypted, ImageMode::Collect).is_empty());
     }
+
+    #[test]
+    fn codex_receipts_require_same_kind_id_and_request_even_when_reordered() {
+        use serde_json::json;
+        let call = |id| json!({"type":"function_call","name":"read","call_id":id,"arguments":"{}"});
+        let output = |id, text| json!({"type":"function_call_output","call_id":id,"output":text});
+        let records = [
+            call("unfinished"),
+            json!({"type":"event_msg","payload":{"type":"turn_aborted"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"next"}}),
+            output("unfinished", "late"),
+            call("A"),
+            call("B"),
+            output("  ", "stray"),
+            output("", "also stray"),
+            json!({"type":"custom_tool_call_output","call_id":"B","output":"wrong kind"}),
+            output(" B ", "second"),
+            output("B", "duplicate"),
+            output("A", "first"),
+            output("early", "early result"),
+            call("early"),
+            call("repeated"),
+            call("repeated"),
+            output("repeated", "ambiguous"),
+        ];
+        let log = records
+            .into_iter()
+            .map(|payload| {
+                if payload["type"] == "event_msg" {
+                    payload.to_string()
+                } else {
+                    json!({"type":"response_item", "payload":payload}).to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows = collect_session(
+            std::io::Cursor::new(log),
+            &extractor_for("codex", ImageMode::Collect),
+            &HashSet::new(),
+        )
+        .messages;
+        assert_eq!(
+            rows.iter()
+                .map(|m| m.result.as_ref().and_then(Value::as_str))
+                .collect::<Vec<_>>(),
+            [
+                None,
+                Some("first"),
+                Some("second"),
+                Some("early result"),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_summary_and_search_skip_tool_payloads_but_keep_the_same_rows() {
+        let mut input = include_str!("../../tests/fixtures/codex-tool-history/sample.jsonl").to_owned();
+        input = input.replace(
+            "\"success\"",
+            &format!(
+                r#"[{{"type":"input_image","image_url":"data:image/png;base64,{}"}}]"#,
+                "A".repeat(50000)
+            ),
+        );
+        let path = std::env::temp_dir().join(format!("codex-index-{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::write(&path, input).unwrap();
+        let frames = HashSet::new();
+        let summary = scan_summary_file("codex", &path, &frames).unwrap();
+        let indexed = parse_for_index("codex", &path, &frames).unwrap().messages;
+        let full = parse_session_file("codex", &path, &frames).unwrap().messages;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(summary.message_count as usize, full.len());
+        for row in &indexed {
+            assert!(row.args.is_none() && row.result.is_none());
+        }
+        assert!(full[1].args.is_some());
+        assert!(
+            full[1].result.as_ref().unwrap()[0]["image_url"]
+                .as_str()
+                .unwrap()
+                .len()
+                > 50000
+        );
+        let projection = |messages: &[Message]| {
+            messages
+                .iter()
+                .map(|m| (m.seq, m.role.clone(), m.text.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(projection(&indexed), projection(&full));
+    }
+
+    #[test]
+    fn codex_custom_tool_input_preserves_literal_text_in_history() {
+        for input in [r#""example""#, "  first line\n  中文🚀\n", "  ", "", "null", "{\"x\": 1}"] {
+            let transcript = serde_json::json!({
+                "type": "response_item",
+                "payload": { "type": "custom_tool_call", "name": "editor", "call_id": "a", "input": input },
+            });
+            let parsed = collect_session(
+                std::io::Cursor::new(transcript.to_string()),
+                &extractor_for("codex", ImageMode::Collect),
+                &HashSet::new(),
+            );
+            assert_eq!(parsed.messages.len(), 1);
+            assert_eq!(parsed.messages[0].args, Some(serde_json::json!(input)));
+        }
+    }
+
+    #[test]
+    fn codex_history_restores_tool_calls_and_matches_results_by_call_id() {
+        let payloads = [
+            serde_json::json!({"type":"function_call", "name":"exec_command", "call_id":"first", "arguments":"{\"cmd\":\"one\"}"}),
+            serde_json::json!({"type":"function_call", "name":"exec_command", "call_id":"second", "arguments":"{\"cmd\":\"two\"}"}),
+            serde_json::json!({"type":"function_call_output", "call_id":"second", "output":{"text":"second output"}}),
+            serde_json::json!({"type":"function_call_output", "call_id":"first", "output":"first output"}),
+            serde_json::json!({"type":"custom_tool_call", "name":"apply_patch", "call_id":"patch", "input":"patch text"}),
+            serde_json::json!({"type":"custom_tool_call_output", "call_id":"patch", "output":"changed"}),
+        ];
+        let transcript = payloads
+            .into_iter()
+            .map(|payload| serde_json::json!({"type":"response_item", "payload":payload}).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let messages = collect_session(
+            std::io::Cursor::new(transcript.into_bytes()),
+            &extractor_for("codex", ImageMode::Collect),
+            &HashSet::new(),
+        ).messages;
+        assert_eq!(messages.len(), 3);
+        assert!(messages.iter().all(|message| message.role == "tool"));
+        assert_eq!(messages[0].args, Some(serde_json::json!({"cmd":"one"})));
+        assert_eq!(messages[0].result, Some(serde_json::json!("first output")));
+        assert_eq!(messages[1].result, Some(serde_json::json!({"text":"second output"})));
+        assert_eq!(messages[2].args, Some(serde_json::json!("patch text")));
+        assert_eq!(messages[2].result, Some(serde_json::json!("changed")));
+    }
+
     #[test]
     fn kimi_prompt_row_recovers_image_paths() {
         let prompt = crate::engine::images::kimi_prompt_with_images(

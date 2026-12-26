@@ -85,7 +85,7 @@ function VersionStatusSegment({
     <span
       className={cx(
         "inline-flex items-center gap-1.5 px-2.5 text-[13px]",
-        status === null && error
+        (status === null && error) || status?.probeError
           ? "bg-background-tertiary-warning text-text-warning-primary"
           : "bg-background-tertiary-default text-text-secondary",
       )}
@@ -106,6 +106,9 @@ function VersionStatusLabel({
   if (status === null) {
     return <>{error ? t("settings.cliVersionCheckFailed") : t("settings.cliVersionChecking")}</>;
   }
+  if (status.probeError === "notFound") return <>{t("settings.cliNotDetected")}</>;
+  if (status.probeError === "launchFailed") return <>{t("settings.cliLaunchFailed")}</>;
+  if (status.probeError === "versionFailed") return <>{t("settings.cliVersionCheckFailed")}</>;
   if (!status.installed) return <>{t("settings.cliVersionNotInstalled")}</>;
   if (!status.localVersion) return null;
   return (
@@ -148,6 +151,7 @@ function LifecycleButton({
   // No lifecycle action when the engine has no install channel (grok), and
   // no segment while the status is still unknown or nothing needs doing.
   if (status === null || status.updateKind === null) return null;
+  if (status.probeError && status.probeError !== "notFound") return null;
   if (status.installed && !status.updateAvailable) return null;
   return (
     <button

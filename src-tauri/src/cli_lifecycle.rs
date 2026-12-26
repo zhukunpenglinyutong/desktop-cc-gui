@@ -63,6 +63,10 @@ pub struct CliVersionStatus {
     pub engine: String,
     pub installed: bool,
     pub local_version: Option<String>,
+    /// Desktop settings only. Never return the command arguments or environment.
+    pub executable_path: Option<String>,
+    pub bundled: bool,
+    pub probe_error: Option<&'static str>,
     pub latest_version: Option<String>,
     pub update_available: bool,
     /// How the install/update button acts: "npm" | "native"; null when the
@@ -142,6 +146,11 @@ fn beside_npm_package(engine: &str, bin: &str) -> bool {
 }
 
 fn update_kind(engine: &str, bin: &str) -> Option<&'static str> {
+    // The desktop app owns its private copy. Its installer and the npm
+    // registry cannot update this binary.
+    if engine == "codex" && resolve::is_desktop_codex(bin) {
+        return None;
+    }
     if engine == "claude" || engine == "codex" {
         return Some(native_or_npm_kind(engine, bin));
     }
@@ -168,6 +177,7 @@ fn run_location(kind: &str) -> Option<RunLocation> {
 pub(crate) struct CliProbe {
     pub(crate) installed: bool,
     pub(crate) version: Option<String>,
+    error: Option<&'static str>,
 }
 
 /// `<bin> --version`: first non-empty stdout line, 10s cap. A spawn failure
@@ -178,10 +188,13 @@ pub(crate) async fn probe_local_version(bin: &str) -> CliProbe {
     command.arg("--version");
     let output = match run_capture(&mut command, CLI_VERSION_TIMEOUT).await {
         Ok(output) => output,
-        Err(_) => {
+        Err(error) => {
+            let missing = error.kind() == std::io::ErrorKind::NotFound
+                && !std::path::Path::new(bin).is_absolute();
             return CliProbe {
                 installed: false,
                 version: None,
+                error: Some(if missing { "notFound" } else { "launchFailed" }),
             }
         }
     };
@@ -191,9 +204,11 @@ pub(crate) async fn probe_local_version(bin: &str) -> CliProbe {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(str::to_string);
+    let failed = output.timed_out || !output.status.is_some_and(|s| s.success()) || version.is_none();
     CliProbe {
         installed: true,
         version,
+        error: failed.then_some("versionFailed"),
     }
 }
 
@@ -221,15 +236,25 @@ fn checked_engine(engine: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn cli_version_status(engine: String) -> Result<CliVersionStatus, String> {
+pub async fn cli_version_status(
+    engine: String,
+    refresh_paths: Option<bool>,
+) -> Result<CliVersionStatus, String> {
     let engine = checked_engine(&engine)?;
-    // Always refresh the cached search paths on explicit version probes
-    // (including post-install refreshes) so upgraded binaries are found
-    // immediately instead of hitting a stale 30s PATH snapshot.
-    crate::engine::resolve::clear_search_paths_cache();
-    let settings = crate::settings::read_settings().unwrap_or_default();
-    let bin = crate::engine::engine_bin(&settings, &engine);
-    let package = npm_package(&engine);
+    let id = engine.clone();
+    let bin = tauri::async_runtime::spawn_blocking(move || {
+        // Only Codex callers distinguish soft probes from post-install refreshes.
+        // Other engines still pass false after installation and need a fresh PATH.
+        if id != "codex" || refresh_paths.unwrap_or(true) {
+            resolve::clear_search_paths_cache();
+        }
+        let settings = crate::settings::read_settings().unwrap_or_default();
+        crate::engine::engine_bin(&settings, &id)
+    })
+    .await
+    .map_err(|error| format!("CLI lookup failed: {error}"))?;
+    let bundled = engine == "codex" && resolve::is_desktop_codex(&bin);
+    let package = if bundled { None } else { npm_package(&engine) };
     // Local probe and registry probe are independent — run them concurrently
     // so the header waits on the slower of the two, not the sum.
     let (local, latest) = tokio::join!(probe_local_version(&bin), async move {
@@ -238,8 +263,10 @@ pub async fn cli_version_status(engine: String) -> Result<CliVersionStatus, Stri
             None => None,
         }
     });
+    let probe_error = if engine == "codex" { local.error } else { None };
+    let local_version = local.version.filter(|_| probe_error.is_none());
     let update_available = match (
-        local.version.as_deref().and_then(parse_version),
+        local_version.as_deref().and_then(parse_version),
         latest.as_deref().and_then(parse_version),
     ) {
         (Some(local), Some(latest)) => latest > local,
@@ -247,9 +274,12 @@ pub async fn cli_version_status(engine: String) -> Result<CliVersionStatus, Stri
     };
     Ok(CliVersionStatus {
         update_kind: update_kind(&engine, &bin),
+        executable_path: (engine == "codex" && std::path::Path::new(&bin).is_absolute()).then_some(bin),
+        bundled,
+        probe_error,
         engine,
         installed: local.installed,
-        local_version: local.version,
+        local_version,
         latest_version: latest,
         update_available,
     })
@@ -557,7 +587,7 @@ struct ProcOutput {
     timed_out: bool,
 }
 
-async fn run_capture(command: &mut Command, limit: Duration) -> Result<ProcOutput, String> {
+async fn run_capture(command: &mut Command, limit: Duration) -> std::io::Result<ProcOutput> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -566,7 +596,7 @@ async fn run_capture(command: &mut Command, limit: Duration) -> Result<ProcOutpu
     command.process_group(0);
     #[cfg(windows)]
     crate::engine::hide_console(command);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let mut child = command.spawn()?;
     let pid = child.id();
     // Kill-on-close job (Windows): the taskkill timeout path only walks a
     // live tree, so a grandchild orphaned before it ran would escape; the
@@ -577,7 +607,7 @@ async fn run_capture(command: &mut Command, limit: Duration) -> Result<ProcOutpu
     let stderr = child.stderr.take().map(spawn_read_all);
     let (status, timed_out) = match timeout(limit, child.wait()).await {
         Ok(Ok(status)) => (Some(status), false),
-        Ok(Err(e)) => return Err(e.to_string()),
+        Ok(Err(e)) => return Err(e),
         Err(_) => {
             if let Some(pid) = pid {
                 crate::engine::kill_process_group(pid);
@@ -754,6 +784,35 @@ fn leading_number(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_probe_distinguishes_missing_failed_and_healthy_programs() {
+        let absent = format!("no-codex-{}", uuid::Uuid::new_v4());
+        assert_eq!(probe_local_version(&absent).await.error, Some("notFound"));
+        let dir = std::env::temp_dir().join(&absent);
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("codex");
+        let path = bin.to_str().unwrap();
+        std::fs::write(&bin, "#!/bin/sh\necho broken\nexit 1\n").unwrap();
+        assert_eq!(probe_local_version(path).await.error, Some("launchFailed"));
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(probe_local_version(path).await.error, Some("versionFailed"));
+        std::fs::write(&bin, "#!/bin/sh\necho codex-cli 0.180.0-alpha.5.1\n").unwrap();
+        let valid = probe_local_version(path).await;
+        assert_eq!(valid.error, None);
+        assert_eq!(valid.version.as_deref(), Some("codex-cli 0.180.0-alpha.5.1"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_codex_is_not_updated_as_a_standalone_install() {
+        let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        let bundled = local.join("OpenAI/Codex/bin/d4f3af0af09861c7/codex.exe");
+        assert_eq!(update_kind("codex", &bundled.to_string_lossy()), None);
+    }
 
     #[test]
     fn parse_version_extracts_first_digit_run() {

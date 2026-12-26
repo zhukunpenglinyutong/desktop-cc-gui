@@ -90,6 +90,7 @@ export function StepRow({
   first,
   last,
   reduce,
+  processItemIndex,
   children,
 }: {
   step: TaskListStep;
@@ -97,12 +98,16 @@ export function StepRow({
   first: boolean;
   last: boolean;
   reduce: boolean;
+  /** Only the source label participates in chat search, never its chips. */
+  processItemIndex?: number;
   children?: ReactNode;
 }) {
   return (
     <LogRow first={first} last={last} reduce={reduce}>
       <span className="block py-1 break-words text-body-regular text-text-secondary">
-        {active ? <ShimmerText>{step.label}</ShimmerText> : step.label}
+        {active ? <ShimmerText>{step.label}</ShimmerText> : (
+          <span data-process-item-index={processItemIndex} data-process-text={processItemIndex}>{step.label}</span>
+        )}
         {step.chips?.map((chip) => (
           <Chip key={chip.label} chip={chip} />
         ))}
