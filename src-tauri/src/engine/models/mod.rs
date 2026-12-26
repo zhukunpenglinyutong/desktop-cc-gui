@@ -880,8 +880,11 @@ where
         PiCatalogStage::ListModelsNoExtensions,
         PiCatalogStage::ListModelsBare,
     ] {
+        // Valid JSON can authoritatively report no models; an empty parsed
+        // legacy table may only mean unsupported output and still falls back.
+        let accepts_empty = matches!(stage, PiCatalogStage::ModelsJson);
         match run_stage(stage).await {
-            Ok(models) if !models.is_empty() => {
+            Ok(models) if accepts_empty || !models.is_empty() => {
                 return (
                     EngineCatalog::authoritative(pi::merge_configured_models(models, configured)),
                     true,
@@ -1533,6 +1536,54 @@ model = \"must-not-leak\"
         );
         assert_eq!(catalog.models.len(), 1);
         assert_eq!(catalog.models[0].id, "cached/model");
+    }
+
+    #[tokio::test]
+    async fn pi_family_catalog_empty_json_replaces_last_good_without_legacy_probes() {
+        let last_good = EngineCatalog::authoritative(vec![EngineModel {
+            id: "siliconflow/deepseek-ai/DeepSeek-R1".to_string(),
+            name: None,
+            description: None,
+            provider: "siliconflow".to_string(),
+            context_window: None,
+        }]);
+        let mut calls = 0;
+        let (catalog, probed) = pi_family_catalog_with(Vec::new(), Some(last_good), |stage| {
+            calls += 1;
+            async move {
+                match stage {
+                    PiCatalogStage::ModelsJson => Ok(Vec::new()),
+                    _ => Err(ProbeError::Failed("unknown flag --list-models".into())),
+                }
+            }
+        })
+        .await;
+        assert!(catalog.models.is_empty(), "an empty JSON catalog must remove stale models");
+        assert!(catalog.authoritative);
+        assert!(probed);
+        assert_eq!(calls, 1, "a valid empty catalog must not trigger legacy probes");
+    }
+
+    #[tokio::test]
+    async fn pi_family_catalog_empty_json_keeps_explicitly_configured_models() {
+        let configured = vec![EngineModel {
+            id: "custom/model".to_string(),
+            name: None,
+            description: None,
+            provider: "custom".to_string(),
+            context_window: None,
+        }];
+        let mut calls = 0;
+        let (catalog, probed) = pi_family_catalog_with(configured, None, |_| {
+            calls += 1;
+            async { Ok(Vec::new()) }
+        })
+        .await;
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].id, "custom/model");
+        assert!(catalog.authoritative);
+        assert!(probed);
+        assert_eq!(calls, 1);
     }
 
     #[tokio::test]
