@@ -1291,8 +1291,9 @@ export function createSessionActions(
         if (openTabs !== s.openTabs) persistTabs(openTabs, tab);
         else if (s.active !== tab) persistActiveTab(tab);
         const clearUnseen = isChatSurfaceInView();
+        const prevErrors = s.unseenErrors ?? {};
         const unseen = clearUnseen && key in s.unseen ? omitKey(s.unseen, key) : s.unseen;
-        const unseenErrors = clearUnseen && key in s.unseenErrors ? omitKey(s.unseenErrors, key) : s.unseenErrors;
+        const unseenErrors = clearUnseen && key in prevErrors ? omitKey(prevErrors, key) : s.unseenErrors;
         shouldDispatchRestored = !s.restoredSessionKeys[key];
         const restoredSessionKeys = shouldDispatchRestored
           ? { ...s.restoredSessionKeys, [key]: true as const }
@@ -1687,7 +1688,7 @@ export function createSessionActions(
           drafts,
           ...dropComposerState(s, [key]),
           unseen: omitKey(s.unseen, key),
-          unseenErrors: omitKey(s.unseenErrors, key),
+          unseenErrors: omitKey(s.unseenErrors ?? {}, key),
           actionError: null,
         };
       });
@@ -1747,7 +1748,7 @@ export function createSessionActions(
           streamingByKey,
           retryingByKey,
           unseen: omitKey(s.unseen, key),
-          unseenErrors: omitKey(s.unseenErrors, key),
+          unseenErrors: omitKey(s.unseenErrors ?? {}, key),
         };
       });
       // The closed-tab reopen cache must not keep the dead key either.

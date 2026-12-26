@@ -72,7 +72,7 @@ function clearSessionUnseen(session: ActiveSession | null | undefined): void {
   if (!isChatSurfaceInView()) return;
   const key = keyOf(session);
   if (!key) return;
-  const { unseen, unseenErrors } = useChatStore.getState();
+  const { unseen = {}, unseenErrors = {} } = useChatStore.getState();
   if (!unseen[key] && !unseenErrors[key]) return;
   const nextUnseen = { ...unseen };
   delete nextUnseen[key];

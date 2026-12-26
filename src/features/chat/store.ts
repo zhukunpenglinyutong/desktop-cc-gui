@@ -161,7 +161,8 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
   const clearVisibleUnseen = () => {
     if (!isChatSurfaceInView()) return;
     const state = get();
-    if (Object.keys(state.unseen).length === 0 && Object.keys(state.unseenErrors).length === 0) return;
+    const stateErrors = state.unseenErrors ?? {};
+    if (Object.keys(state.unseen).length === 0 && Object.keys(stateErrors).length === 0) return;
     const visibleKeys: string[] = [];
     const root = useSplitStore.getState().root;
     if (root) {
@@ -173,7 +174,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     } else if (state.active) {
       visibleKeys.push(sessionKey(state.active.engine, state.active.sessionId, state.active.workspacePath));
     }
-    const toClear = visibleKeys.filter((k) => state.unseen[k] || state.unseenErrors[k]);
+    const toClear = visibleKeys.filter((k) => state.unseen[k] || stateErrors[k]);
     if (toClear.length === 0) return;
     set((s) => {
       const unseen = { ...s.unseen };

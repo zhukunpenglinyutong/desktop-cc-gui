@@ -710,11 +710,12 @@ export function createMessagingActions(
         !get().bySession[preReplayKey]?.interrupted
       ) {
         set((s) => {
-          const dropLive = preReplayKey in s.unseen || preReplayKey in s.unseenErrors;
-          const dropOrig = key !== preReplayKey && (key in s.unseen || key in s.unseenErrors);
+          const prevErrors = s.unseenErrors ?? {};
+          const dropLive = preReplayKey in s.unseen || preReplayKey in prevErrors;
+          const dropOrig = key !== preReplayKey && (key in s.unseen || key in prevErrors);
           if (!dropLive && !dropOrig) return {};
           const unseen = { ...s.unseen };
-          const unseenErrors = { ...s.unseenErrors };
+          const unseenErrors = { ...prevErrors };
           delete unseen[preReplayKey];
           delete unseenErrors[preReplayKey];
           if (key !== preReplayKey) {
@@ -816,15 +817,16 @@ export function createMessagingActions(
       return;
     }
     set((s) => {
+      const prevErrors = s.unseenErrors ?? {};
       const hadUnseen = s.unseen[key] === true;
-      const hadError = s.unseenErrors[key] === true;
+      const hadError = prevErrors[key] === true;
       if (hadUnseen && hadError === failed) return {};
       const unseen = hadUnseen ? s.unseen : { ...s.unseen, [key]: true };
-      let unseenErrors = s.unseenErrors;
+      let unseenErrors = prevErrors;
       if (failed && !hadError) {
-        unseenErrors = { ...s.unseenErrors, [key]: true };
+        unseenErrors = { ...prevErrors, [key]: true };
       } else if (!failed && hadError) {
-        unseenErrors = { ...s.unseenErrors };
+        unseenErrors = { ...prevErrors };
         delete unseenErrors[key];
       }
       return { unseen, unseenErrors };

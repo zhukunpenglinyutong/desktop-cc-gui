@@ -141,7 +141,7 @@ export function createWorkspaceActions(
           ...Object.keys(current.bySession),
           ...Object.keys(current.drafts),
           ...Object.keys(current.unseen),
-          ...Object.keys(current.unseenErrors),
+          ...Object.keys(current.unseenErrors ?? {}),
           // A pending chat may hold only pictures: no draft, no session yet.
           ...Object.keys(current.composerAttachments),
         ]) {

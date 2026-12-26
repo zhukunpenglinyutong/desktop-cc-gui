@@ -114,8 +114,9 @@ export interface ChatStore {
   /** Sessions with activity the user has not opened yet (sidebar unread dot),
    * keyed `${engine}/${sessionId}` like the sidebar thread id. In-memory only. */
   unseen: Record<string, boolean>;
-  /** Subset of `unseen` whose latest background turn ended with an error. */
-  unseenErrors: Record<string, boolean>;
+  /** Subset of `unseen` whose latest background turn ended with an error.
+   * Optional for minimal mock stores that predate the field. */
+  unseenErrors?: Record<string, boolean>;
   drafts: Record<string, string>;
   /** Pending image attachments per session key. Keyed like `drafts` because a
    * single ChatConversation instance serves every session the tab strip and
