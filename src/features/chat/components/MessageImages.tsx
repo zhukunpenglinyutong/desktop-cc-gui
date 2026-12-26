@@ -3,6 +3,7 @@ import FileImage from "lucide-react/dist/esm/icons/file-image";
 import { ipc } from "@/lib/ipc";
 import { ImageLightbox } from "@/components/base/image-lightbox";
 import { fileName } from "@/features/files/store";
+import { SAFE_DATA_IMAGE_URL, toolImageSource } from "./raster-image";
 import { useTimelineVisible } from "./timeline-visibility";
 
 /** History pages reference stored images by content hash instead of shipping
@@ -96,7 +97,7 @@ const closeActivePreview = new WeakMap<Document, () => void>();
  * paths resolve through `read_file`. Unreadable files (e.g. pasted images
  * swept at startup) degrade to a filename chip. Clicking a thumbnail opens
  * the lightbox, which asks for the original only at that point. */
-export function MessageImages({ images }: { images: string[] }) {
+export function MessageImages({ images, toolResult = false }: { images: string[]; toolResult?: boolean }) {
   // ref -> resolved URL; absent = still loading, null = unreadable.
   const [urls, setUrls] = useState<Record<string, string | null>>(() => knownUrls(images));
   const [zoom, setZoom] = useState<{ src: string; name: string } | null>(null);
@@ -130,7 +131,9 @@ export function MessageImages({ images }: { images: string[] }) {
       const update: ThumbListener = (url) => {
         if (!cancelled) setUrls((prev) => ({ ...prev, [ref]: url }));
       };
-      if (isStoreRef(ref)) {
+      if (toolResult && (!isStoreRef(ref) || !toolImageSource(ref))) {
+        update(null);
+      } else if (isStoreRef(ref)) {
         const listeners = loadThumb(ref);
         listeners.add(update);
         unsubscribe.push(() => listeners.delete(update));
@@ -145,7 +148,7 @@ export function MessageImages({ images }: { images: string[] }) {
       cancelled = true;
       for (const detach of unsubscribe) detach();
     };
-  }, [images]);
+  }, [images, toolResult]);
 
   const open = (owner: Document, ref: string, url: string, name: string) => {
     if (!timelineVisible) return;
@@ -154,7 +157,8 @@ export function MessageImages({ images }: { images: string[] }) {
     previewRequest.current = request;
     closeActivePreview.set(owner, close);
     const show = (src: string) => {
-      if (previewRequest.current === request) setZoom({ src, name });
+      if (previewRequest.current !== request) return;
+      setZoom({ src: toolResult && !SAFE_DATA_IMAGE_URL.test(src) ? url : src, name });
     };
     if (!isStoreRef(ref)) {
       show(url);
@@ -168,7 +172,8 @@ export function MessageImages({ images }: { images: string[] }) {
     <>
       <div className="flex flex-wrap gap-2 pb-1.5">
         {images.map((ref) => {
-          const url = urls[ref];
+          const resolved = urls[ref];
+          const url = toolResult && resolved && !SAFE_DATA_IMAGE_URL.test(resolved) ? null : resolved;
           const name = imageName(ref);
           if (url === undefined) {
             return (
@@ -183,7 +188,9 @@ export function MessageImages({ images }: { images: string[] }) {
             return (
               <span
                 key={ref}
-                className="inline-flex items-center gap-1 rounded-md bg-white/15 px-2 py-1 text-caption-1-medium text-text-white/80"
+                className={toolResult
+                  ? "inline-flex items-center gap-1 text-caption-1-medium text-text-tertiary"
+                  : "inline-flex items-center gap-1 rounded-md bg-white/15 px-2 py-1 text-caption-1-medium text-text-white/80"}
                 title={ref.startsWith("data:") || isStoreRef(ref) ? undefined : ref}
               >
                 <FileImage className="size-3.5" aria-hidden />

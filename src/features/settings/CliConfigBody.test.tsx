@@ -11,6 +11,9 @@ vi.mock("@/lib/platform", async (importOriginal) => ({
 }));
 vi.mock("@/lib/ipc", () => ({
   ipc: {
+    cliVersionStatus: vi.fn(async () => ({
+      engine: "codex", installed: true, bundled: true, executablePath: "/app/0123456789abcdef/codex.exe",
+    })),
     // The bin-path / custom-models rows read AppSettings on mount.
     getAppSettings: vi.fn(async () => ({ customModels: {} })),
     updateAppSettings: vi.fn(async () => {}),
@@ -178,12 +181,25 @@ describe("CliEngineSettingsCard official edit entry", () => {
     expect(container.textContent).not.toContain(i18n.t("settings.cliOfficial"));
   });
 
-  it("codex: one path row (config home), not a separate binary override", async () => {
-    await render(makeCli({ engine: "codex" }));
-    expect(container.textContent).toContain(
-      i18n.t("settings.cliCustomHome", { name: CLI_DISPLAY_NAMES.codex }),
-    );
-    expect(container.textContent).not.toContain(i18n.t("settings.cliCustomPathUnset"));
+  it("codex: the executable and config home are distinct, and clearing the override preserves home", async () => {
+    const settings = { codexBin: "/old/codex", codexHome: "/my/home", customModels: {} };
+    vi.mocked(ipc.getAppSettings).mockResolvedValue(settings as Awaited<ReturnType<typeof ipc.getAppSettings>>);
+    try {
+      await render(makeCli({ engine: "codex" }));
+      const bin = container.querySelector<HTMLElement>('[data-setting-anchor="cliBinPath"]')!;
+      const home = container.querySelector('[data-setting-anchor="cliHomePath"]')!;
+      expect(home.textContent).toContain(i18n.t("settings.cliCustomHome", { name: CLI_DISPLAY_NAMES.codex }));
+      expect(home.textContent).toContain("/my/home");
+      expect(bin.textContent).toContain(i18n.t("settings.cliCustomPath", { name: CLI_DISPLAY_NAMES.codex }));
+      await act(async () => bin.click());
+      const clear = [...document.querySelectorAll("button")].find(b => b.textContent === i18n.t("settings.cliCustomPathClear"));
+      await act(async () => clear!.click());
+      expect(ipc.updateAppSettings).toHaveBeenCalledWith({ ...settings, codexBin: null });
+      expect(ipc.cliVersionStatus).toHaveBeenCalledWith("codex", true);
+      expect(bin.textContent).toContain("/app/0123456789abcdef/codex.exe");
+    } finally {
+      vi.mocked(ipc.getAppSettings).mockReset();
+    }
   });
 
   it("claude: does not show a Codex config-home row", async () => {

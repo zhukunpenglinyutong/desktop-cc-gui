@@ -107,7 +107,7 @@ type ProcessSection =
 
 const PROCESS_PAGE_SIZE = 40;
 
-export type ProcessSearchTarget = { itemIndex: number; requestKey: string };
+export type ProcessSearchTarget = { itemIndex: number; lastItemIndex?: number; requestKey: string };
 
 function groupProcessSections(items: ProcessItem[], offset: number): ProcessSection[] {
   const sections: ProcessSection[] = [];
@@ -174,8 +174,8 @@ const FrozenStepRow = memo(function FrozenStepRow({
       first={first}
       last={last}
       reduce={reduceRef.current}
+      processItemIndex={index}
     >
-      <span data-process-item-index={index} />
       {hasPayload ? (
         <div className="-mt-0.5 mb-1">
           <button
@@ -228,7 +228,7 @@ export function ThinkingSurface({
   const revealed = useRevealedText(controller, 0, text);
   const body = live ? revealed : text;
   return (
-    <div className="flex flex-col gap-1" data-process-item-index={itemIndex}>
+    <div className="flex flex-col gap-1">
       {title && (
         <div className="flex items-center gap-1.5 text-body-regular text-text-tertiary">
           <Brain className="size-3.5" aria-hidden />
@@ -236,6 +236,7 @@ export function ThinkingSurface({
         </div>
       )}
       <div
+        data-process-text={itemIndex}
         className="ml-2 whitespace-pre-wrap break-words border-l border-foreground-icon-quaternary pl-4 text-[12px] leading-[1.65] text-text-tertiary"
       >
         {body}
@@ -336,11 +337,11 @@ function useProcessExpansion(
     setOverridden(settled.overridden);
     setExpanded(settled.expanded);
   }
-  const toggleExpanded = () => {
+  const setManualExpanded = (value: boolean) => {
     setOverridden(true);
-    setExpanded((v) => !v);
+    setExpanded(value);
   };
-  return { expanded, toggleExpanded };
+  return { expanded, setManualExpanded };
 }
 
 /** Count the first `limit` tool calls the entrance animation has not played for
@@ -388,6 +389,9 @@ function ProcessDisclosureBody({
   seenTools,
   searchTarget,
   fileOpener,
+  thinkingDefaultCollapsed,
+  thinkingOverrides,
+  onThinkingToggle,
 }: {
   items: ProcessItem[];
   expanded: boolean;
@@ -397,6 +401,9 @@ function ProcessDisclosureBody({
   seenTools: Set<string>;
   searchTarget?: ProcessSearchTarget;
   fileOpener?: ChatFileOpener | null;
+  thinkingDefaultCollapsed: boolean;
+  thinkingOverrides: Record<number, boolean>;
+  onThinkingToggle: (index: number, expanded: boolean) => void;
 }) {
   const { t } = useTranslation();
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -446,7 +453,29 @@ function ProcessDisclosureBody({
       )}
       {sections.map((section) =>
         section.type === "thinking" ? (
-          <ThinkingSurface key={section.firstIndex} text={section.text} title={singleThinking ? undefined : t("chat.thinkingProcess")} live={section.live} itemIndex={section.firstIndex} />
+          <div key={section.firstIndex} data-process-item-index={section.firstIndex}>
+            {thinkingDefaultCollapsed && !singleThinking && (
+              <button
+                type="button"
+                aria-expanded={thinkingOverrides[section.firstIndex] ?? false}
+                className="flex cursor-pointer items-center gap-1.5 rounded text-body-regular text-text-tertiary hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                onClick={() => onThinkingToggle(section.firstIndex, !(thinkingOverrides[section.firstIndex] ?? false))}
+              >
+                <Brain className="size-3.5" aria-hidden />
+                {t("chat.thinkingProcess")}
+                <ChevronRight className={cx("size-3.5 transition-transform duration-200", thinkingOverrides[section.firstIndex] && "rotate-90")} aria-hidden />
+              </button>
+            )}
+            {/* The first tool adds a heading without replacing the selected text node. */}
+            {(singleThinking || !thinkingDefaultCollapsed || thinkingOverrides[section.firstIndex]) && (
+              <ThinkingSurface
+                text={section.text}
+                title={singleThinking || thinkingDefaultCollapsed ? undefined : t("chat.thinkingProcess")}
+                live={section.live}
+                itemIndex={section.firstIndex}
+              />
+            )}
+          </div>
         ) : (
           <ul key={section.firstIndex} className="ml-2 flex flex-col">
             {section.calls.map((call, j) => {
@@ -478,6 +507,21 @@ function ProcessDisclosureBody({
 
 const PROCESS_COLLAPSE_MS = 300;
 
+function revealThinking(
+  previous: Record<number, boolean>,
+  items: ProcessItem[],
+  target: ProcessSearchTarget,
+) {
+  let next = previous;
+  const end = target.lastItemIndex ?? target.itemIndex;
+  for (let i = target.itemIndex; i <= end && i < items.length; i++) {
+    if (items[i].type !== "thinking" || previous[i]) continue;
+    if (next === previous) next = { ...previous };
+    next[i] = true;
+  }
+  return next;
+}
+
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined"
     && typeof window.matchMedia === "function"
@@ -497,6 +541,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   turnLive = false,
   answered = false,
   thinkingAutoCollapse = true,
+  thinkingDefaultCollapsed = false,
   processId,
   seenTools,
   searchTarget,
@@ -515,6 +560,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
    *  text follows it or the turn settles. False (设置 → 通用 → 行为): keep the
    *  run expanded; the user can still fold it by hand. */
   thinkingAutoCollapse?: boolean;
+  thinkingDefaultCollapsed?: boolean;
   processId: number;
   seenTools: Set<string>;
   searchTarget?: ProcessSearchTarget;
@@ -525,7 +571,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   const { t } = useTranslation();
   const fileOpener = useChatFileOpener(workspacePath);
   const hasLiveThinking = items.some((item) => item.type === "thinking" && item.live);
-  const { expanded, toggleExpanded } = useProcessExpansion(
+  const { expanded: groupExpanded, setManualExpanded } = useProcessExpansion(
     autoExpand,
     turnLive,
     hasLiveThinking,
@@ -550,6 +596,31 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   // A lone thinking block skips the "思考 1 次" summary: the header is the
   // "思考过程" title itself, and the expanded body drops the inner repeat.
   const singleThinking = items.length === 1 && items[0].type === "thinking";
+  // Keep individual choices at the run level: adding a tool changes a
+  // standalone thinking header into a nested disclosure without losing its
+  // choice, and a newly appended thinking section still starts folded.
+  const [thinkingOverrides, setThinkingOverrides] = useState<Record<number, boolean>>(() =>
+    searchTarget ? revealThinking({}, items, searchTarget) : {},
+  );
+  const [lastSearch, setLastSearch] = useState(searchTarget?.requestKey);
+  if (lastSearch !== searchTarget?.requestKey) {
+    setLastSearch(searchTarget?.requestKey);
+    if (searchTarget) {
+      setThinkingOverrides((prev) => revealThinking(prev, items, searchTarget));
+    }
+  }
+  const setThinkingExpanded = (index: number, value: boolean) => {
+    setThinkingOverrides((prev) => ({ ...prev, [index]: value }));
+  };
+  // Opening a lone thought (including in history) must not pin the future
+  // group open. When tools arrive only the group's own override applies.
+  const expanded = singleThinking
+    ? thinkingOverrides[0] ?? (!thinkingDefaultCollapsed && groupExpanded)
+    : groupExpanded;
+  const toggleExpanded = () => {
+    if (singleThinking) setThinkingExpanded(0, !expanded);
+    if (!singleThinking || !thinkingDefaultCollapsed) setManualExpanded(!expanded);
+  };
   const label = processSummaryLabel(t, singleThinking, thinkingCount, toolCount);
   // A folded row does not keep live thinking mounted (or revealing) behind
   // the clipped grid: expanding is the user's explicit request, and a fresh
@@ -569,7 +640,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
     return () => window.clearTimeout(timeout);
   }, [showBody, skipProcessAnimation]);
   return (
-    <div className="mb-1.5 flex flex-col">
+    <div className="mb-1.5 flex flex-col" data-process-row="">
       <button
         type="button"
         aria-expanded={expanded}
@@ -608,6 +679,9 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
               seenTools={seenTools}
               searchTarget={searchTarget}
               fileOpener={fileOpener}
+              thinkingDefaultCollapsed={thinkingDefaultCollapsed}
+              thinkingOverrides={thinkingOverrides}
+              onThinkingToggle={setThinkingExpanded}
             />
           ) : null}
         </div>
