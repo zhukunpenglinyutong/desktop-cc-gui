@@ -261,7 +261,7 @@ function useConversationMenus({
   onPickFiles,
   onPickSkills,
   modelsByEngine,
-  displayModels,
+  selectedModels,
   displayEfforts,
   channelsByEngine,
   displayProviders,
@@ -286,7 +286,7 @@ function useConversationMenus({
   /** "Skills" add-menu row: opens the composer's `/` command picker. */
   onPickSkills: () => void;
   modelsByEngine: Record<string, ModelOption[]>;
-  displayModels: Record<string, string>;
+  selectedModels: Record<string, string>;
   displayEfforts: Record<string, EffortLevel>;
   channelsByEngine: Record<string, { id: string; label: string }[]>;
   displayProviders: Record<string, string>;
@@ -295,12 +295,12 @@ function useConversationMenus({
   permission: ComposerPermission;
   setActiveEngine: (engine: string) => void;
   setPermission: (permission: ComposerPermission) => void;
-  setModel: (engine: string, model: string) => Promise<void>;
+  setModel: (engine: string, model: string, persistDefault?: boolean) => Promise<void>;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
   setProvider: (engine: string, providerId: string) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
-  refreshModels: () => Promise<void>;
+  refreshModels: (engineId?: string) => Promise<void>;
   loadingEngines: readonly string[];
   /** 接管工作区(桥返回非 null):仅列允许表内引擎(null = 不过滤)。 */
   allowedEngines: string[] | null;
@@ -358,7 +358,7 @@ function useConversationMenus({
           value={activeEngine}
           onChange={setActiveEngine}
           modelsByEngine={modelsByEngine}
-          models={displayModels}
+          models={selectedModels}
           onModelChange={handleModelChange}
           efforts={displayEfforts}
           onEffortChange={handleEffortChange}
@@ -381,7 +381,7 @@ function useConversationMenus({
       activeEngine,
       setActiveEngine,
       modelsByEngine,
-      displayModels,
+      selectedModels,
       handleModelChange,
       displayEfforts,
       handleEffortChange,
@@ -459,9 +459,9 @@ export const ChatConversation = memo(function ChatConversation({
   const draft = useChatStore((s) => s.drafts[key] ?? "");
   const sendShortcut = useChatStore((s) => s.sendShortcut);
   // Engine/effort/model prefs: low-frequency, grouped into one shallow watch.
-  const { activeEngine, efforts, models, providers, ompServiceTier, codexServiceTier } = useChatStore(
+  const { enginePreference, efforts, models, providers, ompServiceTier, codexServiceTier } = useChatStore(
     useShallow((s) => ({
-      activeEngine: s.activeEngine,
+      enginePreference: s.activeEngine,
       efforts: s.efforts,
       ompServiceTier: s.ompServiceTier,
       codexServiceTier: s.codexServiceTier,
@@ -469,6 +469,7 @@ export const ChatConversation = memo(function ChatConversation({
       providers: s.providers,
     })),
   );
+  const activeEngine = active?.engine ?? enginePreference;
   const {
     setActiveEngine,
     setEffort,
@@ -477,6 +478,7 @@ export const ChatConversation = memo(function ChatConversation({
     setModel,
     setProvider,
     pinModels,
+    resetTabModel,
     loadEarlier,
     removeQueued,
     moveQueued,
@@ -491,6 +493,7 @@ export const ChatConversation = memo(function ChatConversation({
       setModel: s.setModel,
       setProvider: s.setProvider,
       pinModels: s.pinModels,
+      resetTabModel: s.resetTabModel,
       loadEarlier: s.loadEarlier,
       removeQueued: s.removeQueued,
       moveQueued: s.moveQueued,
@@ -527,7 +530,7 @@ export const ChatConversation = memo(function ChatConversation({
     dismissImageError,
   } = useComposerImages(key);
 
-  const { displayModels, displayEfforts, displayProviders, contextModel } = useTabModelDisplay({
+  const { displayModels, requestModels, displayEfforts, displayProviders, contextModel } = useTabModelDisplay({
     active,
     activeEngine,
     sessionKey: key,
@@ -540,14 +543,30 @@ export const ChatConversation = memo(function ChatConversation({
     catalogs,
     modelsByEngine,
     channelsByEngine,
+    selectedChannels,
+    selectedModels,
+    modelResets,
     refresh: refreshModels,
     pendingEngines,
-  } = useEngineModels(engines, models, pinModels, displayProviders, active?.workspacePath);
+  } = useEngineModels(
+    engines, models, pinModels, active?.engine, displayProviders, active?.workspacePath, requestModels, providers,
+  );
+  const resetModel = modelResets[activeEngine];
+  const provider = displayProviders[activeEngine];
+  useLayoutEffect(() => {
+    if (active && resetModel !== undefined) resetTabModel(active, resetModel, provider);
+  }, [active, resetModel, provider, resetTabModel]);
   const loadingEngines = useMemo(
     () => Object.keys(pendingEngines),
     [pendingEngines],
   );
 
+  const displayModel = selectedModels[activeEngine];
+  const composerTarget = useMemo(() => {
+    if (!active || displayModel === undefined ||
+        displayModel === displayModels[activeEngine]) return active;
+    return { ...active, model: displayModel };
+  }, [active, activeEngine, catalogs, displayModel, displayModels]);
   // Conversation-reported window (Codex token_count, Claude's modelUsage)
   // wins; a fresh session starts from the last window this engine+model was
   // seen reporting; the model catalog is the fallback for engines that never
@@ -608,7 +627,7 @@ export const ChatConversation = memo(function ChatConversation({
     handleStop,
     handlePickSkills,
   } = useComposerActions({
-    active,
+    active: composerTarget,
     sessionKey: key,
     streaming,
     images,
@@ -626,6 +645,10 @@ export const ChatConversation = memo(function ChatConversation({
     () => workspaceAllowedEngines(active?.workspacePath),
     [uiHooks, active?.workspacePath],
   );
+  const setConversationModel = useCallback(
+    (engine: string, model: string) => setModel(engine, model, catalogs[engine] !== undefined && catalogs[engine].remote !== true),
+    [setModel, catalogs],
+  );
   const { addMenu, cliMenu, permissionMenu, noEnabledEngines } =
     useConversationMenus({
       engines,
@@ -635,16 +658,16 @@ export const ChatConversation = memo(function ChatConversation({
       modelsByEngine,
       onPickFiles: handleAddAttachments,
       onPickSkills: handlePickSkills,
-      displayModels,
+      selectedModels,
       displayEfforts,
       channelsByEngine,
-      displayProviders,
+      displayProviders: selectedChannels,
       ompServiceTier,
       codexServiceTier,
       permission,
       setActiveEngine,
       setPermission,
-      setModel,
+      setModel: setConversationModel,
       setEffort,
       setProvider,
       setOmpServiceTier,

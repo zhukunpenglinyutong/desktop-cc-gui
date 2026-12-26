@@ -9,10 +9,10 @@ import {
   emitSessionSelectionChanged,
   type SessionSelection,
 } from "@/features/plugins/runtime/events";
-import { PSEUDO_LOCAL } from "@/features/settings/providers";
+import { isOfficialProvider, PSEUDO_LOCAL } from "@/features/settings/providers";
 import { sameTab, sessionKey, type ActiveSession } from "./persistence";
 import {
-  resolveSessionModel,
+  resolveLaunchModel,
   resolveSessionProvider,
   type SessionState,
 } from "./stream";
@@ -23,22 +23,127 @@ export interface SelectionState {
   openTabs: ActiveSession[];
   bySession: Record<
     string,
-    Pick<SessionState, "activeProvider" | "activeModel" | "messages">
+    Pick<SessionState, "activeProvider" | "activeModel" | "messages" | "requestedModel" | "localModelPick"> & { streaming?: boolean }
   >;
   providers: Record<string, string>;
   models: Record<string, string>;
+  workspaceModels?: Record<string, Record<string, string>>;
+  /** Remote workspaces use their own CLI configuration unless a tab or
+   *  session explicitly binds a channel. Never inherit the desktop default. */
+  workspaces?: { path: string; meta?: { wsl?: unknown } | null }[];
   /** Session rows: the only place that remembers a session's last model
    *  before its history has loaded. */
-  sessions: { engine: string; sessionId: string; model?: string | null; provider?: string | null }[];
+  sessions: { engine: string; sessionId: string; workspacePath?: string; remote?: boolean; model?: string | null; modelStamp?: string | null; provider?: string | null }[];
+}
+
+export function isRemoteWorkspace(state: Pick<SelectionState, "workspaces" | "sessions">, path: string): boolean {
+  return state.workspaces?.some((workspace) => workspace.path === path && workspace.meta?.wsl != null) === true ||
+    state.sessions.some((session) => session.workspacePath === path && session.remote === true);
+}
+
+export function selectionDefaultModel(state: SelectionState, tab: ActiveSession, provider = sessionProvider(state, tab)): string | undefined {
+  if (isRemoteWorkspace(state, tab.workspacePath)) {
+    return provider == null ? state.workspaceModels?.[tab.workspacePath]?.[tab.engine] : undefined;
+  }
+  return usesEngineDefaultProvider(state, tab.engine, provider) ? state.models[tab.engine] : undefined;
+}
+
+export function canonicalProvider(id?: string | null) {
+  return isOfficialProvider(id ?? "") ? PSEUDO_LOCAL : id;
+}
+
+/** A stamp is a decimal database clock, potentially larger than a JS safe
+ * integer. A legacy list without that clock can only compare the baseline. */
+export function outstandingModelPick(
+  pick: SessionState["localModelPick"],
+  provider: string | null | undefined,
+  meta: SelectionState["sessions"][number] | undefined,
+): SessionState["localModelPick"] {
+  if (!pick || canonicalProvider(pick.provider) !== canonicalProvider(provider)) return undefined;
+  if (!meta) return pick;
+  if (pick.baseStamp != null && meta.modelStamp != null) {
+    const stamp = BigInt(meta.modelStamp);
+    const base = BigInt(pick.baseStamp);
+    if (stamp < base) return pick;
+    if (stamp > base) return undefined;
+  } else if ((meta.model ?? null) !== pick.baseModel) {
+    return undefined;
+  }
+  return meta.model === pick.model ? undefined : pick;
+}
+
+export function sessionLaunchModel(state: SelectionState, tab: ActiveSession): string | undefined {
+  const session = state.bySession[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)];
+  const meta = tab.sessionId ? state.sessions.find((item) =>
+    item.engine === tab.engine && item.sessionId === tab.sessionId,
+  ) : undefined;
+  const provider = sessionProvider(state, tab);
+  const changed = session?.activeProvider != null &&
+    canonicalProvider(session.activeProvider) !== canonicalProvider(provider);
+  if (tab.sessionId === null) {
+    // The tab owns an explicit binding. A previous attempt only owns a
+    // request on its original channel, even if the error was dismissed.
+    if (tab.provider && tab.model !== undefined) return tab.model;
+    return (changed ? undefined : resolveLaunchModel(tab, session)) ??
+      selectionDefaultModel(state, tab, provider);
+  }
+  const own = resolveLaunchModel(tab, session);
+  if (session?.streaming) {
+    if (own !== undefined) return own;
+    if (meta?.provider != null && canonicalProvider(meta.provider) !== canonicalProvider(provider)) return "";
+    return meta?.model ?? selectionDefaultModel(state, tab, provider);
+  }
+  const pick = outstandingModelPick(session?.localModelPick, provider, meta);
+  if (pick) return pick.model;
+  // A settled native binding is authoritative over a restored tab and a
+  // cached request (including a request from the preceding channel).
+  if (changed || session?.localModelPick || meta?.provider != null || meta?.modelStamp != null) {
+    if (meta?.model != null) return meta.model;
+    if (changed || own === "") return "";
+    return selectionDefaultModel(state, tab, provider);
+  }
+  return own ?? meta?.model ?? selectionDefaultModel(state, tab, provider);
+}
+
+/** Preserve a bound id even if it is missing from the current config. The
+ *  launch path reports the failed lookup so the user can choose a channel. */
+export function sessionProvider(
+  state: Pick<SelectionState, "bySession" | "providers" | "sessions" | "workspaces">,
+  tab: ActiveSession,
+): string | undefined {
+  const { engine, sessionId, workspacePath } = tab;
+  const session = state.bySession[sessionKey(engine, sessionId, workspacePath)];
+  const meta = sessionId
+    ? state.sessions.find((item) => item.engine === engine && item.sessionId === sessionId)
+    : undefined;
+  // During a turn activeProvider is the request that is actually in flight.
+  // After it settles, refreshed persistence is the next-turn source of truth.
+  if (session?.streaming && session.activeProvider) return session.activeProvider;
+  if (!session?.streaming && meta?.provider !== undefined && meta.provider !== null) {
+    return meta.provider;
+  }
+  const provider = resolveSessionProvider(tab, session);
+  if (provider !== undefined) return provider;
+  if (meta?.provider !== undefined && meta.provider !== null) return meta.provider;
+  const remoteWorkspace = isRemoteWorkspace(state, workspacePath);
+  return remoteWorkspace ? undefined : state.providers[engine];
+}
+
+export function usesEngineDefaultProvider(
+  state: Pick<SelectionState, "providers">,
+  engine: string,
+  provider?: string | null,
+): boolean {
+  return canonicalProvider(provider) === canonicalProvider(state.providers[engine]);
 }
 
 /**
- * Report the current session to SDK consumers. This includes engine reports
- * and transcript evidence even when the next request uses a different id.
+ * Report the current session's selected provider and next-request model to
+ * SDK consumers. Response-side aliases remain attached to the transcript.
  *
  * `provider` is the selected channel id; the pseudo "use the engine's own
  * settings" marker is reported as null so plugins never have to know host
- * sentinels. `model` is the selection or reported model (may include a `provider/`
+ * sentinels. `model` is the request selection (may include a `provider/`
  * prefix, e.g. `deepseek/deepseek-flash`) or null for the CLI default.
  */
 export function sessionSelection(
@@ -56,22 +161,11 @@ export function sessionSelection(
       : state.openTabs.find((item) =>
           sameTab(item, engine, sessionId, workspacePath),
         );
-  const target = tab ?? { engine, sessionId };
-  const session = state.bySession[sessionKey(engine, sessionId, workspacePath)];
-  const ownChannel = resolveSessionProvider(target, session);
-  const ownModel = resolveSessionModel(target, session);
-  // The row scan only runs when the tab and the session say nothing: the
-  // watcher resolves on every stream flush of the active session.
-  const meta =
-    sessionId && (ownChannel === undefined || ownModel === undefined)
-      ? state.sessions.find(
-          (item) => item.engine === engine && item.sessionId === sessionId,
-        )
-      : undefined;
-  const channel = ownChannel ?? meta?.provider ?? state.providers[engine];
-  const model = ownModel ?? meta?.model ?? state.models[engine];
+  const target = tab ?? { engine, sessionId, workspacePath };
+  const channel = sessionProvider(state, target);
+  const model = sessionLaunchModel(state, target);
   return {
-    provider: channel && channel !== PSEUDO_LOCAL ? channel : null,
+    provider: channel && !isOfficialProvider(channel) ? channel : null,
     model: model || null,
   };
 }
@@ -81,7 +175,7 @@ export function sessionSelection(
  * that moves its provider or model emits `session://selection-changed` once,
  * whichever path made it — the composer pickers, a channel edit in Settings
  * (refreshEngines), history that reveals the model, a pick made in another
- * window (refreshSessions), or the model the engine reports running.
+ * window (refreshSessions). Engine response aliases do not change the selection.
  *
  * Moving to another session is not a change here: activateTab, selectSession,
  * startNewChat and the native-id adoption announce it with
@@ -110,10 +204,15 @@ export function watchSessionSelection(
       state.openTabs,
       session?.activeProvider,
       session?.activeModel,
+      session?.requestedModel,
+      session?.localModelPick,
+      session?.streaming,
       session?.messages,
       state.providers,
       state.models,
       state.sessions,
+      state.workspaces,
+      state.workspaceModels,
     ];
     if (next.every((value, i) => value === inputs[i])) return;
     inputs = next;

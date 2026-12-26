@@ -3,7 +3,8 @@ import { ipc, type SessionMeta } from "@/lib/ipc";
 import { useChatStore } from "./store";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
-import { EMPTY_SESSION, resolveSessionModel, resolveSessionEffort, runRouting } from "./store/stream";
+import { sessionLaunchModel, sessionProvider } from "./store/selection";
+import { EMPTY_SESSION, resolveSessionModel, resolveSessionEffort, runRouting, settledRuns } from "./store/stream";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -14,6 +15,9 @@ vi.mock("@/lib/ipc", () => ({
     rememberSessionEffort: vi.fn(async () => {}),
     listSessions: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
+    listEngines: vi.fn(async () => []),
+    getCliConfig: vi.fn(async () => null),
+    rememberSessionProvider: vi.fn(async () => {}),
     rescanSessions: vi.fn(async () => {}),
   },
 }));
@@ -64,15 +68,161 @@ describe("a session's provider and model memory", () => {
     localStorage.clear();
     vi.clearAllMocks();
     runRouting.clear();
+    settledRuns.clear();
     useChatStore.setState({
       openTabs: [],
       active: null,
       unseen: {},
       sessions: [],
+      providers: {},
+      engines: [],
+      workspaces: [],
       models: { omp: "千刀哥-cc/claude-opus-5" },
       bySession: {},
       streamingByKey: {},
     });
+  });
+
+  const baseline = { ...meta("old-model"), provider: "A", modelStamp: "9007199254740992" };
+
+  it.each(["refreshSessions", "refreshEngines"] as const)("ignores a %s snapshot predating a successful channel switch", async (method) => {
+    await chooseModel();
+    const list = Promise.withResolvers<SessionMeta[]>();
+    vi.mocked(ipc.listSessions).mockReturnValueOnce(list.promise);
+    const reading = useChatStore.getState()[method]();
+    try {
+      await useChatStore.getState().setProvider("omp", "B");
+    } finally {
+      list.resolve([{ ...baseline, title: "updated transcript" }]);
+      await reading;
+    }
+    const state = useChatStore.getState();
+    expect(state.sessions[0]).toMatchObject({ title: "updated transcript", provider: "B", model: "" });
+    await state.send("after switch", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ providerId: "B", model: null }));
+  });
+
+  it("treats absent and null provider fields as the same unbound snapshot during a switch", async () => {
+    await chooseModel("chosen", { ...baseline, provider: undefined });
+    const list = Promise.withResolvers<SessionMeta[]>();
+    vi.mocked(ipc.listSessions).mockReturnValueOnce(list.promise);
+    const reading = useChatStore.getState().refreshSessions();
+    try {
+      await useChatStore.getState().setProvider("omp", "B");
+    } finally {
+      list.resolve([{ ...baseline, provider: null }]);
+      await reading;
+    }
+    const state = useChatStore.getState();
+    expect(state.sessions[0]).toMatchObject({ provider: "B", model: "" });
+    await state.send("after switch", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ providerId: "B", model: null }));
+  });
+
+  it("uses a whitelist repair for a bound session even before its saved model refreshes", async () => {
+    await chooseModel("removed");
+    const state = useChatStore.getState();
+    state.resetTabModel(state.active!, "allowed", "A");
+    await state.send("after repair", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ providerId: "A", model: "allowed" }));
+  });
+  async function chooseModel(model = "new-model", saved: SessionMeta = baseline) {
+    const tab = { engine: "omp", sessionId: SID, workspacePath: WS };
+    useChatStore.setState({
+      active: tab, openTabs: [tab], sessions: [saved],
+      bySession: { [KEY]: { ...EMPTY_SESSION, activeProvider: "A", requestedModel: saved.model } },
+    });
+    await useChatStore.getState().setModel("omp", model);
+  }
+
+  async function refresh(saved: SessionMeta) {
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([saved]);
+    await useChatStore.getState().refreshSessions();
+    return useChatStore.getState();
+  }
+
+  it("keeps a pick for consecutive sends through stale refreshes and retires it on confirmation", async () => {
+    await chooseModel();
+    const pick = { provider: "A", model: "new-model", baseModel: "old-model", baseStamp: baseline.modelStamp };
+    expect(useChatStore.getState().bySession[KEY].localModelPick).toEqual(pick);
+    for (const [index, saved] of [
+      { ...baseline, updatedAt: 999 },
+      { ...baseline, model: "older-model", modelStamp: "9007199254740991" },
+    ].entries()) {
+      const state = await refresh(saved);
+      expect(state.bySession[KEY].localModelPick).toEqual(pick);
+      expect(sessionLaunchModel(state, state.active!)).toBe("new-model");
+      const runId = `new-model-${index}`;
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: SID });
+      await state.send("continue", []);
+      handleEngineEvents([{ runId, sessionId: SID, engine: "omp", seq: 1, kind: "done", data: { usage: null } }], deps());
+      expect(useChatStore.getState().bySession[KEY].streaming).toBe(false);
+    }
+    expect(vi.mocked(ipc.sendMessage).mock.calls.map(([request]) => request.model)).toEqual(["new-model", "new-model"]);
+    const confirmed = await refresh({ ...baseline, model: "new-model", modelStamp: "9007199254740993" });
+    expect(confirmed.bySession[KEY].localModelPick).toBeUndefined();
+    expect(sessionLaunchModel(confirmed, confirmed.active!)).toBe("new-model");
+    const late = await refresh({ ...baseline, title: "new title", updatedAt: 1000 });
+    expect(late.sessions[0]).toMatchObject({ title: "new title", model: "new-model", modelStamp: "9007199254740993" });
+    expect(sessionLaunchModel(late, late.active!)).toBe("new-model");
+    const external = await refresh({ ...baseline, model: "external-model", modelStamp: "9007199254740994" });
+    expect(sessionLaunchModel(external, external.active!)).toBe("external-model");
+  });
+
+  it.each([
+    { provider: "A", model: "external-model", modelStamp: "9007199254740993" },
+    { provider: "A", model: "old-model", modelStamp: "9007199254740993" },
+    { provider: "B", model: "b-model", modelStamp: "1" },
+    { provider: "B", model: null, modelStamp: null },
+  ])("supersedes the pick with $provider/$model and clears both tab copies", async (next) => {
+    await chooseModel();
+    const state = await refresh({ ...baseline, ...next });
+    expect(state.bySession[KEY].localModelPick).toBeUndefined();
+    expect(state.active?.model).toBeUndefined();
+    expect(state.openTabs[0].model).toBeUndefined();
+    expect(sessionProvider(state, state.active!)).toBe(next.provider);
+    await state.send("next", []);
+    expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      providerId: next.provider, model: next.model,
+    }));
+  });
+
+  it("clears the pending pick and its clock on a manual native channel switch", async () => {
+    await chooseModel();
+    await useChatStore.getState().setProvider("omp", "B");
+    const state = useChatStore.getState();
+    expect(state.bySession[KEY].localModelPick).toBeUndefined();
+    expect(state.sessions[0]).toMatchObject({ provider: "B", model: "", modelStamp: null });
+    expect(sessionLaunchModel(state, state.active!)).toBe("");
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("uses the captured model for legacy rows and preserves an explicit empty selection", async () => {
+    const legacy = { ...baseline, modelStamp: undefined };
+    await chooseModel("", legacy);
+    const state = await refresh({ ...legacy, updatedAt: 999 });
+    expect(sessionLaunchModel(state, state.active!)).toBe("");
+    await state.send("use default", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ providerId: "A", model: null }));
+    handleEngineEvents([{ runId: "run-1", sessionId: SID, engine: "omp", seq: 1, kind: "done", data: { usage: null } }], deps());
+    const changed = await refresh({ ...legacy, model: "external" });
+    expect(changed.bySession[KEY].localModelPick).toBeUndefined();
+    expect(sessionLaunchModel(changed, changed.active!)).toBe("external");
+  });
+
+  it("reconciles engine refreshes without changing the running request", async () => {
+    await chooseModel();
+    await useChatStore.getState().send("running", []);
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([{ ...baseline, provider: "B", model: "b-model" }]);
+    await useChatStore.getState().refreshEngines();
+    const state = useChatStore.getState();
+    expect(state.bySession[KEY].localModelPick).toBeUndefined();
+    expect(sessionProvider(state, state.active!)).toBe("A");
+    expect(sessionLaunchModel(state, state.active!)).toBe("new-model");
+    handleEngineEvents([{ runId: "run-1", sessionId: SID, engine: "omp", seq: 1, kind: "done", data: { usage: null } }], deps());
+    const idle = useChatStore.getState();
+    expect(sessionProvider(idle, idle.active!)).toBe("B");
+    expect(sessionLaunchModel(idle, idle.active!)).toBe("b-model");
   });
 
   it("adopts the model we remembered when the session is opened", async () => {
@@ -146,6 +296,21 @@ describe("a session's provider and model memory", () => {
       deps(),
     );
     expect(useChatStore.getState().bySession[KEY]!.activeModel).toBe("glm-5.3");
+  });
+
+  it("does not replace the request selector when a relay reports its response model", () => {
+    useChatStore.setState({
+      bySession: { [KEY]: { ...EMPTY_SESSION, activeModel: SENT, requestedModel: SENT } },
+    });
+
+    handleEngineEvents(
+      [{ runId: "run-relay", sessionId: SID, engine: "omp", seq: 1, kind: "model", data: "deepseek-v4-flash-code" }],
+      deps(),
+    );
+
+    const session = useChatStore.getState().bySession[KEY]!;
+    expect(session.activeModel).toBe("deepseek-v4-flash-code");
+    expect(session.requestedModel).toBe(SENT);
   });
 
   it("tracks the effort the run actually reports, ignoring blanks and repeats", () => {

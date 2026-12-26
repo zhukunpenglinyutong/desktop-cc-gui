@@ -1,7 +1,7 @@
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import "@/lib/i18n";
+import i18n from "@/lib/i18n";
 import { CliMenu } from "./cli-menu";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
@@ -26,7 +26,11 @@ const CHANNELS = {
   ],
 };
 
-function Harness({ initialEngine = "claude" }: { initialEngine?: string }) {
+function Harness({ initialEngine = "claude", emptyChannel = false, claudeModel }: {
+  initialEngine?: string;
+  emptyChannel?: boolean;
+  claudeModel?: string;
+}) {
   const [engine, setEngine] = useState(initialEngine);
   const [selectedChannels, setSelectedChannels] = useState({ codex: "c1" });
   return (
@@ -34,8 +38,8 @@ function Harness({ initialEngine = "claude" }: { initialEngine?: string }) {
       options={OPTIONS}
       value={engine}
       onChange={setEngine}
-      modelsByEngine={MODELS}
-      models={{}}
+      modelsByEngine={emptyChannel ? { ...MODELS, codex: [] } : MODELS}
+      models={claudeModel ? { claude: claudeModel } : {}}
       onModelChange={() => {}}
       efforts={{}}
       onEffortChange={() => {}}
@@ -133,6 +137,14 @@ describe("CliMenu flyout switching", () => {
     });
   };
 
+  it("官方 Claude 目录只有别名时，按钮正文和无障碍名称仍显示当前模型 ID", () => {
+    const modelId = "claude-opus-4-5-20251101";
+    act(() => root.render(<Harness claudeModel={modelId} />));
+    const button = container.querySelector("button");
+    expect(button?.textContent).toContain(modelId);
+    expect(button?.getAttribute("aria-label")).toContain(modelId);
+  });
+
   it("底部入口提示保留完整模型名称和不同的模型 ID", async () => {
     act(() => root.render(
       <CliMenu
@@ -196,9 +208,22 @@ describe("CliMenu flyout switching", () => {
 
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
     expect(trigger.textContent).toContain("codex-two");
+    const composerTrigger = container.querySelector("button");
+    expect(composerTrigger?.textContent).toContain("codex-two");
+    expect(composerTrigger?.getAttribute("aria-label")).toContain(
+      i18n.t("chat.currentChannel", { name: "codex-two" }),
+    );
     expect(document.activeElement).toBe(trigger);
     expect(flyoutTitle()).toBe("Codex CLI 引擎");
     expect(engineRow("Codex")?.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("空白名单仍可从模型面板切换渠道", async () => {
+    act(() => root.render(<Harness emptyChannel />));
+    await openMenu();
+    await click(engineRow("Codex")!);
+    expect(document.querySelector("[data-engine-flyout] button[aria-expanded]")?.textContent)
+      .toContain("codex-one");
   });
 
   it("指针掠过引擎行不触发切换", async () => {

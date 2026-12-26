@@ -598,6 +598,41 @@ struct Launch {
     engine_impl: Box<dyn Engine>,
 }
 
+// Explicit channels own their model default. Only legacy local callers that
+// omit both selectors inherit the desktop default; remote CLI config is separate.
+fn launch_model_selection(
+    model: Option<String>,
+    provider_id: Option<&str>,
+    wsl: bool,
+    desktop_default: Option<&String>,
+) -> Option<String> {
+    model
+        .or_else(|| (!wsl && provider_id.is_none()).then(|| desktop_default.cloned()).flatten())
+        .filter(|model| !model.trim().is_empty())
+}
+
+fn launch_provider_selection(provider_id: Option<&str>, wsl: bool) -> Option<&str> {
+    if wsl && provider_id.map(str::trim).filter(|id| !id.is_empty()).is_none() {
+        Some(crate::config::LOCAL_PROVIDER_ID)
+    } else {
+        provider_id
+    }
+}
+
+fn resolve_launch_model(
+    engine: &str,
+    wsl: bool,
+    model: Option<String>,
+    provider: Option<&Value>,
+    channel_env: &HashMap<String, String>,
+) -> Option<String> {
+    if engine == "claude" && !(wsl && provider.is_none()) {
+        claude_channel::resolve_model(model.as_deref(), provider, channel_env)
+    } else {
+        model
+    }
+}
+
 enum LaunchPurpose<'a> {
     Send(&'a crate::db::Db),
     /// Already checked for a workspace mount before staging any files.
@@ -666,23 +701,28 @@ fn prepare_launch(
             return Err("tool-less runs cannot carry tools, computer use or memory".into());
         }
     }
-    let provider_id = provider_id.filter(|s| !s.trim().is_empty());
-    let provider = crate::config::resolve_provider(engine, provider_id.as_deref())?;
+    let selected_provider = launch_provider_selection(provider_id.as_deref(), wsl);
+    let (channel_id, provider) = if wsl && selected_provider == Some(crate::config::LOCAL_PROVIDER_ID) {
+        (crate::config::LOCAL_PROVIDER_ID.to_string(), None)
+    } else {
+        crate::config::resolve_launch_provider(engine, selected_provider)?
+    };
     let channel_env = provider
         .as_ref()
         .map(|p| crate::provider_files::channel_env(engine, p))
         .transpose()?
         .unwrap_or_default();
     let settings = crate::settings::read_settings().unwrap_or_default();
-    let model = model
-        .filter(|m| !m.trim().is_empty())
-        .or_else(|| settings.default_models.get(engine).cloned())
-        .filter(|m| !m.trim().is_empty());
-    let model = if engine == "claude" {
-        claude_channel::resolve_model(model.as_deref(), provider.as_ref(), &channel_env)
-    } else {
-        model
-    };
+    // An explicit empty selection requests the channel's default.
+    let model = launch_model_selection(model, provider_id.as_deref(), wsl, settings.default_models.get(engine));
+    // WSL Claude resolves aliases in the remote CLI; the desktop map is local-only.
+    let model = resolve_launch_model(engine, wsl, model, provider.as_ref(), &channel_env);
+    if let Some(id) = model
+        .as_deref()
+        .filter(|id| !crate::provider_models::is_chat_model_id(id))
+    {
+        return Err(format!("model {id} is not a chat model"));
+    }
     let effort = effort
         .filter(|e| !e.trim().is_empty())
         .or_else(|| settings.default_efforts.get(engine).cloned())
@@ -708,7 +748,11 @@ fn prepare_launch(
             .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
             .take(32)
             .collect(),
-        provider_id,
+        provider_id: if provider.is_some() || engine == "claude" {
+            Some(channel_id)
+        } else {
+            provider_id.filter(|id| !id.trim().is_empty())
+        },
         // Only honored by engines that can actually mount the driver.
         computer_use: computer_use.filter(|on| *on && engine_impl.supports_computer_use()),
         // Same rule for the memory tool: a bot id is only useful to an engine
@@ -2580,6 +2624,53 @@ mod prompt_contribution_tests {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn channel_default_and_remote_launch_never_inherit_desktop_model() {
+        let desktop = "desktop-model".to_string();
+        for remote in [false, true] {
+            assert_eq!(launch_model_selection(None, Some("channel-b"), remote, Some(&desktop)), None);
+            assert_eq!(launch_model_selection(Some(String::new()), Some("channel-b"), remote, Some(&desktop)), None);
+            assert_eq!(launch_model_selection(Some("chosen".into()), Some("channel-b"), remote, Some(&desktop)), Some("chosen".into()));
+        }
+        assert_eq!(launch_model_selection(None, None, true, Some(&desktop)), None);
+        assert_eq!(launch_model_selection(None, None, false, Some(&desktop)), Some(desktop));
+    }
+
+    #[test]
+    fn remote_launch_channel_is_cli_local_unless_explicitly_bound() {
+        for id in [None, Some(""), Some("  ")] {
+            assert_eq!(launch_provider_selection(id, true), Some(crate::config::LOCAL_PROVIDER_ID));
+        }
+        assert_eq!(launch_provider_selection(Some("bound"), true), Some("bound"));
+        assert_eq!(launch_provider_selection(None, false), None);
+    }
+
+    #[test]
+    fn remote_claude_without_channel_keeps_remote_aliases_in_launch_args() {
+        let native_aliases = HashMap::from([
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), "local-opus".into()),
+            ("ANTHROPIC_MODEL".into(), "local-default".into()),
+        ]);
+        for (selected, expected) in [(Some("opus"), "opus"), (Some("default"), "default")] {
+            let selected = launch_model_selection(
+                selected.map(str::to_string), None, true, Some(&"desktop-default".to_string()),
+            );
+            let req = SendRequest {
+                session_id: None, workspace: PathBuf::from("."), prompt: "hello".into(),
+                prompt_contributions: Vec::new(), native_compact: false, images: Vec::new(),
+                model: resolve_launch_model("claude", true, selected, None, &native_aliases),
+                effort: None, service_tier: None, permission: None, additional_dirs: Vec::new(),
+                provider_id: None, computer_use: None, memory_bot: None, allowed_tools: None, no_tools: false,
+                workspace_extensions: false,
+            };
+            let built = claude::ClaudeEngine::new().build_command(&req, "claude").unwrap();
+            let args: Vec<_> = built.command.as_std().get_args()
+                .map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert_eq!(args.windows(2).find(|pair| pair[0] == "--model")
+                .map(|pair| pair[1].as_str()), Some(expected));
+        }
+    }
 
     #[cfg(unix)]
     #[test]

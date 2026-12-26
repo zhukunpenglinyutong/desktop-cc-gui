@@ -373,28 +373,35 @@ async fn connected_turn(
 
     let prompt_images = dsh_images::load_prompt_images(&req.images, &req.workspace)?;
     let mut selected = None;
-    if let Some(id) = req.model.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
-        let (provider, model) = super::models::dsh_selector(&origin, id).await?;
+    if let Some(model) = req.model.as_deref() {
         if killed.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let mut args = json!({ "request": { "sessionId": session_id, "provider": provider, "model": model } });
-        if let Some(effort) = req.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
-            args["request"]["effort"] = json!(effort);
-            args["request"]["reasoningEffort"] = json!(effort);
+        let resolved = super::models::dsh_selector(&origin, model).await;
+        if killed.load(Ordering::SeqCst) {
+            return Ok(());
         }
-        match host_call(&origin, "session/selectModel", args).await {
-            Ok(receipt) => {
-                // 旧宿主可能只确认操作成功。文字仍能用请求值核对快照，
-                // 图片要修改供应商设置，必须得到明确的选模回执。
-                selected = Some(if prompt_images.is_empty() && receipt["selected"].is_null() {
-                    (provider, model)
-                } else {
-                    dsh_images::confirmed_route(&receipt["selected"])?
-                });
+        let (provider, model) = resolved?;
+        let (provider, model) = (provider.trim(), model.trim());
+        if !provider.is_empty() && !model.is_empty() {
+            let mut args = json!({ "request": { "sessionId": session_id, "provider": provider, "model": model } });
+            if let Some(effort) = req.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+                args["request"]["effort"] = json!(effort);
+                args["request"]["reasoningEffort"] = json!(effort);
             }
-            Err(error) if !prompt_images.is_empty() => return Err(error),
-            Err(error) => return Err(format!("模型切换失败，已停止发送。请确认模型后重新发送：{error}")),
+            match host_call(&origin, "session/selectModel", args).await {
+                Ok(receipt) => {
+                    // 旧宿主可能只确认操作成功。文字仍能用请求值核对快照，
+                    // 图片要修改供应商设置，必须得到明确的选模回执。
+                    selected = Some(if prompt_images.is_empty() && receipt["selected"].is_null() {
+                        (provider.to_owned(), model.to_owned())
+                    } else {
+                        dsh_images::confirmed_route(&receipt["selected"])?
+                    });
+                }
+                Err(error) if !prompt_images.is_empty() => return Err(error),
+                Err(error) => return Err(format!("模型切换失败，已停止发送。请确认模型后重新发送：{error}")),
+            }
         }
     }
     if killed.load(Ordering::SeqCst) {

@@ -49,7 +49,8 @@ import {
   setSessionSourcesChangedCallback,
 } from "@/features/plugins/runtime/session-source";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionSelection } from "./selection";
+import { canonicalProvider, isRemoteWorkspace, outstandingModelPick, sessionSelection } from "./selection";
+import { defaultProviderUpdates } from "./preferences";
 import {
   dispatchSessionClosed,
   dispatchSessionRestored,
@@ -87,6 +88,77 @@ function windowsAgyWorkspace(tab: ActiveSession, sessions: SessionMeta[]) {
 function syncWindowsAgyTab(tab: ActiveSession, sessions: SessionMeta[]): ActiveSession {
   const workspacePath = windowsAgyWorkspace(tab, sessions);
   return workspacePath === tab.workspacePath ? tab : { ...tab, workspacePath };
+}
+
+/** Config reads are ordered by request id. A successful local edit also
+ * invalidates earlier reads for that engine, even after an A → B → A edit. */
+function refreshedProviders(
+  state: ChatStore,
+  providers: ChatStore["providers"],
+  atStart: ChatStore["providerRevisions"],
+) {
+  for (const engine of Object.keys(providers)) {
+    if (atStart[engine] !== state.providerRevisions[engine]) providers[engine] = state.providers[engine];
+  }
+  return providers;
+}
+
+/** A read started before a channel switch can return the previous binding
+ * after the switch succeeded. Keep newer selectors, still accept transcript edits. */
+function preserveNewerSelections(rows: SessionMeta[], previous: SessionMeta[], atStart: SessionMeta[]) {
+  const keyOf = (row: SessionMeta) => sessionKey(row.engine, row.sessionId, row.workspacePath);
+  const saved = new Map(previous.map(row => [keyOf(row), row]));
+  const initial = previous === atStart ? undefined : new Map(atStart.map(row => [keyOf(row), row.provider ?? null]));
+  return rows.map(row => {
+    const key = keyOf(row);
+    const prior = saved.get(key);
+    if (initial && prior?.provider != null && prior.provider !== row.provider &&
+        initial.get(key) === (row.provider ?? null)) {
+      return { ...row, provider: prior.provider, model: prior.model, modelStamp: prior.modelStamp };
+    }
+    if (prior?.modelStamp == null || prior.modelStamp === row.modelStamp ||
+        canonicalProvider(prior.provider) !== canonicalProvider(row.provider) ||
+        (row.modelStamp != null && BigInt(prior.modelStamp) <= BigInt(row.modelStamp))) return row;
+    return { ...row, model: prior.model, modelStamp: prior.modelStamp };
+  });
+}
+
+/** Both list refresh paths supply next-turn selections. Keep a live request
+ * intact, but retire its tab override as soon as persistence takes over. */
+function reconcileSessionSelections(
+  state: ChatStore,
+  sessions: SessionMeta[],
+  bySession: ChatStore["bySession"],
+) {
+  const clearTabModels = new Set<string>();
+  for (const meta of sessions) {
+    const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
+    const current = bySession[key];
+    if (!current) continue;
+    const provider = meta.provider ?? current.activeProvider ??
+      (current.localModelPick && !isRemoteWorkspace(state, meta.workspacePath) ? state.providers[meta.engine] : undefined);
+    const pick = outstandingModelPick(current.localModelPick, provider, meta);
+    const changed = current.activeProvider != null &&
+      canonicalProvider(current.activeProvider) !== canonicalProvider(provider);
+    const retired = current.localModelPick && !pick;
+    if (changed || retired || (!pick && meta.model != null && current.requestedModel != null &&
+        meta.model !== current.requestedModel)) clearTabModels.add(key);
+    const model = meta.model ?? (changed || retired ? "" : undefined);
+    bySession[key] = {
+      ...current,
+      localModelPick: pick,
+      activeEffort: meta.effort ?? current.activeEffort,
+      ...(!current.streaming ? {
+        activeProvider: meta.provider ?? current.activeProvider,
+        activeModel: pick ? current.activeModel : model ?? current.activeModel,
+        requestedModel: pick?.model ?? model ?? current.requestedModel,
+        ...(changed ? { reportedModel: null } : {}),
+      } : {}),
+    };
+  }
+  return (tab: ActiveSession) => tab.model !== undefined &&
+    clearTabModels.has(sessionKey(tab.engine, tab.sessionId, tab.workspacePath))
+    ? { ...tab, model: undefined } : tab;
 }
 
 function omitKey(rec: Record<string, boolean>, key: string) {
@@ -1008,23 +1080,31 @@ export function createSessionActions(
             allSessions.some(
               (s) => s.engine === t.engine && s.sessionId === t.sessionId,
             )),
-      );
+      ).map((tab) => {
+        if (tab.sessionId === null || tab.model === undefined) return tab;
+        const meta = allSessions.find((item) =>
+          item.engine === tab.engine && item.sessionId === tab.sessionId,
+        );
+        // A restored model is safe only when it belongs to the persisted
+        // provider; null means the new provider has no explicit model.
+        if (meta?.provider != null && (meta.model == null ||
+            (tab.provider != null && tab.provider !== meta.provider))) {
+          return { ...tab, model: undefined };
+        }
+        if (meta?.provider != null && meta.model != null && tab.model !== meta.model) {
+          return { ...tab, model: undefined };
+        }
+        return tab;
+      });
       set({ openTabs: restoredTabs });
       const savedActive = readPersistedActive();
       const persistedActive = savedActive && syncWindowsAgyTab(savedActive, sessions);
-      const activeTab =
-        persistedActive &&
-        restoredTabs.some((t) =>
-          sameTab(
-            t,
-            persistedActive.engine,
-            persistedActive.sessionId,
-            persistedActive.workspacePath,
-          ),
-        )
-          ? persistedActive
-          : (restoredTabs[0] ?? null);
-      if (syncedTabs.some((tab, index) => tab !== savedTabs[index])) {
+      const restoredActive = persistedActive && restoredTabs.find((tab) =>
+        sameTab(tab, persistedActive.engine, persistedActive.sessionId, persistedActive.workspacePath),
+      );
+      const activeTab = restoredActive ?? restoredTabs[0] ?? null;
+      if (restoredTabs.length !== savedTabs.length ||
+          restoredTabs.some((tab, index) => tab !== savedTabs[index])) {
         persistTabs(restoredTabs, activeTab);
       }
       // Hydrate the selection inputs (default models / current providers)
@@ -1060,9 +1140,12 @@ export function createSessionActions(
           wideLayout: settings.chatWideLayout ?? false,
         });
       }
+      const { providerRevisions } = get();
       await Promise.resolve(ipc.getCliConfig?.())
         .then((config) => {
-          if (config && request >= appliedEngines) set({ providers: engineCurrents(config) });
+          if (config && request >= appliedEngines) {
+            set(s => ({ providers: refreshedProviders(s, engineCurrents(config), providerRevisions) }));
+          }
         })
         .catch(() => {});
       if (activeTab) activateTab(activeTab);
@@ -1070,6 +1153,7 @@ export function createSessionActions(
 
     refreshSessions: async () => {
       const request = ++listRequest;
+      const atStart = get().sessions;
       const [sessions, external, archivedSessions] = await Promise.all([
         ipc.listSessions().catch(() => null),
         listExternalSessionMetas(),
@@ -1079,7 +1163,9 @@ export function createSessionActions(
       appliedList = request;
       const archivedSessionKeys = archivedKeyMap(archivedSessions);
       const merged = withoutArchived(
-        mergeExternalSessions(sessions, external, get().workspaces.map((w) => w.path)),
+        preserveNewerSelections(
+          mergeExternalSessions(sessions, external, get().workspaces.map((w) => w.path)), get().sessions, atStart,
+        ),
         archivedSessionKeys,
       );
       for (const session of archivedSessions) {
@@ -1112,43 +1198,24 @@ export function createSessionActions(
           delete streamingByKey[key];
           delete retryingByKey[key];
         }
-        for (const meta of merged) {
-          const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
-          const current = bySession[key];
-          if (!current) continue;
-          bySession[key] = {
-            ...current,
-            // Saved selectors drive the next send, not the model already running.
-            activeModel: current.streaming && current.activeModel
-              ? current.activeModel
-              : meta.model ?? current.activeModel,
-            // The launch record follows the saved selector too, but keeps
-            // what the running turn sent: the engine's reported name must
-            // never become the next request (#1554).
-            requestedModel:
-              current.streaming && current.requestedModel
-                ? current.requestedModel
-                : meta.model ?? current.requestedModel,
-            activeEffort: meta.effort ?? current.activeEffort,
-            activeProvider: meta.provider ?? current.activeProvider,
-          };
-        }
+        const reconcileTab = reconcileSessionSelections(s, merged, bySession);
         const survivingTabs = s.openTabs.filter(
           (tab) =>
             tab.sessionId === null ||
             !archivedSessionKeys[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)],
         );
-        const syncedTabs = survivingTabs.map((tab) => syncWindowsAgyTab(tab, sessions));
+        const syncedTabs = survivingTabs.map((tab) => reconcileTab(syncWindowsAgyTab(tab, sessions)));
         const openTabs = syncedTabs.some((tab, index) => tab !== survivingTabs[index])
           ? dedupeTabs(syncedTabs)
           : survivingTabs;
+        const syncedActive = s.active && reconcileTab(syncWindowsAgyTab(s.active, sessions));
         const active =
           s.active?.sessionId &&
           archivedSessionKeys[
             sessionKey(s.active.engine, s.active.sessionId, s.active.workspacePath)
           ]
             ? (openTabs[0] ?? null)
-            : s.active && syncWindowsAgyTab(s.active, sessions);
+            : syncedActive;
         persistTabs(openTabs, active);
         return {
           sessions: visible,
@@ -1168,6 +1235,7 @@ export function createSessionActions(
 
     refreshEngines: async () => {
       const request = ++listRequest;
+      const { sessions: atStart, providerRevisions } = get();
       const [engines, sessions, external, archivedSessions, config] = await Promise.all([
         ipc.listEngines().catch(() => null),
         ipc.listSessions().catch(() => null),
@@ -1184,31 +1252,42 @@ export function createSessionActions(
         const keys = useList
           ? archivedKeyMap(archivedSessions)
           : s.archivedSessionKeys;
+        const providers = config ? refreshedProviders(s, engineCurrents(config), providerRevisions) : s.providers;
+        const changed = new Set<string>();
+        if (config) {
+          for (const engine of Object.keys(providers)) {
+            if (s.providers[engine] !== undefined &&
+                canonicalProvider(providers[engine]) !== canonicalProvider(s.providers[engine])) {
+              changed.add(engine);
+            }
+          }
+        }
+        let selection: Partial<ChatStore> = {};
+        if (useList) {
+          const merged = preserveNewerSelections(
+            mergeExternalSessions(sessions, external, s.workspaces.map((w) => w.path)), s.sessions, atStart,
+          );
+          const bySession = { ...s.bySession };
+          const reconcileTab = reconcileSessionSelections({ ...s, providers }, merged, bySession);
+          const openTabs = s.openTabs.map(reconcileTab);
+          const active = s.active && reconcileTab(s.active);
+          const tabsChanged = active !== s.active || openTabs.some((tab, i) => tab !== s.openTabs[i]);
+          if (tabsChanged) persistTabs(openTabs, active);
+          selection = {
+            bySession,
+            ...(tabsChanged ? { openTabs, active } : {}),
+            sessions: visibleSessions(
+              withoutArchived(preserveUnscannedSessions(merged, s.sessions, bySession), keys), engines,
+            ),
+          };
+        }
         return {
           engines,
+          ...selection,
+          ...defaultProviderUpdates({ ...s, ...selection }, providers, changed),
           archivedSessionKeys: keys,
           ...dropArchivedAttachments(s, keys),
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(keys)),
-          ...(useList
-            ? {
-                sessions: visibleSessions(
-                  withoutArchived(
-                    preserveUnscannedSessions(
-                      mergeExternalSessions(
-                        sessions,
-                        external,
-                        s.workspaces.map((w) => w.path),
-                      ),
-                      s.sessions,
-                      s.bySession,
-                    ),
-                    keys,
-                  ),
-                  engines,
-                ),
-              }
-            : {}),
-          ...(config ? { providers: engineCurrents(config) } : {}),
         };
       });
       ensureUsableEngine(engines);
@@ -1241,10 +1320,8 @@ export function createSessionActions(
         const curSession = s.bySession[key];
         let bySession = s.bySession;
         if (meta) {
-          const needModel = Boolean(meta.model && !curSession?.activeModel);
-          // Our own saved selector is also the launch record, independent of
-          // whatever name the engine last reported running (#1554).
-          const needRequestedModel = Boolean(meta.model && !curSession?.requestedModel);
+          const needModel = meta.model != null && curSession?.activeModel == null;
+          const needRequestedModel = meta.model != null && curSession?.requestedModel == null;
           const needEffort = Boolean(meta.effort && !curSession?.activeEffort);
           const needProvider = Boolean(meta.provider && !curSession?.activeProvider);
           if (needModel || needRequestedModel || needEffort || needProvider) {

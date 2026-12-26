@@ -1,9 +1,24 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore, sessionKey } from "../store";
 import { EMPTY_SESSION } from "../store/stream";
 import { useTabModelDisplay } from "./use-tab-model-display";
+import { useEngineModels } from "./use-engine-models";
+import { ipc, type CliConfig, type EngineInfo, type SessionMeta } from "@/lib/ipc";
+import { handleEngineEvents } from "../store/engine-events";
+import { CliMenu } from "@/components/application/ai-chat/cli-menu";
+
+vi.mock("@/lib/ipc", () => ({ ipc: {
+  sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: "s-1" })),
+  rememberSessionModel: vi.fn(async () => {}),
+  listSessions: vi.fn(async () => []),
+  listArchivedSessions: vi.fn(async () => []),
+  loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
+  getCliConfig: vi.fn(async () => ({})),
+  getAppSettings: vi.fn(async () => ({})),
+  listEngineModels: vi.fn(async () => ({ models: [], authoritative: false })),
+} }));
 
 // React's act() environment flag — a well-known global the runtime can't
 // validate, so a named cast with no narrowing is the right boundary.
@@ -39,15 +54,168 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  vi.clearAllMocks();
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: false, media: query, onchange: null,
+    addEventListener: () => {}, removeEventListener: () => {},
+    addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
+  }));
   localStorage.clear();
+  vi.mocked(ipc.getCliConfig).mockResolvedValue({} as CliConfig);
+  useChatStore.setState({ sessions: [], workspaces: [], models: {}, providers: {}, workspaceModels: {}, bySession: {} });
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
 });
 
+const ENGINES = [{ id: "omp", enabled: true, available: true }] as EngineInfo[];
+const noPin = async () => {};
+function ModelProbe() {
+  const state = useChatStore();
+  const display = useTabModelDisplay({ active: state.active, activeEngine: state.activeEngine,
+    sessionKey: KEY, models: state.models, providers: state.providers, efforts: {} });
+  const menu = useEngineModels(ENGINES, state.models, noPin, state.activeEngine,
+    display.displayProviders, state.active?.workspacePath, display.requestModels, state.providers);
+  return <>
+    <span data-testid="model" data-channel={display.displayProviders.omp}>{display.displayModels.omp}|{menu.selectedModels.omp}|{menu.modelResets.omp ?? ""}</span>
+    <CliMenu
+      options={[{ id: "omp", label: "OMP", available: true }]}
+      value="omp"
+      onChange={() => {}}
+      modelsByEngine={menu.modelsByEngine}
+      models={menu.selectedModels}
+      onModelChange={(engine, model) => void state.setModel(engine, model)}
+      efforts={{}}
+      onEffortChange={() => {}}
+      channelsByEngine={menu.channelsByEngine}
+      selectedChannels={menu.selectedChannels}
+      onChannelChange={() => {}}
+      ompServiceTier={null}
+      onOmpServiceTierChange={async () => {}}
+      codexServiceTier={null}
+      onCodexServiceTierChange={async () => {}}
+    />
+  </>;
+}
+
+async function openEngineFlyout(): Promise<HTMLElement> {
+  const picker = container.querySelector<HTMLButtonElement>("button")!;
+  await act(async () => picker.click());
+  const engineRow = document.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-pressed]')!;
+  await act(async () => engineRow.click());
+  let flyout: HTMLElement | null = null;
+  await vi.waitFor(() => {
+    flyout = document.querySelector<HTMLElement>("[data-engine-flyout]");
+    expect(flyout).not.toBeNull();
+    expect(flyout?.querySelector('[role="radio"]')).not.toBeNull();
+  });
+  return flyout!;
+}
+
+it("keeps a relay response alias out of the picker and whitelist reset through real model events", async () => {
+  const tab = { engine: "omp", sessionId: SID, workspacePath: WS };
+  vi.mocked(ipc.getCliConfig).mockResolvedValue({ omp: { current: "relay", providers: {
+    relay: { name: "Relay", models: ["first-model", "request-model"] },
+  } } } as unknown as CliConfig);
+  useChatStore.setState({ active: tab, openTabs: [tab], activeEngine: "omp", providers: { omp: "relay" },
+    bySession: { [KEY]: { ...EMPTY_SESSION, activeProvider: "relay", requestedModel: "request-model", activeModel: "request-model" } } });
+  await act(async () => root.render(<ModelProbe />));
+  await act(async () => {
+    handleEngineEvents([{ engine: "omp", sessionId: SID, runId: "alias-run", seq: 1, kind: "model", data: "served-alias" }], {
+      set: useChatStore.setState, get: useChatStore.getState, drainQueue: () => {},
+      markUnseenIfBackground: () => {}, upsertSessionMeta: () => {},
+    });
+  });
+  expect(container.querySelector("[data-testid='model']")?.textContent).toBe("request-model|request-model|");
+  expect(useChatStore.getState().bySession[KEY].reportedModel).toBe("served-alias");
+});
+
+it("displays the remembered history model while keeping the request model selected", async () => {
+  const tab = { engine: "omp", sessionId: SID, workspacePath: WS };
+  vi.mocked(ipc.getCliConfig).mockResolvedValue({ omp: { current: "relay", providers: {
+    relay: { name: "Relay", models: ["history-model", "request-model"] },
+  } } } as unknown as CliConfig);
+  useChatStore.setState({ active: tab, openTabs: [tab], activeEngine: "omp", providers: { omp: "relay" },
+    models: { omp: "request-model" },
+    bySession: { [KEY]: { ...EMPTY_SESSION, activeProvider: "relay",
+      messages: [{ seq: 1, role: "assistant", text: "reply", ts: null, model: "history-model" }] } } });
+
+  await act(async () => root.render(<ModelProbe />));
+
+  expect(container.querySelector("[data-testid='model']")?.textContent).toBe("history-model|request-model|");
+});
+
+it("selects and sends a newly chosen request model after an earlier request", async () => {
+  const tab = { engine: "omp", sessionId: SID, workspacePath: WS };
+  const saved = { ...tab, provider: "relay", model: "request-model", modelStamp: "42" } as SessionMeta;
+  vi.mocked(ipc.getCliConfig).mockResolvedValue({ omp: { current: "relay", providers: {
+    relay: { name: "Relay", models: ["first-model", "request-model", "new-model"] },
+  } } } as unknown as CliConfig);
+  vi.mocked(ipc.listEngineModels).mockResolvedValue({ models: [
+    { id: "request-model", label: "request-model" }, { id: "new-model", label: "new-model" },
+  ], authoritative: true } as never);
+  useChatStore.setState({ active: tab, openTabs: [tab], activeEngine: "omp", providers: { omp: "relay" },
+    sessions: [saved],
+    bySession: { [KEY]: { ...EMPTY_SESSION, activeProvider: "relay", requestedModel: "request-model",
+      activeModel: "request-model", messages: [{ seq: 1, role: "assistant", text: "reply", ts: null, model: "history-model" }] } } });
+  await act(async () => root.render(<ModelProbe />));
+  const flyout = await openEngineFlyout();
+  let modelRow: Element | undefined;
+  await vi.waitFor(() => {
+    modelRow = [...flyout.querySelectorAll('[role="radio"]')]
+      .find((row) => row.textContent?.includes("new-model"));
+    expect(modelRow).toBeTruthy();
+  });
+  await act(async () => (modelRow as HTMLElement).click());
+  vi.mocked(ipc.listSessions).mockResolvedValueOnce([saved]);
+  await act(async () => useChatStore.getState().refreshSessions());
+  expect(ipc.sendMessage).not.toHaveBeenCalled();
+  expect([...flyout.querySelectorAll('[role="radio"]')].find((row) => row.textContent?.includes("new-model"))
+    ?.getAttribute("aria-checked")).toBe("true");
+  expect(container.querySelector("[data-testid='model']")?.textContent).toBe("new-model|new-model|");
+  await act(async () => { await useChatStore.getState().send("next", []); });
+  expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    providerId: "relay", model: "new-model",
+  }));
+  expect(useChatStore.getState().bySession[KEY].requestedModel).toBe("new-model");
+});
+
+it("shows the active tab request in CliMenu and sends that model despite an older requestedModel", async () => {
+  const tab = { engine: "omp", sessionId: SID, workspacePath: WS, model: "new-active-model" };
+  vi.mocked(ipc.getCliConfig).mockResolvedValue({ omp: { current: "relay", providers: {
+    relay: { name: "Relay", models: ["old-requested-model", "new-active-model"] },
+  } } } as unknown as CliConfig);
+  useChatStore.setState({ active: tab, openTabs: [tab], activeEngine: "omp", providers: { omp: "relay" },
+    bySession: { [KEY]: { ...EMPTY_SESSION, activeProvider: "relay", requestedModel: "old-requested-model" } } });
+
+  await act(async () => root.render(<ModelProbe />));
+  const flyout = await openEngineFlyout();
+  const selected = [...flyout.querySelectorAll<HTMLElement>('[role="radio"]')]
+    .find((row) => row.textContent?.includes("new-active-model"));
+  expect(selected?.getAttribute("aria-checked")).toBe("true");
+  expect([...flyout.querySelectorAll<HTMLElement>('[role="radio"]')]
+    .find((row) => row.textContent?.includes("old-requested-model"))?.getAttribute("aria-checked")).toBe("false");
+
+  await act(async () => {
+    await useChatStore.getState().send("hello", []);
+  });
+  expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ model: "new-active-model" }));
+});
+
+it("shows remote workspace choices without desktop channel or model defaults", async () => {
+  const tab = { engine: "omp", sessionId: null, workspacePath: WS };
+  useChatStore.setState({ active: tab, openTabs: [tab], activeEngine: "omp",
+    workspaces: [{ path: WS, meta: { wsl: {} } }] as never,
+    providers: { omp: "desktop-channel" }, models: { omp: "desktop-model" } });
+  await act(async () => root.render(<ModelProbe />));
+  expect(container.querySelector("[data-testid='model']")?.textContent).toBe("||");
+  expect(container.querySelector("[data-testid='model']")?.getAttribute("data-channel")).toBe("");
+});
+
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  vi.unstubAllGlobals();
 });
 
 function shownEffort() {

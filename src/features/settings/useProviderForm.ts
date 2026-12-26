@@ -1,7 +1,8 @@
-import { useState, type Dispatch, type SetStateAction } from "react";
+import { useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
+import { parse as parseToml } from "smol-toml";
 import { ipc } from "@/lib/ipc";
-import type { EngineId } from "./providers";
+import { isChatModelId, normalizeModelIds, providerModel, type EngineId } from "./providers";
 import type { ProviderFormValue } from "./ProviderDialog";
 import {
   DEFAULT_CODEX_AUTH_JSON,
@@ -13,6 +14,7 @@ import {
   buildCodexConfigToml,
   claudeTemplateJson,
   findMatchedPreset,
+  setTomlModel,
   tomlBaseUrl,
   tomlModel,
   type ClaudeModelSlot,
@@ -38,6 +40,7 @@ const EMPTY_SLOTS: Record<ClaudeModelSlot, string> = { fable: "", sonnet: "", op
  *  same way. */
 function initialForm(engine: EngineId, initial?: ProviderFormValue): ProviderFormValue {
   const base: ProviderFormValue = { ...EMPTY_FORM, ...initial };
+  if (base.models) base.models = normalizeModelIds(base.models);
   if (engine === "claude") {
     if (base.settingsJson.trim()) return base;
     if (initial) {
@@ -69,7 +72,11 @@ function initialForm(engine: EngineId, initial?: ProviderFormValue): ProviderFor
               "chat",
             )
           : OFFICIAL_CODEX_CONFIG_TOML,
-      authJson: base.authJson.trim() ? base.authJson : DEFAULT_CODEX_AUTH_JSON,
+      authJson: base.authJson.trim()
+        ? base.authJson
+        : base.apiKey
+          ? JSON.stringify({ OPENAI_API_KEY: base.apiKey }, null, 2)
+          : DEFAULT_CODEX_AUTH_JSON,
     };
   }
   return base;
@@ -122,12 +129,24 @@ export function useProviderForm({
   );
   const [jsonError, setJsonError] = useState("");
   const [authError, setAuthError] = useState("");
-  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
-  const [fetching, setFetching] = useState(false);
-  const [fetchError, setFetchError] = useState("");
+  const [tomlError, setTomlError] = useState("");
+  const baseUrl = isCodex ? tomlBaseUrl(value.configToml) : value.baseUrl.trim();
+  const apiKey = isCodex ? authJsonApiKey(value.authJson) : value.apiKey.trim();
+  const connection = JSON.stringify([baseUrl, apiKey]);
+  const [fetch, setFetch] = useState<{
+    connection: string;
+    models: string[];
+    loading?: boolean;
+    error?: string;
+  }>();
+  const requestId = useRef(0);
+  const currentFetch = fetch?.connection === connection ? fetch : undefined;
 
   const presets = PRESETS[engine] ?? [];
-  const patch = (p: Partial<ProviderFormValue>) => setValue((v) => ({ ...v, ...p }));
+  const patch = (p: Partial<ProviderFormValue>) => {
+    if (p.configToml !== undefined) setTomlError("");
+    setValue((v) => ({ ...v, ...p }));
+  };
 
   // ── claude JSON <-> field sync ────────────────────────────────────────────
 
@@ -137,6 +156,7 @@ export function useProviderForm({
     let parsed: Record<string, unknown>;
     try {
       parsed = value.settingsJson ? (JSON.parse(value.settingsJson) as Record<string, unknown>) : {};
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
     } catch {
       return;
     }
@@ -274,29 +294,44 @@ export function useProviderForm({
   // ── fetch models ──────────────────────────────────────────────────────────
 
   function resetFetch() {
-    setFetchedModels([]);
-    setFetchError("");
+    requestId.current++;
+    setFetch(undefined);
   }
 
   const handleFetchModels = async () => {
-    const baseUrl = isCodex ? tomlBaseUrl(value.configToml) : value.baseUrl.trim();
-    const apiKey = isCodex ? authJsonApiKey(value.authJson) : value.apiKey;
-    if (!baseUrl) {
-      setFetchError(t("settings.cliFetchModelsNeedUrl"));
-      return;
-    }
-    setFetching(true);
-    setFetchError("");
+    if (!baseUrl) return;
+    const id = ++requestId.current;
+    const previous = currentFetch?.models ?? [];
+    setFetch({ connection, models: previous, loading: true });
     try {
       const result = await ipc.fetchProviderModels(baseUrl, apiKey);
-      setFetchedModels(result.models);
-      if (result.models.length === 0) setFetchError(t("settings.cliFetchModelsEmpty"));
+      if (id !== requestId.current) return;
+      const models = normalizeModelIds(result.models);
+      setFetch({
+        connection,
+        models,
+        error: models.length === 0 ? t("settings.cliFetchModelsEmpty") : undefined,
+      });
     } catch (e) {
+      if (id !== requestId.current) return;
       const message = e instanceof Error ? e.message : String(e);
-      setFetchError(message || t("settings.cliFetchModelsError"));
-    } finally {
-      setFetching(false);
+      setFetch({ connection, models: previous, error: message || t("settings.cliFetchModelsError") });
     }
+  };
+
+  const setDefaultModel = (model: string) => {
+    if (!isChatModelId(model)) return;
+    if (isClaude) updateClaudeEnv("ANTHROPIC_MODEL", model);
+    else if (isCodex) {
+      try {
+        patch({ configToml: setTomlModel(value.configToml, model) });
+      } catch (error) {
+        setTomlError(error instanceof Error ? error.message : String(error));
+        return;
+      }
+    }
+    else patch({ model });
+    setValue((v) => ({ ...v, models: normalizeModelIds([...(v.models ?? []), model]) }));
   };
 
   // ── validity & submit ─────────────────────────────────────────────────────
@@ -314,8 +349,8 @@ export function useProviderForm({
   const jsonValid = (() => {
     if (!isClaude) return true;
     try {
-      JSON.parse(value.settingsJson || "{}");
-      return true;
+      const parsed: unknown = JSON.parse(value.settingsJson || "{}");
+      return !!parsed && typeof parsed === "object" && !Array.isArray(parsed);
     } catch {
       return false;
     }
@@ -329,6 +364,9 @@ export function useProviderForm({
       return false;
     }
   })();
+  const defaultModel = isClaude
+    ? jsonValid ? providerModel(engine, { settingsConfig: JSON.parse(value.settingsJson || "{}") }) : ""
+    : isCodex ? tomlModel(value.configToml) : value.model.trim();
   const valid =
     value.name.trim() !== "" &&
     (isCodex ? value.configToml.trim() !== "" : value.baseUrl.trim() !== "") &&
@@ -337,18 +375,29 @@ export function useProviderForm({
 
   const submit = () => {
     if (!valid) return;
+    const models = value.models === undefined && !currentFetch?.models.length
+      ? undefined
+      : normalizeModelIds(value.models ?? []);
     if (isCodex) {
+      try {
+        parseToml(value.configToml);
+        setTomlError("");
+      } catch (error) {
+        setTomlError(error instanceof Error ? error.message : String(error));
+        return;
+      }
       // Flat mirrors for the row display and model picker; the backend
       // applies the TOML/auth.json themselves.
       onSubmit({
         ...value,
+        models,
         baseUrl: tomlBaseUrl(value.configToml),
         apiKey: authJsonApiKey(value.authJson),
         model: tomlModel(value.configToml),
       });
       return;
     }
-    onSubmit(value);
+    onSubmit({ ...value, models });
   };
 
   return {
@@ -357,11 +406,15 @@ export function useProviderForm({
     slots,
     setSlots,
     jsonError,
+    tomlError,
     authError,
     setAuthError,
-    fetchedModels,
-    fetching,
-    fetchError,
+    modelChoices: normalizeModelIds([...(initial?.models ?? []), ...(currentFetch?.models ?? [])]),
+    defaultModel,
+    fetching: currentFetch?.loading ?? false,
+    fetchError: currentFetch?.error ?? "",
+    canFetchModels: Boolean(baseUrl) && jsonValid && authValid,
+    setDefaultModel,
     presets,
     official,
     matchedPreset,
@@ -388,11 +441,15 @@ export interface ProviderForm {
   slots: Record<ClaudeModelSlot, string>;
   setSlots: Dispatch<SetStateAction<Record<ClaudeModelSlot, string>>>;
   jsonError: string;
+  tomlError: string;
   authError: string;
   setAuthError: Dispatch<SetStateAction<string>>;
-  fetchedModels: string[];
+  modelChoices: string[];
+  defaultModel: string;
   fetching: boolean;
   fetchError: string;
+  canFetchModels: boolean;
+  setDefaultModel: (model: string) => void;
   presets: ProviderPreset[];
   official: boolean;
   matchedPreset: ProviderPreset | undefined;

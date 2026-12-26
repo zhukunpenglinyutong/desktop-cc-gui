@@ -47,13 +47,26 @@ export interface SessionState {
    * indicator's elapsed timer so it survives the indicator's unmount/remount
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */
   turnStartedAt: number | null;
+  /** First-launch owner, retained across channel detachment and native adoption. */
+  pendingRunId?: string;
+  /** Run currently allowed to mutate this session. Late events from an older
+   * request must never settle, migrate, or drain a newer turn. */
+  activeRunId?: string;
   activeModel?: string | null;
-  /** The model id this app last SENT for the session — the request side.
+  /** The request selector, including a local change waiting to be sent.
    *  `activeModel` also takes what the engine reported RUNNING, and a gateway
    *  may rename that id (e.g. a `-code` SKU suffix); the launch model is
    *  resolved from this record so a served name never becomes a request
    *  (see resolveLaunchModel, #1554). */
   requestedModel?: string | null;
+  /** A native tab's choice until the session list confirms or supersedes it.
+   *  The transcript timestamp is unrelated to the model write. */
+  localModelPick?: {
+    provider: string | null;
+    model: string;
+    baseModel: string | null;
+    baseStamp: string | null;
+  };
   /** The model id the ENGINE last reported RUNNING. That is response-side
    *  evidence — a gateway may rename it — so the launch resolver refuses to
    *  start a turn with it even when it is the only name a session has left
@@ -114,6 +127,7 @@ export const EMPTY_SESSION: SessionState = {
   loading: false,
   streaming: false,
   turnStartedAt: null,
+  activeRunId: undefined,
   activeModel: null,
   requestedModel: null,
   reportedModel: null,
@@ -133,7 +147,7 @@ export const EMPTY_SESSION: SessionState = {
 /** The model one session runs with, most specific first:
  *
  *  1. the tab's own pick (an explicit choice for this session),
- *  2. what the engine reported running for this session,
+ *  2. what the engine reported running, or "" to use the channel default,
  *  3. the model this session's history was written with,
  *  4. the engine default (new chats, sessions with no history yet).
  *
@@ -146,8 +160,8 @@ export function resolveSessionModel(
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
-  if (tab.model) return tab.model;
-  if (session?.activeModel) return session.activeModel;
+  if (tab.model !== undefined) return tab.model;
+  if (session?.activeModel != null) return session.activeModel;
   const messages = session?.messages;
   if (messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -175,8 +189,8 @@ export function resolveLaunchModel(
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
-  if (tab.model) return tab.model;
-  if (session?.requestedModel) return session.requestedModel;
+  if (tab.model !== undefined) return tab.model;
+  if (session?.requestedModel != null) return session.requestedModel;
   // A historical row and `activeModel` are display-side evidence. They may
   // contain a gateway's renamed served id, and after a restart there is no
   // runtime marker left to distinguish it from a request selector.
@@ -215,7 +229,9 @@ export function resolveSessionProvider(
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
-  if (tab.sessionId === null && tab.provider) return tab.provider;
+  // A pending session's activeProvider records the channel of its in-flight
+  // send. Until an id is assigned, a new attempt still follows the tab pick.
+  if (tab.sessionId === null) return tab.provider || engineDefault;
   if (session?.activeProvider) return session.activeProvider;
   return engineDefault;
 }
@@ -232,6 +248,27 @@ export type SetFn<T extends BySessionSlice> = (fn: (s: T) => Partial<T>) => void
  * monotonically over the app's lifetime. */
 export const runRouting = new Map<string, string>();
 
+/** A reusable new-chat key cannot keep owning an old launch after its tab
+ * closes, changes channel, or retries an interrupted first turn. Keep the run
+ * and its rows until native adoption. */
+interface LaunchRoutingState extends BySessionSlice {
+  streamingByKey: Record<string, true>; retryingByKey: Record<string, true>;
+}
+export function detachPendingLaunch(state: LaunchRoutingState, key: string): Partial<LaunchRoutingState> {
+  const session = state.bySession[key];
+  if (!session?.pendingRunId) return {};
+  const detachedKey = `launch:${session.pendingRunId}:${key}`;
+  const bySession = { ...state.bySession, [detachedKey]: session };
+  delete bySession[key];
+  for (const [runId, route] of runRouting) {
+    if (route === key) runRouting.set(runId, detachedKey);
+  }
+  migratePendingStream(key, detachedKey);
+  return { bySession,
+    streamingByKey: moveSessionFlag(state.streamingByKey, key, detachedKey),
+    retryingByKey: moveSessionFlag(state.retryingByKey, key, detachedKey),
+  };
+}
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
 export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();

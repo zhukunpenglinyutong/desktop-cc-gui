@@ -13,13 +13,13 @@ import {
   applyPendingStream,
   cancelPendingQuestions,
   drainPending,
+  detachPendingLaunch,
+  migratePendingStream,
   moveSessionFlag,
   cancelRefreshCheck,
   stoppingRuns,
   patchSession,
-  resolveLaunchModel,
   resolveSessionEffort,
-  resolveSessionProvider,
   routeRun,
   routedRunsFor,
   rememberSettledRun,
@@ -46,11 +46,8 @@ import {
   registerPendingRunLifecycle,
   replayBufferedEngineEvents,
   replayUnclaimedEvents,
-  rememberModelForRun,
-  rememberEffortForRun,
   patchQuestionByRequestId,
   reapOrphanedRuns,
-  rememberProviderForRun,
   upsertSessionMetaInto,
 } from "./engine-events";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
@@ -93,7 +90,7 @@ import {
   runBeforeSwitch,
 } from "@/features/plugins/runtime/hooks";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionSelection } from "./selection";
+import { sessionProvider, sessionSelection, sessionLaunchModel } from "./selection";
 import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
 import type {
@@ -162,7 +159,7 @@ export function createMessagingActions(
   | "refreshSessionUsage"
 > & {
   /** After a turn ends, send the oldest queued message for that session. */
-  drainQueue: (key: string) => void;
+  drainQueue: (key: string, completedRunId?: string, expectedId?: string) => false | Promise<boolean>;
   /** Flag a finished background session for the sidebar's unseen dot. */
   markUnseenIfBackground: (key: string) => void;
 } {
@@ -175,7 +172,19 @@ export function createMessagingActions(
     refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
   };
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
-  const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
+  const pendingSends = new Map<string, {
+    cancelled: boolean;
+    preparing: boolean;
+    runId: string;
+    withdrawPreparation: () => void;
+  }>();
+  function pendingSendForKey(key: string) {
+    // During beforeTurn, an existing session has neither a native run route
+    // nor pendingRunId yet. The send is already indexed by its session key,
+    // so Stop must consult that preparation owner directly.
+    return pendingSends.get(key) ?? [...pendingSends.values()].find((pending) =>
+      runRouting.get(pending.runId) === key || get().bySession[key]?.pendingRunId === pending.runId);
+  }
 
   /**
    * Send a prompt to a specific tab. Unlike the public `send` action this is
@@ -265,26 +274,36 @@ export function createMessagingActions(
     // Resolve BEFORE the optimistic rows land: the patch below writes
     // requestedModel, and a resolver reading it afterwards would see its own
     // write instead of the session's own record.
-    // The session's own model, not the engine default: continuing a
-    // conversation keeps running the model that conversation uses. Only the
-    // request side is read here — what the engine reported running is response
-    // evidence and must never become the next `--model` (#1554).
-    const model =
-      resolveLaunchModel(tab, get().bySession[key], get().models[engine]) ||
-      null;
+    const state = get();
+    const provider = sessionProvider(state, tab) ?? null;
+    const storedProvider = (id: string) => get().sessions.find(
+      session => session.engine === engine && session.sessionId === id,
+    )?.provider;
+    const storedProviderBefore = tab.sessionId ? storedProvider(tab.sessionId) : undefined;
+    const selector = sessionLaunchModel(state, tab);
+    const model = selector || null;
+    async function bindFirstProvider(sessionId: string, providerId: string) {
+      // Another window can commit a switch before its session refresh reaches
+      // us. Only the winning insert may write the initial model.
+      try {
+        const inserted = await ipc.bindSessionProviderIfAbsent(engine, sessionId, providerId, model);
+        if (!inserted) await get().refreshSessions();
+      } catch (error) {
+        // The host already accepted the turn. A metadata error must not
+        // reject the send or make the queue advance a second time.
+        set({ actionError: errorText(error) });
+      }
+    }
     // Remember what this session runs, spelled as the picker spells it: the
     // engine's own transcript keeps only the bare model name, so this record
     // is what a restart or another client reads back (see
-    // ipc.rememberSessionModel). A brand-new session has no id yet — its
-    // `session` event carries the model instead.
-    if (model) {
-      if (tab.sessionId) {
-        void ipc
-          .rememberSessionModel(engine, tab.sessionId, model)
-          .catch(() => {});
-      } else {
-        rememberModelForRun(key, model);
-      }
+    // ipc.rememberSessionModel). First bindings carry the model at ACK or
+    // native session adoption instead.
+    if (selector !== undefined && tab.sessionId && (!provider || storedProviderBefore === provider)) {
+      const write = provider
+        ? ipc.rememberSessionModel(engine, tab.sessionId, selector, provider)
+        : ipc.rememberSessionModel(engine, tab.sessionId, selector);
+      void write.catch(error => set({ actionError: errorText(error) }));
     }
     const effort =
       resolveSessionEffort(tab, get().bySession[key], get().efforts[engine]) ??
@@ -292,37 +311,45 @@ export function createMessagingActions(
     // Remember the level the way the model is remembered: the picker follows
     // the session, so a reopened session — here, in another window, or on the
     // phone — keeps running the level it ran instead of the engine default.
-    if (effort) {
-      if (tab.sessionId) {
-        void ipc
-          .rememberSessionEffort?.(engine, tab.sessionId, effort)
-          ?.catch(() => {});
-      } else {
-        rememberEffortForRun(key, effort);
-      }
-    }
-    const provider =
-      resolveSessionProvider(
-        tab,
-        get().bySession[key],
-        get().providers[engine],
-      ) ?? null;
-    if (provider) {
-      if (tab.sessionId) {
-        void ipc
-          .rememberSessionProvider?.(engine, tab.sessionId, provider)
-          ?.catch(() => {});
-      } else {
-        rememberProviderForRun(key, provider);
-      }
+    if (effort && tab.sessionId) {
+      void ipc.rememberSessionEffort?.(engine, tab.sessionId, effort)?.catch(() => {});
     }
     // Optimistic user message.
     const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
     const hookRunId = newId();
     const priorRoutes = new Set(routedRunsFor(key));
     // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
-    const pendingSend = { cancelled: false, runId: hookRunId };
+    // Stop keeps the first turn visible until the user retries. Once a new
+    // launch takes over this reusable key, the stopped turn needs its own
+    // route so its late native id cannot migrate the replacement's rows.
+    if (!tab.sessionId && get().bySession[key]?.interrupted) {
+      set((s) => {
+        const current = s.bySession[key];
+        const detached = detachPendingLaunch(s, key);
+        if (!detached.bySession) return {};
+        const detachedKey = `launch:${current.pendingRunId}:${key}`;
+        return { ...detached, bySession: {
+          ...detached.bySession,
+          [detachedKey]: { ...current, queue: [] },
+          [key]: { ...EMPTY_SESSION, queue: current.queue },
+        } };
+      });
+    }
+    // Restore the old draft and queue before the replacement can move this
+    // key to a native session. The old hook may still be waiting at that point.
+    const previous = pendingSends.get(key);
+    if (previous?.preparing) previous.withdrawPreparation();
+    const pendingSend = { cancelled: false, preparing: true, runId: hookRunId, withdrawPreparation };
     pendingSends.set(key, pendingSend);
+    if (!tab.sessionId) {
+      set((s) => {
+        const owns = (t: ActiveSession) => t.engine === engine && t.sessionId === null && t.workspacePath === tab.workspacePath;
+        const openTabs = s.openTabs.map((t) => owns(t) ? { ...t, launchId: hookRunId } : t);
+        const active = s.active && owns(s.active) ? { ...s.active, launchId: hookRunId } : s.active;
+        persistTabs(openTabs, active);
+        return { openTabs, active };
+      });
+    }
     // Until the host acknowledges the send, it does not know this run, and a
     // refresh must not read an empty liveRuns answer as "the turn is gone".
     const releaseUnacked = trackUnackedSend(key, hookRunId);
@@ -344,6 +371,7 @@ export function createMessagingActions(
       ],
       {
         streaming: true,
+        activeRunId: hookRunId,
         observedTurn: undefined,
         error: null,
         deliveryUncertain: false,
@@ -351,10 +379,14 @@ export function createMessagingActions(
         turnStartedAt: Date.now(),
         activeModel: model,
         // The launch record: this is what the next send starts from.
-        requestedModel: model,
-        activeEffort: effort,
+        requestedModel: model ?? "",
         activeProvider: provider,
+        ...(!tab.sessionId ? { pendingRunId: hookRunId } : {}),
+        activeEffort: effort,
         // Only the current local launch owns the stop shortcut.
+        // 电脑操控 is per-send opt-in (never sticky: a later ordinary
+        // message must not silently regain machine control). The record only
+        // feeds resendLastUser, which repeats this very message.
         activeComputerUse: options?.computerUse === true,
         computerUseRunId: options?.computerUse ? hookRunId : undefined,
         // The tail indicator counts this reply, not the one before it.
@@ -367,7 +399,7 @@ export function createMessagingActions(
     if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
     // Only the original row belongs to this request. An automatic reply or a
     // newly drained queue item may already follow it when the rejection lands.
-    function withdrawUnsent(target: string) {
+    function withdrawUnsent(target: string, draftKey = target) {
       if (pendingSend.cancelled || !optimisticRow) return;
       const state = get();
       const session = state.bySession[target];
@@ -379,18 +411,43 @@ export function createMessagingActions(
         }),
       });
       if (options?.onStarted) return; // Host prompts never belong to the composer.
-      state.setDraft(target, [composerText, state.drafts[target]].filter(Boolean).join("\n"));
+      state.setDraft(draftKey, [composerText, state.drafts[draftKey]].filter(Boolean).join("\n"));
       if (images.length) {
-        state.setComposerAttachments(target, mergeAttachments(
-          { ...EMPTY_ATTACHMENTS, images }, state.composerAttachments[target] ?? EMPTY_ATTACHMENTS,
+        state.setComposerAttachments(draftKey, mergeAttachments(
+          { ...EMPTY_ATTACHMENTS, images }, state.composerAttachments[draftKey] ?? EMPTY_ATTACHMENTS,
         ));
+      }
+    }
+
+    function withdrawPreparation() {
+      // A channel change may have parked this launch before a new send
+      // superseded it. No IPC ran, so no terminal event will retire it.
+      const detached = `launch:${hookRunId}:${key}`;
+      if (get().bySession[detached]?.pendingRunId === hookRunId) {
+        withdrawUnsent(detached, key);
+        set(s => {
+          const bySession = { ...s.bySession };
+          const original = bySession[detached];
+          if (!original || original.pendingRunId !== hookRunId) return {};
+          delete bySession[detached];
+          if (original.queue.length && bySession[key]) {
+            bySession[key] = { ...bySession[key], queue: [...original.queue, ...bySession[key].queue] };
+          }
+          return {
+            bySession,
+            streamingByKey: setSessionFlag(s.streamingByKey, detached, false),
+            retryingByKey: setSessionFlag(s.retryingByKey, detached, false),
+          };
+        });
+      } else {
+        withdrawUnsent(key);
       }
     }
 
     function abandonedDuringPreparation() {
       if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
       releaseUnacked();
-      withdrawUnsent(key);
+      if (pendingSend.cancelled) withdrawPreparation();
       if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
       return true;
     }
@@ -451,7 +508,11 @@ export function createMessagingActions(
     void get().refreshSessionUsage(key);
     // Stop and early events must address the same lifecycle registered above.
     const requestedRunId = hookRunId;
-    void reapOrphanedRuns(set, routeRun(requestedRunId, key));
+    const pendingLaunchKey = () => !tab.sessionId
+      ? Object.keys(get().bySession).find((candidate) => get().bySession[candidate]?.pendingRunId === hookRunId) ?? key
+      : key;
+    pendingSend.preparing = false;
+    void reapOrphanedRuns(set, routeRun(requestedRunId, pendingLaunchKey()));
     if (agentResolveError) {
       patchSession(set, key, { error: agentResolveError });
     }
@@ -494,6 +555,16 @@ export function createMessagingActions(
         computerUse: options?.computerUse === true,
         memoryBot: memoryToolAvailable ? pinnedBot.id : null,
       });
+      // A channel switch can detach the pending turn while invoke is in flight.
+      // Follow the run's route, never the reusable new-chat key.
+      const launchKey = runRouting.get(requestedRunId) ?? pendingLaunchKey();
+      if (tab.sessionId) {
+        const storedProviderNow = storedProvider(tab.sessionId);
+        if (provider && storedProviderBefore == null && storedProviderNow == null &&
+            sessionProvider(get(), tab) === provider) {
+          void bindFirstProvider(tab.sessionId, provider);
+        }
+      }
       confirmPromptContributions(promptContributions);
       if (switchEvent) {
         set((s) => ({
@@ -509,8 +580,12 @@ export function createMessagingActions(
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
         const ownerKey = runRouting.get(requestedRunId);
-        if (ownerKey && get().bySession[ownerKey]?.computerUseRunId === requestedRunId) {
-          patchSession(set, ownerKey, { computerUseRunId: result.runId });
+        if (ownerKey && get().bySession[ownerKey]?.activeRunId === requestedRunId) {
+          patchSession(set, ownerKey, {
+            activeRunId: result.runId,
+            ...(get().bySession[ownerKey].computerUseRunId === requestedRunId
+              ? { computerUseRunId: result.runId } : {}),
+          });
         }
         runRouting.delete(requestedRunId);
         untrackRun(requestedRunId);
@@ -529,7 +604,9 @@ export function createMessagingActions(
       // A closed first turn can settle and be evicted before invoke returns.
       // Its pending key is reusable. Retarget the old follow-up route, but
       // never move a replacement tab, its draft or its running turn.
-      const evictedPending = terminal?.evictedKey === key && !tab.sessionId;
+      const detachedKey = `launch:${hookRunId}:${key}`;
+      const evictedPending = !tab.sessionId &&
+        (terminal?.evictedKey === key || terminal?.evictedKey === detachedKey);
       if (evictedPending && result.sessionId) {
         terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
       }
@@ -542,18 +619,28 @@ export function createMessagingActions(
       // done that carried the id silently): without it the tab stays pending
       // forever and no one clears its streaming flag. If onSession already
       // migrated the state, bySession[key] is gone and this stays a no-op.
-      const stillPending = evictedPending || (get().bySession[key] !== undefined && (!knownKey || knownKey === key));
+      const sourceKey = knownKey ?? launchKey;
+      const sourceSession = get().bySession[sourceKey];
+      if (!pendingSend.cancelled && sourceSession?.activeRunId &&
+          sourceSession.activeRunId !== hookRunId &&
+          sourceSession.activeRunId !== result.runId) return false;
+      const ownsPendingTab = sourceKey === key && get().openTabs.some((t) => t.launchId === hookRunId);
+      const ownsComposer = ownsPendingTab || sourceKey === detachedKey;
+      const stillPending = evictedPending || ownsPendingTab || sourceSession?.pendingRunId === hookRunId;
       if (result.sessionId && !tab.sessionId
+          && sourceKey !== sessionKey(engine, result.sessionId, tab.workspacePath)
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
         // Preassigned native id (grok): adopt immediately.
-        migrateSelectedBot(tab.workspacePath, result.sessionId);
+        if (ownsPendingTab) migrateSelectedBot(tab.workspacePath, result.sessionId);
         const newKey = sessionKey(
           engine,
           result.sessionId,
           tab.workspacePath,
         );
-        adoptNativeContributions(set, engine, tab.workspacePath, result.sessionId);
-        if (model) {
+        if (ownsPendingTab) adoptNativeContributions(set, engine, tab.workspacePath, result.sessionId);
+        if (provider) {
+          if (storedProvider(result.sessionId) == null) void bindFirstProvider(result.sessionId, provider);
+        } else if (model) {
           void ipc
             .rememberSessionModel?.(engine, result.sessionId, model)
             ?.catch(() => {});
@@ -563,25 +650,33 @@ export function createMessagingActions(
             .rememberSessionEffort?.(engine, result.sessionId, effort)
             ?.catch(() => {});
         }
-        if (provider) {
-          void ipc
-            .rememberSessionProvider?.(engine, result.sessionId, provider)
-            ?.catch(() => {});
-        }
         if (!settled) void reapOrphanedRuns(set, routeRun(result.runId, newKey));
+        // The response can assign the native id before the session event.
+        // Move buffered chunks with the state, including detached launches,
+        // so the next flush cannot recreate the old launch key.
+        migratePendingStream(sourceKey, newKey);
         // Whether this set is the one that hands the active tab its native
         // id: when the session event beat this response, onSession already
         // adopted it and announced the activation.
         const before = get().active;
         const activeWasPending =
+          ownsPendingTab &&
           before?.engine === engine &&
           before.sessionId === null &&
           before.workspacePath === tab.workspacePath;
         set((s) => {
           const bySession = { ...s.bySession };
-          if (bySession[key]) {
-            bySession[newKey] = bySession[key];
-            if (newKey !== key) delete bySession[key];
+          if (sourceKey !== newKey && bySession[sourceKey]) {
+            bySession[newKey] = {
+              ...bySession[sourceKey],
+              pendingRunId: undefined,
+              activeRunId: bySession[sourceKey].activeRunId === hookRunId
+                ? result.runId
+                : bySession[sourceKey].activeRunId,
+            };
+            delete bySession[sourceKey];
+          } else if (bySession[newKey]?.activeRunId === hookRunId) {
+            bySession[newKey] = { ...bySession[newKey], activeRunId: result.runId };
           }
           // Stamp only the tab that owns this run; blanketing every pending
           // tab of this engine+workspace would create duplicate session tabs.
@@ -590,6 +685,8 @@ export function createMessagingActions(
             s.openTabs.map((t) => {
               if (
                 stamped ||
+                !ownsPendingTab ||
+                t.launchId !== hookRunId ||
                 t.engine !== engine ||
                 t.sessionId !== null ||
                 t.workspacePath !== tab.workspacePath
@@ -597,25 +694,25 @@ export function createMessagingActions(
                 return t;
               }
               stamped = true;
-              return { ...t, sessionId: result.sessionId, effort: undefined };
+              return { ...t, sessionId: result.sessionId, effort: undefined, provider: undefined };
             }),
           );
           // Only the active tab adopts the native id on `active`; a
           // background drain leaves the user's current tab untouched.
           const active =
-            s.active &&
+            ownsPendingTab && s.active?.launchId === hookRunId &&
             s.active.engine === engine &&
             s.active.sessionId === null &&
             s.active.workspacePath === tab.workspacePath
-              ? { ...s.active, sessionId: result.sessionId, effort: undefined }
+              ? { ...s.active, sessionId: result.sessionId, effort: undefined, provider: undefined }
               : s.active;
           // The draft typed while the CLI was starting follows the tab to the
           // native key: the composer reads the native key afterwards, so a
           // draft left under `new:` would read back as "" and wipe the field.
           const drafts = { ...s.drafts };
-          if (newKey !== key && drafts[key] !== undefined) {
-            if (drafts[newKey] === undefined) drafts[newKey] = drafts[key];
-            delete drafts[key];
+          if (ownsComposer && newKey !== sourceKey && drafts[sourceKey] !== undefined) {
+            if (drafts[newKey] === undefined) drafts[newKey] = drafts[sourceKey];
+            delete drafts[sourceKey];
           }
           // Un-sent attachments ride along too (see the draft note above):
           // a picture attached before the CLI assigned the session id is
@@ -626,16 +723,17 @@ export function createMessagingActions(
           // pull a picture pasted since into the next new chat (same key)
           // over to this session.
           const attachments =
-            evictedPending || s.bySession[key] !== undefined ? moveComposerState(s, key, newKey) : {};
+            ownsComposer && (evictedPending || s.bySession[sourceKey] !== undefined)
+              ? moveComposerState(s, sourceKey, newKey) : {};
           return {
             bySession,
             openTabs,
             active,
             drafts,
             ...attachments,
-            pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, key, newKey),
-            streamingByKey: moveSessionFlag(s.streamingByKey, key, newKey),
-            retryingByKey: moveSessionFlag(s.retryingByKey, key, newKey),
+            pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, sourceKey, newKey),
+            streamingByKey: moveSessionFlag(s.streamingByKey, sourceKey, newKey),
+            retryingByKey: moveSessionFlag(s.retryingByKey, sourceKey, newKey),
           };
         });
         persistTabs(get().openTabs, get().active);
@@ -676,26 +774,32 @@ export function createMessagingActions(
           }));
           dispatchSessionCreated(sessionLifecycleBase(get, createdTab));
         }
-      } else if (!runRouting.has(result.runId) && !settled && get().bySession[key]) {
+      } else if (!runRouting.has(result.runId) && !settled && get().bySession[sourceKey]) {
         // The engine can announce its session id while the invoke is in
         // flight; onSession rekeys the run to the native key then, and
         // routing it back to the pre-send key would strand the live turn
         // there while the tab renders the native key. If the pending state
         // is already gone the turn migrated (and possibly settled): routing
         // the id back would resurrect a dead pending key on the next event.
-        void reapOrphanedRuns(set, routeRun(result.runId, key));
+        void reapOrphanedRuns(set, routeRun(result.runId, sourceKey));
       }
       replayBufferedEngineEvents(result.runId, replayDeps);
       // Stop can precede native spawn while invoke is still in flight; retry
       // the interrupt now that the backend has registered the child.
       // Session adoption may have moved the state, so read the live key.
-      const liveKey = runRouting.get(result.runId) ?? knownKey ?? (
+      const liveKey = runRouting.get(result.runId) ?? (
         result.sessionId && !tab.sessionId
           ? sessionKey(engine, result.sessionId, tab.workspacePath)
-          : key);
+          : knownKey ?? launchKey);
       if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
         finishRunLifecycle(result.runId, "cancelled");
-        patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
+        const liveSession = get().bySession[liveKey];
+        patchSession(set, liveKey, {
+          settledRunIds: rememberSettledRun(liveSession, result.runId),
+          ...(liveSession && (liveSession.activeRunId === hookRunId || liveSession.activeRunId === result.runId)
+            ? { activeRunId: undefined }
+            : {}),
+        });
         runRouting.delete(result.runId);
         untrackRun(result.runId);
         dropRunUsage(result.runId);
@@ -706,19 +810,34 @@ export function createMessagingActions(
       }
       return pendingSends.get(key) === pendingSend;
     } catch (error) {
+      const reason = error instanceof Error ? error.message : error;
+      const conflict = typeof reason === "string" && reason.includes("CCGUI_FOLLOWUP_CHANGED");
+      const uncertain = typeof reason === "string" && reason.includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
+      const recoveryFailed = reason === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
+      const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
+        : conflict ? i18n.t("chat.followupChanged") : errorText(error);
       if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
-      else finishRunLifecycle(hookRunId, "failed", String(error));
+      else finishRunLifecycle(hookRunId, "failed", sendError);
       settleLaunch();
       // An authoritative terminal event already completed this turn. Its
       // late transport error must not fail another turn using the same key.
       if (settledRuns.has(requestedRunId)) return false;
-      const failedKey = runRouting.get(requestedRunId) ?? key;
+      const failedKey = runRouting.get(requestedRunId) ?? pendingLaunchKey();
+      const failedSession = get().bySession[failedKey];
+      // Stop may have retired the route already. A definitive rejection
+      // means no native id can arrive for this launch, even on a detached key.
+      if (!uncertain && failedSession?.pendingRunId === requestedRunId) {
+        patchSession(set, failedKey, { pendingRunId: undefined });
+      }
+      if (!failedSession || failedSession.activeRunId !== requestedRunId) {
+        runRouting.delete(requestedRunId);
+        untrackRun(requestedRunId);
+        dropRunUsage(requestedRunId);
+        if (!uncertain) withdrawUnsent(failedKey);
+        if (options?.onStarted) throw error;
+        return false;
+      }
       runRouting.delete(requestedRunId);
-      const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
-      const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
-      const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
-      const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
-        : conflict ? i18n.t("chat.followupChanged") : recoveryFailed ? errorText(error) : String(error);
       const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
       const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
       if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
@@ -731,7 +850,11 @@ export function createMessagingActions(
         if (!resumed) {
           set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false) }));
           patchSession(set, failedKey, {
-            error: sendError, deliveryUncertain: uncertain, streaming: false, turnStartedAt: null,
+            error: sendError,
+            deliveryUncertain: uncertain,
+            streaming: false,
+            ...(get().bySession[failedKey]?.activeRunId === requestedRunId ? { activeRunId: undefined } : {}),
+            turnStartedAt: null,
           });
           // A failed launch has no terminal event to drain its queue.
           void get().refreshSessionUsage(failedKey);
@@ -739,7 +862,11 @@ export function createMessagingActions(
             drainQueue(failedKey);
           }
         } else if (uncertain || !options?.onStarted) {
-          patchSession(set, failedKey, { error: sendError, deliveryUncertain: uncertain });
+          patchSession(set, failedKey, {
+            error: sendError,
+            deliveryUncertain: uncertain,
+            ...(get().bySession[failedKey]?.activeRunId === requestedRunId ? { activeRunId: undefined } : {}),
+          });
         }
       }
       if (options?.onStarted) throw error;
@@ -763,10 +890,11 @@ export function createMessagingActions(
   }
 
   /** After a turn ends, send the oldest queued message for that session. */
-  function drainQueue(key: string, expectedId?: string) {
+  function drainQueue(key: string, completedRunId?: string, expectedId?: string) {
     const s = get();
     const session = s.bySession[key];
     if (!session || session.streaming || session.queue.length === 0) return false;
+    if (session.activeRunId && session.activeRunId !== completedRunId) return false;
     // Stop awaits native IPC. A removal or reorder during that wait must
     // never turn a specific "send now" click into a different send.
     if (expectedId !== undefined && session.queue[0].id !== expectedId) return false;
@@ -786,7 +914,7 @@ export function createMessagingActions(
     });
   }
 
-  function settleInterruptedSession(key: string) {
+  function settleInterruptedSession(key: string, cancelledPreparationId?: string) {
     // Settle locally FIRST: the killed run's done event can arrive while
     // the kill IPCs below are still in flight, and onDone drains the queue
     // whenever interrupted is still false — that would fire the next
@@ -800,6 +928,12 @@ export function createMessagingActions(
           ...s.bySession,
           [key]: {
             ...cur,
+            // Preparation never entered runRouting, so no later native
+            // settlement will release its owner or assign it a session id.
+            ...(cancelledPreparationId && cur.activeRunId === cancelledPreparationId
+              ? { activeRunId: undefined } : {}),
+            ...(cancelledPreparationId && cur.pendingRunId === cancelledPreparationId
+              ? { pendingRunId: undefined } : {}),
             messages: cancelPendingQuestions(messages),
             streaming: false,
             interrupted: true,
@@ -813,10 +947,15 @@ export function createMessagingActions(
     });
   }
 
-  function settleInterruptedRun(key: string, runId: string) {
+  function settleInterruptedRun(key: string | undefined, runId: string) {
     finishRunLifecycle(runId, "cancelled");
-    const session = get().bySession[key];
-    if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
+    if (key && get().bySession[key]) {
+      const session = get().bySession[key];
+      patchSession(set, key, {
+        settledRunIds: rememberSettledRun(session, runId),
+        ...(session.activeRunId === runId ? { activeRunId: undefined } : {}),
+      });
+    }
     runRouting.delete(runId);
     untrackRun(runId);
     dropRunUsage(runId);
@@ -851,7 +990,7 @@ export function createMessagingActions(
       }
       const key = runRouting.get(runId);
       if (!key) return;
-      const pending = pendingSends.get(key);
+      const pending = pendingSendForKey(key);
       const computerUse = ownsComputerUse(get().bySession[key], runId);
       if (pending?.runId === runId) pending.cancelled = true;
       const shared = (pending && pending.runId !== runId)
@@ -885,10 +1024,13 @@ export function createMessagingActions(
     cancelRefreshCheck(key);
     // An in-flight send is awaiting plugin beforeTurn hooks: mark it cancelled
     // so its late launch does not start a run the user already stopped.
-    const pendingSend = pendingSends.get(key);
+    const pendingSend = pendingSendForKey(key);
+    const cancelledPreparationId = pendingSend?.preparing ? pendingSend.runId : undefined;
     if (pendingSend) {
       pendingSend.cancelled = true;
-      pendingSends.delete(key);
+      for (const [sendKey, pending] of pendingSends) {
+        if (pending === pendingSend) pendingSends.delete(sendKey);
+      }
     }
     // 停止范围在等待 IPC 前固定，后发轮次不在这次请求内。
     const deadRunIds: string[] = [];
@@ -898,7 +1040,7 @@ export function createMessagingActions(
       stoppingRuns.add(runId);
     }
     const computerUse = deadRunIds.some(id => ownsComputerUse(get().bySession[key], id));
-    settleInterruptedSession(key);
+    settleInterruptedSession(key, cancelledPreparationId);
     // Registry is keyed by native session id once known; before that the
     // run id routes. Try both.
     const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
@@ -913,8 +1055,15 @@ export function createMessagingActions(
     for (const runId of deadRunIds) {
       // Plugins observing this turn must receive its cancelled terminal state;
       // without it a registered lifecycle never settles.
+      // While Stop awaited IPC, a retry may have detached the first launch
+      // and its session event/receipt may already have adopted a native key.
+      // Settle the run's current owner, never the reusable key captured above.
+      const stoppedKey = runRouting.get(runId) ?? Object.keys(get().bySession).find((candidate) => {
+        const session = get().bySession[candidate];
+        return session.pendingRunId === runId || session.activeRunId === runId || session.settledRunIds?.includes(runId);
+      });
       stoppingRuns.delete(runId);
-      settleInterruptedRun(key, runId);
+      settleInterruptedRun(stoppedKey, runId);
     }
     if (computerUse) releaseComputerUseIfIdle(get());
     // Refresh without holding Stop: the read can take three loads with
@@ -1200,7 +1349,7 @@ export function createMessagingActions(
         };
       });
       if (running) await interruptByKey(targetKey);
-      return drainQueue(targetKey, id);
+      return drainQueue(targetKey, undefined, id);
     },
 
     interrupt: async (target, runId) => {

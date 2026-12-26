@@ -579,6 +579,7 @@ pub fn run() {
             history::reader::remember_session_model,
             history::reader::remember_session_effort,
             history::reader::remember_session_provider,
+            history::reader::bind_session_provider_if_absent,
             history::reader::rescan_sessions,
             history::reader::list_workspaces,
             history::reader::add_workspace,

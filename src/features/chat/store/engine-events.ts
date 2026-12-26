@@ -12,7 +12,7 @@ import {
 import { computerUseRuns, ownsComputerUse, setComputerUseShortcut, releaseComputerUseIfIdle } from "./computer-use";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
-import { pendingWorkspaceOfKey, dedupeTabs, persistTabs, sessionKey } from "./persistence";
+import { pendingWorkspaceOfKey, dedupeTabs, persistTabs, sessionKey, type ActiveSession } from "./persistence";
 import {
   notifyTurnComplete,
   notifyInterrupted,
@@ -28,6 +28,7 @@ import { moveComposerState } from "./attachments";
 import { migrateAutoCompactSettings } from "../auto-compact-context";
 import {
   EMPTY_SESSION,
+  type SessionState,
   appendToolMessages,
   applyPendingStream,
   bufferStreamPart,
@@ -277,6 +278,37 @@ export function bindRunLifecycle(
   rememberRunId(runId);
 }
 
+/** An engine event may outrun the send result. Bind it to the one lifecycle
+ * pre-registered for the same engine (and, when both sides know a native
+ * session, the same session); ambiguous or absent candidates stay unbound and
+ * are rekeyed by the store when the send resolves. */
+function bindUnboundRun(event: ChatEngineEvent): boolean {
+  if (runLifecycles.has(event.runId) || knownRunIds.has(event.runId)) return false;
+  let match: string | undefined;
+  for (const [placeholder, lifecycle] of pendingRuns) {
+    if (lifecycle.engine !== event.engine) continue;
+    // A new-session send has no native identity yet. Engine events are
+    // broadcast across clients, so even a unique pending send cannot claim
+    // an event until its own send result supplies the run id. Keep it
+    // buffered for replay after that result resolves.
+    if (lifecycle.sessionId === null) continue;
+    if (
+      // Engine events broadcast to every attached client. A pending send that
+      // already knows its native session must only adopt events carrying that
+      // exact id: an identity-less event can belong to a foreign run (a phone
+      // driving the same engine), and binding it would rekey this turn's
+      // capture buffer and hooks onto the wrong run. Unbound events are
+      // buffered and replayed once the send resolves, so nothing is lost.
+      lifecycle.sessionId !== event.sessionId
+    ) continue;
+    if (match !== undefined) return false;
+    match = placeholder;
+  }
+  if (match === undefined) return false;
+  bindRunLifecycle(match, event.runId);
+  return true;
+}
+
 // A same-session broadcast can be another client's launch. Only the ACK
 // can identify a legacy backend's replacement for our requested run id.
 function awaitingOwner(event: ChatEngineEvent): boolean {
@@ -289,6 +321,17 @@ function awaitingOwner(event: ChatEngineEvent): boolean {
   return false;
 }
 
+/** A session keeps the send placeholder until its acknowledgement arrives.
+ * Treat events for that lifecycle as owned by the placeholder during this
+ * window, while continuing to reject events from every other run. */
+function activeRunOwnsEvent(session: SessionState | undefined, runId: string): boolean {
+  const activeRunId = session?.activeRunId;
+  if (!activeRunId || activeRunId === runId) return true;
+  if (session?.resumedRunId === runId) return true;
+  return runLifecycles.get(runId)?.turnId === activeRunId;
+}
+
+/** Replay buffered events whose ownership no local pending send can claim. */
 export function replayUnclaimedEvents(deps: EngineEventDeps): void {
   for (const [id, { events }] of [...bufferedEarlyEvents]) {
     if (events.some(e => e.sessionId) && !events.some(awaitingOwner)) {
@@ -297,7 +340,8 @@ export function replayUnclaimedEvents(deps: EngineEventDeps): void {
   }
 }
 
-/** Replay in arrival order once the ACK identifies the owner or rules out a local send. */
+/** Replay buffered events in arrival order once the ACK identifies the owner
+ * or rules out a local send. Call only after binding and routing the real run id. */
 export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps): void {
   const batch = bufferedEarlyEvents.get(runId);
   if (!batch) return;
@@ -337,6 +381,10 @@ export function finishRunLifecycle(
 ): void {
   const lifecycle = runLifecycles.get(runId);
   if (!lifecycle) return;
+  // Preserve an identity-only terminal fence when Stop cancels a run before
+  // its terminal event arrives. A late session/done event must not attach to
+  // a newer run that happens to reuse the pending-chat key.
+  if (status === "cancelled") rememberRunId(runId);
   if (sessionId) lifecycle.sessionId = sessionId;
   unregisterRunLifecycle(runId);
   const terminal: AfterTurnEvent = {
@@ -574,7 +622,7 @@ export interface EngineEventDeps {
   set: (fn: (s: ChatStore) => Partial<ChatStore>) => void;
   get: () => ChatStore;
   /** After a turn ends, send the oldest queued message for that session. */
-  drainQueue: (key: string) => void;
+  drainQueue: (key: string, completedRunId?: string) => void;
   /** Flag a finished background session for the sidebar's unseen dot. */
   markUnseenIfBackground: (key: string) => void;
   /** Insert/bump a freshly created session in the sidebar list cache. */
@@ -872,6 +920,9 @@ function onDelta(
   key: string,
   deps: EngineEventDeps,
 ) {
+  // A late chunk from a replaced or stopped run must never prepend itself to
+  // the reply of the run that now owns this session.
+  if (!activeRunOwnsEvent(deps.get().bySession[key], event.runId)) return;
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   // Before the frame filter: a delta that is nothing but an internal frame
   // still proves the retried request is streaming again.
@@ -894,6 +945,7 @@ function onThinking(
   key: string,
   deps: EngineEventDeps,
 ) {
+  if (!activeRunOwnsEvent(deps.get().bySession[key], event.runId)) return;
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
   const display = streamDisplayContext(event.runId, key, event.engine, deps);
@@ -912,6 +964,7 @@ function onMessage(
   key: string,
   deps: EngineEventDeps,
 ) {
+  if (!activeRunOwnsEvent(deps.get().bySession[key], event.runId)) return;
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
   const data = event.data as {
@@ -968,47 +1021,43 @@ function onMessage(
   });
 }
 
-/** Model a local send resolved for a session key, held until the run reports
- *  the native session id (`session` event) so the two can be remembered
- *  together — the engine transcript only carries the bare model name, and the
- *  new session's id is not known before that event. Only local sends fill
- *  this: an observer must never write its own (bare) reading of a run. */
-const pendingSessionModels = new Map<string, string>();
-/** Same hand-off for the reasoning level: it is chosen before the first send
- *  of a new session and can only be filed under the id the `session` event
- *  carries. */
-const pendingSessionEfforts = new Map<string, string>();
-/** Same hand-off for the in-app channel: spawn injects env from this id, and
- *  a brand-new session only learns its native id from the `session` event. */
-const pendingSessionProviders = new Map<string, string>();
+/** During Stop, only the first native identity of the routed launch is still
+ * useful. Never infer ownership from a broadcast session id or the active tab. */
+function adoptStoppedSession(event: ChatEngineEvent, deps: EngineEventDeps) {
+  const key = runRouting.get(event.runId);
+  const lifecycle = runLifecycles.get(event.runId);
+  if (!key || !lifecycle || lifecycle.engine !== event.engine || lifecycle.sessionId !== null) return;
+  const nativeId = event.data;
+  // Match the native id restrictions in history/edit.rs and the binding IPC.
+  if (typeof nativeId !== "string" || !nativeId || nativeId !== nativeId.trim() ||
+      nativeId === "." || nativeId === ".." || /[\p{Cc}/\\:]/u.test(nativeId) ||
+      new TextEncoder().encode(nativeId).length > 256 ||
+      (event.sessionId !== null && event.sessionId !== nativeId)) return;
 
-export function rememberModelForRun(
-  key: string,
-  model: string | null | undefined,
-) {
-  if (model) pendingSessionModels.set(key, model);
-}
-
-export function rememberEffortForRun(
-  key: string,
-  effort: string | null | undefined,
-) {
-  if (effort) pendingSessionEfforts.set(key, effort);
-}
-
-export function rememberProviderForRun(
-  key: string,
-  provider: string | null | undefined,
-) {
-  if (provider) pendingSessionProviders.set(key, provider);
+  // A backend-chosen run id routes the events, but the original turn id
+  // still owns pendingRunId and the detached launch key.
+  const pendingKey = sessionKey(event.engine, null, lifecycle.workspace.path);
+  if (key !== pendingKey && key !== `launch:${lifecycle.turnId}:${pendingKey}`) return;
+  const state = deps.get();
+  const owner = state.bySession[key];
+  if (!owner?.interrupted || owner.streaming || owner.pendingRunId !== lifecycle.turnId ||
+      (owner.activeRunId && owner.activeRunId !== event.runId && owner.activeRunId !== lifecycle.turnId)) return;
+  const nativeKey = sessionKey(event.engine, nativeId, lifecycle.workspace.path);
+  const target = state.bySession[nativeKey];
+  if (target?.activeRunId || target?.streaming || state.streamingByKey[nativeKey]) return;
+  onSession(event, key, deps, true);
 }
 
 function onSession(
   event: ChatEngineEvent,
   key: string,
   deps: EngineEventDeps,
+  identityOnly = false,
 ) {
   const nativeId = event.data as string;
+  const state = deps.get();
+  const routedSession = state.bySession[key];
+  if (!activeRunOwnsEvent(routedSession, event.runId)) return;
   // Init can arrive after this event: SessionStart hooks emit
   // `system/hook_started` (with a session_id) before `system/init`, and the
   // backend records the advertised command list only when init is parsed.
@@ -1024,22 +1073,11 @@ function onSession(
   // Resolve the workspace from the tab that owns this key — not from the
   // active tab. A first message sent on a background tab must not adopt the
   // foreground tab's workspace (the session would be orphaned there).
-  const state = deps.get();
   const owner = state.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
-  const pendingCandidates = state.openTabs.filter(
-    (t) =>
-      t.engine === event.engine &&
-      t.sessionId === null &&
-      state.bySession[sessionKey(t.engine, null, t.workspacePath)] !==
-        undefined,
-  );
-  // With several pending tabs of one engine, guessing would pin the session
-  // onto an unrelated tab's workspace. Adopt only a unique candidate;
-  // otherwise fall back to the active tab's workspace.
-  const tab =
-    owner ?? (pendingCandidates.length === 1 ? pendingCandidates[0] : undefined);
+  // Only the routed owner can adopt the id; another pending tab is unrelated.
+  const tab = owner;
   // 插件轮次（ctx.sessions.startRun）不占标签页：工作区要从轮次路由键
   // （`new:<engine>:<workspacePath>`）取。回落成「当前激活工作区」会让新行
   // 先挂在用户正看着的仓库下（点同步才归位），还可能把前台的待发标签页
@@ -1057,6 +1095,7 @@ function onSession(
   // emitSessionSelectionChanged matches the retained payload on
   // engine+sessionId — so it needs a fresh activation emit below.
   const activeAdoptsPending =
+    key === sessionKey(event.engine, null, workspacePath) &&
     state.active?.engine === event.engine &&
     state.active.sessionId === null &&
     state.active.workspacePath === workspacePath;
@@ -1070,36 +1109,46 @@ function onSession(
   // failed pending chat in the same workspace belongs to a different run:
   // folding it in would merge its rows into this session and clobber the
   // draft the user is typing.
-  const fromKey =
+  // A channel switch may have detached this launch before its id arrived.
+  // Find the state owned by this lifecycle, independently of tab adoption:
+  // routing the run to native while leaving its rows detached loses its prefix.
+  const runOwnedKey = lifecycle && routedSession?.pendingRunId !== lifecycle.turnId
+    ? Object.keys(state.bySession).find(
+        (candidate) => state.bySession[candidate]?.pendingRunId === lifecycle.turnId,
+      )
+    : undefined;
+  const fromKey = runOwnedKey ?? (
     pendingKey !== newKey && runRouting.get(event.runId) === pendingKey
       ? pendingKey
-      : key;
+      : key
+  );
 
-  const sentModel =
-    pendingSessionModels.get(fromKey) ?? pendingSessionModels.get(key);
-  if (sentModel) {
-    pendingSessionModels.delete(fromKey);
-    pendingSessionModels.delete(key);
+  const launchId = state.bySession[fromKey]?.pendingRunId;
+  const ownsPendingTab = fromKey === pendingKey &&
+    (!launchId || state.openTabs.some((t) => t.launchId === launchId &&
+      sessionKey(t.engine, t.sessionId, t.workspacePath) === pendingKey));
+  const ownsTab = (t: ActiveSession) => ownsPendingTab &&
+    (!launchId || t.launchId === launchId);
+  const ownsComposer = ownsPendingTab || fromKey.startsWith("launch:");
+  const launch = launchId && fromKey !== newKey ? state.bySession[fromKey] : undefined;
+  const sentModel = launch?.requestedModel || null;
+  if (launch?.activeProvider) {
+    // A different client may already have bound this id. Its model and
+    // channel must win together, including when the launch used a default.
+    const provider = launch.activeProvider;
+    void (async () => {
+      const inserted = await ipc.bindSessionProviderIfAbsent(event.engine, nativeId, provider, sentModel);
+      if (!inserted) await deps.get().refreshSessions();
+    })().catch(error => deps.set(() => ({ actionError: errorText(error) })));
+  } else if (sentModel) {
     void ipc
       .rememberSessionModel?.(event.engine, nativeId, sentModel)
       ?.catch(() => {});
   }
-  const sentEffort =
-    pendingSessionEfforts.get(fromKey) ?? pendingSessionEfforts.get(key);
+  const sentEffort = launch?.activeEffort;
   if (sentEffort) {
-    pendingSessionEfforts.delete(fromKey);
-    pendingSessionEfforts.delete(key);
     void ipc
       .rememberSessionEffort?.(event.engine, nativeId, sentEffort)
-      ?.catch(() => {});
-  }
-  const sentProvider =
-    pendingSessionProviders.get(fromKey) ?? pendingSessionProviders.get(key);
-  if (sentProvider) {
-    pendingSessionProviders.delete(fromKey);
-    pendingSessionProviders.delete(key);
-    void ipc
-      .rememberSessionProvider?.(event.engine, nativeId, sentProvider)
       ?.catch(() => {});
   }
 
@@ -1110,16 +1159,8 @@ function onSession(
   // session contribution still sits under the pending scope. Rekey it onto the
   // native id exactly like the session state (the workspace resolved above is
   // the one sendPrompt remembered under), so later turns re-inject it.
-  deps.set((s) => {
-    const next = migrateSessionContributions(
-      s.sessionContributions,
-      event.engine,
-      workspacePath,
-      nativeId,
-    );
-    return next ? { sessionContributions: next } : {};
-  });
-  // Migrate pending key -> native key.
+  // Run state always follows its native identity. Only tab-owned state
+  // (contributions and composer state) depends on pending-tab ownership.
   deps.set((s) => {
     const prev = s.bySession[fromKey];
     if (!prev) return {};
@@ -1139,6 +1180,8 @@ function onSession(
       [newKey]: {
         ...cur,
         ...prev,
+        pendingRunId: undefined,
+        activeRunId: identityOnly ? undefined : prev.activeRunId ?? event.runId,
         messages,
         usage: cur?.usage ?? prev.usage,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
@@ -1156,7 +1199,7 @@ function onSession(
     // must never touch the draft: the user is typing the next message while
     // this event lands. When the keys differ, the pending draft follows the
     // tab, but never over an already-typed native draft.
-    if (fromKey !== newKey && drafts[fromKey] !== undefined) {
+    if (ownsComposer && fromKey !== newKey && drafts[fromKey] !== undefined) {
       if (drafts[newKey] === undefined) drafts[newKey] = drafts[fromKey];
       delete drafts[fromKey];
     }
@@ -1164,11 +1207,14 @@ function onSession(
     // composer reads the native key afterwards, so chips left under `new:`
     // would vanish from the very conversation that sent them. The recorded
     // move also redirects a picture that is still being saved.
-    const attachments = moveComposerState(s, fromKey, newKey);
+    const attachments = ownsComposer ? moveComposerState(s, fromKey, newKey) : {};
+    const sessionContributions = ownsPendingTab
+      ? migrateSessionContributions(s.sessionContributions, event.engine, workspacePath, nativeId)
+      : undefined;
     const streamingByKey = moveSessionFlag(s.streamingByKey, fromKey, newKey);
     const retryingByKey = moveSessionFlag(s.retryingByKey, fromKey, newKey);
     const activeNext =
-      s.active &&
+      s.active && ownsTab(s.active) &&
       s.active.engine === event.engine &&
       s.active.sessionId === null &&
       s.active.workspacePath === workspacePath
@@ -1176,6 +1222,7 @@ function onSession(
         : s.active;
     return {
       bySession,
+      ...(sessionContributions ? { sessionContributions } : {}),
       drafts,
       ...attachments,
       pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, fromKey, newKey),
@@ -1195,6 +1242,8 @@ function onSession(
       s.openTabs.map((t) => {
         if (
           stamped ||
+          !ownsPendingTab ||
+          !ownsTab(t) ||
           t.engine !== event.engine ||
           t.sessionId !== null ||
           t.workspacePath !== workspacePath
@@ -1236,10 +1285,10 @@ function onSession(
   }
   // The pinned agent followed the draft key; move it onto the native id so
   // the next send in this tab injects it again.
-  migrateSelectedBot(workspacePath, nativeId);
+  if (ownsPendingTab) migrateSelectedBot(workspacePath, nativeId);
   // The auto-compaction threshold/toggle follows the draft too: a value set on
   // a brand-new chat must survive the adoption of the native session id.
-  migrateAutoCompactSettings(
+  if (ownsPendingTab) migrateAutoCompactSettings(
     sessionKey(event.engine, null, workspacePath),
     newKey,
   );
@@ -1429,6 +1478,8 @@ function onError(
   key: string,
   deps: EngineEventDeps,
 ) {
+  const current = deps.get().bySession[key];
+  if (!activeRunOwnsEvent(current, event.runId)) return;
   const rawError = typeof event.data === "string" ? event.data : "";
   const errorMessage = localizedEngineError(rawError);
   const buffered = flushInternalFrameDelta(event.runId);
@@ -1452,6 +1503,9 @@ function onError(
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
+    const ownsActiveRun =
+      cur.activeRunId === event.runId ||
+      (cur.activeRunId !== undefined && runLifecycles.get(event.runId)?.turnId === cur.activeRunId);
     let messages = settleLiveRows(applyPendingStream(
       cur, pending, s.models[event.engine],
       pending && !pending.effort ? stampedEffort(deps, event.engine, key) : null,
@@ -1473,6 +1527,12 @@ function onError(
           streaming: continuing,
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           turnUsage: null,
+          // A terminal error without a native id leaves a retryable row,
+          // not a live launch to detach on the next channel change.
+          ...(ownsActiveRun && !continuing ? { pendingRunId: undefined } : {}),
+          activeRunId: ownsActiveRun || (!continuing && cur.resumedRunId === event.runId)
+            ? undefined
+            : cur.activeRunId,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
@@ -1502,7 +1562,7 @@ function onError(
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked.
-  if (!prev.interrupted && !continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+  if (!prev.interrupted && !continuing && !prev.deliveryUncertain) deps.drainQueue(key, event.runId);
   scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);
 }
@@ -1527,7 +1587,7 @@ function localizedEngineError(message: string): string {
   if (message === "CCGUI_QODER_MODEL_ID_UNSUPPORTED") {
     return i18n.t("chat.qoderModelIdUnsupported");
   }
-  return message;
+  return errorText(message);
 }
 
 /**
@@ -1976,6 +2036,8 @@ function onQuestionSettled(
 }
 
 function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const current = deps.get().bySession[key];
+  if (!activeRunOwnsEvent(current, event.runId)) return;
   // Non-terminal notice (e.g. an upstream 429 the CLI is retrying): show the
   // banner, but the turn is still alive — streaming state, unflushed chunks,
   // and run routing all stay untouched. Cleared by onDone when the turn
@@ -1992,6 +2054,8 @@ function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
  * of 0 (or a retry-end event) clears it; so does the next content event.
  */
 function onRetry(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const current = deps.get().bySession[key];
+  if (!activeRunOwnsEvent(current, event.runId)) return;
   const data = (event.data ?? {}) as {
     attempt?: unknown;
     max?: unknown;
@@ -2056,6 +2120,8 @@ function stampReply(messages: Message[], start: number, fields: Partial<Message>
 }
 
 function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const current = deps.get().bySession[key];
+  if (!activeRunOwnsEvent(current, event.runId)) return;
   // `system/init` advertises the `/` picker's CLI commands, but a SessionStart
   // hook can announce the session before init arrives. Refresh once the turn
   // settles so a catalog fetched during the hook window is not cached for its
@@ -2106,6 +2172,9 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
+    const ownsActiveRun =
+      cur.activeRunId === event.runId ||
+      (cur.activeRunId !== undefined && runLifecycles.get(event.runId)?.turnId === cur.activeRunId);
     const turnStart = cur.turnStartedAt ?? prev.turnStartedAt;
     const durationMs = turnStart ? Math.max(0, Date.now() - turnStart) : null;
     const model = stampedModel(deps, event.engine, key);
@@ -2135,6 +2204,9 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           usage: settledUsage,
           turnUsage: null,
+          activeRunId: ownsActiveRun || (!continuing && cur.resumedRunId === event.runId)
+            ? undefined
+            : cur.activeRunId,
           interrupted: false,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
@@ -2164,7 +2236,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     // have raised its own notice already; notifyTurnComplete skips the second.
     const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
     void notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
-    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key, event.runId);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP
     // `usage_update` only carries total `used`/`size` without the per-bucket
@@ -2240,6 +2312,9 @@ function adoptObservedRun(
       ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
       observedTurn: ++nextObservedTurn,
+      // The observed run now owns the session: a stopped local run left its
+      // old id here, which would otherwise reject this run's terminal event.
+      activeRunId: event.runId,
       responseCheck: null,
       turnUsage: null,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),
@@ -2305,9 +2380,14 @@ export function handleEngineEvents(
       event.kind === "plan_review_settled";
     const isCardSettlement =
       event.kind === "question_settled" || event.kind === "plan_review_settled";
-    // User Stop has already settled the visible turn. In particular, its
-    // late done/error must not finish or drain a newer send on this key.
-    if (stoppingRuns.has(event.runId) && !isPlanEvent && !isCardSettlement) continue;
+    // The identity may only be announced once. Bypass observer activation
+    // and leave settlement to Stop, even if a retry already owns the tab.
+    const stopPending = stoppingRuns.has(event.runId);
+    if (stopPending && event.kind === "session") {
+      adoptStoppedSession(event, deps);
+      continue;
+    }
+    if (stopPending && !isPlanEvent && !isCardSettlement) continue;
     const stopping = interruptingRunTerminals.get(event.runId);
     if (stopping && (event.kind === "done" || event.kind === "error")) {
       stopping.push(event);
@@ -2353,18 +2433,59 @@ export function handleEngineEvents(
       bufferEarlyEvent(event);
       continue;
     }
+    // A fast engine's events can land before the send returns its run id:
+    // adopt the pre-registered lifecycle (and route the run) so no session,
+    // runtime, or afterTurn event is dropped.
+    const alreadySettledInSession = Object.values(deps.get().bySession).some(
+      (session) => session.settledRunIds?.includes(event.runId),
+    );
+    if (!settled && !isCardSettlement && !alreadySettledInSession && bindUnboundRun(event)) {
+      const lifecycle = runLifecycles.get(event.runId);
+      if (lifecycle) {
+        void reapOrphanedRuns(
+          deps.set,
+          routeRun(
+            event.runId,
+            runRouting.get(event.runId) ?? Object.keys(deps.get().bySession).find(
+              (candidate) => {
+                const session = deps.get().bySession[candidate];
+                return session?.pendingRunId === lifecycle.turnId ||
+                  candidate === `launch:${lifecycle.turnId}:${sessionKey(lifecycle.engine, null, lifecycle.workspace.path)}`;
+              },
+            ) ?? sessionKey(
+              lifecycle.engine,
+              lifecycle.sessionId,
+              lifecycle.workspace.path,
+            ),
+          ),
+        );
+      }
+      // Events that arrived while this run's ownership was ambiguous are
+      // buffered, not queued behind the send result. Ownership is known now,
+      // so drain them first: otherwise this event leapfrogs its own prefix
+      // and a terminal event's lifecycle cleanup drops the prefix entirely.
+      replayBufferedEngineEvents(event.runId, deps);
+    }
     const state = deps.get();
     let key = runRouting.get(event.runId) ?? terminal?.evictedKey ?? Object.keys(state.bySession).find(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     );
     if (key) touchRun(event.runId);
+    if (
+      !key &&
+      !event.sessionId &&
+      event.kind !== "session" &&
+      [...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)
+    ) {
+      // A native session id alone does not prove which local send owns a
+      // broadcast event. Hold it until the send result binds its run id.
+      bufferEarlyEvent(event);
+      continue;
+    }
     if (!key && event.sessionId) {
       key = sessionKey(event.engine, event.sessionId, "");
     }
     if (!key) {
-      if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
-        bufferEarlyEvent(event);
-      }
       continue;
     }
     // An open refresh check for this session must not trust its answer now.

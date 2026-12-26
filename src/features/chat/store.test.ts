@@ -32,6 +32,8 @@ vi.mock("@/lib/ipc", () => ({
     closeIdleCodeBuddy: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
+    bindSessionProviderIfAbsent: vi.fn(async () => true),
+    rememberSessionProvider: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
     listPendingPlanReviews: vi.fn(async () => []),
@@ -661,6 +663,29 @@ describe("closed history budget after asynchronous updates", () => {
 describe("stop during an in-flight send", () => {
   beforeEach(resetStore);
 
+  it("does not send an existing-session turn stopped while beforeTurn is waiting", async () => {
+    const tab = { engine: "codex", sessionId: "codex-session-42", workspacePath: WS };
+    useChatStore.setState({ activeEngine: "codex", openTabs: [tab], active: tab });
+    const preparation = Promise.withResolvers<void>();
+    const dispose = registerTurnHooks("test.stop-existing-session-preparation", {
+      beforeTurn: () => preparation.promise,
+    });
+    const sending = useChatStore.getState().send("hello", []);
+    try {
+      await vi.waitFor(() => expect(
+        useChatStore.getState().bySession["codex/codex-session-42"]?.streaming,
+      ).toBe(true));
+      await useChatStore.getState().interrupt();
+      preparation.resolve();
+      await sending;
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+    } finally {
+      preparation.resolve();
+      await sending;
+      dispose();
+    }
+  });
+
   it("kills the run when Stop is pressed before sendMessage resolves", async () => {
     // Existing resumed session: the tab already carries a native id, so the
     // send takes the run-routing branch (no id adoption).
@@ -859,7 +884,7 @@ describe("compactContext and refreshSessionUsage", () => {
     expect(state.drafts[key]).toBe("hello\nnew draft");
     expect(state.composerAttachments[key].images).toEqual(["old.png", "new.png"]);
     expect(state.bySession[key].streaming).toBe(false);
-    expect(drainQueue).toHaveBeenCalledExactlyOnceWith(key);
+    expect(drainQueue).toHaveBeenCalledExactlyOnceWith(key, event.runId);
   });
 
   it("finishes a Claude insertion before its late IPC acknowledgement exactly once", async () => {
@@ -1754,6 +1779,41 @@ describe("refreshSessions and the not-yet-scanned session", () => {
       title: "VPN 一直超时",
       filePath: "s.jsonl",
     });
+  });
+
+  it("clears a stale tab and request model when another window changes the channel", async () => {
+    const item = { ...meta("shared"), provider: "channel-b", model: null };
+    const tab = { engine: "omp", sessionId: "shared", workspacePath: WS, model: "a-model" };
+    useChatStore.setState({
+      active: tab,
+      openTabs: [tab],
+      sessions: [{ ...item, provider: "channel-a", model: "a-model" }],
+      bySession: {
+        "omp/shared": {
+          ...EMPTY_SESSION,
+          activeProvider: "channel-a",
+          activeModel: "a-model",
+          requestedModel: "a-model",
+        },
+      },
+    });
+    vi.mocked(ipc.listSessions).mockResolvedValue([item]);
+
+    await useChatStore.getState().refreshSessions();
+
+    const state = useChatStore.getState();
+    expect(state.active?.model).toBeUndefined();
+    expect(state.bySession["omp/shared"]).toMatchObject({
+      activeProvider: "channel-b",
+      activeModel: "",
+      requestedModel: "",
+    });
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "retry", sessionId: "shared" });
+    await useChatStore.getState().send("retry", []);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      providerId: "channel-b",
+      model: null,
+    }));
   });
 
   it("does not preserve an archived live row and closes its open tab", async () => {
@@ -2657,6 +2717,96 @@ describe("session://selection-changed emissions", () => {
     }
   });
 
+  it.each(["response", "session event"])("keeps both sends on the draft's channel when the %s assigns its id first", async (first) => {
+    const pending = { engine: "claude", sessionId: null, workspacePath: WS, provider: "channel-a" };
+    const sessionId = "bound-session";
+    useChatStore.setState({
+      active: pending, openTabs: [pending], sessions: [], providers: { claude: "channel-b" },
+    });
+    const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
+    const firstSend = useChatStore.getState().send("first", []);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+    const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    const deps = engineDeps();
+
+    if (first === "session event") {
+      handleEngineEvents([
+        { engine: "claude", runId, sessionId: null, seq: 1, kind: "session", data: sessionId },
+      ], deps);
+    } else {
+      response.resolve({ runId, sessionId });
+      await firstSend;
+    }
+    expect(useChatStore.getState().active?.sessionId).toBe(sessionId);
+    handleEngineEvents([
+      { engine: "claude", runId, sessionId, seq: 2, kind: "done", data: {} },
+    ], deps);
+    await useChatStore.getState().send("second", []);
+    expect(vi.mocked(ipc.sendMessage).mock.calls.map(([request]) => [
+      request.sessionId, request.providerId,
+    ])).toEqual([[null, "channel-a"], [sessionId, "channel-a"]]);
+
+    response.resolve({ runId, sessionId });
+    await firstSend;
+  });
+
+  it.each(["response", "session event"])("retains the deleted launch channel across restart when the %s assigns its id first", async (first) => {
+    const pending = { engine: "claude", sessionId: null, workspacePath: WS, provider: "channel-a" };
+    const sessionId = "bound-session";
+    useChatStore.setState({
+      active: pending, openTabs: [pending], sessions: [], providers: { claude: "channel-a" },
+    });
+    const saved = new Map<string, string>();
+    const bind = vi.mocked(ipc.bindSessionProviderIfAbsent).mockClear();
+    bind.mockImplementationOnce(async (_engine, id, provider) => {
+      if (saved.has(id)) return false;
+      saved.set(id, provider);
+      return true;
+    });
+    vi.mocked(ipc.rememberSessionProvider).mockClear();
+    const response = Promise.withResolvers<void>();
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      await response.promise;
+      return { runId: runId!, sessionId };
+    });
+    const firstSend = useChatStore.getState().send("first", []);
+    try {
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+      // A disappears after launch while B becomes the default.
+      useChatStore.setState({ providers: { claude: "channel-b" } });
+      const deps = engineDeps();
+
+      if (first === "session event") {
+        handleEngineEvents([
+          { engine: "claude", runId, sessionId: null, seq: 1, kind: "session", data: sessionId },
+        ], deps);
+      } else {
+        response.resolve();
+        await firstSend;
+      }
+      expect(useChatStore.getState().active?.sessionId).toBe(sessionId);
+      handleEngineEvents([
+        { engine: "claude", runId, sessionId, seq: 2, kind: "done", data: {} },
+      ], deps);
+    } finally {
+      response.resolve();
+      await firstSend;
+    }
+    expect(bind).toHaveBeenCalledExactlyOnceWith("claude", sessionId, "channel-a", null);
+    expect(ipc.rememberSessionProvider).not.toHaveBeenCalled();
+    // Reload metadata as a new process would, without runtime SessionState.
+    const row = useChatStore.getState().sessions.find((meta) => meta.sessionId === sessionId)!;
+    useChatStore.setState({ bySession: {}, sessions: [{ ...row, engine: "claude", sessionId, provider: saved.get(sessionId) }], streamingByKey: {} });
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce("CCGUI_PROVIDER_NOT_FOUND: channel-a");
+    await useChatStore.getState().send("second", []);
+    expect(vi.mocked(ipc.sendMessage).mock.calls.map(([request]) => [
+      request.sessionId, request.providerId,
+    ])).toEqual([[null, "channel-a"], [sessionId, "channel-a"]]);
+
+  });
+
   it("does not read the adoption's half-applied tab strip as a model change", async () => {
     useChatStore.setState({ activeEngine: "omp", sessions: [] });
     useChatStore.getState().startNewChat(WS);
@@ -2693,7 +2843,7 @@ describe("session://selection-changed emissions", () => {
     }
   });
 
-  it("follows a default-channel edit made outside the picker (Settings)", async () => {
+  it("reports and sends B's own default after a channel edit outside the picker", async () => {
     useChatStore.setState({ activeEngine: "omp", providers: { omp: "chan-a" } });
     useChatStore.getState().startNewChat(WS);
     const changed = watch(SESSION_SELECTION_CHANGED_TOPIC);
@@ -2705,17 +2855,21 @@ describe("session://selection-changed emissions", () => {
       await useChatStore.getState().refreshEngines();
 
       expect(changed.seen).toEqual([
-        { engine: "omp", sessionId: null, provider: "chan-b", model: "kimi-k3" },
+        { engine: "omp", sessionId: null, provider: "chan-b", model: null },
       ]);
       expect(retained()).toEqual([
-        { engine: "omp", sessionId: null, provider: "chan-b", model: "kimi-k3" },
+        { engine: "omp", sessionId: null, provider: "chan-b", model: null },
       ]);
+      await useChatStore.getState().send("after settings change", []);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+        providerId: "chan-b", model: null,
+      }));
     } finally {
       changed.dispose();
     }
   });
 
-  it("publishes the model the loaded history reveals", async () => {
+  it("keeps a history-only reported model out of the request selection", async () => {
     useChatStore.setState({
       activeEngine: "omp",
       sessions: [
@@ -2745,11 +2899,9 @@ describe("session://selection-changed emissions", () => {
     try {
       await useChatStore.getState().selectSession("omp", "s-old", WS);
 
-      expect(changed.seen).toEqual([
-        { engine: "omp", sessionId: "s-old", provider: null, model: "glm-5" },
-      ]);
+      expect(changed.seen).toEqual([]);
       expect(retained()).toEqual([
-        { engine: "omp", sessionId: "s-old", provider: null, model: "glm-5" },
+        { engine: "omp", sessionId: "s-old", provider: null, model: "kimi-k3" },
       ]);
     } finally {
       changed.dispose();

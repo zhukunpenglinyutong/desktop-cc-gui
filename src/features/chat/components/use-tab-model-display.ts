@@ -1,8 +1,8 @@
 import { useMemo } from "react";
 import { EFFORT_LEVELS, type EffortLevel } from "@/components/application/ai-chat/effort-levels";
 import { useChatStore, type ActiveSession } from "../store";
-import { resolveLaunchModel } from "../store/stream";
 import { memoizeMessageHistory } from "./memoize-message-history";
+import { isRemoteWorkspace, sessionLaunchModel, sessionProvider, sessionSelection } from "../store/selection";
 
 /** Session records and history rows carry plain strings; anything that is not
  *  one of the picker's stops (a hand-edited settings file, an engine that
@@ -13,11 +13,17 @@ function asEffortLevel(value: string | null | undefined): EffortLevel | undefine
     : undefined;
 }
 
-/** Model/effort/channel the composer menus show for the active tab.
+/** Display and request model, effort, and channel for the active tab.
  *
- * The model picker shows the next request's selector. The response-side
- * model stays on the message and in the response check. Subscribe to scalar
- * results so stream flushes do not re-render the composer. */
+ * Display keeps the session's remembered model when there is no request
+ * selector. The picker separately follows the request selector and default,
+ * so response-side history can never become the next model sent to an engine.
+ * Two omp sessions in one project therefore show their own models and do
+ * not change under each other when the user switches tabs.
+ *
+ * Subscribed to scalar results so stream flushes do not re-render the
+ * composer. Context usage separately follows the model that produced the
+ * transcript, while the picker follows the next request's selector. */
 export function useTabModelDisplay({
   active,
   activeEngine,
@@ -33,24 +39,21 @@ export function useTabModelDisplay({
   efforts: Record<string, EffortLevel>;
   providers: Record<string, string>;
 }) {
-  const tabModel = useChatStore((s) =>
-    active?.engine === activeEngine
-      ? resolveLaunchModel(active, s.bySession[sessionKey], models[activeEngine])
-      : undefined,
+  const tabProvider = useChatStore((s) =>
+    active?.engine === activeEngine ? sessionProvider(s, active) : undefined,
   );
-  // Keep the context gauge's observed window attached to the model that
-  // produced the transcript, even if the next request will use a different one.
-  const historyModel = useMemo(() => memoizeMessageHistory((messages) => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const model = messages[i].model;
-      if (model) return model;
-    }
-    return null;
-  }), []);
-  const contextModel = useChatStore((s) => {
-    const session = s.bySession[sessionKey];
-    return session?.activeModel || historyModel(session?.messages) || tabModel || models[activeEngine];
-  });
+  const tabModel = useChatStore((s) => active?.engine === activeEngine
+    ? sessionSelection(s, activeEngine, active.sessionId, active.workspacePath).model ?? ""
+    : undefined);
+  const requestModel = useChatStore((s) => active?.engine === activeEngine
+    ? sessionLaunchModel(s, active) ?? ""
+    : undefined);
+  const explicitRequestModel = useChatStore((s) => sessionKey
+    ? s.bySession[sessionKey]?.requestedModel || ""
+    : "");
+  const workspaceModels = useChatStore((s) => active && isRemoteWorkspace(s, active.workspacePath)
+    ? s.workspaceModels?.[active.workspacePath] : undefined);
+  const remoteWorkspace = useChatStore((s) => active ? isRemoteWorkspace(s, active.workspacePath) : false);
   const sessionActiveEffort = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.activeEffort ?? null) : null,
   );
@@ -64,6 +67,22 @@ export function useTabModelDisplay({
   const sessionHistoryEffort = useChatStore((s) =>
     sessionKey ? historyEffort(s.bySession[sessionKey]?.messages) : null,
   );
+  const historyModel = useMemo(() => memoizeMessageHistory((messages) => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const model = messages[i].model;
+      if (model) return model;
+    }
+    return null;
+  }), []);
+  const sessionHistoryModel = useChatStore((s) =>
+    sessionKey ? historyModel(s.bySession[sessionKey]?.messages) : null,
+  );
+  const sessionActiveModel = useChatStore((s) =>
+    sessionKey ? (s.bySession[sessionKey]?.activeModel ?? null) : null,
+  );
+  // Context usage belongs to the model that produced the transcript.
+  const contextModel = sessionActiveModel || sessionHistoryModel || requestModel ||
+    (remoteWorkspace ? workspaceModels?.[activeEngine] : models[activeEngine]);
   const tabEffort = useMemo(() => {
     if (!active || active.engine !== activeEngine) return undefined;
     return (
@@ -79,11 +98,14 @@ export function useTabModelDisplay({
     sessionHistoryEffort,
     efforts,
   ]);
-  const displayModels = useMemo(
-    () =>
-      tabModel !== undefined ? { ...models, [activeEngine]: tabModel } : models,
-    [tabModel, models, activeEngine],
-  );
+  const displayModels = useMemo(() => {
+    if (tabModel === undefined) return models;
+    const defaultModel = remoteWorkspace ? workspaceModels?.[activeEngine] : models[activeEngine];
+    const rememberedModel = active && active.sessionId !== null
+      ? (explicitRequestModel || active.model || sessionActiveModel || sessionHistoryModel || tabModel || defaultModel || "")
+      : tabModel;
+    return { ...(remoteWorkspace ? workspaceModels : models), [activeEngine]: rememberedModel };
+  }, [tabModel, models, activeEngine, active, remoteWorkspace, workspaceModels, explicitRequestModel, sessionActiveModel, sessionHistoryModel]);
   const displayEfforts = useMemo(
     () =>
       tabEffort !== undefined
@@ -91,25 +113,16 @@ export function useTabModelDisplay({
         : efforts,
     [tabEffort, efforts, activeEngine],
   );
-  // Channel has no transcript scan: native files never record it. Tab
-  // override only on a pending new-chat (same as effort).
-  const sessionActiveProvider = useChatStore((s) =>
-    sessionKey ? (s.bySession[sessionKey]?.activeProvider ?? null) : null,
-  );
-  const tabProvider = useMemo(() => {
-    if (!active || active.engine !== activeEngine) return undefined;
-    return (
-      (active.sessionId === null ? active.provider : undefined) ||
-      sessionActiveProvider ||
-      providers[activeEngine]
-    );
-  }, [active, activeEngine, sessionActiveProvider, providers]);
   const displayProviders = useMemo(
     () =>
-      tabProvider !== undefined
-        ? { ...providers, [activeEngine]: tabProvider }
+      (tabProvider !== undefined || remoteWorkspace)
+        ? { ...(remoteWorkspace ? {} : providers), [activeEngine]: tabProvider ?? "" }
         : providers,
-    [tabProvider, providers, activeEngine],
+    [tabProvider, providers, activeEngine, remoteWorkspace],
   );
-  return { displayModels, displayEfforts, displayProviders, contextModel };
+  const requestModels = useMemo(
+    () => requestModel !== undefined ? { ...(remoteWorkspace ? workspaceModels : models), [activeEngine]: requestModel } : models,
+    [requestModel, remoteWorkspace, workspaceModels, models, activeEngine],
+  );
+  return { displayModels, requestModels, displayEfforts, displayProviders, contextModel };
 }
