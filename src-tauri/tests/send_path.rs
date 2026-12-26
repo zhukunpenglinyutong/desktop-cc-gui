@@ -2433,7 +2433,7 @@ echo '{"method":"turn/completed","params":{"threadId":"fake-codex","turn":{"id":
     let result = engine::send_message(
         app.state(), "codex".into(), workspace.to_string_lossy().into(),
         None, "check".into(), Vec::new(), None, None, None, None,
-        Some("manual".into()), None, None, None, None,
+        Some("manual".into()), None, None, None, None, None,
     ).await.unwrap();
     let request = |item: &str| {
         events.lock().unwrap().iter()
