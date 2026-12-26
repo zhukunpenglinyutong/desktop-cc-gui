@@ -66,8 +66,8 @@ describe("ConversationPane IME composition", () => {
     expect(sendMissionMessage).toHaveBeenCalledTimes(1);
   });
 
-  it("does not send on the Enter that confirms an IME candidate (isComposing)", () => {
-    const event = pressEnter(textarea, { isComposing: true, keyCode: 229 });
+  it.each([13, 229])("does not send while isComposing is true (keyCode %i)", (keyCode) => {
+    const event = pressEnter(textarea, { isComposing: true, keyCode });
     expect(event.defaultPrevented).toBe(false);
     expect(sendMissionMessage).not.toHaveBeenCalled();
     expect(textarea.value).toBe("ni");
@@ -77,5 +77,31 @@ describe("ConversationPane IME composition", () => {
     const event = pressEnter(textarea, { isComposing: false, keyCode: 229 });
     expect(event.defaultPrevented).toBe(false);
     expect(sendMissionMessage).not.toHaveBeenCalled();
+    expect(textarea.value).toBe("ni");
+  });
+
+  it("keeps an unmarked Enter in the IME, then sends the committed text exactly once", () => {
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    expect(pressEnter(textarea, { keyCode: 13 }).defaultPrevented).toBe(false);
+    expect(textarea.value).toBe("ni");
+    typeInto(textarea, "你好");
+    textarea.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "你好" }));
+    expect(pressEnter(textarea, { keyCode: 229 }).defaultPrevented).toBe(false);
+    expect(pressEnter(textarea, { shiftKey: true }).defaultPrevented).toBe(false);
+    expect(sendMissionMessage).not.toHaveBeenCalled();
+    expect(pressEnter(textarea, { keyCode: 13 }).defaultPrevented).toBe(true);
+    expect(sendMissionMessage).toHaveBeenCalledExactlyOnceWith(
+      useMissionStore.getState().selectedFlowId, "你好",
+    );
+    expect(textarea.value).toBe("");
+  });
+
+  it("recovers on blur when the input method omits compositionend", () => {
+    textarea.focus();
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    textarea.blur();
+    textarea.focus();
+    pressEnter(textarea, {});
+    expect(sendMissionMessage).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Search from "lucide-react/dist/esm/icons/search";
 import { cx } from "@/utils/cx";
@@ -7,6 +7,7 @@ import type { CommandDef } from "@ccgui/plugin-sdk";
 // Side-effect import: registers the builtin commands into commandRegistry.
 import "./builtins";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
+import { useImeComposition } from "@/hooks/use-ime-composition";
 import { isModalDialogOpen, hideModalDialog, showModalDialog } from "@/lib/engine-compat";
 
 /**
@@ -36,6 +37,14 @@ export function CommandPalette() {
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const { ownsKey, inputProps, reset: resetComposition } = useImeComposition();
+  const imeEscape = useRef(false);
+  const releaseTimer = useRef<number>();
+  const clearImeEscape = useCallback(() => {
+    window.clearTimeout(releaseTimer.current);
+    releaseTimer.current = undefined;
+    imeEscape.current = false;
+  }, []);
 
   // Palette toggle key lives in the shortcut runtime (default ⌘K,
   // configurable in Settings → Shortcuts).
@@ -60,7 +69,11 @@ export function CommandPalette() {
     setQuery("");
     setActiveIndex(0);
     inputRef.current?.focus();
-  }, [open]);
+    return () => {
+      resetComposition();
+      clearImeEscape();
+    };
+  }, [open, resetComposition, clearImeEscape]);
 
   const matches = useMemo<CommandMatch[]>(() => {
     const resolved = commands.map((def) => ({
@@ -111,10 +124,13 @@ export function CommandPalette() {
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      // Keys that drive an IME composition (Enter/arrows to pick a candidate,
-      // Esc to cancel) must not navigate or run the palette. keyCode 229
-      // covers Safari, where the confirming Enter arrives after compositionend.
-      if (e.isComposing || e.keyCode === 229) return;
+      // The browser can request native dialog dismissal after this keydown,
+      // even if compositionend has already fired. Leave the key itself to the IME.
+      if (imeEscape.current) clearImeEscape();
+      if (ownsKey(e)) {
+        imeEscape.current = e.key === "Escape" || e.code === "Escape";
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         setOpen(false);
@@ -133,7 +149,7 @@ export function CommandPalette() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, matches, activeIndex]);
+  }, [open, matches, activeIndex, ownsKey, clearImeEscape]);
 
   // Keep the keyboard-highlighted row visible while arrowing through a
   // scrolled list.
@@ -150,13 +166,28 @@ export function CommandPalette() {
         "fixed inset-0 z-110 m-0 h-full max-h-none w-full max-w-none items-start justify-center bg-overlay-backdrop px-4 pt-[15vh]",
         open ? "flex" : "hidden",
       )}
-      onCancel={() => setOpen(false)}
+      onKeyUp={() => {
+        // WebKit may queue cancel behind keyup. A new keydown always wins immediately.
+        if (imeEscape.current && releaseTimer.current === undefined) {
+          releaseTimer.current = window.setTimeout(clearImeEscape, 0);
+        }
+      }}
+      onBlur={clearImeEscape}
+      onCancel={(event) => {
+        if (imeEscape.current && event.cancelable) {
+          clearImeEscape();
+          event.preventDefault();
+          return;
+        }
+        setOpen(false);
+      }}
     >
       <div className="w-[560px] max-w-full overflow-hidden rounded-2xl border border-border-button-default bg-background-primary-default shadow-dropdown">
         <div className="flex items-center gap-2 border-b border-separator-border px-3">
           <Search className="size-4 shrink-0 text-foreground-icon-tertiary" aria-hidden />
           <input
             ref={inputRef}
+            {...inputProps}
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
