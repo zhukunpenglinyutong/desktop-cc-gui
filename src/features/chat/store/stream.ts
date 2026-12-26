@@ -1,5 +1,6 @@
 import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { joinCodexPatches } from "../codex-patches";
+import { claudeTaskReports, taskControl } from "../components/agent-task-steps/subagent-protocol";
 import type { Message, TodosPayload } from "@/lib/ipc";
 import type { ResponseCheckState } from "../response-check";
 
@@ -24,7 +25,11 @@ export interface QueuedMessage {
  *  send order), "down" toward the composer (= sooner). */
 export type QueueMoveDirection = "up" | "down";
 
+export type SendOwner = Readonly<{ turnId: string; requestedRunId: string }>;
+
 export interface SessionState {
+  /** Follows the optimistic turn across native session adoption and late ACKs. */
+  sendOwner?: SendOwner;
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];
@@ -99,6 +104,8 @@ export interface SessionState {
     | null;
   /** Messages typed while a turn streams; sent FIFO when the turn ends. */
   queue: QueuedMessage[];
+  /** User intent survives automatic follow-ups, including after a rejected Stop. */
+  queuePaused?: boolean;
   /** Set by interrupt(): the next "done" settles the turn but must not
    * auto-drain the queue — pressing stop is not "go on to the next". */
   interrupted: boolean;
@@ -235,7 +242,7 @@ export const runRouting = new Map<string, string>();
 
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
-export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
+export const settledRuns = new Map<string, { kind: "done" | "error"; owner?: SendOwner; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
 
 export function rememberSettledRun(session: SessionState | undefined, ...runIds: string[]): string[] {
   const recent = new Set(session?.settledRunIds);
@@ -253,13 +260,28 @@ export function rememberSettledRun(session: SessionState | undefined, ...runIds:
  * death (a long command or a question waiting on the user emits nothing), so
  * a reported run stays routed until the host confirms it is gone. */
 const runActivity = new Map<string, number>();
+const routeOwners = new Map<string, SendOwner>();
+let observedGeneration = 0;
+
+/** A route can change keys without changing owners. A reused id cannot. */
+export function runOwner(runId: string): SendOwner | undefined {
+  if (!runRouting.has(runId)) return;
+  let owner = routeOwners.get(runId);
+  if (!owner) {
+    owner = { turnId: `observed-${++observedGeneration}`, requestedRunId: runId };
+    routeOwners.set(runId, owner);
+  }
+  return owner;
+}
 const RUN_ORPHAN_TTL_MS = 30 * 60_000;
 
 /** Route a run to its session key and stamp its activity. Returns the
  * `[runId, sessionKey]` pairs silent past the TTL: orphan candidates, still
  * routed until the caller confirms with the host (reapOrphanedRuns) and
  * drops them via settleOrphanedRuns. */
-export function routeRun(runId: string, key: string): Array<[string, string]> {
+export function routeRun(runId: string, key: string, owner = runOwner(runId)): Array<[string, string]> {
+  if (owner) routeOwners.set(runId, owner);
+  else routeOwners.delete(runId);
   runRouting.set(runId, key);
   runActivity.set(runId, Date.now());
   noteSessionActivity(key);
@@ -274,6 +296,7 @@ export function touchRun(runId: string) {
 /** Forget a settled run (its routing entry is dropped by the settling path). */
 export function untrackRun(runId: string) {
   runActivity.delete(runId);
+  routeOwners.delete(runId);
 }
 
 /** Runs silent past the TTL. One whose routing is already gone has nothing
@@ -284,7 +307,7 @@ function staleRuns(): Array<[string, string]> {
   for (const [runId, seenAt] of runActivity) {
     if (now - seenAt < RUN_ORPHAN_TTL_MS) continue;
     const key = runRouting.get(runId);
-    if (key === undefined) runActivity.delete(runId);
+    if (key === undefined) untrackRun(runId);
     else stale.push([runId, key]);
   }
   return stale;
@@ -605,6 +628,7 @@ export function migratePendingStream(fromKey: string, toKey: string) {
 }
 
 export interface ToolMessageInput {
+  receiptOrder?: number;
   text: string;
   path?: string | null;
   todos?: TodosPayload | null;
@@ -624,7 +648,7 @@ export function applyHistoryReceipts(rows: Message[], receipts: SessionState["hi
   return rows.map(row => {
     const receipt = row.role === "tool" && row.toolCallId && receipts.get(row.toolCallId);
     if (!receipt) return row;
-    return { ...row, result: receipt.result, ...(receipt.todos && { todos: receipt.todos }) };
+    return { ...row, result: receipt.result, receiptOrder: receipt.receiptOrder, ...(receipt.todos && { todos: receipt.todos }) };
   });
 }
 
@@ -657,6 +681,27 @@ export function sameToolValue(left: unknown, right: unknown): boolean {
     }
   }
   return true;
+}
+
+// Historical receipt orders are transcript row numbers. Start live events
+// above that range so the first patch after opening a long transcript sorts
+// after its history, even though the engine seq restarts on every run.
+let liveReceiptOrder = 2 ** 32;
+export function nextReceiptOrder(): number {
+  return ++liveReceiptOrder;
+}
+
+function captureTaskTarget(row: Message, history: Message[], messages: Message[]) {
+  const control = taskControl(row);
+  if (!control?.id || row.claudeStopTarget || row.result != null) return;
+  // The batch is mutable. Give the graph's identity cache a stable snapshot.
+  const reports = claudeTaskReports([...history, ...messages]);
+  const matches = reports.byTaskId.get(control.id)?.filter(report =>
+    report.state === "active" && (!control.runId || report.runId === control.runId));
+  if (matches?.length !== 1) return;
+  const { id, runId, toolCallId, generation } = matches[0];
+  if (!toolCallId || reports.ambiguousCalls.has(toolCallId)) return;
+  row.claudeStopTarget = { taskId: id, runId, toolCallId, generation };
 }
 
 /** Flush and settle preceding stream chunks first, so even a single tool
@@ -724,6 +769,7 @@ export function appendToolMessages<T extends BySessionSlice>(
     }
     for (const tool of tools) {
       const { text, path, todos, args, patch, result, partialResult, toolCallId } = tool;
+      const receiptOrder = tool.receiptOrder ?? nextReceiptOrder();
       if (!patch) {
         if (!liveRowsSettled) {
           messages = settleLiveRows(messages);
@@ -731,6 +777,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         }
         const message: Message = {
           role: "tool",
+          receiptOrder,
           ...(prev.observedTurn != null && { observedTurn: prev.observedTurn }),
           text,
           path: path ?? null,
@@ -742,6 +789,7 @@ export function appendToolMessages<T extends BySessionSlice>(
           ...(result !== undefined ? { result: partialResult && result && typeof result === "object"
             ? { ...(result as Record<string, unknown>), partialResult: true } : result } : {}),
         };
+        captureTaskTarget(message, prev.subagentHistory ?? [], messages);
         writable();
         if (hasPatches) indexMessage(message, messages.length);
         messages.push(message);
@@ -755,7 +803,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         if (target < 0) {
           if (prev.loading && prev.historyReadId != null && !partialResult && result !== undefined) {
             receipts ??= new Map(prev.historyReceipts);
-            receipts.set(toolCallId, tool);
+            receipts.set(toolCallId, { ...tool, receiptOrder });
             // A normal history read fetches at most 100 rows.
             if (receipts.size > 100) receipts.delete(receipts.keys().next().value!);
           }
@@ -803,7 +851,12 @@ export function appendToolMessages<T extends BySessionSlice>(
             };
         if (Object.entries(patchFields).every(([field, value]) => sameToolValue(message[field as keyof Message], value))) continue;
         writable();
-        messages[index] = { ...message, ...patchFields };
+        const updated = { ...message, ...patchFields };
+        if (result !== undefined) updated.receiptOrder = receiptOrder;
+        else if (args !== undefined && !taskControl(message)?.id) {
+          captureTaskTarget(updated, prev.subagentHistory ?? [], messages);
+        }
+        messages[index] = updated;
       }
     }
     if (messages === prev.messages && !receipts) return s;

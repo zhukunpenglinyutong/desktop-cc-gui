@@ -175,7 +175,9 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         assert!(rename("exit").await.unwrap_err().contains("closed stdout"));
     }
 
-    #[tokio::test(start_paused = true)]
+    // Windows child pipes use blocking workers. An outstanding read prevents
+    // Tokio's paused clock from auto-advancing to the handshake deadline.
+    #[tokio::test]
     async fn rename_deadline_bounds_unresponsive_app_server() {
         assert!(rename("stall").await.unwrap_err().contains("timed out"));
     }

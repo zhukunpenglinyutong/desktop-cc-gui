@@ -1,7 +1,12 @@
 import type { Message } from "@/lib/ipc";
-import { argText, factsOf, parseTimestampMs, runRowsOf, topLevelResultText } from "./history";
-import { agentState, claudeTaskReports, dispatchRefsFromArgs, isSubagentToolLabel, toolHead } from "./subagent-protocol";
+import { argText, factsOf, parseTimestampMs, runRowsOf } from "./history";
 import {
+  agentState, claudeTaskReports, dispatchRefsFromArgs, isSubagentToolLabel, nativeTaskBinding,
+  resultIndicatesBackgroundRunning, taskControl, taskReceipt, toolHead,
+} from "./subagent-protocol";
+import {
+  codexCommand,
+  codexCommandState,
   commandArgument,
   commandHead,
   commandOutput,
@@ -48,143 +53,74 @@ function backgroundTaskIdFromMessage(message: Message): string | undefined {
   return undefined;
 }
 
-function resultIndicatesBackgroundRunning(result: unknown): boolean {
-  const text = topLevelResultText(result)?.toLowerCase() ?? "";
-  if (!text) return false;
-  return (
-    text.includes("running in background") ||
-    text.includes("started in background") ||
-    text.includes("background task") ||
-    text.includes("command running")
-  );
-}
-
-/**
- * Derive background tasks (e.g. `run_in_background` shell commands, daemons)
- * across the loaded session, tracking lifecycle updates from TaskOutput / TaskStop.
- */
+/** Native lifecycle and control receipts have already been folded by
+ * claudeTaskReports. Only legacy history can use a text hint for display. */
 export function deriveBackgroundTasks(messages: Message[], streaming: boolean, engine?: string): BackgroundTaskItem[] {
   const tasks: BackgroundTaskItem[] = [];
-  const nativeByTaskId = new Map<string, BackgroundTaskItem[]>();
-  const legacyByTaskId = new Map<string, BackgroundTaskItem>();
+  const legacyByTaskId = new Map<string, BackgroundTaskItem | null>();
   const { turnStart, tools } = runRowsOf(messages);
   const reports = claudeTaskReports(messages);
-  const stateAt = new Map<BackgroundTaskItem, number>();
 
   for (const { row: message, index: i } of tools) {
-    const args = message.args && typeof message.args === "object" ? (message.args as Record<string, unknown>) : {};
+    const args = message.args && typeof message.args === "object" ? message.args as Record<string, unknown> : {};
+    const control = taskControl(message);
+    if (control) {
+      const { id, runId, stop } = control;
+      if (!id || runId || message.claudeStopTarget || reports.byTaskId.has(id)) continue;
+      const legacy = legacyByTaskId.get(id);
+      if (legacy) {
+        const receipt = taskReceipt(message, stop, legacy.command);
+        if (receipt) Object.assign(legacy, receipt);
+      }
+      continue;
+    }
+
     const head = message.text.split("·")[0].trim().toLowerCase().replace(/-/g, "_");
+    const report = message.toolCallId ? reports.byToolCall.get(message.toolCallId) : undefined;
+    const reportedBackground = report && report.backgrounded !== false && (SHELLS.test(head) || COMMAND_TOOLS.test(head));
+    const codex = engine === "codex" ? codexCommand(message) : undefined;
+    if (!(factsOf(message).backgroundCommand ??= isBackgroundCommandTool(message)) &&
+        !reportedBackground && !(codex && persistentCommand(codex))) continue;
 
-    // TaskStop / kill_shell settles a tracked background task.
-    if (head === "taskstop" || head === "task_stop" || head === "kill_shell" || head === "stop_background") {
-      const targetId = argText(args.task_id) ?? argText(args.taskId) ?? argText(args.shell_id) ?? argText(args.id);
-      const targetRunId = argText(args.run_id) ?? argText(args.runId);
-      const nativeMatches = targetId ? nativeByTaskId.get(targetId) : undefined;
-      const target = !targetId
-        ? undefined
-        : targetRunId
-          ? nativeMatches?.find((item) => item.nativeTaskRunId === targetRunId)
-          : nativeMatches
-            ? (nativeMatches.length === 1 ? nativeMatches[0] : undefined)
-            : legacyByTaskId.get(targetId);
-      if (target && message.result != null && !resultIndicatesFailure(message.result)) {
-        // TaskStop confirms the stop request, not successful completion of
-        // the work. Keep the task out of the success count.
-        target.state = "stopped";
-        stateAt.set(target, i);
-        target.endedAtMs = parseTimestampMs(message.ts) ?? target.endedAtMs;
-      }
-      continue;
-    }
-
-    // TaskOutput can update state/output of a tracked background task.
-    if (head === "taskoutput" || head === "task_output" || head === "bash_output") {
-      const targetId = argText(args.task_id) ?? argText(args.taskId) ?? argText(args.bash_id) ?? argText(args.id);
-      const targetRunId = argText(args.run_id) ?? argText(args.runId);
-      const nativeMatches = targetId ? nativeByTaskId.get(targetId) : undefined;
-      const target = !targetId
-        ? undefined
-        : targetRunId
-          ? nativeMatches?.find((item) => item.nativeTaskRunId === targetRunId)
-          : nativeMatches
-            ? (nativeMatches.length === 1 ? nativeMatches[0] : undefined)
-            : legacyByTaskId.get(targetId);
-      if (target) {
-        const { output, stderr } = commandOutput(message.result);
-        if (output !== undefined) target.output = output;
-        if (stderr !== undefined) target.stderr = stderr;
-        const resObj = message.result && typeof message.result === "object" ? (message.result as Record<string, unknown>) : null;
-        const explicitState = resObj ? agentState(resObj.status) : undefined;
-        if (resultIndicatesFailure(message.result, target.command)) {
-          target.state = "failed";
-          stateAt.set(target, i);
-          target.endedAtMs = parseTimestampMs(message.ts) ?? target.endedAtMs;
-        } else if (explicitState || (message.result != null && !resultIndicatesBackgroundRunning(message.result) && args.block !== false)) {
-          target.state = explicitState ?? "complete";
-          stateAt.set(target, i);
-          target.endedAtMs = explicitState === "active" ? undefined : parseTimestampMs(message.ts) ?? target.endedAtMs;
-        }
-      }
-      continue;
-    }
-
-    const reportByCall = message.toolCallId ? reports.byToolCall.get(message.toolCallId) : undefined;
-    const reportedBackground = reportByCall && reportByCall.backgrounded !== false &&
-      (SHELLS.test(head) || COMMAND_TOOLS.test(head));
-    if (!(factsOf(message).backgroundCommand ??= isBackgroundCommandTool(message)) && !reportedBackground) continue;
-
-    const command = commandArgument(message.args)
+    const command = codex ?? commandArgument(message.args)
       ?? (SHELLS.test(commandHead(message.text).name) ? message.text : undefined);
     const description = argText(args.description) ?? argText(args.title) ?? argText(args.toolSummary);
     const title = command && commandTitle(command);
     const label = title || (!command && description && shortTaskTitle(description));
     const operation = command ? commandTaskLabel(command) : "runCommand";
     const taskType = argText(args.task_type) ?? toolHead(message.text) ?? "background";
-    const isPersistent = Boolean(
-      args.isDaemon === true ||
-      args.persistent === true ||
-      (command && persistentCommand(command)),
-    );
-    const textTaskId = backgroundTaskIdFromMessage(message);
-    // The engine's tool_use_id binding is authoritative. Result text is
-    // command output and may contain an unrelated `id: ...` string.
-    const taskId = reportByCall?.id ?? textTaskId;
-    // Output text may name another live task. It can label a legacy result,
-    // but cannot authorize native control or supply another call's state.
-    const report = reportByCall;
+    const isPersistent = Boolean(args.isDaemon === true || args.persistent === true || (command && persistentCommand(command)));
+    const taskId = report?.id ?? backgroundTaskIdFromMessage(message);
     const startedAtMs = parseTimestampMs(message.ts);
     const { output, stderr } = commandOutput(message.result);
     const isCurrentTurn = i >= turnStart;
-
-    let state: BackgroundTaskState = "active";
-    const resultRecord = message.result != null && typeof message.result === "object"
+    const result = message.result && typeof message.result === "object"
       ? message.result as Record<string, unknown> : undefined;
-    const partialResult = resultRecord?.partialResult === true;
-    const reported = resultRecord ? agentState(resultRecord.status) : undefined;
-    const hasExitCode = !!resultRecord &&
-      ["exitCode", "exit_code"].some((key) => typeof resultRecord[key] === "number");
-    if (resultIndicatesFailure(message.result, command)) {
+    const reported = agentState(result?.status);
+    const codexState = codex ? codexCommandState(message, isCurrentTurn, streaming) : undefined;
+    let state: BackgroundTaskState;
+    if (report) {
+      state = report.state;
+    } else if (codexState) {
+      state = codexState;
+    } else if (resultIndicatesFailure(message.result, command)) {
       state = "failed";
     } else if (reported === "paused" || reported === "stopped") {
       state = reported;
-    } else if (hasExitCode) {
+    } else if (typeof result?.exitCode === "number" || typeof result?.exit_code === "number") {
       state = "complete";
-    } else if (engine === "codex" && partialResult &&
-      (reported === undefined || reported === "active")) {
-      state = streaming ? "active" : "stopped";
+    } else if (engine === "codex" && result?.partialResult === true && (!reported || reported === "active")) {
+      state = isCurrentTurn && streaming ? "active" : "stopped";
     } else if (message.result != null) {
       state = reported ?? (resultIndicatesBackgroundRunning(message.result) ? streaming ? "active" : "pending" : "complete");
-    } else if (!isCurrentTurn || !streaming) {
-      state = "pending";
+    } else {
+      state = isCurrentTurn && streaming ? "active" : "pending";
     }
-    const endedAtMs = state === "active" ? undefined : parseTimestampMs(messages[i + 1]?.ts) ?? startedAtMs;
 
     const item: BackgroundTaskItem = {
       key: `bg:${message.seq}`,
-      taskId: taskId ?? report?.id,
-      nativeTaskId: report?.id,
-      nativeTaskRunId: report?.runId,
-      toolCallId: message.toolCallId ?? undefined,
+      taskId,
+      ...nativeTaskBinding(reports, message.toolCallId),
       label: label || undefined,
       operation,
       ...(command ? { command } : {}),
@@ -192,37 +128,17 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean, e
       args: message.args,
       state,
       isPersistent,
-      ...(output ? { output } : {}),
-      ...(stderr ? { stderr } : {}),
+      output: report?.output ?? output,
+      stderr: report?.stderr ?? stderr,
+      ...(report?.outputSource
+        ? { outputTruncated: true, outputSource: report.outputSource }
+        : result?.outputTruncated === true && report?.output === undefined && { outputTruncated: true }),
       startedAtMs,
-      endedAtMs,
+      endedAtMs: state === "active" ? undefined : report ? report.endedAtMs : parseTimestampMs(messages[i + 1]?.ts) ?? startedAtMs,
       seq: message.seq,
     };
     tasks.push(item);
-    stateAt.set(item, i);
-    if (report) {
-      const bucket = nativeByTaskId.get(report.id) ?? [];
-      const existingIdx = report.runId
-        ? bucket.findIndex((entry) => entry.nativeTaskRunId === report.runId)
-        : bucket.findIndex((entry) => entry.nativeTaskRunId === undefined);
-      if (existingIdx >= 0) bucket[existingIdx] = item;
-      else bucket.push(item);
-      nativeByTaskId.set(report.id, bucket);
-    } else if (textTaskId) legacyByTaskId.set(textTaskId, item);
-  }
-
-  for (const task of tasks) {
-    const candidates = task.nativeTaskId ? reports.byTaskId.get(task.nativeTaskId) : undefined;
-    const report = candidates?.length === 1 && task.nativeTaskRunId === undefined ? candidates[0] : candidates?.find((candidate) =>
-      candidate.runId === task.nativeTaskRunId && task.nativeTaskRunId !== undefined);
-    task.nativeTaskRunAmbiguous = Boolean(task.nativeTaskRunId && !report) ||
-      Boolean((candidates?.length ?? 0) > 1 && !report);
-    if (!report) continue;
-    // Merge native reports and tool receipts by their transcript positions.
-    if (report.index >= (stateAt.get(task) ?? -1)) {
-      task.state = report.state;
-      task.endedAtMs = report.endedAtMs;
-    }
+    if (!report && taskId) legacyByTaskId.set(taskId, legacyByTaskId.has(taskId) ? null : item);
   }
   return tasks;
 }

@@ -79,7 +79,7 @@ function resetStore() {
   settledRuns.clear();
   resetPluginBusForTests();
   vi.mocked(ipc.sendMessage).mockClear();
-  vi.mocked(ipc.interruptSession).mockClear();
+  vi.mocked(ipc.interruptSession).mockReset().mockResolvedValue(true);
   vi.mocked(ipc.archiveSession).mockClear();
   vi.mocked(ipc.deleteSession).mockClear();
   vi.mocked(ipc.listArchivedSessions).mockResolvedValue([]);
@@ -752,6 +752,36 @@ describe("stop during an in-flight send", () => {
       await first;
       dispose();
     }
+  });
+
+  it("does not re-interrupt or finish the replacement when a stopped launch ACK reuses its id", async () => {
+    const tab = { engine: "omp", sessionId: "ack-reuse", workspacePath: WS };
+    const key = "omp/ack-reuse";
+    const result = { runId: "shared-ack", sessionId: tab.sessionId };
+    useChatStore.setState({ activeEngine: "omp", openTabs: [tab], active: tab });
+    const launch = Promise.withResolvers<typeof result>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise).mockResolvedValueOnce(result);
+    const started: string[] = [];
+    const finished: Array<[string, string]> = [];
+    const dispose = registerTurnHooks("test.stale-ack", {
+      onTurnStarted: e => { started.push(e.turnId); },
+      afterTurn: e => { finished.push([e.turnId, e.status]); },
+    });
+    const first = useChatStore.getState().send("old", []);
+    try {
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+      await useChatStore.getState().interrupt();
+      await useChatStore.getState().send("replacement", []);
+      vi.mocked(ipc.interruptSession).mockClear();
+      launch.resolve(result);
+      expect(await first).toBe(false);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(runRouting.get(result.runId)).toBe(key);
+      expect(finished).toEqual([[started[0], "cancelled"]]);
+      handleEngineEvents([{ ...tab, ...result, seq: 1, kind: "done", data: {} }], engineDeps());
+      await Promise.resolve();
+      expect(finished).toEqual([[started[0], "cancelled"], [started[1], "completed"]]);
+    } finally { launch.resolve(result); await first; dispose(); }
   });
 
   it("cancels only the old run when its acknowledgement follows a replacement launch", async () => {

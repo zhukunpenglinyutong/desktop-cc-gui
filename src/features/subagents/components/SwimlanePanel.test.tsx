@@ -96,8 +96,10 @@ describe("SwimlanePanel", () => {
       const stop = [...drawer().querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes(i18n.t("subagents.stopAction")))!;
       await act(async () => stop.click());
 
-      const stopCalls = control.mock.calls.filter(([sessionId, _taskId, isOutput]) => sessionId === "sibling-stop" && !isOutput);
-      expect(stopCalls).toEqual([["sibling-stop", "task-a", false]]);
+      expect(control.mock.calls).toEqual([
+        ["sibling-stop", "task-a", false, undefined, "call-a"],
+        ["sibling-stop", "task-a", true, undefined, "call-a"],
+      ]);
       expect(interrupt).not.toHaveBeenCalled();
       const stopped: Message = { seq: 6, role: AGENT_STATUS_ROLE, text: "", ts: null, result: { claudeTask: { id: "task-a", status: "stopped" } } };
       const graph = runSteps.deriveSessionRunGraph([...messages, stopped], [], true, "claude");
@@ -134,7 +136,7 @@ describe("SwimlanePanel", () => {
 
       await act(async () => stop.click());
       expect(control.mock.calls.filter(([, , isStop]) => isStop)).toEqual([[
-        "task-stop-retry", "task-a", true,
+        "task-stop-retry", "task-a", true, undefined, "call-a",
       ]]);
       expect(stop.disabled).toBe(false);
       expect(useChatStore.getState().bySession[key].streaming).toBe(true);
@@ -143,8 +145,8 @@ describe("SwimlanePanel", () => {
 
       await act(async () => stop.click());
       expect(control.mock.calls.filter(([, , isStop]) => isStop)).toEqual([
-        ["task-stop-retry", "task-a", true],
-        ["task-stop-retry", "task-a", true],
+        ["task-stop-retry", "task-a", true, undefined, "call-a"],
+        ["task-stop-retry", "task-a", true, undefined, "call-a"],
       ]);
       expect(interrupt).not.toHaveBeenCalled();
       expect(stop.disabled).toBe(true);
@@ -304,17 +306,15 @@ describe("SwimlanePanel", () => {
 
       const drawer = () => container.querySelector('[data-testid="swimlane-node-detail"]');
       await act(async () => (container.querySelector('[data-swimlane-node="bg:2"]') as HTMLButtonElement).click());
-      expect(control).toHaveBeenCalledWith("live", "native-bash", false);
-      expect(control).not.toHaveBeenCalledWith("live", "native-bash-b", false);
+      expect(control).toHaveBeenCalledExactlyOnceWith("live", "native-bash", false, undefined, "call-bash");
       act(() => disclosure(drawer()!).click());
       expect(drawer()?.textContent).toContain("cargo test --lib");
       expect(drawer()?.textContent).toContain("live stdout");
 
       const stop = () => [...drawer()!.querySelectorAll("button")].find((button) => button.textContent?.includes(i18n.t("subagents.stopAction")))!;
       await act(async () => stop().click());
-      expect(control).toHaveBeenCalledWith("live", "native-bash", true);
-      expect(control).not.toHaveBeenCalledWith("live", "native-bash-b", true);
-      expect(control).not.toHaveBeenCalledWith("live", "native-bash-b", false);
+      expect(control).toHaveBeenCalledWith("live", "native-bash", true, undefined, "call-bash");
+      expect(control.mock.calls.some(([, id]) => id === "native-bash-b")).toBe(false);
       const stopped: Message = { seq: 9, role: AGENT_STATUS_ROLE, text: "", ts: null,
         result: { claudeTask: { id: "native-bash", status: "stopped" } } };
       act(() => useChatStore.setState({ bySession: { "claude/live": { ...EMPTY_SESSION, messages: [...messages, stopped] } } }));
@@ -325,7 +325,7 @@ describe("SwimlanePanel", () => {
       expect(drawer()?.textContent).toContain("Read");
       expect(drawer()?.textContent).toContain("Grep");
       await act(async () => stop().click());
-      expect(control).toHaveBeenCalledWith("live", "native-agent", true);
+      expect(control).toHaveBeenCalledWith("live", "native-agent", true, undefined, "call-agent");
     } finally {
       control.mockRestore();
     }
@@ -375,6 +375,46 @@ describe("SwimlanePanel", () => {
     }
   });
 
+  it.each([true, false])("blocks reads and stops from the previous runless task after an unbound restart (failed: %s)", async failed => {
+    const active = { engine: "claude", sessionId: "reused-task", workspacePath: "/repo" };
+    const control = vi.spyOn(ipc, "controlClaudeTask").mockResolvedValue({ output: "wrong owner" });
+    const interrupt = vi.spyOn(useChatStore.getState(), "interrupt").mockResolvedValue(true);
+    const messages: Message[] = [
+      { seq: 1, role: "tool", text: "Bash", ts: null, toolCallId: "a",
+        args: { command: "sleep 10", run_in_background: true } },
+      { seq: 2, role: AGENT_STATUS_ROLE, text: "", ts: null,
+        result: { claudeTask: { id: "t", event: "started", tool_use_id: "a", status: "running" } } },
+    ];
+    if (failed) messages.push({ seq: 3, role: AGENT_STATUS_ROLE, text: "", ts: null,
+      result: { claudeTask: { id: "t", tool_use_id: "a", status: "failed" } } });
+    messages.push(
+      { seq: 4, role: "tool", text: "Bash", ts: null, toolCallId: "b",
+        args: { command: "sleep 20", run_in_background: true } },
+      { seq: 5, role: AGENT_STATUS_ROLE, text: "", ts: null,
+        result: { claudeTask: { id: "t", event: "started", status: "running" } } },
+    );
+    try {
+      useChatStore.setState({ active, bySession: { "claude/reused-task": { ...EMPTY_SESSION, messages, streaming: true } } });
+      renderPanel();
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:1"]')!.click());
+      const buttons = [...drawer().querySelectorAll("button")].filter(button =>
+        button.textContent?.includes(i18n.t("subagents.stopAction")));
+      if (failed) {
+        expect(drawer().textContent).toContain(i18n.t("subagents.status.failed"));
+        expect(buttons).toHaveLength(0);
+      } else {
+        expect(buttons).toHaveLength(1);
+        expect(buttons[0].disabled).toBe(true);
+        await act(async () => buttons[0].click());
+      }
+      expect(control).not.toHaveBeenCalled();
+      expect(interrupt).not.toHaveBeenCalled();
+    } finally {
+      control.mockRestore();
+      interrupt.mockRestore();
+    }
+  });
+
   describe("Claude background log polling", () => {
     function setup() {
       const active = { engine: "claude", sessionId: "logs", workspacePath: "/repo" };
@@ -389,6 +429,90 @@ describe("SwimlanePanel", () => {
       const node = container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:1"]')!;
       return { key, messages, node };
     }
+
+    it("renders final TaskOutput over a sample and ignores an outstanding read", async () => {
+      vi.useFakeTimers();
+      let finish!: (value: { output: string }) => void;
+      const control = vi.spyOn(ipc, "controlClaudeTask")
+        .mockResolvedValueOnce({ output: "sample" })
+        .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+      try {
+        const { key, messages, node } = setup();
+        await act(async () => node.click());
+        act(() => disclosure(drawer()).click());
+        expect(drawer().textContent).toContain("sample");
+        await act(async () => vi.advanceTimersByTimeAsync(1000));
+        expect(control).toHaveBeenCalledTimes(2);
+
+        const final: Message = { seq: 3, role: "tool", text: "TaskOutput", ts: null,
+          args: { task_id: "native-logs" }, result: { status: "completed", stdout: "final line" } };
+        await act(async () => useChatStore.setState({
+          bySession: { [key]: { ...EMPTY_SESSION, messages: [...messages, final] } },
+        }));
+        expect(drawer().textContent).toContain("final line");
+        expect(drawer().textContent).not.toContain("sample");
+        await act(async () => finish({ output: "late poll" }));
+        await act(async () => vi.advanceTimersByTimeAsync(3000));
+        expect(control).toHaveBeenCalledTimes(2);
+        expect(drawer().textContent).toContain("final line");
+        expect(drawer().textContent).not.toContain("late poll");
+      } finally {
+        control.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it("clears a previous run's sample when a node key is reused", async () => {
+      const control = vi.spyOn(ipc, "controlClaudeTask")
+        .mockResolvedValueOnce({ output: "old sample" })
+        .mockResolvedValue({});
+      try {
+        const { key, messages, node } = setup();
+        await act(async () => node.click());
+        act(() => disclosure(drawer()).click());
+        expect(drawer().textContent).toContain("old sample");
+        const replacement = [
+          { ...messages[0], toolCallId: "new-call" },
+          { ...messages[1], result: { claudeTask: {
+            id: "native-logs", run_id: "new-run", tool_use_id: "new-call", status: "running",
+          } } },
+        ];
+        await act(async () => useChatStore.setState({
+          bySession: { [key]: { ...EMPTY_SESSION, messages: replacement } },
+        }));
+        expect(control).toHaveBeenLastCalledWith("logs", "native-logs", false, "new-run", "new-call");
+        if (disclosure(drawer()).getAttribute("aria-expanded") === "false") act(() => disclosure(drawer()).click());
+        expect(drawer().textContent).toContain("sleep 120");
+        expect(drawer().textContent).not.toContain("old sample");
+        const stop = drawer().querySelector<HTMLButtonElement>("footer button")!;
+        await act(async () => stop.click());
+        expect(control).toHaveBeenLastCalledWith("logs", "native-logs", true, "new-run", "new-call");
+      } finally { control.mockRestore(); }
+    });
+
+    it.each([true, false])("fetches a truncated output only for the original call (match %s)", async (matches) => {
+      const active = { engine: "codex", sessionId: "preview", workspacePath: "/repo" };
+      const row: Message = {
+        seq: 7, role: "tool", text: "exec_command", ts: null, toolCallId: "dev",
+        args: { command: "pnpm dev" },
+        result: { aggregatedOutput: "preview only", outputTruncated: true, exitCode: 0 },
+      };
+      const load = vi.spyOn(ipc, "loadSessionPage").mockResolvedValue({
+        messages: [{ ...row, toolCallId: matches ? "dev" : "other", result: { aggregatedOutput: "full log" } }],
+        subagentHistory: [], nextBefore: null,
+      });
+      try {
+        useChatStore.setState({ active, bySession: { "codex/preview": { ...EMPTY_SESSION, messages: [row] } } });
+        renderPanel();
+        expect(load).not.toHaveBeenCalled();
+        await act(async () => container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:7"]')!.click());
+        expect(load).toHaveBeenCalledExactlyOnceWith("codex", "preview", 1, 8);
+        act(() => disclosure(drawer()).click());
+        expect(drawer().textContent).toContain(matches ? "full log" : "preview only");
+        expect(drawer().textContent).not.toContain(matches ? "preview only" : "full log");
+        if (!matches) expect(drawer().querySelector('[role="status"]')?.textContent).toBeTruthy();
+      } finally { load.mockRestore(); }
+    });
 
     it("retries after the first timeout and shows the recovered output", async () => {
       vi.useFakeTimers();
@@ -698,7 +822,7 @@ it("moves the selected node to a single workbench drawer through Full view", asy
     act(() => useChatStore.setState({ active: other }));
     const stop = [...drawer().querySelectorAll<HTMLButtonElement>("footer button")].find((button) => button.textContent?.includes("停止"))!;
     await act(async () => stop.click());
-    expect(control).toHaveBeenCalledExactlyOnceWith("full-view", "agent-in-workbench", true);
+    expect(control).toHaveBeenCalledExactlyOnceWith("full-view", "agent-in-workbench", true, undefined, "call-agent");
   } finally {
     control.mockRestore();
   }

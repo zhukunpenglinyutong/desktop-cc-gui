@@ -14,7 +14,7 @@ import {
 import { claudeTaskReports } from "@/features/chat/components/agent-task-steps/subagent-protocol";
 import type { LoadHistoryPage } from "@/features/chat/store/context";
 import { createSessionActions } from "@/features/chat/store/sessions";
-import { EMPTY_SESSION } from "@/features/chat/store/stream";
+import { appendToolMessages, EMPTY_SESSION } from "@/features/chat/store/stream";
 import { createTabActions } from "@/features/chat/store/tabs";
 import type { ChatStore } from "@/features/chat/store/types";
 import { SwimlaneCanvas } from "@/features/subagents/components/SwimlaneCanvas";
@@ -86,6 +86,17 @@ describe("Item 4: streaming Codex partial logs stay active", () => {
     expect(settled.backgroundTasks[0]).toMatchObject({ state: "stopped", output: "ready", isPersistent: true });
     expect(settled.persistentTasks).toEqual([]);
   });
+
+  it("does not revive a previous turn's partial service when a new turn streams", () => {
+    const graph = deriveSessionRunGraph([
+      tool(1, "exec_command", { command: "pnpm dev" }, {
+        aggregatedOutput: "partial", status: "running", partialResult: true,
+      }),
+      { seq: 2, role: "user", text: "next turn", ts: null },
+    ], [], true, "codex");
+    expect(graph.backgroundTasks).toMatchObject([{ state: "stopped", output: "partial" }]);
+    expect(graph.persistentTasks).toEqual([]);
+  });
 });
 
 describe("Item 5: pinned persistent stop passes native run identity", () => {
@@ -110,6 +121,7 @@ describe("Item 5: pinned persistent stop passes native run identity", () => {
       taskId: "task1",
       nativeTaskId: "task1",
       nativeTaskRunId: "runB",
+      toolCallId: "call-b",
       nativeTaskRunAmbiguous: false,
       operation: "runCommand",
       taskType: "Bash",
@@ -141,6 +153,7 @@ describe("Item 5: pinned persistent stop passes native run identity", () => {
       _nativeTaskRunId?: string,
       _wholeSession?: boolean,
       _nativeTaskRunAmbiguous?: boolean,
+      _toolCallId?: string,
     ) => {});
     const stop: SwimlaneTaskStop = { state: undefined, pending: false, request };
     act(() => {
@@ -168,7 +181,7 @@ describe("Item 5: pinned persistent stop passes native run identity", () => {
   it("passes the native task run id and ambiguity flag exactly like the inspector", async () => {
     const { request } = renderPinned(persistentTask());
     await act(async () => pinnedStopButton().click());
-    expect(request).toHaveBeenCalledExactlyOnceWith("bg:1", "task1", "runB", false, false);
+    expect(request).toHaveBeenCalledExactlyOnceWith("bg:1", "task1", "runB", false, false, "call-b");
   });
 
   it("disables the pinned stop when the native run ownership is ambiguous", async () => {
@@ -325,14 +338,36 @@ describe("Item 8: successful TaskStop reaches run-id'd Claude reports", () => {
     expect(reports.byId.get("task1\u0000runB")?.state).toBe("active");
   });
 
-  it("only stops the uniquely active run when a reused task id is unambiguous", () => {
-    const rows = [
+  function reusedAgentRuns() {
+    return [
       { ...tool(1, "Agent", { description: "first", prompt: "a" }), toolCallId: "call-a" },
       { ...tool(2, "Agent", { description: "second", prompt: "b" }), toolCallId: "call-b" },
       claudeTask(3, { id: "task1", run_id: "runA", tool_use_id: "call-a", status: "completed" }),
-      claudeTask(4, { id: "task1", run_id: "runB", tool_use_id: "call-b", status: "running" }),
-      taskStop(5, { task_id: "task1" }),
+      claudeTask(4, { id: "task1", run_id: "runB", tool_use_id: "call-b", event: "started", status: "running" }),
     ];
+  }
+
+  it("keeps B active when the receipt has no dispatch binding after Agent id reuse", () => {
+    const rows = [...reusedAgentRuns(), taskStop(5, { task_id: "task1" })];
+    expect(deriveSessionRunGraph(rows, [], false, "claude").subagents.map((step) => step.state))
+      .toEqual(["complete", "active"]);
+  });
+
+  it("stops B using the target captured when the live TaskStop was dispatched", () => {
+    const key = "claude/reused";
+    const store = createStore<ChatStore>(() => ({
+      bySession: { [key]: { ...EMPTY_SESSION, messages: reusedAgentRuns() } },
+    }) as unknown as ChatStore);
+    appendToolMessages(store.setState, key, [
+      { text: "TaskStop", toolCallId: "stop-b", args: { task_id: "task1" } },
+    ], null);
+    const target = store.getState().bySession[key].messages.at(-1)?.claudeStopTarget;
+    expect(target).toMatchObject({ taskId: "task1", runId: "runB", toolCallId: "call-b", generation: expect.any(Number) });
+    appendToolMessages(store.setState, key, [
+      { text: "TaskStop", toolCallId: "stop-b", patch: true, result: { subtype: "success" } },
+    ], null);
+    const rows = store.getState().bySession[key].messages;
+    expect(rows.at(-1)?.claudeStopTarget).toEqual(target);
 
     const reports = claudeTaskReports(rows);
     expect(reports.byId.get("task1\u0000runA")?.state).toBe("complete");

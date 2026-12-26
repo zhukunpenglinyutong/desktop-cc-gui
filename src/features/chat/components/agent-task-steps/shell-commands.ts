@@ -1,5 +1,6 @@
+import type { Message } from "@/lib/ipc";
 import { argText, topLevelResultText } from "./history";
-import type { CommandTaskLabel } from "./types";
+import type { CommandTaskLabel, MainFlowStepState } from "./types";
 
 export function commandArgument(value: unknown): string | undefined {
   if (typeof value === "string") return value;
@@ -58,6 +59,26 @@ export function commandTitle(command: string): string | undefined {
 export function persistentCommand(command: string): boolean {
   const title = commandTitle(command);
   return title !== undefined && /(?:^| )(?:dev|watch|serve|preview|start|vite|storybook)$/.test(title);
+}
+
+/** Native history names the tool, older app-server and exec rows use the
+ * command itself (possibly truncated). Keep the wrapper for the inspector
+ * and for shell-specific quoting rules when checking an rg exit. */
+export function codexCommand(row: Message): string | undefined {
+  if (row.role !== "tool") return;
+  const title = row.text.split("·", 1)[0].trim();
+  const args = row.args && typeof row.args === "object" ? row.args as Record<string, unknown> : undefined;
+  if (args?.server || args?.tool || /^mcp__/i.test(title)) return;
+  const command = argText(commandArgument(row.args));
+  const name = title.toLowerCase().replace(/-/g, "_");
+  if (COMMAND_TOOLS.test(name) || name === "commandexecution") return command ?? title;
+  if (!title) return command;
+  if (command?.startsWith(title)) return command;
+  const { name: executable, rest } = commandHead(title);
+  if (SHELLS.test(executable) || RIPGREP.test(executable) || commandTitle(title) ||
+      (rest && commandTaskLabel(title) !== "runCommand")) {
+    return command ?? row.text.trim();
+  }
 }
 
 export function shortTaskTitle(text: string): string {
@@ -143,6 +164,15 @@ function isRipgrepSearch(command: string): boolean {
   return quote === undefined;
 }
 
+function failedExit(result: unknown, command: string | undefined, codes: number[], status: string): boolean {
+  if (codes.length > 0 && codes.every((code) => code === 1) && command &&
+      (status === "" || status === "completed" || status === "failed") && isRipgrepSearch(command)) {
+    const { output, stderr } = commandOutput(result);
+    return SHELL_LAUNCH_ERROR.test(stderr ?? "") || SHELL_LAUNCH_ERROR.test(output ?? "");
+  }
+  return codes.some((code) => code !== 0) || status === "failed";
+}
+
 export function resultIndicatesFailure(result: unknown, command?: string): boolean {
   if (!result || typeof result !== "object") return false;
   const record = result as Record<string, unknown>;
@@ -152,12 +182,52 @@ export function resultIndicatesFailure(result: unknown, command?: string): boole
       Boolean(argText(error)) || (error !== null && typeof error === "object")) return true;
   if (record.killed === true || record.signal || record.exitSignal || record.signal_code ||
       COMMAND_CRASH.test(status)) return true;
-
   const codes = [record.exitCode, record.exit_code].filter((code) => typeof code === "number");
-  if (codes.length > 0 && codes.every((code) => code === 1) && command &&
-      (status === "" || status === "completed" || status === "failed") && isRipgrepSearch(command)) {
-    const { output, stderr } = commandOutput(result);
-    return SHELL_LAUNCH_ERROR.test(stderr ?? "") || SHELL_LAUNCH_ERROR.test(output ?? "");
+  return failedExit(result, command, codes, status);
+}
+
+// Native function_call_output can be a text envelope. Only the engine header
+// carries an exit code. Never search through the command's own output.
+function historyExitCode(text: string): number | undefined {
+  const header = /^(?:Chunk ID: \S+\r?\n)?Wall time: [\d.]+ seconds\r?\nProcess exited with code (-?\d+)\r?\n(?:Original token count: \d+\r?\n)?Output:/.exec(text)
+    ?? /^Exit code: (-?\d+)\r?\nWall time: [\d.]+ seconds\r?\nOutput:/.exec(text);
+  return header ? Number(header[1]) : undefined;
+}
+
+/** Mirrors codex_app's handling of placeholder error and signal fields. */
+function failurePayload(value: unknown): boolean {
+  return value === true || !!argText(value) ||
+    (value !== null && typeof value === "object" && Object.keys(value).length > 0);
+}
+
+/** A turn boundary ends activity but says nothing about the command's exit.
+ * Partial and missing receipts follow the same rule until terminal evidence arrives. */
+export function codexCommandState(
+  row: Message, isCurrentTurn: boolean, streaming: boolean,
+): MainFlowStepState | undefined {
+  const command = codexCommand(row);
+  if (!command) return;
+  const result = row.result;
+  const record = result && typeof result === "object" ? result as Record<string, unknown> : {};
+  const metadata = record.metadata && typeof record.metadata === "object"
+    ? record.metadata as Record<string, unknown> : undefined;
+  const status = argText(record.status)?.toLowerCase() ?? "";
+  const signaled = [record.signal, record.exitSignal, record.exit_signal, record.signalCode, record.signal_code]
+    .some(value => typeof value === "number" ? value !== 0 : failurePayload(value));
+  if (record.isError === true || record.is_error === true || record.success === false ||
+      failurePayload(record.error) || failurePayload(record.failure) || record.killed === true || signaled ||
+      /^(?:declined|error|errored|killed|timed_?out|timeout)$/.test(status)) return "failed";
+
+  const codes = [
+    record.exitCode, record.exit_code, metadata?.exit_code, metadata?.exitCode,
+    typeof result === "string" ? historyExitCode(result) : undefined,
+  ].filter((code): code is number => Number.isSafeInteger(code));
+  // A stale running status on a partial receipt must not mask an actual exit.
+  if (failedExit(result, command, codes, status === "failed" ? status : "")) return "failed";
+  if (/^(?:stopped|interrupted|aborted|cancelled|canceled)$/.test(status)) return "stopped";
+  if (status === "paused") return "paused";
+  if (codes.length || record.success === true || /^(?:complete|completed|done|success|succeeded)$/.test(status)) {
+    return "complete";
   }
-  return codes.some((code) => code !== 0) || status === "failed";
+  return isCurrentTurn && streaming ? "active" : "stopped";
 }

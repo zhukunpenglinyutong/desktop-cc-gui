@@ -13,7 +13,8 @@ import { ModelBadge } from "./ModelBadge";
 import { RunToolGroup } from "./RunToolGroup";
 import { SwimlaneActivity } from "./SwimlaneActivity";
 import { SwimlaneStatusIcon } from "./SwimlaneStatusIcon";
-import { SwimlaneStopButton, type SwimlaneTaskStop } from "./SwimlaneTaskStop";
+import { SwimlaneStopButton, taskControlKey, type SwimlaneTaskStop } from "./SwimlaneTaskStop";
+import { useTaskHistoryOutput } from "./use-task-history-output";
 import { TaskPromptBubble } from "./TaskPromptBubble";
 import type { SwimlaneSelection, SwimlaneViewState } from "./swimlane-node";
 
@@ -24,6 +25,10 @@ interface InspectorProps {
   stop: SwimlaneTaskStop;
   onOpenChanges: (path?: string) => void;
   onOpenWorkbench?: () => void;
+}
+
+function taskBinding(node: SwimlaneSelection) {
+  return node.lane === "subagent" ? node.agent : node.lane === "background" ? node.task : undefined;
 }
 
 export function SwimlaneInspectorFrame({ children, inspector, onClose, suspended = false }: {
@@ -38,6 +43,7 @@ export function SwimlaneInspectorFrame({ children, inspector, onClose, suspended
   const drawerRef = useRef<HTMLElement>(null);
   const detail = suspended ? undefined : inspector;
   const detailKey = detail?.node.key;
+  const binding = detail && taskBinding(detail.node);
   const scope = detail?.target;
   useLayoutEffect(() => {
     if (!detailKey) return;
@@ -84,7 +90,10 @@ export function SwimlaneInspectorFrame({ children, inspector, onClose, suspended
               data-testid="swimlane-node-detail"
               className="absolute inset-x-0 bottom-0 z-10 flex h-[40%] min-h-0 flex-col overflow-hidden rounded-t-xl border-t border-separator-border bg-background-primary-default outline-none"
             >
-              <Inspector key={JSON.stringify([scope?.engine, scope?.sessionId, scope?.workspacePath, detailKey])} {...detail} onClose={close} />
+              <Inspector key={JSON.stringify([
+                scope?.engine, scope?.sessionId, scope?.workspacePath, detailKey,
+                binding?.nativeTaskId, binding?.nativeTaskRunId, binding?.toolCallId, binding?.nativeTaskRunAmbiguous,
+              ])} {...detail} onClose={close} />
             </motion.aside>
           )}
         </AnimatePresence>
@@ -101,23 +110,19 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
   const [liveOutput, setLiveOutput] = useState<string>();
   const [liveOutputUnavailable, setLiveOutputUnavailable] = useState(false);
   const present = useIsPresent();
-  const nativeTaskId = node.lane === "subagent" ? node.agent.nativeTaskId
-    : node.lane === "background" ? node.task.nativeTaskId : undefined;
-  const nativeTaskRunId = node.lane === "subagent" ? node.agent.nativeTaskRunId
-    : node.lane === "background" ? node.task.nativeTaskRunId : undefined;
-  const nativeTaskRunAmbiguous = node.lane === "background" && node.task.nativeTaskRunAmbiguous;
-  const liveTask = present && node.lane === "background" && node.state === "active" && !nativeTaskRunAmbiguous ? nativeTaskId : undefined;
+  const { nativeTaskId, nativeTaskRunId, nativeTaskRunAmbiguous, toolCallId } = taskBinding(node) ?? {};
+  const task = present && node.lane === "background" ? node.task : undefined;
+  const history = useTaskHistoryOutput(target, task);
+  const liveTask = task?.state === "active" && !nativeTaskRunAmbiguous && toolCallId ? nativeTaskId : undefined;
   useEffect(() => {
-    if (!liveTask || target.engine !== "claude" || !target.sessionId) return;
+    if (!liveTask || !toolCallId || target.engine !== "claude" || !target.sessionId) return;
     const session = target.sessionId;
     let cancelled = false;
     let consecutiveFailures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async () => {
       try {
-        const response = nativeTaskRunId !== undefined
-          ? await ipc.controlClaudeTask(session, liveTask, false, nativeTaskRunId)
-          : await ipc.controlClaudeTask(session, liveTask, false);
+        const response = await ipc.controlClaudeTask(session, liveTask, false, nativeTaskRunId, toolCallId);
         if (cancelled) return;
         if (response?.output !== undefined) setLiveOutput(response.output);
         consecutiveFailures = 0;
@@ -130,7 +135,7 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
     };
     void refresh();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [liveTask, nativeTaskRunId, target.engine, target.sessionId]);
+  }, [liveTask, nativeTaskRunId, toolCallId, target.engine, target.sessionId]);
 
   const bodyRef = useCallback((element: HTMLDivElement | null) => {
     if (!element) return;
@@ -145,7 +150,8 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
   const engine = CLI_DISPLAY_NAMES[target.engine] ?? target.engine;
   const model = node.lane === "subagent" ? node.agent.model : undefined;
   const role = node.lane === "subagent" ? node.agent.subagentType : node.lane === "background" ? node.task.taskType : undefined;
-  const feedback = stop.state?.key === node.key ? stop.state.status : undefined;
+  const stopKey = nativeTaskId ? taskControlKey(node.key, nativeTaskId, nativeTaskRunId, toolCallId) : taskControlKey(node.key);
+  const feedback = stop.state?.key === stopKey ? stop.state.status : undefined;
   const { startedAtMs, endedAtMs } = node;
   const hasElapsed = startedAtMs !== undefined && (node.state === "active" || endedAtMs !== undefined);
 
@@ -191,6 +197,9 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
         {liveTask && liveOutputUnavailable && (
           <p role="status" className="text-caption-1-regular text-text-error-primary">{t("subagents.liveOutputUnavailable")}</p>
         )}
+        {history.error && (
+          <p role="status" className="text-caption-1-regular text-text-error-primary">{history.error}</p>
+        )}
         {node.lane === "main" && (
           <ol className="space-y-2" data-testid="swimlane-phase-steps">
             {node.phase.steps.map((step) => (
@@ -225,7 +234,8 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
           <RunToolGroup label={t("subagents.commandGroup")} defaultOpen={node.task.isPersistent && node.state === "active"} tools={[{
             ...node.task,
             label: node.title,
-            stdout: liveOutput || node.task.output,
+            stdout: (liveTask && liveOutput) || history.output || node.task.output,
+            stderr: history.stderr ?? node.task.stderr,
           }]} />
         )}
       </div>
@@ -237,7 +247,7 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
         {node.lane !== "main" && node.state === "active" && (
           <div className="ml-auto shrink-0">
             <SwimlaneStopButton stop={stop} nodeKey={node.key} nativeTaskId={nativeTaskId} nativeTaskRunId={nativeTaskRunId}
-              nativeTaskRunAmbiguous={nativeTaskRunAmbiguous} />
+              toolCallId={toolCallId} nativeTaskRunAmbiguous={nativeTaskRunAmbiguous} />
             {!nativeTaskId && sessionStreaming && <SwimlaneStopButton stop={stop} nodeKey={node.key} wholeSession />}
           </div>
         )}

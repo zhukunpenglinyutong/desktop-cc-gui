@@ -3,11 +3,14 @@ import { isBackgroundCommandTool } from "./background-tasks";
 import { argText, factsOf, isEditToolLabel, parseTimestampMs, runRowsOf } from "./history";
 import { agentState, dispatchRefsByIndex, isSubagentToolLabel } from "./subagent-protocol";
 import {
+  codexCommand,
+  codexCommandState,
   commandArgument,
   commandHead,
   commandOutput,
   commandTaskLabel,
   commandTitle,
+  persistentCommand,
   resultIndicatesFailure,
   taskToolName,
   COMMAND_TOOLS,
@@ -15,9 +18,19 @@ import {
   SHELLS,
 } from "./shell-commands";
 import { todoPayloadOf } from "./todos";
-import type { MainFlowStep } from "./types";
+import type { MainFlowStep, MainFlowStepState } from "./types";
 
-function classifyMainTool(message: Message): Pick<MainFlowStep, "kind" | "label" | "detail" | "title" | "command"> {
+type MainTool = Pick<MainFlowStep, "kind" | "label" | "detail" | "title" | "command">;
+
+function classifyCommand(command: string, detail?: string): MainTool {
+  const label = commandTaskLabel(command);
+  return {
+    kind: label === "readFiles" || label === "searchCode" ? "read" : label === "editCode" ? "edit" : "exec",
+    label, detail, command, title: commandTitle(command),
+  };
+}
+
+function classifyMainTool(message: Message): MainTool {
   const args = message.args && typeof message.args === "object" ? message.args as Record<string, unknown> : {};
   const title = message.text.split("·")[0].trim();
   const executable = commandHead(title).name;
@@ -31,14 +44,7 @@ function classifyMainTool(message: Message): Pick<MainFlowStep, "kind" | "label"
     typeof message.args === "string" ? message.args : JSON.stringify(message.args, null, 2),
   ].filter(Boolean))].join("\n");
 
-  const classifyCommand = (value: string): ReturnType<typeof classifyMainTool> => {
-    const label = commandTaskLabel(value);
-    return {
-      kind: label === "readFiles" || label === "searchCode" ? "read" : label === "editCode" ? "edit" : "exec",
-      label, detail, command: value, title: commandTitle(value),
-    };
-  };
-  if (shell || RIPGREP.test(executable)) return classifyCommand(command ?? title);
+  if (shell || RIPGREP.test(executable)) return classifyCommand(command ?? title, detail);
 
   // Codex app-server supplies args.tool. Older transcripts and other engines
   // put the MCP namespace directly in the tool label.
@@ -55,7 +61,7 @@ function classifyMainTool(message: Message): Pick<MainFlowStep, "kind" | "label"
   }
   // codex exec puts the full command in the tool payload, without a tool name.
   if (command && (input !== undefined || command.startsWith(title))) {
-    return classifyCommand(command);
+    return classifyCommand(command, detail);
   }
   return { kind: "tool", label: "callTool", detail };
 }
@@ -85,9 +91,25 @@ function isTodoOrControlTool(message: Message): boolean {
   ].includes(head);
 }
 
+function defaultStepState(
+  row: Message, command: string | undefined, streaming: boolean, followed: boolean, dispatch: boolean,
+): MainFlowStepState {
+  const result = row.result && typeof row.result === "object" ? row.result as Record<string, unknown> : undefined;
+  const reported = agentState(result?.status);
+  if (resultIndicatesFailure(row.result, command)) return "failed";
+  if (reported === "paused" || reported === "stopped") return reported;
+  if (typeof result?.exitCode === "number" || typeof result?.exit_code === "number") return "complete";
+  if (result?.partialResult === true && (reported === undefined || reported === "active")) {
+    return streaming ? "active" : "stopped";
+  }
+  const complete = !streaming || dispatch ||
+    (reported !== "active" && (row.result != null || (!row.toolCallId && followed)));
+  return complete ? "complete" : "active";
+}
+
 /** Keep individual operations for the inspector. The canvas groups them into phases. */
 export function deriveMainFlowSteps(
-  messages: Message[], streaming: boolean, backgroundSeqs?: ReadonlySet<number>,
+  messages: Message[], streaming: boolean, backgroundSeqs?: ReadonlySet<number>, engine?: string,
 ): MainFlowStep[] {
   const { turnStart, tools } = runRowsOf(messages);
   const steps: MainFlowStep[] = [];
@@ -99,9 +121,14 @@ export function deriveMainFlowSteps(
 
     const dispatch = isSubagentToolLabel(row.text) ||
       (facts.refs ??= dispatchRefsByIndex(row.args)).some((ref) => ref !== undefined);
-    const classification: ReturnType<typeof classifyMainTool> = dispatch
-      ? { kind: "dispatch" as const, label: "dispatchAgents" as const }
+    const codex = !dispatch && engine === "codex" ? codexCommand(row) : undefined;
+    if (codex && persistentCommand(codex)) continue;
+    // Only cache engine-independent facts. A raw legacy title needs a
+    // command classification even when the row has no arguments.
+    const base: MainTool = dispatch
+      ? { kind: "dispatch", label: "dispatchAgents" }
       : (facts.mainTool ??= classifyMainTool(row));
+    const classification = codex && codex !== base.command ? classifyCommand(codex, base.detail) : base;
     const args = row.args && typeof row.args === "object" ? row.args as Record<string, unknown> : {};
     const nested = args.arguments && typeof args.arguments === "object" ? args.arguments as Record<string, unknown> : args;
     const path = row.path ?? argText(nested.file_path) ?? argText(nested.filePath) ?? argText(nested.path);
@@ -110,26 +137,11 @@ export function deriveMainFlowSteps(
     const startedAtMs = parseTimestampMs(row.ts);
     const next = messages[index + 1];
     const nextTime = next ? parseTimestampMs(next.ts) : undefined;
-    const resultRecord = row.result && typeof row.result === "object"
-      ? row.result as Record<string, unknown> : undefined;
-    const reported = resultRecord ? agentState(resultRecord.status) : undefined;
-    const complete = !streaming || (reported !== "active" &&
-      (row.result != null || (!row.toolCallId && index < messages.length - 1))) || dispatch;
     const command = classification.kind === "dispatch"
       ? undefined
       : classification.command ?? commandArgument(row.args) ?? row.text.split("·")[0].trim();
-    const partialResult = resultRecord?.partialResult === true;
-    const hasExitCode = !!resultRecord &&
-      ["exitCode", "exit_code"].some((key) => typeof resultRecord[key] === "number");
-    const state = resultIndicatesFailure(row.result, command)
-      ? "failed"
-      : reported === "paused" || reported === "stopped"
-        ? reported
-        : hasExitCode
-          ? "complete"
-          : partialResult && (reported === undefined || reported === "active")
-            ? streaming ? "active" : "stopped"
-            : complete ? "complete" : "active";
+    const state = (codex ? codexCommandState(row, index >= turnStart, streaming) : undefined)
+      ?? defaultStepState(row, command, streaming, index < messages.length - 1, dispatch);
     const { output, stderr } = dispatch ? {} : commandOutput(row.result);
     const result = output ?? (!dispatch && row.result != null && typeof row.result === "object"
       ? JSON.stringify(row.result, null, 2) : undefined);

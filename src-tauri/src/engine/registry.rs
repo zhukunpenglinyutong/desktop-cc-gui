@@ -1,6 +1,7 @@
 //! Live engine child-process registry: session/run-id keyed entries,
 //! interrupt routing, and teardown sweeps.
 
+use super::activity::{self, ClaudeTaskOwner};
 use super::reader::READER_SETTLE_GRACE;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -201,6 +202,10 @@ impl ProcessRegistry {
 
     /// app-server 回合在回复前结束时，唤醒仍在等待的答题命令。
     pub(crate) fn settle_pending_rpc_replies(&self, run_id: &str) {
+        self.reject_pending_rpc_replies(run_id, "The CLI exited before acknowledging the request");
+    }
+
+    fn reject_pending_rpc_replies(&self, run_id: &str, reason: &str) {
         let pending = match self.1.lock() {
             Ok(mut pending) => {
                 let keys: Vec<_> = pending
@@ -215,9 +220,7 @@ impl ProcessRegistry {
             Err(_) => return,
         };
         for sender in pending {
-            let _ = sender.send(Err(
-                "The CLI exited before acknowledging the request".to_string(),
-            ));
+            let _ = sender.send(Err(reason.to_string()));
         }
     }
 
@@ -316,6 +319,77 @@ impl ProcessRegistry {
                 .await
                 .map_err(|e| format!("write to the session's stdin: {e}"))
         }
+    }
+
+    /// Acquire the pipe first. On every poll (including after backpressure),
+    /// serialize the actual write with both alias changes and task events.
+    /// No synchronous guard survives a Pending, or the wait for an RPC reply.
+    pub(crate) async fn write_claude_task_if_owned(
+        &self,
+        session_id: &str,
+        expected: &ChildEntry,
+        owner: &ClaudeTaskOwner,
+        mut line: String,
+    ) -> Result<(), String> {
+        use std::pin::Pin;
+        use std::task::Poll;
+        use tokio::io::AsyncWrite;
+
+        // A cancelled or failed short write must never leave an unterminated
+        // request for a later writer to complete.
+        struct Frame<'a> {
+            pipe: &'a mut Option<tokio::process::ChildStdin>,
+            partial: bool,
+        }
+        impl Drop for Frame<'_> {
+            fn drop(&mut self) {
+                if self.partial {
+                    self.pipe.take();
+                }
+            }
+        }
+
+        let stdin = expected.stdin.as_ref().ok_or("the session is no longer accepting input")?;
+        let mut guard = stdin.lock().await;
+        let mut frame = Frame { pipe: &mut guard, partial: false };
+        line.push('\n');
+        let mut bytes = line.as_bytes();
+        let matches = |entry: &ChildEntry| {
+            entry.run_id == expected.run_id
+                && entry.pid == expected.pid
+                && Arc::ptr_eq(&entry.killed, &expected.killed)
+                && entry.stdin.as_ref().is_some_and(|s| Arc::ptr_eq(s, stdin))
+                && match (&entry.child, &expected.child) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        };
+        while !bytes.is_empty() {
+            let written = std::future::poll_fn(|cx| {
+                let ended = || Poll::Ready(Err("The CLI task has ended".to_string()));
+                let Ok(map) = self.0.lock() else { return ended() };
+                if !map.get(session_id).is_some_and(matches)
+                    || !map.get(&expected.run_id).is_some_and(matches)
+                    || expected.killed.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return ended();
+                }
+                activity::with_claude_owner(&expected.run_id, owner, || {
+                    let Some(handle) = frame.pipe.as_mut() else {
+                        return Poll::Ready(Err("the session's stdin is already closed".into()));
+                    };
+                    Pin::new(handle).poll_write(cx, bytes)
+                        .map_err(|e| format!("write to the session's stdin: {e}"))
+                }).unwrap_or_else(ended)
+            }).await?;
+            if written == 0 {
+                return Err("write to the session's stdin: failed to write whole buffer".into());
+            }
+            bytes = &bytes[written..];
+            frame.partial = !bytes.is_empty();
+        }
+        Ok(())
     }
 
     /// Close a run's interactive stdin: the CLI treats EOF as the end of the
@@ -474,6 +548,10 @@ impl ProcessRegistry {
             return Err("CCGUI_FOLLOWUP_CHANGED".into());
         }
         if reuse {
+            activity::handoff_claude(old, new, previous.pid);
+            // Replies are routed by visible turn id. Wake any caller still
+            // waiting on the retired route before making the next one live.
+            self.reject_pending_rpc_replies(old, "The CLI stopped accepting task requests");
             next.child = previous.child;
             next.pid = previous.pid;
             next.stdin = previous.stdin;
@@ -672,7 +750,16 @@ impl ProcessRegistry {
     /// several parallel runs must all die on a single stop, or the survivors
     /// keep streaming and fight the next run over the session file.
     pub fn kill(self: &Arc<Self>, key: &str) -> bool {
-        let mut entries: Vec<(
+        let confirmations = self.kill_per_run(key);
+        // The IPC contract is boolean. A run key acknowledges only itself.
+        // A session alias can acknowledge the group only on full success.
+        confirmations.get(key).copied().unwrap_or_else(|| {
+            !confirmations.is_empty() && confirmations.values().all(|accepted| *accepted)
+        })
+    }
+
+    pub fn kill_per_run(self: &Arc<Self>, key: &str) -> HashMap<String, bool> {
+        let entries: Vec<(
             u32,
             String,
             Option<Arc<TokioMutex<tokio::process::Child>>>,
@@ -688,7 +775,7 @@ impl ProcessRegistry {
                     process.resume.take();
                     Some(&process.entry)
                 });
-                let mut seen_pids = std::collections::HashSet::new();
+                let mut seen = HashSet::new();
                 map.iter()
                     .filter(|(k, e)| *k == key || e.run_id == key)
                     .map(|(_, entry)| entry)
@@ -697,7 +784,7 @@ impl ProcessRegistry {
                         // A parked child may be handing off to a pid-0 reservation.
                         // Mark both before releasing the registry locks.
                         entry.killed.store(true, std::sync::atomic::Ordering::SeqCst);
-                        seen_pids.insert(entry.pid)
+                        seen.insert((entry.run_id.clone(), entry.pid))
                     })
                     .map(|e| {
                         (
@@ -712,17 +799,19 @@ impl ProcessRegistry {
             }
             Err(_) => Vec::new(),
         };
-        // The registry keys one child under BOTH its session id and run id
-        // (rekey copies): de-duplicate by pid so one stop fires one
-        // taskkill, not one per key.
-        entries.sort_by_key(|(pid, _, _, _, _)| *pid);
-        entries.dedup_by_key(|(pid, _, _, _, _)| *pid);
-        // No Iterator::any here: it short-circuits on the first true, which
-        // would leave every later parallel run alive — the exact bug this
-        // aggregate kill exists to fix.
-        let mut killed_any = false;
-        for (pid, _, child, killed, _) in &entries {
-            killed_any |= Self::kill_entry(child.as_ref(), *pid, killed);
+        // Never short-circuit: a rejected stop must not skip another run.
+        // Reservations share pid zero and each needs its own confirmation.
+        let mut confirmations = HashMap::new();
+        let mut signalled = HashMap::new();
+        for (pid, run_id, child, killed, _) in &entries {
+            let accepted = if let Some(child) = child {
+                *signalled.entry(*pid).or_insert_with(|| Self::kill_entry(Some(child), *pid, killed))
+            } else {
+                Self::kill_entry(None, *pid, killed)
+            };
+            confirmations.entry(run_id.clone())
+                .and_modify(|ok| *ok &= accepted)
+                .or_insert(accepted);
         }
         // Backstop for a child that ignores SIGKILL (uninterruptible
         // sleep): its reader parks on wait() after EOF, pinning the Arcs it
@@ -747,7 +836,7 @@ impl ProcessRegistry {
                 });
             }
         }
-        killed_any
+        confirmations
     }
 
     pub fn kill_all(&self) {
@@ -1182,6 +1271,115 @@ mod registry_tests {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn task_event(run: &str, call: &str, status: &str) {
+        let details = serde_json::json!({"event":"started","tool_use_id":call,"run_id":call});
+        activity::observe(run, "claude", &super::super::EngineEvent::ClaudeTask {
+            id: "task".into(),
+            status: status.into(),
+            details: details.as_object().unwrap().clone(),
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn claude_waiting_control_rechecks_after_permission_and_cleans_rpc() {
+        use super::super::control_claude_task_in_registry;
+        use std::future::Future;
+        for change in ["cancel", "replace", "rebind", "generation", "end", "timeout", "drop", "closed"] {
+            let registry = ProcessRegistry::default();
+            let run = format!("claude-check-{change}");
+            let mut entry = stub_entry(&run, 10);
+            let stdin = Arc::new(TokioMutex::new(None));
+            entry.stdin = Some(stdin.clone());
+            registry.insert(run.clone(), entry.clone());
+            registry.rekey(&run, "session".into());
+            activity::begin(&run, "claude", 10);
+            task_event(&run, "a", "running");
+            let permit = stdin.lock().await;
+            let mut request = Box::pin(control_claude_task_in_registry(
+                &registry, "session", "task", Some("a"), true, Some("a"),
+            ));
+            // Poll once, deterministically parking after the initial snapshot.
+            std::future::poll_fn(|cx| {
+                assert!(request.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            }).await;
+            assert_eq!(registry.1.lock().unwrap().len(), 1);
+            match change {
+                "cancel" => entry.killed.store(true, std::sync::atomic::Ordering::SeqCst),
+                "replace" => {
+                    // Recycled pid, same run id and even the same stdin.
+                    let mut next = entry.clone();
+                    next.killed = Arc::default();
+                    registry.insert(run.clone(), next.clone());
+                    registry.insert("session".into(), next);
+                }
+                "rebind" => registry.insert("session".into(), stub_entry("new", 11)),
+                "generation" => {
+                    activity::end(&run);
+                    activity::begin(&run, "claude", 10);
+                    task_event(&run, "a", "running");
+                }
+                "end" => task_event(&run, "a", "completed"),
+                "timeout" => tokio::time::advance(std::time::Duration::from_secs(4)).await,
+                "drop" | "closed" => {}
+                _ => unreachable!(),
+            }
+            if change == "drop" {
+                drop(request);
+            } else {
+                if change != "timeout" {
+                    drop(permit);
+                }
+                let expected = match change {
+                    "timeout" => "The CLI task did not respond",
+                    "closed" => "the session's stdin is already closed",
+                    _ => "The CLI task has ended",
+                };
+                assert_eq!(request.await.unwrap_err(), expected, "{change}");
+            }
+            assert!(registry.1.lock().unwrap().is_empty(), "{change}");
+            activity::end(&run);
+        }
+    }
+
+    #[test]
+    fn claude_only_the_same_process_inherits_ownership() {
+        for reuse in [true, false] {
+            let old = "claude-ownership-old";
+            let new = "claude-ownership-new";
+            let registry = ProcessRegistry::default();
+            registry.insert(old.into(), stub_entry(old, 101));
+            registry.rekey(old, "session".into());
+            registry.insert(new.into(), stub_entry(new, 0));
+            activity::begin(old, "claude", 101);
+            task_event(old, "a", "running");
+            let owner = activity::claude_task_owner(old, "task").unwrap();
+            registry.switch_claude_turn("session", old, new, reuse).unwrap();
+            assert_eq!(activity::claude_task_owner(new, "task"), reuse.then_some(owner));
+            assert_eq!(activity::claude_task_owner(old, "task").is_some(), !reuse);
+            activity::end(old);
+            activity::end(new);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_confirmation_is_specific_to_each_run() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let mut child = tokio::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+            .args(if cfg!(windows) { ["/c", "exit 0"] } else { ["-c", "exit 0"] })
+            .spawn().unwrap();
+        let mut ended = stub_entry("requested", child.id().unwrap());
+        child.wait().await.unwrap();
+        ended.child = Some(Arc::new(TokioMutex::new(child)));
+        registry.insert("alias".into(), ended);
+        registry.insert("requested".into(), stub_entry("other", 0));
+        let results = registry.kill_per_run("requested");
+        assert_eq!(results["other"], true);
+        assert_eq!(results["requested"], false);
+        assert!(!registry.kill("requested"), "a sibling cannot acknowledge this run");
+        registry.remove_if_pid("alias", registry.get("alias").unwrap().pid);
     }
 
     #[test]

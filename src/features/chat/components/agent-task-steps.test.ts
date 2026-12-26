@@ -41,6 +41,102 @@ describe("merged edit receipts", () => {
 });
 
 describe("native Claude task reports", () => {
+  it.each(["Agent", "Bash"])("isolates %s runless starts, including an unbound successor", (kind) => {
+    const dispatch = (seq: number, toolCallId: string) => ({
+      ...tool(seq, kind, { description: toolCallId, command: "sleep 5", run_in_background: true }), toolCallId,
+    });
+    const rows = [
+      dispatch(1, "old"),
+      claudeTask(2, { id: "t", event: "started", tool_use_id: "old", status: "running" }),
+      claudeTask(3, { id: "t", status: "completed" }),
+      dispatch(4, "new"),
+      claudeTask(5, { id: "t", event: "started", status: "running" }),
+    ];
+    const project = (messages: Message[]) => {
+      const graph = deriveSessionRunGraph(messages, [], true, "claude");
+      return kind === "Agent" ? graph.subagents : graph.backgroundTasks;
+    };
+    const unbound = project(rows);
+    expect(unbound[0]).toMatchObject({ state: "complete", toolCallId: "old" });
+    expect(unbound[1].nativeTaskId).toBeUndefined();
+    const bound = project([...rows.slice(0, 4),
+      claudeTask(5, { id: "t", event: "started", tool_use_id: "new", status: "running" }),
+      tool(6, "TaskStop", { task_id: "t" }, "stopped"),
+    ]);
+    expect(bound).toMatchObject([
+      { state: "complete", toolCallId: "old" },
+      { state: "active", toolCallId: "new", nativeTaskId: "t" },
+    ]);
+  });
+
+  it.each(["Agent", "Bash"])("orders a patched %s failure after earlier running telemetry", (kind) => {
+    const rows = [
+      { ...tool(1, kind, { command: "sleep 10", run_in_background: true }, {
+        isError: true, output: "command failed",
+      }), toolCallId: "launch", receiptOrder: 3 },
+      { ...claudeTask(2, { id: "t", tool_use_id: "launch", status: "running" }), receiptOrder: 2 },
+    ];
+    const graph = deriveSessionRunGraph(rows, [], true, "claude");
+    expect(kind === "Agent" ? graph.subagents : graph.backgroundTasks).toMatchObject([
+      { state: "failed", toolCallId: "launch", nativeTaskId: "t" },
+    ]);
+    expect(graph.activeCount).toBe(0);
+  });
+
+  it.each(["Agent", "Bash"])("keeps a delayed %s stop on the dispatch generation across reuse", (kind) => {
+    const start = (seq: number, call: string) => ({
+      ...tool(seq, kind, { description: call, command: "sleep 2", run_in_background: true }), toolCallId: call,
+    });
+    const rows = [
+      start(1, "a"),
+      claudeTask(2, { id: "t", event: "started", tool_use_id: "a", status: "running" }),
+      { ...tool(3, "TaskStop", { task_id: "t" }, "stopped"), toolCallId: "stop-a", receiptOrder: 6 },
+      start(4, "b"),
+      claudeTask(5, { id: "t", event: "started", tool_use_id: "b", status: "running" }),
+    ];
+    const project = (messages: Message[]) => {
+      const graph = deriveSessionRunGraph(messages, [], true, "claude");
+      return kind === "Agent" ? graph.subagents : graph.backgroundTasks;
+    };
+    expect(project(rows)).toMatchObject([
+      { state: "active", nativeTaskRunAmbiguous: true, toolCallId: "a" },
+      { state: "active", nativeTaskRunAmbiguous: false, toolCallId: "b" },
+    ]);
+    const claudeStopTarget = { taskId: "t", toolCallId: "a", generation: 1 };
+    expect(project(rows.map((row) => row.seq === 3 ? { ...row, claudeStopTarget } : row))
+      .map(({ state }) => state)).toEqual(["stopped", "active"]);
+  });
+
+  it("applies only the captured generation's TaskOutput, in receipt order", () => {
+    const rows = [
+      { ...tool(1, "Bash", { command: "sleep 5", run_in_background: true }), toolCallId: "a" },
+      claudeTask(2, { id: "t", run_id: "A", tool_use_id: "a", status: "completed" }),
+      { ...tool(3, "Bash", { command: "sleep 6", run_in_background: true }), toolCallId: "b" },
+      claudeTask(4, { id: "t", run_id: "B", tool_use_id: "b", status: "running" }),
+    ];
+    const receipt = tool(5, "TaskOutput", { task_id: "t" }, { status: "completed", stdout: "final line" });
+    const target = { taskId: "t", runId: "B", toolCallId: "b", generation: 2 };
+    const tasks = (row: Message) => deriveSessionRunGraph([...rows, row], [], true, "claude").backgroundTasks;
+    for (const claudeStopTarget of [undefined, { ...target, generation: 1 }, { ...target, toolCallId: "a" }]) {
+      expect(tasks({ ...receipt, claudeStopTarget }).map(({ state, output }) => [state, output]))
+        .toEqual([["complete", undefined], ["active", undefined]]);
+    }
+    expect(tasks({ ...receipt, claudeStopTarget: target })[1]).toMatchObject({ state: "complete", output: "final line" });
+    expect(tasks({ ...receipt, args: { task_id: "t", run_id: "A" }, claudeStopTarget: target })[0].output).toBe("final line");
+  });
+
+  it("uses receipt order for TaskOutput and TaskStop patches on earlier rows", () => {
+    const dispatch = { ...tool(1, "Bash", { command: "sleep 2", run_in_background: true }), toolCallId: "a" };
+    const running = { ...claudeTask(2, { id: "t", tool_use_id: "a", status: "running" }), receiptOrder: 2 };
+    const output = { ...tool(3, "TaskOutput", { task_id: "t" }, { stdout: "final line", status: "completed" }), receiptOrder: 5 };
+    const stop = { ...tool(4, "TaskStop", { task_id: "t" }, "stopped"), receiptOrder: 4 };
+    const project = (messages: Message[]) => deriveSessionRunGraph(messages, [], false, "claude").backgroundTasks[0];
+    expect(project([dispatch, running, output, stop])).toMatchObject({ state: "complete", output: "final line" });
+    expect(project([dispatch, running, { ...output, receiptOrder: 3 }, stop])).toMatchObject({
+      state: "stopped", output: "final line",
+    });
+  });
+
   it("never authorizes native control using another task id found in command output", () => {
     const rows = [
       { ...tool(1, "Bash", { command: "pnpm test", run_in_background: true }, "id: bgB"), toolCallId: "callA" },

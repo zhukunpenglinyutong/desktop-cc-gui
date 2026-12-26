@@ -18,14 +18,7 @@ pub struct ClaudeEngine {
     /// denials resolve the real denied path from here instead of scraping
     /// the free-text error.
     tool_paths: Mutex<HashMap<String, String>>,
-    /// Claude tasks currently reported as running by task lifecycle events or
-    /// the latest complete background-task roster.
-    running_background_tasks: Mutex<HashMap<String, Option<String>>>,
-    /// Latest lifecycle status for metadata-only task updates, scoped per `(task_id, run_id)`.
-    task_statuses: Mutex<HashMap<(String, Option<String>), String>>,
-    /// Most recent `run_id` seen at `task_started`/`task_progress` for a given `task_id`,
-    /// used only when a metadata-only update omits `run_id`.
-    latest_task_runs: Mutex<HashMap<String, Option<String>>>,
+    tasks: Mutex<TaskLedger>,
     /// Post-compaction remaining context tokens from `compact_boundary` event,
     /// used to report accurate post-compaction usage instead of the turn's billing usage.
     compact_post_tokens: Mutex<Option<i64>>,
@@ -88,31 +81,196 @@ impl ClaudeEngine {
             pending_tool_json: Mutex::new(HashMap::new()),
             tool_names: Mutex::new(HashMap::new()),
             tool_paths: Mutex::new(HashMap::new()),
-            running_background_tasks: Mutex::new(HashMap::new()),
-            task_statuses: Mutex::new(HashMap::new()),
-            latest_task_runs: Mutex::new(HashMap::new()),
+            tasks: Mutex::default(),
             compact_post_tokens: Mutex::new(None),
             stopped_task_result_pending: Mutex::new(false),
         }
     }
 
-    fn resolve_task_run_id(&self, task_id: &str, event_run_id: Option<String>) -> Option<String> {
-        if event_run_id.is_some() {
-            return event_run_id;
+}
+
+/// Process-local lifecycle data. A task id is reusable, and a run id may
+/// disappear from snapshots. Never borrow a different call's identity.
+#[derive(Clone, Debug)]
+struct TaskReport {
+    run: Option<String>,
+    call: Option<String>,
+    status: String,
+    background: bool,
+}
+
+impl TaskReport {
+    fn live(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "paused")
+    }
+
+    fn stopped(&self, id: &str, out: &mut Vec<EngineEvent>) {
+        let mut value = serde_json::json!({"task_id": id, "run_id": self.run, "tool_use_id": self.call});
+        value["is_backgrounded"] = Value::Bool(self.background);
+        push_task_report(&value, "stopped", None, out);
+    }
+}
+
+#[derive(Default)]
+struct TaskLedger {
+    current: HashMap<String, TaskReport>,
+    // A known run is final even when the next report names a different
+    // call. Without a native run id the call itself identifies the run.
+    retired: std::collections::VecDeque<(String, TaskReport)>,
+}
+
+impl TaskLedger {
+    fn retire(&mut self, id: &str, task: TaskReport) {
+        if self.retired.len() == 256 {
+            let (expired, old) = self.retired.pop_front().unwrap();
+            if self.current.get(&expired).is_some_and(|t| {
+                !t.live() && t.run == old.run && t.call == old.call
+            }) {
+                self.current.remove(&expired);
+            }
         }
-        let active = self
-            .running_background_tasks
-            .lock()
-            .ok()
-            .and_then(|running| running.get(task_id).cloned());
-        if let Some(active_run_id) = active {
-            return active_run_id;
+        self.retired.push_back((id.into(), task));
+    }
+
+    fn report(&mut self, mut value: Value, roster: bool, out: &mut Vec<EngineEvent>) -> bool {
+        let subtype = value["subtype"].as_str().unwrap_or_default().to_owned();
+        let started = subtype == "task_started";
+        if subtype == "task_updated" {
+            if let Some(Value::Object(patch)) = value.get_mut("patch").map(Value::take) {
+                for (key, field) in patch {
+                    if matches!(key.as_str(), "task_id" | "run_id" | "tool_use_id")
+                        && !value[&key].is_null() && value[&key] != field
+                    {
+                        return false;
+                    }
+                    value[key] = field;
+                }
+            }
         }
-        self.latest_task_runs
-            .lock()
-            .ok()
-            .and_then(|latest| latest.get(task_id).cloned())
-            .flatten()
+        let Some(id) = value["task_id"].as_str().filter(|id| !id.trim().is_empty()).map(str::to_owned) else {
+            return false;
+        };
+        let nonempty = |key: &str| {
+            value[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|field| !field.is_empty())
+                .map(str::to_owned)
+        };
+        let mut run = nonempty("run_id");
+        let mut call = nonempty("tool_use_id");
+        let previous = self.current.get(&id);
+        let mut replacing = false;
+        if let Some(old) = previous {
+            if run.is_some() && run == old.run && call.is_none() {
+                call.clone_from(&old.call);
+                if let Some(call) = &call {
+                    value["tool_use_id"] = Value::String(call.clone());
+                }
+            }
+            // Starts and explicit roster replacements may establish a new
+            // generation. Progress, patches and notifications never can.
+            let different_run = run.is_some() && old.run.is_some() && run != old.run;
+            let different_call = old.call.is_some() && call != old.call;
+            if different_call && ((roster && call.is_none() && !different_run)
+                || (run.is_some() && run == old.run)) {
+                return false;
+            }
+            if run.is_none() && call == old.call && (call.is_some() || (!roster && !started)) {
+                run.clone_from(&old.run);
+                if let Some(run) = &run {
+                    value["run_id"] = Value::String(run.clone());
+                }
+            }
+            replacing = different_run || different_call || (run.is_none() && old.run.is_some())
+                || (started && !old.live() && run.is_none() && call.is_none())
+                || (!old.live() && (run != old.run || call != old.call));
+            if replacing && !(started || roster) {
+                // An explicit terminal for a superseded run can still settle
+                // its own card. It never arms a stop or changes the live run.
+                if let Some(status @ ("completed" | "failed" | "stopped")) = value["status"].as_str() {
+                    if run.is_some() && self.retired.iter().any(|(prior_id, prior)| {
+                        prior_id == &id && prior.run == run && (call.is_none() || call == prior.call)
+                    }) {
+                        push_task_report(&value, status, None, out);
+                    }
+                }
+                return false;
+            }
+        }
+        let same = previous.filter(|_| !replacing);
+        let status = if started || subtype == "task_progress" {
+            "running"
+        } else if let Some(status) = value["status"].as_str() {
+            status
+        } else if roster {
+            "running"
+        } else if let Some(old) = same.filter(|_| subtype == "task_updated") {
+            &old.status
+        } else {
+            return false;
+        };
+        let task = TaskReport {
+            run,
+            call,
+            status: status.to_owned(),
+            background: roster || task_backgrounded(&value)
+                .unwrap_or_else(|| same.is_some_and(|old| old.background)),
+        };
+        let retired = self.retired.iter().any(|(prior_id, prior)| {
+            prior_id == &id && match (&prior.run, &task.run) {
+                (Some(a), Some(b)) => a == b,
+                _ => task.call.is_some() && task.call == prior.call,
+            }
+        });
+        if retired && (task.live() || same.is_none_or(|old| old.live())) {
+            return false;
+        }
+        if task.live() && same.is_some_and(|old| !old.live()) {
+            return false;
+        }
+        let arm_stop = subtype == "task_notification" && status == "stopped"
+            && previous.is_none_or(|old| old.live());
+        if let Some(old) = previous.filter(|old| replacing && old.live()) {
+            if roster {
+                old.stopped(&id, out);
+            }
+            self.retire(&id, old.clone());
+        }
+        if !task.live() && !retired {
+            self.retire(&id, task.clone());
+        }
+        push_task_report(&value, &task.status, roster.then_some(true), out);
+        self.current.insert(id, task);
+        arm_stop
+    }
+
+    fn roster(&mut self, tasks: &[Value], out: &mut Vec<EngineEvent>) {
+        let mut listed = std::collections::HashSet::new();
+        // A malformed or duplicate row cannot prove any other task ended.
+        if !tasks.iter().all(|t| t["task_id"].as_str().is_some_and(|id| {
+            !id.trim().is_empty() && listed.insert(id)
+        })) {
+            return;
+        }
+        let mut changes = Vec::new();
+        let mut removed = Vec::new();
+        for (id, task) in &mut self.current {
+            if task.background && task.status == "running" && !listed.contains(id.as_str()) {
+                task.stopped(id, &mut changes);
+                task.status = "stopped".into();
+                removed.push((id.clone(), task.clone()));
+            }
+        }
+        for (id, task) in removed {
+            self.retire(&id, task);
+        }
+        for task in tasks {
+            self.report(task.clone(), true, &mut changes);
+        }
+        let pending = self.current.values().filter(|t| t.background && t.status == "running").count();
+        out.push(EngineEvent::BackgroundTasks { pending });
+        out.extend(changes);
     }
 }
 
@@ -140,7 +298,12 @@ fn push_task_report(value: &Value, status: &str, backgrounded: Option<bool>, out
         }
     }
     for key in ["description", "summary", "task_type", "last_tool_name", "tool_use_id", "run_id"] {
-        if let Some(text) = value.get(key).and_then(Value::as_str) {
+        if let Some(text) = value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
             details.insert(key.into(), Value::String(text.to_string()));
         }
     }
@@ -471,176 +634,15 @@ impl ClaudeEngine {
                             .unwrap_or_default();
                         out.push(EngineEvent::McpServers { servers, tools });
                     }
-                } else if matches!(subtype, Some("task_started" | "task_progress")) {
-                    let started = subtype == Some("task_started");
-                    let event_run_id = value.get("run_id").and_then(Value::as_str).map(str::to_string);
-                    if let Some(task_id) = value.get("task_id").and_then(Value::as_str) {
-                        let key = (task_id.to_string(), event_run_id.clone());
-                        let known_status = self
-                            .task_statuses
-                            .lock()
-                            .ok()
-                            .and_then(|statuses| statuses.get(&key).cloned());
-                        let latest_run = self
-                            .latest_task_runs
-                            .lock()
-                            .ok()
-                            .and_then(|latest| latest.get(task_id).cloned());
-                        let superseded = latest_run.is_some()
-                            && latest_run != Some(event_run_id.clone());
-                        let terminal = known_status.as_deref().is_some_and(|status| status != "running");
-                        let late_progress = !started && (superseded || terminal);
-                        if late_progress {
-                            return;
-                        }
-                        if let Ok(mut statuses) = self.task_statuses.lock() {
-                            statuses.insert(key, "running".into());
-                        }
-                        if let Ok(mut latest) = self.latest_task_runs.lock() {
-                            if started || event_run_id.is_some() {
-                                latest.insert(task_id.to_string(), event_run_id.clone());
-                            }
-                        }
-                        if let (Some(backgrounded), Ok(mut running)) = (
-                            task_backgrounded(&value),
-                            self.running_background_tasks.lock(),
-                        ) {
-                            let current = running.get(task_id).cloned();
-                            match backgrounded {
-                                true => {
-                                    if started || event_run_id.is_some() || current.is_none() {
-                                        running.insert(task_id.to_string(), event_run_id.clone());
-                                    }
-                                }
-                                false if started || current.as_ref() == Some(&event_run_id) => {
-                                    running.remove(task_id);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    push_task_report(&value, "running", None, out);
-                } else if subtype == Some("task_updated") {
-                    if let Some(task_id) = value.get("task_id").and_then(Value::as_str) {
-                        let mut report = value.clone();
-                        if let (Some(details), Some(patch)) = (
-                            report.as_object_mut(), value.get("patch").and_then(Value::as_object),
-                        ) {
-                            for (key, value) in patch { details.insert(key.clone(), value.clone()); }
-                        }
-                        let event_run_id = report.get("run_id").and_then(Value::as_str).map(str::to_string);
-                        let had_run_id = event_run_id.is_some();
-                        let resolved_run_id = self.resolve_task_run_id(task_id, event_run_id);
-                        let status = report.get("status").and_then(Value::as_str).map(str::to_string).or_else(|| {
-                            let statuses = self.task_statuses.lock().ok()?;
-                            statuses
-                                .get(&(task_id.to_string(), resolved_run_id.clone()))
-                                .cloned()
-                        });
-                        if let Some(status) = status {
-                            if let Ok(mut statuses) = self.task_statuses.lock() {
-                                statuses.insert((task_id.to_string(), resolved_run_id.clone()), status.clone());
-                            }
-                            let backgrounded = task_backgrounded(&report);
-                            if let Ok(mut running) = self.running_background_tasks.lock() {
-                                if backgrounded == Some(false) {
-                                    running.remove(task_id);
-                                } else if status != "running" {
-                                    if running.get(task_id).is_some_and(|active| {
-                                        active == &resolved_run_id || (!had_run_id && active.is_none())
-                                    }) {
-                                        running.remove(task_id);
-                                    }
-                                } else if backgrounded == Some(true) {
-                                    running.insert(task_id.to_string(), resolved_run_id.clone());
-                                }
-                            }
-                            if !had_run_id {
-                                if let Some(run_id) = resolved_run_id.as_ref() {
-                                    if let Some(object) = report.as_object_mut() {
-                                        object.insert("run_id".into(), Value::String(run_id.clone()));
-                                    }
-                                }
-                            }
-                            push_task_report(&report, &status, None, out);
-                        }
-                    }
-                } else if subtype == Some("task_notification") {
-                    if let Some(status) = value.get("status").and_then(Value::as_str) {
-                        let event_run_id = value.get("run_id").and_then(Value::as_str).map(str::to_string);
-                        let had_run_id = event_run_id.is_some();
-                        let task_id = value.get("task_id").and_then(Value::as_str);
-                        let resolved_run_id = task_id
-                            .map(|task_id| self.resolve_task_run_id(task_id, event_run_id))
-                            .unwrap_or(None);
-                        if let Some(task_id) = task_id {
-                            if let Ok(mut statuses) = self.task_statuses.lock() {
-                                statuses.insert((task_id.to_string(), resolved_run_id.clone()), status.to_string());
-                            }
-                        }
-                        let arm_stopped_result = if let (Some(task_id), Ok(mut running)) = (
-                            task_id,
-                            self.running_background_tasks.lock(),
-                        ) {
-                            let owned = running.get(task_id).is_some_and(|active| {
-                                active == &resolved_run_id || (!had_run_id && active.is_none())
-                            });
-                            let stale_resume_stop = !owned
-                                && !running.contains_key(task_id)
-                                && status == "stopped";
-                            if owned {
-                                running.remove(task_id);
-                            }
-                            owned || stale_resume_stop
-                        } else {
-                            false
-                        };
-                        if status == "stopped" && arm_stopped_result {
-                            if let Ok(mut lock) = self.stopped_task_result_pending.lock() { *lock = true; }
-                        }
-                        let mut report = value.clone();
-                        if !had_run_id {
-                            if let Some(run_id) = resolved_run_id.as_ref() {
-                                if let Some(object) = report.as_object_mut() {
-                                    object.insert("run_id".into(), Value::String(run_id.clone()));
-                                }
-                            }
-                        }
-                        push_task_report(&report, status, None, out);
+                } else if matches!(subtype, Some("task_started" | "task_progress" | "task_updated" | "task_notification")) {
+                    let arm_stop = self.tasks.lock().unwrap_or_else(|e| e.into_inner())
+                        .report(value, false, out);
+                    if arm_stop {
+                        *self.stopped_task_result_pending.lock().unwrap_or_else(|e| e.into_inner()) = true;
                     }
                 } else if subtype == Some("background_tasks_changed") {
                     if let Some(tasks) = value.get("tasks").and_then(Value::as_array) {
-                        out.push(EngineEvent::BackgroundTasks {
-                            pending: tasks.len(),
-                        });
-                        let current = tasks.iter().filter_map(|task| {
-                            task.get("task_id").and_then(Value::as_str).map(|id| (
-                                id.to_string(), task.get("run_id").and_then(Value::as_str).map(str::to_string),
-                            ))
-                        }).collect::<HashMap<_, _>>();
-                        if let Ok(mut running) = self.running_background_tasks.lock() {
-                            for (task_id, active_run_id) in running.iter() {
-                                if !current.get(task_id).is_some_and(|run_id| run_id == active_run_id) {
-                                    if let Ok(mut statuses) = self.task_statuses.lock() {
-                                        statuses.insert((task_id.clone(), active_run_id.clone()), "stopped".into());
-                                    }
-                                    let mut report = serde_json::json!({ "task_id": task_id });
-                                    if let Some(run_id) = active_run_id { report["run_id"] = Value::String(run_id.clone()); }
-                                    push_task_report(&report, "stopped", None, out);
-                                }
-                            }
-                            *running = current.clone();
-                        }
-                        if let Ok(mut latest) = self.latest_task_runs.lock() {
-                            for (task_id, run_id) in &current {
-                                if run_id.is_some() {
-                                    latest.insert(task_id.clone(), run_id.clone());
-                                }
-                            }
-                        }
-                        for task in tasks {
-                            push_task_report(task, "running", Some(true), out);
-                        }
+                        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).roster(tasks, out);
                     }
                 } else if subtype == Some("compact_boundary") {
                     if let Some(post_tokens) = value
@@ -2466,16 +2468,13 @@ mod tests {
                 if status == "failed" && details.get("run_id").and_then(Value::as_str) == Some("runA")),
                 "{terminal_subtype} include_run_id={include_run_id}: {terminal_events:?}");
             assert!(
-                !engine.running_background_tasks.lock().unwrap().contains_key("task1"),
+                !engine.tasks.lock().unwrap().current["task1"].live(),
                 "{terminal_subtype} include_run_id={include_run_id}: terminal must clear the running task"
             );
             assert_eq!(
-                engine
-                    .task_statuses
-                    .lock()
-                    .unwrap()
-                    .get(&("task1".to_string(), Some("runA".to_string())))
-                    .map(String::as_str),
+                engine.tasks.lock().unwrap().current.get("task1")
+                    .filter(|task| task.run.as_deref() == Some("runA"))
+                    .map(|task| task.status.as_str()),
                 Some("failed"),
                 "{terminal_subtype} include_run_id={include_run_id}: terminal must be recorded under runA"
             );
@@ -2487,7 +2486,8 @@ mod tests {
             assert!(matches!(started_b.as_slice(), [EngineEvent::ClaudeTask { status, details, .. }]
                 if status == "running" && details.get("run_id").and_then(Value::as_str) == Some("runB")));
             assert_eq!(
-                engine.running_background_tasks.lock().unwrap().get("task1").cloned(),
+                engine.tasks.lock().unwrap().current.get("task1")
+                    .filter(|task| task.background && task.live()).map(|task| task.run.clone()),
                 Some(Some("runB".to_string())),
                 "{terminal_subtype} include_run_id={include_run_id}: runB must own the task"
             );
@@ -3205,6 +3205,118 @@ mod tests {
             matches!(out.as_slice(), [EngineEvent::Delta(text)] if text == "main"),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn claude_unbound_restart_revokes_the_old_call_even_without_a_terminal() {
+        use crate::engine::activity;
+        for ended in [true, false] {
+            let chat = "claude-unbound-restart";
+            let engine = ClaudeEngine::new();
+            activity::begin(chat, "claude", 42);
+            let feed = |mut frame: Value| {
+                frame["type"] = "system".into();
+                frame["task_id"] = "t".into();
+                let mut events = Vec::new();
+                engine.parse_line(&frame.to_string(), &mut events);
+                for event in &events {
+                    activity::observe(chat, "claude", event);
+                }
+                events
+            };
+            let owner = || activity::claude_task_owner(chat, "t").unwrap();
+            feed(serde_json::json!({"subtype":"task_started","tool_use_id":"a"}));
+            let first = owner();
+            if ended {
+                feed(serde_json::json!({"subtype":"task_notification","tool_use_id":"a","status":"failed"}));
+            }
+            let new = feed(serde_json::json!({"subtype":"task_started"}));
+            assert!(matches!(new.as_slice(), [EngineEvent::ClaudeTask { details, .. }]
+                if !details.contains_key("tool_use_id") && !details.contains_key("run_id")));
+            let second = owner();
+            assert_ne!(first.generation, second.generation);
+            assert_eq!(second.tool_use_id, None);
+            assert!(feed(serde_json::json!({"subtype":"task_progress","tool_use_id":"a"})).is_empty());
+            assert_eq!(owner(), second);
+            activity::end(chat);
+        }
+    }
+
+    #[test]
+    fn claude_reused_task_id_does_not_resolve_a_stale_call_to_the_latest_run() {
+        let engine = ClaudeEngine::new();
+        let parse = |value: Value| {
+            let mut events = Vec::new();
+            engine.parse_line(&value.to_string(), &mut events);
+            events
+        };
+        for call in ["a", "b"] {
+            parse(serde_json::json!({"type":"system","subtype":"task_started","task_id":"t",
+                "tool_use_id":call,"run_id":call,"is_backgrounded":true}));
+        }
+        for stale in [
+            serde_json::json!({"type":"system","subtype":"task_updated","task_id":"t",
+                "tool_use_id":"a","patch":{"status":"stopped"}}),
+            serde_json::json!({"type":"system","subtype":"task_notification","task_id":"t","status":"failed"}),
+            serde_json::json!({"type":"system","subtype":"task_progress","task_id":"t","tool_use_id":"a"}),
+        ] {
+            assert!(parse(stale).is_empty());
+        }
+        let empty = parse(serde_json::json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}));
+        assert!(matches!(empty.as_slice(), [EngineEvent::BackgroundTasks { pending: 0 },
+            EngineEvent::ClaudeTask { status, details, .. }] if status == "stopped"
+            && details["run_id"] == "b" && details["tool_use_id"] == "b"));
+    }
+
+    #[test]
+    fn claude_call_identity_survives_partial_rosters_and_pause_but_not_completion() {
+        use crate::engine::activity;
+        let run = "claude-call-identity";
+        let engine = ClaudeEngine::new();
+        activity::begin(run, "claude", 42);
+        let feed = |mut frame: Value| {
+            frame["type"] = Value::String("system".into());
+            let mut events = Vec::new();
+            engine.parse_line(&frame.to_string(), &mut events);
+            for event in &events {
+                activity::observe(run, "claude", event);
+            }
+            events
+        };
+        let owner = || activity::claude_task_owner(run, "t");
+        let start = serde_json::json!({"subtype":"task_started","task_id":"t","run_id":"r","tool_use_id":"c","is_backgrounded":true});
+        feed(start.clone());
+        let original = owner().unwrap();
+        let roster = serde_json::json!({"subtype":"background_tasks_changed","tasks":[{"task_id":"t","tool_use_id":"c"}]});
+        let snapshot = feed(roster.clone());
+        assert!(matches!(snapshot.as_slice(), [EngineEvent::BackgroundTasks { pending: 1 },
+            EngineEvent::ClaudeTask { status, details, .. }] if status == "running" && details["run_id"] == "r"));
+        for invalid in [
+            serde_json::json!({"subtype":"task_notification","task_id":"t","status":"stopped"}),
+            serde_json::json!({"subtype":"task_notification","task_id":"t","tool_use_id":"other","status":"failed"}),
+            serde_json::json!({"subtype":"task_updated","task_id":"t","tool_use_id":"c","patch":{"tool_use_id":"other","status":"completed"}}),
+            serde_json::json!({"subtype":"background_tasks_changed","tasks":[{}]}),
+        ] {
+            assert!(feed(invalid).is_empty());
+            assert_eq!(owner().as_ref(), Some(&original));
+        }
+        assert!(!*engine.stopped_task_result_pending.lock().unwrap());
+        let update = |s: &str| serde_json::json!({"subtype":"task_updated","task_id":"t","tool_use_id":"c","patch":{"status":s}});
+        feed(serde_json::json!({"subtype":"task_updated","task_id":"t","run_id":"r","patch":{"status":"paused"}}));
+        assert!(owner().is_none());
+        feed(serde_json::json!({"subtype":"task_progress","task_id":"t","run_id":"r"}));
+        assert_eq!(owner().as_ref(), Some(&original));
+        feed(update("paused"));
+        assert!(owner().is_none());
+        feed(serde_json::json!({"subtype":"background_tasks_changed","tasks":[]}));
+        feed(update("running"));
+        assert_eq!(owner().as_ref(), Some(&original));
+        feed(update("completed"));
+        for stale in [update("running"), start, roster] {
+            assert!(!feed(stale).iter().any(|e| matches!(e, EngineEvent::ClaudeTask { status, .. } if status == "running")));
+            assert!(owner().is_none());
+        }
+        activity::end(run);
     }
 
     #[test]

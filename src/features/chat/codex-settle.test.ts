@@ -136,6 +136,38 @@ describe("codex turn settling", () => {
     expect(runRouting.size).toBe(0);
   });
 
+  it.each(["session", "ack"] as const)("settles a rejected pre-ACK stop on retry after %s migration", async migration => {
+    useChatStore.getState().startNewChat(WS);
+    const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
+    const sending = useChatStore.getState().send("hello", []);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+    const requested = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    useChatStore.getState().queueMessage("later", []);
+    if (migration === "session") handleEngineEvents([{ ...ev("session", 1, "tid-1"), runId: requested }], deps());
+    vi.mocked(ipc.interruptSession).mockImplementation(async id => id === runId);
+    try {
+      await useChatStore.getState().interrupt();
+      response.resolve({ runId, sessionId: "tid-1" });
+      expect(await sending).toBe(false);
+      expect(ipc.interruptSession).toHaveBeenCalledWith(requested);
+      expect(ipc.interruptSession).toHaveBeenCalledWith(runId);
+      const state = useChatStore.getState();
+      expect(state.bySession[PENDING]).toBeUndefined();
+      expect(state.bySession[NATIVE]).toMatchObject({
+        streaming: false, interrupted: true, queuePaused: true, queue: [{ text: "later" }],
+      });
+      expect(state.streamingByKey).toEqual({});
+      expect(runRouting.size).toBe(0);
+      handleEngineEvents([ev("done", 2, {})], deps());
+      expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    } finally {
+      vi.mocked(ipc.interruptSession).mockResolvedValue(true);
+      response.resolve({ runId, sessionId: "tid-1" });
+      await sending;
+    }
+  });
+
   it("adopts a preassigned session after Stop and retries interruption without restarting it", async () => {
     useChatStore.getState().startNewChat(WS);
     const response = Promise.withResolvers<{ runId: string; sessionId: string }>();

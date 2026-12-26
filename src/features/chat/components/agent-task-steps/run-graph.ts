@@ -3,7 +3,7 @@ import { deriveBackgroundTasks } from "./background-tasks";
 import { joinedRunHistory, runRowsOf } from "./history";
 import { deriveMainFlowSteps } from "./main-flow";
 import { shortTaskTitle } from "./shell-commands";
-import { claudeTaskReports } from "./subagent-protocol";
+import { claudeTaskReports, nativeTaskBinding } from "./subagent-protocol";
 import { deriveAgentTaskSteps } from "./subagent-steps";
 import type { MainFlowStep, PhaseGroup, SessionRunGraph, SessionRunMode } from "./types";
 
@@ -76,28 +76,29 @@ export function deriveSessionRunGraph(
 
   const allHistory = joinedRunHistory(messages, subagentHistory);
   let subagents = deriveAgentTaskSteps(allHistory, streaming, engine);
-  const reports = claudeTaskReports(allHistory).byToolCall;
-  if (engine === "claude" && reports.size) {
+  if (engine === "claude" && subagents.length) {
+    const reports = claudeTaskReports(allHistory);
     const calls = new Map(runRowsOf(allHistory).tools.map(({ row }) => [row.seq, row.toolCallId]));
     subagents = subagents.map((agent) => {
       const call = agent.sourceSeq === undefined ? undefined : calls.get(agent.sourceSeq);
-      const report = call ? reports.get(call) : undefined;
-      if (!report) return agent;
+      if (!call) return agent;
+      const report = reports.byToolCall.get(call);
+      const binding = nativeTaskBinding(reports, call);
+      if (!report) return { ...agent, ...binding };
       return {
         ...agent,
-        nativeTaskId: report.id,
-        nativeTaskRunId: report.runId,
+        ...binding,
         model: report.model ?? agent.model,
         state: report.state,
         activity: agent.activity ?? report.activity,
-        result: report.state === "failed" ? report.summary ?? agent.result
-          : agent.result ?? (report.state === "complete" ? report.summary : undefined),
+        result: report.output ?? (report.state === "failed" ? report.summary ?? agent.result
+          : agent.result ?? (report.state === "complete" ? report.summary : undefined)),
         endedAtMs: report.state === "active" ? undefined : report.endedAtMs ?? agent.endedAtMs,
       };
     });
   }
   const backgroundTasks = deriveBackgroundTasks(allHistory, streaming, engine);
-  const mainSteps = deriveMainFlowSteps(messages, streaming, new Set(backgroundTasks.map((task) => task.seq)));
+  const mainSteps = deriveMainFlowSteps(messages, streaming, new Set(backgroundTasks.map((task) => task.seq)), engine);
   const phases = groupMainPhases(mainSteps);
   const persistentTasks = backgroundTasks.filter((task) => task.isPersistent && task.state === "active");
 

@@ -797,8 +797,9 @@ fn handle_item(
             }
         }
         "commandExecution" => {
-            let command = item.get("command").and_then(Value::as_str).unwrap_or("");
-            let name = row_name(command);
+            // Match the native transcript's tool label. The full command belongs
+            // in args, never in a truncated title used to identify a tool.
+            const NAME: &str = "exec_command";
             if completed {
                 let mut result = settled_command_result(item);
                 if let Some(output) = item_id.and_then(|id| view.command_output.remove(id)) {
@@ -806,7 +807,10 @@ fn handle_item(
                         result["aggregatedOutput"] = Value::String(output);
                     }
                 }
-                core.dispatch_event(state, tool_result_patch_with_id(name, Some(&result), item_id));
+                core.dispatch_event(
+                    state,
+                    tool_result_patch_with_id(NAME, Some(&result), item_id),
+                );
             } else {
                 if let Some(id) = item_id {
                     view.command_output.entry(id.to_string()).or_default();
@@ -814,7 +818,7 @@ fn handle_item(
                 core.dispatch_event(
                     state,
                     tool_call_message_with_id(
-                        name,
+                        NAME,
                         Some(&pick(item, &["command", "cwd"])),
                         item_id,
                     ),
@@ -1522,15 +1526,6 @@ fn handle_file_change(
     view.file_changes.insert(id.to_owned(), paths);
 }
 
-/// Keep the command label bounded. Pairing uses the item's original id.
-fn row_name(command: &str) -> String {
-    let name = command.trim();
-    if name.is_empty() {
-        return "tool".to_string();
-    }
-    name.chars().take(120).collect()
-}
-
 /// Copy the named keys of `value` into a fresh object, dropping absent and null
 /// ones so a tool row's args or result panel never shows empty slots.
 fn pick(value: &Value, keys: &[&str]) -> Value {
@@ -1593,8 +1588,17 @@ fn settled_item_result(item: &Value, picked: Value) -> Value {
 /// `isError: true`；对 `status: "failed"` 且 `exitCode: 1`（无信号/错误）不抢加
 /// `isError: true`，让前端泳道按命令语义区分单条 `rg` 无匹配与普通命令失败。
 fn settled_command_result(item: &Value) -> Value {
-    let mut picked = pick(item, &["aggregatedOutput", "signal", "exitSignal"]);
-    let status = item.get("status").and_then(Value::as_str);
+    let mut picked = pick(
+        item,
+        &[
+            "aggregatedOutput",
+            "stderr",
+            "signal",
+            "exitSignal",
+            "success",
+        ],
+    );
+    let status = item.get("status").and_then(Value::as_str).map(str::trim);
     let exit_code = item
         .get("exitCode")
         .and_then(Value::as_i64)
@@ -1602,22 +1606,39 @@ fn settled_command_result(item: &Value) -> Value {
     if let Some(code) = exit_code {
         picked["exitCode"] = json!(code);
     }
-    let signaled = item.get("killed").and_then(Value::as_bool) == Some(true)
-        || has_signal_value(item.get("signal"))
-        || has_signal_value(item.get("exitSignal"))
-        || has_signal_value(item.get("signal_code"));
-    if is_failure_payload(item.get("error")) {
-        picked["error"] = item["error"].clone();
+    if let Some(error) = ["error", "failure"]
+        .iter()
+        .filter_map(|key| item.get(*key))
+        .find(|value| is_failure_payload(Some(value)))
+    {
+        picked["error"] = error.clone();
     }
-    let definite_failure = status == Some("declined")
+    let signaled = [
+        "signal",
+        "exitSignal",
+        "exit_signal",
+        "signalCode",
+        "signal_code",
+    ]
+    .iter()
+    .any(|key| has_signal_value(item.get(*key)));
+    let definite_failure = matches!(
+        status,
+        Some("declined" | "error" | "errored" | "killed" | "timedOut" | "timed_out" | "timeout")
+    ) || ["killed", "isError", "is_error"]
+        .iter()
+        .any(|key| item[*key] == true)
+        || item["success"] == false
         || signaled
         || picked.get("error").is_some()
         || matches!(exit_code, Some(code) if code != 0 && code != 1)
         || (status == Some("failed") && exit_code != Some(1));
+    // An item can complete without an exit code. Keep explicit completion
+    // and interruption distinct from an output-only receipt on replay.
+    if let Some(status) = status.filter(|s| *s != "failed" || definite_failure) {
+        picked["status"] = json!(status);
+    }
     if definite_failure {
-        if let Some(status) = status {
-            picked["status"] = json!(status);
-        }
         mark_result_error(picked)
     } else {
         picked
@@ -4123,6 +4144,43 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     }
 
     #[tokio::test]
+    async fn command_title_is_stable_and_args_keep_the_full_command() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        let command = format!("pnpm dev -- {}", "测试".repeat(80));
+        handle_item(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "id": "dev", "type": "commandExecution", "command": command, "cwd": "/ws"
+            }),
+            false,
+            None,
+        );
+        handle_item(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({ "id": "dev", "type": "commandExecution", "status": "interrupted" }),
+            true,
+            None,
+        );
+        let wire = flushed(&core, &emitter);
+        assert_eq!(wire.len(), 2);
+        for (_, row) in &wire {
+            assert_eq!(row["text"], "exec_command");
+            assert_eq!(row["toolCallId"], "dev");
+        }
+        assert_eq!(
+            wire[0].1["args"],
+            json!({ "command": command, "cwd": "/ws" })
+        );
+        assert_eq!(wire[1].1["result"]["status"], "interrupted");
+    }
+
+    #[tokio::test]
     async fn command_output_stays_with_its_call_and_final_exit_status() {
         let (core, _registry, emitter) = test_core();
         let mut state = TurnState::new(None);
@@ -5143,6 +5201,33 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             pick(&img_fail, &["status", "savedPath", "failure"]),
         );
         assert_eq!(settled["isError"], json!(true));
+    }
+
+    #[test]
+    fn command_receipts_preserve_terminal_evidence_without_inventing_an_exit() {
+        for status in ["completed", "stopped", "interrupted", "cancelled", "paused"] {
+            let result = settled_command_result(&json!({ "status": status, "exitCode": null }));
+            assert_eq!(result, json!({ "status": status }));
+        }
+        assert_eq!(
+            settled_command_result(&json!({ "aggregatedOutput": "ready" })),
+            json!({ "aggregatedOutput": "ready" })
+        );
+        assert_eq!(
+            settled_command_result(&json!({ "exit_code": 0, "success": true })),
+            json!({ "exitCode": 0, "success": true })
+        );
+        for failure in [
+            json!({ "isError": true }),
+            json!({ "is_error": true }),
+            json!({ "success": false }),
+            json!({ "failure": { "message": "not started" } }),
+            json!({ "exit_signal": "SIGTERM" }),
+            json!({ "signalCode": 9 }),
+            json!({ "status": "timedOut" }),
+        ] {
+            assert_eq!(settled_command_result(&failure)["isError"], true);
+        }
     }
 
     #[test]

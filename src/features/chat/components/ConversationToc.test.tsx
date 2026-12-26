@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
+import { useBotStore } from "@/features/bots/bot-store";
 import type { Message } from "@/lib/ipc";
 import type { VirtualizerOptions } from "@tanstack/react-virtual";
 import { EMPTY_SESSION } from "../store/stream";
@@ -73,6 +74,9 @@ describe("Conversation TOC in MessageTimeline", () => {
     vi.stubGlobal("ResizeObserver", ObserverStub);
     vi.stubGlobal("IntersectionObserver", ObserverStub);
     vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+    // Changing the locale refreshes the catalog over IPC. There is no
+    // bridge here and its reconnect timer would outlive the jsdom window.
+    vi.spyOn(useBotStore.getState(), "refresh").mockResolvedValue(undefined);
     await i18n.changeLanguage("en");
     useTestVirtualizer.mockReset().mockReturnValue(virtualList);
     // Only the latest prompt has a DOM row. The preceding prompts exist
@@ -89,6 +93,7 @@ describe("Conversation TOC in MessageTimeline", () => {
     act(() => root.unmount());
     container.remove();
     vi.useRealTimers();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 

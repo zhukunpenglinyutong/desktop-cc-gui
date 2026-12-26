@@ -33,6 +33,13 @@ fn read_portable_app_home() -> Option<PathBuf> {
 static PORTABLE_HOME: std::sync::LazyLock<Option<PathBuf>> =
     std::sync::LazyLock::new(read_portable_app_home);
 
+// Integration tests link the normal library (without cfg(test)). On Windows
+// the Known Folder API ignores HOME. Only a test binary can opt in explicitly
+// in-process, without changing the user's settings or a shared portable file.
+#[cfg(all(windows, debug_assertions))]
+#[doc(hidden)]
+pub static INTEGRATION_HOME: parking_lot::RwLock<Option<PathBuf>> = parking_lot::RwLock::new(None);
+
 /// Home dir without panicking: a headless/odd environment falls back to the
 /// current directory so startup degrades instead of crashing.
 ///
@@ -43,6 +50,10 @@ static PORTABLE_HOME: std::sync::LazyLock<Option<PathBuf>> =
 /// scratch HOME and expect `~/.ccgui` under it; without this the v0.9
 /// legacy scan kept looking at the real profile and found nothing.
 pub(crate) fn home_dir() -> PathBuf {
+    #[cfg(all(windows, debug_assertions))]
+    if let Some(home) = INTEGRATION_HOME.read().as_ref() {
+        return home.clone();
+    }
     #[cfg(test)]
     {
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {

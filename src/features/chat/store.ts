@@ -45,7 +45,7 @@ const eventTeardowns: Array<() => void> = [];
  *  distro CLI) transcripts through the host's remote fetch instead of the
  *  local db lookup. `meta` is looked up from the current session catalog
  *  when not supplied (usage refresh can't key by workspace). */
-function loadHistoryPage(
+export function loadHistoryPage(
   engine: string,
   sessionId: string,
   workspacePath: string,

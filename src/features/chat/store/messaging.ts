@@ -1,4 +1,5 @@
 import { ipc } from "@/lib/ipc";
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
@@ -14,6 +15,7 @@ import {
   cancelPendingQuestions,
   drainPending,
   moveSessionFlag,
+  migratePendingStream,
   cancelRefreshCheck,
   stoppingRuns,
   patchSession,
@@ -24,6 +26,8 @@ import {
   routedRunsFor,
   rememberSettledRun,
   runRouting,
+  runOwner,
+  type SendOwner,
   settledRuns,
   setSessionFlag,
   settleLiveRows,
@@ -38,7 +42,8 @@ import {
   handleEngineEvents,
   interruptingRunTerminals,
   rejectedStopRuns,
-  type ChatEngineEvent,
+  recordTerminal,
+  type StopAttempt,
   type EngineEventDeps,
   dropRunUsage,
   firstLineTitle,
@@ -111,7 +116,13 @@ import type {
  * returned alongside the actions — init wires them into engine-event handling.
  */
 
-const supersededSettledEntries = new WeakSet<object>();
+interface PendingSend {
+  owner: SendOwner;
+  runId: string;
+  cancelled: boolean;
+  retryStop?: boolean;
+  stopping?: Promise<void>;
+}
 
 export interface MessagingDeps {
   set: StoreSet;
@@ -165,7 +176,7 @@ export function createMessagingActions(
   | "refreshSessionUsage"
 > & {
   /** After a turn ends, send the oldest queued message for that session. */
-  drainQueue: (key: string) => void;
+  drainQueue: (key: string, expectedId?: string) => false | Promise<boolean>;
   /** Flag a finished background session for the sidebar's unseen dot. */
   markUnseenIfBackground: (key: string) => void;
 } {
@@ -178,7 +189,8 @@ export function createMessagingActions(
     refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
   };
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
-  const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
+  const pendingSends = new Map<string, PendingSend>();
+  const launchesByOwner = new WeakMap<SendOwner, PendingSend>();
 
   /**
    * Send a prompt to a specific tab. Unlike the public `send` action this is
@@ -190,6 +202,7 @@ export function createMessagingActions(
     prompt: string,
     images: string[],
     options?: SendOptions,
+    intentional = !options?.onStarted,
   ): Promise<boolean> {
     if (!prompt.trim() && images.length === 0) return false;
     const composerText = prompt;
@@ -322,17 +335,11 @@ export function createMessagingActions(
     // Optimistic user message.
     const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
     const hookRunId = newId();
+    const requestedRunId = hookRunId;
+    const owner: SendOwner = { turnId: hookRunId, requestedRunId };
     const priorRoutes = new Set(routedRunsFor(key));
-    // A backend that reuses a run id for this new turn must not inherit a
-    // rejected-stop intent or prior settled state from the previous lifecycle.
-    const staleRejectedStopRuns = new Set(rejectedStopRuns);
-    const staleSettledRuns = new Map(settledRuns);
-    const staleSettledByKey = new Map<string, Set<string>>();
-    for (const [k, s] of Object.entries(get().bySession)) {
-      if (s.settledRunIds?.length) staleSettledByKey.set(k, new Set(s.settledRunIds));
-    }
     // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
-    const pendingSend = { cancelled: false, runId: hookRunId };
+    const pendingSend: PendingSend = { owner, cancelled: false, runId: requestedRunId };
     pendingSends.set(key, pendingSend);
     // Until the host acknowledges the send, it does not know this run, and a
     // refresh must not read an empty liveRuns answer as "the turn is gone".
@@ -355,6 +362,8 @@ export function createMessagingActions(
       ],
       {
         streaming: true,
+        sendOwner: owner,
+        ...(intentional && { queuePaused: false }),
         observedTurn: undefined,
         error: null,
         deliveryUncertain: false,
@@ -450,6 +459,7 @@ export function createMessagingActions(
     // session/delta/done events may outrun the send result, and unregistered
     // events would lose their runtime and afterTurn delivery.
     const lifecycle = {
+      owner,
       turnId: hookRunId,
       engine,
       sessionId: tab.sessionId,
@@ -458,11 +468,11 @@ export function createMessagingActions(
       priorTurnSettled: false,
     };
     const settleLaunch = registerPendingRunLifecycle(hookRunId, lifecycle);
+    launchesByOwner.set(owner, pendingSend);
     // Refresh independently: a slow history read must not delay sending or Stop.
     void get().refreshSessionUsage(key);
     // Stop and early events must address the same lifecycle registered above.
-    const requestedRunId = hookRunId;
-    void reapOrphanedRuns(set, routeRun(requestedRunId, key));
+    void reapOrphanedRuns(set, routeRun(requestedRunId, key, owner));
     if (agentResolveError) {
       patchSession(set, key, { error: agentResolveError });
     }
@@ -472,7 +482,6 @@ export function createMessagingActions(
       // failed spawn), so the system-wide hotkey never outlives the run.
       setComputerUseShortcut(true);
     }
-    let resolvedRunId: string | undefined;
     try {
       // Read-only launch observation, after the lifecycle registration so a
       // fast engine's events cannot precede it, and before the send so the
@@ -506,7 +515,10 @@ export function createMessagingActions(
         computerUse: options?.computerUse === true,
         memoryBot: memoryToolAvailable ? pinnedBot.id : null,
       });
-      resolvedRunId = result.runId;
+      // Keep the provisional route stable until its in-flight interrupt has
+      // decided which events belong to this launch.
+      if (pendingSend.stopping) await pendingSend.stopping;
+      launchesByOwner.delete(owner);
       confirmPromptContributions(promptContributions);
       if (switchEvent) {
         set((s) => ({
@@ -515,21 +527,33 @@ export function createMessagingActions(
         }));
         dispatchAfterSwitch({ ...switchEvent, occurredAt: new Date().toISOString() });
       }
-      // Rekey the pre-registered lifecycle to the real run id (a no-op when an
-      // early event already bound it) and adopt the native session id.
-      bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
+      const routedKey = runRouting.get(requestedRunId);
+      const launchKey = routedKey ?? Object.keys(get().bySession).find(
+        k => get().bySession[k]?.sendOwner === owner,
+      ) ?? key;
+      const liveOwner = runOwner(result.runId);
+      const priorTerminal = settledRuns.get(result.runId);
+      const replaced = get().bySession[launchKey]?.sendOwner !== owner &&
+        (pendingSends.get(key) !== pendingSend || !!get().bySession[launchKey]?.sendOwner);
+      const collision = (liveOwner && liveOwner !== owner) || (priorTerminal?.owner && priorTerminal.owner !== owner);
+      if (replaced && (collision || pendingSend.cancelled || pendingSend.retryStop)) {
+        // Only a distinct, unclaimed transport id is safe to interrupt. The
+        // successor can already have finished and released its route.
+        finishRunLifecycle(requestedRunId, pendingSend.cancelled ? "cancelled" : "failed", undefined, result.sessionId, owner);
+        settleLaunch(result.sessionId);
+        releaseRoute(requestedRunId, owner);
+        if (!collision && (pendingSend.cancelled || pendingSend.retryStop)) {
+          await ipc.interruptSession(result.runId);
+        }
+        return false;
+      }
+      bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId, owner);
       settleLaunch(result.sessionId ?? tab.sessionId);
-      // A reused run id opens a new lifecycle: clear stale rejected-stop intent
-      // and prior settled entries (only when unchanged since before invoke, so
-      // a turn that genuinely settled during invoke is still recognized).
-      if (staleRejectedStopRuns.has(result.runId)) rejectedStopRuns.delete(result.runId);
-      const staleSettledRef = staleSettledRuns.get(result.runId);
-      const currentSettledRef = settledRuns.get(result.runId);
-      const reusedFromSettled =
-        (staleSettledRef !== undefined && staleSettledRef === currentSettledRef) ||
-        (currentSettledRef !== undefined && supersededSettledEntries.has(currentSettledRef)) ||
-        (currentSettledRef === undefined && [...staleSettledByKey.values()].some((ids) => ids.has(result.runId)));
-      if (reusedFromSettled) {
+      // Retire only the previous generation. A terminal delivered before ACK
+      // belongs to this send and must not resurrect a route.
+      if (result.runId !== requestedRunId && !pendingSend.cancelled) {
+        if (liveOwner && liveOwner !== owner) releaseRoute(result.runId, liveOwner);
+        rejectedStopRuns.delete(result.runId);
         settledRuns.delete(result.runId);
         set((s) => {
           let changed = false;
@@ -551,9 +575,7 @@ export function createMessagingActions(
         if (ownerKey && get().bySession[ownerKey]?.computerUseRunId === requestedRunId) {
           patchSession(set, ownerKey, { computerUseRunId: result.runId });
         }
-        runRouting.delete(requestedRunId);
-        untrackRun(requestedRunId);
-        rejectedStopRuns.delete(requestedRunId);
+        releaseRoute(requestedRunId, owner);
       }
       // 宿主能力（插件轮次）靠这个钩子在 spawn 成功后拿到轮次身份；
       // 聊天发送不传，行为不变。
@@ -562,10 +584,10 @@ export function createMessagingActions(
       // A whole turn can finish while invoke is still pending. Its session
       // event has then moved the state and done has removed the routing entry.
       const terminal = settledRuns.get(result.runId);
-      const knownKey = runRouting.get(result.runId) ?? terminal?.evictedKey ?? Object.keys(get().bySession).find(
+      const knownKey = runRouting.get(result.runId) ?? terminal?.evictedKey ?? routedKey ?? Object.keys(get().bySession).find(
         (candidate) => get().bySession[candidate]?.settledRunIds?.includes(result.runId),
       );
-      const settled = !!terminal || (knownKey && get().bySession[knownKey]?.settledRunIds?.includes(result.runId));
+      const settled = pendingSend.cancelled || !!terminal || (knownKey && get().bySession[knownKey]?.settledRunIds?.includes(result.runId));
       // A closed first turn can settle and be evicted before invoke returns.
       // Its pending key is reusable. Retarget the old follow-up route, but
       // never move a replacement tab, its draft or its running turn.
@@ -573,7 +595,7 @@ export function createMessagingActions(
       if (evictedPending && result.sessionId) {
         terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
       }
-      if (terminal && pendingSends.get(key) !== pendingSend) return false;
+      if (terminal && replaced) return false;
       if (evictedPending && get().openTabs.some(t =>
         sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
       ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return false;
@@ -583,8 +605,7 @@ export function createMessagingActions(
       // forever and no one clears its streaming flag. If onSession already
       // migrated the state, bySession[key] is gone and this stays a no-op.
       const stillPending = evictedPending || (get().bySession[key] !== undefined && (!knownKey || knownKey === key));
-      if (result.sessionId && !tab.sessionId
-          && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
+      if (result.sessionId && !tab.sessionId && stillPending) {
         // Preassigned native id (grok): adopt immediately.
         migrateSelectedBot(tab.workspacePath, result.sessionId);
         const newKey = sessionKey(
@@ -608,7 +629,8 @@ export function createMessagingActions(
             .rememberSessionProvider?.(engine, result.sessionId, provider)
             ?.catch(() => {});
         }
-        if (!settled) void reapOrphanedRuns(set, routeRun(result.runId, newKey));
+        if (!settled) void reapOrphanedRuns(set, routeRun(result.runId, newKey, owner));
+        migratePendingStream(key, newKey);
         // Whether this set is the one that hands the active tab its native
         // id: when the session event beat this response, onSession already
         // adopted it and announced the activation.
@@ -716,48 +738,43 @@ export function createMessagingActions(
           }));
           dispatchSessionCreated(sessionLifecycleBase(get, createdTab));
         }
-      } else if (!runRouting.has(result.runId) && !settled && get().bySession[key]) {
+      } else if (!runRouting.has(result.runId) && !settled && get().bySession[launchKey]) {
         // The engine can announce its session id while the invoke is in
         // flight; onSession rekeys the run to the native key then, and
         // routing it back to the pre-send key would strand the live turn
         // there while the tab renders the native key. If the pending state
         // is already gone the turn migrated (and possibly settled): routing
         // the id back would resurrect a dead pending key on the next event.
-        void reapOrphanedRuns(set, routeRun(result.runId, key));
+        void reapOrphanedRuns(set, routeRun(result.runId, launchKey, owner));
       }
-      replayBufferedEngineEvents(result.runId, replayDeps);
-      // Stop can precede native spawn while invoke is still in flight; retry
-      // the interrupt now that the backend has registered the child.
-      // Session adoption may have moved the state, so read the live key.
-      const liveKey = runRouting.get(result.runId) ?? knownKey ?? (
-        result.sessionId && !tab.sessionId
-          ? sessionKey(engine, result.sessionId, tab.workspacePath)
-          : key);
-      if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
-        rejectedStopRuns.delete(result.runId);
-        rejectedStopRuns.delete(requestedRunId);
-        finishRunLifecycle(result.runId, "cancelled");
-        patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
-        runRouting.delete(result.runId);
-        untrackRun(result.runId);
-        dropRunUsage(result.runId);
-        // A replacement may already own the same native session. Only the
-        // immutable run id belongs to this late acknowledgement.
-        await ipc.interruptSession(result.runId).catch(() => false);
+      if (pendingSend.cancelled) {
+        const liveKey = result.sessionId ? sessionKey(engine, result.sessionId, tab.workspacePath) : launchKey;
+        const session = get().bySession[liveKey];
+        if (session?.sendOwner === owner) {
+          patchSession(set, liveKey, { settledRunIds: rememberSettledRun(session, result.runId) });
+        }
+        // Even an accepted pre-spawn Stop can precede child registration.
+        if (!collision) await ipc.interruptSession(result.runId);
         return false;
       }
+      if (pendingSend.retryStop && runOwner(result.runId) === owner) {
+        const retry = interruptOwnedRun(result.runId, true);
+        replayBufferedEngineEvents(result.runId, replayDeps);
+        await retry;
+        return false;
+      }
+      replayBufferedEngineEvents(result.runId, replayDeps);
       return pendingSends.get(key) === pendingSend;
     } catch (error) {
-      if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
-      else finishRunLifecycle(hookRunId, "failed", String(error));
+      if (pendingSend.stopping) await pendingSend.stopping;
+      const failedId = pendingSend.runId;
+      finishRunLifecycle(failedId, pendingSend.cancelled ? "cancelled" : "failed", String(error), undefined, owner);
       settleLaunch();
       // An authoritative terminal event already completed this turn. Its
       // late transport error must not fail another turn using the same key.
-      if (settledRuns.has(requestedRunId)) return false;
-      const failedKey = runRouting.get(requestedRunId) ?? key;
-      runRouting.delete(requestedRunId);
-      rejectedStopRuns.delete(requestedRunId);
-      if (resolvedRunId) rejectedStopRuns.delete(resolvedRunId);
+      if (settledRuns.get(failedId)?.owner === owner) return false;
+      const failedKey = runRouting.get(failedId) ?? key;
+      releaseRoute(failedId, owner);
       const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
       const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
       const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
@@ -768,8 +785,6 @@ export function createMessagingActions(
       if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
         withdrawUnsent(failedKey);
       }
-      untrackRun(requestedRunId);
-      dropRunUsage(requestedRunId);
       if (ownsSend) {
         if (options?.computerUse) releaseComputerUseIfIdle(get());
         if (!resumed) {
@@ -789,6 +804,7 @@ export function createMessagingActions(
       if (options?.onStarted) throw error;
       return false;
     } finally {
+      launchesByOwner.delete(owner);
       releaseUnacked();
       if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
       replayUnclaimedEvents(replayDeps);
@@ -811,6 +827,7 @@ export function createMessagingActions(
     const s = get();
     const session = s.bySession[key];
     if (!session || session.streaming || session.queue.length === 0) return false;
+    if (expectedId === undefined && (session.queuePaused || session.deliveryUncertain)) return false;
     // Stop awaits native IPC. A removal or reorder during that wait must
     // never turn a specific "send now" click into a different send.
     if (expectedId !== undefined && session.queue[0].id !== expectedId) return false;
@@ -827,14 +844,24 @@ export function createMessagingActions(
     }));
     return sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
-    });
+    }, expectedId !== undefined);
+  }
+
+  /** Unlink only the generation that acquired the route. Stop's caller keeps
+   * its own attempt and can still finish the old plugin lifecycle. */
+  function releaseRoute(runId: string, owner: SendOwner) {
+    if (runOwner(runId) !== owner) return;
+    if (interruptingRunTerminals.get(runId)?.owner === owner) {
+      interruptingRunTerminals.delete(runId);
+      stoppingRuns.delete(runId);
+    }
+    if (rejectedStopRuns.get(runId) === owner) rejectedStopRuns.delete(runId);
+    runRouting.delete(runId);
+    untrackRun(runId);
+    dropRunUsage(runId);
   }
 
   function settleInterruptedSession(key: string) {
-    // Settle locally FIRST: the killed run's done event can arrive while
-    // the kill IPCs below are still in flight, and onDone drains the queue
-    // whenever interrupted is still false — that would fire the next
-    // queued message right after the user pressed stop.
     const pending = drainPending(key);
     set((s) => {
       const cur = s.bySession[key] ?? EMPTY_SESSION;
@@ -847,8 +874,11 @@ export function createMessagingActions(
             messages: cancelPendingQuestions(messages),
             streaming: false,
             interrupted: true,
+            queuePaused: true,
             turnStartedAt: null,
             retry: null,
+            compaction: null,
+            turnUsage: null,
           },
         },
         streamingByKey: setSessionFlag(s.streamingByKey, key, false),
@@ -857,194 +887,148 @@ export function createMessagingActions(
     });
   }
 
-  function settleInterruptedRun(key: string, runId: string) {
-    finishRunLifecycle(runId, "cancelled");
-    const session = get().bySession[key];
-    if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
-    runRouting.delete(runId);
-    untrackRun(runId);
-    dropRunUsage(runId);
+  function interruptOwnedRun(runId: string, retry = false) {
+    const key = runRouting.get(runId);
+    return key ? stopRuns(key, runId, retry) : Promise.resolve(false);
   }
 
-  async function interruptOwnedRun(runId: string) {
-    if (!runRouting.has(runId)) return false;
-    const originalKey = runRouting.get(runId);
-    if (!originalKey) return false;
-    if (stoppingRuns.has(runId) || interruptingRunTerminals.has(runId)) throw new Error("run_stop_pending");
-    cancelRefreshCheck(originalKey);
-    const terminals: ChatEngineEvent[] = [];
-    interruptingRunTerminals.set(runId, terminals);
-    let stopped = false;
-    try {
-      // Esc can arrive before spawn, even after an early session adoption.
-      // Remember it by launch ID. sendPrompt retries with the acknowledged
-      // ID if this first interrupt reaches the host before registration.
-      const launching = ownsComputerUse(get().bySession[originalKey], runId)
-        ? [...pendingSends.values()].find(send => send.runId === runId)
-        : undefined;
-      if (launching) {
-        launching.cancelled = true;
-        stopped = true;
-        void ipc.interruptSession(runId).catch(() => false);
-      } else {
-        try {
-          stopped = await ipc.interruptSession(runId);
-        } catch (error) {
-          if (!terminals.length) {
-            rejectedStopRuns.add(runId);
-            throw error;
-          }
-          stopped = false;
-        }
-      }
-      // A terminal that raced the acknowledgement is not proof that the stop
-      // was accepted. Remember the rejected stop so a natural terminal still
-      // keeps the queue parked, then replay it after this guard is removed.
-      if (!stopped) {
-        rejectedStopRuns.add(runId);
-        if (!terminals.length) throw new Error("run_stop_failed");
-        return false;
-      }
-      const key = runRouting.get(runId);
-      if (!key) return false;
-      rejectedStopRuns.delete(runId);
-      const pending = pendingSends.get(key);
-      const computerUse = ownsComputerUse(get().bySession[key], runId);
-      if (pending?.runId === runId) pending.cancelled = true;
-      const shared = (pending && pending.runId !== runId)
-        || [...runRouting].some(([other, route]) => other !== runId && route === key);
-      if (!shared) settleInterruptedSession(key);
-      else {
-        const messages = get().bySession[key]?.messages;
-        if (messages) patchSession(set, key, { messages: cancelPendingQuestions(messages, [runId]) });
-      }
-      settleInterruptedRun(key, runId);
-      if (computerUse) releaseComputerUseIfIdle(get());
-      if (!shared) void get().refreshSessionUsage(key);
-      return true;
-    } finally {
-      interruptingRunTerminals.delete(runId);
-      if (terminals.length) {
-        handleEngineEvents(terminals, {
-          set,
-          get,
-          drainQueue,
-          markUnseenIfBackground,
-          upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
-          refreshSessionUsage: (key) => get().refreshSessionUsage(key),
-        });
-      }
+  function interruptByKey(key: string) {
+    return stopRuns(key);
+  }
+
+  /** Freeze the targets before IPC. Session aliases can stop an untracked
+   * process, but a positive alias response cannot identify a routed sibling. */
+  async function stopRuns(key: string, target?: string, retry = false) {
+    const ids = target === undefined ? routedRunsFor(key) : [target];
+    if (ids.some(id => interruptingRunTerminals.has(id) || stoppingRuns.has(id))) {
+      throw new Error("run_stop_pending");
     }
-  }
-
-  /** 按会话 key 中断：公共 `interrupt(target)` 与队列「立即发送」共用。
-   *  key 而不是会话对象，是因为后台会话的排队项只有 key。 */
-  async function interruptByKey(key: string) {
-    cancelRefreshCheck(key);
-    // An in-flight send is awaiting plugin beforeTurn hooks: mark it cancelled
-    // so its late launch does not start a run the user already stopped.
-    const pendingSend = pendingSends.get(key);
-    if (pendingSend) {
-      pendingSend.cancelled = true;
+    const session = get().bySession[key];
+    const initialOwner = session?.sendOwner;
+    const preparing = target === undefined ? pendingSends.get(key) : undefined;
+    const beforeLaunch = preparing && !runRouting.has(preparing.runId) && !preparing.cancelled &&
+      preparing.owner === initialOwner && !settledRuns.has(preparing.runId);
+    if (beforeLaunch) {
+      preparing.cancelled = true;
       pendingSends.delete(key);
     }
-    // 停止范围在等待 IPC 前固定，后发轮次不在这次请求内。
-    const deadRunIds: string[] = [];
-    for (const [runId, routed] of runRouting) {
-      if (routed !== key || stoppingRuns.has(runId)) continue;
-      deadRunIds.push(runId);
-      stoppingRuns.add(runId);
+    const attempts: StopAttempt[] = ids.map(runId => ({ runId, owner: runOwner(runId)!, events: [] }));
+    const launches = retry ? [] : attempts.map(a => launchesByOwner.get(a.owner)).filter(
+      (launch): launch is PendingSend => !!launch,
+    );
+    const barrier = Promise.withResolvers<void>();
+    for (const launch of launches) {
+      launch.retryStop = true;
+      launch.stopping = barrier.promise;
     }
-    const terminalsByRun = new Map<string, ChatEngineEvent[]>();
-    for (const runId of deadRunIds) {
-      const terminals: ChatEngineEvent[] = [];
-      terminalsByRun.set(runId, terminals);
-      interruptingRunTerminals.set(runId, terminals);
+    cancelRefreshCheck(key);
+    for (const attempt of attempts) {
+      interruptingRunTerminals.set(attempt.runId, attempt);
+      stoppingRuns.add(attempt.runId);
     }
-    // Park the queue before awaiting IPC: a racing terminal must never launch
-    // the next queued prompt. Keep live state and routing until acceptance so
-    // failure remains visible and can be retried.
-    const wasInterrupted = get().bySession[key]?.interrupted ?? false;
-    patchSession(set, key, { interrupted: true });
-    const computerUse = deadRunIds.some(id => ownsComputerUse(get().bySession[key], id));
-    // Registry is keyed by native session id once known; before that the
-    // run id routes. Try both.
-    const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
-    const ids = [...new Set([...(sessionId && !key.startsWith("new:") ? [sessionId] : []), ...deadRunIds])];
-    const replies = await Promise.allSettled(ids.map((id) => ipc.interruptSession(id)));
-    const acceptedSession = replies.some((reply, index) => ids[index] === sessionId && reply.status === "fulfilled" && reply.value);
-    const acceptedRuns = deadRunIds.filter((runId) => acceptedSession || replies.some(
-      (reply, index) => ids[index] === runId && reply.status === "fulfilled" && reply.value,
-    ));
-    const accepted = Boolean(pendingSend) || acceptedSession || acceptedRuns.length > 0;
-    const complete = accepted && acceptedRuns.length === deadRunIds.length;
-    for (const runId of deadRunIds) stoppingRuns.delete(runId);
-    for (const runId of deadRunIds) {
-      if (acceptedRuns.includes(runId)) rejectedStopRuns.delete(runId);
-      else rejectedStopRuns.add(runId);
-    }
-    const pendingSendForKey = pendingSends.get(key);
-    const shared = (pendingSendForKey && pendingSendForKey !== pendingSend)
-      || [...runRouting].some(([runId, routed]) => routed === key && !deadRunIds.includes(runId));
-    // `interrupted` parks the queue while the request is pending (and stays true
-    // when Stop fails with no terminal so the queue stays parked and retryable,
-    // per store.test.ts). Restore it only before replaying a terminal that raced
-    // the request; the rejected-stop intent recorded above keeps the queue parked
-    // through that replay without falsely marking the turn cancelled.
-    if (!complete && !shared && [...terminalsByRun.values()].some((terminals) => terminals.length > 0)) {
-      patchSession(set, key, { interrupted: wasInterrupted });
-    }
-    if (complete && !shared) settleInterruptedSession(key);
-    // The runs are dead: drop their routing and usage entries so the maps
-    // cannot grow forever. (A late done event would also remove them.)
-    for (const runId of acceptedRuns) {
-      // Plugins observing this turn must receive its cancelled terminal state;
-      // without it a registered lifecycle never settles.
-      stoppingRuns.delete(runId);
-      settleInterruptedRun(key, runId);
-    }
-    if (computerUse) releaseComputerUseIfIdle(get());
-    // Refresh without holding Stop: the read can take three loads with
-    // backoff, and Stop must complete immediately (every other caller
-    // fires and forgets).
-    void get().refreshSessionUsage(key);
-    for (const [runId, terminals] of terminalsByRun) {
-      interruptingRunTerminals.delete(runId);
-      if (!terminals.length) continue;
-      const liveSend = pendingSends.get(key);
-      const superseded = Boolean(
-        (liveSend && liveSend !== pendingSend)
-        || [...runRouting].some(([otherId, routed]) => routed === key && otherId !== runId && !deadRunIds.includes(otherId)),
-      );
-      if (superseded && !acceptedRuns.includes(runId)) {
-        const last = terminals[terminals.length - 1];
-        const kind = last.kind === "done" ? "done" : "error";
-        runRouting.delete(runId);
-        rejectedStopRuns.delete(runId);
-        untrackRun(runId);
-        dropRunUsage(runId);
-        const settledEntry: { kind: "done" | "error" } = { kind };
-        supersededSettledEntries.add(settledEntry);
-        settledRuns.set(runId, settledEntry);
-        finishRunLifecycle(
-          runId,
-          kind === "done" ? "completed" : "failed",
-          kind === "error" && typeof last.data === "string" ? last.data : undefined,
-          last.sessionId,
-        );
-        continue;
+    const shared = target !== undefined && routedRunsFor(key).some(id => id !== target);
+    if (!shared) patchSession(set, key, {
+      queuePaused: true,
+      ...(target === undefined && { interrupted: true }),
+    });
+    const sessionId = target === undefined && !key.startsWith("new:") && key.includes("/")
+      ? key.slice(key.indexOf("/") + 1) : "";
+    const addresses = [...new Set([...(sessionId ? [sessionId] : []), ...ids])];
+    try {
+      const replies = await Promise.allSettled(addresses.map(async id => ipc.interruptSession(id)));
+      const accepted = (id: string) => {
+        const reply = replies[addresses.indexOf(id)];
+        return reply?.status === "fulfilled" && reply.value;
+      };
+      const complete = attempts.length ? attempts.every(a => accepted(a.runId))
+        : Boolean(beforeLaunch || accepted(sessionId));
+      const refresh = new Set<string>();
+      let releaseShortcut = false;
+      // Remove confirmed runs before replay. A rejected run's terminal
+      // should see exactly the siblings that remain live.
+      attempts.sort((a, b) => Number(accepted(b.runId)) - Number(accepted(a.runId)));
+      for (const attempt of attempts) {
+        const { runId, owner, events } = attempt;
+        const stopped = accepted(runId);
+        const terminal = events.find(e => e.kind === "done" || e.kind === "error");
+        const liveKey = runRouting.get(runId);
+        const owned = liveKey && runOwner(runId) === owner;
+        const current = liveKey ? get().bySession[liveKey] : undefined;
+        const replaced = !owned || current?.sendOwner !== initialOwner;
+        const launch = launches.find(send => send.owner === owner);
+        if (stopped && launch) launch.cancelled = true;
+        if (interruptingRunTerminals.get(runId) === attempt) {
+          interruptingRunTerminals.delete(runId);
+          stoppingRuns.delete(runId);
+        }
+        if (stopped && !replaced) {
+          // The reader can report background-task exits before the interrupt
+          // returns. These settle their own cards even on an accepted Stop.
+          const reports = events.filter(e => e.kind === "message" &&
+            (e.data as { role?: string } | null)?.role === AGENT_STATUS_ROLE);
+          if (reports.length) handleEngineEvents(reports, replayDeps);
+        }
+        if (!stopped && owned) {
+          rejectedStopRuns.set(runId, owner);
+          if (!replaced) {
+            if (terminal) patchSession(set, liveKey, { interrupted: false });
+            if (events.length) handleEngineEvents(events, replayDeps);
+            continue;
+          }
+        }
+        // A superseded receipt can finish its own hook but cannot touch a
+        // replacement's text, streaming flags, queue or capture parser.
+        if (!stopped && !terminal) continue;
+        if (owned) {
+          if (ownsComputerUse(get().bySession[liveKey], runId)) releaseShortcut = true;
+          if (terminal && !stopped) recordTerminal(runId, terminal.kind === "error" ? "error" : "done");
+          releaseRoute(runId, owner);
+          if (!replaced) {
+            const cur = get().bySession[liveKey];
+            if (cur) patchSession(set, liveKey, {
+              settledRunIds: rememberSettledRun(cur, runId),
+              messages: cancelPendingQuestions(cur.messages, [runId]),
+            });
+            refresh.add(liveKey);
+          }
+        }
+        finishRunLifecycle(runId, stopped ? "cancelled" : terminal?.kind === "error" ? "failed" : "completed",
+          !stopped && typeof terminal?.data === "string" ? terminal.data : undefined, terminal?.sessionId, owner);
       }
-      handleEngineEvents(terminals, {
-        set, get, drainQueue, markUnseenIfBackground,
-        upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
-        refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
-      });
+      if (!attempts.length && complete && get().bySession[key]?.sendOwner === initialOwner) refresh.add(key);
+      for (const liveKey of refresh) {
+        if (complete && !routedRunsFor(liveKey).length && get().bySession[liveKey]?.sendOwner === initialOwner) {
+          settleInterruptedSession(liveKey);
+        }
+        void get().refreshSessionUsage(liveKey);
+      }
+      if (releaseShortcut) releaseComputerUseIfIdle(get());
+      if (!complete) {
+        const failure = replies.find(reply => reply.status === "rejected");
+        if (failure?.status === "rejected") {
+          if (!retry) throw failure.reason;
+          // A transport failure on the post-ACK retry is a Stop failure.
+          // Keep the live route and shortcut available for another attempt.
+          const attempt = attempts[0];
+          const failedKey = runRouting.get(attempt.runId);
+          if (failedKey && runOwner(attempt.runId) === attempt.owner) {
+            patchSession(set, failedKey, { error: errorText(failure.reason) });
+          }
+        }
+        if (target !== undefined && !retry && !launches.length &&
+            !attempts.some(a => a.events.some(e => e.kind === "done" || e.kind === "error"))) {
+          throw new Error("run_stop_failed");
+        }
+      }
+      return complete;
+    } finally {
+      for (const attempt of attempts) {
+        if (interruptingRunTerminals.get(attempt.runId) !== attempt) continue;
+        interruptingRunTerminals.delete(attempt.runId);
+        stoppingRuns.delete(attempt.runId);
+      }
+      barrier.resolve();
     }
-    if (!complete) {
-      const failure = replies.find((reply) => reply.status === "rejected");
-      if (failure?.status === "rejected") throw failure.reason;
-    }
-    return complete;
   }
 
   return {
@@ -1318,13 +1302,14 @@ export function createMessagingActions(
             [targetKey]: {
               ...prev,
               queue: [item, ...prev.queue.filter((entry) => entry.id !== id)],
-              interrupted: false,
             },
           },
         };
       });
       if (running && !await interruptByKey(targetKey)) return false;
-      return drainQueue(targetKey, id);
+      const liveKey = get().bySession[targetKey]?.queue.includes(item) ? targetKey :
+        Object.keys(get().bySession).find(k => get().bySession[k].queue.includes(item));
+      return liveKey ? drainQueue(liveKey, id) : false;
     },
 
     interrupt: async (target, runId) => {
@@ -1402,7 +1387,7 @@ export function createMessagingActions(
       });
 
       try {
-        await sendPrompt(targetTab, "/compact", [], { nativeCompact: true });
+        await sendPrompt(targetTab, "/compact", [], { nativeCompact: true }, options?.trigger !== "threshold");
       } catch (error) {
         cleanup?.();
         patchSession(set, targetKey, { compaction: null });

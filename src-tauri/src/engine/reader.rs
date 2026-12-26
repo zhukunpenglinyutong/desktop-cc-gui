@@ -218,7 +218,7 @@ pub(crate) struct TurnState {
     /// Background tasks the CLI reported as still running.
     pending_background_tasks: usize,
     /// Native tasks still active in this process, including across parked turns.
-    running_claude_tasks: HashMap<String, Option<String>>,
+    running_claude_tasks: HashMap<String, super::activity::ClaudeTaskOwner>,
     /// `done` went out while a background task was still running and the CLI
     /// is kept alive: its self-started follow-up turn is still to come.
     awaiting_followup: bool,
@@ -758,10 +758,11 @@ impl TurnCore {
                 );
             }
             EngineEvent::ClaudeTask { id, status, mut details } => {
-                let task_run_id = details.get("run_id").and_then(Value::as_str).map(str::to_string);
-                if status == "running" {
-                    state.running_claude_tasks.insert(id.clone(), task_run_id.clone());
-                } else if state.running_claude_tasks.get(&id).is_some_and(|active| active == &task_run_id) {
+                // Keep the canonical identity (including paused work) for a
+                // synthetic terminal report if this process exits first.
+                if let Some(owner) = super::activity::unfinished_claude_task(&self.run_id, &id) {
+                    state.running_claude_tasks.insert(id.clone(), owner);
+                } else {
                     state.running_claude_tasks.remove(&id);
                 }
                 details.insert("id".into(), Value::String(id));
@@ -1327,6 +1328,16 @@ impl RunContext {
     fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
         self.core.dispatch_event(state, event);
     }
+
+    pub(super) fn settle_claude_tasks_on_exit(&self, state: &mut TurnState) {
+        for (id, owner) in std::mem::take(&mut state.running_claude_tasks) {
+            self.dispatch_event(state, EngineEvent::ClaudeTask {
+                id,
+                status: "stopped".into(),
+                details: owner.identity_details(),
+            });
+        }
+    }
 }
 /// Abort-safe registry cleanup for virtual (host-stream) runs, which own no
 /// [`RunContext`]: their settle code sits at the end of the transport task,
@@ -1627,7 +1638,7 @@ pub(super) async fn accept_claude_turn(
         return Ok(false);
     };
     let pending = state.pending_background_tasks;
-    super::activity::end(&ctx.core.run_id);
+    let tasks = std::mem::take(&mut state.running_claude_tasks);
     crate::mcp::mark_run_ended(&ctx.core.run_id);
     ctx.core.run_id = entry.run_id.clone();
     ctx.killed = Arc::clone(&entry.killed);
@@ -1637,6 +1648,7 @@ pub(super) async fn accept_claude_turn(
     }
     *state = begin_process_turn(ctx);
     state.pending_background_tasks = pending;
+    state.running_claude_tasks = tasks;
     if ctx.killed.load(SeqCst) || (!queued && !finish_frame(request).await) {
         ctx.dispatch_event(state, EngineEvent::Error("Claude stdin closed".into()));
     }
@@ -1644,7 +1656,6 @@ pub(super) async fn accept_claude_turn(
 }
 
 fn begin_process_turn(ctx: &RunContext) -> TurnState {
-    super::activity::begin(&ctx.core.run_id, &ctx.core.engine_id, ctx.pid);
     let mut state = TurnState::new(ctx.preassigned_session_id.clone());
     // The launch selection is one `launch` event, not `model`/`effort`
     // reports: the response check compares it against what the stream later
@@ -1730,6 +1741,7 @@ pub(crate) async fn run_process_reader(
     }
     let mut child_exited = false;
     let mut idle_exit = None;
+    super::activity::begin(&ctx.core.run_id, &ctx.core.engine_id, ctx.pid);
     let mut state = begin_process_turn(&ctx);
     state.slash_catalog = slash_catalog;
     #[cfg(windows)]
@@ -2091,6 +2103,7 @@ pub(crate) async fn run_process_reader(
                                 crate::mcp::register_run(&ctx.core.run_id, workspace);
                             }
                             let _ = next.accept.send(());
+                            super::activity::begin(&ctx.core.run_id, &ctx.core.engine_id, ctx.pid);
                             state = begin_process_turn(&ctx);
                             if complete && !ctx.killed.load(std::sync::atomic::Ordering::SeqCst) {
                                 continue 'read;
@@ -2155,15 +2168,7 @@ pub(crate) async fn run_process_reader(
     // The visible turn may have settled while the CLI was still resident.
     // Only confirmed exit ends tasks that never sent a terminal report.
     if status.is_some() {
-        for (id, task_run_id) in std::mem::take(&mut state.running_claude_tasks) {
-            let mut details = serde_json::Map::new();
-            if let Some(task_run_id) = task_run_id { details.insert("run_id".into(), Value::String(task_run_id)); }
-            ctx.dispatch_event(&mut state, EngineEvent::ClaudeTask {
-                id,
-                status: "stopped".into(),
-                details,
-            });
-        }
+        ctx.settle_claude_tasks_on_exit(&mut state);
     }
 
     for path in &ctx.cleanup_files {

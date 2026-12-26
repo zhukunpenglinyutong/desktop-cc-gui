@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "@/lib/ipc";
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
+import { claudeTaskReports } from "../components/agent-task-steps/subagent-protocol";
 import {
   appendToolMessages, applyStreamParts, settleLiveRows, EMPTY_SESSION, type BySessionSlice,
   setSessionFlag, moveSessionFlag,
@@ -31,6 +33,51 @@ function harness() {
 }
 
 describe("single tool events across flushes", () => {
+  it("orders the first live failure after the imported transcript's larger sequence", () => {
+    const h = harness();
+    h.set(s => ({ bySession: { k: { ...s.bySession.k, messages: [
+      { seq: 3000, receiptOrder: 3000, role: "tool", text: "Agent", ts: null, toolCallId: "launch" },
+      { seq: 3001, receiptOrder: 3001, role: AGENT_STATUS_ROLE, text: "", ts: null,
+        result: { claudeTask: { id: "t", tool_use_id: "launch", status: "running" } } },
+    ] } } }));
+    appendToolMessages(h.set, "k", [
+      { text: "Agent", toolCallId: "launch", patch: true, result: { isError: true } },
+    ], null);
+    expect(claudeTaskReports(h.messages()).byToolCall.get("launch")?.state).toBe("failed");
+  });
+
+  it("binds a split TaskStop dispatch once and stamps its late receipt after task id reuse", () => {
+    const h = harness();
+    const status = (call: string, state: string) => h.set(s => {
+      const session = s.bySession.k;
+      const message = {
+        seq: session.messages.length + 1, role: AGENT_STATUS_ROLE, text: "", ts: null,
+        result: { claudeTask: { id: "t", event: "started", tool_use_id: call, status: state } },
+      };
+      return { bySession: { k: { ...session, messages: [...session.messages, message] } } };
+    });
+    appendToolMessages(h.set, "k", [{ text: "Agent", toolCallId: "a" }], null);
+    status("a", "running");
+    appendToolMessages(h.set, "k", [
+      { text: "TaskStop", toolCallId: "stop" },
+      { text: "TaskStop", toolCallId: "stop", patch: true, args: { task_id: "t" } },
+    ], null);
+    const dispatch = h.messages().at(-1)!;
+    expect(dispatch.claudeStopTarget).toMatchObject({ taskId: "t", toolCallId: "a", generation: 1 });
+    appendToolMessages(h.set, "k", [{ text: "Agent", toolCallId: "b" }], null);
+    status("b", "running");
+    appendToolMessages(h.set, "k", [
+      { text: "TaskStop", toolCallId: "ambiguous", args: { task_id: "t" } },
+      { text: "TaskStop", toolCallId: "stop", patch: true, result: { subtype: "success" } },
+    ], null);
+    const receipt = h.messages().find(m => m.toolCallId === "stop")!;
+    expect(receipt.claudeStopTarget).toBe(dispatch.claudeStopTarget);
+    expect(receipt.receiptOrder).toBeGreaterThan(h.messages().at(-1)!.receiptOrder!);
+    expect(h.messages().at(-1)!.claudeStopTarget).toBeUndefined();
+    expect(claudeTaskReports(h.messages()).byTaskId.get("t")?.map(task => task.state))
+      .toEqual(["stopped", "active"]);
+  });
+
   it("stores args on a new tool row", () => {
     const h = harness();
     appendToolMessages(h.set, "k", [{ text: "Read", path: "src/a.ts", args: { file_path: "src/a.ts" } }], null);

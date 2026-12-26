@@ -440,6 +440,23 @@ describe("binding a run that outran the send result", () => {
     expect(filterInternalFrameDelta("run-early", "")).toBe("");
   });
 
+  it("ignores a stale session confirmation when an id has a new capture owner", async () => {
+    const settleFirst = await pending("placeholder-1");
+    bindRunLifecycle("placeholder-1", "run-x");
+    settleFirst();
+    finishRunLifecycle("run-x", "cancelled");
+    const settleSecond = await pending("placeholder-2");
+    bindRunLifecycle("placeholder-2", "run-x");
+    const frame = '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>';
+    expect(filterInternalFrameDelta("run-x", frame)).toBe("");
+    bindRunLifecycle("placeholder-1", "run-x", "stale-session");
+    expect(ipc.recordAcceptedInternalFrames).not.toHaveBeenCalled();
+    settleSecond("current-session");
+    expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledExactlyOnceWith(
+      "claude", "current-session", [frame], workspace.path,
+    );
+  });
+
   it("waits for the ACK before binding a different id even with one candidate", async () => {
     await pending("placeholder-2");
     handleEngineEvents(

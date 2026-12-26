@@ -12,7 +12,14 @@ export interface AgentActivityStep {
   state?: MainFlowStepState;
 }
 
-export interface AgentTaskStep {
+interface NativeTaskBinding {
+  nativeTaskId?: string;
+  nativeTaskRunId?: string;
+  nativeTaskRunAmbiguous?: boolean;
+  toolCallId?: string;
+}
+
+export interface AgentTaskStep extends NativeTaskBinding {
   /** Stable identity across renders (steps only append within a run). */
   key: string;
   label: string;
@@ -37,8 +44,6 @@ export interface AgentTaskStep {
   endedAtMs?: number;
   /** Message seq of the main-conversation tool call that spawned this step. */
   sourceSeq?: number;
-  nativeTaskId?: string;
-  nativeTaskRunId?: string;
   activity?: AgentActivityStep[];
 }
 
@@ -52,13 +57,9 @@ export type SubagentRef = {
 
 export type BackgroundTaskState = "active" | "pending" | "paused" | "stopped" | "complete" | "failed";
 
-export interface BackgroundTaskItem {
+export interface BackgroundTaskItem extends NativeTaskBinding {
   key: string;
   taskId?: string;
-  nativeTaskId?: string;
-  nativeTaskRunId?: string;
-  nativeTaskRunAmbiguous?: boolean;
-  toolCallId?: string;
   label?: string;
   operation: CommandTaskLabel;
   command?: string;
@@ -67,6 +68,9 @@ export interface BackgroundTaskItem {
   state: BackgroundTaskState;
   isPersistent: boolean;
   output?: string;
+  outputTruncated?: boolean;
+  /** A separate TaskOutput receipt can own the log instead of the launch. */
+  outputSource?: { seq: number; toolCallId?: string };
   stderr?: string;
   startedAtMs?: number;
   endedAtMs?: number;

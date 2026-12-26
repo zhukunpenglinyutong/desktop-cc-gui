@@ -330,6 +330,7 @@ struct ClaudeTaskArgs {
     task_id: String,
     task_run_id: Option<String>,
     stop: bool,
+    tool_use_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -878,7 +879,9 @@ pub(super) async fn dispatch(
         }
         "control_claude_task" => {
             let a: ClaudeTaskArgs = parse_args(&raw)?;
-            ser(crate::engine::control_claude_task(app.state(), a.session_id, a.task_id, a.task_run_id, a.stop).await)
+            ser(crate::engine::control_claude_task(
+                app.state(), a.session_id, a.task_id, a.task_run_id, a.stop, a.tool_use_id,
+            ).await)
         }
         // The remote UI runs the same orphan sweep over the runs it observes;
         // without this case every silent run there would stay "running".

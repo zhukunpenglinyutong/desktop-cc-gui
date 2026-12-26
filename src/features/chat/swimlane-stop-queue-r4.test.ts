@@ -17,7 +17,7 @@ import {
 } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
 import { createSessionActions } from "./store/sessions";
-import { EMPTY_SESSION, runRouting, untrackRun } from "./store/stream";
+import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./store/stream";
 import { createTabActions } from "./store/tabs";
 import type { ChatStore } from "./store/types";
 
@@ -119,6 +119,206 @@ describe("Item 3: rejected Stop keeps the queued message parked", () => {
     return { tab, key, runId, started, finished, dispose };
   }
 
+  it("parks through a resumed turn and only continues on an explicit queue send", async () => {
+    const { tab, key, runId, finished, dispose } = await prepareRun("resume-stop", "parked-run");
+    try {
+      vi.mocked(ipc.interruptSession).mockResolvedValue(false);
+      expect(await useChatStore.getState().interrupt(tab)).toBe(false);
+      const drain = vi.fn();
+      const base = { ...tab, runId };
+      handleEngineEvents([
+        { ...base, seq: 1, kind: "done", data: {} },
+        { ...base, seq: 2, kind: "turn_resumed", data: null },
+        { ...base, seq: 3, kind: "delta", data: "**中文🧪**" },
+        { ...base, seq: 4, kind: "done", data: {} },
+      ], engineDeps(drain));
+      await Promise.resolve();
+      expect(drain).not.toHaveBeenCalled();
+      expect(finished).toHaveLength(1);
+      expect(useChatStore.getState().bySession[key]).toMatchObject({
+        queuePaused: true, streaming: false, interrupted: false, queue: [{ id: "q-2" }],
+      });
+      expect(await useChatStore.getState().sendQueuedNow("q-2", key)).toBe(true);
+      expect(useChatStore.getState().bySession[key].queuePaused).toBeFalsy();
+    } finally { dispose(); }
+  });
+
+  it.each(["done", "error"] as const)("replays ordered content and one %s after both interrupts reject", async kind => {
+    const { tab, key, runId, finished, dispose } = await prepareRun("buffer-" + kind, "buffer-run-" + kind);
+    const ack = Promise.withResolvers<boolean>();
+    try {
+      vi.mocked(ipc.interruptSession).mockReturnValue(ack.promise);
+      const stop = useChatStore.getState().interrupt(tab);
+      const base = { ...tab, runId };
+      const terminal = { ...base, seq: 7, kind, data: kind === "error" ? "provider failed" : {} };
+      handleEngineEvents([
+        { ...base, seq: 1, kind: "message", data: { role: "tool", text: "Agent", toolCallId: "a" } },
+        { ...base, seq: 2, kind: "delta", data: "**中" },
+        { ...base, seq: 3, kind: "message", data: { role: AGENT_STATUS_ROLE, result: {
+          claudeTask: { id: "t", tool_use_id: "a", status: "running" },
+        } } },
+        { ...base, seq: 4, kind: "message", data: { role: "tool_result", text: "Agent",
+          toolCallId: "a", patch: true, result: { isError: true } } },
+        { ...base, seq: 5, kind: "delta", data: "文🧪**" },
+        terminal, terminal,
+      ], engineDeps());
+      expect(useChatStore.getState().bySession[key].messages).toHaveLength(1);
+      ack.resolve(false);
+      expect(await stop).toBe(false);
+      await Promise.resolve();
+      const session = useChatStore.getState().bySession[key];
+      expect(session.messages.filter(m => m.role === "assistant").map(m => m.text)).toEqual(["**中文🧪**"]);
+      const tool = session.messages.find(m => m.toolCallId === "a");
+      const reports = session.messages.filter(m => m.role === AGENT_STATUS_ROLE);
+      expect(reports).toHaveLength(1);
+      expect(tool?.result).toEqual({ isError: true });
+      expect(tool!.receiptOrder).toBeGreaterThan(reports[0].receiptOrder!);
+      expect(session).toMatchObject({ streaming: false, queuePaused: true, interrupted: false,
+        error: kind === "error" ? "provider failed" : null });
+      expect(finished.map(turn => turn.status)).toEqual([kind === "error" ? "failed" : "completed"]);
+      expect(ipc.rescanSessions).toHaveBeenCalledOnce();
+      expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    } finally { ack.resolve(false); dispose(); }
+  });
+
+  it.each([true, false])("keeps the reader's task exit while Stop is pending (accepted: %s)", async accepted => {
+    const { tab, key, runId, finished, dispose } = await prepareRun("exit-" + accepted, "exit-" + accepted);
+    const ack = Promise.withResolvers<boolean>();
+    try {
+      const base = { ...tab, runId };
+      handleEngineEvents([{ ...base, seq: 1, kind: "delta", data: "**中文" }], engineDeps());
+      vi.mocked(ipc.interruptSession).mockReturnValue(ack.promise);
+      const stop = useChatStore.getState().interrupt(tab);
+      const task = { id: "t", run_id: "r", tool_use_id: "a", status: accepted ? "stopped" : "failed" };
+      handleEngineEvents([
+        { ...base, seq: 2, kind: "delta", data: "🧪**" },
+        { ...base, seq: 3, kind: "message", data: { role: AGENT_STATUS_ROLE, result: { claudeTask: task } } },
+        { ...base, seq: 4, kind: "done", data: {} },
+      ], engineDeps());
+      ack.resolve(accepted);
+      expect(await stop).toBe(accepted);
+      await Promise.resolve();
+      const { messages, streaming } = useChatStore.getState().bySession[key];
+      expect(streaming).toBe(false);
+      expect(messages.filter(m => m.role === AGENT_STATUS_ROLE).map(m => m.result)).toEqual([{ claudeTask: task }]);
+      if (!accepted) expect(messages.filter(m => m.role === "assistant").map(m => m.text)).toEqual(["**中文🧪**"]);
+      expect(finished.map(t => t.status)).toEqual([accepted ? "cancelled" : "completed"]);
+    } finally { ack.resolve(accepted); dispose(); }
+  });
+
+  it("stays live when only one of two rejected runs has finished", async () => {
+    const { tab, key, runId, dispose } = await prepareRun("multi-live", "first-refused");
+    try {
+      routeRun("second-refused", key);
+      vi.mocked(ipc.interruptSession).mockResolvedValue(false);
+      expect(await useChatStore.getState().interrupt(tab)).toBe(false);
+      const base = { ...tab, seq: 1, kind: "done" as const, data: {} };
+      handleEngineEvents([{ ...base, runId }], engineDeps());
+      expect(useChatStore.getState().bySession[key].streaming).toBe(true);
+      expect(useChatStore.getState().streamingByKey[key]).toBe(true);
+      handleEngineEvents([{ ...base, runId: "second-refused" }], engineDeps());
+      expect(useChatStore.getState().bySession[key]).toMatchObject({ streaming: false, queuePaused: true });
+      expect(runRouting.size).toBe(0);
+    } finally { dispose(); }
+  });
+
+  it("isolates a rejected run's delayed error after a manual replacement", async () => {
+    const { tab, key, runId, started, finished, dispose } = await prepareRun("late-error", "prior-error");
+    try {
+      vi.mocked(ipc.interruptSession).mockResolvedValue(false);
+      await useChatStore.getState().interrupt(tab);
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "current", sessionId: tab.sessionId });
+      await useChatStore.getState().send("continue", []);
+      handleEngineEvents([{ ...tab, runId, seq: 1, kind: "error", data: "late failure" }], engineDeps());
+      await Promise.resolve();
+      expect(finished).toEqual([{ turnId: started[0], status: "failed" }]);
+      expect(runRouting.has(runId)).toBe(false);
+      expect(useChatStore.getState().bySession[key]).toMatchObject({
+        streaming: true, queuePaused: false, error: null,
+      });
+      handleEngineEvents([{ ...tab, runId: "current", seq: 1, kind: "done", data: {} }], engineDeps());
+      await Promise.resolve();
+      expect(finished[1]).toEqual({ turnId: started[1], status: "completed" });
+    } finally { dispose(); }
+  });
+
+  it("does not treat a session ACK as confirmation for a rejected sibling run", async () => {
+    const { tab, key, runId, finished, dispose } = await prepareRun("multi", "accepted");
+    try {
+      routeRun("refused", key);
+      vi.mocked(ipc.interruptSession).mockImplementation(async id => id !== "refused");
+      expect(await useChatStore.getState().interrupt(tab)).toBe(false);
+      expect(runRouting.has(runId)).toBe(false);
+      expect(runRouting.get("refused")).toBe(key);
+      expect(useChatStore.getState().bySession[key]).toMatchObject({ streaming: true, queuePaused: true });
+      expect(finished.map(turn => turn.status)).toEqual(["cancelled"]);
+      vi.mocked(ipc.interruptSession).mockResolvedValue(true);
+      expect(await useChatStore.getState().interrupt(tab)).toBe(true);
+      expect(runRouting.has("refused")).toBe(false);
+      expect(useChatStore.getState().bySession[key].streaming).toBe(false);
+    } finally { dispose(); }
+  });
+
+  it.each([true, false])("replays a replacement prefix after the old terminal (Stop resolves first: %s)", async stopFirst => {
+    const { tab, key, runId, started, finished, dispose } = await prepareRun("early-" + stopFirst, "reused-" + stopFirst);
+    useChatStore.setState(s => ({ bySession: { [key]: { ...s.bySession[key], queue: [] } } }));
+    const stopAck = Promise.withResolvers<boolean>();
+    const sendAck = Promise.withResolvers<{ runId: string; sessionId: string }>();
+    try {
+      vi.mocked(ipc.interruptSession).mockReturnValue(stopAck.promise);
+      const stopping = useChatStore.getState().interrupt(tab);
+      const base = { ...tab, runId };
+      handleEngineEvents([{ ...base, seq: 1, kind: "done", data: {} }], engineDeps());
+      vi.mocked(ipc.sendMessage).mockReturnValueOnce(sendAck.promise);
+      const sending = useChatStore.getState().send("replacement", []);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+      handleEngineEvents([
+        { ...base, seq: 1, kind: "delta", data: "new 🧪" },
+        { ...base, seq: 2, kind: "done", data: {} },
+      ], engineDeps());
+      if (stopFirst) {
+        stopAck.resolve(false);
+        await stopping;
+      }
+      sendAck.resolve({ runId, sessionId: tab.sessionId });
+      await sending;
+      stopAck.resolve(false);
+      expect(await stopping).toBe(false);
+      await Promise.resolve();
+      const session = useChatStore.getState().bySession[key];
+      expect(session.messages.filter(m => m.role === "assistant").map(m => m.text)).toEqual(["new 🧪"]);
+      expect(session.streaming).toBe(false);
+      expect(useChatStore.getState().streamingByKey[key]).toBeFalsy();
+      expect(runRouting.has(runId)).toBe(false);
+      expect(finished).toHaveLength(2);
+      expect(finished).toEqual(expect.arrayContaining(started.map(turnId => ({ turnId, status: "completed" }))));
+    } finally { stopAck.resolve(false); dispose(); }
+  });
+
+  it.each([true, false])("isolates a late Stop ACK (%s) after a new owner binds the same id", async accepted => {
+    const { tab, key, runId, started, finished, dispose } = await prepareRun("late-stop-" + accepted, "rebound-" + accepted);
+    const ack = Promise.withResolvers<boolean>();
+    try {
+      vi.mocked(ipc.interruptSession).mockReturnValue(ack.promise);
+      const stop = useChatStore.getState().interrupt(tab);
+      const base = { ...tab, runId };
+      handleEngineEvents([{ ...base, seq: 1, kind: "error", data: "old error" }], engineDeps());
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: tab.sessionId });
+      expect(await useChatStore.getState().send("replacement", [])).toBe(true);
+      ack.resolve(accepted);
+      expect(await stop).toBe(accepted);
+      await Promise.resolve();
+      expect(runRouting.get(runId)).toBe(key);
+      expect(useChatStore.getState().bySession[key]).toMatchObject({ streaming: true, error: null });
+      expect(finished).toEqual([{ turnId: started[0], status: accepted ? "cancelled" : "failed" }]);
+      expect(rejectedStopRuns.has(runId)).toBe(false);
+      handleEngineEvents([{ ...base, seq: 2, kind: "done", data: {} }], engineDeps());
+      await Promise.resolve();
+      expect(finished[1]).toEqual({ turnId: started[1], status: "completed" });
+      expect(finished).toHaveLength(2);
+    } finally { ack.resolve(accepted); dispose(); }
+  });
+
   it("keeps message 2 queued and reports one completion when session Stop is rejected before done", async () => {
     const { tab, key, runId, started, finished, dispose } = await prepareRun("stop-before-done", "run-before-done");
     try {
@@ -192,7 +392,7 @@ describe("Item 3: rejected Stop keeps the queued message parked", () => {
       }], engineDeps());
       await Promise.resolve();
 
-      expect(interruptingRunTerminals.get(runId)).toHaveLength(1);
+      expect(interruptingRunTerminals.get(runId)?.events).toHaveLength(1);
       expect(finished).toEqual([]);
       expect(useChatStore.getState().bySession[key].error).toBeNull();
       expect(useChatStore.getState().bySession[key].streaming).toBe(true);

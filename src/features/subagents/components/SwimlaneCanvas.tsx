@@ -354,7 +354,8 @@ export const SwimlaneCanvas = memo(function SwimlaneCanvas({
           </button>
           {stop && selected?.key !== pinnedPersistent.key && (
             <SwimlaneStopButton stop={stop} nodeKey={pinnedPersistent.key} nativeTaskId={pinnedPersistent.nativeTaskId}
-              nativeTaskRunId={pinnedPersistent.nativeTaskRunId} nativeTaskRunAmbiguous={pinnedPersistent.nativeTaskRunAmbiguous} />
+              nativeTaskRunId={pinnedPersistent.nativeTaskRunId} nativeTaskRunAmbiguous={pinnedPersistent.nativeTaskRunAmbiguous}
+              toolCallId={pinnedPersistent.toolCallId} />
           )}
         </div>
       )}
