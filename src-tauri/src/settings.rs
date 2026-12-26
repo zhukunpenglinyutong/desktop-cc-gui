@@ -682,14 +682,21 @@ fn write_export_staged(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC
+        options.access_mode(0x8000_0000 | 0x4000_0000 | 0x0002_0000 | 0x0004_0000);
+    }
     let mut file = options.open(tmp).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     let write = (|| {
         // Clear inherited ACLs before writing, then restore source permissions.
-        #[cfg(not(windows))]
         crate::history::edit::secure_private_file(&file)?;
         file.write_all(content.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
         if let Some(source) = existing {
             crate::history::edit::preserve_source_permissions(source, &file)?;
+            #[cfg(windows)]
+            crate::history::edit::preserve_backup_windows_dacl(source, &file)?;
         }
         file.sync_all().map_err(|e| format!("flush {}: {e}", tmp.display()))
     })();
@@ -705,6 +712,22 @@ fn write_export_staged(
             Err(e) => Err(format!("{error}; cannot verify partial export {}: {e}", tmp.display())),
         };
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        // ReplaceFileW cannot open a replacement while any data handle is
+        // live. Pin the same file ID before releasing our writer.
+        let identity = std::fs::OpenOptions::new().access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(tmp)
+            .map_err(|e| format!("pin staged export {}: {e}", tmp.display()))?;
+        let file_id = crate::history::edit::windows_file_identity;
+        if file_id(&identity).map_err(|e| e.to_string())? != file_id(&file).map_err(|e| e.to_string())? {
+            return Err(format!("The staged export changed during writing: {}", tmp.display()));
+        }
+        Ok(identity)
+    }
+    #[cfg(not(windows))]
     Ok(file)
 }
 
@@ -774,16 +797,22 @@ fn atomic_export_checked_inner(
         .transpose()
         .map_err(|e| format!("read export security metadata ACL: {e}"))?;
     let staged = crate::history::edit::StagedExport {
+        #[cfg(windows)]
+        original_identity: source.as_ref().map(crate::history::edit::windows_file_identity)
+            .transpose().map_err(|e| format!("inspect original export identity: {e}"))?,
         file: write_export_staged(&tmp, content, source.as_ref())?,
         sha256: requested_hash,
     };
+    // After a Windows replacement the source becomes the rollback input.
+    // ReplaceFileW requires that input to have no outstanding data handles.
+    drop(source);
     let mut result = check().and_then(|()| {
         let staged = &staged;
         if let Some(expected_meta) = existing {
             // Persist before the swap: recovery must not depend on another
             // successful write/rename after rollback has already failed.
             recovery_record = Some(create_export_recovery_record(target, &tmp)?);
-            let expected_digest = expected_hash.as_deref().expect("checked above");
+            let expected_digest = expected_hash.as_deref().ok_or("Missing selected export digest")?;
             let replaced = match replace {
                 Some(custom) => {
                     crate::history::edit::verify_staged_export(&tmp, staged)?;
@@ -1626,6 +1655,25 @@ mod tests {
         assert!(!target.exists());
         assert_eq!(std::fs::read(staged_path(&dir)).unwrap(), b"same");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_rechecks_displaced_bytes_after_publication() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let target = scratch.path("report.md");
+        std::fs::write(&target, "original").unwrap();
+        let selected = std::fs::metadata(&target).unwrap();
+        let error = atomic_export_checked(&target, "new export", Some(&selected), || {
+            let displaced = crate::history::edit::export_displaced_path(&staged_path(&scratch.0));
+            crate::history::edit::EXPORT_AFTER_EXCHANGE_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::fs::write(displaced, "external writer").unwrap();
+                }));
+            });
+            Ok(())
+        }).unwrap_err();
+        assert!(error.contains("changed after selection"), "{error}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"external writer");
     }
 
     #[test]

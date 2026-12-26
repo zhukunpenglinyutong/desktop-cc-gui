@@ -1,3 +1,4 @@
+import { parse, postprocess, preprocess } from "micromark";
 import type { Message, SessionMeta } from "@/lib/ipc";
 import { isCompactCommandRow, isResumeNudgeRow } from "./internal-rows";
 
@@ -26,7 +27,20 @@ const USER_QUERY = /^\s*<user_query>([\s\S]*)<\/user_query>\s*$/;
 const INTERNAL_TAIL = /^(?:\[CCGUI internal (?:system|request)-tail\]|<!-- ccgui:(?:agy|kimi|minimax)-image-attachments -->)[ \t]*$/;
 
 function trimBlankLines(text: string): string {
-  return text.replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, "");
+  // Avoid repeatedly matching the entire suffix of a long run of blank lines.
+  let start = 0;
+  let end = text.length;
+  while (start < end) {
+    const next = text.indexOf("\n", start);
+    if (next === -1 || /[^ \t]/.test(text.slice(start, next))) break;
+    start = next + 1;
+  }
+  while (end > start) {
+    const prev = text.lastIndexOf("\n", end - 1);
+    if (prev < start || /[^ \t]/.test(text.slice(prev + 1, end))) break;
+    end = prev;
+  }
+  return text.slice(start, end);
 }
 
 function visibleUserText(text: string): string {
@@ -35,19 +49,17 @@ function visibleUserText(text: string): string {
   text = USER_QUERY.exec(text)?.[1] ?? text;
 
   if (text.includes("[CCGUI internal ") || text.includes("<!-- ccgui:")) {
+    const code = markdownBlocks(text).code;
     const lines = text.split("\n");
-    let fence = "";
+    let offset = 0;
+    let block = 0;
     for (const [index, line] of lines.entries()) {
-      const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-      if (marker) {
-        if (!fence) fence = marker[1];
-        else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = "";
-        continue;
+      while (block < code.length && offset >= code[block].end) block++;
+      if (INTERNAL_TAIL.test(line) && (!index || !lines[index - 1].trim())
+        && (!code[block] || offset < code[block].start)) {
+        return text.slice(0, offset);
       }
-      if (fence || (index > 0 && lines[index - 1].trim())) continue;
-      if (INTERNAL_TAIL.test(line)) {
-        return lines.slice(0, index).join("\n");
-      }
+      offset += line.length + 1;
     }
   }
   return text;
@@ -104,55 +116,47 @@ function isoTimestamp(session: MarkdownSession, turns: readonly MarkdownTurn[]):
   return "—";
 }
 
-/** Respect list and quote containers when containing an unfinished code block.
- * A list's indented closing fence must never become a top-level opener. */
-function containFence(text: string): string {
-  let fence = "";
-  let indent = 0;
-  let quote = "";
-  let listIndent = 0;
-  // Follow CommonMark line endings (CRLF / CR / LF): U+2028/U+2029 do not close a fence.
-  for (const line of text.split(/\r\n|\r|\n/)) {
-    if (fence) {
-      // Fence contents are opaque. A greater-than after list indentation is
-      // code text, not a newly opened blockquote container.
-      let body = line;
-      if (quote) {
-        if (!body.startsWith(quote)) {
-          if (body.trim()) fence = "";
-          else continue;
-        } else {
-          body = body.slice(quote.length);
-        }
-      }
-      if (!fence) {
-        // Re-parse this line below as a possible new top-level fence.
-      } else if (body.trim() && body.search(/\S/) < indent) {
-        fence = "";
-      } else {
-        body = body.slice(indent);
-        const close = /^ {0,3}(\x60{3,}|~{3,})[ \t]*$/.exec(body);
-        if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = "";
-        continue;
+// Use the same CommonMark tokenizer as the renderer. Tabs, nested containers
+// and Unicode separators need identical treatment in both export passes.
+function markdownBlocks(text: string) {
+  const code: { start: number; end: number }[] = [];
+  let close = "";
+  if (!/(?:\x60{3}|~{3}|<(?:[!?]|script|pre|style|textarea))/i.test(text)) return { code, close };
+  const events = postprocess(parse().document().write(preprocess()(text, undefined, true)));
+  let finalFence = false;
+  for (const [direction, token] of events) {
+    if (direction !== "enter") continue;
+    const start = token.start.offset;
+    const end = token.end.offset;
+    if (token.type === "codeFenced" || token.type === "codeIndented") {
+      code.push({ start, end });
+      finalFence = token.type === "codeFenced" && end === text.length;
+    } else if (token.type === "codeFencedFenceSequence" && finalFence) {
+      // A second fence sequence means the block already has a closer.
+      const prefix = text.slice(text.lastIndexOf("\n", start - 1) + 1, start);
+      close = close ? "" : prefix.replace(/[^>\t ]/g, " ") + text.slice(start, end);
+    } else if (token.type === "htmlFlow" && end === text.length) {
+      // Raw HTML types 1–5 continue across blank lines. End them before
+      // the next heading, leaving complete blocks byte-for-byte alone.
+      const html = text.slice(start, end);
+      const tag = /^<(script|pre|style|textarea)(?=[\t >\n]|$)/i.exec(html);
+      const terminator = tag ? "</" + tag[1] + ">"
+        : html.startsWith("<!--") ? "-->"
+        : html.startsWith("<?") ? "?>"
+        : html.startsWith("<![CDATA[") ? "]]>"
+        : /^<![a-z]/i.test(html) ? ">" : "";
+      if (terminator && !html.toLowerCase().includes(terminator.toLowerCase())) {
+        const prefix = text.slice(text.lastIndexOf("\n", start - 1) + 1, start);
+        close = prefix.replace(/[^>\t ]/g, " ") + terminator;
       }
     }
-    const quoted = /^(?: {0,3}>[ \t]?)*([\s\S]*)$/.exec(line)!;
-    const quotePrefix = line.slice(0, line.length - quoted[1].length);
-    const body = quoted[1];
-    const list = /^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)([\s\S]*)$/.exec(body);
-    if (list) listIndent = list[1].length;
-    else if (body.trim() && body.search(/\S/) < listIndent) listIndent = 0;
-    const continuationIndent = !list && listIndent > 0 && body.startsWith(" ".repeat(listIndent))
-      ? listIndent
-      : 0;
-    const markerBody = continuationIndent ? body.slice(continuationIndent) : list ? list[2] : body;
-    const marker = /^ {0,3}(\x60{3,}|~{3,})([\s\S]*)$/.exec(markerBody);
-    if (!marker || (marker[1][0] === "\x60" && marker[2].includes("\x60"))) continue;
-    fence = marker[1];
-    indent = list ? list[1].length : continuationIndent;
-    quote = quotePrefix;
   }
-  return fence ? text + "\n" + quote + " ".repeat(indent) + fence : text;
+  return { code, close };
+}
+
+function containFence(text: string): string {
+  const { close } = markdownBlocks(text);
+  return close ? text + "\n" + close : text;
 }
 
 export function formatConversationMarkdown(

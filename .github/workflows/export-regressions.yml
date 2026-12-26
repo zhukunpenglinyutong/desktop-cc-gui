@@ -38,6 +38,7 @@ jobs:
           src/features/chat/export-paste-r4.test.ts
           src/features/chat/export-markdown.test.ts
           src/features/chat/export-session-markdown.test.ts
+          src/features/chat/prompt-history.test.ts
           src/components/application/ai-chat/composer-long-paste.test.tsx
           src/components/application/ai-chat/composer-editable.test.tsx
           src/components/application/ai-chat/ai-chat-composer.test.tsx

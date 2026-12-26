@@ -110,6 +110,9 @@ describe("pinned bot preparation", () => {
     try {
       await useChatStore.getState().send("@/paste.txt", [], { pastedTexts: { "@/paste.txt": { inserted: "@/paste.txt", original: "long text" } } });
       expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(useChatStore.getState().drafts["claude/preparation-failure"]).toBe("@/paste.txt");
+      expect(useChatStore.getState().composerAttachments["claude/preparation-failure"].pastedTexts)
+        .toEqual({ "@/paste.txt": { inserted: "@/paste.txt", original: "long text" } });
       expect(useChatStore.getState().streamingByKey["claude/preparation-failure"]).toBeUndefined();
       expect(useChatStore.getState().bySession["claude/preparation-failure"]).toMatchObject({ streaming: false, turnStartedAt: null, error: "Error: paste preparation failed" });
     } finally { clone.mockRestore(); }
@@ -3538,6 +3541,7 @@ describe("Claude parked send ownership", () => {
     await get().send("read " + mention, ["old.png"], {
       pastedTexts: { ...pastedTexts, [stale]: { inserted: stale, original: "removed" } },
     });
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ pastedTexts }));
     expect(get().bySession[key].messages).toHaveLength(0);
     expect(get().drafts[key]).toBe("read " + mention + "\nnew text " + next);
     expect(get().composerAttachments[key]).toEqual({

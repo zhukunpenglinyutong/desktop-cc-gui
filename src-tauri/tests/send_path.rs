@@ -29,12 +29,39 @@ echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"typ
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"from fake"}}}'
 echo '{"type":"result","subtype":"success","session_id":"fake-session-123","usage":{"input_tokens":10,"output_tokens":5}}'
 "#;
-    let path = dir.join("claude");
-    std::fs::write(&path, script).unwrap();
+    install_fake_claude(dir, script);
+}
+
+fn install_fake_claude(dir: &std::path::Path, script: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("claude");
+        std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", dir.display()));
+    }
+    #[cfg(windows)]
+    {
+        // Use the same fixture records on Windows. A POSIX shebang and a
+        // colon-separated PATH can accidentally select the installed CLI.
+        let mut cmd = String::from("@echo off\r\nset /p line=\r\n");
+        for line in script.lines() {
+            if let Some(record) = line.strip_prefix("echo '").and_then(|s| s.strip_suffix('\'')) {
+                cmd.push_str(&format!("echo {record}\r\n"));
+            } else if line == "sleep 60" {
+                cmd.push_str(":wait\r\nset /p line=\r\ngoto wait\r\n");
+            }
+        }
+        // The resolver caches the npm directory before it checks PATH.
+        // Keep the directory stable across these serialized test cases.
+        let roaming = std::env::temp_dir().join(format!("ccgui-send-roaming-{}", std::process::id()));
+        let npm = roaming.join("npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::write(npm.join("claude.cmd"), cmd).unwrap();
+        std::env::set_var("APPDATA", roaming);
+        std::env::set_var("PATH", npm);
+        let _ = dir;
     }
 }
 
@@ -96,7 +123,6 @@ async fn send_message_streams_events_end_to_end() {
     let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     write_fake_claude(&bin_dir);
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
 
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -383,14 +409,7 @@ read -r line
 echo '{"type":"system","subtype":"init","session_id":"fake-hang-1"}'
 sleep 60
 "#;
-    let path = bin_dir.join("claude");
-    std::fs::write(&path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
+    install_fake_claude(&bin_dir, script);
 
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -473,7 +492,6 @@ fn ipc_send_message_accepts_camel_case_args() {
     std::fs::create_dir_all(&bin_dir).unwrap();
     write_fake_claude(&bin_dir);
     std::env::set_var("HOME", &home);
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
 
@@ -521,7 +539,8 @@ fn ipc_send_message_accepts_camel_case_args() {
             cmd: "send_message".into(),
             callback: tauri::ipc::CallbackFn(0),
             error: tauri::ipc::CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
+            url: if cfg!(windows) { "http://tauri.localhost" } else { "tauri://localhost" }
+                .parse().unwrap(),
             body: tauri::ipc::InvokeBody::Json(serde_json::json!({
                 "engine": "claude",
                 "workspacePath": workspace.to_string_lossy(),

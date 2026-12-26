@@ -122,6 +122,28 @@ it("counts Unicode characters and converts only pastes above 4,000 characters", 
   expect(extractText(editable)).toBe(limit + " " + mention + " ");
 });
 
+it("counts CRLF once at the threshold while keeping the original bytes above it", async () => {
+  await render();
+  const boundary = "x".repeat(3999) + "\r\n";
+  await paste(boundary);
+  expect(ipc.savePastedText).not.toHaveBeenCalled();
+  expect(extractText(editable)).toBe("x".repeat(3999) + "\n");
+  await paste(boundary + "x");
+  expect(ipc.savePastedText).toHaveBeenCalledExactlyOnceWith(boundary + "x");
+});
+
+it("keeps whitespace and oversized UTF-8 payloads inline without saving", async () => {
+  await render();
+  await paste(" ".repeat(4001));
+  expect(ipc.savePastedText).not.toHaveBeenCalled();
+  expect(extractText(editable)).toBe(" ".repeat(4001));
+  const large = "😀".repeat(524289);
+  setCaretOffset(editable, 4001);
+  await paste(large);
+  expect(ipc.savePastedText).not.toHaveBeenCalled();
+  expect(extractText(editable)).toBe(" ".repeat(4001) + large);
+});
+
 it("pastes plain text normally without an active local draft", async () => {
   await render(key, false);
   await paste(original);

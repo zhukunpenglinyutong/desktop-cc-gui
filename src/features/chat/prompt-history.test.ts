@@ -30,6 +30,12 @@ describe("prompt history paste recovery", () => {
     expect(getPromptPasteRecovery(prompt)).toBeUndefined();
   });
 
+  it("never stores a dangling UTF-16 half at the recall boundary", () => {
+    const prefix = "文".repeat(299);
+    recordPrompt(prefix + "😀 end");
+    expect(getPromptHistory().at(-1)).toBe(prefix);
+  });
+
   it("clears paste recovery with prompt history", () => {
     const mention = "@/tmp/pasted-texts/paste-3.txt";
     const prompt = `summarize ${mention}`;

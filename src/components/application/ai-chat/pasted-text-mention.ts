@@ -3,9 +3,11 @@ const PENDING_PATH = /^\/\.ccgui-paste-pending\/\d+(?:-\d+){3}$/;
 const PENDING_MENTION = /@"\/\.ccgui-paste-pending\/\d+(?:-\d+){3}"/;
 
 export function isLongTextPaste(text: string): boolean {
-  if (text.length <= LONG_PASTE_LENGTH) return false;
+  // Count user-visible line breaks once, but measure and persist the exact clipboard bytes.
+  if (text.length <= LONG_PASTE_LENGTH || !text.trim() || text.length > 2 * 1024 * 1024) return false;
+  if (new TextEncoder().encode(text).length > 2 * 1024 * 1024) return false;
   let characters = 0;
-  for (const _ of text) {
+  for (const _ of plainPastedText(text)) {
     if (++characters > LONG_PASTE_LENGTH) return true;
   }
   return false;

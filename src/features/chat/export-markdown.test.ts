@@ -92,6 +92,11 @@ describe("Markdown conversation", () => {
     expect(output).not.toContain("private instructions");
   });
 
+  it("preserves large interior blank runs while trimming only outer blank lines", () => {
+    const body = "  aaa  " + "\n".repeat(20_000) + "bbb  ";
+    expect(markdownTurn(row("assistant", "\t\n" + body + "\n    \n"))?.text).toBe(body);
+  });
+
   it("keeps user and assistant content in order and preserves Markdown code", () => {
     const code = ["\`\`\`\`md", "\`\`\`ts", "  const word = '한글 😀';", "\`\`\`", "\`\`\`\`"].join("\n");
     const rows = [
@@ -139,6 +144,21 @@ describe("Markdown conversation", () => {
     expect(markdownTurn(row("user", example))?.text).toBe(example.replace(/\r\n/g, "\n"));
     expect(markdownTurn(row("user", "<environment_context>incomplete example"))?.text)
       .toBe("<environment_context>incomplete example");
+  });
+
+  it.each(["<!-- unfinished", "<pre>unfinished", "<script>unfinished", "<?unfinished", "<![CDATA[unfinished",
+    "- > ~~~js\n  > body\n  > ~~~\n\n~~~js\nbody",
+    "-  ~~~js\n\ttext\n   ~~~"])("contains CommonMark blocks without consuming the next turn: %s", (text) => {
+    const turns = [row("user", text), row("assistant", "Visible")].map(message => markdownTurn(message)!);
+    const markdown = formatConversationMarkdown(session, turns, labels);
+    const html = renderToStaticMarkup(createElement(ReactMarkdown, null, markdown));
+    expect(markdown).toContain(text);
+    expect(html).toMatch(/<h2>Assistant<\/h2>\s*<p>Visible<\/p>/);
+  });
+
+  it.each(["\u2028", "\u2029"])("preserves literal internal tail examples inside Unicode fences (%s)", separator => {
+    const text = "~~~js" + separator + "info\n\n[CCGUI internal request-tail]\nexample\n~~~\nAfter";
+    expect(markdownTurn(row("user", text))?.text).toBe(text);
   });
 
   it("preserves unregistered bot-shaped text without guessing its origin", () => {

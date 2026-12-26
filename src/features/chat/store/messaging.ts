@@ -1,6 +1,7 @@
 import { ipc, type Message } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
+import { extractPasteMentions } from "../prompt-history";
 import { sha256Hex } from "@/lib/sha256";
 import i18n from "@/lib/i18n";
 import {
@@ -516,13 +517,13 @@ export function createMessagingActions(
     }
     let pasteInFlight = false;
     try {
-      if (userRow && options?.pastedTexts) {
-        const originals = referencedPastes(prompt);
+      const originals = referencedPastes(prompt);
+      pasteInFlight = originals.length > 0;
+      if (userRow && pasteInFlight) {
         const bytes = new TextEncoder().encode(JSON.stringify(originals)).length;
         if (originals.length && bytes <= MAX_RETRY_PASTE_BYTES) {
           pasteRecovery.set(userRow, structuredClone(Object.fromEntries(originals)));
         }
-        pasteInFlight = originals.length > 0;
       }
       // Read-only launch observation, after the lifecycle registration so a
       // fast engine's events cannot precede it, and before the send so the
@@ -543,7 +544,7 @@ export function createMessagingActions(
         sessionId: tab.sessionId,
         prompt,
         promptContributions,
-        ...(options?.pastedTexts ? { pastedTexts: options.pastedTexts } : {}),
+        ...(pasteInFlight ? { pastedTexts: Object.fromEntries(originals) } : {}),
         nativeCompact: options?.nativeCompact === true,
         imagePaths: images.length ? images : null,
         model,
@@ -1150,7 +1151,7 @@ export function createMessagingActions(
       const lastUser = [...messages].reverse().find((m) => m.role === "user");
       if (!lastUser) return false;
       const pastedTexts = pasteRecovery.get(lastUser);
-      const pasteMentions = lastUser.text.match(/@(?:"[^"\r\n]*[\\/]pasted-texts[\\/]paste-[^"\r\n]+\.txt"|[^\s"]*[\\/]pasted-texts[\\/]paste-[^\s"]+\.txt)/g) ?? [];
+      const pasteMentions = extractPasteMentions(lastUser.text);
       if (pasteMentions.some((mention) => !pastedTexts?.[mention])) {
         patchSession(set, key, { error: i18n.t("chat.longPasteReattach") });
         return false;

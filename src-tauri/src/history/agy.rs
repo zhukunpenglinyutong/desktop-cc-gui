@@ -385,7 +385,8 @@ fn looks_like_assistant(text: &str) -> bool {
     if looks_like_tool_fragment(t) || looks_like_status_ping(t) {
         return false;
     }
-    !looks_like_uuid(t) && is_clean_text(t) && starts_like_prose(t)
+    // The visible field can be a single emoji or punctuation-only reply.
+    !looks_like_uuid(t) && is_clean_text(t)
 }
 
 fn looks_like_tool_fragment(text: &str) -> bool {
@@ -483,14 +484,6 @@ fn normalize_wecom_mentions(text: &str) -> String {
     out
 }
 
-fn starts_like_prose(text: &str) -> bool {
-    text.trim().chars().next().is_some_and(|c| {
-        c.is_alphanumeric()
-            || has_cjk_char(c)
-            || matches!(c, '#' | '*' | '`' | '-' | '>' | '(' | '「' | '【')
-    })
-}
-
 fn looks_like_uuid(text: &str) -> bool {
     let t = text.trim();
     t.len() == 36
@@ -533,7 +526,10 @@ fn decode_step(kind: i64, mut payload: &[u8]) -> Result<Step, MalformedProto> {
             if field == text_field {
                 let text = std::str::from_utf8(bytes.ok_or(MalformedProto)?)
                     .map_err(|_| MalformedProto)?;
-                if is_clean_text(text) && !text.trim().is_empty() {
+                if !is_clean_text(text) {
+                    return Err(MalformedProto);
+                }
+                if !text.trim().is_empty() {
                     texts.push(text.to_owned());
                 }
             }
@@ -634,6 +630,8 @@ mod tests {
             [encode_string_field(1, "完成了。"), hidden].concat(),
             encode_string_field(1, "好"),
             encode_string_field(1, "OK"),
+            encode_string_field(1, "✅"),
+            encode_string_field(1, "🙂 done"),
         ]
         .into_iter()
         .enumerate()
@@ -646,7 +644,7 @@ mod tests {
         }
         let parsed = parse_agy_session_for_export(&path, &HashSet::new()).unwrap();
         let replies: Vec<_> = parsed.messages.iter().map(|m| m.text.as_str()).collect();
-        assert_eq!(replies, ["完成了。", "好", "OK"]);
+        assert_eq!(replies, ["完成了。", "好", "OK", "✅", "🙂 done"]);
     }
 
     #[test]

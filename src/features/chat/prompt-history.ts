@@ -35,7 +35,7 @@ function validateCounts(value: unknown): Record<string, number> | null {
   return value as Record<string, number>;
 }
 
-function extractPasteMentions(text: string): string[] {
+export function extractPasteMentions(text: string): string[] {
   PASTE_MENTION_RE.lastIndex = 0;
   const mentions: string[] = [];
   for (let match = PASTE_MENTION_RE.exec(text); match; match = PASTE_MENTION_RE.exec(text)) {
@@ -59,6 +59,7 @@ function truncatePromptEntry(text: string): string {
     }
   }
   PASTE_MENTION_RE.lastIndex = 0;
+  if (limit < trimmed.length && /[\uD800-\uDBFF]/.test(trimmed[limit - 1])) limit--;
   return trimmed.slice(0, limit).trimEnd();
 }
 

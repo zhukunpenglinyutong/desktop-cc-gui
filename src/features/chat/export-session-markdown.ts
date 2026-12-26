@@ -21,7 +21,11 @@ export async function exportSessionMarkdown(session: MarkdownSession): Promise<v
   try {
     const untitled = t("chat.exportMarkdownUntitled");
     const { workspacePath, engine, sessionId, remotePath } = session;
-    const source = { workspacePath, engine, sessionId, ...(session.remote && remotePath ? { remotePath } : {}) };
+    const remote = session.remote || useChatStore.getState().workspaces.some(
+      workspace => workspace.path === workspacePath && workspace.remote,
+    );
+    if (remote && !remotePath) throw new Error(t("chat.exportMarkdownHistoryFailed"));
+    const source = { workspacePath, engine, sessionId, ...(remotePath ? { remotePath } : {}) };
     token = await ipc.beginMarkdownExport(
       t("chat.exportMarkdown"),
       markdownFilename(markdownTitle(session, untitled), untitled),

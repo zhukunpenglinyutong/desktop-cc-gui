@@ -48,7 +48,7 @@ fn check_session_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn safe_id(id: &str) -> bool {
+pub(in crate::history) fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
@@ -213,7 +213,7 @@ struct TreeSnapshot {
 
 /// Reject symlinks/junction escapes anywhere below the indexed storage root,
 /// including directories which do not yet exist in an empty native session.
-fn checked_path(root: &Path, path: &Path, file: bool) -> Result<bool, String> {
+pub(in crate::history) fn checked_path(root: &Path, path: &Path, file: bool) -> Result<bool, String> {
     let relative = path.strip_prefix(root).map_err(|_| "OpenCode path escapes native storage")?;
     let mut current = root.to_path_buf();
     for component in relative.components() {
@@ -226,7 +226,7 @@ fn checked_path(root: &Path, path: &Path, file: bool) -> Result<bool, String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(format!("Inspect OpenCode {}: {e}", current.display())),
         };
-        if meta.file_type().is_symlink()
+        if crate::paths::is_link_or_reparse_point(&meta)
             || !std::fs::canonicalize(&current).map_err(|e| e.to_string())?.starts_with(root)
             || (current != path && !meta.is_dir()) {
             return Err("OpenCode native path crosses a link or invalid directory".into());

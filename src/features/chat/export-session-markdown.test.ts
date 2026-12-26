@@ -84,6 +84,13 @@ describe("exportSessionMarkdown", () => {
     ));
   });
 
+  it("does not silently export a local namesake when the remote path is missing", async () => {
+    await exportSessionMarkdown({ ...session, remote: true });
+    expect(ipc.beginMarkdownExport).not.toHaveBeenCalled();
+    expect(ipc.exportMarkdownFile).not.toHaveBeenCalled();
+    expect(useChatStore.getState().actionError).toContain("complete conversation history");
+  });
+
   it("surfaces a write failure", async () => {
     vi.mocked(ipc.exportMarkdownFile).mockRejectedValueOnce(new Error("Disk is full"));
     await exportSessionMarkdown(session);

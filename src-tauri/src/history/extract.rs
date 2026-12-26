@@ -148,27 +148,46 @@ pub(super) fn parse_session_bytes_for_export(
     parse_export_stream(engine, None, bytes, accepted_internal_frames)
 }
 
-/// Only validate typed blocks in message content. Other records and nested
-/// tool payloads can have their own unrelated fields named `text`.
-fn invalid_export_text_block<'a>(engine: &str, value: &'a Value) -> Option<&'a str> {
+/// Validate visible message structure before the tolerant history extractors
+/// can turn a malformed record into a silently missing turn. Tool payloads
+/// have their own schemas and are not recursively interpreted as messages.
+fn validate_export_message(engine: &str, value: &Value) -> Result<(), String> {
     let message = match (engine, type_str(value)) {
         ("pi" | "omp", "message") => &value["message"],
         ("claude", "user" | "assistant") if value["isMeta"] != true => &value["message"],
-        ("codex", "response_item") if type_str(&value["payload"]) == "message" => &value["payload"],
-        _ => return None,
+        ("codex", "response_item") => match value["payload"]["type"].as_str() {
+            Some("message") => &value["payload"],
+            Some(_) => return Ok(()),
+            None => return Err("invalid response item".into()),
+        },
+        _ => return Ok(()),
     };
-    if engine != "claude" && !matches!(message["role"].as_str(), Some("user" | "assistant")) {
-        return None;
+    match message.get("role") {
+        None if engine == "claude" => {} // Claude may use the outer role.
+        Some(Value::String(role)) if !role.is_empty() => {
+            if !matches!(role.as_str(), "user" | "assistant") {
+                return Ok(());
+            }
+        }
+        _ => return Err("missing or invalid message role".into()),
     }
-    message["content"].as_array()?.iter().find_map(|part| {
+    let parts = match &message["content"] {
+        Value::String(_) => return Ok(()),
+        Value::Array(parts) => parts,
+        _ => return Err("missing or invalid message content".into()),
+    };
+    for part in parts {
         let kind = type_str(part);
-        let text_block = if engine == "codex" {
-            matches!(kind, "input_text" | "output_text")
-        } else {
-            kind == "text"
-        };
-        (text_block && !part["text"].is_string()).then_some(kind)
-    })
+        if kind.is_empty() {
+            return Err("missing or invalid content block type".into());
+        }
+        if (kind == "text" || (engine == "codex" && matches!(kind, "input_text" | "output_text")))
+            && !part["text"].is_string()
+        {
+            return Err(format!("{kind} block requires a string text payload"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_export_stream(
@@ -206,12 +225,9 @@ fn parse_export_stream(
         let value = serde_json::from_str::<Value>(trimmed).map_err(|error| {
             format!("incomplete {label} transcript {source} line {}: {error}", line + 1)
         })?;
-        if let Some(kind) = invalid_export_text_block(engine, &value) {
-            return Err(format!(
-                "incomplete {label} transcript {source} line {}: {kind} block requires a string text payload",
-                line + 1
-            ));
-        }
+        validate_export_message(engine, &value).map_err(|error| {
+            format!("incomplete {label} transcript {source} line {}: {error}", line + 1)
+        })?;
         emit(&value);
     }
     // Flush any deferred extractor state (e.g. Codex's pending assistant row).
@@ -1336,20 +1352,20 @@ pub(super) fn strip_recorded_internal_frames(
 /// Old transcripts without a recorded identity are preserved, including templates.
 pub(crate) fn strip_recorded_agent_prompt(text: &str, accepted: &HashSet<String>) -> String {
     let normalized = normalize_text_line_endings(text);
-    if let Some(stripped) = verified_agent_prompt_prefix(strip_internal_prompt_tail(&normalized), accepted) {
+    if let Some(stripped) = verified_agent_prompt_prefix(&normalized, accepted) {
         return stripped;
     }
     if let Some(unspaced) = agy_safe_prompt_arg_unwrap(&normalized) {
-        if let Some(stripped) = verified_agent_prompt_prefix(strip_internal_prompt_tail(unspaced), accepted) {
+        if let Some(stripped) = verified_agent_prompt_prefix(unspaced, accepted) {
             return stripped;
         }
     }
     if let Some(inner) = grok_user_query_inner(&normalized) {
-        if let Some(stripped) = verified_agent_prompt_prefix(strip_internal_prompt_tail(inner), accepted) {
+        if let Some(stripped) = verified_agent_prompt_prefix(inner, accepted) {
             return stripped;
         }
         if let Some(unspaced) = agy_safe_prompt_arg_unwrap(inner) {
-            if let Some(stripped) = verified_agent_prompt_prefix(strip_internal_prompt_tail(unspaced), accepted) {
+            if let Some(stripped) = verified_agent_prompt_prefix(unspaced, accepted) {
                 return stripped;
             }
         }
@@ -1358,6 +1374,18 @@ pub(crate) fn strip_recorded_agent_prompt(text: &str, accepted: &HashSet<String>
 }
 
 fn verified_agent_prompt_prefix(candidate: &str, accepted: &HashSet<String>) -> Option<String> {
+    // A pasted body or the bot itself can quote an internal marker. Only an
+    // actual suffix following the complete frame may be omitted from the hash.
+    let candidate = if let Some((_, footer)) = candidate.rsplit_once("\n<!-- ccgui:agent-end:") {
+        let end = candidate.len() - footer.len() + footer.find(" -->")? + " -->".len();
+        let suffix = &candidate[end..];
+        if !suffix.is_empty() && !INTERNAL_PROMPT_MARKERS.iter().any(|marker| suffix.starts_with(marker)) {
+            return None;
+        }
+        &candidate[..end]
+    } else {
+        return None;
+    };
     if !accepted.contains(&format!("agent:{}", agent_prompt_hash(candidate))) {
         return None;
     }
@@ -1419,6 +1447,13 @@ mod agent_provenance_tests {
         let long_accepted = HashSet::from([recordable_internal_frame_hash(&record).unwrap()]);
         assert!(strip_recorded_agent_prompt(&long_prompt, &long_accepted).ends_with("Question\n```ts\n你好"));
         assert_eq!(strip_recorded_agent_prompt(&format!("{prompt}\n\n[CCGUI internal request-tail]\nplugin"), &accepted), "Question\n```ts\n你好");
+        let quoted_marker = prompt.replace("private", "private\n\n[CCGUI internal request-tail]\nexample");
+        let (body, _) = quoted_marker.rsplit_once("\n<!-- ccgui:agent-end:").unwrap();
+        let len = body[body.find("\n\n<!-- ccgui:agent-start:").unwrap()..].encode_utf16().count();
+        let framed = format!("{body}\n<!-- ccgui:agent-end:{id}:{len} -->");
+        let registered = accepted_prompt(&framed);
+        let sent = format!("{framed}\n\n[CCGUI internal request-tail]\nplugin");
+        assert_eq!(strip_recorded_agent_prompt(&sent, &registered), "Question\n\x60\x60\x60ts\n你好");
         let after = format!("{prompt}\nReal question");
         assert_eq!(strip_recorded_agent_prompt(&after, &accepted), after);
     }
@@ -2773,6 +2808,7 @@ enum OpenCodeReadMode {
     StrictExport,
 }
 
+#[cfg(test)]
 fn opencode_list_json(dir: &Path, cap: usize) -> Result<Vec<PathBuf>, String> {
     opencode_list_json_mode(dir, cap, OpenCodeReadMode::StrictExport)
 }
@@ -2891,11 +2927,33 @@ fn opencode_tree_messages(
     mode: OpenCodeReadMode,
 ) -> Result<OpenCodeMessages, String> {
     let storage = opencode_storage_root(session_meta).ok_or("Invalid OpenCode storage layout")?;
-    let session_id = session_meta.file_stem().and_then(|s| s.to_str()).ok_or("Invalid OpenCode session id")?;
-    read_json_file(session_meta, None)?;
+    let session_id = session_meta.file_stem().and_then(|s| s.to_str())
+        .filter(|id| super::edit::safe_opencode_id(id)).ok_or("Invalid OpenCode session id")?;
+    // Resolve the indexed root only. No session, message or part beneath it
+    // may redirect a read through a junction, symlink or embedded path.
+    let root = storage.canonicalize().map_err(|e| format!("Read OpenCode storage: {e}"))?;
+    let meta = root.join(session_meta.strip_prefix(&storage).map_err(|e| e.to_string())?);
+    super::edit::checked_opencode_path(&root, &meta, true)?;
+    let session = read_json_file(&meta, None)?;
+    if session.get("id").is_some_and(|id| id != session_id) {
+        return Err("OpenCode session does not match its filename".into());
+    }
+    let list = |dir: PathBuf, limit| -> Result<Vec<PathBuf>, String> {
+        if !super::edit::checked_opencode_path(&root, &dir, false)? {
+            return Ok(Vec::new());
+        }
+        let paths = opencode_list_json_mode(&dir, limit, mode)?;
+        for path in &paths {
+            let info = std::fs::symlink_metadata(path).map_err(|e| format!("Inspect OpenCode record: {e}"))?;
+            if !info.is_file() || crate::paths::is_link_or_reparse_point(&info) {
+                return Err("OpenCode record is not a regular file".into());
+            }
+        }
+        Ok(paths)
+    };
     let mut messages = Vec::new();
     let limit = MAX_OPENCODE_MESSAGES + usize::from(mode == OpenCodeReadMode::Tolerant);
-    let paths = opencode_list_json_mode(&storage.join("message").join(session_id), limit, mode)?;
+    let paths = list(root.join("message").join(session_id), limit)?;
     let truncated = paths.len() > MAX_OPENCODE_MESSAGES;
     for path in paths.into_iter().take(MAX_OPENCODE_MESSAGES) {
         let value = read_json_file(&path, None)?;
@@ -2904,14 +2962,24 @@ fn opencode_tree_messages(
     }
     messages.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut out = Vec::new();
-    for (_, _, message) in messages {
-        let id = message.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or("OpenCode message missing id")?;
+    for (_, path, message) in messages {
+        let id = message.get("id").and_then(Value::as_str)
+            .filter(|id| super::edit::safe_opencode_id(id)).ok_or("Invalid OpenCode message id")?;
+        if path.file_stem().and_then(|s| s.to_str()) != Some(id)
+            || message.get("sessionID").is_some_and(|owner| owner != session_id)
+        {
+            return Err("OpenCode message does not match its filename or session".into());
+        }
         let mut parts = Vec::new();
-        for path in opencode_list_json_mode(&storage.join("part").join(id), MAX_OPENCODE_PARTS_PER_MESSAGE, mode)? {
-            parts.push(match read_json_file_opt(&path, part_byte_cap)? {
-                Some(part) => part,
-                None => opencode_skipped_part(),
-            });
+        for path in list(root.join("part").join(id), MAX_OPENCODE_PARTS_PER_MESSAGE)? {
+            let part = read_json_file_opt(&path, part_byte_cap)?.unwrap_or_else(opencode_skipped_part);
+            if part.get("sessionID").is_some_and(|owner| owner != session_id)
+                || part.get("messageID").is_some_and(|owner| owner != id)
+                || part.get("id").is_some_and(|part_id| part_id.as_str() != path.file_stem().and_then(|s| s.to_str()))
+            {
+                return Err("OpenCode part does not match its filename or owner".into());
+            }
+            parts.push(part);
         }
         out.push((message, parts));
     }
@@ -3215,6 +3283,22 @@ mod tests {
     }
 
     #[test]
+    fn strict_export_rejects_damaged_message_containers_after_a_good_turn() {
+        use serde_json::json;
+        for engine in ["pi", "omp", "claude", "codex"] {
+            let first = export_message(engine, "user", json!("hello"));
+            for content in [json!(123), Value::Null, json!({}), json!([null]),
+                            json!([{"type":123,"text":"lost"}]), json!([{"text":123}])] {
+                let bad = export_message(engine, "assistant", content);
+                let transcript = format!("{first}\n{bad}");
+                let error = parse_session_bytes_for_export(engine, transcript.as_bytes(), &HashSet::new())
+                    .err().expect("damaged visible message must not be skipped");
+                assert!(error.contains("line 2"), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn strict_export_leaves_non_message_records_and_non_text_parts_to_the_extractor() {
         use serde_json::json;
         for engine in ["pi", "omp", "claude", "codex"] {
@@ -3238,6 +3322,36 @@ mod tests {
             assert!(parsed.messages.iter().any(|m| m.text == "hello"), "{engine}");
             assert!(parsed.messages.iter().any(|m| !m.images.is_empty()), "{engine}");
         }
+    }
+
+    #[test]
+    fn opencode_tree_rejects_redirected_parts_and_mismatched_ownership() {
+        let (dir, meta) = opencode_fixture();
+        let root = opencode_storage_root(&meta).unwrap();
+        let msg = root.join("message/ses_x/msg_1000.json");
+        let good = std::fs::read(&msg).unwrap();
+        let rejects = || {
+            assert!(parse_session_file_for_export("opencode", &meta, &HashSet::new()).is_err());
+            assert!(scan_summary_file("opencode", &meta, &HashSet::new()).is_err());
+        };
+        for id in ["../part/msg_2000", "msg_2000", r"..\part\msg_2000"] {
+            std::fs::write(&msg, serde_json::json!({"id":id,"role":"user"}).to_string()).unwrap();
+            rejects();
+        }
+        std::fs::write(&msg, good).unwrap();
+        let part = root.join("part/msg_1000/prt_01.json");
+        std::fs::write(&part, r#"{"type":"text","text":"other","sessionID":"ses_other"}"#).unwrap();
+        rejects();
+        let parts = part.parent().unwrap();
+        let moved = dir.join("foreign");
+        std::fs::rename(parts, &moved).unwrap();
+        std::fs::write(moved.join("prt_01.json"), r#"{"type":"text","text":"other"}"#).unwrap();
+        // NTFS junctions need a physical target when TEMP uses a drive alias.
+        let link = dunce::canonicalize(parts.parent().unwrap()).unwrap().join("msg_1000");
+        let physical_target = dunce::canonicalize(&moved).unwrap();
+        assert!(crate::plugins::test_support::create_dir_link(&link, &physical_target));
+        rejects();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

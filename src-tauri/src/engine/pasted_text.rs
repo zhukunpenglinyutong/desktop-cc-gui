@@ -331,17 +331,17 @@ impl PasteDirectory {
             return Err(io::Error::other("invalid pasted text path"));
         }
         validate_text(original)?;
-        let (mut file, created) = match self.open_existing(name, false) {
-            Ok(file) => (file, false),
+        let mut file = match self.open_existing(name, false) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.prune(now)?;
-                (self.write_new(name, original)?, true)
+                self.write_new(name, original)?
             }
             Err(error) => return Err(error),
         };
         self.verify_path()?;
         fs2::FileExt::try_lock_shared(&file)?;
-        if !created {
+        {
             use std::io::{Read, Seek, SeekFrom};
             file.seek(SeekFrom::Start(0))?;
             let mut actual = Vec::with_capacity(original.len().min(MAX_BYTES));
@@ -379,26 +379,40 @@ fn store_text(home: &Path, text: &str, now: SystemTime) -> io::Result<PathBuf> {
     Ok(directory.path.join(name))
 }
 
-pub(super) fn inline_pasted_texts(mut prompt: String, pastes: &PastedTexts) -> String {
-    for (mention, paste) in pastes {
-        prompt = inline_paste(prompt, mention, paste);
+/// Locate every occurrence in the original prompt, including a final mention
+/// whose padding was trimmed. Never interpret recovered clipboard bytes as
+/// references to another paste (or expand them again in HashMap order).
+fn inline_pasted_texts(prompt: String, pastes: &[(&str, &PastedText)]) -> String {
+    let mut edits = Vec::new();
+    for &(mention, paste) in pastes {
+        if !mention.starts_with('@') {
+            continue;
+        }
+        for (index, _) in prompt.match_indices(mention) {
+            let end = index + mention.len();
+            let padding = paste.inserted.trim() == mention;
+            let left = padding && paste.inserted.starts_with(' ') && prompt[..index].ends_with(' ');
+            let right = padding && paste.inserted.ends_with(' ') && prompt[end..].starts_with(' ');
+            edits.push((index, end, left, right, paste));
+        }
     }
-    prompt
-}
-
-fn inline_paste(prompt: String, mention: &str, paste: &PastedText) -> String {
-    if !mention.starts_with('@') || !prompt.contains(mention) {
+    if edits.is_empty() {
         return prompt;
     }
-    let token = if paste.inserted.trim() == mention && prompt.contains(&paste.inserted) {
-        &paste.inserted
-    } else {
-        mention
-    };
-    prompt.replace(
-        token,
-        &paste.original.replace("\r\n", "\n").replace('\r', "\n"),
-    )
+    edits.sort_unstable_by_key(|&(start, end, ..)| (start, std::cmp::Reverse(end)));
+    let mut out = String::new();
+    let mut offset = 0;
+    for (start, end, left, right, paste) in edits {
+        if start < offset {
+            continue;
+        }
+        let before = start - usize::from(left && start > offset);
+        out.push_str(&prompt[offset..before]);
+        out.push_str(&crate::history::normalize_text_line_endings(&paste.original));
+        offset = end + usize::from(right);
+    }
+    out.push_str(&prompt[offset..]);
+    out
 }
 
 /// A draft (including a queued one) owns the original text, so pruning while
@@ -406,7 +420,7 @@ fn inline_paste(prompt: String, mention: &str, paste: &PastedText) -> String {
 /// engine's lifetime; pruning skips those files, including in another app process.
 pub(super) fn prepare_prompt(
     home: &Path,
-    mut prompt: String,
+    prompt: String,
     pastes: &PastedTexts,
     can_read_files: bool,
     now: SystemTime,
@@ -414,24 +428,25 @@ pub(super) fn prepare_prompt(
     if pastes.is_empty() {
         return (prompt, Vec::new());
     }
-    if can_read_files {
-        if let Ok(directory) = PasteDirectory::open(home) {
-            if let Ok(_lock) = directory.lock_retention() {
-                let mut leases = Vec::new();
-                for (mention, paste) in pastes {
-                    if !prompt.contains(mention) {
-                        continue;
-                    }
-                    match directory.lease_for_send(mention, &paste.original, now) {
-                        Ok(file) => leases.push(file),
-                        Err(_) => prompt = inline_paste(prompt, mention, paste),
-                    }
-                }
-                return (prompt, leases);
+    let directory = can_read_files.then(|| PasteDirectory::open(home).ok()).flatten();
+    let locked = directory.as_ref().and_then(|dir| dir.lock_retention().ok().map(|lock| (dir, lock)));
+    let mut leases = Vec::new();
+    let mut inline = Vec::new();
+    for (mention, paste) in pastes {
+        if !prompt.contains(mention) {
+            continue;
+        }
+        // A denied, changed or pruned attachment falls back to the original
+        // clipboard text rather than pointing an engine at an unusable file.
+        if let Some((dir, _)) = &locked {
+            if let Ok(file) = dir.lease_for_send(mention, &paste.original, now) {
+                leases.push(file);
+                continue;
             }
         }
+        inline.push((mention.as_str(), paste));
     }
-    (inline_pasted_texts(prompt, pastes), Vec::new())
+    (inline_pasted_texts(prompt, &inline), leases)
 }
 
 #[tauri::command]
@@ -600,6 +615,17 @@ mod tests {
         assert_eq!(sent, "before示例 😀\nafter");
         assert!(leases.is_empty());
         assert!(!home.0.join(DIRECTORY).exists());
+    }
+
+    #[test]
+    fn pasted_text_inlining_is_literal_nonrecursive_and_handles_repeated_mentions() {
+        let pastes = PastedTexts::from([
+            ("@/a".into(), PastedText { inserted: "@/a ".into(), original: "@/b\r\n".into() }),
+            ("@/b".into(), PastedText { inserted: "@/b ".into(), original: "@/a\r".into() }),
+        ]);
+        let (sent, _) = prepare_prompt(Path::new("."), "@/a +@/b +@/a".into(),
+            &pastes, false, SystemTime::now());
+        assert_eq!(sent, "@/b\n+@/a\n+@/b\n");
     }
 
     #[test]

@@ -68,6 +68,7 @@ fn target_changed_error(path: &Path, error: String) -> String {
 
 fn export_target(path: &Path) -> Result<(PathBuf, Option<fs::Metadata>), String> {
     if !path.is_absolute()
+        || path.components().any(|part| matches!(part, std::path::Component::ParentDir))
         || !path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -77,8 +78,18 @@ fn export_target(path: &Path) -> Result<(PathBuf, Option<fs::Metadata>), String>
     }
     let name = path.file_name().ok_or("Missing export filename")?;
     #[cfg(windows)]
-    if name.to_string_lossy().contains(':') {
-        return Err("Choose a regular file, not an alternate data stream".to_string());
+    {
+        // Canonicalized Win32 paths use the verbatim prefix, bypassing normal
+        // DOS name checks. Reject devices and alternate streams before joining.
+        let name = name.to_str().ok_or("Invalid export filename")?;
+        let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let numbered_device = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n));
+        if numbered_device || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || name.chars().any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+        {
+            return Err("Choose a regular file with a valid Windows filename".into());
+        }
     }
     let parent = path
         .parent()
@@ -542,6 +553,19 @@ mod tests {
         assert!(exports.0.lock().is_empty());
         assert_eq!(fs::read_to_string(&path).unwrap(), "existing");
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+    }
+
+    #[test]
+    fn markdown_export_rejects_traversal_and_windows_devices() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let child = scratch.path("child");
+        fs::create_dir(&child).unwrap();
+        assert!(export_target(&child.join("../report.md")).is_err());
+        #[cfg(windows)]
+        for name in ["CON.md", "con .abc.md", "Nul.txt", "LPT².md", "CoM1.notes.md",
+                     "bad*.md", "a.md:stream.md", "CONOUT$.txt"] {
+            assert!(export_target(&scratch.path(name)).is_err(), "{name}");
+        }
     }
 
     #[test]

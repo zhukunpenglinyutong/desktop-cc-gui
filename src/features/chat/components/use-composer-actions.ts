@@ -12,7 +12,7 @@ import {
   computerUseRefusalKey,
 } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
-import { getPromptPasteRecovery, recordPrompt } from "../prompt-history";
+import { extractPasteMentions, getPromptPasteRecovery, recordPrompt } from "../prompt-history";
 import type { PrepareFollow } from "./send-follow";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
 
@@ -73,10 +73,10 @@ export function useComposerActions({
       const restoredPastes = getPromptPasteRecovery(value);
       const recoveredPastes = pastedTexts
         ? restoredPastes
-          ? { ...pastedTexts, ...restoredPastes }
+          ? { ...restoredPastes, ...pastedTexts }
           : pastedTexts
         : restoredPastes;
-      const pasteMentions = value.match(/@(?:"[^"\r\n]*[\/]pasted-texts[\/]paste-[^"\r\n]+\.txt"|[^\s"]*[\/]pasted-texts[\/]paste-[^\s"]+\.txt)/g) ?? [];
+      const pasteMentions = extractPasteMentions(value);
       if (pasteMentions.some((mention) => !recoveredPastes?.[mention])) {
         setSessionError(sessionKey, t("chat.longPasteReattach"));
         return;

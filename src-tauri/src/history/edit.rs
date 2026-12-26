@@ -1,6 +1,7 @@
 //! Identity-bound editing of complete native CLI session sources.
 
 mod opencode;
+pub(super) use opencode::{checked_path as checked_opencode_path, safe_id as safe_opencode_id};
 
 use base64::Engine as _;
 use serde::Serialize;
@@ -585,7 +586,7 @@ fn publish_backup(temp: &Path, backup: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn preserve_backup_windows_dacl(source: &File, staged: &File) -> Result<(), String> {
+pub(crate) fn preserve_backup_windows_dacl(source: &File, staged: &File) -> Result<(), String> {
     use std::os::windows::io::AsRawHandle;
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -893,10 +894,12 @@ fn replacement_error(error: std::io::Error, preserved_path: Option<&Path>) -> Re
 pub(crate) struct StagedExport {
     pub(crate) file: File,
     pub(crate) sha256: String,
+    #[cfg(windows)]
+    pub(crate) original_identity: Option<(u32, u32, u32)>,
 }
 
 #[cfg(windows)]
-pub(super) fn windows_file_identity(file: &File) -> std::io::Result<(u32, u32, u32)> {
+pub(crate) fn windows_file_identity(file: &File) -> std::io::Result<(u32, u32, u32)> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
@@ -945,9 +948,24 @@ fn hash_file(file: &File) -> std::io::Result<String> {
 }
 
 fn staged_export_io_matches(path: &Path, staged: &StagedExport) -> std::io::Result<bool> {
-    // Read only our retained handle. Check the name last so a replacement
+    // Hash the pinned object. Check the name last so a replacement
     // during hashing (even one with identical bytes) also fails verification.
-    Ok(hash_file(&staged.file)? == staged.sha256 && same_export_file(path, &staged.file)?)
+    #[cfg(windows)]
+    let digest = {
+        // ReplaceFileW requires exclusive data access. Keep a zero-access
+        // identity handle and open a short-lived reader for each verification.
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let reader = OpenOptions::new().read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)?;
+        if windows_file_identity(&reader)? != windows_file_identity(&staged.file)? {
+            return Ok(false);
+        }
+        hash_file(&reader)?
+    };
+    #[cfg(not(windows))]
+    let digest = hash_file(&staged.file)?;
+    Ok(digest == staged.sha256 && same_export_file(path, &staged.file)?)
 }
 
 /// Verify that the pathname still refers to the retained staging handle and
@@ -1112,12 +1130,12 @@ pub(crate) fn replace_existing_if_unchanged(
     if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE) } != 0 {
         return Err(replacement_error(std::io::Error::last_os_error(), None));
     }
-    let matched = destination_matches(temp, expected, expected_hash);
     if let Err(error) = verify_published_export(path, staged) {
         return rollback_after_publication_failure(temp, path, error, &staged.sha256, || {
             if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE) } != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
         });
     }
+    let matched = destination_matches(temp, expected, expected_hash);
     finish_swapped_replacement(temp, path, matched, Some(&staged.sha256), || {
         if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE) } != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     })
@@ -1148,6 +1166,11 @@ pub(crate) fn replace_existing_if_unchanged_macos(
     if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 {
         return Err(replacement_error(std::io::Error::last_os_error(), None));
     }
+    if let Err(error) = verify_published_export(path, staged) {
+        return rollback_after_publication_failure(temp, path, error, &staged.sha256, || {
+            if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+        });
+    }
     let matched = destination_matches(temp, expected, expected_hash).and_then(|ok| {
         if !ok {
             return Ok(false);
@@ -1158,11 +1181,6 @@ pub(crate) fn replace_existing_if_unchanged_macos(
         }
         Ok(true)
     });
-    if let Err(error) = verify_published_export(path, staged) {
-        return rollback_after_publication_failure(temp, path, error, &staged.sha256, || {
-            if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
-        });
-    }
     finish_swapped_replacement(temp, path, matched, Some(&staged.sha256), || {
         if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     })
@@ -1191,7 +1209,6 @@ pub(crate) fn replace_existing_if_unchanged(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound);
         return Err(replacement_error(error, preserved.then_some(displaced.as_path())));
     }
-    let matched = destination_matches(&displaced, expected, expected_hash);
     if let Err(error) = verify_published_export(path, staged) {
         let target_w = wide(path); let backup_w = wide(&displaced); let rejected_w = wide(temp);
         return rollback_after_publication_failure(temp, path, error, &staged.sha256, || {
@@ -1202,6 +1219,14 @@ pub(crate) fn replace_existing_if_unchanged(
             }
         });
     }
+    let matched = destination_matches(&displaced, expected, expected_hash).and_then(|matches| {
+        if !matches {
+            return Ok(false);
+        }
+        use std::os::windows::fs::OpenOptionsExt;
+        let original = OpenOptions::new().access_mode(0).open(&displaced)?;
+        Ok(Some(windows_file_identity(&original)?) == staged.original_identity)
+    });
     if matches!(&matched, Ok(true)) {
         std::fs::remove_file(&displaced).map_err(|e| replacement_error(e, Some(&displaced)))
     } else {
@@ -1228,7 +1253,10 @@ pub(crate) fn replace_existing_if_unchanged(
 }
 
 fn destination_matches(path: &Path, expected: &Metadata, expected_hash: &str) -> std::io::Result<bool> {
-    let current = std::fs::metadata(path)?;
+    let current = std::fs::symlink_metadata(path)?;
+    if !current.is_file() || crate::paths::is_link_or_reparse_point(&current) {
+        return Ok(false);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
